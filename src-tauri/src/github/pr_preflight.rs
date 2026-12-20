@@ -513,36 +513,17 @@ pub fn preflight_pull_request(
 /// Fail-closed preflight gate invoked before `gh pr merge` unless the caller
 /// passes an explicit override.
 ///
-/// Refuses the merge when:
-/// - The pull request's current `head_oid` no longer matches `expected_head_oid` (stale head).
-/// - Local quarantined `git merge-tree` reports a conflict against the base branch.
+/// Always evaluates fresh preflight state against the repository's
+/// [`super::pr_coordinator::PrGatePolicy`] (fail-closed by default: stale head,
+/// merge conflicts, failing CI checks, and failed `ci_local` notes).
 pub fn verify_merge_preflight(
     repo_path: &str,
     number: u64,
     expected_head_oid: &str,
 ) -> Result<PrPreflightReport, CommandError> {
-    let report = preflight_pull_request(repo_path, Some(number), None)?;
-    if !report.head_oid.is_empty() && report.head_oid != expected_head_oid {
-        return Err(CommandError::plain(format!(
-            "Preflight refused merge for PR #{number}: head commit is stale (expected {}, found {}). Refresh the PR or pass an explicit override.",
-            &expected_head_oid[..8.min(expected_head_oid.len())],
-            &report.head_oid[..8.min(report.head_oid.len())]
-        )));
-    }
-    if report.mergeability.state == "conflict" {
-        let preview = report
-            .mergeability
-            .conflict_paths
-            .iter()
-            .take(5)
-            .cloned()
-            .collect::<Vec<_>>()
-            .join(", ");
-        return Err(CommandError::plain(format!(
-            "Preflight refused merge for PR #{number}: local merge-tree detected {} conflict(s) against {} ({preview}). Resolve conflicts or pass an explicit override.",
-            report.mergeability.conflict_paths_total, report.base_ref
-        )));
-    }
+    let coordinator = super::pr_coordinator::PrCoordinator::for_repo(repo_path);
+    let (report, _eval) =
+        coordinator.enforce_merge_gate(repo_path, number, expected_head_oid, false, None)?;
     Ok(report)
 }
 

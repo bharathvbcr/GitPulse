@@ -16,6 +16,7 @@
 //!    produce a deterministic topological merge order, reporting dependency
 //!    cycles and unindexed files honestly as warnings.
 
+use super::pr_coordinator::PrCoordinator;
 use super::{
     discover_github_remote, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli, run_gh,
     sanitize_gh_title,
@@ -30,11 +31,12 @@ use crate::insights::merge_conflicts::MAX_MERGE_PAIRS;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use sha2::{Digest as _, Sha256};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 /// Hard cap on the number of open pull requests analyzed in one ordering call.
 pub const MAX_ORDER_PRS: usize = 32;
@@ -114,6 +116,9 @@ pub struct PrOrderReport {
     /// Files modified by analyzed PRs that were absent from the DevMap index.
     pub unindexed_files: Vec<String>,
     pub warnings: Vec<String>,
+    /// True when this report was served directly from the PrCoordinator cache.
+    #[serde(default)]
+    pub from_cache: bool,
 }
 
 impl PrOrderReport {
@@ -135,6 +140,7 @@ impl PrOrderReport {
             cycles: Vec::new(),
             unindexed_files: Vec::new(),
             warnings: vec![msg],
+            from_cache: false,
         }
     }
 }
@@ -581,12 +587,14 @@ pub(crate) fn compute_topological_order(
     (ordered, cycles)
 }
 
-/// Runs bounded pairwise quarantined `git merge-tree` checks across `candidates`.
-pub(crate) fn run_pairwise_pr_merges(
+/// Runs bounded pairwise quarantined `git merge-tree` checks across `candidates`,
+/// reusing cached clean/conflicting pair verdicts from `coordinator` when provided.
+pub(crate) fn run_pairwise_pr_merges_cached(
     repo: &Path,
     candidates: &[OrderCandidate],
     max_pairs: usize,
     budget: Duration,
+    coordinator: Option<&PrCoordinator>,
 ) -> (Vec<PrConflictPair>, usize, usize, bool, Option<String>) {
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for i in 0..candidates.len() {
@@ -620,119 +628,140 @@ pub(crate) fn run_pairwise_pr_merges(
     let overall = started.checked_add(budget).unwrap_or(started);
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
     let mut truncated = selected.len() < pairs_total;
-    let mut results = Vec::with_capacity(selected.len());
+    let mut results: Vec<Option<PrConflictPair>> = vec![None; selected.len()];
     let mut pairs_checked = 0usize;
+    let mut uncached_indices: Vec<usize> = Vec::new();
 
-    match ObjectQuarantine::open_stream(repo, overall) {
-        Ok(mut stream) => {
-            for (i, j) in selected {
-                let a = &candidates[i];
-                let b = &candidates[j];
-                if Instant::now() >= overall {
-                    truncated = true;
-                    results.push(PrConflictPair {
-                        pr_a: a.number,
-                        pr_b: b.number,
-                        state: "unknown".into(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: Some("Cross-PR merge-tree wall-clock budget exceeded".into()),
-                    });
-                    continue;
-                }
-                if !is_full_oid(&a.head_oid) || !is_full_oid(&b.head_oid) {
-                    results.push(PrConflictPair {
-                        pr_a: a.number,
-                        pr_b: b.number,
-                        state: "unknown".into(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: Some("One or both PR head commits were not fetched locally".into()),
-                    });
-                    continue;
-                }
-                if a.head_oid == b.head_oid {
-                    pairs_checked += 1;
-                    results.push(PrConflictPair {
-                        pr_a: a.number,
-                        pr_b: b.number,
-                        state: "clean".into(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: None,
-                    });
-                    continue;
-                }
-                let pair_deadline = Instant::now()
-                    .checked_add(ORDER_PAIR_BUDGET)
-                    .unwrap_or(overall)
-                    .min(overall);
-                let verdict = stream.merge_candidate_until(&a.head_oid, &b.head_oid, pair_deadline);
+    // First pass: satisfy any unchanged pairs directly from the coordinator cache.
+    for (slot, &(i, j)) in selected.iter().enumerate() {
+        let a = &candidates[i];
+        let b = &candidates[j];
+        if is_full_oid(&a.head_oid) && is_full_oid(&b.head_oid) {
+            if a.head_oid == b.head_oid {
                 pairs_checked += 1;
-                match verdict {
-                    MergeCandidate::Clean { .. } => results.push(PrConflictPair {
-                        pr_a: a.number,
-                        pr_b: b.number,
-                        state: "clean".into(),
-                        paths: Vec::new(),
-                        paths_total: 0,
-                        reason: None,
-                    }),
-                    MergeCandidate::Conflict { paths, paths_total } => {
-                        results.push(PrConflictPair {
+                results[slot] = Some(PrConflictPair {
+                    pr_a: a.number,
+                    pr_b: b.number,
+                    state: "clean".into(),
+                    paths: Vec::new(),
+                    paths_total: 0,
+                    reason: None,
+                });
+                continue;
+            }
+            if let Some(coord) = coordinator {
+                if let Some(cached) =
+                    coord.get_cached_pair(a.number, &a.head_oid, b.number, &b.head_oid)
+                {
+                    pairs_checked += 1;
+                    results[slot] = Some(cached);
+                    continue;
+                }
+            }
+        }
+        uncached_indices.push(slot);
+    }
+
+    if !uncached_indices.is_empty() {
+        match ObjectQuarantine::open_stream(repo, overall) {
+            Ok(mut stream) => {
+                for slot in uncached_indices {
+                    let (i, j) = selected[slot];
+                    let a = &candidates[i];
+                    let b = &candidates[j];
+                    if Instant::now() >= overall {
+                        truncated = true;
+                        results[slot] = Some(PrConflictPair {
+                            pr_a: a.number,
+                            pr_b: b.number,
+                            state: "unknown".into(),
+                            paths: Vec::new(),
+                            paths_total: 0,
+                            reason: Some("Cross-PR merge-tree wall-clock budget exceeded".into()),
+                        });
+                        continue;
+                    }
+                    if !is_full_oid(&a.head_oid) || !is_full_oid(&b.head_oid) {
+                        results[slot] = Some(PrConflictPair {
+                            pr_a: a.number,
+                            pr_b: b.number,
+                            state: "unknown".into(),
+                            paths: Vec::new(),
+                            paths_total: 0,
+                            reason: Some(
+                                "One or both PR head commits were not fetched locally".into(),
+                            ),
+                        });
+                        continue;
+                    }
+                    let pair_deadline = Instant::now()
+                        .checked_add(ORDER_PAIR_BUDGET)
+                        .unwrap_or(overall)
+                        .min(overall);
+                    let verdict =
+                        stream.merge_candidate_until(&a.head_oid, &b.head_oid, pair_deadline);
+                    pairs_checked += 1;
+                    let pair = match verdict {
+                        MergeCandidate::Clean { .. } => PrConflictPair {
+                            pr_a: a.number,
+                            pr_b: b.number,
+                            state: "clean".into(),
+                            paths: Vec::new(),
+                            paths_total: 0,
+                            reason: None,
+                        },
+                        MergeCandidate::Conflict { paths, paths_total } => PrConflictPair {
                             pr_a: a.number,
                             pr_b: b.number,
                             state: "conflict".into(),
                             paths,
                             paths_total,
                             reason: None,
-                        })
+                        },
+                        MergeCandidate::Unknown { reason } => PrConflictPair {
+                            pr_a: a.number,
+                            pr_b: b.number,
+                            state: "unknown".into(),
+                            paths: Vec::new(),
+                            paths_total: 0,
+                            reason: Some(reason),
+                        },
+                    };
+                    if let Some(coord) = coordinator {
+                        coord.put_cached_pair(a.number, &a.head_oid, b.number, &b.head_oid, &pair);
                     }
-                    MergeCandidate::Unknown { reason } => results.push(PrConflictPair {
-                        pr_a: a.number,
-                        pr_b: b.number,
+                    results[slot] = Some(pair);
+                }
+            }
+            Err(err) => {
+                let msg = err.to_string();
+                for slot in uncached_indices {
+                    let (i, j) = selected[slot];
+                    results[slot] = Some(PrConflictPair {
+                        pr_a: candidates[i].number,
+                        pr_b: candidates[j].number,
                         state: "unknown".into(),
                         paths: Vec::new(),
                         paths_total: 0,
-                        reason: Some(reason),
-                    }),
+                        reason: Some(msg.clone()),
+                    });
                 }
+                let flattened = results.into_iter().flatten().collect();
+                return (flattened, pairs_total, pairs_checked, truncated, Some(msg));
             }
-        }
-        Err(err) => {
-            let msg = err.to_string();
-            for (i, j) in selected {
-                results.push(PrConflictPair {
-                    pr_a: candidates[i].number,
-                    pr_b: candidates[j].number,
-                    state: "unknown".into(),
-                    paths: Vec::new(),
-                    paths_total: 0,
-                    reason: Some(msg.clone()),
-                });
-            }
-            return (results, pairs_total, 0, truncated, Some(msg));
         }
     }
 
-    (results, pairs_total, pairs_checked, truncated, None)
+    let flattened = results.into_iter().flatten().collect();
+    (flattened, pairs_total, pairs_checked, truncated, None)
 }
 
-fn changed_files_for_pr(
-    repo: &Path,
-    base_ref: &str,
-    remote_name: &str,
-    head_oid: &str,
-) -> Vec<String> {
-    if !is_full_oid(head_oid) {
-        return Vec::new();
-    }
+fn resolve_base_oid_for_order(repo: &Path, base_ref: &str, remote_name: &str) -> Option<String> {
     let base_candidates = [
         format!("refs/remotes/{remote_name}/{base_ref}"),
         format!("refs/heads/{base_ref}"),
         base_ref.to_string(),
     ];
-    let mut base_oid = None;
     for cand in &base_candidates {
         if let Ok(oid) = git_text(
             repo,
@@ -740,19 +769,102 @@ fn changed_files_for_pr(
         ) {
             let trimmed = oid.trim();
             if is_full_oid(trimmed) {
-                base_oid = Some(trimmed.to_string());
-                break;
+                return Some(trimmed.to_string());
             }
         }
     }
-    let Some(base_oid) = base_oid else {
+    None
+}
+
+fn commit_exists_locally(repo: &Path, oid: &str) -> bool {
+    is_full_oid(oid)
+        && git_captured(repo, &["cat-file", "-e", &format!("{oid}^{{commit}}")])
+            .map(|r| r.success)
+            .unwrap_or(false)
+}
+
+fn devmap_mtime_signature(repo: &Path) -> String {
+    let cg_path = code_graph_path(repo);
+    let cg_sig = std::fs::metadata(&cg_path)
+        .ok()
+        .and_then(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some(format!("{}:{}", mtime, m.len()))
+        })
+        .unwrap_or_else(|| "missing".to_string());
+    let rm_path = repo.join(".devcouncil/repo_map.json");
+    let rm_sig = std::fs::metadata(&rm_path)
+        .ok()
+        .and_then(|m| {
+            let mtime = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            Some(format!("{}:{}", mtime, m.len()))
+        })
+        .unwrap_or_else(|| "missing".to_string());
+    format!("cg={cg_sig}|rm={rm_sig}")
+}
+
+fn build_order_snapshot_key(
+    repo: &Path,
+    prs: &[GhOrderPr],
+    base_oids: &HashMap<String, String>,
+    prs_total: usize,
+    prs_truncated: bool,
+) -> String {
+    let mut hasher = Sha256::new();
+    let canonical = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    hasher.update(canonical.to_string_lossy().as_bytes());
+    hasher.update(b"|");
+    hasher.update(devmap_mtime_signature(repo).as_bytes());
+    hasher.update(format!("|total={prs_total}|trunc={prs_truncated}|").as_bytes());
+
+    let mut entries: Vec<(u64, &str, &str, &str)> = prs
+        .iter()
+        .map(|pr| {
+            let base_oid = base_oids
+                .get(&pr.base_ref_name)
+                .map(String::as_str)
+                .unwrap_or("");
+            (
+                pr.number,
+                pr.head_ref_oid.as_str(),
+                pr.base_ref_name.as_str(),
+                base_oid,
+            )
+        })
+        .collect();
+    entries.sort_by_key(|(num, _, _, _)| *num);
+    for (num, head_oid, base_ref, base_oid) in entries {
+        hasher.update(format!("{num}:{head_oid}:{base_ref}:{base_oid};").as_bytes());
+    }
+    format!("{:x}", hasher.finalize())
+}
+
+fn changed_files_for_pr_with_base(
+    repo: &Path,
+    base_oid: Option<&str>,
+    head_oid: &str,
+) -> Vec<String> {
+    if !is_full_oid(head_oid) {
+        return Vec::new();
+    }
+    let Some(base_oid) = base_oid.filter(|s| is_full_oid(s)) else {
         return Vec::new();
     };
-    let merge_base = git_text(repo, &["merge-base", &base_oid, head_oid])
+    let merge_base = git_text(repo, &["merge-base", base_oid, head_oid])
         .map(|s| s.trim().to_string())
         .ok()
         .filter(|s| is_full_oid(s))
-        .unwrap_or(base_oid);
+        .unwrap_or_else(|| base_oid.to_string());
     let range = format!("{merge_base}..{head_oid}");
     git_text(
         repo,
@@ -778,6 +890,26 @@ pub(crate) fn compute_pr_order_report(
     max_pairs: usize,
     budget: Duration,
 ) -> PrOrderReport {
+    compute_pr_order_report_with_coordinator(
+        repo,
+        candidates,
+        prs_total,
+        prs_truncated,
+        max_pairs,
+        budget,
+        None,
+    )
+}
+
+pub(crate) fn compute_pr_order_report_with_coordinator(
+    repo: &Path,
+    candidates: Vec<OrderCandidate>,
+    prs_total: usize,
+    prs_truncated: bool,
+    max_pairs: usize,
+    budget: Duration,
+    coordinator: Option<&PrCoordinator>,
+) -> PrOrderReport {
     let mut warnings: Vec<String> = Vec::new();
     if prs_truncated {
         warnings.push(format!(
@@ -786,7 +918,7 @@ pub(crate) fn compute_pr_order_report(
     }
 
     let (conflicts, pairs_total, pairs_checked, pairs_truncated, merge_warning) =
-        run_pairwise_pr_merges(repo, &candidates, max_pairs, budget);
+        run_pairwise_pr_merges_cached(repo, &candidates, max_pairs, budget, coordinator);
     if let Some(w) = merge_warning {
         warnings.push(w);
     }
@@ -897,11 +1029,111 @@ pub(crate) fn compute_pr_order_report(
         cycles,
         unindexed_files,
         warnings,
+        from_cache: false,
     }
 }
 
+/// Core cached ordering pipeline for a fetched list of open PRs.
+///
+/// Separated from `gh pr list` so unit tests can exercise snapshot cache hits,
+/// zero-fetch guarantees, incremental pairwise reuse, and invalidation on
+/// `head_oid`, `base_oid`, or DevMap `code_graph.json` mtime changes.
+fn order_prs_with_coordinator<F>(
+    repo: &Path,
+    remote_name: &str,
+    prs: Vec<GhOrderPr>,
+    prs_total: usize,
+    prs_truncated: bool,
+    coordinator: &PrCoordinator,
+    mut fetch_pr_head: F,
+) -> PrOrderReport
+where
+    F: FnMut(&mut StagingRefSet, &str, u64) -> Result<String, String>,
+{
+    let mut base_oids: HashMap<String, String> = HashMap::new();
+    for pr in &prs {
+        if !base_oids.contains_key(&pr.base_ref_name) {
+            if let Some(oid) = resolve_base_oid_for_order(repo, &pr.base_ref_name, remote_name) {
+                base_oids.insert(pr.base_ref_name.clone(), oid);
+            }
+        }
+    }
+
+    let snapshot_key = build_order_snapshot_key(repo, &prs, &base_oids, prs_total, prs_truncated);
+    if let Some(cached) = coordinator.get_order_snapshot(&snapshot_key) {
+        return cached;
+    }
+
+    let mut staging = StagingRefSet::new(repo.to_path_buf());
+    let mut candidates = Vec::with_capacity(prs.len());
+
+    for pr in prs {
+        let mut head_oid = pr.head_ref_oid.clone();
+        let mut fetch_error = None;
+        let base_oid = base_oids.get(&pr.base_ref_name).map(String::as_str);
+
+        // Skip network ref fetch when the exact head_oid already exists locally.
+        if !commit_exists_locally(repo, &head_oid) {
+            match fetch_pr_head(&mut staging, remote_name, pr.number) {
+                Ok(fetched_oid) => {
+                    head_oid = fetched_oid;
+                }
+                Err(err) => {
+                    head_oid.clear();
+                    fetch_error = Some(err);
+                }
+            }
+        }
+
+        let changed_files = if let Some(b_oid) = base_oid {
+            if let Some(cached_files) = coordinator.get_cached_pr_files(pr.number, &head_oid, b_oid)
+            {
+                cached_files
+            } else {
+                let computed = changed_files_for_pr_with_base(repo, Some(b_oid), &head_oid);
+                coordinator.put_cached_pr_files(pr.number, &head_oid, b_oid, &computed);
+                computed
+            }
+        } else {
+            Vec::new()
+        };
+
+        candidates.push(OrderCandidate {
+            number: pr.number,
+            title: sanitize_gh_title(&pr.title),
+            head_ref: pr.head_ref_name,
+            base_ref: pr.base_ref_name,
+            head_oid,
+            url: pr.url,
+            is_draft: pr.is_draft,
+            changed_files,
+            fetch_error,
+        });
+    }
+
+    let report = compute_pr_order_report_with_coordinator(
+        repo,
+        candidates,
+        prs_total,
+        prs_truncated,
+        MAX_MERGE_PAIRS,
+        ORDER_TOTAL_BUDGET,
+        Some(coordinator),
+    );
+
+    // Explicitly drop staging refs before returning so cleanup is guaranteed.
+    drop(staging);
+
+    // Only cache complete, available snapshots without transient fetch errors.
+    if report.available && report.order.iter().all(|e| e.fetch_error.is_none()) {
+        coordinator.put_order_snapshot(snapshot_key, &report);
+    }
+
+    report
+}
+
 /// Computes cross-PR conflicts and DevMap-grounded topological merge order for
-/// open pull requests in `repo_path`.
+/// open pull requests in `repo_path`, backed by the shared [`PrCoordinator`] cache.
 pub fn order_pull_requests(
     repo_path: &str,
     pr_numbers: Option<&[u64]>,
@@ -959,56 +1191,16 @@ pub fn order_pull_requests(
     let prs_truncated = prs.len() > MAX_ORDER_PRS;
     prs.truncate(MAX_ORDER_PRS);
 
-    let mut staging = StagingRefSet::new(repo.clone());
-    let mut candidates = Vec::with_capacity(prs.len());
-
-    for pr in prs {
-        let mut head_oid = pr.head_ref_oid.clone();
-        let mut fetch_error = None;
-        match staging.fetch_pr_head(&remote_name, pr.number) {
-            Ok(fetched_oid) => {
-                head_oid = fetched_oid;
-            }
-            Err(err) => {
-                // Keep `head_oid` only if it already exists locally; otherwise mark unavailable.
-                let local_ok = is_full_oid(&head_oid)
-                    && git_captured(
-                        &repo,
-                        &["cat-file", "-e", &format!("{head_oid}^{{commit}}")],
-                    )
-                    .map(|r| r.success)
-                    .unwrap_or(false);
-                if !local_ok {
-                    head_oid.clear();
-                }
-                fetch_error = Some(err);
-            }
-        }
-        let changed_files = changed_files_for_pr(&repo, &pr.base_ref_name, &remote_name, &head_oid);
-        candidates.push(OrderCandidate {
-            number: pr.number,
-            title: sanitize_gh_title(&pr.title),
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
-            head_oid,
-            url: pr.url,
-            is_draft: pr.is_draft,
-            changed_files,
-            fetch_error,
-        });
-    }
-
-    let report = compute_pr_order_report(
+    let coordinator = PrCoordinator::for_repo(repo_path);
+    let report = order_prs_with_coordinator(
         &repo,
-        candidates,
+        &remote_name,
+        prs,
         prs_total,
         prs_truncated,
-        MAX_MERGE_PAIRS,
-        ORDER_TOTAL_BUDGET,
+        &coordinator,
+        |staging, rname, num| staging.fetch_pr_head(rname, num),
     );
-
-    // Explicitly drop staging refs before returning so cleanup is guaranteed.
-    drop(staging);
     Ok(report)
 }
 
@@ -1229,5 +1421,127 @@ mod tests {
         assert!(!report.ok);
         assert_eq!(report.pairs_total, 6);
         assert_eq!(report.pairs_checked, 2);
+    }
+
+    #[test]
+    fn order_cache_hits_with_zero_fetches_and_invalidates_on_head_base_or_code_graph_change() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "base.txt", "v1\n", "base");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(root, &["checkout", "-b", "feat/a", &base_branch]);
+        let oid_a = make_commit(root, "a.txt", "a\n", "pr a");
+
+        git_in(root, &["checkout", "-b", "feat/b", &base_branch]);
+        let oid_b = make_commit(root, "b.txt", "b\n", "pr b");
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let coord = PrCoordinator::with_cache_dir(
+            root.to_path_buf(),
+            cache_dir.path().to_path_buf(),
+            10 * 1024 * 1024,
+        );
+
+        let prs = vec![
+            GhOrderPr {
+                number: 10,
+                title: "PR A".into(),
+                head_ref_name: "feat/a".into(),
+                base_ref_name: base_branch.clone(),
+                head_ref_oid: oid_a.clone(),
+                is_draft: false,
+                url: "https://github.com/o/r/pull/10".into(),
+            },
+            GhOrderPr {
+                number: 11,
+                title: "PR B".into(),
+                head_ref_name: "feat/b".into(),
+                base_ref_name: base_branch.clone(),
+                head_ref_oid: oid_b.clone(),
+                is_draft: false,
+                url: "https://github.com/o/r/pull/11".into(),
+            },
+        ];
+
+        // First call computes and caches the report.
+        let mut fetches_1 = 0usize;
+        let r1 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs.clone(),
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| {
+                fetches_1 += 1;
+                Err("unexpected network fetch".into())
+            },
+        );
+        assert!(!r1.from_cache);
+        assert_eq!(r1.order.len(), 2);
+        assert_eq!(fetches_1, 0);
+
+        // Second call with unchanged heads and code_graph.json hits cache with zero fetches.
+        let mut fetches_2 = 0usize;
+        let r2 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs.clone(),
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| {
+                fetches_2 += 1;
+                Err("unexpected network fetch".into())
+            },
+        );
+        assert!(r2.from_cache, "second call must serve from cache");
+        assert_eq!(fetches_2, 0);
+        assert_eq!(r2.order, r1.order);
+
+        // Modifying DevMap code_graph.json invalidates the cached snapshot immediately.
+        let cg = code_graph_path(root);
+        if let Some(parent) = cg.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
+        fs::write(
+            &cg,
+            serde_json::to_vec(&json!({ "nodes": [], "edges": [] })).unwrap(),
+        )
+        .unwrap();
+        let r3 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs.clone(),
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(
+            !r3.from_cache,
+            "modifying code_graph.json must invalidate order snapshot cache"
+        );
+
+        // Advancing base branch invalidates the cached snapshot immediately.
+        git_in(root, &["checkout", &base_branch]);
+        make_commit(root, "base2.txt", "v2\n", "base advance");
+        let r4 = order_prs_with_coordinator(
+            root,
+            "origin",
+            prs,
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(
+            !r4.from_cache,
+            "advancing base_oid must invalidate order snapshot cache"
+        );
     }
 }
