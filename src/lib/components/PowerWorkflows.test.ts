@@ -164,8 +164,11 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain("stepReviewQueue");
     expect(source).toContain('data-testid="worktree-queue-prev"');
     expect(source).toContain('data-testid="worktree-queue-next"');
+    expect(source).toContain('data-testid="worktrees-land-plan-btn"');
     expect(source).toContain('data-testid="worktrees-land-queue-btn"');
+    expect(source).toContain('data-testid="worktrees-resolve-proposal-btn"');
     expect(source).toContain('"cmd_worktree_merge_batch"');
+    expect(source).toContain("planWorktreeMergeQueue");
     expect(source).toContain("let batchVerifyInScratch = $state(true);");
     expect(source).toContain('label="Verify in scratch"');
     expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
@@ -173,10 +176,12 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
 
   it("wires ConflictEditor pure-ODB proposal inspection, tree builder, and Verify & Land using $currentRepoPath", async () => {
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
+    expect(source).toContain("listConflictProposals");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
     expect(source).toContain("landResolvedProposal");
-    expect(source).toContain("nonStandardRefInventory");
+    expect(source).not.toContain("nonStandardRefInventory");
+    expect(source).toContain("takeConflictsProposalRef");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-target-branch"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
