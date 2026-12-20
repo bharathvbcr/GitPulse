@@ -42,6 +42,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -355,7 +356,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -791,6 +791,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_land_resolved_proposal,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
@@ -1088,6 +1089,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_external_tool_set_disabled,
             cmd_tool_config_get,
             cmd_tool_config_save,
+            cmd_turn_checkpoint_settings,
+            cmd_turn_checkpoint_settings_save,
+            cmd_claim_guard_settings,
+            cmd_claim_guard_settings_save,
             cmd_agent_defaults,
             cmd_agent_defaults_save,
             cmd_agent_models,
@@ -1125,6 +1130,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_download_and_stage,
+            cmd_updater_readiness,
+            cmd_updater_apply,
+            cmd_updater_rollback,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

@@ -739,4 +739,50 @@ impl Resolver {
         });
         !imported
     }
+
+    /// Shared `UniqueGlobal` scope guard across calls, references, and route
+    /// bindings.
+    ///
+    /// - Python has no implicit cross-file globals: an unimported bare name
+    ///   never reaches a declaration in another file, so `UniqueGlobal` must
+    ///   abstain whenever `target_file != ext.file_path`.
+    /// - Swift declarations in another module are unreachable without sharing
+    ///   or importing that module (`swift_module_is_out_of_scope`). For bare
+    ///   Swift sites (`check_swift_bare_scope`), nested types and methods are
+    ///   additionally restricted to their declaring type / subtype hierarchy
+    ///   (`swift_nested_type_is_out_of_scope`, `swift_method_is_out_of_scope`).
+    pub(super) fn unique_global_is_out_of_scope(
+        &self,
+        ext: &Extraction,
+        family: LangFamily,
+        caller: Option<&str>,
+        target_file: &str,
+        target_identity: &str,
+        check_swift_bare_scope: bool,
+    ) -> bool {
+        if family == LangFamily::Python && target_file != ext.file_path {
+            return true;
+        }
+        if family == LangFamily::Swift {
+            if self.swift_module_is_out_of_scope(ext, target_file) {
+                return true;
+            }
+            if check_swift_bare_scope
+                && (self.swift_nested_type_is_out_of_scope(
+                    &ext.file_path,
+                    caller,
+                    target_file,
+                    target_identity,
+                ) || self.swift_method_is_out_of_scope(
+                    &ext.file_path,
+                    caller,
+                    target_file,
+                    target_identity,
+                ))
+            {
+                return true;
+            }
+        }
+        false
+    }
 }

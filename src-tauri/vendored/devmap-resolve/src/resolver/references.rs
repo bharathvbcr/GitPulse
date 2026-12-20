@@ -1421,10 +1421,27 @@ impl Resolver {
                 None
             };
             if let Some((target_f, _, _, target_identity)) = single_target {
-                // Python has no implicit cross-file globals: an unimported
-                // bare reference never reaches a declaration in another file.
-                if (family == LangFamily::Python && target_f != &ext.file_path)
-                    || self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
+                // `A.Inner` arrives as a `Type` reference for `A` and one for
+                // `Inner`, the second starting one byte (the dot) after the
+                // first ends. A qualified spelling names its outer type, so
+                // only a bare Swift reference is checked against nested-type
+                // and method scope (while module scope applies to all Swift
+                // references).
+                let check_swift_bare_scope = reference.name == name
+                    && self.type_qualifier_of(&ext.file_path, reference).is_none()
+                    && !ext.references.iter().any(|written| {
+                        written.kind == ReferenceKind::Type
+                            && written.enclosing_symbol == reference.enclosing_symbol
+                            && written.span.end_byte + 1 == reference.span.start_byte
+                    });
+                if self.unique_global_is_out_of_scope(
+                    ext,
+                    family,
+                    reference.enclosing_symbol.as_deref(),
+                    target_f,
+                    target_identity,
+                    check_swift_bare_scope,
+                ) || self.rust_unique_rung_declines(family, &ext.file_path, name, target_f, site)
                     || !self.candidate_is_visible_from(
                         family,
                         &ext.file_path,
@@ -1440,29 +1457,6 @@ impl Resolver {
                             target_identity,
                         ),
                         super::rust_site_scope::RustVisResult::Hidden { .. }
-                    )
-                {
-                    return None;
-                }
-                // A Swift type nested in another type is named bare only from
-                // inside that type (see `swift_nested_type_is_out_of_scope`).
-                if family == LangFamily::Swift
-                    && reference.name == name
-                    && self.type_qualifier_of(&ext.file_path, reference).is_none()
-                    // `A.Inner` arrives as a `Type` reference for `A` and one for
-                    // `Inner`, the second starting one byte (the dot) after the
-                    // first ends. A qualified spelling names its outer type, so
-                    // only a bare `Inner` can be out of scope.
-                    && !ext.references.iter().any(|written| {
-                        written.kind == ReferenceKind::Type
-                            && written.enclosing_symbol == reference.enclosing_symbol
-                            && written.span.end_byte + 1 == reference.span.start_byte
-                    })
-                    && self.swift_nested_type_is_out_of_scope(
-                        &ext.file_path,
-                        reference.enclosing_symbol.as_deref(),
-                        target_f,
-                        target_identity,
                     )
                 {
                     return None;

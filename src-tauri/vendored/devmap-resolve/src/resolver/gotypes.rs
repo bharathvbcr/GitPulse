@@ -54,7 +54,9 @@ const MAX_EVAL_DEPTH: usize = 24;
 /// Most in-repo implementers one interface method call fans out to as edges.
 pub(super) const DISPATCH_FANOUT_CAP: usize = 16;
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub(super) struct TypeKey {
     pkg: PkgKey,
     name: String,
@@ -99,19 +101,19 @@ fn deref(ty: &Ty) -> &Ty {
     }
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct TypeInfo {
     file: String,
     decl: GoTypeDecl,
 }
 
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct FuncInfo {
     file: String,
     func: GoFunc,
 }
 
-#[derive(Default, Debug)]
+#[derive(Default, Debug, serde::Serialize, serde::Deserialize)]
 struct GoPkg {
     types: BTreeMap<String, Vec<TypeInfo>>,
     funcs: BTreeMap<String, Vec<FuncInfo>>,
@@ -243,13 +245,17 @@ type ImplementerCache = HashMap<(TypeKey, Option<String>), (Option<Arc<Vec<TypeK
 type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
 type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
 
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct GoModel {
     pkgs: TrackedMap<PkgKey, GoPkg>,
     imports: TrackedMap<String, Vec<(Option<String>, String)>>,
+    #[serde(skip)]
     resolved_imports: BTreeMap<String, OnceLock<CachedGoImports>>,
     dot_importers: TrackedSet<String>,
     incomplete_dirs: TrackedSet<String>,
+    #[serde(skip)]
     type_method_names: Mutex<HashMap<TypeKey, CachedMethodNames>>,
+    #[serde(skip)]
     implementers: Mutex<ImplementerCache>,
 }
 
@@ -268,6 +274,19 @@ impl Default for GoModel {
 }
 
 impl GoModel {
+    pub(super) fn rehydrate_caches(&mut self) {
+        self.resolved_imports.clear();
+        for file in self.imports.as_untracked().keys() {
+            self.resolved_imports.insert(file.clone(), OnceLock::new());
+        }
+        if let Ok(mut guard) = self.type_method_names.lock() {
+            guard.clear();
+        }
+        if let Ok(mut guard) = self.implementers.lock() {
+            guard.clear();
+        }
+    }
+
     pub(super) fn write_fingerprints(&self, out: &mut deps::BucketMap) {
         self.pkgs.write_fingerprints(out);
         self.imports.write_fingerprints(out);

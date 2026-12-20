@@ -35,7 +35,7 @@ use super::*;
 
 /// One file's object facts, indexed once by const name so a call is a lookup
 /// and not a scan of the file.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileObjects {
     declarations: BTreeMap<String, Vec<JsObjectFact>>,
     /// Writes and escapes, by the name they were written through, in source

@@ -125,5 +125,42 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     const shortcutsSource = readFileSync(join(here, "ShortcutsModal.svelte"), "utf8");
     expect(shortcutsSource).toContain("UNIFIED_ACTION_CATALOG");
     expect(shortcutsSource).toContain("keymapStore.resolveGlobal");
+
+    // Inline working-tree guard, MutationOutcome reporting, and awaited lazy palette open
+    expect(appSource).toContain('$repoStore.selectionKind === "file"');
+    expect(appSource).toContain("$repoStore.statuses.some((s) => s.path === filePath)");
+    expect(appSource).toContain("reportFailure(outcome, what)");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.stageFile(");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.unstageFile(");
+    expect(appSource).toContain("runGitShortcutMutation(\n                  repoStore.discardChanges(");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.fetch()");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.pull()");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.push()");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.stashSave()");
+    expect(appSource).toContain("runGitShortcutMutation(repoStore.stashPop()");
+    expect(appSource).toContain("runGitShortcutMutation(\n                repoStore.createBranch(");
+    expect(appSource).toContain("await loadCommandPalette();");
+    expect(appSource).toContain('openCommandPaletteWithQuery("@")');
+
+    // DiffViewer consumes blocked working-tree file actions instead of falling through to App.svelte
+    const diffKeyActionStart = diffSource.indexOf("function runDiffKeyAction(");
+    const diffKeyActionEnd = diffSource.indexOf('case "code.goto_definition":', diffKeyActionStart);
+    expect(diffKeyActionStart).toBeGreaterThan(-1);
+    expect(diffKeyActionEnd).toBeGreaterThan(diffKeyActionStart);
+    const diffKeyActionBody = diffSource.slice(diffKeyActionStart, diffKeyActionEnd);
+    const stageDiffCase = diffKeyActionBody.slice(
+      diffKeyActionBody.indexOf('case "git.stage_file":'),
+      diffKeyActionBody.indexOf('case "git.unstage_file":'),
+    );
+    const unstageDiffCase = diffKeyActionBody.slice(
+      diffKeyActionBody.indexOf('case "git.unstage_file":'),
+      diffKeyActionBody.indexOf('case "git.stage_hunk":'),
+    );
+    const discardDiffCase = diffKeyActionBody.slice(
+      diffKeyActionBody.indexOf('case "git.discard_changes":'),
+    );
+    expect(stageDiffCase).toContain("if (stagingBlocked) return true;");
+    expect(unstageDiffCase).toContain("if (stagingBlocked) return true;");
+    expect(discardDiffCase).toContain("if (stagingBlocked) return true;");
   });
 });
