@@ -26,7 +26,11 @@ pub const EXIT_CODE_FREE_OR_DISABLED: i32 = 4;
 pub const RELAY_LOCK_FILE: &str = "wayloded-relay.lock";
 
 /// Default cloud relay WebSocket URL for `pro` and `team` tiers.
-pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://relay.gitpulse.dev";
+///
+/// The host must be on a domain the project controls: sign-in sends a GitHub
+/// token to whatever answers here. `relay.gitpulse.dev` (another company's
+/// domain) and `relay.waylode.dev` (unregistered) are not used.
+pub const DEFAULT_CLOUD_RELAY_URL: &str = "wss://waylode-relay.vbcr.dev";
 
 /// Default macOS Data Protection Keychain Access Group shared between
 /// Waylode Desktop and `wayloded --relay` in notarized builds.

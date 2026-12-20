@@ -182,7 +182,7 @@ export const CONTRACTS = Object.freeze([
   { label: "guarded", rustPath: rust("commands", "policy.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["Guarded"] },
   { label: "branches", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["BranchInfo", "TagInfo", "TagList"] },
   { label: "commits", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitDetails", "CommitFileChange"] },
-  { label: "graph", rustPath: rust("commands", "commit_graph.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
+  { label: "graph", rustPath: rust("graph", "assemble.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
   { label: "graph-slice", rustPath: rust("graph", "session_cache.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CrossingEdge", "CommitGraphSlice"] },
   { label: "refs", rustPath: rust("graph", "refs.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["RefDecoration"] },
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
@@ -1163,6 +1163,11 @@ export function runTypeCheck({ rustPath, tsPath, structs = CHECKED_STRUCTS, flat
   // `#[serde(flatten)]` writes the inner struct's fields into the outer object.
   for (const [outer, parsed] of rust.structs) {
     for (const inner of parsed.flattened) {
+      // Unknown-key passthrough maps (`#[serde(flatten)] pub extra: serde_json::Map<String, serde_json::Value>`)
+      // preserve future keys on disk without declaring fixed wire fields.
+      if (/^(?:serde_json::)?Map<\s*String\s*,\s*(?:serde_json::)?Value\s*>$/.test(inner)) {
+        continue;
+      }
       const source = readFileSync(flattenFrom ?? rustPath, "utf8");
       const found = parseRustStructs(source, [inner]);
       const innerStruct = found.structs.get(inner);

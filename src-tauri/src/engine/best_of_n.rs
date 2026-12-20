@@ -849,7 +849,33 @@ impl BestOfNCoordinator {
         race_id: &str,
         candidate_id: &str,
     ) -> Result<ComparisonMatrix, CommandError> {
-        let (repo_path, wt_path, prompt, base_oid, snapshot) = {
+        let (repo_path, wt_path, prompt, base_oid, prev_status) = {
+            let guard = self
+                .races
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let race = guard.get(race_id).ok_or_else(|| {
+                CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
+            })?;
+            let cand = race
+                .candidates
+                .iter()
+                .find(|c| c.id == candidate_id)
+                .ok_or_else(|| {
+                    CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
+                })?;
+            (
+                race.repo_path.clone(),
+                cand.worktree_path.clone(),
+                race.prompt.clone(),
+                cand.base_oid.clone(),
+                cand.status,
+            )
+        };
+        let repo = validate_repo(&repo_path)?;
+        crate::repository_trust::require(&repo)?;
+
+        let snapshot = {
             let mut guard = self
                 .races
                 .lock()
@@ -857,8 +883,6 @@ impl BestOfNCoordinator {
             let race = guard.get_mut(race_id).ok_or_else(|| {
                 CommandError::plain(format!("Unknown Best-of-N race '{race_id}'."))
             })?;
-            let repo_path = race.repo_path.clone();
-            let prompt = race.prompt.clone();
             let cand = race
                 .candidates
                 .iter_mut()
@@ -867,19 +891,35 @@ impl BestOfNCoordinator {
                     CommandError::plain(format!("Unknown candidate '{candidate_id}'."))
                 })?;
             cand.status = CandidateStatus::Verifying;
-            (
-                repo_path,
-                cand.worktree_path.clone(),
-                prompt,
-                cand.base_oid.clone(),
-                race.clone(),
-            )
+            race.clone()
         };
-        let repo = validate_repo(&repo_path)?;
-        crate::repository_trust::require(&repo)?;
         let _ = save_race(&snapshot);
 
-        let report = run_ci_local_for(&wt_path, Some(&prompt))?;
+        let report = match run_ci_local_for(&wt_path, Some(&prompt)) {
+            Ok(report) => report,
+            Err(err) => {
+                let restored = {
+                    let mut guard = self
+                        .races
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if let Some(race) = guard.get_mut(race_id) {
+                        if let Some(cand) =
+                            race.candidates.iter_mut().find(|c| c.id == candidate_id)
+                        {
+                            cand.status = prev_status;
+                        }
+                        Some(race.clone())
+                    } else {
+                        None
+                    }
+                };
+                if let Some(race) = restored {
+                    let _ = save_race(&race);
+                }
+                return Err(err);
+            }
+        };
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
         self.record_candidate_verification(race_id, candidate_id, &report, Some(diff))
@@ -1718,6 +1758,7 @@ pub async fn cmd_best_of_n_promote(
     candidate_id: String,
 ) -> Result<BestOfNRaceView, IpcError> {
     crate::commands::off_thread(move || {
+        shared_coordinator().hydrate_repo_if_needed(&repo_path);
         let race = shared_coordinator().get_race(&race_id)?;
         let expected_repo = validate_repo(&repo_path)?;
         if Path::new(&race.repo_path) != expected_repo.as_path() {
@@ -2144,5 +2185,46 @@ mod tests {
         assert!(resolve_race_path(&root_str, "race-orphan-99")
             .unwrap()
             .is_file());
+    }
+
+    #[test]
+    fn verify_candidate_with_ci_restores_status_on_error() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Verify restore",
+                "Restore candidate status if verification fails",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        // Remove candidate 1's worktree so `run_ci_local_for` fails cleanly.
+        std::fs::remove_dir_all(&race.candidates[0].worktree_path).unwrap();
+
+        assert!(
+            coordinator
+                .verify_candidate_with_ci(&race.id, "cand-1")
+                .is_err(),
+            "missing worktree must fail verify_candidate_with_ci"
+        );
+
+        let after = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(after.candidates[0].status, CandidateStatus::Provisioned);
     }
 }

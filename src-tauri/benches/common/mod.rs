@@ -190,13 +190,18 @@ impl Row {
     }
 
     fn to_json(&self) -> Value {
+        let min_ns = self.ns[0];
+        let p50_ns = percentile(&self.ns, 0.50);
+        let p95_ns = percentile(&self.ns, 0.95);
+        let max_ns = *self.ns.last().expect("a row has samples");
         json!({
             "n": self.ns.len(),
             "time_gated": self.time_gated,
-            "min_ns": self.ns[0],
-            "p50_ns": percentile(&self.ns, 0.50),
-            "p95_ns": percentile(&self.ns, 0.95),
-            "max_ns": self.ns.last(),
+            "min_ns": min_ns,
+            "p50_ns": p50_ns,
+            "p95_ns": p95_ns,
+            "max_ns": max_ns,
+            "spread_ns": p95_ns.saturating_sub(min_ns),
             "counters": self.counters,
             "metrics": self.metrics,
             "metric_ranges": self.metric_ranges,

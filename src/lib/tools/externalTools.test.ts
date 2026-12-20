@@ -177,10 +177,10 @@ describe("IPC wrappers", () => {
     await getExternalToolsStatus();
     expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status");
 
-    await installExternalTool("devmap", "toolchain_remote");
+    await installExternalTool("devmap", "prebuilt_release");
     expect(invoke).toHaveBeenCalledWith("cmd_external_tool_install", {
       tool: "devmap",
-      rung: "toolchain_remote",
+      rung: "prebuilt_release",
     });
 
     await installExternalTool("manvi");

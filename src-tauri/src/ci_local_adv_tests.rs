@@ -244,14 +244,14 @@ fn a_non_test_step_is_never_judged_by_a_summary() {
 #[test]
 fn hyphenated_integration_target_keeps_its_hyphen() {
     let scope = rust_scope(&["tests/my-test.rs".to_string()]).unwrap();
-    let steps = rust_test_steps("Cargo.toml", &scope, 1, false);
+    let steps = rust_test_steps("Cargo.toml", &scope, 1, None, false);
     assert_eq!(steps.len(), 1);
     assert!(
         steps[0].args.contains(&"my-test".to_string()),
         "{:?}",
         steps[0].args
     );
-    let nextest_steps = rust_test_steps("Cargo.toml", &scope, 1, true);
+    let nextest_steps = rust_test_steps("Cargo.toml", &scope, 1, None, true);
     assert_eq!(
         nextest_steps[0].args.last().map(String::as_str),
         Some("kind(test) & binary(my-test)")
@@ -296,7 +296,12 @@ fn a_path_attribute_test_file_filter_that_matches_nothing_is_could_not_run() {
         })
     );
     let nothing = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
-    let r = judge("Rust tests (1 affected)", "cargo", nothing, "");
+    let r = judge(
+        "Rust tests (unit: ci_local_adv_tests)",
+        "cargo",
+        nothing,
+        "",
+    );
     assert_eq!(r.status, "failed", "{}", r.detail);
     assert!(r.detail.starts_with(COULD_NOT_RUN), "{}", r.detail);
 
@@ -438,16 +443,19 @@ fn nextest_filter_expression_and_split_cargo_fallback_cover_all_targets() {
         .cloned()
         .collect();
     assert_eq!(cargo_rust.len(), 3);
+    assert_eq!(cargo_rust[0].name, "Rust tests (unit: ci_local)");
     assert_eq!(
         cargo_rust[0].args.last().map(String::as_str),
         Some("ci_local")
     );
     assert!(cargo_rust[0].args.contains(&"--lib".to_string()));
+    assert_eq!(cargo_rust[1].name, "Rust tests (unit: engine::)");
     assert_eq!(
         cargo_rust[1].args.last().map(String::as_str),
         Some("engine::")
     );
     assert!(cargo_rust[1].args.contains(&"--lib".to_string()));
+    assert_eq!(cargo_rust[2].name, "Rust tests (integration: smoke)");
     assert!(cargo_rust[2]
         .args
         .windows(2)
@@ -566,6 +574,26 @@ fn go_submodule_steps_narrow_omit_unaffected_and_fail_closed_on_orphan() {
         "{}",
         orphan_plan.test_scope.reason
     );
+}
+
+#[test]
+fn go_submodule_prefix_boundary_does_not_cross_sibling_dirs() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+    std::fs::write(
+        dir.path().join("services/api/go.mod"),
+        "module example.com/api\n",
+    )
+    .unwrap();
+    // `services/api_v2` shares a string prefix with `services/api` but is NOT inside it.
+    let plan = plan_ci_from_affected(
+        dir.path(),
+        &["services/api_v2/foo.go".into()],
+        &affected_of(&["services/api_v2/foo_test.go"]),
+        false,
+    );
+    assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+    assert_eq!(plan.test_scope.mode, "full_suite");
 }
 
 #[test]

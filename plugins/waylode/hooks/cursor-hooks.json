@@ -6,6 +6,13 @@
         "timeout": 5
       }
     ],
+    "preToolUse": [
+      {
+        "matcher": "^(Write|Edit|MultiEdit|NotebookEdit|StrReplace)$",
+        "command": "waylode-hook collision-guard",
+        "timeout": 10
+      }
+    ],
     "postToolUse": [
       {
         "command": "waylode-hook peer-inbox",
