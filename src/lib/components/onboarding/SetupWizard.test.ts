@@ -113,3 +113,31 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain("Install DevCouncil & Manvi");
   });
 });
+
+describe("SetupWizard three-rung ladder copy", () => {
+  it("lists only the three active install rungs and omits removed remote Git build copy", () => {
+    expect(source).toContain("Install order: PATH → prebuilt release → local checkout.");
+    expect(source).not.toContain("Cargo / Go toolchain → local checkout");
+    expect(source).not.toContain("Cargo and Go can build from Git directly");
+    expect(source).not.toContain("No sibling checkout detected");
+  });
+
+  it("guides users to clone a local checkout in the Source step when prebuilt releases are unavailable", () => {
+    expect(source).toContain("No local source checkout detected");
+    expect(source).toContain(
+      "In-app installation checks PATH, then a prebuilt release, then a local checkout. When prebuilt releases are unavailable, clone a local checkout below so Waylode can build from source in the Install step.",
+    );
+  });
+
+  it("directs users to the Source step when a local checkout is missing while keeping toolchain guidance", () => {
+    expect(source).toContain("!tool.source_checkout");
+    expect(source).toContain("tool.install_block");
+    expect(source).toContain("Clone a local checkout in the Source step first, or copy a shell command in the Install step.");
+    expect(source).toContain(
+      "Clone a local checkout in the Source step and install Rust/Cargo or Go in Check prerequisites, or copy a shell command in the Install step.",
+    );
+    expect(source).toContain(
+      "Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.",
+    );
+  });
+});
