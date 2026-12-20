@@ -4161,6 +4161,7 @@ fn submit_with_plan_inner(
     })
 }
 
+#[cfg(test)]
 fn submit_inner_with_spawner(
     registry: RegistryRef,
     req: LandRequest,

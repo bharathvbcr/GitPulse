@@ -908,6 +908,7 @@ pub struct PinnedRelease {
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
 ///   build's profile is dc-store 11 / workbench 19, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
+///
 /// END GENERATED: gitpulse-release-rs-compat
 ///
 /// Pin a tool once a release that reads the current schemas is published,

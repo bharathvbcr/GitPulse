@@ -4045,7 +4045,12 @@ exit 0
     #[test]
     fn analysis_checkout_targets_require_all_five_crates() {
         let tmp = TempDir::new().unwrap();
-        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep", "rust/dc-redact-cli"] {
+        for sub in [
+            "rust/devmap-cli",
+            "rust/dc-verify",
+            "rust/dc-grep",
+            "rust/dc-redact-cli",
+        ] {
             let dir = tmp.path().join(sub);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();

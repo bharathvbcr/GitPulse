@@ -335,6 +335,9 @@ function renderGitpulseReleaseRsCompat(manifest) {
     `///   \`97741aec\`, whose dc-store is schema 9 with no workbench schema; this`,
     `///   build's profile is dc-store ${s.dc_store_schema} / workbench ${s.workbench_schema}, and the profile migrates`,
     `///   one way, so that Manvi would be a stale reader of the shared task store.`,
+    // Ends the list, so the END marker after it is not read as a lazy
+    // continuation of its last item (clippy::doc_lazy_continuation).
+    "///",
   ].join("\n");
 }
 

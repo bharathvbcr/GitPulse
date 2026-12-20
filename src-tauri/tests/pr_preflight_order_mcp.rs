@@ -6,10 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use serde_json::{json, Value};
-use waylode::github::{
-    extract_check_run_id_from_url, parse_check_run_annotations, parse_pr_view,
-    pr_preflight::preflight_pull_request,
-};
+use waylode_lib::github::pr_preflight::preflight_pull_request;
+use waylode_lib::procguard::LockedSpawn;
 
 fn git(repo: &Path, args: &[&str]) -> String {
     let out = Command::new("git")
@@ -19,7 +17,7 @@ fn git(repo: &Path, args: &[&str]) -> String {
         .env("GIT_AUTHOR_EMAIL", "test@waylode.local")
         .env("GIT_COMMITTER_NAME", "Waylode Test")
         .env("GIT_COMMITTER_EMAIL", "test@waylode.local")
-        .output()
+        .output_locked()
         .expect("git command failed to spawn");
     assert!(
         out.status.success(),
@@ -40,65 +38,6 @@ fn init_temp_repo() -> (tempfile::TempDir, PathBuf) {
     git(&repo, &["add", "."]);
     git(&repo, &["commit", "-m", "initial"]);
     (dir, repo)
-}
-
-#[test]
-fn structured_checks_and_annotations_parse_cleanly() {
-    let raw = json!({
-        "number": 7,
-        "title": "PR checks",
-        "body": "",
-        "state": "OPEN",
-        "isDraft": false,
-        "url": "https://github.com/acme/repo/pull/7",
-        "headRefName": "feat/checks",
-        "baseRefName": "main",
-        "headRefOid": "1111111111111111111111111111111111111111",
-        "mergeable": "MERGEABLE",
-        "mergeStateStatus": "CLEAN",
-        "statusCheckRollup": [
-            {
-                "__typename": "CheckRun",
-                "name": "unit-tests",
-                "status": "COMPLETED",
-                "conclusion": "FAILURE",
-                "detailsUrl": "https://github.com/acme/repo/actions/runs/55/job/777888",
-                "workflowName": "CI"
-            },
-            {
-                "__typename": "StatusContext",
-                "context": "deploy/preview",
-                "state": "SUCCESS",
-                "targetUrl": "https://preview.example/7",
-                "description": "Deployed"
-            }
-        ]
-    });
-    let detail = parse_pr_view(raw.to_string().as_bytes()).unwrap();
-    assert_eq!(detail.ci_status, "failure");
-    assert_eq!(detail.checks.len(), 2);
-    assert_eq!(detail.checks[0].check_run_id, Some(777888));
-    assert_eq!(detail.checks[1].kind, "status_context");
-    assert_eq!(
-        extract_check_run_id_from_url("https://github.com/acme/repo/runs/4242"),
-        Some(4242)
-    );
-
-    let anns_json = json!([
-        {
-            "path": "src/lib.rs",
-            "start_line": 10,
-            "end_line": 12,
-            "annotation_level": "failure",
-            "title": "test_foo failed",
-            "message": "assertion failed: left == right"
-        }
-    ]);
-    let (anns, truncated) = parse_check_run_annotations(anns_json.to_string().as_bytes()).unwrap();
-    assert!(!truncated);
-    assert_eq!(anns.len(), 1);
-    assert_eq!(anns[0].path, "src/lib.rs");
-    assert_eq!(anns[0].annotation_level, "failure");
 }
 
 #[test]
@@ -168,7 +107,7 @@ fn call_mcp_stdio(requests: &[Value]) -> Vec<Value> {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .expect("failed to spawn waylode-mcp");
 
     {

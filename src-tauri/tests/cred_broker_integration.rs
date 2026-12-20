@@ -214,7 +214,7 @@ fn broker_trust_anchor_starts_relay_and_fails_closed_with_exit_4_when_stopped() 
             .map(String::as_str),
         Some("sk-ant-api03-BrokerIntegration0123456789")
     );
-    assert_eq!(client.exists_claude_key("api_key").unwrap(), true);
+    assert!(client.exists_claude_key("api_key").unwrap());
     assert_eq!(
         client
             .fetch_forge_token("dev.vbcr.waylode.github", "octocat")
