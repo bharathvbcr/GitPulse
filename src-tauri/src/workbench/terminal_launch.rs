@@ -391,12 +391,13 @@ fn check_launch_preflight(
         .unwrap_or_default();
     let candidate_files =
         super::intake::declared_paths(&input.repo_path, &input.task_id, &description);
+    let candidate_symbols = super::intake::declared_symbols(&input.repo_path, &input.task_id);
     let req = crate::engine::agent_bus::LaunchPreflightRequest {
         repo_path: input.repo_path.clone(),
         checkout_path: Some(input.repo_path.clone()),
         target_branch: None,
         candidate_files,
-        candidate_symbols: Vec::new(),
+        candidate_symbols,
         exclude_agent_id: None,
         exclude_session_id: None,
         exclude_run_id: Some(input.id.clone()),

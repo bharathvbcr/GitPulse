@@ -44,18 +44,37 @@ export const SCHEMA = 1;
 const messageOf = (error) => (error instanceof Error ? error.message : String(error));
 
 /**
- * Read every `*.json` bench report in `dir`.
+ * Recursively collect every `*.json` path under `dir`, sorted deterministically.
+ * @param {string} dir
+ * @returns {string[]}
+ */
+function collectJsonFiles(dir) {
+  /** @type {string[]} */
+  const found = [];
+  for (const entry of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    const full = path.join(dir, entry.name);
+    if (entry.isDirectory()) {
+      found.push(...collectJsonFiles(full));
+    } else if (entry.isFile() && entry.name.endsWith(".json")) {
+      found.push(full);
+    }
+  }
+  return found;
+}
+
+/**
+ * Read every `*.json` bench report in `dir` (including nested subdirectories
+ * such as `extended/`).
  * @param {string} dir
  * @returns {Record<string, any>} keyed by bench name
  */
 export function loadResults(dir) {
   if (!existsSync(dir)) throw new Error(`results directory ${dir} does not exist`);
-  const files = readdirSync(dir).filter((name) => name.endsWith(".json")).sort();
+  const files = collectJsonFiles(dir);
   if (files.length === 0) throw new Error(`no bench reports (*.json) in ${dir}`);
   /** @type {Record<string, any>} */
   const results = {};
-  for (const name of files) {
-    const file = path.join(dir, name);
+  for (const file of files) {
     let report;
     try {
       report = JSON.parse(readFileSync(file, "utf8"));

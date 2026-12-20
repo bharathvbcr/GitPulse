@@ -1,15 +1,15 @@
 {
-  "description": "Schema numbers owned by DevCouncil. Each is pinned to the crate constant by dc-parity and integration tests (devmap-cli, dc-store, dc-verify, dc-evidence, and dc-grep tests/schema_versions_manifest.rs); change the code and this file together. Consumed by cross-repo parity checks (dc-parity across DevCouncil, Waylode, and Manvi; e.g. Waylode scripts/check-schema-parity.mjs).",
+  "description": "Schema numbers owned by DevCouncil. Each is pinned to the crate constant by dc-parity and integration tests (devmap-cli, devmap-store, dc-store, dc-verify, dc-evidence, and dc-grep tests/schema_versions_manifest.rs); change the code and this file together. `sources` maps each `<group>.<key>` to its relative Rust file under `rust/` and `pub const` identifier so downstream parity checks (e.g. Waylode scripts/check-schema-parity.mjs) discover every format constant dynamically.",
   "devmap_store": {
     "current_schema_version": 45,
     "min_reader_schema_version": 30
   },
   "devmap_formats": {
-    "extraction_schema_version": "143",
+    "extraction_schema_version": "144",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "33",
+    "resolution_reuse_epoch": "36",
     "stack_lease_format": 2,
-    "host_contract_version": 3,
+    "host_contract_version": 4,
     "csr_graph_version": 2
   },
   "dc_store": {
@@ -30,5 +30,106 @@
     "lexical_schema": 6,
     "lexical_store_schema": 6,
     "lexical_encoded_schema": 1
+  },
+  "devcouncil": {
+    "protocol_version": 1
+  },
+  "manvi_desktop": {
+    "protocol_version": 1
+  },
+  "jarvis_bank": {
+    "schema_version": 1
+  },
+  "sources": {
+    "devmap_store.current_schema_version": {
+      "file": "devmap-store/src/schema.rs",
+      "constant": "CURRENT_SCHEMA_VERSION",
+      "label": "devmap store"
+    },
+    "devmap_store.min_reader_schema_version": {
+      "file": "devmap-store/src/schema.rs",
+      "constant": "MIN_READER_SCHEMA_VERSION",
+      "label": "devmap min reader"
+    },
+    "devmap_formats.extraction_schema_version": {
+      "file": "devmap-extract/src/cache.rs",
+      "constant": "EXTRACTION_SCHEMA_VERSION",
+      "label": "devmap-extract"
+    },
+    "devmap_formats.code_graph_schema_version": {
+      "file": "devmap-query/src/code_graph.rs",
+      "constant": "CODE_GRAPH_SCHEMA_VERSION",
+      "label": "code graph"
+    },
+    "devmap_formats.resolution_reuse_epoch": {
+      "file": "devmap-resolve/src/resolver/resolve_all.rs",
+      "constant": "RESOLUTION_REUSE_EPOCH",
+      "label": "resolution reuse epoch"
+    },
+    "devmap_formats.stack_lease_format": {
+      "file": "devmap-query/src/stacked.rs",
+      "constant": "STACK_FORMAT_VERSION",
+      "label": "stack lease"
+    },
+    "devmap_formats.host_contract_version": {
+      "file": "devmap-query/src/contract.rs",
+      "constant": "HOST_CONTRACT_VERSION",
+      "label": "host contract"
+    },
+    "devmap_formats.csr_graph_version": {
+      "file": "devmap-store/src/csr/graph.rs",
+      "constant": "DC_GRAPH_VERSION",
+      "label": "csr graph"
+    },
+    "dc_store.schema_version": {
+      "file": "dc-store/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "label": "dc-store"
+    },
+    "dc_store.workbench_schema": {
+      "file": "dc-store/src/workbench/mod.rs",
+      "constant": "WORKBENCH_SCHEMA",
+      "label": "workbench"
+    },
+    "dc_verify.schema_version": {
+      "file": "dc-verify/src/wire_gen.rs",
+      "constant": "SCHEMA_VERSION",
+      "label": "dc-verify"
+    },
+    "dc_verify.evidence_schema_version": {
+      "file": "dc-verify/src/wire_gen.rs",
+      "constant": "EVIDENCE_SCHEMA_VERSION",
+      "label": "dc-verify evidence"
+    },
+    "dc_evidence.schema_version": {
+      "file": "dc-evidence/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "label": "dc-evidence"
+    },
+    "dc_grep.schema_version": {
+      "file": "dc-grep/src/lib.rs",
+      "constant": "SCHEMA_VERSION",
+      "label": "dc-grep"
+    },
+    "dc_grep.cache_schema": {
+      "file": "dc-grep/src/index.rs",
+      "constant": "CACHE_SCHEMA",
+      "label": "dc-grep cache"
+    },
+    "dc_grep.lexical_schema": {
+      "file": "dc-grep/src/lexical/store.rs",
+      "constant": "SCHEMA",
+      "label": "dc-grep lexical"
+    },
+    "dc_grep.lexical_store_schema": {
+      "file": "dc-grep/src/lexical/store.rs",
+      "constant": "SCHEMA",
+      "label": "dc-grep lexical store"
+    },
+    "dc_grep.lexical_encoded_schema": {
+      "file": "dc-grep/src/lexical/ingest.rs",
+      "constant": "ENCODED_SCHEMA",
+      "label": "dc-grep lexical encoded"
+    }
   }
 }

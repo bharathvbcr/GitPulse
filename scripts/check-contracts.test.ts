@@ -22,6 +22,7 @@ function makeFixture(): string {
     "src-tauri/tauri.conf.json",
     "src-tauri/src/harness/protocol.rs",
     "src-tauri/src/mcp/devmap_parity.rs",
+    "src-tauri/src/tool_install/compat.rs",
     "src-tauri/vendored/devmap-store/src/schema.rs",
     "src-tauri/vendored/devmap-store/src/csr/graph.rs",
     "src-tauri/vendored/devmap-extract/src/cache.rs",
@@ -93,5 +94,18 @@ describe("check-contracts", () => {
     const res = checkContracts(root);
     expect(res.ok).toBe(false);
     expect(res.errors.some((e) => e.includes("tauri.conf.json"))).toBe(true);
+  });
+
+  it("fails when compat.rs hardcodes COMPAT_MANIFEST_DIGEST instead of deriving it from build.rs", () => {
+    const root = makeFixture();
+    const compatPath = path.join(root, "src-tauri", "src", "tool_install", "compat.rs");
+    const text = readFileSync(compatPath, "utf8").replace(
+      /pub const COMPAT_MANIFEST_DIGEST:\s*&str\s*=\s*env!\("WAYLODE_COMPAT_MANIFEST_DIGEST"\);/,
+      `pub const COMPAT_MANIFEST_DIGEST: &str = "${"a".repeat(64)}";`,
+    );
+    writeFileSync(compatPath, text);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("WAYLODE_COMPAT_MANIFEST_DIGEST"))).toBe(true);
   });
 });

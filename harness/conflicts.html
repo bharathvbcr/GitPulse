@@ -86,6 +86,9 @@ const fixture={
  cmd_repo_operation:()=>({kind:"Merge",current_step:null,total_steps:null,head_ref:"main",incoming_ref:"feature/workspace",conflicted_paths:files,conflicted_total:files.length,available:files.length?["abort"]:["continue","abort"]}),
  cmd_conflict_snapshot:a=>{if(failedRead){failedRead=false;throw Error("Fixture read failed");}const snapshot=makeSnapshot(a.repoPath,a.filePath);if(delayedRead){const callback=delayedRead;delayedRead=null;return new Promise(resolve=>callback(()=>resolve(snapshot)));}return snapshot;},
  cmd_preview_conflict:a=>{if(failedPreview){failedPreview=false;throw Error("Fixture preview failed");}if(delayedPreview){const callback=delayedPreview;delayedPreview=null;return new Promise(resolve=>callback(()=>resolve(renderDoc(a.document))));}return renderDoc(a.document);},
+ cmd_get_mergetool_config:()=>({configured:true,tool:"opendiff"}),
+ cmd_launch_mergetool:()=>({policy,output:"opendiff"}),
+ cmd_bulk_resolve_conflicts:a=>{const resolved=[];for(const path of a.paths??[]){if(files.includes(path)){files=files.filter(f=>f!==path);stagedFiles.add(path);resolved.push(path);}}return {policy,output:{op_snapshot_ref:"refs/gitpulse/ops/1",resolved,failed:[]}};},
  cmd_get_file_diff:a=>({text:`diff --git a/${a.filePath} b/${a.filePath}\n+resolved`,truncated:false,truncation_reason:null}),
  cmd_save_conflict:a=>{
   const snapshot=makeSnapshot(a.repoPath,a.request.file_path);

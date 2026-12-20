@@ -256,25 +256,41 @@ pub async fn cmd_github_pr_order(
 
 /// Deterministic local-first PR and worktree triage (zero network calls).
 ///
-/// Combines local Git diff scope, cross-worktree collision risk, and DevMap
-/// blast radius, optionally consulting the local `qd` Unix socket when the
-/// user enabled `ask_on_pr_triage` in Lappi settings.
+/// Combines local Git diff scope, cross-worktree collision risk, local cross-PR
+/// stack overlap, and DevMap blast radius, optionally consulting the local `qd`
+/// Unix socket when the user enabled `ask_on_pr_triage` in Lappi settings.
 #[tauri::command(async)]
 pub async fn cmd_lappi_pr_triage(
     repo_path: String,
+    pr_number: Option<u64>,
     base_ref: Option<String>,
     head_ref: Option<String>,
+    head_oid: Option<String>,
     paths: Option<Vec<String>>,
 ) -> Result<crate::lappi::pr_triage::PrTriageReport, IpcError> {
     off_thread(move || {
         let req = crate::lappi::pr_triage::PrTriageRequest {
+            pr_number,
             base_ref: base_ref.as_deref(),
             head_ref: head_ref.as_deref(),
+            head_oid: head_oid.as_deref(),
             paths: paths.as_deref(),
         };
         crate::lappi::pr_triage::triage_pr(&repo_path, &req)
     })
     .await
+}
+
+/// Budgeted local-first batch PR triage for the pull request list (zero network calls).
+///
+/// Inspects only locally present refs and cached metadata, capping wall-clock
+/// duration and DevMap impact queries per call so the UI list never stalls.
+#[tauri::command(async)]
+pub async fn cmd_lappi_pr_triage_batch(
+    repo_path: String,
+    prs: Vec<crate::lappi::pr_triage::PrTriageBatchItemInput>,
+) -> Result<crate::lappi::pr_triage::PrTriageBatchReport, IpcError> {
+    off_thread(move || crate::lappi::pr_triage::triage_pr_batch(&repo_path, &prs)).await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published
@@ -307,6 +323,7 @@ pub async fn cmd_github_pr_action(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
     })
     .await

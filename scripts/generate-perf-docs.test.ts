@@ -62,15 +62,71 @@ describe("generate-perf-docs", () => {
   });
 
   it("renders deterministic commit-graph and committed-baseline tables from JSON", () => {
-    const baselines = sampleBaselines();
+    const baselines = [
+      ...sampleBaselines(),
+      {
+        file: "linux-x86_64.json",
+        data: {
+          schema: 1,
+          runner_class: "linux-x86_64",
+          os: "linux",
+          arch: "x86_64",
+          benches: {
+            graph_diff: {
+              commit: "20ffb14836eba08b2986c86a355992afbdccdcfb",
+              smoke: true,
+              cpu_count: 4,
+              load1: 0.9,
+              rows: {
+                "lane_solver linear 100k": {
+                  n: 3,
+                  time_gated: true,
+                  min_ns: 203_550_000,
+                  counters: { rows: 100000, connections: 99999 },
+                },
+              },
+            },
+          },
+        },
+      },
+      {
+        file: "macos-latest.json",
+        data: {
+          schema: 1,
+          runner_class: "macos-latest",
+          os: "macos",
+          arch: "aarch64",
+          counter_only: true,
+          benches: {
+            graph_diff: {
+              commit: "20ffb14836eba08b2986c86a355992afbdccdcfb",
+              smoke: true,
+              cpu_count: 4,
+              load1: null,
+              rows: {
+                "lane_solver linear 100k": {
+                  n: 3,
+                  time_gated: false,
+                  min_ns: 1,
+                  counters: { rows: 100000, connections: 99999 },
+                },
+              },
+            },
+          },
+        },
+      },
+    ];
     const summary = renderCommitGraphSummary(baselines);
-    expect(summary).toContain("local-macos-aarch64");
+    expect(summary).toContain("| Host class | Mode | Commit | Bench | Row | min-of-N | Counters |");
+    expect(summary).toContain("| `local-macos-aarch64` | full (N=7) | `43f54d7f` |");
+    expect(summary).toContain("| `linux-x86_64` | smoke (N=3) | `20ffb148` |");
+    expect(summary).not.toContain("`macos-latest`");
     expect(summary).toContain("34.51 ms");
     expect(summary).toContain("22.94 ms");
-    expect(summary).toContain("43f54d7f");
 
     const full = renderCommittedBaselinesTable(baselines);
     expect(full).toContain("| `local-macos-aarch64` | `macos/aarch64` | 1 | 2 |");
+    expect(full).toContain("| `macos-latest` | `macos/aarch64` | 1 | 1 | `20ffb148` | smoke (N=3), counter-only |");
   });
 
   it("fails --check on stale blocks and passes after regeneration", () => {
