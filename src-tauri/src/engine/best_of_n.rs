@@ -661,6 +661,60 @@ impl BestOfNCoordinator {
         }
     }
 
+    /// Study 010 double-gated adaptive fan-out wrapper around [`Self::create_race`].
+    ///
+    /// Evaluates local repository complexity metrics (zero paid LLM/API calls),
+    /// deterministically selects `recommended_n` candidates (`2..=8`) from `specs`,
+    /// and delegates to [`Self::create_race`]. Refuses execution unless
+    /// `WAYLODE_RESEARCH_TASK_ROUTING=1` is set.
+    #[cfg(feature = "research-task-routing")]
+    pub fn create_race_with_adaptive_fanout(
+        &self,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        candidate_files: &[String],
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+    ) -> Result<
+        (
+            BestOfNRace,
+            crate::engine::research_task_routing::RaceFanoutRecommendation,
+        ),
+        CommandError,
+    > {
+        let repo = validate_repo(repo_path)?;
+        let store = crate::codeintel::open_local_indexed_store(&repo).ok();
+        let csr = store
+            .as_ref()
+            .and_then(|s| s.open_latest_csr_sidecar().ok().flatten());
+        let metrics = crate::engine::research_task_routing::collect_local_repo_metrics(
+            &repo,
+            candidate_files,
+            prompt,
+            csr.as_ref(),
+            store.as_ref(),
+        );
+        let labels: Vec<String> = specs.iter().map(|s| s.label.clone()).collect();
+        let rec =
+            crate::engine::research_task_routing::recommend_best_of_n_fanout(&metrics, &labels)
+                .map_err(|e| CommandError::plain(e.to_string()))?;
+        let selected_specs: Vec<BestOfNCandidateSpec> = specs
+            .iter()
+            .filter(|s| rec.selected_labels.contains(&s.label))
+            .take(rec.recommended_n)
+            .cloned()
+            .collect();
+        let race = self.create_race(
+            repo_path,
+            title,
+            prompt,
+            &selected_specs,
+            worktree_parent_dir,
+        )?;
+        Ok((race, rec))
+    }
+
     /// Creates `N` isolated candidate worktrees stacked on the repository's
     /// current HEAD branch/commit.
     pub fn create_race(

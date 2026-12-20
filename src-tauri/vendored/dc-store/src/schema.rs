@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS task_scope_appends (
     planned_files_json VARCHAR NOT NULL DEFAULT '[]',
     allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
     expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+    planned_symbols_json VARCHAR NOT NULL DEFAULT '[]',
     PRIMARY KEY (task_id)
 );
 
