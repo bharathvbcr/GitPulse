@@ -1209,6 +1209,8 @@ fn scrub_inherited_credential_env(
     }
 }
 
+/// The macOS test entry: Seatbelt has no Unix egress bridge (that is Linux
+/// bwrap only), so it never carries a bridge token or slirp4netns fds.
 #[cfg(all(test, target_os = "macos"))]
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
@@ -1218,7 +1220,6 @@ fn prepare_os_sandbox_pty_command(
     cwd: &std::path::Path,
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
-    proxy_bridge_token: Option<&str>,
 ) -> Result<CommandBuilder, String> {
     prepare_os_sandbox_pty_command_with_fds(
         resolved_program,
@@ -1228,7 +1229,7 @@ fn prepare_os_sandbox_pty_command(
         cwd,
         spec,
         proxy_url_override,
-        proxy_bridge_token,
+        None,
         None,
         None,
     )
@@ -5763,6 +5764,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
             let mut effective_spec = spec.clone();
             let mut proxy_url_override: Option<String> = None;
+            // Only the Linux bwrap Unix-bridge branch sets the token.
+            #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
             let mut proxy_bridge_token: Option<String> = None;
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
@@ -15667,7 +15670,6 @@ mod tests {
                 dir.path(),
                 &spec,
                 proxy_override,
-                None,
             )
             .unwrap();
 
@@ -15705,7 +15707,6 @@ mod tests {
                     Some(&caller_env),
                     dir.path(),
                     &spec,
-                    None,
                     None,
                 )
                 .unwrap();
@@ -15788,7 +15789,6 @@ mod tests {
             Some(&caller_env),
             dir.path(),
             &spec,
-            None,
             None,
         )
         .unwrap();

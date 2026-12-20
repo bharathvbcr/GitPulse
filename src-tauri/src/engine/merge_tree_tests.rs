@@ -894,7 +894,7 @@ fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_di
     .unwrap();
     assert!(low_disk.verified);
     assert!(
-        matches!(low_disk.fallback, Some(ScratchFallback::LowDisk { .. })),
+        matches!(low_disk.fallback, Some(ScratchFallback::LowDisk)),
         "expected LowDisk fallback when free space is 0, got {:?}",
         low_disk.fallback
     );
