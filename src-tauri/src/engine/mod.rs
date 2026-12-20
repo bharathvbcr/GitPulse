@@ -37,16 +37,14 @@ pub mod provenance;
 pub mod ref_cache;
 pub mod remotes;
 pub mod repo_op;
-#[cfg(feature = "research-drift-watchdog")]
-pub mod research_drift_watchdog;
 #[cfg(feature = "research-patch-fusion")]
 pub mod research_patch_fusion;
-#[cfg(feature = "research-push-watchdog")]
-pub mod research_push_watchdog;
 #[cfg(feature = "research-semantic-collision")]
 pub mod research_semantic_collision;
 #[cfg(feature = "research-task-routing")]
 pub mod research_task_routing;
+#[cfg(feature = "research-watchdog")]
+pub mod research_watchdog;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
@@ -84,8 +82,8 @@ pub use git_cli::{
 pub use git_reader::{
     AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
     CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
-    KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    HistoryWalkFilter, KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn,
+    PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,

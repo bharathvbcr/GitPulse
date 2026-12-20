@@ -53,6 +53,10 @@
     "devmap_preview",
     "devmap_explore",
     "devmap_affected_tests",
-    "devmap_ask_evidence"
+    "devmap_ask_evidence",
+    "devmap_merge_queue_plan",
+    "devmap_semantic_conflicts",
+    "devmap_diff_check",
+    "devmap_breaking_check"
   ]
 }
