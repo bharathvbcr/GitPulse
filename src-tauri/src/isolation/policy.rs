@@ -250,6 +250,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 pub const DEFAULT_MEMORY_MIB: u64 = 4096;
 pub const DEFAULT_CPUS: u32 = 4;
 pub const DEFAULT_PIDS_LIMIT: u32 = 512;
@@ -339,6 +343,10 @@ pub struct IsolationPolicy {
     pub allow_devcontainer: bool,
     #[serde(default, alias = "allow_break_glass_devcontainer")]
     pub break_glass_devcontainer: bool,
+    /// Opt-in host-mediated Git signing broker for sandboxed/container lanes.
+    /// Defaults to `false` (fail-closed: no signing broker, no extra sandbox socket rules).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped_git_signing: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -392,6 +400,13 @@ pub struct IsolationSpawnSpec {
     pub egress_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// Opt-in flag enabling the per-lane host Git signing broker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped_git_signing: bool,
+    /// Validated per-lane signing broker endpoint (`unix:///...` or `tcp://127.0.0.1:<port>`)
+    /// populated by the host spawn path when `scoped_git_signing` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_broker_endpoint: Option<String>,
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
@@ -1340,6 +1355,8 @@ mod tests {
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
             degraded_reason: None,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1377,6 +1394,8 @@ mod tests {
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
             degraded_reason: None,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         }
     }
 

@@ -136,12 +136,18 @@ impl PlatformTrustAnchor {
         {
             macos_data_protection::read_item_32(&self.access_group, &self.service, account)
         }
-        #[cfg(not(target_os = "macos"))]
+        #[cfg(all(unix, not(target_os = "macos")))]
+        {
+            crate::headless_credentials::read_trust_anchor_32(account)
+                .map_err(TrustAnchorError::Unavailable)
+        }
+        #[cfg(not(unix))]
         {
             let _ = account;
-            Err(TrustAnchorError::Unavailable(
-                "OS Secret Service trust anchor is not provisioned on this platform".into(),
-            ))
+            Err(TrustAnchorError::Unavailable(format!(
+                "OS Secret Service trust anchor is not provisioned on this platform. {}",
+                crate::headless_credentials::TRUST_ANCHOR_REMEDIATION_HINT
+            )))
         }
     }
 }
@@ -149,6 +155,94 @@ impl PlatformTrustAnchor {
 impl TrustAnchorProvider for PlatformTrustAnchor {
     fn keychain_status(&self) -> KeychainStatus {
         probe_keychain_status(&self.access_group)
+    }
+
+    fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
+        let bytes = self.read_fixed_32(IDENTITY_PUB_ACCOUNT)?;
+        Ok(*bytes)
+    }
+
+    fn host_device_ed25519_seed(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(HOST_ED25519_SEED_ACCOUNT)
+    }
+
+    fn host_noise_static_x25519(&self) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        self.read_fixed_32(HOST_NOISE_X25519_ACCOUNT)
+    }
+}
+
+/// Ephemeral in-memory credential broker trust anchor provider for headless
+/// Unix VMs (Opus Board #15 & #31 compliant: zero disk persistence, `0600`
+/// Unix domain socket / inherited FD with `SO_PEERCRED` caller scoping).
+#[derive(Debug, Clone)]
+pub struct BrokerTrustAnchor {
+    access_group: String,
+    client: crate::cred_broker::BrokerClient,
+}
+
+impl BrokerTrustAnchor {
+    /// Creates a broker-backed trust anchor provider reading its endpoint from
+    /// `WAYLODE_CRED_BROKER_SOCKET` or `WAYLODE_CRED_BROKER_FD`.
+    pub fn new(access_group: impl Into<String>) -> Self {
+        Self {
+            access_group: access_group.into(),
+            client: crate::cred_broker::BrokerClient::from_env(),
+        }
+    }
+
+    /// Creates a broker-backed trust anchor provider targeting an explicit
+    /// Unix domain socket path.
+    pub fn for_socket(
+        access_group: impl Into<String>,
+        socket_path: std::path::PathBuf,
+        role_token: Option<String>,
+    ) -> Self {
+        Self {
+            access_group: access_group.into(),
+            client: crate::cred_broker::BrokerClient::for_socket(socket_path, role_token),
+        }
+    }
+
+    fn read_fixed_32(&self, account: &str) -> Result<Zeroizing<[u8; 32]>, TrustAnchorError> {
+        match self.keychain_status() {
+            KeychainStatus::Unlocked { .. } => {}
+            KeychainStatus::KeychainLocked { reason } => {
+                return Err(TrustAnchorError::KeychainLocked(reason));
+            }
+            KeychainStatus::Unavailable { reason } => {
+                return Err(TrustAnchorError::Unavailable(reason));
+            }
+        }
+        self.client
+            .fetch_trust_anchor_32(account)
+            .map_err(|reason| {
+                if reason.contains("invalid") || reason.contains("expected 32 bytes") {
+                    TrustAnchorError::InvalidKeyMaterial(reason)
+                } else {
+                    TrustAnchorError::Unavailable(reason)
+                }
+            })
+    }
+}
+
+impl TrustAnchorProvider for BrokerTrustAnchor {
+    fn keychain_status(&self) -> KeychainStatus {
+        if self.access_group.trim().is_empty() {
+            return KeychainStatus::Unavailable {
+                reason: "keychain_access_group is empty".into(),
+            };
+        }
+        match self.client.probe() {
+            crate::cred_broker::BrokerHealth::Ready => KeychainStatus::Unlocked {
+                access_group: self.access_group.clone(),
+            },
+            crate::cred_broker::BrokerHealth::Unavailable(reason) => {
+                KeychainStatus::Unavailable { reason }
+            }
+            crate::cred_broker::BrokerHealth::Unconfigured => KeychainStatus::Unavailable {
+                reason: "ephemeral credential broker is not configured".into(),
+            },
+        }
     }
 
     fn pinned_identity_key_ed25519(&self) -> Result<[u8; 32], TrustAnchorError> {
@@ -550,5 +644,70 @@ impl RevocationCache {
     ) -> Result<(), ProtocolError> {
         let policy = self.enforced_policy(now_secs)?;
         verify_device_certificate(cert, &self.identity_pub_ed25519, policy, now_secs)
+    }
+}
+
+#[cfg(all(test, unix, not(target_os = "macos")))]
+mod headless_trust_anchor_tests {
+    use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn platform_trust_anchor_verifies_ready_with_headless_fd_and_fails_closed_on_bad_file() {
+        let _guard = crate::test_support::env::env_serial();
+        crate::headless_credentials::reset_fd_secrets_for_test();
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV);
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_DIR_ENV);
+
+        let anchor = PlatformTrustAnchor::new("com.gitpulse.desktop.remote-trust");
+        // Unprovisioned must fail closed with remediation hint.
+        let err = anchor.verify_ready().unwrap_err();
+        assert!(
+            err.to_string().contains("WAYLODE_CREDENTIAL_FD"),
+            "expected remediation hint, got: {err}"
+        );
+
+        // Agent-writable 0600 or world-readable 0644 file must fail closed.
+        let dir = tempfile::TempDir::new().unwrap();
+        let file = dir.path().join("anchors.json");
+        std::fs::write(
+            &file,
+            format!(
+                r#"{{"{}":"{}","{}":"{}","{}":"{}"}}"#,
+                IDENTITY_PUB_ACCOUNT,
+                "11".repeat(32),
+                HOST_ED25519_SEED_ACCOUNT,
+                "22".repeat(32),
+                HOST_NOISE_X25519_ACCOUNT,
+                "33".repeat(32),
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o644)).unwrap();
+        std::env::set_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV, &file);
+        assert!(anchor.verify_ready().is_err());
+
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(anchor.verify_ready().is_err());
+        std::env::remove_var(crate::headless_credentials::TRUST_ANCHOR_FILE_ENV);
+
+        // Claimed FD with valid 32-byte anchors passes verify_ready and returns expected bytes.
+        crate::headless_credentials::seed_fd_secrets_for_test(&[
+            (IDENTITY_PUB_ACCOUNT, &"aa".repeat(32)),
+            (HOST_ED25519_SEED_ACCOUNT, &"bb".repeat(32)),
+            (HOST_NOISE_X25519_ACCOUNT, &"cc".repeat(32)),
+        ]);
+        assert!(matches!(
+            anchor.keychain_status(),
+            KeychainStatus::Unlocked { .. }
+        ));
+        anchor
+            .verify_ready()
+            .expect("headless FD trust anchors should pass verify_ready");
+        assert_eq!(anchor.pinned_identity_key_ed25519().unwrap(), [0xaa; 32]);
+        assert_eq!(*anchor.host_device_ed25519_seed().unwrap(), [0xbb; 32]);
+        assert_eq!(*anchor.host_noise_static_x25519().unwrap(), [0xcc; 32]);
+
+        crate::headless_credentials::reset_fd_secrets_for_test();
     }
 }

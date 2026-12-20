@@ -57,7 +57,6 @@ pub struct ToolPaths {
 /// `terminal_command::apply_permission_mode` refuses the expansion without
 /// one, so a frontend that forgot to ask cannot produce a bypassed session.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct AgentDefaults {
     /// Default permission mode per agent CLI, keyed by launcher name
     /// (`claude`, `codex`, `grok`, `agy`).
@@ -130,6 +129,9 @@ pub struct AgentDefaults {
     /// at runtime. Absent means the launcher's `models` entry, unchanged.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub commit_models: std::collections::BTreeMap<String, ModelChoice>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One launcher's model settings. Every field is optional and absent means
@@ -137,7 +139,6 @@ pub struct AgentDefaults {
 /// `terminal_command::model_fields`, and a field it does not take is refused
 /// at save rather than silently left out of the launch.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ModelChoice {
     /// The model: an alias (`opus`, `opusplan`, `sonnet[1m]`), a full id, or
     /// for Antigravity a slug from `agy models`.
@@ -153,6 +154,9 @@ pub struct ModelChoice {
     /// The model Claude Code's server-side advisor tool consults.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor: Option<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl ModelChoice {
@@ -350,6 +354,9 @@ impl LaunchPurpose {
 pub struct StoredAgentPermissions {
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub permission: std::collections::BTreeMap<String, String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 /// `agent_launch` on disk: the agent settings added after v1.3.5.
@@ -504,7 +511,6 @@ pub struct OnboardingState {
 /// single implementation of that rule, and a contract test drives the store to
 /// prove the two still agree.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct SessionAlertSettings {
     /// Whether a terminal session may raise an OS notification at all.
     pub enabled: bool,
@@ -524,6 +530,9 @@ pub struct SessionAlertSettings {
     pub hook_bridge: bool,
     pub quiet_start: Option<u16>,
     pub quiet_end: Option<u16>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for SessionAlertSettings {
@@ -536,6 +545,7 @@ impl Default for SessionAlertSettings {
             hook_bridge: true,
             quiet_start: None,
             quiet_end: None,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -591,6 +601,20 @@ impl SessionAlertSettings {
         field(object, "hook_bridge", &mut settings.hook_bridge);
         field(object, "quiet_start", &mut settings.quiet_start);
         field(object, "quiet_end", &mut settings.quiet_end);
+        for (key, value) in object {
+            if !matches!(
+                key.as_str(),
+                "enabled"
+                    | "sound"
+                    | "shell_bell"
+                    | "configure_agents"
+                    | "hook_bridge"
+                    | "quiet_start"
+                    | "quiet_end"
+            ) {
+                settings.extra.insert(key.clone(), value.clone());
+            }
+        }
         if settings.validate().is_err() {
             log::warn!(
                 target: "tool_config",
@@ -611,20 +635,25 @@ where
     Ok(SessionAlertSettings::from_stored(raw))
 }
 
-/// GitPulse's two Lappi switches (`docs/caller-contract.md` in Lappi-decision).
+/// GitPulse's Lappi switches (`docs/caller-contract.md` in Lappi-decision).
 ///
-/// Both default to off and are independent: recording is not asking, and
-/// nothing recorded is ever sent anywhere. `LAPPI_COLLECT=0` in the
+/// All switches default to off and are independent: recording is not asking,
+/// and nothing recorded is ever sent anywhere. `LAPPI_COLLECT=0` in the
 /// environment forces recording off whatever this says (`crate::lappi`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct LappiSettings {
     /// "Ask Lappi on ambiguous commit types".
     #[serde(default)]
     pub ask_on_ambiguous_commit_type: bool,
+    /// "Ask Lappi on PR triage".
+    #[serde(default)]
+    pub ask_on_pr_triage: bool,
     /// "Record Lappi caller data (local only)".
     #[serde(default)]
     pub record_caller_data: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl LappiSettings {
@@ -644,6 +673,42 @@ where
             "ignoring unreadable lappi block, both Lappi switches stay off: {error}"
         );
         LappiSettings::default()
+    }))
+}
+
+/// Opt-in commit message provenance trailer settings.
+///
+/// Off by default so generated commit messages stay trailer-free unless the
+/// user explicitly enables `Assisted-by:` trailers.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CommitTrailerSettings {
+    /// When true, append a verified `Assisted-by:` trailer to generated commit
+    /// messages while continuing to strip unverified `Co-Authored-By:` and
+    /// `Signed-Off-By:` lines.
+    #[serde(default)]
+    pub assisted_by: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+impl CommitTrailerSettings {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn lenient_commit_trailers<'de, D>(deserializer: D) -> Result<CommitTrailerSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable commit_trailers block, Assisted-by trailers stay off: {error}"
+        );
+        CommitTrailerSettings::default()
     }))
 }
 
@@ -718,6 +783,22 @@ where
 
 fn is_default_shared_checkout_guard(mode: &SharedCheckoutGuardMode) -> bool {
     *mode == SharedCheckoutGuardMode::default()
+}
+
+fn lenient_cross_worktree_claim_guard<'de, D>(
+    deserializer: D,
+) -> Result<SharedCheckoutGuardMode, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(serde_json::from_value(raw).unwrap_or_else(|error| {
+        log::warn!(
+            target: "tool_config",
+            "ignoring unreadable cross_worktree_claim_guard, keeping ask: {error}"
+        );
+        SharedCheckoutGuardMode::default()
+    }))
 }
 
 /// Reads `host_load_profile`; a value this build does not know (a newer tier,
@@ -1021,9 +1102,24 @@ where
     leases.to_stored().serialize(serializer)
 }
 
+/// Upper bound for telemetry-derived `HostLoadSessions::refuse_at` ceilings.
+/// Aligned with the 128-branch subsystem caps (`MAX_ACTIVE_LANES`,
+/// `MAX_CAMPAIGN_CONCURRENCY`, `MAX_COLLISION_SCANS`, `MAX_SNAPSHOT_WORKTREES`,
+/// `MAX_MERGE_WORKTREES`, `MAX_DIRTY_SCANS`) so even very large workstations
+/// keep a finite fork-bomb guardrail unless a user explicitly overrides it.
+pub const MAX_DYNAMIC_SESSION_REFUSE_AT: u32 = 128;
+
+/// Minimum telemetry-derived `HostLoadSessions::refuse_at` on very small hosts.
+const MIN_DYNAMIC_SESSION_REFUSE_AT: u32 = 8;
+
 /// How many live agent sessions the launch gate tolerates (stored at the top
 /// level as `host_load_sessions`, only where it differs from the default). A
 /// session count is a load signal of its own, read from the process scan.
+///
+/// Security / stability note: the default `refuse_at` of 128 unblocks 50- and
+/// 100-branch agent fleets out of the box, which increases OOM risk on 8 GiB to
+/// 16 GiB laptops when memory pressure sensors lag or are disabled. Operators on
+/// constrained hosts should lower `host_load_sessions` in `tools.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HostLoadSessions {
     /// A launch is admitted with a warning from this many live sessions.
@@ -1038,9 +1134,9 @@ pub struct HostLoadSessions {
 impl Default for HostLoadSessions {
     fn default() -> Self {
         Self {
-            warn_at: 36,
-            refuse_at: 48,
-            elevated_refuse_above: 24,
+            warn_at: 96,
+            refuse_at: 128,
+            elevated_refuse_above: 48,
         }
     }
 }
@@ -1048,6 +1144,87 @@ impl Default for HostLoadSessions {
 impl HostLoadSessions {
     pub fn is_default(&self) -> bool {
         *self == Self::default()
+    }
+
+    /// Conservative static fallback (`36 / 48 / 24`) used when physical memory
+    /// or `tools.json` is unreadable so the launch gate fails closed instead of
+    /// assuming workstation-class headroom on an unknown host.
+    pub const fn conservative_fallback() -> Self {
+        Self {
+            warn_at: 36,
+            refuse_at: 48,
+            elevated_refuse_above: 24,
+        }
+    }
+
+    /// Derives session ceilings from installed physical memory and logical core
+    /// count. Pure: takes raw hardware readings so callers and tests can evaluate
+    /// any host shape without touching OS sysctls.
+    ///
+    /// Fails closed when physical memory is unreadable (`None` or `0`) by
+    /// returning [`Self::conservative_fallback`] (`36 / 48 / 24`).
+    /// When memory is readable, scales from conservative laptop tiers (8 GiB ->
+    /// `12 / 16 / 8`, 16 GiB -> `24 / 32 / 16`) through mid workstations (32 GiB
+    /// -> `48 / 64 / 32`) up to `96 / 128 / 64` on 64 GiB+ hosts with sufficient
+    /// logical cores (`cores * 8`), clamped to [`MAX_DYNAMIC_SESSION_REFUSE_AT`].
+    pub fn from_host_telemetry(memory_bytes: Option<u64>, logical_cores: Option<u16>) -> Self {
+        const GIB: u64 = 1 << 30;
+        let Some(bytes) = memory_bytes.filter(|b| *b > 0) else {
+            return Self::conservative_fallback();
+        };
+        let gib = bytes / GIB;
+        let mem_cap = gib.saturating_mul(2).clamp(
+            u64::from(MIN_DYNAMIC_SESSION_REFUSE_AT),
+            u64::from(MAX_DYNAMIC_SESSION_REFUSE_AT),
+        ) as u32;
+        let core_cap = logical_cores
+            .filter(|c| *c > 0)
+            .map(|c| {
+                u32::from(c)
+                    .saturating_mul(8)
+                    .clamp(MIN_DYNAMIC_SESSION_REFUSE_AT, MAX_DYNAMIC_SESSION_REFUSE_AT)
+            })
+            .unwrap_or(mem_cap);
+        Self::from_refuse_at(mem_cap.min(core_cap))
+    }
+
+    /// Derives session ceilings from a [`crate::sysload::ResourceProfile`].
+    ///
+    /// Honours explicit `Compact` / `Standard` profile overrides with their
+    /// conservative tier ceilings, fails closed to [`Self::conservative_fallback`]
+    /// when physical memory is unreadable, and otherwise scales from the host's
+    /// physical memory and logical cores.
+    pub fn for_profile(profile: &crate::sysload::ResourceProfile) -> Self {
+        use crate::sysload::{ProfileBasis, ProfileTier};
+        match (profile.basis, profile.tier) {
+            (ProfileBasis::Override, ProfileTier::Compact) => Self::from_refuse_at(16),
+            (ProfileBasis::Override, ProfileTier::Standard) => Self::from_refuse_at(32),
+            (ProfileBasis::MemoryUnreadable, _) => Self::conservative_fallback(),
+            (ProfileBasis::Memory, _) | (ProfileBasis::Override, ProfileTier::Roomy) => {
+                Self::from_host_telemetry(profile.memory_bytes, profile.logical_cores)
+            }
+        }
+    }
+
+    const fn from_refuse_at(refuse_at: u32) -> Self {
+        let refuse_at = if refuse_at < MIN_DYNAMIC_SESSION_REFUSE_AT {
+            MIN_DYNAMIC_SESSION_REFUSE_AT
+        } else if refuse_at > MAX_DYNAMIC_SESSION_REFUSE_AT {
+            MAX_DYNAMIC_SESSION_REFUSE_AT
+        } else {
+            refuse_at
+        };
+        let warn_at = (refuse_at * 3) / 4;
+        let elevated_refuse_above = refuse_at / 2;
+        Self {
+            warn_at: if warn_at == 0 { 1 } else { warn_at },
+            refuse_at,
+            elevated_refuse_above: if elevated_refuse_above == 0 {
+                1
+            } else {
+                elevated_refuse_above
+            },
+        }
     }
 
     /// Reads the stored object leniently: a missing or unusable field keeps
@@ -1083,6 +1260,197 @@ where
 {
     let raw = serde_json::Value::deserialize(deserializer)?;
     Ok(HostLoadSessions::from_stored(raw))
+}
+
+/// Minimum allowed value for any configurable fleet limit.
+pub const FLEET_LIMIT_MIN: usize = 1;
+/// Upper bound for worktree, lane, and concurrency fleet limits.
+pub const FLEET_WORKTREE_CAP_MAX: usize = 512;
+/// Upper bound for pairwise ODB merge-tree fleet limits.
+pub const FLEET_PAIR_CAP_MAX: usize = 4096;
+
+/// Configurable static ceilings for multi-branch fleet scanning, lane
+/// registration, campaign concurrency, and pairwise ODB merge checks (stored
+/// at the top level as `fleet_limits`, only where fields differ from default).
+///
+/// Values are parsed leniently and clamped to safe bounds so hand-edited
+/// `tools.json` files can tune caps for smaller laptops or larger workstations
+/// without recompiling or disabling bounded execution.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FleetLimits {
+    /// Maximum active lanes registered in `agent_bus` (`claims.json`).
+    pub max_active_lanes: usize,
+    /// Maximum concurrent nodes allowed in a Campaign DAG.
+    pub max_campaign_concurrency: usize,
+    /// Maximum sibling worktrees porcelain-scanned for collision detection.
+    pub max_collision_scans: usize,
+    /// Maximum worktrees included in an insights snapshot.
+    pub max_snapshot_worktrees: usize,
+    /// Maximum worktrees considered by committed merge-conflict scans.
+    pub max_merge_worktrees: usize,
+    /// Maximum worktrees dirty-scanned during worktree listing.
+    pub max_dirty_scans: usize,
+    /// Maximum pairwise ODB merge-tree checks run by `waylode_worktree_radar`.
+    pub max_odb_radar_pairs: usize,
+    /// Maximum pairwise ODB merge-tree checks run by `waylode_merge_conflicts`.
+    pub max_merge_pairs: usize,
+}
+
+impl Default for FleetLimits {
+    fn default() -> Self {
+        Self {
+            max_active_lanes: crate::engine::agent_bus::MAX_ACTIVE_LANES,
+            max_campaign_concurrency: crate::campaigns::dag::MAX_CAMPAIGN_CONCURRENCY,
+            max_collision_scans: crate::insights::MAX_COLLISION_SCANS,
+            max_snapshot_worktrees: crate::insights::MAX_SNAPSHOT_WORKTREES,
+            max_merge_worktrees: crate::insights::merge_conflicts::MAX_MERGE_WORKTREES,
+            max_dirty_scans: crate::engine::worktree::MAX_DIRTY_SCANS,
+            max_odb_radar_pairs: crate::engine::agent_bus::MAX_ODB_RADAR_PAIRS,
+            max_merge_pairs: crate::insights::merge_conflicts::MAX_MERGE_PAIRS,
+        }
+    }
+}
+
+impl FleetLimits {
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Reads the stored object leniently: missing or non-integer fields keep
+    /// their defaults, and integer values outside `[FLEET_LIMIT_MIN, max]` are
+    /// clamped to safe bounds with a warning.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut limits = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(target: "tool_config", "ignoring a fleet_limits that is not an object");
+            }
+            return limits;
+        };
+        let read_bounded = |name: &str, max: usize, into: &mut usize| match object.get(name) {
+            None => {}
+            Some(value) => match value.as_u64() {
+                Some(v) => {
+                    let clamped = usize::try_from(v)
+                        .unwrap_or(max)
+                        .clamp(FLEET_LIMIT_MIN, max);
+                    if u64::try_from(clamped).ok() != Some(v) {
+                        log::warn!(
+                            target: "tool_config",
+                            "clamping fleet_limits.{name} from {v} to {clamped} (bounds {FLEET_LIMIT_MIN}..={max})"
+                        );
+                    }
+                    *into = clamped;
+                }
+                None => log::warn!(
+                    target: "tool_config",
+                    "ignoring unusable fleet_limits.{name}, keeping its default"
+                ),
+            },
+        };
+        read_bounded(
+            "max_active_lanes",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_active_lanes,
+        );
+        read_bounded(
+            "max_campaign_concurrency",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_campaign_concurrency,
+        );
+        read_bounded(
+            "max_collision_scans",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_collision_scans,
+        );
+        read_bounded(
+            "max_snapshot_worktrees",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_snapshot_worktrees,
+        );
+        read_bounded(
+            "max_merge_worktrees",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_merge_worktrees,
+        );
+        read_bounded(
+            "max_dirty_scans",
+            FLEET_WORKTREE_CAP_MAX,
+            &mut limits.max_dirty_scans,
+        );
+        read_bounded(
+            "max_odb_radar_pairs",
+            FLEET_PAIR_CAP_MAX,
+            &mut limits.max_odb_radar_pairs,
+        );
+        read_bounded(
+            "max_merge_pairs",
+            FLEET_PAIR_CAP_MAX,
+            &mut limits.max_merge_pairs,
+        );
+        limits
+    }
+
+    /// Serializes only fields that differ from their default.
+    pub fn to_stored(&self) -> serde_json::Value {
+        let default = Self::default();
+        let mut object = serde_json::Map::new();
+        if self.max_active_lanes != default.max_active_lanes {
+            object.insert("max_active_lanes".into(), self.max_active_lanes.into());
+        }
+        if self.max_campaign_concurrency != default.max_campaign_concurrency {
+            object.insert(
+                "max_campaign_concurrency".into(),
+                self.max_campaign_concurrency.into(),
+            );
+        }
+        if self.max_collision_scans != default.max_collision_scans {
+            object.insert(
+                "max_collision_scans".into(),
+                self.max_collision_scans.into(),
+            );
+        }
+        if self.max_snapshot_worktrees != default.max_snapshot_worktrees {
+            object.insert(
+                "max_snapshot_worktrees".into(),
+                self.max_snapshot_worktrees.into(),
+            );
+        }
+        if self.max_merge_worktrees != default.max_merge_worktrees {
+            object.insert(
+                "max_merge_worktrees".into(),
+                self.max_merge_worktrees.into(),
+            );
+        }
+        if self.max_dirty_scans != default.max_dirty_scans {
+            object.insert("max_dirty_scans".into(), self.max_dirty_scans.into());
+        }
+        if self.max_odb_radar_pairs != default.max_odb_radar_pairs {
+            object.insert(
+                "max_odb_radar_pairs".into(),
+                self.max_odb_radar_pairs.into(),
+            );
+        }
+        if self.max_merge_pairs != default.max_merge_pairs {
+            object.insert("max_merge_pairs".into(), self.max_merge_pairs.into());
+        }
+        serde_json::Value::Object(object)
+    }
+}
+
+fn lenient_fleet_limits<'de, D>(deserializer: D) -> Result<FleetLimits, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(FleetLimits::from_stored(raw))
+}
+
+fn write_fleet_limits<S>(limits: &FleetLimits, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    limits.to_stored().serialize(serializer)
 }
 
 /// How an idle session is recognised and what is done about it. Stored as its
@@ -1216,7 +1584,6 @@ where
 /// the next tick. Off still publishes — a heartbeat with no readings — so
 /// "switched off" never reads as "no sampler".
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-#[serde(deny_unknown_fields)]
 pub struct HostLoadSettings {
     /// What the governor decides on besides pressure: swap, load, disk and
     /// the rest (`sysload::thresholds`). Carried over IPC with the switches
@@ -1265,6 +1632,9 @@ pub struct HostLoadSettings {
     /// `host_load_supervisor_terminate`, like `supervisor`.
     #[serde(default)]
     pub supervisor_terminate: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 fn is_default_hook_mode(mode: &HostLoadHookMode) -> bool {
@@ -1287,6 +1657,7 @@ impl Default for HostLoadSettings {
             idle: HostLoadIdle::default(),
             supervisor: SupervisorMode::default(),
             supervisor_terminate: false,
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1309,20 +1680,23 @@ impl HostLoadSettings {
     /// Whether the two switches are at their defaults: what decides whether
     /// the `host_load` block is written. The thresholds are stored apart.
     pub fn switches_default(&self) -> bool {
-        self.enabled && self.govern_launches
+        self.enabled && self.govern_launches && self.extra.is_empty()
     }
 }
 
-/// Writes only the two switches into the `host_load` block.
+/// Writes the two switches plus any preserved unknown keys into the `host_load` block.
 fn write_host_load<S>(settings: &HostLoadSettings, serializer: S) -> Result<S::Ok, S::Error>
 where
     S: serde::Serializer,
 {
-    use serde::ser::SerializeStruct;
-    let mut block = serializer.serialize_struct("HostLoadSettings", 2)?;
-    block.serialize_field("enabled", &settings.enabled)?;
-    block.serialize_field("govern_launches", &settings.govern_launches)?;
-    block.end()
+    use serde::ser::SerializeMap;
+    let mut map = serializer.serialize_map(Some(2 + settings.extra.len()))?;
+    map.serialize_entry("enabled", &settings.enabled)?;
+    map.serialize_entry("govern_launches", &settings.govern_launches)?;
+    for (k, v) in &settings.extra {
+        map.serialize_entry(k, v)?;
+    }
+    map.end()
 }
 
 /// Reads `host_load_thresholds` one input at a time
@@ -1390,10 +1764,12 @@ where
 /// off, and says so in the log. No UI sets it yet; write the key by hand:
 /// `{ "turn_checkpoints": { "enabled": true } }`.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct TurnCheckpointSettings {
     #[serde(default)]
     pub enabled: bool,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl TurnCheckpointSettings {
@@ -1426,12 +1802,14 @@ where
 /// [`review_gate_enabled`] an error, and the gate refuses an attempt merge it
 /// cannot place rather than waving it through on a setting it could not read.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ReviewGateSettings {
     #[serde(default)]
     pub default_on: bool,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, bool>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
     /// Set when the stored block could not be read. The block is kept as it
     /// was (`raw`) and written back unchanged, so saving an unrelated setting
     /// cannot replace a setting nobody could read with "off".
@@ -1632,15 +2010,17 @@ pub struct FeaturesView {
 /// on, and a block this cannot read is read as off: posting is the side that
 /// writes to someone else's service, so an unreadable setting never enables it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct VerifyStatusSettings {
     #[serde(default)]
     pub repositories: std::collections::BTreeSet<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl VerifyStatusSettings {
     pub fn is_default(&self) -> bool {
-        self.repositories.is_empty()
+        self.repositories.is_empty() && self.extra.is_empty()
     }
 }
 
@@ -1702,7 +2082,6 @@ fn steward_default_retention_days() -> u32 {
 /// repository share one policy. `None` on any field inherits the host-wide
 /// setting in [`ManviStewardSettings`].
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct RepoStewardOverride {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enabled: Option<bool>,
@@ -1712,6 +2091,9 @@ pub struct RepoStewardOverride {
     pub slow_critical: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub clean_critical: Option<bool>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl RepoStewardOverride {
@@ -1720,6 +2102,7 @@ impl RepoStewardOverride {
             && self.message_agents.is_none()
             && self.slow_critical.is_none()
             && self.clean_critical.is_none()
+            && self.extra.is_empty()
     }
 }
 
@@ -1746,7 +2129,6 @@ pub struct EffectiveStewardPolicy {
 /// invocations when pressure is critical, and reclaims producer-verified
 /// leftover build caches when storage is critically low.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct ManviStewardSettings {
     #[serde(default = "steward_default_true")]
     pub enabled: bool,
@@ -1762,6 +2144,9 @@ pub struct ManviStewardSettings {
     pub clean_retention_days: u32,
     #[serde(default)]
     pub repositories: std::collections::BTreeMap<String, RepoStewardOverride>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Default for ManviStewardSettings {
@@ -1774,6 +2159,7 @@ impl Default for ManviStewardSettings {
             clean_critical: false,
             clean_retention_days: STEWARD_DEFAULT_RETENTION_DAYS,
             repositories: std::collections::BTreeMap::new(),
+            extra: serde_json::Map::new(),
         }
     }
 }
@@ -1909,6 +2295,14 @@ impl ManviStewardSettings {
                         field(entry_obj, "message_agents", &mut over.message_agents);
                         field(entry_obj, "slow_critical", &mut over.slow_critical);
                         field(entry_obj, "clean_critical", &mut over.clean_critical);
+                        for (k, v) in entry_obj {
+                            if !matches!(
+                                k.as_str(),
+                                "enabled" | "message_agents" | "slow_critical" | "clean_critical"
+                            ) {
+                                over.extra.insert(k.clone(), v.clone());
+                            }
+                        }
                         settings.repositories.insert(repo_key.clone(), over);
                     }
                 }
@@ -1917,6 +2311,20 @@ impl ManviStewardSettings {
                     "ignoring non-object manvi_steward.repositories"
                 ),
                 None => {}
+            }
+        }
+        for (k, v) in object {
+            if !matches!(
+                k.as_str(),
+                "enabled"
+                    | "interval_secs"
+                    | "message_agents"
+                    | "slow_critical"
+                    | "clean_critical"
+                    | "clean_retention_days"
+                    | "repositories"
+            ) {
+                settings.extra.insert(k.clone(), v.clone());
             }
         }
         settings.sanitized()
@@ -1986,6 +2394,13 @@ pub struct ToolConfig {
         skip_serializing_if = "LappiSettings::is_default"
     )]
     pub lappi: LappiSettings,
+    /// Opt-in commit message provenance trailers (`Assisted-by:`). Off by default.
+    #[serde(
+        default,
+        deserialize_with = "lenient_commit_trailers",
+        skip_serializing_if = "CommitTrailerSettings::is_default"
+    )]
+    pub commit_trailers: CommitTrailerSettings,
     /// Whether an agent attempt's merge needs a recorded review.
     #[serde(
         default,
@@ -2086,6 +2501,14 @@ pub struct ToolConfig {
         skip_serializing_if = "HostLoadSessions::is_default"
     )]
     pub host_load_sessions: HostLoadSessions,
+    /// Configurable static ceilings for multi-branch fleet scans, lanes, and ODB pair budgets.
+    #[serde(
+        default,
+        deserialize_with = "lenient_fleet_limits",
+        serialize_with = "write_fleet_limits",
+        skip_serializing_if = "FleetLimits::is_default"
+    )]
+    pub fleet_limits: FleetLimits,
     /// What the pressure-relief supervisor does (`off`, `advise`, `act`). A
     /// sibling key of the host-load block, not a field in it: that block is
     /// mirrored field for field by the frontend.
@@ -2126,6 +2549,16 @@ pub struct ToolConfig {
         skip_serializing_if = "is_default_shared_checkout_guard"
     )]
     pub shared_checkout_guard: SharedCheckoutGuardMode,
+    /// What `collision-guard` does when another live session holds a fresh
+    /// (< 5 min) claim on the same path in a different worktree (`off`, `ask`,
+    /// `enforce`; default `ask`). Stored as its own top-level key so older
+    /// builds keep it in `unknown`.
+    #[serde(
+        default,
+        deserialize_with = "lenient_cross_worktree_claim_guard",
+        skip_serializing_if = "is_default_shared_checkout_guard"
+    )]
+    pub cross_worktree_claim_guard: SharedCheckoutGuardMode,
     #[serde(default)]
     pub desktop_chrome: DesktopChromeSettings,
     #[serde(default)]
@@ -2225,6 +2658,7 @@ impl Default for ToolConfig {
             agent_defaults: StoredAgentPermissions::default(),
             agent_launch: StoredAgentLaunch::default(),
             lappi: LappiSettings::default(),
+            commit_trailers: CommitTrailerSettings::default(),
             review_gate: ReviewGateSettings::default(),
             features: FeatureSettings::default(),
             verify_status: VerifyStatusSettings::default(),
@@ -2237,11 +2671,13 @@ impl Default for ToolConfig {
             host_load_leases: HostLoadLeases::default(),
             host_load_idle: HostLoadIdle::default(),
             host_load_sessions: HostLoadSessions::default(),
+            fleet_limits: FleetLimits::default(),
             host_load_supervisor: SupervisorMode::default(),
             host_load_supervisor_terminate: false,
             manvi_steward: ManviStewardSettings::default(),
             idle_memory_mode: IdleMemoryMode::default(),
             shared_checkout_guard: SharedCheckoutGuardMode::default(),
+            cross_worktree_claim_guard: SharedCheckoutGuardMode::default(),
             desktop_chrome: DesktopChromeSettings::default(),
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
@@ -2339,42 +2775,15 @@ impl Drop for FileLock {
     }
 }
 
-fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
-    #[cfg(target_os = "macos")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("HOME")).map(|home| {
-            home.join("Library")
-                .join("Application Support")
-                .join(app_name)
-        })
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let _ = linux_name;
-        crate::env_compat::absolute_base(std::env::var_os("APPDATA"))
-            .map(|base| base.join(app_name))
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-    {
-        let _ = app_name;
-        crate::env_compat::xdg_base(
-            std::env::var_os("XDG_CONFIG_HOME"),
-            std::env::var_os("HOME"),
-            ".config",
-        )
-        .map(|base| base.join(linux_name))
-    }
-}
-
 /// Where the platform keeps application support / config for Waylode.
+/// Delegates to [`crate::path_layout::config_dir`].
 pub fn default_config_dir() -> Option<PathBuf> {
-    platform_config_dir("Waylode", "waylode")
+    crate::path_layout::config_dir()
 }
 
 /// Where GitPulse kept its application support / config before the Waylode rename.
 pub fn legacy_config_dir() -> Option<PathBuf> {
-    platform_config_dir("GitPulse", "gitpulse")
+    crate::path_layout::platform_config_dir("GitPulse", "gitpulse")
 }
 
 /// Where the platform keeps Waylode state that can be rebuilt at any time:
@@ -3168,14 +3577,15 @@ pub fn migrate_profile_dir(
     config_identifier: Option<&str>,
     on_blocked: impl FnMut(&str) -> bool,
 ) -> Result<(), String> {
-    if crate::env_compat::var_os_compat(TOOL_CONFIG_ENV, LEGACY_TOOL_CONFIG_ENV).is_some() {
+    if crate::path_layout::any_override_active() {
         return Ok(());
     }
     let own = current_bundle_identifier(config_identifier);
     if own.as_deref() != Some(crate::desktop::identity_migration::SHIPPED_IDENTIFIER) {
         return Ok(());
     }
-    let (Some(legacy), Some(target)) = (legacy_config_dir(), default_config_dir()) else {
+    let (Some(legacy), Some(target)) = (legacy_config_dir(), crate::path_layout::config_dir())
+    else {
         return Ok(());
     };
     resolve_profile_migration_with(
@@ -3210,7 +3620,7 @@ pub fn config_path() -> Result<PathBuf, String> {
     if let Some(result) = explicit_config_path(LEGACY_TOOL_CONFIG_ENV) {
         return result;
     }
-    let dir = default_config_dir().ok_or_else(|| {
+    let dir = crate::path_layout::config_dir().ok_or_else(|| {
         "cannot resolve platform config directory (HOME / APPDATA / XDG_CONFIG_HOME unset)"
             .to_string()
     })?;
@@ -3339,6 +3749,14 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_ledger_events", &[Insights]),
     ("waylode_campaign_audit", &[Insights]),
     ("waylode_landed", &[Insights]),
+    ("waylode_pr_list", &[Insights]),
+    ("waylode_pr_view", &[Insights]),
+    ("waylode_pr_checks", &[Insights]),
+    ("waylode_pr_preflight", &[Insights]),
+    ("waylode_pr_order", &[Insights]),
+    ("waylode_pr_create", &[Worktrees]),
+    ("waylode_pr_review", &[Worktrees]),
+    ("waylode_pr_merge", &[Worktrees]),
     ("waylode_awake_session", &[Awake]),
 ];
 
@@ -3871,6 +4289,7 @@ pub fn agent_defaults() -> AgentDefaults {
         allow_agent_shell_reads: cfg.agent_launch.allow_agent_shell_reads,
         models: cfg.agent_launch.models,
         commit_models: cfg.agent_launch.commit_models,
+        extra: cfg.agent_defaults.extra,
     };
     retain_valid_models("models", &mut defaults.models);
     retain_valid_models("commit_models", &mut defaults.commit_models);
@@ -3931,8 +4350,14 @@ pub fn set_agent_defaults(next: AgentDefaults) -> Result<(), String> {
         None => None,
     };
     update(|cfg| {
+        let preserved_extra = if next.extra.is_empty() {
+            std::mem::take(&mut cfg.agent_defaults.extra)
+        } else {
+            next.extra
+        };
         cfg.agent_defaults = StoredAgentPermissions {
             permission: next.permission,
+            extra: preserved_extra,
         };
         cfg.agent_launch = StoredAgentLaunch {
             max_live_runs: next.max_live_runs,
@@ -3970,6 +4395,12 @@ pub fn set_session_alerts(next: SessionAlertSettings) -> Result<(), String> {
 /// turns it on. The read error is surfaced through [`view`].
 pub fn lappi_settings() -> LappiSettings {
     load().map(|cfg| cfg.lappi).unwrap_or_default()
+}
+
+/// The stored commit trailer settings, defaulting to off on any read error so
+/// an unreadable config never turns opt-in trailers on.
+pub fn commit_trailer_settings() -> CommitTrailerSettings {
+    load().map(|cfg| cfg.commit_trailers).unwrap_or_default()
 }
 
 /// Whether the agent-output review gate applies to the repository whose
@@ -4164,6 +4595,29 @@ pub fn set_shared_checkout_guard(mode: SharedCheckoutGuardMode) -> Result<(), St
     })
 }
 
+/// What `collision-guard` does when another live session holds a fresh
+/// (< 5 min) claim on the same path in a different worktree (`ask` by default).
+pub fn cross_worktree_claim_guard() -> SharedCheckoutGuardMode {
+    load()
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// [`cross_worktree_claim_guard`] read from `tools.json` in `dir`.
+pub fn cross_worktree_claim_guard_in(dir: &Path) -> SharedCheckoutGuardMode {
+    read_disk(&dir.join("tools.json"))
+        .map(|cfg| cfg.cross_worktree_claim_guard)
+        .unwrap_or_default()
+}
+
+/// Persists `cross_worktree_claim_guard` (`off`, `ask`, or `enforce`) to `tools.json`.
+pub fn set_cross_worktree_claim_guard(mode: SharedCheckoutGuardMode) -> Result<(), String> {
+    update(|cfg| {
+        cfg.cross_worktree_claim_guard = mode;
+        Ok(())
+    })
+}
+
 /// How builds are leased, or the defaults (on, 4 slots).
 ///
 /// An unreadable file is the defaults, which lease: a broken config must not
@@ -4178,11 +4632,39 @@ pub fn host_load_idle() -> HostLoadIdle {
     load().map(|cfg| cfg.host_load_idle).unwrap_or_default()
 }
 
-/// The launch gate's session thresholds, or the defaults. An unreadable file is
-/// the defaults: the gate refuses only at 48 sessions, and a broken config
-/// must not be what quietly turns it off.
+/// The launch gate's session thresholds: explicit user override when stored in
+/// `tools.json`, otherwise derived from installed physical memory and logical
+/// cores via [`HostLoadSessions::for_profile`]. An unreadable config file
+/// falls back to [`HostLoadSessions::conservative_fallback`] (`36 / 48 / 24`)
+/// so a broken config can never quietly disable the launch gate.
 pub fn host_load_sessions() -> HostLoadSessions {
-    load().map(|cfg| cfg.host_load_sessions).unwrap_or_default()
+    match load() {
+        Ok(cfg) => resolve_host_load_sessions(
+            &cfg.host_load_sessions,
+            &crate::sysload::current_profile(cfg.host_load_profile),
+        ),
+        Err(_) => HostLoadSessions::conservative_fallback(),
+    }
+}
+
+/// Resolves the active session thresholds from the stored `host_load_sessions`
+/// override (if any) and the host's [`crate::sysload::ResourceProfile`]. Pure.
+pub fn resolve_host_load_sessions(
+    configured: &HostLoadSessions,
+    profile: &crate::sysload::ResourceProfile,
+) -> HostLoadSessions {
+    if configured.is_default() {
+        HostLoadSessions::for_profile(profile)
+    } else {
+        configured.clone()
+    }
+}
+
+/// The static fleet caps for lanes, scans, campaign concurrency, and pairwise
+/// ODB merge checks, or their defaults (128). An unreadable file falls back to
+/// the defaults so a broken config never removes bounded execution.
+pub fn fleet_limits() -> FleetLimits {
+    load().map(|cfg| cfg.fleet_limits).unwrap_or_default()
 }
 
 /// What the pressure-relief supervisor does, or the default (act).
@@ -4262,6 +4744,14 @@ pub fn set_host_load_settings(next: HostLoadSettings) -> Result<(), String> {
 pub fn set_lappi_settings(next: LappiSettings) -> Result<(), String> {
     update(|cfg| {
         cfg.lappi = next;
+        Ok(())
+    })
+}
+
+/// Persists opt-in commit trailer settings to `tools.json`.
+pub fn set_commit_trailer_settings(next: CommitTrailerSettings) -> Result<(), String> {
+    update(|cfg| {
+        cfg.commit_trailers = next;
         Ok(())
     })
 }
@@ -4440,7 +4930,6 @@ pub enum CustomLauncherMode {
 /// Allows power users to register OpenCode, Gemini CLI, Goose, Cursor Agent,
 /// or custom harnesses without recompiling Waylode.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct CustomLauncherProfile {
     pub id: String,
     pub label: String,
@@ -4453,6 +4942,9 @@ pub struct CustomLauncherProfile {
     pub mode: CustomLauncherMode,
     #[serde(default, alias = "readyPattern")]
     pub ready_pattern: Option<String>,
+    /// Unknown keys from newer builds, preserved across round-trips.
+    #[serde(flatten, default)]
+    pub extra: serde_json::Map<String, serde_json::Value>,
 }
 
 const RESERVED_LAUNCHER_IDS: &[&str] = &["claude", "manvi", "codex", "grok", "agy", "shell"];
@@ -4627,6 +5119,7 @@ impl CustomLauncherProfile {
             env,
             mode: self.mode,
             ready_pattern,
+            extra: self.extra.clone(),
         })
     }
 }
@@ -4862,7 +5355,9 @@ mod tests {
             assert!(set_review_gate(None, Some(false)).is_err());
             set_lappi_settings(LappiSettings {
                 ask_on_ambiguous_commit_type: true,
+                ask_on_pr_triage: false,
                 record_caller_data: false,
+                ..Default::default()
             })
             .unwrap();
             invalidate_cache();
@@ -4965,7 +5460,9 @@ mod tests {
             assert!(set_features(vec!["bg:ci-watch".into()]).is_err());
             set_lappi_settings(LappiSettings {
                 ask_on_ambiguous_commit_type: true,
+                ask_on_pr_triage: false,
                 record_caller_data: false,
+                ..Default::default()
             })
             .unwrap();
             invalidate_cache();
@@ -6655,6 +7152,7 @@ mod model_setting_tests {
                     effort: Some("xhigh".into()),
                     fallback: Some(vec!["sonnet".into(), "haiku".into()]),
                     advisor: Some("fable".into()),
+                    ..Default::default()
                 },
             );
             defaults.models.insert(
@@ -7044,6 +7542,7 @@ mod model_setting_tests {
                 clean_critical: false,
                 clean_retention_days: 14,
                 repositories: std::collections::BTreeMap::new(),
+                ..Default::default()
             })
             .unwrap();
             let updated = set_manvi_steward_repo_override(
@@ -7053,6 +7552,7 @@ mod model_setting_tests {
                     message_agents: Some(false),
                     slow_critical: None,
                     clean_critical: Some(true),
+                    ..Default::default()
                 }),
             )
             .unwrap();
@@ -7606,6 +8106,48 @@ mod model_setting_tests {
     }
 
     #[test]
+    fn cross_worktree_claim_guard_defaults_to_ask_roundtrips_and_degrades_leniently() {
+        with_temp_config(|path| {
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Enforce).unwrap();
+            invalidate_cache();
+            assert_eq!(
+                cross_worktree_claim_guard(),
+                SharedCheckoutGuardMode::Enforce
+            );
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "enforce");
+
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Off).unwrap();
+            invalidate_cache();
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Off);
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert_eq!(stored["cross_worktree_claim_guard"], "off");
+
+            // Default (`ask`) is omitted on serialization.
+            set_cross_worktree_claim_guard(SharedCheckoutGuardMode::Ask).unwrap();
+            let stored: serde_json::Value =
+                serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
+            assert!(stored.get("cross_worktree_claim_guard").is_none());
+
+            // Unreadable value degrades to `Ask` without losing sibling keys.
+            write_raw(
+                path,
+                r#"{"version":1,"devmap":{"binary":"/tmp/fake"},"cross_worktree_claim_guard":"strict"}"#,
+            );
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+            assert_eq!(load().unwrap().devmap.binary.as_deref(), Some("/tmp/fake"));
+
+            // Corrupt JSON falls back to `Ask`.
+            write_raw(path, "{ broken");
+            assert_eq!(cross_worktree_claim_guard(), SharedCheckoutGuardMode::Ask);
+        });
+    }
+
+    #[test]
     fn custom_launchers_roundtrip_and_strict_validation() {
         with_temp_config(|path| {
             assert!(custom_launchers().is_empty());
@@ -7620,6 +8162,7 @@ mod model_setting_tests {
                     .collect(),
                 mode: CustomLauncherMode::Acp,
                 ready_pattern: Some(r"^ready>".into()),
+                extra: serde_json::Map::new(),
             };
             let gemini = CustomLauncherProfile {
                 id: "gemini-cli".into(),
@@ -7629,6 +8172,7 @@ mod model_setting_tests {
                 env: Default::default(),
                 mode: CustomLauncherMode::Acp,
                 ready_pattern: None,
+                extra: serde_json::Map::new(),
             };
             let saved = set_custom_launchers(vec![opencode.clone(), gemini.clone()])
                 .expect("valid custom launchers should save");
@@ -7999,6 +8543,246 @@ mod model_setting_tests {
             fs::read(target.join("workbench.sqlite.pre-upgrade-v1.sqlite")).unwrap(),
             corrupt_bytes
         );
+    }
+
+    #[test]
+    fn host_load_sessions_defaults_admit_100_branch_fleets() {
+        let caps = HostLoadSessions::default();
+        assert_eq!(
+            (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+            (96, 128, 48)
+        );
+    }
+
+    #[test]
+    fn fleet_limits_defaults_overrides_and_clamping() {
+        let defaults = FleetLimits::default();
+        assert_eq!(defaults.max_active_lanes, 128);
+        assert_eq!(defaults.max_campaign_concurrency, 128);
+        assert_eq!(defaults.max_collision_scans, 128);
+        assert_eq!(defaults.max_snapshot_worktrees, 128);
+        assert_eq!(defaults.max_merge_worktrees, 128);
+        assert_eq!(defaults.max_dirty_scans, 128);
+        assert_eq!(defaults.max_odb_radar_pairs, 512);
+        assert_eq!(defaults.max_merge_pairs, 1024);
+        assert!(defaults.is_default());
+        assert_eq!(defaults.to_stored(), serde_json::json!({}));
+
+        // Valid overrides, clamping out-of-range integers, and ignoring bad types.
+        let parsed = FleetLimits::from_stored(serde_json::json!({
+            "max_active_lanes": 64,
+            "max_campaign_concurrency": 0,
+            "max_collision_scans": 9999,
+            "max_snapshot_worktrees": "not-a-number",
+            "max_merge_worktrees": 200,
+            "max_dirty_scans": -5,
+            "max_odb_radar_pairs": 256,
+            "max_merge_pairs": 100000
+        }));
+        assert_eq!(parsed.max_active_lanes, 64);
+        assert_eq!(parsed.max_campaign_concurrency, FLEET_LIMIT_MIN);
+        assert_eq!(parsed.max_collision_scans, FLEET_WORKTREE_CAP_MAX);
+        assert_eq!(parsed.max_snapshot_worktrees, 128);
+        assert_eq!(parsed.max_merge_worktrees, 200);
+        assert_eq!(parsed.max_dirty_scans, 128);
+        assert_eq!(parsed.max_odb_radar_pairs, 256);
+        assert_eq!(parsed.max_merge_pairs, FLEET_PAIR_CAP_MAX);
+
+        // Non-object falls back to defaults.
+        assert_eq!(
+            FleetLimits::from_stored(serde_json::json!("bad")),
+            FleetLimits::default()
+        );
+
+        // Round-trip through ToolConfig JSON only writes overridden fields.
+        let cfg = parse_config(
+            r#"{"version": 1, "fleet_limits": {"max_active_lanes": 96, "max_merge_pairs": 512}}"#,
+        )
+        .expect("parse_config");
+        assert_eq!(cfg.fleet_limits.max_active_lanes, 96);
+        assert_eq!(cfg.fleet_limits.max_merge_pairs, 512);
+        assert_eq!(cfg.fleet_limits.max_dirty_scans, 128);
+        let serialized = serde_json::to_value(&cfg).unwrap();
+        assert_eq!(
+            serialized.get("fleet_limits"),
+            Some(&serde_json::json!({
+                "max_active_lanes": 96,
+                "max_merge_pairs": 512
+            }))
+        );
+    }
+
+    #[test]
+    fn nested_config_structs_round_trip_unknown_keys_and_keep_strict_validation() {
+        // 1. Direct round-trip of AgentDefaults + ModelChoice + CustomLauncherProfile with unknown keys.
+        let ad: AgentDefaults = serde_json::from_value(serde_json::json!({
+            "permission": { "claude": "plan" },
+            "models": {
+                "claude": { "model": "opus", "future_model_flag": true }
+            },
+            "future_agent_defaults_key": "keep-me"
+        }))
+        .expect("AgentDefaults should accept unknown keys");
+        let ad_val = serde_json::to_value(&ad).unwrap();
+        assert_eq!(ad_val["permission"]["claude"], "plan");
+        assert_eq!(ad_val["future_agent_defaults_key"], "keep-me");
+        assert_eq!(ad_val["models"]["claude"]["model"], "opus");
+        assert_eq!(ad_val["models"]["claude"]["future_model_flag"], true);
+
+        let launcher: CustomLauncherProfile = serde_json::from_value(serde_json::json!({
+            "id": "my-cli",
+            "label": "My CLI",
+            "binary": "my-cli",
+            "future_launcher_key": 42
+        }))
+        .expect("CustomLauncherProfile should accept unknown keys");
+        let validated_launcher = launcher.validated().expect("valid launcher");
+        let launcher_val = serde_json::to_value(&validated_launcher).unwrap();
+        assert_eq!(launcher_val["future_launcher_key"], 42);
+
+        // Strict validation of known fields still fails cleanly.
+        assert!(CustomLauncherProfile {
+            id: "claude".into(),
+            label: "Bad".into(),
+            binary: "claude".into(),
+            args: vec![],
+            env: std::collections::BTreeMap::new(),
+            mode: CustomLauncherMode::Terminal,
+            ready_pattern: None,
+            extra: serde_json::Map::new(),
+        }
+        .validated()
+        .is_err());
+
+        // 2. Full tools.json round-trip across all persisted nested structs.
+        let raw_tools = serde_json::json!({
+            "version": 1,
+            "agent_defaults": {
+                "permission": { "claude": "plan" },
+                "future_agent_perm": "v2"
+            },
+            "agent_launch": {
+                "models": {
+                    "claude": { "model": "sonnet", "future_model_opt": "fast" }
+                }
+            },
+            "session_alerts": {
+                "enabled": false,
+                "sound": true,
+                "shell_bell": false,
+                "configure_agents": true,
+                "hook_bridge": true,
+                "future_alert_channel": "slack"
+            },
+            "lappi": {
+                "ask_on_ambiguous_commit_type": true,
+                "future_lappi_opt": 7
+            },
+            "commit_trailers": {
+                "assisted_by": true,
+                "future_trailer_style": "compact"
+            },
+            "host_load": {
+                "enabled": false,
+                "govern_launches": true,
+                "future_load_knob": "adaptive"
+            },
+            "turn_checkpoints": {
+                "enabled": true,
+                "future_checkpoint_mode": "delta"
+            },
+            "review_gate": {
+                "default_on": true,
+                "future_gate_policy": "strict"
+            },
+            "verify_status": {
+                "repositories": ["/tmp/repo-a"],
+                "future_verify_badge": true
+            },
+            "manvi_steward": {
+                "enabled": false,
+                "interval_secs": 300,
+                "repositories": {
+                    "/tmp/repo-a": {
+                        "enabled": true,
+                        "future_repo_steward": "quiet"
+                    }
+                },
+                "future_steward_flag": "beta"
+            },
+            "custom_launchers": [{
+                "id": "opencode",
+                "label": "OpenCode",
+                "binary": "opencode",
+                "future_launcher_meta": "keep"
+            }]
+        });
+
+        let cfg = parse_config(&raw_tools.to_string()).expect("parse_config");
+        assert!(!cfg.review_gate.unreadable);
+        let round_tripped = serde_json::to_value(&cfg).unwrap();
+
+        assert_eq!(
+            round_tripped["agent_defaults"]["permission"]["claude"],
+            "plan"
+        );
+        assert_eq!(round_tripped["agent_defaults"]["future_agent_perm"], "v2");
+        assert_eq!(
+            round_tripped["agent_launch"]["models"]["claude"]["model"],
+            "sonnet"
+        );
+        assert_eq!(
+            round_tripped["agent_launch"]["models"]["claude"]["future_model_opt"],
+            "fast"
+        );
+        assert_eq!(round_tripped["session_alerts"]["enabled"], false);
+        assert_eq!(round_tripped["session_alerts"]["sound"], true);
+        assert_eq!(
+            round_tripped["session_alerts"]["future_alert_channel"],
+            "slack"
+        );
+        assert_eq!(round_tripped["lappi"]["ask_on_ambiguous_commit_type"], true);
+        assert_eq!(round_tripped["lappi"]["future_lappi_opt"], 7);
+        assert_eq!(round_tripped["commit_trailers"]["assisted_by"], true);
+        assert_eq!(
+            round_tripped["commit_trailers"]["future_trailer_style"],
+            "compact"
+        );
+        assert_eq!(round_tripped["host_load"]["enabled"], false);
+        assert_eq!(round_tripped["host_load"]["future_load_knob"], "adaptive");
+        assert_eq!(round_tripped["turn_checkpoints"]["enabled"], true);
+        assert_eq!(
+            round_tripped["turn_checkpoints"]["future_checkpoint_mode"],
+            "delta"
+        );
+        assert_eq!(round_tripped["review_gate"]["default_on"], true);
+        assert_eq!(round_tripped["review_gate"]["future_gate_policy"], "strict");
+        assert_eq!(
+            round_tripped["verify_status"]["repositories"][0],
+            "/tmp/repo-a"
+        );
+        assert_eq!(round_tripped["verify_status"]["future_verify_badge"], true);
+        assert_eq!(round_tripped["manvi_steward"]["enabled"], false);
+        assert_eq!(
+            round_tripped["manvi_steward"]["future_steward_flag"],
+            "beta"
+        );
+        assert_eq!(
+            round_tripped["manvi_steward"]["repositories"]["/tmp/repo-a"]["future_repo_steward"],
+            "quiet"
+        );
+        assert_eq!(
+            round_tripped["custom_launchers"][0]["future_launcher_meta"],
+            "keep"
+        );
+
+        // Strict validation on SessionAlertSettings known fields still rejects invalid quiet hours.
+        let bad_alerts = SessionAlertSettings {
+            quiet_start: Some(1500),
+            quiet_end: Some(100),
+            ..SessionAlertSettings::default()
+        };
+        assert!(bad_alerts.validate().is_err());
     }
 }
 

@@ -940,7 +940,9 @@ fn recording_off_writes_nothing_even_when_asking() {
 fn switches(ask: bool, record: bool) -> crate::tool_config::LappiSettings {
     crate::tool_config::LappiSettings {
         ask_on_ambiguous_commit_type: ask,
+        ask_on_pr_triage: false,
         record_caller_data: record,
+        ..Default::default()
     }
 }
 
@@ -1384,19 +1386,203 @@ fn both_switches_default_off_and_a_malformed_block_stays_off() {
 
     crate::tool_config::set_lappi_settings(crate::tool_config::LappiSettings {
         ask_on_ambiguous_commit_type: true,
+        ask_on_pr_triage: false,
         record_caller_data: false,
+        ..Default::default()
     })
     .expect("save");
     crate::tool_config::invalidate_cache();
     let saved = crate::tool_config::lappi_settings();
 
     assert_eq!(absent, crate::tool_config::LappiSettings::default());
-    assert!(!absent.ask_on_ambiguous_commit_type && !absent.record_caller_data);
+    assert!(
+        !absent.ask_on_ambiguous_commit_type
+            && !absent.ask_on_pr_triage
+            && !absent.record_caller_data
+    );
     assert_eq!(malformed, crate::tool_config::LappiSettings::default());
     assert_eq!(
         kept,
         Ok(Some("/opt/devmap".to_string())),
         "other settings survive"
     );
-    assert!(saved.ask_on_ambiguous_commit_type && !saved.record_caller_data);
+    assert!(
+        saved.ask_on_ambiguous_commit_type && !saved.ask_on_pr_triage && !saved.record_caller_data
+    );
+}
+
+/* ── PR triage contract & ProductionLappiBackend ──────────────────────────── */
+
+const PR_TRIAGE_ANSWER_HIGH: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"high","conformal_set":["high"],"score":0.87,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_ANSWER_UNKNOWN: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"merge_now","conformal_set":["merge_now"],"score":0.9,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_REFUSED: &str = r#"{"status":"refused","schema_version":1,"refusal":{"kind":"task_not_trained","task":"gitpulse.pr_triage","available":["code.defect_class"]},"message":"not trained"}"#;
+
+#[test]
+fn pr_triage_advisor_handles_answered_refused_unavailable_and_cap() {
+    let ctx = br#"{"deterministic_risk":"medium","file_count":2}"#;
+
+    // Disabled advisor never touches any socket.
+    let disabled = super::pr_triage::consult_pr_triage_advisor(false, None, DEADLINE, ctx);
+    assert!(!disabled.enabled);
+    assert_eq!(disabled.status, "disabled");
+    assert_eq!(disabled.advisory_label, None);
+
+    // Missing socket degrades cleanly without error.
+    let missing = super::pr_triage::consult_pr_triage_advisor(true, None, DEADLINE, ctx);
+    assert!(missing.enabled);
+    assert_eq!(missing.status, "unavailable");
+    assert_eq!(missing.reason.as_deref(), Some("socket_not_found"));
+    assert_eq!(missing.advisory_label, None);
+
+    // `task_not_trained` refusal degrades cleanly without error.
+    let refuser = replying(PR_TRIAGE_REFUSED);
+    let refused =
+        super::pr_triage::consult_pr_triage_advisor(true, Some(&refuser.path), DEADLINE, ctx);
+    assert_eq!(refused.status, "refused");
+    assert_eq!(refused.reason.as_deref(), Some("task_not_trained"));
+    assert_eq!(refused.advisory_label, None);
+
+    // Real model answer admits known priority and sends schema-version-1 framing.
+    let answerer = replying(PR_TRIAGE_ANSWER_HIGH);
+    let answered =
+        super::pr_triage::consult_pr_triage_advisor(true, Some(&answerer.path), DEADLINE, ctx);
+    assert_eq!(answered.status, "answered");
+    assert_eq!(answered.advisory_label.as_deref(), Some("high"));
+    assert_eq!(
+        answered.backend.as_deref(),
+        Some("qd-metal/qwen3.5-2b-base/tessl")
+    );
+    let sent = answerer
+        .requests
+        .recv_timeout(DEADLINE)
+        .expect("pr triage request captured");
+    assert_eq!(sent.last(), Some(&b'\n'));
+    let request: Value = serde_json::from_slice(&sent[..sent.len() - 1]).expect("valid JSON");
+    assert_eq!(request["schema_version"], 1);
+    assert_eq!(request["task"], super::request::PR_TRIAGE_TASK);
+
+    // Unknown label is refused by admission-only rule.
+    let unknown = replying(PR_TRIAGE_ANSWER_UNKNOWN);
+    let rejected =
+        super::pr_triage::consult_pr_triage_advisor(true, Some(&unknown.path), DEADLINE, ctx);
+    assert_eq!(rejected.status, "abstained");
+    assert_eq!(rejected.advisory_label, None);
+
+    // Payload over MAX_PAYLOAD_BYTES is not sent.
+    let huge = vec![b'x'; MAX_PAYLOAD_BYTES];
+    let capped = super::pr_triage::consult_pr_triage_advisor(true, None, DEADLINE, &huge);
+    assert_eq!(capped.status, "not_asked");
+    assert_eq!(capped.reason.as_deref(), Some("over_payload_cap"));
+}
+
+#[test]
+fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_daemon() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    let run = |cwd: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(cwd)
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("spawn git {args:?} failed: {err}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run(&repo, &["init", "-b", "main"]);
+    run(&repo, &["config", "user.email", "test@example.com"]);
+    run(&repo, &["config", "user.name", "Test"]);
+    run(&repo, &["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(repo.join("shared.rs"), "pub fn a() -> i32 { 1 }\n").expect("write shared.rs");
+    run(&repo, &["add", "shared.rs"]);
+    run(&repo, &["commit", "-m", "initial"]);
+
+    // Create a feature branch with a committed change to shared.rs.
+    run(&repo, &["checkout", "-b", "feat/triage"]);
+    std::fs::write(
+        repo.join("shared.rs"),
+        "pub fn a() -> i32 { 2 }\npub fn b() -> i32 { 3 }\n",
+    )
+    .expect("update shared.rs");
+    run(&repo, &["add", "shared.rs"]);
+    run(&repo, &["commit", "-m", "feat: update shared"]);
+
+    // Create a sibling worktree on main and dirty shared.rs in both worktrees to trigger collision.
+    let sibling = dir.path().join("sibling");
+    run(
+        &repo,
+        &["worktree", "add", sibling.to_str().expect("utf8"), "main"],
+    );
+    std::fs::write(repo.join("shared.rs"), "pub fn a() -> i32 { 20 }\n").expect("dirty main wt");
+    std::fs::write(sibling.join("shared.rs"), "pub fn a() -> i32 { 30 }\n")
+        .expect("dirty sibling wt");
+    crate::test_support::trust_repo(&repo);
+    crate::test_support::trust_repo(&sibling);
+
+    let report = super::pr_triage::triage_pr_with_options(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            base_ref: Some("main"),
+            head_ref: Some("feat/triage"),
+            paths: None,
+        },
+        true,
+        None, // No qd daemon running.
+        DEADLINE,
+    )
+    .expect("deterministic triage succeeds without qd");
+
+    assert_eq!(report.diff.source, "branch_diff");
+    assert_eq!(report.diff.file_count, 1);
+    assert_eq!(report.diff.files[0].path, "shared.rs");
+    assert_eq!(report.collisions.overlapping_pr_files, 1);
+    assert_eq!(report.collisions.items[0].path, "shared.rs");
+    assert_eq!(report.deterministic_risk, "high");
+    assert_eq!(report.advisor.status, "unavailable");
+    assert_eq!(report.advisor.reason.as_deref(), Some("socket_not_found"));
+}
+
+#[test]
+fn production_lappi_backend_persists_switches_and_reports_socket_availability() {
+    use super::backend::{LappiBackend as _, ProductionLappiBackend};
+
+    let serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let config_path = dir.path().join("tools.json");
+    let sock_path = dir.path().join("qd.sock");
+    let _env = crate::test_support::env::bind_env(&serial)
+        .set(crate::tool_config::TOOL_CONFIG_ENV, &config_path)
+        .set(client::SOCKET_ENV, &sock_path)
+        .invalidating(crate::tool_config::invalidate_cache);
+    crate::tool_config::invalidate_cache();
+
+    let backend = ProductionLappiBackend::new();
+    let initial = backend.load().expect("initial load");
+    assert_eq!(
+        initial.settings,
+        crate::tool_config::LappiSettings::default()
+    );
+    assert!(!initial.socket_available);
+
+    // Create a dummy socket path on disk to verify socket_available reflects live presence.
+    std::fs::write(&sock_path, b"").expect("touch socket path");
+    let next = crate::tool_config::LappiSettings {
+        ask_on_ambiguous_commit_type: true,
+        ask_on_pr_triage: true,
+        record_caller_data: false,
+        ..Default::default()
+    };
+    let saved = backend.save(next.clone()).expect("save settings");
+    assert_eq!(saved.settings, next);
+    assert!(saved.socket_available);
+
+    // Simulate app restart by clearing the config cache and loading again.
+    crate::tool_config::invalidate_cache();
+    let reloaded = backend.load().expect("reload after restart");
+    assert_eq!(reloaded.settings, next);
 }

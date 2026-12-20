@@ -1,0 +1,60 @@
+{
+  "version": 1,
+  "packages": {
+    "@bharathvbcr/manvi-contracts": {
+      "owner": "Manvi",
+      "version": "0.0.6",
+      "commit": "3a1c1cd265664c2770b8fddb91d6667c16c0bfd5",
+      "tarball": "manvi-contracts-0.0.6.tgz",
+      "tarball_sha256": "9c9a20ae64c1da3d2c1fb0353861f2558677665f2a0085d13cc4f441035e4e8f",
+      "checksums_sha256": "37864d6dbfb7aae6a361426a631f06eca3665f0480a6dafeeb3060e7bd62a6e8",
+      "files": {
+        "serve.ops.schema.json": {
+          "sha256": "aa54ddc2a28705be938742c1ee5b65b4504d943781eab2d158f0ab4466c49c42",
+          "consumer_path": "contracts/serve.ops.schema.json"
+        }
+      }
+    },
+    "@bharathvbcr/devcouncil-contracts": {
+      "owner": "DevCouncil",
+      "version": "0.2.5",
+      "commit": "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131",
+      "tarball": "devcouncil-contracts-0.2.5.tgz",
+      "tarball_sha256": "b3495e8babfaa09c797fd676db6a1a6ad425716908a895fbf593435c568433d8",
+      "checksums_sha256": "f44c16472f3227089168d7d0a99436f637e6c825e2e2a27fc0347a489b4b316e",
+      "files": {
+        "contracts/README.md": {
+          "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
+          "consumer_path": "contracts/README.md"
+        },
+        "contracts/dcgrep.schema.json": {
+          "sha256": "bb82107c9208eb8df71cc1ee4dcdd6334bdfcc93d21de51ccea9eecca963b33c",
+          "consumer_path": "contracts/dcgrep.schema.json"
+        },
+        "contracts/devmap.mcp.schema.json": {
+          "sha256": "6dabee15732fc98026b7e34f81114b749ef689f03a392a84165f83df3164c21b",
+          "consumer_path": "contracts/devmap.mcp.schema.json"
+        },
+        "contracts/lease.schema.md": {
+          "sha256": "0aa7b02867eddc4af9a70e7de5d2fbd633407be004942849f80d7542da4aa1a4"
+        },
+        "contracts/verdict.cases.json": {
+          "sha256": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",
+          "consumer_path": "contracts/verdict.cases.json"
+        },
+        "contracts/verdict.schema.json": {
+          "sha256": "b35f4471c7708b3e665a5a193be16def45ec45a24814f792ed8286917faa9ab6",
+          "consumer_path": "contracts/verdict.schema.json"
+        },
+        "protocols/isolation/v1.schema.json": {
+          "sha256": "d3647c3df14aa319f5513ddded979343475459ebd701b47f294b25a156b6b430",
+          "consumer_path": "src-tauri/src/isolation/v1.schema.json"
+        },
+        "protocols/test-paths/v1.json": {
+          "sha256": "68a4385dec0dca6ff4c59727173a20b7339a2428970ce43c2b31b98a32964716",
+          "consumer_path": "protocols/test-paths/v1.json"
+        }
+      }
+    }
+  }
+}

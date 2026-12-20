@@ -103,12 +103,19 @@ pub fn cmd_cancel_read(request_id: String) -> bool {
 pub async fn cmd_get_commit_diff(
     repo_path: String,
     commit_id: String,
+    ignore_whitespace: Option<bool>,
+    parent_index: Option<usize>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_commit_diff(&repo_path, &commit_id)
+        GitReader::get_commit_diff_with_options(
+            &repo_path,
+            &commit_id,
+            ignore_whitespace.unwrap_or(false),
+            parent_index,
+        )
     })
     .await
 }
@@ -118,12 +125,20 @@ pub async fn cmd_get_commit_file_diff(
     repo_path: String,
     commit_id: String,
     file_path: String,
+    ignore_whitespace: Option<bool>,
+    parent_index: Option<usize>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_commit_file_diff(&repo_path, &commit_id, &file_path)
+        GitReader::get_commit_file_diff_with_options(
+            &repo_path,
+            &commit_id,
+            &file_path,
+            ignore_whitespace.unwrap_or(false),
+            parent_index,
+        )
     })
     .await
 }
@@ -133,12 +148,18 @@ pub async fn cmd_get_range_diff(
     repo_path: String,
     from: String,
     to: String,
+    ignore_whitespace: Option<bool>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
     off_thread(move || {
         let _cancellable = read.enter();
-        GitReader::get_range_diff(&repo_path, &from, &to)
+        GitReader::get_range_diff_with_options(
+            &repo_path,
+            &from,
+            &to,
+            ignore_whitespace.unwrap_or(false),
+        )
     })
     .await
 }
@@ -151,14 +172,18 @@ pub async fn cmd_get_compare_diff(
     from: String,
     to: String,
     file_path: Option<String>,
+    ignore_whitespace: Option<bool>,
     request_id: Option<String>,
 ) -> Result<DiffPayload, IpcError> {
     let read = ReadScope::open(request_id.as_deref());
+    let ignore_ws = ignore_whitespace.unwrap_or(false);
     off_thread(move || {
         let _cancellable = read.enter();
         match file_path {
-            Some(path) => GitReader::get_compare_file_diff(&repo_path, &from, &to, &path),
-            None => GitReader::get_compare_diff(&repo_path, &from, &to),
+            Some(path) => GitReader::get_compare_file_diff_with_options(
+                &repo_path, &from, &to, &path, ignore_ws,
+            ),
+            None => GitReader::get_compare_diff_with_options(&repo_path, &from, &to, ignore_ws),
         }
     })
     .await
@@ -197,16 +222,22 @@ pub async fn cmd_get_commit_notes(
 pub async fn cmd_get_commit_files(
     repo_path: String,
     commit_id: String,
+    parent_index: Option<usize>,
 ) -> Result<Vec<CommitFileChange>, IpcError> {
-    off_thread(move || GitReader::get_commit_files(&repo_path, &commit_id)).await
+    off_thread(move || GitReader::get_commit_files_for_parent(&repo_path, &commit_id, parent_index))
+        .await
 }
 
 #[tauri::command(async)]
 pub async fn cmd_get_commit_details(
     repo_path: String,
     commit_id: String,
+    parent_index: Option<usize>,
 ) -> Result<CommitDetails, IpcError> {
-    off_thread(move || GitReader::get_commit_details(&repo_path, &commit_id)).await
+    off_thread(move || {
+        GitReader::get_commit_details_for_parent(&repo_path, &commit_id, parent_index)
+    })
+    .await
 }
 
 /// Verifies the signature of the one commit the person selected. Separate from

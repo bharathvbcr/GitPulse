@@ -79,6 +79,10 @@ impl Fx {
             instance_type: None,
             idle_destroy_after_s: None,
             max_lifetime_s: None,
+            endpoint: None,
+            host_public_key: None,
+            oci_image: None,
+            oci_runtime: None,
         }
     }
 
@@ -758,4 +762,125 @@ fn an_unpriced_instance_type_needs_the_callers_estimate() {
     );
     asked.estimated_hourly_cents = 81;
     assert_eq!(fx.prov().hourly_cents(&asked), Ok(81));
+}
+
+#[cfg(unix)]
+#[test]
+fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
+    let fx = Fx::new();
+    let id_file = fx
+        .dir
+        .path()
+        .join("ssh/id_ed25519")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 1. aws_ec2 requires helper binary; without it, fails closed to None (UnconfiguredProvisioner).
+    let mut aws_ec2_cfg = fx.config();
+    aws_ec2_cfg.provider = PROVIDER_AWS_EC2.into();
+    save_config(&config_path(&fx.state), &aws_ec2_cfg).unwrap();
+    assert!(configured(Some(&fx.state), None).is_none());
+    let aws_driver = configured(Some(&fx.state), Some(fx.helper.clone())).unwrap();
+    assert_eq!(aws_driver.kind(), PROVIDER_AWS_EC2);
+
+    // 2. ssh_generic works without AWS helper, requires pinned host key.
+    let ssh_cfg = CloudConfig {
+        version: 1,
+        provider: PROVIDER_SSH_GENERIC.into(),
+        region: "eu-central".into(),
+        profile: None,
+        owner_tag: "team:infra".into(),
+        monthly_budget_cap_cents: 0,
+        identity_file: Some(id_file.clone()),
+        user: Some("waylode".into()),
+        arch: Some("x86_64".into()),
+        subnet_id: None,
+        security_group_ids: vec![],
+        instance_type: None,
+        idle_destroy_after_s: Some(1800),
+        max_lifetime_s: None,
+        endpoint: Some("build-box.internal".into()),
+        host_public_key: Some(GOOD_KEY.into()),
+        oci_image: None,
+        oci_runtime: None,
+    };
+    save_config(&config_path(&fx.state), &ssh_cfg).unwrap();
+    let ssh_driver = configured(Some(&fx.state), None).unwrap();
+    assert_eq!(ssh_driver.kind(), PROVIDER_SSH_GENERIC);
+    let ssh_out = ssh_driver.provision(&req()).unwrap();
+    assert_eq!(ssh_out.registration.host, "build-box.internal");
+    assert_eq!(ssh_out.registration.host_public_key, GOOD_KEY);
+    assert_eq!(
+        ssh_driver.teardown(&ssh_out.resource_id),
+        Teardown::Destroyed
+    );
+
+    // Missing pinned host key is refused (no TOFU).
+    let mut no_key_ssh = ssh_cfg.clone();
+    no_key_ssh.host_public_key = None;
+    save_config(&config_path(&fx.state), &no_key_ssh).unwrap();
+    let err = ssh_driver.provision(&req()).unwrap_err();
+    assert!(err.contains("first connection"), "{err}");
+
+    // 3. cloud_init dispatches and renders secret-free user-data.
+    let mut ci_cfg = ssh_cfg.clone();
+    ci_cfg.provider = PROVIDER_CLOUD_INIT.into();
+    save_config(&config_path(&fx.state), &ci_cfg).unwrap();
+    let ci_driver = configured(Some(&fx.state), None).unwrap();
+    assert_eq!(ci_driver.kind(), PROVIDER_CLOUD_INIT);
+    let ci_out = ci_driver.provision(&req()).unwrap();
+    assert!(ci_out.resource_id.starts_with("cloud-init/"));
+    assert_eq!(ci_driver.teardown(&ci_out.resource_id), Teardown::Destroyed);
+
+    let userdata = render_cloud_init_user_data(
+        "waylode",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop me@laptop",
+        Some("/workspace"),
+    )
+    .unwrap();
+    assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("--trust-folder '/workspace'"));
+    assert!(!userdata.contains("PRIVATE KEY"));
+    assert!(render_cloud_init_user_data("root", "ssh-ed25519 AAAA", None).is_err());
+    assert!(
+        render_cloud_init_user_data("waylode", "-----BEGIN OPENSSH PRIVATE KEY-----", None)
+            .is_err()
+    );
+
+    // 4. oci_local and oci_remote dispatch cleanly and validate runtime/image.
+    let mut oci_local_cfg = ssh_cfg.clone();
+    oci_local_cfg.provider = PROVIDER_OCI_LOCAL.into();
+    oci_local_cfg.region = "local".into();
+    oci_local_cfg.endpoint = None;
+    oci_local_cfg.oci_runtime = Some("podman".into());
+    oci_local_cfg.oci_image = Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into());
+    save_config(&config_path(&fx.state), &oci_local_cfg).unwrap();
+    let oci_local = configured(Some(&fx.state), None).unwrap();
+    assert_eq!(oci_local.kind(), PROVIDER_OCI_LOCAL);
+    let oci_local_out = oci_local.provision(&req()).unwrap();
+    assert_eq!(oci_local_out.registration.host, "127.0.0.1");
+    assert_eq!(
+        oci_local.teardown(&oci_local_out.resource_id),
+        Teardown::Destroyed
+    );
+
+    let mut oci_remote_cfg = oci_local_cfg.clone();
+    oci_remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
+    oci_remote_cfg.endpoint = Some("oci-host.internal".into());
+    oci_remote_cfg.oci_runtime = Some("docker".into());
+    save_config(&config_path(&fx.state), &oci_remote_cfg).unwrap();
+    let oci_remote = configured(Some(&fx.state), None).unwrap();
+    assert_eq!(oci_remote.kind(), PROVIDER_OCI_REMOTE);
+    let oci_remote_out = oci_remote.provision(&req()).unwrap();
+    assert_eq!(oci_remote_out.registration.host, "oci-host.internal");
+    assert_eq!(
+        oci_remote.teardown(&oci_remote_out.resource_id),
+        Teardown::Destroyed
+    );
+
+    // Reject unallowlisted OCI runtime.
+    let mut bad_rt = oci_local_cfg;
+    bad_rt.oci_runtime = Some("runc;rm".into());
+    assert!(bad_rt.validate().is_err());
 }

@@ -109,6 +109,7 @@ pub use distinguish::{
     DistinguishingVerdict,
 };
 pub use quarantine::{
-    materialize_fused_atoms_quarantined, merge_candidates_quarantined, QuarantinedMaterialization,
-    QuarantinedMergeResult,
+    materialize_fused_atoms_quarantined, merge_candidates_quarantined,
+    merge_candidates_quarantined_retained, QuarantinedMaterialization, QuarantinedMergeResult,
+    RetainedQuarantinedMerge,
 };

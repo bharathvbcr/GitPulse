@@ -38,14 +38,16 @@ const ITEM_PREFIX: &str = "ft-";
 
 /// Where the profile database lives when no test overrides it.
 pub(crate) fn default_profile_path() -> Result<PathBuf, WorkbenchError> {
-    crate::tool_config::default_config_dir()
-        .map(|dir| dir.join("workbench.sqlite"))
-        .ok_or_else(|| {
-            WorkbenchError::new(
-                "store_error",
-                "Cannot resolve the Waylode profile directory.",
-            )
-        })
+    crate::path_layout::resolve_channel_state_entry(
+        crate::path_layout::ACTIVE_CHANNEL,
+        "workbench.sqlite",
+    )
+    .ok_or_else(|| {
+        WorkbenchError::new(
+            "store_error",
+            "Cannot resolve the Waylode profile directory.",
+        )
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -57,8 +59,12 @@ pub(crate) struct LocalRepository {
     pub path: String,
     pub name: String,
     pub is_bare: bool,
-    /// `local:<common git dir>`, so every linked worktree is one repository.
+    /// Portable repository ID (`repo:<uuid>`), so every linked worktree and
+    /// moved/rebuilt checkout resolves to one repository.
     pub identity: String,
+    /// Legacy host-bound key (`local:<common git dir>`) used for automatic
+    /// dual-read migration of pre-existing workbench databases.
+    pub legacy_identity: String,
 }
 
 pub(crate) fn resolve(repo_path: &str) -> Result<LocalRepository, WorkbenchError> {
@@ -66,11 +72,17 @@ pub(crate) fn resolve(repo_path: &str) -> Result<LocalRepository, WorkbenchError
         .map_err(|e| WorkbenchError::new("repository_unavailable", e.into_message()))?;
     let common = crate::engine::git_cli::resolve_git_common_dir(Path::new(&resolved.path))
         .map_err(|e| WorkbenchError::new("repository_unavailable", e.into_message()))?;
-    let common = common.to_str().ok_or_else(|| {
+    let common_str = common.to_str().ok_or_else(|| {
         WorkbenchError::new("invalid_input", "Repository path is not valid Unicode.")
     })?;
+    let portable_id = crate::portable_repo_id::ensure_for_common_dir(&common)
+        .unwrap_or_else(|_| format!("local:{common_str}"));
+    // Keep `identity` compatible with vendored `dc-store`'s `runs.prepare`
+    // (`local:<common>`), while anchoring `<common_git_dir>/waylode-repo-id`
+    // and dual-reading `repo:<uuid>` rows in `find_or_migrate`.
     Ok(LocalRepository {
-        identity: format!("local:{common}"),
+        identity: format!("local:{common_str}"),
+        legacy_identity: portable_id,
         path: resolved.path,
         name: resolved.name,
         is_bare: resolved.is_bare,
@@ -91,6 +103,45 @@ pub(crate) fn find(store: &Store, identity: &str) -> Result<Option<Value>, Workb
     }
 }
 
+/// Find a repository by its portable identity, automatically migrating an
+/// existing legacy `local:<common_git_dir>` record in place when present.
+pub(crate) fn find_or_migrate(
+    store: &Store,
+    local: &LocalRepository,
+    request_id: &str,
+) -> Result<Option<Value>, WorkbenchError> {
+    if let Some(repository) = find(store, &local.identity)? {
+        return Ok(Some(repository));
+    }
+    if local.legacy_identity == local.identity {
+        return Ok(None);
+    }
+    let Some(legacy) = find(store, &local.legacy_identity)? else {
+        return Ok(None);
+    };
+    let Some(repo_id) = legacy["id"].as_str() else {
+        return Ok(Some(legacy));
+    };
+    let Some(revision) = legacy["revision"].as_i64() else {
+        return Ok(Some(legacy));
+    };
+    let migrate_req = format!("{request_id}-migrate-portable-id");
+    let input = json!({
+        "id": repo_id,
+        "request_id": migrate_req,
+        "expected_revision": revision,
+        "identity_key": local.identity,
+        "name": local.name,
+    });
+    match query(store, "repositories.relink", &input.to_string()) {
+        Ok(response) => Ok(Some(response["item"].clone())),
+        Err(_) => match find(store, &local.identity)? {
+            Some(migrated) => Ok(Some(migrated)),
+            None => Ok(Some(legacy)),
+        },
+    }
+}
+
 /// Find or register a repository. The board's own registration goes through
 /// here too, so an agent's task and a person's land under one record.
 pub(crate) fn register(
@@ -99,7 +150,7 @@ pub(crate) fn register(
     id: &str,
     request_id: &str,
 ) -> Result<Value, WorkbenchError> {
-    if let Some(repository) = find(store, &local.identity)? {
+    if let Some(repository) = find_or_migrate(store, local, request_id)? {
         return Ok(json!({"repository":repository,"path":local.path,"is_bare":local.is_bare}));
     }
     let input = json!({"id":id,"request_id":request_id,"expected_revision":0,"name":local.name,"identity_key":local.identity});

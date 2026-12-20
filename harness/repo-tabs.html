@@ -544,6 +544,21 @@
           check("Escape closes the menu and returns focus to the tab that opened it", () =>
             !repoMenu() && document.activeElement === tabBtn(WT_B));
 
+          // Keyboard context-menu triggers: bare F10 passes through, Shift+F10 and ContextMenu open and restore focus.
+          tabBtn(WT_B).focus();
+          await press(tabBtn(WT_B), { key: "F10" });
+          check("bare F10 does not open the tab context menu", () => !repoMenu());
+          await press(tabBtn(WT_B), { key: "F10", shiftKey: true });
+          check("Shift+F10 opens the tab context menu from the keyboard", () => !!repoMenu());
+          await press(repoMenu(), { key: "Escape" });
+          check("Escape after Shift+F10 restores focus to the tab", () =>
+            !repoMenu() && document.activeElement === tabBtn(WT_B));
+          await press(tabBtn(WT_B), { key: "ContextMenu" });
+          check("ContextMenu key opens the tab context menu from the keyboard", () => !!repoMenu());
+          await press(repoMenu(), { key: "Escape" });
+          check("Escape after ContextMenu restores focus to the tab", () =>
+            !repoMenu() && document.activeElement === tabBtn(WT_B));
+
           m = await openTabMenu(WT_B);
           const opener = tabBtn(WT_B);
           await press(m, { key: "Tab" });
@@ -588,7 +603,7 @@
             return stops.length === 1 && stops[0].getAttribute("aria-selected") === "true";
           });
           check("a tab advertises its keyboard commands, and has no native tooltip (the hover card replaced it)", () =>
-            tabBtn(WT_B).getAttribute("aria-keyshortcuts") === "Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight" &&
+            tabBtn(WT_B).getAttribute("aria-keyshortcuts") === "Enter p Delete Control+Shift+ArrowLeft Control+Shift+ArrowRight ContextMenu Shift+F10" &&
             !shellOf(WT_B).hasAttribute("title"));
           // ---- E2: the hover card, after the 500 ms intent delay ----------
           const cardEl = () => $("[data-tab-card]");

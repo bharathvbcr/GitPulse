@@ -2035,6 +2035,21 @@
           "required": false,
           "omitempty": true
         },
+        "contract_digest": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "contract_manifest_digest": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "contract_package_version": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "governance": {
           "type": "object",
           "required": false,
@@ -4380,6 +4395,11 @@
           "required": false,
           "omitempty": true
         },
+        "disable_lappi": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
         "egress_consent": {
           "type": "object",
           "required": false,
@@ -4405,6 +4425,16 @@
         "head_sha": {
           "type": "string",
           "required": true
+        },
+        "lappi_shadow": {
+          "type": "boolean",
+          "required": false,
+          "omitempty": true
+        },
+        "lappi_timeout_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
         },
         "last_reviewed_sha": {
           "type": "string",
@@ -4657,6 +4687,22 @@
             "key_id": {
               "type": "string",
               "required": true
+            },
+            "lappi_first_pass_sha256": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "lappi_first_pass_status": {
+              "type": "string",
+              "required": false,
+              "omitempty": true,
+              "enum": [
+                "passed",
+                "escalated",
+                "skipped",
+                "not_run"
+              ]
             },
             "learnings_path": {
               "type": "string",
@@ -5457,6 +5503,68 @@
               "type": "boolean",
               "required": true
             },
+            "completeness_envelope": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "complete": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "degraded_reasons": {
+                  "type": "array",
+                  "required": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "schema_version": {
+                  "type": "integer",
+                  "required": true
+                },
+                "stale": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "unattributed": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "path": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "reason": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "status": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      }
+                    }
+                  }
+                },
+                "walk_incomplete": {
+                  "type": "boolean",
+                  "required": true
+                }
+              }
+            },
             "coverage_gaps": {
               "type": "array",
               "required": false,
@@ -5551,6 +5659,32 @@
               "required": false,
               "omitempty": true
             },
+            "walk_caveats": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "kind": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "message": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "seed_count": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true
+                  }
+                }
+              }
+            },
             "widened_files": {
               "type": "array",
               "required": false,
@@ -5627,6 +5761,75 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "lappi_first_pass": {
+          "type": "object",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "fields": {
+            "backend": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "decision": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "pass",
+                "escalate"
+              ]
+            },
+            "escalated": {
+              "type": "boolean",
+              "required": true
+            },
+            "escalation_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "full_review_findings": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "latency_ms": {
+              "type": "integer",
+              "required": true
+            },
+            "missed_finding": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true,
+              "nullable": true
+            },
+            "reading": {
+              "type": "string",
+              "required": true
+            },
+            "score": {
+              "type": "number",
+              "required": false,
+              "omitempty": true
+            },
+            "shadow": {
+              "type": "boolean",
+              "required": false,
+              "omitempty": true
+            },
+            "status": {
+              "type": "string",
+              "required": true,
+              "enum": [
+                "passed",
+                "escalated",
+                "skipped",
+                "not_run"
+              ]
+            }
+          }
         },
         "learnings": {
           "type": "object",
@@ -5992,6 +6195,30 @@
                   "type": "string",
                   "required": false,
                   "omitempty": true
+                }
+              }
+            },
+            "checks": {
+              "type": "array",
+              "required": false,
+              "nullable": true,
+              "items": {
+                "type": "object",
+                "required": false,
+                "fields": {
+                  "name": {
+                    "type": "string",
+                    "required": true
+                  },
+                  "reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "status": {
+                    "type": "string",
+                    "required": true
+                  }
                 }
               }
             },

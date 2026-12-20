@@ -554,7 +554,7 @@ struct BootTrayHint {
 static LAST_BOOT_TRAY_HINT: Mutex<Option<BootTrayHint>> = Mutex::new(None);
 
 fn boot_tray_hint_path() -> Option<PathBuf> {
-    crate::tool_config::default_config_dir().map(|dir| dir.join(BOOT_TRAY_HINT_FILE))
+    crate::path_layout::state_dir().map(|dir| dir.join(BOOT_TRAY_HINT_FILE))
 }
 
 fn read_bounded_regular_hint(path: &Path) -> Option<String> {
@@ -1041,6 +1041,18 @@ pub fn main_ready<R: Runtime>(app: &AppHandle<R>) -> WakePayload {
         }) {
             log::warn!(target: "desktop", "could not replay pending main events: {error}");
         }
+    }
+    if let Some(ready_path) = std::env::var_os("WAYLODE_STARTUP_READY_FILE") {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let marker = format!(
+            "{{\"ready\":true,\"pid\":{},\"epoch_ms\":{}}}\n",
+            std::process::id(),
+            now_ms
+        );
+        let _ = fs::write(ready_path, marker);
     }
     payload
 }

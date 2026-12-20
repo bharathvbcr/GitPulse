@@ -27,17 +27,14 @@ use crate::ipc_error::CommandError;
 pub async fn cmd_check_app_update(
     include_betas: Option<bool>,
     manual: Option<bool>,
-) -> crate::updates::UpdateCheck {
-    let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
+) -> crate::desktop::updater::UpdateCheck {
+    let channel = match include_betas {
+        Some(true) => crate::desktop::updater::ReleaseChannel::OssBeta,
+        Some(false) | None => crate::desktop::updater::load_channel()
+            .unwrap_or(crate::desktop::updater::ReleaseChannel::OssStable),
+    };
     let manual = manual.unwrap_or(false);
-    off_thread(move || {
-        Ok(crate::updates::check_for_update_with_options(
-            channel, manual,
-        ))
-    })
-    .await
-    .map_err(|e| e.message)
-    .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
+    crate::desktop::updater::check_channel_manifest_async(channel, manual).await
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
@@ -51,15 +48,21 @@ pub async fn cmd_mcp_info() -> Result<crate::insights::McpInfo, IpcError> {
 /// What connecting an installed agent to the GitPulse MCP server would do.
 /// Read-only: it stats `~/.local/bin` and asks each agent CLI `mcp get`.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPlan, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::plan_for_this_app())).await
+pub async fn cmd_agent_connect_plan(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectPlan, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::plan_for_this_app_with_options(&opts))).await
 }
 
 /// Applies the connect plan after the user confirmed the one shown. Rebuilds
 /// the plan itself, so only what is true now is written.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_connect_apply(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::apply_for_this_app_with_options(&opts))).await
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
@@ -264,6 +267,34 @@ pub async fn cmd_session_alerts_save(
     .await
 }
 
+/// The Lappi switches, socket availability, and what recording has done this process.
+///
+/// Backed by [`crate::lappi::backend::ProductionLappiBackend`] so desktop settings
+/// read/write `tool_config.rs` and live `lappi::view()` store status directly.
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings() -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(|| {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .load()
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings_save(
+    settings: crate::tool_config::LappiSettings,
+) -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(move || {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .save(settings)
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
 /// Host load as this app sees it: the sensor state with the last-known
 /// pressure and its age, the readings, and — when this process writes the
 /// snapshot — its sessions, launched trees, memguard and orphans
@@ -300,7 +331,7 @@ pub async fn cmd_host_load_leases(
         #[cfg(not(unix))]
         let misses = Err("build leases are not supported on this platform".to_string());
         Ok(crate::sysload::lease::status(
-            crate::tool_config::default_config_dir().as_deref(),
+            crate::path_layout::state_dir().as_deref(),
             &crate::tool_config::host_load_leases(),
             &load,
             misses,

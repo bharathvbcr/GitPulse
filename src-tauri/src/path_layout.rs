@@ -1,0 +1,639 @@
+//! Centralized Waylode directory layout (`PathLayout`) with Linux XDG separation.
+//!
+//! Three distinct roots separate user configuration, durable mutable state, and
+//! ephemeral runtime locks/sockets:
+//!
+//! - [`PathLayout::config_dir`]: `tools.json`, Tier-A user config, `spend-breakers.json`.
+//! - [`PathLayout::state_dir`]: `workbench.sqlite`, `repository-trust-v1/`,
+//!   `terminal-sessions.v1.jsonl`, `agy-workspaces/`, `spend-snapshot.json`,
+//!   `spend-live.jsonl`, and other durable per-user state.
+//! - [`PathLayout::runtime_dir`]: `wayloded/`, `pty-host/`, `manvi-host/serve.sock`,
+//!   `agent-notify.sock`, `approval-broker.sock`, and process locks.
+//!
+//! Precedence (deterministic, rejecting relative paths):
+//! 1. Explicit category override (`WAYLODE_CONFIG_DIR`, `WAYLODE_STATE_DIR`, `WAYLODE_RUNTIME_DIR`).
+//! 2. `WAYLODE_HOME` (`<home>/config`, `<home>/state`, `<home>/runtime`).
+//! 3. Platform defaults:
+//!    - macOS: `~/Library/Application Support/Waylode` (unified)
+//!    - Windows: `%APPDATA%\Waylode` (unified)
+//!    - Linux: `$XDG_CONFIG_HOME/waylode`, `$XDG_STATE_HOME/waylode`,
+//!      `$XDG_RUNTIME_DIR/waylode` (falling back to `<state_dir>/run` when
+//!      `XDG_RUNTIME_DIR` is unset/empty/relative).
+
+use crate::env_compat::{absolute_base, var_os_compat, xdg_base};
+use sha2::{Digest as _, Sha256};
+use std::ffi::OsString;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+pub const WAYLODE_HOME_ENV: &str = "WAYLODE_HOME";
+pub const WAYLODE_CONFIG_DIR_ENV: &str = "WAYLODE_CONFIG_DIR";
+pub const WAYLODE_STATE_DIR_ENV: &str = "WAYLODE_STATE_DIR";
+pub const WAYLODE_RUNTIME_DIR_ENV: &str = "WAYLODE_RUNTIME_DIR";
+
+/// Channel subdirectory names separating OSS and Labs profile databases.
+pub const CHANNEL_OSS: &str = "oss";
+pub const CHANNEL_LABS: &str = "labs";
+/// Active profile channel for this build (GitPulse OSS).
+pub const ACTIVE_CHANNEL: &str = CHANNEL_OSS;
+
+/// Maximum usable Unix domain socket path length excluding the trailing NUL
+/// (`sizeof(sockaddr_un.sun_path) - 1`: 103 on macOS, 107 on Linux).
+#[cfg(target_os = "macos")]
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 103;
+#[cfg(not(target_os = "macos"))]
+pub const MAX_UNIX_SOCKET_PATH_BYTES: usize = 107;
+
+/// Resolved Waylode root directories for configuration, durable state, and runtime files.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PathLayout {
+    pub config_dir: PathBuf,
+    pub state_dir: PathBuf,
+    pub runtime_dir: PathBuf,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EnvOverride {
+    Set(PathBuf),
+    Unset,
+    Invalid,
+}
+
+fn read_abs_override(val: Option<OsString>) -> EnvOverride {
+    match val {
+        None => EnvOverride::Unset,
+        Some(raw) if raw.is_empty() => EnvOverride::Unset,
+        Some(raw) => match absolute_base(Some(raw)) {
+            Some(path) => EnvOverride::Set(path),
+            None => EnvOverride::Invalid,
+        },
+    }
+}
+
+fn resolve_category_override(
+    category_val: Option<OsString>,
+    home_val: Option<OsString>,
+    home_subdir: &str,
+) -> EnvOverride {
+    match read_abs_override(category_val) {
+        EnvOverride::Set(path) => EnvOverride::Set(path),
+        EnvOverride::Invalid => EnvOverride::Invalid,
+        EnvOverride::Unset => match read_abs_override(home_val) {
+            EnvOverride::Set(home) => EnvOverride::Set(home.join(home_subdir)),
+            EnvOverride::Invalid => EnvOverride::Invalid,
+            EnvOverride::Unset => EnvOverride::Unset,
+        },
+    }
+}
+
+/// Platform default configuration directory for `app_name` / `linux_name` (ignoring `WAYLODE_*` overrides).
+pub(crate) fn platform_config_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("HOME")).map(|home| {
+            home.join("Library")
+                .join("Application Support")
+                .join(app_name)
+        })
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let _ = linux_name;
+        absolute_base(std::env::var_os("APPDATA")).map(|base| base.join(app_name))
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app_name;
+        xdg_base(
+            std::env::var_os("XDG_CONFIG_HOME"),
+            std::env::var_os("HOME"),
+            ".config",
+        )
+        .map(|base| base.join(linux_name))
+    }
+}
+
+/// Platform default durable state directory for `app_name` / `linux_name` (ignoring `WAYLODE_*` overrides).
+pub(crate) fn platform_state_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform_config_dir(app_name, linux_name)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        let _ = app_name;
+        xdg_base(
+            std::env::var_os("XDG_STATE_HOME"),
+            std::env::var_os("HOME"),
+            ".local/state",
+        )
+        .map(|base| base.join(linux_name))
+    }
+}
+
+/// Platform default runtime directory for `app_name` / `linux_name` (ignoring `WAYLODE_*` overrides).
+pub(crate) fn platform_runtime_dir(app_name: &str, linux_name: &str) -> Option<PathBuf> {
+    #[cfg(any(target_os = "macos", target_os = "windows"))]
+    {
+        platform_config_dir(app_name, linux_name)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if let Some(runtime) = absolute_base(std::env::var_os("XDG_RUNTIME_DIR")) {
+            return Some(runtime.join(linux_name));
+        }
+        platform_state_dir(app_name, linux_name).map(|state| state.join("run"))
+    }
+}
+
+/// Returns `true` when any Waylode path/config override environment variable is
+/// set and non-empty. Legacy `GitPulse` fallbacks and automatic Linux state
+/// migrations are suppressed whenever this returns `true` so hermetic tests and
+/// portable volumes never touch host OS profiles.
+pub fn any_override_active() -> bool {
+    [
+        WAYLODE_HOME_ENV,
+        WAYLODE_CONFIG_DIR_ENV,
+        WAYLODE_STATE_DIR_ENV,
+        WAYLODE_RUNTIME_DIR_ENV,
+    ]
+    .into_iter()
+    .any(|var| std::env::var_os(var).is_some_and(|v| !v.is_empty()))
+        || var_os_compat(
+            crate::tool_config::TOOL_CONFIG_ENV,
+            crate::tool_config::LEGACY_TOOL_CONFIG_ENV,
+        )
+        .is_some()
+}
+
+/// Resolves Waylode's configuration directory (`tools.json`, Tier-A user config,
+/// `spend-breakers.json`).
+pub fn config_dir() -> Option<PathBuf> {
+    match resolve_category_override(
+        std::env::var_os(WAYLODE_CONFIG_DIR_ENV),
+        std::env::var_os(WAYLODE_HOME_ENV),
+        "config",
+    ) {
+        EnvOverride::Set(dir) => Some(dir),
+        EnvOverride::Invalid => None,
+        EnvOverride::Unset => platform_config_dir("Waylode", "waylode"),
+    }
+}
+
+/// Resolves Waylode's durable state directory (`workbench.sqlite`,
+/// `repository-trust-v1/`, `terminal-sessions.v1.jsonl`, `agy-workspaces/`,
+/// `spend-snapshot.json`, `spend-live.jsonl`).
+pub fn state_dir() -> Option<PathBuf> {
+    match resolve_category_override(
+        std::env::var_os(WAYLODE_STATE_DIR_ENV),
+        std::env::var_os(WAYLODE_HOME_ENV),
+        "state",
+    ) {
+        EnvOverride::Set(dir) => Some(dir),
+        EnvOverride::Invalid => None,
+        EnvOverride::Unset => platform_state_dir("Waylode", "waylode"),
+    }
+}
+
+/// Resolves Waylode's ephemeral runtime directory (`wayloded/`, `pty-host/`,
+/// `manvi-host/serve.sock`, `agent-notify.sock`, `approval-broker.sock`).
+pub fn runtime_dir() -> Option<PathBuf> {
+    match resolve_category_override(
+        std::env::var_os(WAYLODE_RUNTIME_DIR_ENV),
+        std::env::var_os(WAYLODE_HOME_ENV),
+        "runtime",
+    ) {
+        EnvOverride::Set(dir) => Some(dir),
+        EnvOverride::Invalid => None,
+        EnvOverride::Unset => platform_runtime_dir("Waylode", "waylode"),
+    }
+}
+
+impl PathLayout {
+    /// Resolves all three roots from the current process environment.
+    pub fn resolve() -> Option<Self> {
+        Some(Self {
+            config_dir: config_dir()?,
+            state_dir: state_dir()?,
+            runtime_dir: runtime_dir()?,
+        })
+    }
+
+    /// Returns a validated Unix socket path under [`Self::runtime_dir`],
+    /// shortening with a warning if the candidate exceeds the OS `sun_path` limit.
+    pub fn socket_path(&self, rel: &str) -> PathBuf {
+        validated_socket_path_in(&self.runtime_dir, rel)
+    }
+}
+
+/// Validates that `path` fits inside the OS `sockaddr_un.sun_path` limit.
+pub fn validate_socket_path(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        let len = path.as_os_str().len();
+        if len > MAX_UNIX_SOCKET_PATH_BYTES {
+            return Err(format!(
+                "Unix socket path {} is {len} bytes, exceeding the {MAX_UNIX_SOCKET_PATH_BYTES}-byte OS sun_path limit",
+                path.display()
+            ));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Returns a validated Unix socket path for `rel` inside [`runtime_dir`],
+/// warning and shortening deterministically when a deep custom
+/// `WAYLODE_RUNTIME_DIR` would exceed the OS `sun_path` limit.
+pub fn runtime_socket_path(rel: &str) -> Option<PathBuf> {
+    let dir = runtime_dir()?;
+    Some(validated_socket_path_in(&dir, rel))
+}
+
+/// Returns a validated subdirectory inside [`runtime_dir`] that leaves at least
+/// `max_leaf_bytes` for socket filenames beneath it, warning and shortening
+/// deterministically if needed.
+pub fn runtime_subdir_validated(rel: &str, max_leaf_bytes: usize) -> Option<PathBuf> {
+    let dir = runtime_dir()?;
+    Some(validated_runtime_subdir_in(&dir, rel, max_leaf_bytes))
+}
+
+fn short_path_hash(input: &Path) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(input.to_string_lossy().as_bytes());
+    let digest = hasher.finalize();
+    digest[..6].iter().map(|b| format!("{b:02x}")).collect()
+}
+
+pub(crate) fn validated_socket_path_in(runtime_root: &Path, rel: &str) -> PathBuf {
+    let candidate = runtime_root.join(rel);
+    if validate_socket_path(&candidate).is_ok() {
+        return candidate;
+    }
+    let hash = short_path_hash(&candidate);
+    let in_runtime = runtime_root.join(format!("s-{hash}.sock"));
+    if validate_socket_path(&in_runtime).is_ok() {
+        log::warn!(
+            target: "path_layout",
+            "socket path {} exceeds {MAX_UNIX_SOCKET_PATH_BYTES}-byte sun_path limit; shortening to {}",
+            candidate.display(),
+            in_runtime.display()
+        );
+        return in_runtime;
+    }
+    let fallback = std::env::temp_dir().join(format!("wl-{hash}.sock"));
+    log::warn!(
+        target: "path_layout",
+        "socket path {} exceeds {MAX_UNIX_SOCKET_PATH_BYTES}-byte sun_path limit; using short fallback {}",
+        candidate.display(),
+        fallback.display()
+    );
+    fallback
+}
+
+pub(crate) fn validated_runtime_subdir_in(
+    runtime_root: &Path,
+    rel: &str,
+    max_leaf_bytes: usize,
+) -> PathBuf {
+    let candidate = runtime_root.join(rel);
+    #[cfg(unix)]
+    {
+        let total = candidate.as_os_str().len() + 1 + max_leaf_bytes;
+        if total > MAX_UNIX_SOCKET_PATH_BYTES {
+            let hash = short_path_hash(&candidate);
+            let in_runtime = runtime_root.join(format!("r-{hash}"));
+            if in_runtime.as_os_str().len() + 1 + max_leaf_bytes <= MAX_UNIX_SOCKET_PATH_BYTES {
+                log::warn!(
+                    target: "path_layout",
+                    "runtime subdir {} leaves insufficient room for {max_leaf_bytes}-byte socket under {MAX_UNIX_SOCKET_PATH_BYTES}-byte limit; shortening to {}",
+                    candidate.display(),
+                    in_runtime.display()
+                );
+                return in_runtime;
+            }
+            let fallback = std::env::temp_dir().join(format!("wl-{hash}"));
+            log::warn!(
+                target: "path_layout",
+                "runtime subdir {} leaves insufficient room for {max_leaf_bytes}-byte socket under {MAX_UNIX_SOCKET_PATH_BYTES}-byte limit; using short fallback {}",
+                candidate.display(),
+                fallback.display()
+            );
+            return fallback;
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = max_leaf_bytes;
+    candidate
+}
+
+/// Resolves a channel-scoped profile state directory (`<state_dir>/<channel>`).
+pub fn channel_state_dir(channel: &str) -> Option<PathBuf> {
+    Some(state_dir()?.join(channel))
+}
+
+/// Resolves a durable state file or directory `name` inside the given channel
+/// subdirectory (`<state_dir>/<channel>/<name>`), isolating edition databases
+/// (`oss/` vs `labs/`).
+pub fn resolve_channel_state_entry(channel: &str, name: &str) -> Option<PathBuf> {
+    Some(channel_state_dir(channel)?.join(name))
+}
+
+/// Resolves a durable state file or directory `name` inside [`state_dir`].
+///
+/// On Linux when no `WAYLODE_*` override is active and `state_dir != config_dir`,
+/// if `state_dir/name` does not yet exist while legacy `config_dir/name` exists,
+/// this migrates the entry cleanly into `state_dir` (including SQLite `-wal` and
+/// `-shm` companion files when `name` ends with `.sqlite`) or falls back to
+/// reading `config_dir/name` if migration cannot write.
+pub fn resolve_state_entry(name: &str) -> Option<PathBuf> {
+    let state = state_dir()?;
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    {
+        if !any_override_active() {
+            if let Some(config) = config_dir() {
+                if config != state {
+                    return Some(migrate_or_fallback_state_entry(&config, &state, name));
+                }
+            }
+        }
+    }
+    Some(state.join(name))
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+pub(crate) fn migrate_or_fallback_state_entry(
+    legacy_config_dir: &Path,
+    state_dir: &Path,
+    name: &str,
+) -> PathBuf {
+    let target = state_dir.join(name);
+    if target.exists() {
+        return target;
+    }
+    let legacy = legacy_config_dir.join(name);
+    if !legacy.exists() {
+        return target;
+    }
+    if let Err(err) = ensure_private_dir(state_dir) {
+        log::warn!(
+            target: "path_layout",
+            "cannot create state dir {} for migrating {}: {err}; falling back to {}",
+            state_dir.display(),
+            name,
+            legacy.display()
+        );
+        return legacy;
+    }
+    if let Err(err) = move_path_with_fallback(&legacy, &target) {
+        log::warn!(
+            target: "path_layout",
+            "cannot migrate {} from {} to {}: {err}; falling back to legacy path",
+            name,
+            legacy.display(),
+            target.display()
+        );
+        return legacy;
+    }
+    // Keep SQLite WAL/SHM companion files alongside the moved database.
+    if name.ends_with(".sqlite") {
+        for suffix in ["-wal", "-shm"] {
+            let companion_name = format!("{name}{suffix}");
+            let legacy_comp = legacy_config_dir.join(&companion_name);
+            let target_comp = state_dir.join(&companion_name);
+            if legacy_comp.exists() && !target_comp.exists() {
+                if let Err(err) = move_path_with_fallback(&legacy_comp, &target_comp) {
+                    log::warn!(
+                        target: "path_layout",
+                        "cannot migrate SQLite companion {}: {err}",
+                        companion_name
+                    );
+                }
+            }
+        }
+    }
+    target
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn ensure_private_dir(dir: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dir)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    Ok(())
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn move_path_with_fallback(src: &Path, dst: &Path) -> std::io::Result<()> {
+    match fs::rename(src, dst) {
+        Ok(()) => Ok(()),
+        Err(rename_err) => {
+            // Cross-device rename (EXDEV) fallback: copy then remove source.
+            let meta = fs::symlink_metadata(src)?;
+            if meta.file_type().is_symlink() {
+                return Err(rename_err);
+            }
+            if meta.is_dir() {
+                copy_dir_recursive(src, dst)?;
+                fs::remove_dir_all(src)?;
+            } else {
+                fs::copy(src, dst)?;
+                fs::remove_file(src)?;
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
+fn copy_dir_recursive(src: &Path, dst: &Path) -> std::io::Result<()> {
+    fs::create_dir_all(dst)?;
+    for entry in fs::read_dir(src)? {
+        let entry = entry?;
+        let file_type = entry.file_type()?;
+        if file_type.is_symlink() {
+            continue;
+        }
+        let dst_path = dst.join(entry.file_name());
+        if file_type.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if file_type.is_file() {
+            fs::copy(entry.path(), dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::test_support::env::{bind_env, env_serial};
+
+    #[test]
+    fn precedence_category_overrides_win_over_waylode_home() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let wl_home = root.path().join("wl-home");
+        let wl_cfg = root.path().join("custom-cfg");
+        let wl_state = root.path().join("custom-state");
+        let wl_run = root.path().join("custom-run");
+
+        {
+            let _env = bind_env(&serial)
+                .set(WAYLODE_HOME_ENV, &wl_home)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV);
+            let layout = PathLayout::resolve().expect("layout from WAYLODE_HOME");
+            assert_eq!(layout.config_dir, wl_home.join("config"));
+            assert_eq!(layout.state_dir, wl_home.join("state"));
+            assert_eq!(layout.runtime_dir, wl_home.join("runtime"));
+            assert!(any_override_active());
+        }
+
+        {
+            let _env = bind_env(&serial)
+                .set(WAYLODE_HOME_ENV, &wl_home)
+                .set(WAYLODE_CONFIG_DIR_ENV, &wl_cfg)
+                .set(WAYLODE_STATE_DIR_ENV, &wl_state)
+                .set(WAYLODE_RUNTIME_DIR_ENV, &wl_run);
+            let layout = PathLayout::resolve().expect("layout from category overrides");
+            assert_eq!(layout.config_dir, wl_cfg);
+            assert_eq!(layout.state_dir, wl_state);
+            assert_eq!(layout.runtime_dir, wl_run);
+            assert!(any_override_active());
+        }
+    }
+
+    #[test]
+    fn relative_waylode_overrides_are_rejected() {
+        let serial = env_serial();
+        for var in [
+            WAYLODE_HOME_ENV,
+            WAYLODE_CONFIG_DIR_ENV,
+            WAYLODE_STATE_DIR_ENV,
+            WAYLODE_RUNTIME_DIR_ENV,
+        ] {
+            let _env = bind_env(&serial)
+                .remove(WAYLODE_HOME_ENV)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .set(var, "relative/waylode/dir");
+            assert_eq!(
+                PathLayout::resolve(),
+                None,
+                "relative {var} must be rejected"
+            );
+            assert!(
+                any_override_active(),
+                "relative {var} must still suppress legacy fallback"
+            );
+        }
+    }
+
+    #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+    #[test]
+    fn linux_xdg_defaults_separate_config_state_and_runtime() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let xdg_cfg = root.path().join("xdg-cfg");
+        let xdg_state = root.path().join("xdg-state");
+        let xdg_run = root.path().join("xdg-run");
+
+        {
+            let _env = bind_env(&serial)
+                .remove(WAYLODE_HOME_ENV)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .set("XDG_CONFIG_HOME", &xdg_cfg)
+                .set("XDG_STATE_HOME", &xdg_state)
+                .set("XDG_RUNTIME_DIR", &xdg_run);
+            let layout = PathLayout::resolve().expect("linux xdg layout");
+            assert_eq!(layout.config_dir, xdg_cfg.join("waylode"));
+            assert_eq!(layout.state_dir, xdg_state.join("waylode"));
+            assert_eq!(layout.runtime_dir, xdg_run.join("waylode"));
+        }
+
+        // Unset XDG_RUNTIME_DIR falls back to <state_dir>/run.
+        {
+            let _env = bind_env(&serial)
+                .remove(WAYLODE_HOME_ENV)
+                .remove(WAYLODE_CONFIG_DIR_ENV)
+                .remove(WAYLODE_STATE_DIR_ENV)
+                .remove(WAYLODE_RUNTIME_DIR_ENV)
+                .set("XDG_CONFIG_HOME", &xdg_cfg)
+                .set("XDG_STATE_HOME", &xdg_state)
+                .remove("XDG_RUNTIME_DIR");
+            let layout = PathLayout::resolve().expect("linux xdg fallback layout");
+            assert_eq!(layout.runtime_dir, xdg_state.join("waylode").join("run"));
+        }
+    }
+
+    #[test]
+    fn migrate_or_fallback_moves_sqlite_with_wal_and_trust_dir() {
+        let root = tempfile::tempdir().expect("tempdir");
+        let legacy_cfg = root.path().join("cfg");
+        let state = root.path().join("state");
+        fs::create_dir_all(legacy_cfg.join("repository-trust-v1")).unwrap();
+        fs::write(legacy_cfg.join("workbench.sqlite"), b"db").unwrap();
+        fs::write(legacy_cfg.join("workbench.sqlite-wal"), b"wal").unwrap();
+        fs::write(
+            legacy_cfg.join("repository-trust-v1").join("repo.json"),
+            b"{}",
+        )
+        .unwrap();
+
+        let db = migrate_or_fallback_state_entry(&legacy_cfg, &state, "workbench.sqlite");
+        assert_eq!(db, state.join("workbench.sqlite"));
+        assert_eq!(fs::read(&db).unwrap(), b"db");
+        assert_eq!(
+            fs::read(state.join("workbench.sqlite-wal")).unwrap(),
+            b"wal"
+        );
+        assert!(!legacy_cfg.join("workbench.sqlite").exists());
+
+        let trust = migrate_or_fallback_state_entry(&legacy_cfg, &state, "repository-trust-v1");
+        assert_eq!(trust, state.join("repository-trust-v1"));
+        assert_eq!(fs::read(trust.join("repo.json")).unwrap(), b"{}");
+        assert!(!legacy_cfg.join("repository-trust-v1").exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn socket_path_shortens_when_exceeding_os_sun_path_limit() {
+        let deep = PathBuf::from(format!("/tmp/{}", "a".repeat(120)));
+        let sock = validated_socket_path_in(&deep, "agent-notify.sock");
+        assert!(
+            validate_socket_path(&sock).is_ok(),
+            "shortened socket path {} must fit under sun_path limit",
+            sock.display()
+        );
+        assert!(sock.to_string_lossy().ends_with(".sock"));
+
+        let short = PathBuf::from("/tmp/wl-ok");
+        let normal = validated_socket_path_in(&short, "agent-notify.sock");
+        assert_eq!(normal, short.join("agent-notify.sock"));
+    }
+
+    #[test]
+    fn channel_state_entry_isolates_oss_profile_under_oss_subdir() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let wl_state = root.path().join("state");
+        let _env = bind_env(&serial)
+            .remove(WAYLODE_HOME_ENV)
+            .set(WAYLODE_STATE_DIR_ENV, &wl_state);
+
+        assert_eq!(ACTIVE_CHANNEL, CHANNEL_OSS);
+        let db = resolve_channel_state_entry(ACTIVE_CHANNEL, "workbench.sqlite")
+            .expect("channel db path");
+        assert_eq!(db, wl_state.join("oss").join("workbench.sqlite"));
+    }
+}
