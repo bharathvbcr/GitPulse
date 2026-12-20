@@ -64,9 +64,10 @@
     BRANCH_OVERSCAN,
   } from "../sidebar/metrics";
   import { formatTimestamp, timestampTitle } from "../ui/timestampStyle";
-  import { plural } from "../format";
+  import { plural, signatureLabel } from "../format";
   import { densityStore } from "../stores/densityStore";
   import { portal } from "../dom/portal";
+  import Checkbox from "./Checkbox.svelte";
   import ChurnBar from "./ChurnBar.svelte";
   import {
     AlertTriangle,
@@ -86,6 +87,8 @@
     Plus,
     RefreshCw,
     Search,
+    ShieldAlert,
+    ShieldCheck,
     Sparkles,
     Star,
     Tag,
@@ -106,6 +109,19 @@
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
   const statusViewState = repoStore.repoStatusViewState;
   const isLoadingStore = repoStore.isLoading;
+  const tagSignatures = repoStore.tagSignatures;
+  const verifyingTags = repoStore.verifyingTags;
+
+  interface CreateTagRequest {
+    at?: { name: string; commitId: string };
+    target: ReturnType<typeof repoStore.captureTarget>;
+  }
+  let createTagRequest = $state<CreateTagRequest | null>(null);
+  let createTagName = $state("");
+  let createTagMessage = $state("");
+  let createTagSign = $state(false);
+  let createTagSigningKey = $state("");
+  let creatingTag = $state(false);
 
   // Row heights follow the density store AND the row-layout preference, so
   // window math, row styles, and app.css's content-visibility hint can never
@@ -679,22 +695,52 @@
     };
   }
 
-  async function runCreateTag(at?: { name: string; commitId: string }) {
+  function runCreateTag(at?: { name: string; commitId: string }) {
     closeMenu();
-    // The repository this was asked about, held across the prompt.
+    // The repository this was asked about, held across the dialog.
     const target = repoStore.captureTarget();
-    const name = await askText({
-      title: at ? `Create tag at ${at.name}` : "Create tag at HEAD",
-      message: at
-        ? `Tag name pointing at ${at.commitId.slice(0, 7)}:`
-        : "Tag name for the current HEAD:",
-      placeholder: "v1.0.0",
-      confirmLabel: "Create tag",
-    });
-    const trimmed = name?.trim();
+    createTagName = "";
+    createTagMessage = "";
+    createTagSign = false;
+    createTagSigningKey = "";
+    createTagRequest = { at, target };
+  }
+
+  async function submitCreateTag(e: SubmitEvent) {
+    e.preventDefault();
+    if (!createTagRequest || creatingTag) return;
+    const trimmed = createTagName.trim();
     if (!trimmed) return;
-    const outcome = await repoStore.createTag(trimmed, at?.commitId, undefined, target);
-    reportFailure(outcome, "Couldn't create the tag");
+    const req = createTagRequest;
+    const rawMsg = createTagMessage.trim();
+    const message = rawMsg || (createTagSign ? `Tag ${trimmed}` : undefined);
+    const signingKey = createTagSigningKey.trim() || undefined;
+    creatingTag = true;
+    try {
+      const outcome = createTagSign
+        ? await repoStore.createTag(trimmed, req.at?.commitId, message, req.target, {
+            sign: true,
+            signingKey,
+          })
+        : await repoStore.createTag(trimmed, req.at?.commitId, message, req.target);
+      createTagRequest = null;
+      reportFailure(outcome, "Couldn't create the tag");
+    } finally {
+      creatingTag = false;
+    }
+  }
+
+  async function runVerifyTagSignature(tag: TagInfo) {
+    closeMenu({ restoreFocus: true });
+    const check = await repoStore.verifyTagSignature(tag.name);
+    const label = signatureLabel(check);
+    if (check && label.ok) {
+      toastStore.success(`${tag.name}: ${label.text}${check.signer ? ` (${check.signer})` : ""}`);
+    } else if (check) {
+      toastStore.info(`${tag.name}: ${label.text}`);
+    } else {
+      toastStore.error(`Couldn't verify signature for ${tag.name}`);
+    }
   }
 
   async function runDeleteTag(tag: TagInfo) {
@@ -1189,6 +1235,9 @@
 {/snippet}
 
 {#snippet tagRow(row: TagRow, isRowSelected: boolean)}
+  {@const tagCheck = $tagSignatures[row.tag.name]}
+  {@const tagVerifying = Boolean($verifyingTags[row.tag.name])}
+  {@const tagSig = tagCheck !== undefined || tagVerifying ? signatureLabel(tagCheck, tagVerifying) : null}
   <button
     type="button"
     onclick={() => selectRef(row.tag.name)}
@@ -1201,6 +1250,22 @@
   >
     <Tag size={12} class="text-textMuted shrink-0" />
     {@render highlightedLabel(row.tag.name, debouncedQuery)}
+    {#if tagSig}
+      <span
+        class="shrink-0 inline-flex items-center gap-0.5 text-micro {tagSig.ok ? 'text-ok' : 'text-textMuted'}"
+        data-testid="sidebar-tag-signature"
+        title={tagCheck
+          ? `${tagSig.text}${tagCheck.signer ? ` (${tagCheck.signer})` : ""}${tagCheck.key ? ` · ${tagCheck.key}` : ""}`
+          : tagSig.text}
+      >
+        {#if tagSig.ok}
+          <ShieldCheck size={11} />
+        {:else}
+          <ShieldAlert size={11} />
+        {/if}
+        <span class="truncate max-w-20">{tagSig.text}</span>
+      </span>
+    {/if}
     {#if row.tag.compared_to && row.tag.commits_ahead_of_base > 0}
       <!-- Only shown for a tag that was compared AND holds work the base does
            not: a release tag sitting on main needs no chip, and a tag that
@@ -1555,6 +1620,91 @@
   />
 {/if}
 
+{#if createTagRequest}
+  <div
+    use:portal={"body"}
+    class="fixed inset-0 flex items-center justify-center bg-black/50 p-4"
+    style="z-index: {LAYERS.MODAL};"
+    role="dialog"
+    aria-modal="true"
+    aria-label={createTagRequest.at ? `Create tag at ${createTagRequest.at.name}` : "Create tag at HEAD"}
+    data-testid="create-tag-dialog"
+  >
+    <form
+      onsubmit={submitCreateTag}
+      class="gp-card w-full max-w-sm space-y-3 p-4 shadow-xl"
+    >
+      <div class="flex items-center justify-between gap-2">
+        <h2 class="text-sm font-semibold text-textPrimary">
+          {createTagRequest.at ? `Create tag at ${createTagRequest.at.name}` : "Create tag at HEAD"}
+        </h2>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          aria-label="Close"
+          onclick={() => { createTagRequest = null; }}
+        >
+          <X size={14} />
+        </button>
+      </div>
+      <p class="text-meta text-textMuted">
+        {createTagRequest.at
+          ? `Tag pointing at ${createTagRequest.at.commitId.slice(0, 7)}:`
+          : "Tag for the current HEAD:"}
+      </p>
+      <input
+        class="gp-field w-full font-mono"
+        placeholder="v1.0.0"
+        aria-label="Tag name"
+        bind:value={createTagName}
+        required
+      />
+      <input
+        class="gp-field w-full"
+        maxlength="4096"
+        placeholder={createTagSign ? "Tag message (required for signed tags)" : "Tag message (optional, creates annotated tag)"}
+        aria-label="Tag message"
+        bind:value={createTagMessage}
+      />
+      <div class="rounded-lg bg-surfaceHover p-2 space-y-2">
+        <Checkbox
+          checked={createTagSign}
+          onchange={(next) => (createTagSign = next)}
+          label="Sign tag"
+          description="Sign this tag with Git's configured GPG or SSH key."
+        />
+        {#if createTagSign}
+          <input
+            class="gp-field w-full font-mono"
+            placeholder="Signing key ID or path (optional)"
+            aria-label="Signing key"
+            bind:value={createTagSigningKey}
+          />
+        {/if}
+      </div>
+      <div class="flex justify-end gap-2 pt-1">
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          onclick={() => { createTagRequest = null; }}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          class="gp-btn"
+          data-size="sm"
+          data-variant="primary"
+          disabled={!createTagName.trim() || creatingTag}
+        >
+          Create tag
+        </button>
+      </div>
+    </form>
+  </div>
+{/if}
+
 {#if createMenuOpen}
   <div
     bind:this={createMenuEl}
@@ -1669,6 +1819,9 @@
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => { const name = t.name; closeMenu(); selectRef(name); }}>
         <Tag size={12} /> Filter history
+      </button>
+      <button role="menuitem" class="gp-menu-item" onclick={() => void runVerifyTagSignature(t)}>
+        <ShieldCheck size={12} /> Verify signature
       </button>
       <button role="menuitem" class="gp-menu-item" onclick={() => void copyText(t.name)}>
         <Copy size={12} /> Copy name

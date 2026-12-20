@@ -302,6 +302,8 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
         "light".into(),
         Some(head.clone()),
         None,
+        None,
+        None,
     ));
     result.expect("lightweight tag");
     seen.assert_run_as_judged("create lightweight tag", 1);
@@ -311,6 +313,8 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
         "noted".into(),
         None,
         Some("a message".into()),
+        None,
+        None,
     ));
     result.expect("annotated tag");
     seen.assert_run_as_judged("create annotated tag", 1);
@@ -323,6 +327,8 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
         repo.clone(),
         "v1.0.0".into(),
         "Release v1.0.0".into(),
+        None,
+        None,
         None,
     ));
     result.expect("publish release");
@@ -367,7 +373,14 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     assert_blocked(result);
     seen.assert_nothing_mutated("rename branch");
 
-    let (result, seen) = fx.observe(cmd_create_tag(repo.clone(), "t".into(), Some(head), None));
+    let (result, seen) = fx.observe(cmd_create_tag(
+        repo.clone(),
+        "t".into(),
+        Some(head),
+        None,
+        None,
+        None,
+    ));
     assert_blocked(result);
     seen.assert_nothing_mutated("create tag");
 
@@ -379,6 +392,8 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
         repo.clone(),
         "v2.0.0".into(),
         "Release v2.0.0".into(),
+        None,
+        None,
         None,
     ));
     assert_blocked(result);
@@ -486,7 +501,14 @@ fn adv_edge_inputs_keep_judged_equal_to_run() {
         "x:y",
         "tag with space",
     ] {
-        let (r, s) = fx.observe(cmd_create_tag(repo.clone(), name.into(), None, None));
+        let (r, s) = fx.observe(cmd_create_tag(
+            repo.clone(),
+            name.into(),
+            None,
+            None,
+            None,
+            None,
+        ));
         tally(&format!("create tag {name:?}"), r.map(|_| ()), &s);
         let (r, s) = fx.observe(cmd_delete_tag(repo.clone(), name.into()));
         tally(&format!("delete tag {name:?}"), r.map(|_| ()), &s);
@@ -643,4 +665,69 @@ fn restore_file_from_commit_runs_the_judged_line_and_refuses_when_denied() {
         std::fs::read_to_string(fx.path().join("app.txt")).unwrap(),
         "one\n"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn signed_tag_and_release_commands_run_exact_judged_argv() {
+    let fx = Fixture::new(ALLOW);
+    let repo = fx.repo.clone();
+    let key_dir = tempfile::tempdir().unwrap();
+    let key_path = key_dir.path().join("id_ed25519");
+    use crate::procguard::LockedSpawn;
+    let status = std::process::Command::new("ssh-keygen")
+        .args([
+            "-q",
+            "-t",
+            "ed25519",
+            "-N",
+            "",
+            "-f",
+            key_path.to_str().unwrap(),
+        ])
+        .status_locked()
+        .expect("ssh-keygen");
+    assert!(status.success());
+    let pub_key = key_dir
+        .path()
+        .join("id_ed25519.pub")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    git(fx.path(), &["config", "gpg.format", "ssh"]);
+    git(fx.path(), &["config", "user.signingkey", &pub_key]);
+
+    let (result, seen) = fx.observe(cmd_create_tag(
+        repo.clone(),
+        "v1.0.0-s".into(),
+        None,
+        Some("Signed tag".into()),
+        Some(true),
+        None,
+    ));
+    result.expect("signed tag -s");
+    seen.assert_run_as_judged("create signed tag -s", 1);
+
+    let (result, seen) = fx.observe(cmd_create_tag(
+        repo.clone(),
+        "v1.0.0-u".into(),
+        None,
+        Some("Signed tag with key".into()),
+        Some(true),
+        Some(pub_key.clone()),
+    ));
+    result.expect("signed tag -u");
+    seen.assert_run_as_judged("create signed tag -u", 1);
+
+    let (result, seen) = fx.observe(cmd_publish_release(
+        repo,
+        "v1.1.0".into(),
+        "Signed Release v1.1.0".into(),
+        None,
+        Some(true),
+        Some(pub_key),
+    ));
+    result.expect("signed publish release");
+    seen.assert_run_as_judged("signed publish release", 2);
 }
