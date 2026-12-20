@@ -581,10 +581,21 @@ jobs:
             exit 1
           fi
 
+      - name: Read Companion Pins
+        id: pins
+        shell: bash
+        run: |
+          set -euo pipefail
+          DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          echo "devmap_rev=$DEVMAP_REV" >> "$GITHUB_OUTPUT"
+          echo "manvi_rev=$MANVI_REV" >> "$GITHUB_OUTPUT"
+
       - name: Checkout DevCouncil Sidecar Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/DevCouncil
+          ref: ${{ steps.pins.outputs.devmap_rev }}
           path: _suite_deps/DevCouncil
           persist-credentials: false
 
@@ -592,6 +603,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: bharathvbcr/Manvi
+          ref: ${{ steps.pins.outputs.manvi_rev }}
           path: _suite_deps/Manvi
           persist-credentials: false
 
@@ -690,6 +702,11 @@ jobs:
           cp "${RUNNER_TEMP}/manvi${EXT}" "${STAGE_DIR}/manvi${EXT}"
           cp "${RUNNER_TEMP}/anthropic-account${EXT}" "${STAGE_DIR}/anthropic-account${EXT}"
           cp "_suite_deps/Manvi/crates/manvi-desktop/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"
+
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact manvi manvi-desktop anthropic-account)
+          for bin in "${expected[@]}"; do
+            test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
+          done
 
           ASSET="waylode-suite-${VERSION}-${TARGET}.${ARCHIVE_EXT}"
           if [ "$ARCHIVE_EXT" = "zip" ]; then
