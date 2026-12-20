@@ -1,4 +1,5 @@
 use super::*;
+use crate::graph::{MainlineHint, RefKind};
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
 

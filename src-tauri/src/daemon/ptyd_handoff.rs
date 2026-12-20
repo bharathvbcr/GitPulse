@@ -342,3 +342,149 @@ pub fn connect_and_hello_once(
         other => Err(format!("unexpected ptyd frame during hello: {other:?}")),
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn ptyd_takeover_retries_through_post_fin_drain_race_and_succeeds() {
+        use crate::terminal::host::proto::{self, Envelope, Hello, HostFrame, Request, PROTOCOL};
+        use std::io::BufReader;
+        use std::os::unix::net::UnixListener;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let dir = tempfile::tempdir().unwrap();
+        let sock_path = dir.path().join("ptyd-race.sock");
+        let listener = UnixListener::bind(&sock_path).unwrap();
+
+        let first_occupied = Arc::new(AtomicBool::new(false));
+        let draining = Arc::new(AtomicBool::new(false));
+        let refused_during_drain = Arc::new(AtomicUsize::new(0));
+        let stop_server = Arc::new(AtomicBool::new(false));
+
+        let f_occ = Arc::clone(&first_occupied);
+        let f_drain = Arc::clone(&draining);
+        let f_refused = Arc::clone(&refused_during_drain);
+        let f_stop = Arc::clone(&stop_server);
+
+        let server = std::thread::spawn(move || {
+            listener.set_nonblocking(true).unwrap();
+            let mut accepted = 0usize;
+            while !f_stop.load(Ordering::Acquire) && accepted < 10 {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        accepted += 1;
+                        stream.set_nonblocking(false).unwrap();
+                        let f_occ = Arc::clone(&f_occ);
+                        let f_drain = Arc::clone(&f_drain);
+                        let f_refused = Arc::clone(&f_refused);
+                        std::thread::spawn(move || {
+                            let mut reader = BufReader::new(stream.try_clone().unwrap());
+                            let Ok(Some((hdr, _))) = proto::read_frame(&mut reader) else {
+                                return;
+                            };
+                            let Ok(Envelope { id, request }) = proto::decode::<Envelope>(&hdr)
+                            else {
+                                return;
+                            };
+                            if let Request::Hello { .. } = request {
+                                if f_occ.load(Ordering::Acquire) || f_drain.load(Ordering::Acquire)
+                                {
+                                    f_refused.fetch_add(1, Ordering::AcqRel);
+                                    let _ = proto::write_frame(
+                                        &mut stream,
+                                        &HostFrame::Reply {
+                                            id,
+                                            ok: None,
+                                            error: Some(
+                                                "Another Waylode window is connected to this terminal host."
+                                                    .into(),
+                                            ),
+                                        },
+                                        &[],
+                                    );
+                                    return;
+                                }
+                                f_occ.store(true, Ordering::Release);
+                                let reply = Hello {
+                                    protocol: PROTOCOL,
+                                    build: "test".into(),
+                                    pid: std::process::id(),
+                                    sessions: 1,
+                                };
+                                let _ = proto::write_frame(
+                                    &mut stream,
+                                    &HostFrame::Reply {
+                                        id,
+                                        ok: Some(serde_json::to_value(reply).unwrap()),
+                                        error: None,
+                                    },
+                                    &[],
+                                );
+                                while let Ok(Some(_)) = proto::read_frame(&mut reader) {}
+                                f_drain.store(true, Ordering::Release);
+                                f_occ.store(false, Ordering::Release);
+                                std::thread::sleep(Duration::from_millis(140));
+                                f_drain.store(false, Ordering::Release);
+                            }
+                        });
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let coord = PtydHandoffCoordinator::new();
+        let daemon_hello = coord
+            .daemon_attach_ptyd(&sock_path, "0.2.0", Duration::from_secs(2))
+            .expect("daemon attached to ptyd");
+        assert_eq!(daemon_hello.sessions, 1);
+        assert!(coord.holds_ptyd_link());
+
+        let race_policy = HandoffRetryPolicy {
+            post_fin_drain: Duration::from_millis(10),
+            retry_interval: Duration::from_millis(30),
+            max_attempts: 15,
+            total_deadline: Duration::from_secs(3),
+            io_timeout: Duration::from_secs(1),
+        };
+        let result = desktop_takeover_and_connect(&sock_path, "0.2.0", race_policy, || {
+            let ack = coord.handle_takeover(TakeoverPtydRequest {
+                desktop_pid: std::process::id(),
+            });
+            assert!(ack.released_prior_link);
+            assert_eq!(ack.handoff_grace_ms, HANDOFF_GRACE.as_millis() as u64);
+            Ok(ack)
+        })
+        .expect("desktop takeover must succeed after drain finishes");
+
+        assert!(!coord.holds_ptyd_link());
+        assert!(coord.is_desktop_active());
+        assert!(
+            result.attempts >= 2 && refused_during_drain.load(Ordering::Acquire) >= 1,
+            "test must exercise at least one hello-refused-during-drain retry (attempts={})",
+            result.attempts
+        );
+        assert_eq!(result.hello.sessions, 1);
+
+        drop(result.stream);
+        stop_server.store(true, Ordering::Release);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn drain_race_matches_both_the_current_and_the_pre_rename_ptyd_refusal() {
+        assert!(is_drain_race_error(
+            "Another Waylode window is connected to this terminal host."
+        ));
+        assert!(is_drain_race_error(
+            "Another GitPulse window is connected to this terminal host."
+        ));
+        assert!(!is_drain_race_error("protocol version mismatch"));
+    }
+}

@@ -380,39 +380,6 @@ jobs:
           RELEASE_TAG: ${{ inputs.tag }}
         run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$RELEASE_TAG" --require-authenticode
 
-      - name: Sign Release SHA256SUMS Manifest With GPG
-        env:
-          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
-          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
-          RELEASE_VERSION: ${{ inputs.version }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          if [ -z "${GPG_PRIVATE_KEY:-}" ]; then
-            echo "::error::Missing required release-signing secret: GPG_PRIVATE_KEY"
-            exit 1
-          fi
-          GNUPGHOME=$(mktemp -d)
-          export GNUPGHOME
-          chmod 700 "$GNUPGHOME"
-          trap 'rm --recursive --force "$GNUPGHOME"' EXIT
-
-          printf '%s' "$GPG_PRIVATE_KEY" | gpg --batch --import
-          SUMS_DIR="$RUNNER_TEMP/checksums-signed"
-          install -d "$SUMS_DIR"
-          SUMS_FILE="$SUMS_DIR/Waylode_${RELEASE_VERSION}_SHA256SUMS.txt"
-          (
-            cd "$RUNNER_TEMP/release-assets"
-            find . -maxdepth 1 -type f -printf '%f\n' | LC_ALL=C sort | while IFS= read -r f; do
-              sha256sum "$f"
-            done
-          ) > "$SUMS_FILE"
-          if [ -n "${GPG_PASSPHRASE:-}" ]; then
-            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --yes --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign --output "${SUMS_FILE}.asc" "$SUMS_FILE"
-          else
-            gpg --batch --yes --armor --detach-sign --output "${SUMS_FILE}.asc" "$SUMS_FILE"
-          fi
-          gpg --batch --verify "${SUMS_FILE}.asc" "$SUMS_FILE"
       - name: Upload Signatures And Update Metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -424,13 +391,6 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
-      - name: Upload Signed Checksums Signature
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
-        with:
-          name: release-checksums-signature
-          path: ${{ runner.temp }}/checksums-signed/Waylode_*_SHA256SUMS.txt.asc
-          if-no-files-found: error
-          retention-days: 1
       - name: Upload Signed OS Installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

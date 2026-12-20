@@ -1015,7 +1015,7 @@ pub fn order_pull_requests(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git_in, init_repo};
+    use crate::test_support::{git_in, git_repo};
     use serde_json::json;
     use std::fs;
 
@@ -1034,7 +1034,7 @@ mod tests {
 
     #[test]
     fn staging_ref_set_cleans_up_refs_on_drop() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         let oid = make_commit(root, "a.txt", "1\n", "init");
 
@@ -1053,7 +1053,7 @@ mod tests {
 
     #[test]
     fn cross_pr_conflict_detection_and_devmap_topological_ordering() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         make_commit(root, "src/core.rs", "pub fn core() {}\n", "base core");
         make_commit(root, "src/app.rs", "pub fn app() {}\n", "base app");
@@ -1198,7 +1198,7 @@ mod tests {
 
     #[test]
     fn pairwise_merges_report_truncated_when_exceeding_pair_cap() {
-        let dir = init_repo();
+        let dir = git_repo();
         let root = dir.path();
         make_commit(root, "base.txt", "0\n", "base");
         let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
