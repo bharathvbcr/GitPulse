@@ -31,6 +31,7 @@ use crate::engine::git_cli::{
 use crate::engine::git_writer::{
     absent_oid_for_len, is_full_oid, validate_ref_name, SNAPSHOT_IDENTITY_ARGS,
 };
+use crate::engine::land_queue::{ScratchVerificationPolicy, ScratchVerifyOutcome};
 use crate::engine::object_quarantine::ObjectQuarantine;
 use crate::engine::process::{DEFAULT_TIMEOUT, MAX_OUTPUT_BYTES};
 use crate::ipc_error::CommandError;
@@ -350,38 +351,31 @@ impl FileResolutionVerdict {
     }
 }
 
-/// Scoped lookup key for cached tree-OID verification verdicts.
+/// Scoped key for cached tree-OID verification outcomes.
 ///
-/// Keying by `(tree_oid, policy, runner_fingerprint)` ensures that a verdict
-/// recorded under a weaker policy or different CI runner configuration never
-/// satisfies a stricter verification request.
+/// Keying by `(tree_oid, policy, runner_fingerprint)` guarantees that a
+/// verification recorded under one policy or runner configuration cannot be
+/// reused after `.waylode/ci.toml`, CI manifests, or branch verification
+/// policy changes.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct VerifiedTreeKey {
     pub tree_oid: String,
-    pub policy: String,
+    pub policy: ScratchVerificationPolicy,
     pub runner_fingerprint: String,
 }
 
 impl VerifiedTreeKey {
     pub fn new(
         tree_oid: impl Into<String>,
-        policy: impl Into<String>,
+        policy: ScratchVerificationPolicy,
         runner_fingerprint: impl Into<String>,
     ) -> Self {
         Self {
             tree_oid: tree_oid.into(),
-            policy: policy.into(),
+            policy,
             runner_fingerprint: runner_fingerprint.into(),
         }
     }
-}
-
-/// Cached passing verification verdict for a [`VerifiedTreeKey`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct VerifiedTreeRecord {
-    /// `true` when the full test suite passed (`FullSuitePassed`); `false` when
-    /// only narrowed affected tests passed (`NarrowedPassed`).
-    pub full_suite: bool,
 }
 
 /// Thread-safe handle to the scoped `(tree_oid, policy, runner_fingerprint)`
@@ -389,7 +383,7 @@ pub struct VerifiedTreeRecord {
 /// lookahead workers.
 #[derive(Debug, Default, Clone)]
 pub struct ScopedTreeVerificationCache {
-    inner: Arc<RwLock<HashMap<VerifiedTreeKey, VerifiedTreeRecord>>>,
+    inner: Arc<RwLock<HashMap<VerifiedTreeKey, ScratchVerifyOutcome>>>,
 }
 
 impl ScopedTreeVerificationCache {
@@ -397,58 +391,85 @@ impl ScopedTreeVerificationCache {
         Self::default()
     }
 
-    /// Records a passing tree verdict for `key`, rejecting invalid or
-    /// non-lowercase tree OIDs.
+    /// Records that `tree_oid` (exact Git tree object ID, never a commit SHA)
+    /// passed verification with `outcome` under `(policy, runner_fingerprint)`.
+    ///
+    /// Fails closed if `tree_oid` is not a full lowercase OID, if
+    /// `runner_fingerprint` is empty, or if `outcome` does not satisfy
+    /// `policy` (e.g. `NarrowedPassed` under `RequireFullSuite`).
     pub fn insert(
         &self,
-        key: VerifiedTreeKey,
-        record: VerifiedTreeRecord,
+        tree_oid: &str,
+        policy: ScratchVerificationPolicy,
+        runner_fingerprint: &str,
+        outcome: ScratchVerifyOutcome,
     ) -> Result<(), CommandError> {
-        if !is_full_lowercase_oid(&key.tree_oid) {
+        if !is_full_lowercase_oid(tree_oid) {
+            return Err(format!("Invalid tree OID for verification cache: {tree_oid:?}").into());
+        }
+        if runner_fingerprint.trim().is_empty() {
+            return Err("Empty runner fingerprint for verification cache".into());
+        }
+        if !outcome.satisfies(policy) {
             return Err(format!(
-                "Invalid tree OID for verification cache: {:?}",
-                key.tree_oid
+                "Verification outcome {outcome:?} does not satisfy policy {}",
+                policy.as_str()
             )
             .into());
         }
+        let key = VerifiedTreeKey {
+            tree_oid: tree_oid.to_string(),
+            policy,
+            runner_fingerprint: runner_fingerprint.to_string(),
+        };
         let mut map = self
             .inner
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.entry(key)
-            .and_modify(|existing| {
-                // Never downgrade a FullSuitePassed record to NarrowedPassed.
-                existing.full_suite = existing.full_suite || record.full_suite;
-            })
-            .or_insert(record);
+        // Never downgrade a recorded FullSuitePassed to NarrowedPassed for the same key.
+        if matches!(map.get(&key), Some(ScratchVerifyOutcome::FullSuitePassed)) {
+            return Ok(());
+        }
+        map.insert(key, outcome);
         Ok(())
     }
 
-    /// Looks up a cached passing verdict for `(tree_oid, policy, runner_fingerprint)`.
+    /// Looks up the cached [`ScratchVerifyOutcome`] for
+    /// `(tree_oid, policy, runner_fingerprint)`.
+    ///
+    /// Returns `None` on invalid OID, empty fingerprint, cache miss, or if the
+    /// stored outcome does not satisfy `policy`.
     pub fn get(
         &self,
         tree_oid: &str,
-        policy: &str,
+        policy: ScratchVerificationPolicy,
         runner_fingerprint: &str,
-    ) -> Option<VerifiedTreeRecord> {
-        if !is_full_lowercase_oid(tree_oid) {
+    ) -> Option<ScratchVerifyOutcome> {
+        if !is_full_lowercase_oid(tree_oid) || runner_fingerprint.trim().is_empty() {
             return None;
         }
         let key = VerifiedTreeKey {
             tree_oid: tree_oid.to_string(),
-            policy: policy.to_string(),
+            policy,
             runner_fingerprint: runner_fingerprint.to_string(),
         };
         let map = self
             .inner
             .read()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        map.get(&key).copied()
+        map.get(&key)
+            .copied()
+            .filter(|outcome| outcome.satisfies(policy))
     }
 
-    /// Returns `true` when `(tree_oid, policy, runner_fingerprint)` has a cached
-    /// passing verification verdict.
-    pub fn is_verified(&self, tree_oid: &str, policy: &str, runner_fingerprint: &str) -> bool {
+    /// Returns `true` iff `(tree_oid, policy, runner_fingerprint)` has an active
+    /// cached verification outcome that satisfies `policy`.
+    pub fn is_verified(
+        &self,
+        tree_oid: &str,
+        policy: ScratchVerificationPolicy,
+        runner_fingerprint: &str,
+    ) -> bool {
         self.get(tree_oid, policy, runner_fingerprint).is_some()
     }
 
@@ -469,7 +490,6 @@ impl ScopedTreeVerificationCache {
 pub struct ConflictVerdictCache {
     verdicts: HashMap<ConflictFileKey, FileResolutionVerdict>,
     current_keys: HashSet<ConflictFileKey>,
-    verified_trees: HashSet<String>,
     scoped_verified_trees: ScopedTreeVerificationCache,
 }
 
@@ -514,45 +534,47 @@ impl ConflictVerdictCache {
     }
 
     /// Records that `tree_oid` (exact Git tree object ID, never a commit SHA)
-    /// passed verification.
-    pub fn mark_verified_tree(&mut self, tree_oid: &str) -> Result<(), CommandError> {
-        if !is_full_lowercase_oid(tree_oid) {
-            return Err(format!("Invalid tree OID for verification cache: {tree_oid:?}").into());
-        }
-        self.verified_trees.insert(tree_oid.to_string());
-        Ok(())
-    }
-
-    /// Records a scoped passing verdict for `(tree_oid, policy, runner_fingerprint)`
-    /// and also marks `tree_oid` in the legacy verified tree set for `decide_land`.
-    pub fn mark_verified_tree_scoped(
+    /// passed verification with `outcome` under `(policy, runner_fingerprint)`.
+    ///
+    /// Fails closed if `tree_oid` is not a full lowercase OID, if
+    /// `runner_fingerprint` is empty, or if `outcome` does not satisfy
+    /// `policy` (e.g. `NarrowedPassed` under `RequireFullSuite`).
+    pub fn mark_verified_tree(
         &mut self,
         tree_oid: &str,
-        policy: &str,
+        policy: ScratchVerificationPolicy,
         runner_fingerprint: &str,
-        full_suite: bool,
+        outcome: ScratchVerifyOutcome,
     ) -> Result<(), CommandError> {
-        self.scoped_verified_trees.insert(
-            VerifiedTreeKey::new(tree_oid, policy, runner_fingerprint),
-            VerifiedTreeRecord { full_suite },
-        )?;
-        self.verified_trees.insert(tree_oid.to_string());
-        Ok(())
+        self.scoped_verified_trees
+            .insert(tree_oid, policy, runner_fingerprint, outcome)
     }
 
-    /// Looks up a scoped passing verdict for `(tree_oid, policy, runner_fingerprint)`.
-    pub fn get_verified_tree_scoped(
+    /// Looks up the cached [`ScratchVerifyOutcome`] for
+    /// `(tree_oid, policy, runner_fingerprint)`.
+    ///
+    /// Returns `None` on invalid OID, empty fingerprint, cache miss, or if the
+    /// stored outcome does not satisfy `policy`.
+    pub fn verified_tree_outcome(
         &self,
         tree_oid: &str,
-        policy: &str,
+        policy: ScratchVerificationPolicy,
         runner_fingerprint: &str,
-    ) -> Option<VerifiedTreeRecord> {
+    ) -> Option<ScratchVerifyOutcome> {
         self.scoped_verified_trees
             .get(tree_oid, policy, runner_fingerprint)
     }
 
-    pub fn is_tree_verified(&self, tree_oid: &str) -> bool {
-        is_full_lowercase_oid(tree_oid) && self.verified_trees.contains(tree_oid)
+    /// Returns `true` iff `(tree_oid, policy, runner_fingerprint)` has an active
+    /// cached verification outcome that satisfies `policy`.
+    pub fn is_tree_verified(
+        &self,
+        tree_oid: &str,
+        policy: ScratchVerificationPolicy,
+        runner_fingerprint: &str,
+    ) -> bool {
+        self.scoped_verified_trees
+            .is_verified(tree_oid, policy, runner_fingerprint)
     }
 }
 
@@ -4081,51 +4103,71 @@ mod tests {
         let mut verdicts = ConflictVerdictCache::default();
         let tree_a = "a".repeat(40);
         let tree_b = "b".repeat(40);
-        let policy_narrow = "accept_narrowed";
-        let policy_full = "require_full_suite";
+        let policy_narrow = ScratchVerificationPolicy::AcceptNarrowed;
+        let policy_full = ScratchVerificationPolicy::RequireFullSuite;
         let fp_1 = "runner-fp-1";
         let fp_2 = "runner-fp-2";
 
         // Invalid OIDs are ignored fail-closed.
         assert!(verdicts
-            .mark_verified_tree_scoped("not-an-oid", policy_narrow, fp_1, true)
+            .mark_verified_tree(
+                "not-an-oid",
+                policy_narrow,
+                fp_1,
+                ScratchVerifyOutcome::FullSuitePassed
+            )
             .is_err());
         assert!(verdicts
-            .get_verified_tree_scoped("not-an-oid", policy_narrow, fp_1)
+            .verified_tree_outcome("not-an-oid", policy_narrow, fp_1)
             .is_none());
 
         // Scoped by (tree_oid, policy, runner_fingerprint).
         verdicts
-            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, false)
+            .mark_verified_tree(
+                &tree_a,
+                policy_narrow,
+                fp_1,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
             .expect("valid tree OID must insert");
         assert_eq!(
-            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
-            Some(VerifiedTreeRecord { full_suite: false })
+            verdicts.verified_tree_outcome(&tree_a, policy_narrow, fp_1),
+            Some(ScratchVerifyOutcome::NarrowedPassed)
         );
         assert!(verdicts
-            .get_verified_tree_scoped(&tree_a, policy_full, fp_1)
+            .verified_tree_outcome(&tree_a, policy_full, fp_1)
             .is_none());
         assert!(verdicts
-            .get_verified_tree_scoped(&tree_a, policy_narrow, fp_2)
+            .verified_tree_outcome(&tree_a, policy_narrow, fp_2)
             .is_none());
         assert!(verdicts
-            .get_verified_tree_scoped(&tree_b, policy_narrow, fp_1)
+            .verified_tree_outcome(&tree_b, policy_narrow, fp_1)
             .is_none());
 
-        // Upgrading full_suite: false -> true succeeds, but true -> false never downgrades.
+        // Upgrading NarrowedPassed -> FullSuitePassed succeeds, but FullSuitePassed -> NarrowedPassed never downgrades.
         verdicts
-            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, true)
+            .mark_verified_tree(
+                &tree_a,
+                policy_narrow,
+                fp_1,
+                ScratchVerifyOutcome::FullSuitePassed,
+            )
             .expect("upgrade must succeed");
         assert_eq!(
-            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
-            Some(VerifiedTreeRecord { full_suite: true })
+            verdicts.verified_tree_outcome(&tree_a, policy_narrow, fp_1),
+            Some(ScratchVerifyOutcome::FullSuitePassed)
         );
         verdicts
-            .mark_verified_tree_scoped(&tree_a, policy_narrow, fp_1, false)
+            .mark_verified_tree(
+                &tree_a,
+                policy_narrow,
+                fp_1,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
             .expect("non-downgrade insert must succeed");
         assert_eq!(
-            verdicts.get_verified_tree_scoped(&tree_a, policy_narrow, fp_1),
-            Some(VerifiedTreeRecord { full_suite: true })
+            verdicts.verified_tree_outcome(&tree_a, policy_narrow, fp_1),
+            Some(ScratchVerifyOutcome::FullSuitePassed)
         );
 
         // Concurrent multi-thread reads/writes on shared ScopedTreeVerificationCache.
@@ -4136,19 +4178,18 @@ mod tests {
                 std::thread::spawn(move || {
                     for iter in 0..32 {
                         let oid = format!("{tid:02x}{iter:02x}{}", "0".repeat(36));
-                        let key = VerifiedTreeKey::new(oid, policy_full, fp_1);
+                        let outcome = if iter % 2 == 0 {
+                            ScratchVerifyOutcome::FullSuitePassed
+                        } else {
+                            ScratchVerifyOutcome::NarrowedPassed
+                        };
                         cache
-                            .insert(
-                                key.clone(),
-                                VerifiedTreeRecord {
-                                    full_suite: iter % 2 == 0,
-                                },
-                            )
+                            .insert(&oid, policy_narrow, fp_1, outcome)
                             .expect("valid OID must insert");
                         let rec = cache
-                            .get(&key.tree_oid, &key.policy, &key.runner_fingerprint)
+                            .get(&oid, policy_narrow, fp_1)
                             .expect("inserted entry must be readable");
-                        assert_eq!(rec.full_suite, iter % 2 == 0);
+                        assert_eq!(rec, outcome);
                     }
                 })
             })
@@ -4157,5 +4198,112 @@ mod tests {
             h.join().expect("worker thread must not panic");
         }
         assert!(shared.len() >= 8 * 32 + 1);
+    }
+
+    #[test]
+    fn conflict_verdict_cache_scopes_verified_trees_by_policy_and_fingerprint() {
+        let mut cache = ConflictVerdictCache::new();
+        let tree_oid = "0123456789abcdef0123456789abcdef01234567";
+        let fp_a = "aaaa1111";
+        let fp_b = "bbbb2222";
+
+        // Reject invalid OID, empty fingerprint, or outcome that fails policy.
+        assert!(cache
+            .mark_verified_tree(
+                "not-an-oid",
+                ScratchVerificationPolicy::AcceptNarrowed,
+                fp_a,
+                ScratchVerifyOutcome::FullSuitePassed,
+            )
+            .is_err());
+        assert!(cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::AcceptNarrowed,
+                "   ",
+                ScratchVerifyOutcome::FullSuitePassed,
+            )
+            .is_err());
+        assert!(cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::RequireFullSuite,
+                fp_a,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
+            .is_err());
+        assert!(cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::PromoteToFullSuite,
+                fp_a,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
+            .is_err());
+
+        // Record NarrowedPassed under AcceptNarrowed + fp_a.
+        cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::AcceptNarrowed,
+                fp_a,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
+            .expect("NarrowedPassed is valid under AcceptNarrowed");
+
+        assert_eq!(
+            cache.verified_tree_outcome(tree_oid, ScratchVerificationPolicy::AcceptNarrowed, fp_a,),
+            Some(ScratchVerifyOutcome::NarrowedPassed)
+        );
+        assert!(cache.is_tree_verified(tree_oid, ScratchVerificationPolicy::AcceptNarrowed, fp_a));
+
+        // Policy mismatch and fingerprint mismatch must miss.
+        assert_eq!(
+            cache.verified_tree_outcome(
+                tree_oid,
+                ScratchVerificationPolicy::RequireFullSuite,
+                fp_a,
+            ),
+            None
+        );
+        assert_eq!(
+            cache.verified_tree_outcome(
+                tree_oid,
+                ScratchVerificationPolicy::PromoteToFullSuite,
+                fp_a,
+            ),
+            None
+        );
+        assert_eq!(
+            cache.verified_tree_outcome(tree_oid, ScratchVerificationPolicy::AcceptNarrowed, fp_b,),
+            None
+        );
+
+        // Upgrading same key to FullSuitePassed succeeds and is never downgraded back.
+        cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::AcceptNarrowed,
+                fp_a,
+                ScratchVerifyOutcome::FullSuitePassed,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.verified_tree_outcome(tree_oid, ScratchVerificationPolicy::AcceptNarrowed, fp_a,),
+            Some(ScratchVerifyOutcome::FullSuitePassed)
+        );
+        cache
+            .mark_verified_tree(
+                tree_oid,
+                ScratchVerificationPolicy::AcceptNarrowed,
+                fp_a,
+                ScratchVerifyOutcome::NarrowedPassed,
+            )
+            .unwrap();
+        assert_eq!(
+            cache.verified_tree_outcome(tree_oid, ScratchVerificationPolicy::AcceptNarrowed, fp_a,),
+            Some(ScratchVerifyOutcome::FullSuitePassed),
+            "FullSuitePassed must never be downgraded to NarrowedPassed"
+        );
     }
 }

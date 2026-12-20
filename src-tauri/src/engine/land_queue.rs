@@ -37,8 +37,7 @@ use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
     read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
-    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache, VerifiedTreeKey,
-    VerifiedTreeRecord,
+    LandAnswer, LandDecisionInput, ProposedFileInput, ScopedTreeVerificationCache,
 };
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
@@ -83,7 +82,7 @@ static PACK_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Policy controlling how `verify_in_scratch` handles DevMap-narrowed
 /// (`"passed-affected"`) CI:local verdicts versus full-suite (`"passed"`) verdicts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ScratchVerificationPolicy {
     /// Accept passing DevMap-narrowed (`"passed-affected"`) verdicts for
     /// landing without advancing `refs/gitpulse/green/<target_branch>` (which
@@ -158,6 +157,20 @@ pub enum ScratchVerifyOutcome {
     /// accepted under [`ScratchVerificationPolicy::AcceptNarrowed`]. Green-ref
     /// advancement is governed by [`NarrowedGreenRefPolicy`].
     NarrowedPassed,
+}
+
+impl ScratchVerifyOutcome {
+    /// Returns `true` iff this outcome satisfies `policy`.
+    ///
+    /// `FullSuitePassed` satisfies all policies; `NarrowedPassed` satisfies
+    /// only [`ScratchVerificationPolicy::AcceptNarrowed`] and is never
+    /// promoted to satisfy `PromoteToFullSuite` or `RequireFullSuite`.
+    pub fn satisfies(self, policy: ScratchVerificationPolicy) -> bool {
+        match self {
+            Self::FullSuitePassed => true,
+            Self::NarrowedPassed => policy == ScratchVerificationPolicy::AcceptNarrowed,
+        }
+    }
 }
 
 /// Configuration knobs for [`LandQueueRegistry`].
@@ -433,6 +446,9 @@ pub struct LandTelemetry {
     /// Number of binary bisection splits performed before this submission
     /// resolved (`0` when the initial batch succeeded without bisection).
     pub bisection_steps: usize,
+    /// Number of scratch verification runs skipped due to a scoped
+    /// `(tree_oid, policy, runner_fingerprint)` pre-verify cache hit.
+    pub tree_verify_cache_hits: usize,
     /// Number of speculative merge-train hits reused for this submission's batch.
     pub speculative_train_hits: usize,
     /// Number of speculative merge-train invalidations incurred before this
@@ -1476,17 +1492,6 @@ impl LandQueueRegistry {
         crate::sysload::free_bytes
     }
 
-    fn runner_fingerprint(&self, repo: &Path) -> String {
-        #[cfg(test)]
-        if self.policy_verifier.is_some() {
-            return "test:policy_verifier".to_string();
-        }
-        if self.scratch_verifier.is_some() {
-            return "test:scratch_verifier".to_string();
-        }
-        crate::ci_local::runner_fingerprint(repo)
-    }
-
     /// Returns `true` when scratch pool capacity, disk headroom, and host CPU
     /// parallelism allow concurrent scratch worktrees for parallel bisection or
     /// speculative lookahead. Degrades gracefully to sequential bisection
@@ -1525,49 +1530,9 @@ impl LandQueueRegistry {
         base_tip: &str,
         candidate_tip: &str,
         candidate_tree_oid: Option<&str>,
-        conflict_cache: &Mutex<ConflictVerdictCache>,
         scoped_cache: &ScopedTreeVerificationCache,
     ) -> Result<ScratchVerifyResult, LandError> {
         let policy = self.config.resolve_verification_policy(repo, target_branch);
-        let runner_fp = self.runner_fingerprint(repo);
-
-        if let Some(tree_oid) = candidate_tree_oid {
-            if let Some(record) = scoped_cache.get(tree_oid, policy.as_str(), &runner_fp) {
-                let cached_outcome = if record.full_suite {
-                    Some(ScratchVerifyOutcome::FullSuitePassed)
-                } else if policy == ScratchVerificationPolicy::AcceptNarrowed {
-                    Some(ScratchVerifyOutcome::NarrowedPassed)
-                } else {
-                    None
-                };
-                if let Some(outcome) = cached_outcome {
-                    {
-                        let mut cache = conflict_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        let _ = cache.mark_verified_tree(tree_oid);
-                    }
-                    #[cfg(test)]
-                    self.tree_cache_hits.fetch_add(1, Ordering::AcqRel);
-                    let (verified_tip, scratch_note) = self.evaluate_verified_green_ref(
-                        target_branch,
-                        candidate_tip,
-                        ScratchReport {
-                            fallback: None,
-                            verified: true,
-                        },
-                        Some(outcome),
-                    );
-                    return Ok(ScratchVerifyResult {
-                        verified_tip,
-                        verified_tree_oid: Some(tree_oid.to_string()),
-                        verify_outcome: Some(outcome),
-                        scratch_note,
-                    });
-                }
-            }
-        }
-
         let manifest = match policy {
             ScratchVerificationPolicy::RequireFullSuite => {
                 crate::ci_local::PreResolvedTestManifest::full_suite(format!(
@@ -1579,6 +1544,38 @@ impl LandQueueRegistry {
                 pre_resolve_affected_manifest(repo, base_tip, candidate_tip)
             }
         };
+        let runner_fp = crate::ci_local::compute_runner_fingerprint(repo, Some(&manifest));
+
+        if let Some(tree_oid) = candidate_tree_oid {
+            if let Some(outcome) = scoped_cache.get(tree_oid, policy, &runner_fp) {
+                #[cfg(test)]
+                self.tree_cache_hits.fetch_add(1, Ordering::AcqRel);
+                // Never advance refs/gitpulse/green/<target_branch> from a
+                // cached NarrowedPassed outcome; only FullSuitePassed advances
+                // the green ref on a cache hit.
+                let (verified_tip, scratch_note) = if outcome
+                    == ScratchVerifyOutcome::FullSuitePassed
+                {
+                    (Some(candidate_tip.to_string()), None)
+                } else {
+                    (
+                            None,
+                            Some(format!(
+                                "narrowed verification cache hit (passed-affected); skipped refs/gitpulse/green/{target_branch} advancement"
+                            )),
+                        )
+                };
+                return Ok(ScratchVerifyResult {
+                    verified_tip,
+                    verified_tree_oid: Some(tree_oid.to_string()),
+                    verify_outcome: Some(outcome),
+                    scratch_note,
+                    verify_scope: (policy, runner_fp),
+                    cache_hit: true,
+                });
+            }
+        }
+
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
@@ -1597,17 +1594,11 @@ impl LandQueueRegistry {
             Ok(report) => {
                 let mut verified_tree_oid: Option<String> = None;
                 if report.verified {
-                    let full_suite =
-                        matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed));
-                    if let Some(tree_oid) = candidate_tree_oid {
-                        let _ = scoped_cache.insert(
-                            VerifiedTreeKey::new(tree_oid, policy.as_str(), runner_fp),
-                            VerifiedTreeRecord { full_suite },
-                        );
-                        let mut cache = conflict_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        if cache.mark_verified_tree(tree_oid).is_ok() {
+                    if let (Some(tree_oid), Some(outcome)) = (candidate_tree_oid, verify_outcome) {
+                        if scoped_cache
+                            .insert(tree_oid, policy, &runner_fp, outcome)
+                            .is_ok()
+                        {
                             verified_tree_oid = Some(tree_oid.to_string());
                         }
                     }
@@ -1623,6 +1614,8 @@ impl LandQueueRegistry {
                     verified_tree_oid,
                     verify_outcome,
                     scratch_note,
+                    verify_scope: (policy, runner_fp),
+                    cache_hit: false,
                 })
             }
             Err(failure) => Err(map_integrate_failure(failure)),
@@ -1810,25 +1803,6 @@ impl LandQueueRegistry {
         let policy = self
             .config
             .resolve_verification_policy(&job.repo, &lane.key.target_branch);
-        let runner_fp = self.runner_fingerprint(&job.repo);
-        let scoped_cache = {
-            let cache = lane
-                .conflict_cache
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            cache.scoped_tree_cache()
-        };
-        if scoped_cache
-            .get(&tree_oid, policy.as_str(), &runner_fp)
-            .is_some()
-        {
-            return;
-        }
-
-        #[cfg(test)]
-        self.speculative_lookahead_runs
-            .fetch_add(1, Ordering::AcqRel);
-
         let manifest = match policy {
             ScratchVerificationPolicy::RequireFullSuite => {
                 crate::ci_local::PreResolvedTestManifest::full_suite(format!(
@@ -1841,6 +1815,22 @@ impl LandQueueRegistry {
                 pre_resolve_affected_manifest(&job.repo, &job.expected_next_tip, &attempt.cur_tip)
             }
         };
+        let runner_fp = crate::ci_local::compute_runner_fingerprint(&job.repo, Some(&manifest));
+        let scoped_cache = {
+            let cache = lane
+                .conflict_cache
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            cache.scoped_tree_cache()
+        };
+        if scoped_cache.get(&tree_oid, policy, &runner_fp).is_some() {
+            return;
+        }
+
+        #[cfg(test)]
+        self.speculative_lookahead_runs
+            .fetch_add(1, Ordering::AcqRel);
+
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut gate = |args: &[&str]| harness_policy_gate(&job.repo, args);
         let mut verifier = |scratch: &Path, candidate: &str| {
@@ -1863,18 +1853,8 @@ impl LandQueueRegistry {
                 return;
             }
             if report.verified {
-                let full_suite =
-                    matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed));
-                if full_suite || policy == ScratchVerificationPolicy::AcceptNarrowed {
-                    let _ = scoped_cache.insert(
-                        VerifiedTreeKey::new(tree_oid.clone(), policy.as_str(), runner_fp),
-                        VerifiedTreeRecord { full_suite },
-                    );
-                    let mut cache = lane
-                        .conflict_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    let _ = cache.mark_verified_tree(&tree_oid);
+                if let Some(outcome) = verify_outcome {
+                    let _ = scoped_cache.insert(&tree_oid, policy, &runner_fp, outcome);
                 }
             }
         }
@@ -2268,6 +2248,7 @@ impl LandQueueRegistry {
                                 solo_fallback: false,
                                 bisection_depth: 0,
                                 bisection_steps: 0,
+                                tree_verify_cache_hits: ready.tree_verify_cache_hits,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations: 0,
                                 plan_batch_index: None,
@@ -2297,6 +2278,7 @@ impl LandQueueRegistry {
                                     solo_fallback: false,
                                     bisection_depth: 0,
                                     bisection_steps: 0,
+                                    tree_verify_cache_hits: ready.tree_verify_cache_hits,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations: 0,
                                     plan_batch_index: None,
@@ -2360,6 +2342,7 @@ impl LandQueueRegistry {
                                     solo_fallback: false,
                                     bisection_depth: 0,
                                     bisection_steps: 0,
+                                    tree_verify_cache_hits: ready.tree_verify_cache_hits,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations: 0,
                                     plan_batch_index: None,
@@ -2457,6 +2440,7 @@ impl LandQueueRegistry {
         let mut quarantine_runs = 0usize;
         let mut cas_attempts = 0usize;
         let mut bisection_steps = 0usize;
+        let mut tree_verify_cache_hits = 0usize;
         let mut spawned_spec: Option<(
             Arc<AtomicBool>,
             String,
@@ -2589,6 +2573,7 @@ impl LandQueueRegistry {
                             &mut quarantine_runs,
                             &mut cas_attempts,
                             &mut bisection_steps,
+                            &mut tree_verify_cache_hits,
                             &mut auto_resolved_attempted,
                             &mut pending,
                             &mut final_outcomes,
@@ -2727,6 +2712,7 @@ impl LandQueueRegistry {
                                 solo_fallback: sub.from_hook_rejection,
                                 bisection_depth: sub.bisection_depth,
                                 bisection_steps,
+                                tree_verify_cache_hits,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations,
                                 plan_batch_index: meta.batch_index,
@@ -2758,6 +2744,7 @@ impl LandQueueRegistry {
                                     solo_fallback: sub.from_hook_rejection,
                                     bisection_depth: sub.bisection_depth,
                                     bisection_steps,
+                                    tree_verify_cache_hits,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations,
                                     plan_batch_index: meta.batch_index,
@@ -2822,6 +2809,7 @@ impl LandQueueRegistry {
                 let mut verified_tree_oid: Option<String> = None;
                 let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
                 let mut scratch_note: Option<String> = None;
+                let mut active_verify_scope: Option<(ScratchVerificationPolicy, String)> = None;
                 let any_verify = has_auto_resolved
                     || attempt
                         .members
@@ -2851,6 +2839,7 @@ impl LandQueueRegistry {
                                 train_invalidations,
                                 &lane_plan_meta,
                                 bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -2870,6 +2859,7 @@ impl LandQueueRegistry {
                                 &mut quarantine_runs,
                                 &mut cas_attempts,
                                 &mut bisection_steps,
+                                &mut tree_verify_cache_hits,
                                 &mut auto_resolved_attempted,
                                 &mut pending,
                                 &mut final_outcomes,
@@ -2892,6 +2882,7 @@ impl LandQueueRegistry {
                                 true,
                                 &lane_plan_meta,
                                 &mut bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -2907,10 +2898,13 @@ impl LandQueueRegistry {
                         &tip,
                         &attempt.cur_tip,
                         candidate_tree_oid.as_deref(),
-                        conflict_cache,
                         &scoped_cache,
                     ) {
                         Ok(res) => {
+                            if res.cache_hit {
+                                tree_verify_cache_hits += 1;
+                            }
+                            active_verify_scope = Some(res.verify_scope);
                             verified_tip = res.verified_tip;
                             verified_tree_oid = res.verified_tree_oid;
                             verify_outcome = res.verify_outcome;
@@ -2938,6 +2932,7 @@ impl LandQueueRegistry {
                                     train_invalidations,
                                     &lane_plan_meta,
                                     bisection_steps,
+                                    tree_verify_cache_hits,
                                     &mut final_outcomes,
                                     &mut pending,
                                 );
@@ -2957,6 +2952,7 @@ impl LandQueueRegistry {
                                     &mut quarantine_runs,
                                     &mut cas_attempts,
                                     &mut bisection_steps,
+                                    &mut tree_verify_cache_hits,
                                     &mut auto_resolved_attempted,
                                     &mut pending,
                                     &mut final_outcomes,
@@ -2979,6 +2975,7 @@ impl LandQueueRegistry {
                                     true,
                                     &lane_plan_meta,
                                     &mut bisection_steps,
+                                    tree_verify_cache_hits,
                                     &mut final_outcomes,
                                     &mut pending,
                                 );
@@ -2993,13 +2990,18 @@ impl LandQueueRegistry {
                         files: attempt.auto_resolved_verdicts.clone(),
                     };
                     let candidate_tree_str = candidate_tree_oid.as_deref().unwrap_or("");
-                    let cached_verified = {
-                        let cache = conflict_cache
-                            .lock()
-                            .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        verified_tree_oid
-                            .as_deref()
-                            .filter(|oid| cache.is_tree_verified(oid))
+                    let cached_verified = match (&verified_tree_oid, &active_verify_scope) {
+                        (Some(oid), Some((policy, fp))) => {
+                            let cache = conflict_cache
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                            if cache.is_tree_verified(oid, *policy, fp) {
+                                Some(oid.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
                     };
                     let decision = decide_land(&LandDecisionInput {
                         answer: Some(&answer),
@@ -3031,6 +3033,7 @@ impl LandQueueRegistry {
                                 train_invalidations,
                                 &lane_plan_meta,
                                 bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -3050,6 +3053,7 @@ impl LandQueueRegistry {
                                 &mut quarantine_runs,
                                 &mut cas_attempts,
                                 &mut bisection_steps,
+                                &mut tree_verify_cache_hits,
                                 &mut auto_resolved_attempted,
                                 &mut pending,
                                 &mut final_outcomes,
@@ -3072,6 +3076,7 @@ impl LandQueueRegistry {
                                 true,
                                 &lane_plan_meta,
                                 &mut bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -3131,6 +3136,7 @@ impl LandQueueRegistry {
                                     solo_fallback: sub.from_hook_rejection,
                                     bisection_depth: sub.bisection_depth,
                                     bisection_steps,
+                                    tree_verify_cache_hits,
                                     speculative_train_hits: speculative_hits,
                                     train_invalidations,
                                     plan_batch_index: meta.batch_index,
@@ -3194,6 +3200,7 @@ impl LandQueueRegistry {
                                                 solo_fallback: sub.from_hook_rejection,
                                                 bisection_depth: sub.bisection_depth,
                                                 bisection_steps,
+                                                tree_verify_cache_hits,
                                                 speculative_train_hits: speculative_hits,
                                                 train_invalidations,
                                                 plan_batch_index: meta.batch_index,
@@ -3240,6 +3247,7 @@ impl LandQueueRegistry {
                                 train_invalidations,
                                 &lane_plan_meta,
                                 bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -3259,6 +3267,7 @@ impl LandQueueRegistry {
                                 &mut quarantine_runs,
                                 &mut cas_attempts,
                                 &mut bisection_steps,
+                                &mut tree_verify_cache_hits,
                                 &mut auto_resolved_attempted,
                                 &mut pending,
                                 &mut final_outcomes,
@@ -3281,6 +3290,7 @@ impl LandQueueRegistry {
                                 allow_bisect,
                                 &lane_plan_meta,
                                 &mut bisection_steps,
+                                tree_verify_cache_hits,
                                 &mut final_outcomes,
                                 &mut pending,
                             );
@@ -3305,6 +3315,7 @@ impl LandQueueRegistry {
                             true,
                             &lane_plan_meta,
                             &mut bisection_steps,
+                            tree_verify_cache_hits,
                             &mut final_outcomes,
                             &mut pending,
                         );
@@ -3420,6 +3431,8 @@ impl LandQueueRegistry {
         let mut verified_tree_oid: Option<String> = None;
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut scratch_note: Option<String> = None;
+        let mut active_verify_scope: Option<(ScratchVerificationPolicy, String)> = None;
+        let mut tree_verify_cache_hits = 0usize;
         let any_verify = has_auto_resolved
             || attempt
                 .members
@@ -3441,45 +3454,81 @@ impl LandQueueRegistry {
                     pre_resolve_affected_manifest(&repo, spec_base_tip, &attempt.cur_tip)
                 }
             };
-            let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
-            let mut verifier = |scratch: &Path, candidate: &str| {
-                let outcome = self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
+            let runner_fingerprint =
+                crate::ci_local::compute_runner_fingerprint(&repo, Some(&manifest));
+            active_verify_scope = Some((policy, runner_fingerprint.clone()));
+
+            let cached_outcome = candidate_tree_oid.as_deref().and_then(|tree_oid| {
+                let cache = conflict_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                cache.verified_tree_outcome(tree_oid, policy, &runner_fingerprint)
+            });
+
+            if let Some(outcome) = cached_outcome {
+                tree_verify_cache_hits += 1;
                 verify_outcome = Some(outcome);
-                Ok(())
-            };
-            match verify_candidate_in_scratch_in_slot(
-                &repo,
-                &attempt.cur_tip,
-                slot_index,
-                &mut verifier,
-                &mut gate,
-            ) {
-                Ok(report) => {
-                    if report.verified {
-                        if let Some(ref tree_oid) = candidate_tree_oid {
-                            let mut cache = conflict_cache
-                                .lock()
-                                .unwrap_or_else(std::sync::PoisonError::into_inner);
-                            if cache.mark_verified_tree(tree_oid).is_ok() {
-                                verified_tree_oid = Some(tree_oid.clone());
+                verified_tree_oid = candidate_tree_oid.clone();
+                if outcome == ScratchVerifyOutcome::FullSuitePassed {
+                    verified_tip = Some(attempt.cur_tip.clone());
+                } else {
+                    scratch_note = Some(format!(
+                        "narrowed verification cache hit (passed-affected); skipped refs/gitpulse/green/{} advancement",
+                        lane.key.target_branch
+                    ));
+                }
+            } else {
+                let mut gate = |args: &[&str]| harness_policy_gate(&repo, args);
+                let mut verifier = |scratch: &Path, candidate: &str| {
+                    let outcome =
+                        self.verify_candidate(scratch, candidate, policy, Some(&manifest))?;
+                    verify_outcome = Some(outcome);
+                    Ok(())
+                };
+                match verify_candidate_in_scratch_in_slot(
+                    &repo,
+                    &attempt.cur_tip,
+                    slot_index,
+                    &mut verifier,
+                    &mut gate,
+                ) {
+                    Ok(report) => {
+                        if report.verified {
+                            if let (Some(ref tree_oid), Some(outcome)) =
+                                (&candidate_tree_oid, verify_outcome)
+                            {
+                                let mut cache = conflict_cache
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                                if cache
+                                    .mark_verified_tree(
+                                        tree_oid,
+                                        policy,
+                                        &runner_fingerprint,
+                                        outcome,
+                                    )
+                                    .is_ok()
+                                {
+                                    verified_tree_oid = Some(tree_oid.clone());
+                                }
                             }
                         }
+                        let (vt, note) = self.evaluate_verified_green_ref(
+                            &lane.key.target_branch,
+                            &attempt.cur_tip,
+                            report,
+                            verify_outcome,
+                        );
+                        verified_tip = vt;
+                        scratch_note = note;
                     }
-                    let (vt, note) = self.evaluate_verified_green_ref(
-                        &lane.key.target_branch,
-                        &attempt.cur_tip,
-                        report,
-                        verify_outcome,
-                    );
-                    verified_tip = vt;
-                    scratch_note = note;
-                }
-                Err(_) => {
-                    return Some(SpeculativePrepared {
-                        batch,
-                        base_tip: spec_base_tip.to_string(),
-                        prepared: SpeculativePrepOutcome::NeedsFullExecution,
-                    });
+                    Err(_) => {
+                        return Some(SpeculativePrepared {
+                            batch,
+                            base_tip: spec_base_tip.to_string(),
+                            prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                        });
+                    }
                 }
             }
         }
@@ -3489,13 +3538,18 @@ impl LandQueueRegistry {
                 files: attempt.auto_resolved_verdicts.clone(),
             };
             let candidate_tree_str = candidate_tree_oid.as_deref().unwrap_or("");
-            let cached_verified = {
-                let cache = conflict_cache
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                verified_tree_oid
-                    .as_deref()
-                    .filter(|oid| cache.is_tree_verified(oid))
+            let cached_verified = match (&verified_tree_oid, &active_verify_scope) {
+                (Some(oid), Some((policy, fp))) => {
+                    let cache = conflict_cache
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if cache.is_tree_verified(oid, *policy, fp) {
+                        Some(oid.as_str())
+                    } else {
+                        None
+                    }
+                }
+                _ => None,
             };
             let decision = decide_land(&LandDecisionInput {
                 answer: Some(&answer),
@@ -3524,6 +3578,7 @@ impl LandQueueRegistry {
                 verified_tip,
                 verify_outcome,
                 scratch_note,
+                tree_verify_cache_hits,
             }),
         })
     }
@@ -3622,6 +3677,7 @@ impl LandQueueRegistry {
         quarantine_runs: &mut usize,
         cas_attempts: &mut usize,
         bisection_steps: &mut usize,
+        tree_verify_cache_hits: &mut usize,
         auto_resolved_attempted: &mut HashSet<usize>,
         pending: &mut VecDeque<SubBatch>,
         final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
@@ -3801,7 +3857,6 @@ impl LandQueueRegistry {
                     &base_tip,
                     &attempt.cur_tip,
                     candidate_tree_oid.as_deref(),
-                    conflict_cache,
                     scoped_cache,
                 ) {
                     Ok(res) => res,
@@ -3823,6 +3878,12 @@ impl LandQueueRegistry {
                     verified_tree_oid: None,
                     verify_outcome: None,
                     scratch_note: None,
+                    verify_scope: (
+                        self.config
+                            .resolve_verification_policy(repo, &key.target_branch),
+                        String::new(),
+                    ),
+                    cache_hit: false,
                 }
             };
 
@@ -3835,10 +3896,13 @@ impl LandQueueRegistry {
                     let cache = conflict_cache
                         .lock()
                         .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    verify_res
-                        .verified_tree_oid
-                        .as_deref()
-                        .filter(|oid| cache.is_tree_verified(oid))
+                    verify_res.verified_tree_oid.as_deref().filter(|oid| {
+                        cache.is_tree_verified(
+                            oid,
+                            verify_res.verify_scope.0,
+                            &verify_res.verify_scope.1,
+                        )
+                    })
                 };
                 let decision = decide_land(&LandDecisionInput {
                     answer: Some(&answer),
@@ -3883,6 +3947,7 @@ impl LandQueueRegistry {
                                 quarantine_runs: &mut usize,
                                 cas_attempts: &mut usize,
                                 bisection_steps: &mut usize,
+                                tree_verify_cache_hits: usize,
                                 pending: &mut VecDeque<SubBatch>,
                                 final_outcomes: &mut [Option<Result<LandOutcome, LandError>>]|
          -> bool {
@@ -3909,6 +3974,7 @@ impl LandQueueRegistry {
                             solo_fallback: is_solo_fallback,
                             bisection_depth: next_depth,
                             bisection_steps: *bisection_steps,
+                            tree_verify_cache_hits,
                             speculative_train_hits: speculative_hits,
                             train_invalidations,
                             plan_batch_index: meta.batch_index,
@@ -3965,6 +4031,7 @@ impl LandQueueRegistry {
                                 solo_fallback: is_solo_fallback,
                                 bisection_depth: next_depth,
                                 bisection_steps: *bisection_steps,
+                                tree_verify_cache_hits,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations,
                                 plan_batch_index: meta.batch_index,
@@ -4031,6 +4098,7 @@ impl LandQueueRegistry {
                             train_invalidations,
                             lane_plan_meta,
                             *bisection_steps,
+                            tree_verify_cache_hits,
                             final_outcomes,
                             pending,
                         );
@@ -4059,6 +4127,7 @@ impl LandQueueRegistry {
                             allow_bisect,
                             lane_plan_meta,
                             bisection_steps,
+                            tree_verify_cache_hits,
                             final_outcomes,
                             pending,
                         );
@@ -4083,6 +4152,7 @@ impl LandQueueRegistry {
                         true,
                         lane_plan_meta,
                         bisection_steps,
+                        tree_verify_cache_hits,
                         final_outcomes,
                         pending,
                     );
@@ -4098,6 +4168,7 @@ impl LandQueueRegistry {
              quarantine_runs: usize,
              cas_attempts: usize,
              bisection_steps: &mut usize,
+             tree_verify_cache_hits: usize,
              auto_resolved_attempted: &mut HashSet<usize>,
              pending: &mut VecDeque<SubBatch>,
              final_outcomes: &mut [Option<Result<LandOutcome, LandError>>]| {
@@ -4125,6 +4196,7 @@ impl LandQueueRegistry {
                                 solo_fallback: from_hook_rejection && attempt.members.len() == 1,
                                 bisection_depth: next_depth,
                                 bisection_steps: *bisection_steps,
+                                tree_verify_cache_hits,
                                 speculative_train_hits: speculative_hits,
                                 train_invalidations,
                                 plan_batch_index: meta.batch_index,
@@ -4153,6 +4225,7 @@ impl LandQueueRegistry {
                         train_invalidations,
                         lane_plan_meta,
                         *bisection_steps,
+                        tree_verify_cache_hits,
                         final_outcomes,
                         pending,
                     );
@@ -4181,6 +4254,7 @@ impl LandQueueRegistry {
                         false,
                         lane_plan_meta,
                         bisection_steps,
+                        tree_verify_cache_hits,
                         final_outcomes,
                         pending,
                     );
@@ -4193,6 +4267,7 @@ impl LandQueueRegistry {
              quarantine_runs: &mut usize,
              cas_attempts: &mut usize,
              bisection_steps: &mut usize,
+             tree_verify_cache_hits: &mut usize,
              auto_resolved_attempted: &mut HashSet<usize>,
              pending: &mut VecDeque<SubBatch>,
              final_outcomes: &mut [Option<Result<LandOutcome, LandError>>]| {
@@ -4225,6 +4300,7 @@ impl LandQueueRegistry {
                                         solo_fallback: is_solo,
                                         bisection_depth: next_depth,
                                         bisection_steps: *bisection_steps,
+                                        tree_verify_cache_hits: *tree_verify_cache_hits,
                                         speculative_train_hits: speculative_hits,
                                         train_invalidations,
                                         plan_batch_index: meta.batch_index,
@@ -4246,6 +4322,9 @@ impl LandQueueRegistry {
                         verify_res,
                         is_solo_fallback,
                     } => {
+                        if verify_res.cache_hit {
+                            *tree_verify_cache_hits += 1;
+                        }
                         if !*tip_advanced {
                             // Publish the first passing half immediately via serialized CAS.
                             *tip_advanced = publish_verified(
@@ -4256,6 +4335,7 @@ impl LandQueueRegistry {
                                 quarantine_runs,
                                 cas_attempts,
                                 bisection_steps,
+                                *tree_verify_cache_hits,
                                 pending,
                                 final_outcomes,
                             );
@@ -4279,6 +4359,7 @@ impl LandQueueRegistry {
                             *quarantine_runs,
                             *cas_attempts,
                             bisection_steps,
+                            *tree_verify_cache_hits,
                             auto_resolved_attempted,
                             pending,
                             final_outcomes,
@@ -4310,6 +4391,7 @@ impl LandQueueRegistry {
                         quarantine_runs,
                         cas_attempts,
                         bisection_steps,
+                        tree_verify_cache_hits,
                         auto_resolved_attempted,
                         pending,
                         final_outcomes,
@@ -5048,6 +5130,8 @@ struct ScratchVerifyResult {
     verified_tree_oid: Option<String>,
     verify_outcome: Option<ScratchVerifyOutcome>,
     scratch_note: Option<String>,
+    verify_scope: (ScratchVerificationPolicy, String),
+    cache_hit: bool,
 }
 
 fn cancel_speculation_if_active(lane: &Lane) {
@@ -5111,6 +5195,7 @@ fn finalize_prefix_and_queue_dependents(
     train_invalidations: usize,
     lane_plan_meta: &[LandPlanMeta],
     bisection_steps: usize,
+    tree_verify_cache_hits: usize,
     final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
     pending: &mut VecDeque<SubBatch>,
 ) {
@@ -5141,6 +5226,7 @@ fn finalize_prefix_and_queue_dependents(
                         solo_fallback: sub.from_hook_rejection,
                         bisection_depth: sub.bisection_depth,
                         bisection_steps,
+                        tree_verify_cache_hits,
                         speculative_train_hits: speculative_hits,
                         train_invalidations,
                         plan_batch_index: meta.batch_index,
@@ -5173,6 +5259,7 @@ struct PreparedAttempt {
     verified_tip: Option<String>,
     verify_outcome: Option<ScratchVerifyOutcome>,
     scratch_note: Option<String>,
+    tree_verify_cache_hits: usize,
 }
 
 enum SpeculativePrepOutcome {
@@ -5323,6 +5410,7 @@ fn bisect_or_fail_sub_batch(
     allow_bisect: bool,
     lane_plan_meta: &[LandPlanMeta],
     bisection_steps: &mut usize,
+    tree_verify_cache_hits: usize,
     final_outcomes: &mut [Option<Result<LandOutcome, LandError>>],
     pending: &mut VecDeque<SubBatch>,
 ) {
@@ -5340,6 +5428,7 @@ fn bisect_or_fail_sub_batch(
         train_invalidations,
         lane_plan_meta,
         *bisection_steps,
+        tree_verify_cache_hits,
         final_outcomes,
         pending,
     );
@@ -8983,7 +9072,18 @@ mod tests {
         let mut req2 = LandRequest::new(repo, "solo-pass", "main", &oid_pass);
         req2.verify_in_scratch = true;
 
-        let outcomes = registry.submit_batch(vec![req1, req2]);
+        // Enqueue `solo-fail` before `solo-pass` within the 80ms batch window so
+        // both coalesce into one batch and, after hook rejection, `solo-fail` is
+        // bisected first against `base` (distinct tree OID from the combined
+        // batch) rather than rebuilding the already-verified combined tree.
+        let r1 = Arc::clone(&registry);
+        let t1 = std::thread::spawn(move || r1.submit(req1));
+        while registry.inner.lock().unwrap().lanes.is_empty() {
+            std::thread::yield_now();
+        }
+        let r2 = Arc::clone(&registry);
+        let t2 = std::thread::spawn(move || r2.submit(req2));
+        let outcomes = vec![t1.join().unwrap(), t2.join().unwrap()];
         assert_eq!(outcomes.len(), 2);
         assert!(
             matches!(outcomes[0], Err(LandError::Failed { .. })),
@@ -9329,6 +9429,8 @@ mod tests {
         let req2 = LandRequest::new(repo, "solo-narrow-2", "main", &oid2);
 
         let outcomes = registry.submit_batch(vec![req1, req2]);
+        let mut any_cache_hit = false;
+        let mut fresh_landed_oid = None;
         let mut landed_oids = Vec::new();
         for res in &outcomes {
             let ok = res
@@ -9336,6 +9438,19 @@ mod tests {
                 .expect("bisection fallback narrowed pass must land under AcceptNarrowed");
             assert!(ok.telemetry.solo_fallback);
             assert!(ok.telemetry.bisection_depth >= 1);
+            if ok.telemetry.tree_verify_cache_hits > 0 {
+                any_cache_hit = true;
+            } else {
+                fresh_landed_oid = Some(ok.landed_oid.clone());
+            }
+            let note = ok
+                .green_ref_note
+                .as_deref()
+                .expect("solo fallback narrowed pass must populate green_ref_note");
+            assert!(
+                note.contains("passed-affected") && note.contains("refs/gitpulse/green/main"),
+                "unexpected green_ref_note: {note}"
+            );
             assert!(ok.would_refuse.is_none());
             landed_oids.push(ok.landed_oid.clone());
         }
@@ -9344,10 +9459,17 @@ mod tests {
             landed_oids.contains(&main_tip),
             "main tip {main_tip} must be one of landed_oids {landed_oids:?}"
         );
+        assert!(
+            any_cache_hit,
+            "second bisected solo lane rebuilds the combined tree and must hit the pre-verify cache"
+        );
+        // The first solo lane ran fresh NarrowedPassed (advancing green ref);
+        // the second solo lane hit the cached NarrowedPassed entry from the
+        // rejected 2-member batch and must NOT advance refs/gitpulse/green/main.
         assert_eq!(
             git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
-            main_tip,
-            "default AdvanceGreenRef must advance refs/gitpulse/green/main on bisection NarrowedPassed"
+            fresh_landed_oid.expect("first solo lane must run fresh verification"),
+            "cached NarrowedPassed must not advance refs/gitpulse/green/main past fresh verified tip"
         );
     }
 
@@ -11599,6 +11721,330 @@ qa = "require_full_suite"
         assert!(
             registry.parallel_bisect_runs() >= 1,
             "hook rejection must route through half-batch parallel split"
+        );
+    }
+
+    #[test]
+    fn four_branch_batch_bisection_isolates_single_verify_failure_and_lands_three_clean() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let mut reqs = Vec::new();
+        for i in 0..4 {
+            let file = if i == 2 {
+                "broken_verify.txt".to_string()
+            } else {
+                format!("good_{i}.txt")
+            };
+            let oid = make_branch_commit(repo, &format!("four-v-{i}"), &file, "ok\n", &base);
+            reqs.push(LandRequest::new(repo, format!("four-v-{i}"), "main", oid));
+        }
+
+        let verify_calls = Arc::new(AtomicU64::new(0));
+        let verify_calls_ref = Arc::clone(&verify_calls);
+        let verifier: ScratchVerifier = Arc::new(move |scratch, _candidate| {
+            verify_calls_ref.fetch_add(1, Ordering::SeqCst);
+            if scratch.join("broken_verify.txt").exists() {
+                Err("unit test failed on broken_verify.txt".into())
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let outcomes = registry.submit_batch(reqs);
+        assert_eq!(outcomes.len(), 4);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
+        match &outcomes[2] {
+            Err(LandError::Failed { message }) => {
+                assert!(message.contains("broken_verify.txt"), "{message}");
+            }
+            other => panic!("expected branch 2 to fail verification, got {other:?}"),
+        }
+        assert!(outcomes[3].is_ok());
+
+        // N=4 with 1 culprit: at most 2*log2(4)+1 = 5 verify calls.
+        let calls = verify_calls.load(Ordering::SeqCst);
+        assert!(
+            calls <= 5,
+            "expected O(log 4) <= 5 verify calls, got {calls}"
+        );
+        let tree_files = git(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        assert!(tree_files.contains("good_0.txt"));
+        assert!(tree_files.contains("good_1.txt"));
+        assert!(tree_files.contains("good_3.txt"));
+        assert!(!tree_files.contains("broken_verify.txt"));
+    }
+
+    #[test]
+    fn four_branch_batch_hook_rejection_bisects_in_fewer_than_four_solo_attempts() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let mut reqs = Vec::new();
+        for i in 0..4 {
+            let file = if i == 2 {
+                "hook_culprit.txt".to_string()
+            } else {
+                format!("hook_clean_{i}.txt")
+            };
+            let oid = make_branch_commit(repo, &format!("four-h-{i}"), &file, "ok\n", &base);
+            let mut req = LandRequest::new(repo, format!("four-h-{i}"), "main", oid);
+            req.verify_in_scratch = false;
+            req.allow_solo_hook_fallback = true;
+            reqs.push(req);
+        }
+
+        let solo_attempts = Arc::new(AtomicU64::new(0));
+        let solo_attempts_ref = Arc::clone(&solo_attempts);
+        let gate: BatchUpdateGate = Arc::new(move |ctx| {
+            if ctx.member_count == 1 {
+                solo_attempts_ref.fetch_add(1, Ordering::SeqCst);
+            }
+            let files = git(ctx.repo, &["ls-tree", "-r", "--name-only", ctx.new_tip]);
+            if files.contains("hook_culprit.txt") {
+                BatchUpdateDecision::RejectHook("policy rejected hook_culprit.txt".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            gate,
+        ));
+
+        let outcomes = registry.submit_batch(reqs);
+        assert_eq!(outcomes.len(), 4);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_ok());
+        match &outcomes[2] {
+            Err(LandError::Rejected { message }) => {
+                assert!(message.contains("hook_culprit.txt"), "{message}");
+            }
+            other => panic!("expected branch 2 Rejected, got {other:?}"),
+        }
+        assert!(outcomes[3].is_ok());
+
+        let solo_count = solo_attempts.load(Ordering::SeqCst);
+        assert!(
+            solo_count < 4,
+            "expected fewer than 4 solo attempts via bisection, got {solo_count}"
+        );
+    }
+
+    #[test]
+    fn multi_culprit_batch_bisection_isolates_both_failing_branches_and_lands_clean_ones() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        let mut reqs = Vec::new();
+        for i in 0..4 {
+            let file = match i {
+                0 => "bad_left.txt".to_string(),
+                3 => "bad_right.txt".to_string(),
+                _ => format!("clean_mid_{i}.txt"),
+            };
+            let oid = make_branch_commit(repo, &format!("multi-{i}"), &file, "ok\n", &base);
+            reqs.push(LandRequest::new(repo, format!("multi-{i}"), "main", oid));
+        }
+
+        let verifier: ScratchVerifier = Arc::new(|scratch, _candidate| {
+            if scratch.join("bad_left.txt").exists() {
+                Err("failed bad_left".into())
+            } else if scratch.join("bad_right.txt").exists() {
+                Err("failed bad_right".into())
+            } else {
+                Ok(())
+            }
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(80),
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let outcomes = registry.submit_batch(reqs);
+        assert!(matches!(outcomes[0], Err(LandError::Failed { .. })));
+        assert!(outcomes[1].is_ok());
+        assert!(outcomes[2].is_ok());
+        assert!(matches!(outcomes[3], Err(LandError::Failed { .. })));
+
+        let tree_files = git(repo, &["ls-tree", "-r", "--name-only", "refs/heads/main"]);
+        assert!(tree_files.contains("clean_mid_1.txt"));
+        assert!(tree_files.contains("clean_mid_2.txt"));
+        assert!(!tree_files.contains("bad_left.txt"));
+        assert!(!tree_files.contains("bad_right.txt"));
+    }
+
+    #[test]
+    fn pre_verify_tree_cache_skips_scratch_verify_on_identical_tree_cas_retry_and_increments_telemetry(
+    ) {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "cache-retry", "cached.txt", "same tree\n", &base);
+
+        // First publish returns LostCas without changing the target tip, so the
+        // rebuild produces the exact same candidate_tree_oid under the same
+        // (policy, runner_fingerprint) and must hit the pre-verify cache.
+        let gate_calls = Arc::new(AtomicU64::new(0));
+        let gate_calls_ref = Arc::clone(&gate_calls);
+        let gate: BatchUpdateGate = Arc::new(move |_ctx| {
+            if gate_calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                BatchUpdateDecision::LostCas("transient cas race".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+
+        let verify_calls = Arc::new(AtomicU64::new(0));
+        let verify_calls_ref = Arc::clone(&verify_calls);
+        let verifier: PolicyScratchVerifier =
+            Arc::new(move |_scratch, _candidate, _policy, _manifest| {
+                verify_calls_ref.fetch_add(1, Ordering::SeqCst);
+                Ok(ScratchVerifyOutcome::FullSuitePassed)
+            });
+
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_policy_verifier(
+            LandQueueConfig::default(),
+            gate,
+            verifier,
+        ));
+
+        let mut req = LandRequest::new(repo, "cache-retry", "main", &oid);
+        req.verify_in_scratch = true;
+        let outcome = registry
+            .submit(req)
+            .expect("retry with cached tree must land");
+
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "identical candidate_tree_oid on CAS rebuild must skip second scratch verify"
+        );
+        assert_eq!(
+            outcome.telemetry.tree_verify_cache_hits, 1,
+            "telemetry must record the pre-verify tree cache hit"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            outcome.landed_oid,
+            "cached FullSuitePassed must still advance refs/gitpulse/green/main"
+        );
+    }
+
+    #[test]
+    fn cached_narrowed_passed_does_not_satisfy_require_full_suite_and_does_not_advance_green_ref() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid = make_branch_commit(repo, "narrow-cache", "nc.txt", "narrow\n", &base);
+
+        // First attempt returns NarrowedPassed under AcceptNarrowed and hits LostCas
+        // (without moving refs/heads/main) so the retry hits the cached NarrowedPassed.
+        // Because the second attempt is a cached NarrowedPassed, it must skip scratch
+        // verification, increment tree_verify_cache_hits, and NOT advance green ref.
+        let gate_calls = Arc::new(AtomicU64::new(0));
+        let gate_calls_ref = Arc::clone(&gate_calls);
+        let gate: BatchUpdateGate = Arc::new(move |_ctx| {
+            if gate_calls_ref.fetch_add(1, Ordering::SeqCst) == 0 {
+                BatchUpdateDecision::LostCas("trigger cached narrowed retry".into())
+            } else {
+                BatchUpdateDecision::Allow
+            }
+        });
+
+        let verify_calls = Arc::new(AtomicU64::new(0));
+        let verify_calls_ref = Arc::clone(&verify_calls);
+        let verifier: PolicyScratchVerifier =
+            Arc::new(move |_scratch, _candidate, policy, _manifest| {
+                verify_calls_ref.fetch_add(1, Ordering::SeqCst);
+                match policy {
+                    ScratchVerificationPolicy::AcceptNarrowed => {
+                        Ok(ScratchVerifyOutcome::NarrowedPassed)
+                    }
+                    ScratchVerificationPolicy::RequireFullSuite
+                    | ScratchVerificationPolicy::PromoteToFullSuite => {
+                        Ok(ScratchVerifyOutcome::FullSuitePassed)
+                    }
+                }
+            });
+
+        let registry = Arc::new(LandQueueRegistry::with_batch_gate_and_policy_verifier(
+            LandQueueConfig {
+                scratch_verification_policy: ScratchVerificationPolicy::AcceptNarrowed,
+                ..LandQueueConfig::default()
+            },
+            gate,
+            verifier,
+        ));
+
+        let mut req = LandRequest::new(repo, "narrow-cache", "main", &oid);
+        req.verify_in_scratch = true;
+        let outcome = registry
+            .submit(req)
+            .expect("cached NarrowedPassed must land under AcceptNarrowed");
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            1,
+            "second attempt must hit NarrowedPassed cache"
+        );
+        assert_eq!(outcome.telemetry.tree_verify_cache_hits, 1);
+        assert!(
+            git_captured(repo, &["rev-parse", "--verify", "refs/gitpulse/green/main"])
+                .map(|o| !o.success)
+                .unwrap_or(true),
+            "cached NarrowedPassed must NOT advance refs/gitpulse/green/main"
+        );
+
+        // Now reset main (and working tree) back to base and switch branch policy to
+        // RequireFullSuite via trusted .waylode/ci.toml: the cached NarrowedPassed
+        // entry must NOT satisfy RequireFullSuite, so scratch verification MUST run again.
+        git(repo, &["reset", "--hard", &base]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue.target_branch_policies]\nmain = \"require_full_suite\"\n",
+        )
+        .unwrap();
+        crate::test_support::trust_repo(repo);
+
+        let mut strict_req = LandRequest::new(repo, "narrow-cache", "main", &oid);
+        strict_req.verify_in_scratch = true;
+        let strict_outcome = registry
+            .submit(strict_req)
+            .expect("RequireFullSuite must re-verify and land");
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            2,
+            "cached NarrowedPassed must miss under RequireFullSuite and invoke scratch verifier"
+        );
+        assert_eq!(
+            strict_outcome.telemetry.tree_verify_cache_hits, 0,
+            "policy mismatch must not count as a cache hit"
+        );
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/gitpulse/green/main"]),
+            strict_outcome.landed_oid,
+            "FullSuitePassed under RequireFullSuite must advance refs/gitpulse/green/main"
         );
     }
 

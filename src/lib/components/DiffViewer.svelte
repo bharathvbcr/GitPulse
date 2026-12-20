@@ -1117,7 +1117,8 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    $repoStore.selectionKind === "file" &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
@@ -1782,14 +1783,12 @@
         return true;
       case "git.stage_file":
         if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
-        if (stagingBlocked) return true;
-        if (isStaged) return false;
+        if (isStaged || stagingBlocked) return true;
         void toggleSelectedFileStaged();
         return true;
       case "git.unstage_file":
         if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
-        if (stagingBlocked) return true;
-        if (!isStaged) return false;
+        if (!isStaged || stagingBlocked) return true;
         void toggleSelectedFileStaged();
         return true;
       case "git.stage_hunk":

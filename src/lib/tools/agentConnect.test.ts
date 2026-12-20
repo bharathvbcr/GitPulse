@@ -8,17 +8,22 @@ vi.mock("../ipc/invoke", () => ({ invoke: (...args: unknown[]) => invoke(...args
 
 import {
   applyAgentConnect,
+  applyPluginBundle,
   buildSetupPrompt,
-  CLAUDE_PLUGIN_INSTALL,
-  CLAUDE_PLUGIN_MARKETPLACE_ADD,
+  canApplyPluginBundle,
   canConnect,
   connectConfirmText,
   connectSummary,
   getAgentConnectPlan,
+  getPluginBundlePlan,
+  hasInstalledPlugins,
+  pluginBundleConfirmText,
+  pluginBundleSummary,
   type ConnectAction,
   type ConnectPlan,
+  type PluginPlan,
+  type PluginStep,
 } from "./agentConnect";
-import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
 const MCP = "/Applications/Waylode.app/Contents/MacOS/waylode-mcp";
 const HOOK = "/Applications/Waylode.app/Contents/MacOS/waylode-hook";
@@ -71,6 +76,31 @@ function plan(over: Partial<ConnectPlan> = {}): ConnectPlan {
       },
     ],
     actions: [action({})],
+    setup_prompt: `Help me connect Waylode's MCP server.\n- waylode-mcp: ${MCP}\n- waylode-hook: ${HOOK}\n${HOOK} plugin install`,
+    ...over,
+  };
+}
+
+function pluginStep(over: Partial<PluginStep> = {}): PluginStep {
+  return {
+    id: "plugin:cursor",
+    agent: "cursor",
+    title: "Install Cursor plugin bundle",
+    target: "/Users/me/.cursor/plugins/local/waylode",
+    state: "todo",
+    detail: "Ready to install offline Cursor plugin bundle.",
+    commands: [],
+    ...over,
+  };
+}
+
+function pluginPlan(over: Partial<PluginPlan> = {}): PluginPlan {
+  return {
+    operation: "install",
+    dry_run: true,
+    path_status: { status: "ok" },
+    claude_profiles: [],
+    steps: [pluginStep()],
     ...over,
   };
 }
@@ -87,90 +117,67 @@ describe("connect client", () => {
       "cmd_agent_connect_apply",
     ]);
   });
+
+  it("plans and applies offline plugin bundles through dedicated backend commands", async () => {
+    invoke
+      .mockResolvedValueOnce(pluginPlan())
+      .mockResolvedValueOnce(pluginPlan({ operation: "uninstall" }))
+      .mockResolvedValueOnce({ results: [], plan: pluginPlan() });
+    await getPluginBundlePlan();
+    await getPluginBundlePlan({ operation: "uninstall", agents: ["claude", "cursor"] });
+    await applyPluginBundle({ operation: "install" });
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_plugin_bundle_plan"],
+      ["cmd_plugin_bundle_plan", { options: { operation: "uninstall", agents: ["claude", "cursor"] } }],
+      ["cmd_plugin_bundle_apply", { options: { operation: "install" } }],
+    ]);
+  });
+
+  it("forwards include_plugins and plugin_operation options to plan and apply", async () => {
+    invoke.mockResolvedValueOnce(plan()).mockResolvedValueOnce({ results: [], plan: plan() });
+    await getAgentConnectPlan({ include_plugins: true, plugin_operation: "install" });
+    await applyAgentConnect({ include_plugins: true });
+    expect(invoke.mock.calls).toEqual([
+      [
+        "cmd_agent_connect_plan",
+        { options: { include_plugins: true, plugin_operation: "install" } },
+      ],
+      ["cmd_agent_connect_apply", { options: { include_plugins: true } }],
+    ]);
+  });
 });
 
 describe("setup prompt", () => {
-  it("names the absolute bundled paths, what to register and how to verify across hosts", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain(MCP);
-    expect(text).toContain(HOOK);
-    expect(text).toContain(`claude mcp add --scope user waylode -- ${MCP}`);
-    expect(text).toContain(`codex mcp add waylode -- ${MCP}`);
-    expect(text).toContain(`agy mcp add waylode -- ${MCP}`);
-    expect(text).toContain("claude mcp list");
-    expect(text).toContain("codex mcp list");
-    expect(text).toContain("agy mcp list");
-    expect(text).toContain("~/.cursor/mcp.json");
-    expect(text).toContain("never overwrite");
-  });
-
-  it("uses the install command the app already builds, and never the checkout-only script", () => {
-    const devmap = buildDevcouncilInstallCommand({ preset: "devmap", sourceCheckout: null });
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain(devmap.command);
-    expect(text).not.toContain("mcp:install");
-    expect(text).not.toContain("bun run");
+  it("delegates directly to backend-computed plan.setup_prompt when available", () => {
+    const backendPrompt = "PowerShell setup prompt from Rust\n& 'C:\\Waylode\\waylode-hook.exe' plugin install";
+    const text = buildSetupPrompt(plan({ setup_prompt: backendPrompt }));
+    expect(text).toBe(backendPrompt);
   });
 
   it("tells a machine without the bundled binary to reinstall, not to build from source", () => {
     const text = buildSetupPrompt(
-      plan({ available: false, mcp_path: "", hook_path: "", agent_commands: [], actions: [] }),
+      plan({
+        available: false,
+        mcp_path: "",
+        hook_path: "",
+        agent_commands: [],
+        actions: [],
+        setup_prompt: "",
+      }),
     );
     expect(text).not.toContain("mcp:install");
     expect(text).not.toContain("cargo build");
     expect(text).toContain("reinstall Waylode");
   });
 
-  it("always offers Manvi through the button that exists, even when no DevMap command is runnable", () => {
-    for (const windows of [false, true]) {
-      const text = buildSetupPrompt(plan(), windows);
-      expect(text).toContain("Settings > Agents > Manvi policy > Set up Manvi");
-      expect(text).not.toContain("Run setup");
-    }
-  });
-
-  it("offers the Claude Code plugin for hooks through Claude's own plugin commands", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain(CLAUDE_PLUGIN_MARKETPLACE_ADD);
-    expect(text).toContain(CLAUDE_PLUGIN_INSTALL);
-    expect(CLAUDE_PLUGIN_INSTALL).toBe("claude plugin install waylode@waylode");
-  });
-
-  it("asks the agent to check ~/.local/bin is on PATH without editing the profile", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain("~/.local/bin is on my shell's PATH");
-    expect(text).toContain("do not edit my profile yourself");
-  });
-
-  it("has the agent use the plugin or a registration, never both", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain("claude plugin list --json");
-    expect(text).toContain("skip Claude Code");
-    expect(text).toContain("claude mcp remove waylode -s user");
-    expect(text).toContain("one server, not two");
-  });
-
-  it("asks before replacing an existing registration and names the remove commands", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain("stop and ask me before replacing it");
-    expect(text).toContain("codex mcp remove waylode");
-    expect(text).toContain("claude mcp remove waylode -s <the scope it shows>");
-  });
-
-  it("points out older cargo copies that can shadow the links, and asks before removing them", () => {
-    const text = buildSetupPrompt(plan());
-    expect(text).toContain("~/.cargo/bin/waylode-hook");
-    expect(text).toContain("cargo uninstall waylode");
-    expect(text).toContain("ask me first");
-  });
-
-  it("says the code map needs Rust", () => {
-    expect(buildSetupPrompt(plan())).toContain("Rust toolchain (cargo)");
-  });
-
-  it("quotes a path with a quote or space in the link command", () => {
-    const text = buildSetupPrompt(plan({ mcp_path: "/My Apps/it's/waylode-mcp" }));
-    expect(text).toContain("ln -s '/My Apps/it'\\''s/waylode-mcp'");
+  it("prefers backend setup_prompt even when unavailable if provided", () => {
+    const text = buildSetupPrompt(
+      plan({
+        available: false,
+        setup_prompt: "Custom backend unavailable prompt",
+      }),
+    );
+    expect(text).toBe("Custom backend unavailable prompt");
   });
 });
 
@@ -194,13 +201,37 @@ describe("plan wording", () => {
         actions: [
           action({}),
           action({ id: "register:claude", title: "Register with Claude Code", target: "claude mcp add x" }),
+          action({ id: "plugin:cursor", kind: "plugin", agent: "cursor", title: "Install Cursor local plugin bundle", target: "/Users/me/.cursor/plugins/local/waylode" }),
           action({ id: "link:waylode-hook", title: "Link hook", target: "/h", state: "blocked" }),
         ],
       }),
     );
     expect(text).toContain("/Users/me/.local/bin/waylode-mcp");
     expect(text).toContain("claude mcp add x");
+    expect(text).toContain("/Users/me/.cursor/plugins/local/waylode");
+    expect(text).toContain("offline plugin bundles");
     expect(text).not.toContain("Link hook");
+  });
+
+  it("summarizes and confirms offline plugin bundles cleanly", () => {
+    expect(canApplyPluginBundle(pluginPlan())).toBe(true);
+    expect(canApplyPluginBundle(pluginPlan({ steps: [pluginStep({ state: "done" })] }))).toBe(false);
+    expect(canApplyPluginBundle(pluginPlan({ steps: [pluginStep({ state: "blocked" })] }))).toBe(false);
+    expect(hasInstalledPlugins(pluginPlan({ steps: [pluginStep({ state: "done" })] }))).toBe(true);
+    expect(hasInstalledPlugins(pluginPlan({ steps: [pluginStep({ state: "todo" })] }))).toBe(false);
+    expect(pluginBundleSummary(pluginPlan({ steps: [pluginStep({ state: "blocked" })] }))).toContain("blocked");
+    expect(pluginBundleSummary(pluginPlan({ steps: [pluginStep({ state: "done" })] }))).toContain("installed");
+
+    const confirm = pluginBundleConfirmText(
+      pluginPlan({
+        steps: [
+          pluginStep({ id: "plugin:cursor", title: "Install Cursor plugin bundle", target: "/u/.cursor/plugins/local/waylode", state: "todo" }),
+          pluginStep({ id: "plugin:claude", title: "Install Claude plugin bundle", target: "/u/.claude/waylode-marketplace", state: "blocked" }),
+        ],
+      }),
+    );
+    expect(confirm).toContain("/u/.cursor/plugins/local/waylode");
+    expect(confirm).not.toContain("/u/.claude/waylode-marketplace");
   });
 });
 
@@ -208,12 +239,18 @@ describe("connect UI wiring", () => {
   const here = dirname(fileURLToPath(import.meta.url));
   const read = (rel: string) => readFileSync(join(here, "..", rel), "utf8");
 
-  it("asks through the in-app dialog before applying, and offers the prompt", () => {
+  it("asks through the in-app dialog before applying, offers the backend prompt, and wires offline plugins", () => {
     const panel = read("components/AgentConnectPanel.svelte");
     expect(panel).toContain("await askConfirm(");
     expect(panel).not.toContain("window.confirm");
+    expect(panel).not.toContain("navigator.platform");
     expect(panel).toContain("Copy setup prompt");
-    expect(panel).toContain("buildSetupPrompt(plan");
+    expect(panel).toContain("buildSetupPrompt(plan)");
+    expect(panel).toContain("include_plugins");
+    expect(panel).toContain("include-plugins-toggle");
+    expect(panel).toContain("Offline plugin bundles");
+    expect(panel).toContain("getPluginBundlePlan");
+    expect(panel).toContain("applyPluginBundle");
   });
 
   it("is reachable from Settings, the first-run card and the wizard's done step", () => {
@@ -228,5 +265,7 @@ describe("connect UI wiring", () => {
     const lib = readFileSync(join(here, "../../../src-tauri/src/lib.rs"), "utf8");
     expect(lib).toContain("cmd_agent_connect_plan,");
     expect(lib).toContain("cmd_agent_connect_apply,");
+    expect(lib).toContain("cmd_plugin_bundle_plan,");
+    expect(lib).toContain("cmd_plugin_bundle_apply,");
   });
 });

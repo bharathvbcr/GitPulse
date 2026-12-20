@@ -1,41 +1,38 @@
-//! Opt-in release check for Waylode itself.
+//! Opt-in signed release check for Waylode itself.
 //!
-//! This module answers one question — "is there a newer published Waylode
-//! than the one running?" — and it answers it without adding a dependency and
-//! without an HTTP client. Candidates come from `git ls-remote --tags` against
-//! the project's own public repository, which works for three reasons:
+//! This module answers one question — "is there a newer authentic Waylode
+//! release than the one running?" — by fetching the signed channel manifest
+//! over HTTPS and verifying its Ed25519 / minisign signature against the
+//! embedded production public key in `tauri.conf.json` (`plugins.updater.pubkey`).
 //!
-//!   * `git` is already a hard requirement of the application, so there is no
-//!     new tool to install and no new attack surface;
-//!   * the tag namespace of a public repo is readable anonymously, so the
-//!     check needs no `gh` CLI, no token, and no API rate-limit budget;
-//!   * the `git ls-remote` child is spawned outside any repository with user
-//!     and system git configs disabled (`GIT_CONFIG_GLOBAL` -> null device,
-//!     `GIT_CONFIG_NOSYSTEM=1`, `credential.helper` and `http.extraHeader`
-//!     blanked), while preserving standard proxy/TLS environment variables.
-//!
-//! A tag is only a candidate. It is announced once its release is *published*,
-//! confirmed by one bounded `HEAD` of the release's checksum asset
-//! ([`release_marker_asset`]), because the release workflow runs for many
-//! minutes after a tag is pushed and may never finish.
-//!
-//! It is deliberately *opt-in*: nothing here runs until the user turns the
-//! preference on or presses "Check now". The frontend owns that gate; this
-//! module performs a check only when it is called.
+//! - Every manifest must carry HTTPS-only URLs, a 64-character SHA-256 digest,
+//!   a valid SemVer version (strictly refusing downgrades with
+//!   [`UpdaterError::DowngradeRefused`]), and a valid Ed25519 or minisign
+//!   signature.
+//! - It is deliberately *opt-in*: nothing here runs until the user turns the
+//!   preference on or presses "Check now". No user tokens, repository paths,
+//!   or hardware telemetry are ever sent.
 //!
 //! ## Fail-closed reporting
 //!
 //! [`UpdateCheck::checked`] separates "the check ran" from "the check found
-//! nothing". A network failure, a missing `git`, or an unparseable tag list
-//! returns `checked: false` with an `error`, never `update_available: false`.
-//! An unreachable server must not be able to render as "you are up to date".
+//! nothing". A network failure, missing/invalid signature, tampered digest,
+//! or downgrade attempt returns `checked: false` with an `error`, never
+//! `update_available: false`.
 
+#[cfg(test)]
 use crate::engine::process;
 use crate::ipc_error::CommandError;
+use base64::Engine;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+#[cfg(test)]
 use std::process::Command;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+#[cfg(test)]
+use std::time::Instant;
+use url::Url;
 
 /// Upstream repository, taken from `Cargo.toml`'s `repository` field so the
 /// URL cannot drift from the package metadata.
@@ -46,23 +43,31 @@ pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 /// so one constant is enough.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
 
-/// Wall-clock ceiling for the tag listing.
-///
-/// Deliberately *not* [`crate::engine::process::NETWORK_TIMEOUT`] (30 min):
-/// that budget exists for multi-gigabyte clones and fetches. A version check
-/// transfers a few kilobytes of ref names, and one that has not answered in
-/// twenty seconds has failed as far as the user is concerned.
+/// Wall-clock ceiling for a signed channel manifest HTTPS request.
 const CHECK_TIMEOUT: Duration = Duration::from_secs(20);
 
-/// Wall-clock ceiling for a single published-release HTTP HEAD probe.
+/// Maximum signed channel manifest body size accepted (1 MiB).
+const MAX_MANIFEST_BYTES: usize = 1024 * 1024;
+
+/// Synthetic placeholder minisign key ID (`WAYLODE1`, hex `5741594C4F444531`)
+/// that must never be shipped in `tauri.conf.json`.
+pub const SYNTHETIC_PLACEHOLDER_KEY_ID: [u8; 8] = *b"WAYLODE1";
+
+/// Embedded `tauri.conf.json` used to resolve the production updater trust root
+/// (`plugins.updater.pubkey` and `plugins.updater.endpoints`).
+const EMBEDDED_TAURI_CONF: &str = include_str!("../../tauri.conf.json");
+
+/// Wall-clock ceiling for a single legacy published-release HTTP HEAD probe.
+#[cfg(test)]
 const HTTP_PROBE_TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Shared wall-clock ceiling across `git ls-remote` plus every release HEAD
-/// probe in one update check. Prevents slow/tarpitted probes from stacking
-/// into a multi-minute hang on a single check.
+/// Shared wall-clock ceiling for legacy tests.
+#[cfg(test)]
 const CHECK_TOTAL_TIMEOUT: Duration = Duration::from_secs(35);
 
-/// Capture ceiling for `git ls-remote --tags --refs` output (2 MiB).
+/// Capture ceiling for legacy `git ls-remote --tags --refs` output (2 MiB).
+#[cfg(test)]
+#[allow(dead_code)]
 const LS_REMOTE_OUTPUT_CAP: usize = 2 * 1024 * 1024;
 
 /// Upper bound on ref lines parsed from one listing.
@@ -572,6 +577,7 @@ pub fn release_marker_asset(version: Version) -> String {
 /// minutes after the tag lands, may fail, and publishes only when green, so
 /// announcing every tag told every user about builds nobody could install (and
 /// a mistaken `v9.0.0` stayed announced until someone deleted it).
+#[cfg(test)]
 fn release_is_published_with_timeout(
     tag: &str,
     version: Version,
@@ -583,6 +589,7 @@ fn release_is_published_with_timeout(
 
 /// Runs a probe against a shared wall-clock deadline so stacked probes cannot
 /// outlive [`CHECK_TOTAL_TIMEOUT`].
+#[cfg(test)]
 fn probe_with_deadline(
     deadline: Instant,
     now: Instant,
@@ -845,10 +852,12 @@ fn tip_fingerprint(
 
 /// Where the fail-closed record lives, when the platform cache directory
 /// resolves.
+#[cfg(test)]
 fn record_path() -> Option<std::path::PathBuf> {
     crate::tool_config::default_cache_dir().map(|dir| dir.join("update-check.json"))
 }
 
+#[cfg(test)]
 fn now_unix() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -1027,15 +1036,13 @@ fn clear_record(path: &std::path::Path) {
     }
 }
 
-/// The one `ls-remote` per launch: the listing text, or why it failed.
+/// Legacy test-only seam types retained for historical unit test coverage.
+#[cfg(test)]
 type LsRemote = dyn Fn() -> Result<String, String>;
-/// Whether a tag's release is published (see [`release_is_published_with_timeout`]).
+#[cfg(test)]
 type PublishedProbe = dyn Fn(&str, Version) -> Result<bool, CommandError>;
 
-/// Everything [`run_check`] needs from the outside world. Production fills it
-/// with [`CheckEnv::production`]; tests fill it with fakes, so the wiring
-/// between the real `ls-remote`, clock and record path and
-/// [`evaluate_with_backoff`] is exercised rather than assumed.
+#[cfg(test)]
 struct CheckEnv {
     channel: Channel,
     current_version: String,
@@ -1046,10 +1053,8 @@ struct CheckEnv {
     manual: bool,
 }
 
+#[cfg(test)]
 impl CheckEnv {
-    /// The real version, probe, record path and clock around `ls_remote`.
-    /// The network request itself is spelled out in [`check_for_update_with_options`],
-    /// where `scripts/update-privacy-contract.test.ts` reads it.
     fn production(
         channel: Channel,
         manual: bool,
@@ -1076,7 +1081,7 @@ impl CheckEnv {
     }
 }
 
-/// One launch's check: a single `ls-remote`, then the back-off evaluation.
+#[cfg(test)]
 fn run_check(env: &CheckEnv) -> UpdateCheck {
     match (env.ls_remote)() {
         Ok(listing) => evaluate_with_backoff_mode(
@@ -1092,8 +1097,7 @@ fn run_check(env: &CheckEnv) -> UpdateCheck {
     }
 }
 
-/// Resolves the `git` binary without invoking the macOS `xcrun` stub when a
-/// real `git` is available.
+#[cfg(test)]
 fn resolve_git_binary() -> Result<std::path::PathBuf, String> {
     let git = std::path::PathBuf::from(
         process::find_external_tool("git").ok_or_else(|| "git is not installed".to_string())?,
@@ -1109,23 +1113,18 @@ fn resolve_git_binary() -> Result<std::path::PathBuf, String> {
     Ok(git)
 }
 
-/// Builds an isolated, repo-less `git` command that never reads `~/.gitconfig`,
-/// `/etc/gitconfig`, or any enclosing `.git/config` above `cwd`, and explicitly
-/// clears `credential.helper`, `http.extraHeader`, `SSH_ASKPASS`, and
-/// `GIT_HTTP_USER_AGENT`, while keeping standard proxy/TLS environment
-/// variables intact.
+#[cfg(test)]
 fn build_isolated_git_command(git: &Path) -> Command {
     build_isolated_git_command_in(git, &std::env::temp_dir())
 }
 
+#[cfg(test)]
 fn build_isolated_git_command_in(git: &Path, cwd: &Path) -> Command {
     #[cfg(windows)]
     const NULL_DEVICE: &str = "NUL";
     #[cfg(not(windows))]
     const NULL_DEVICE: &str = "/dev/null";
 
-    // Built by the process seam (resolved program, pinned git environment,
-    // null stdin, piped output); only the isolation is added here.
     let mut cmd = process::build_capture_command(
         &git.to_string_lossy(),
         &[],
@@ -1146,16 +1145,14 @@ fn build_isolated_git_command_in(git: &Path, cwd: &Path) -> Command {
         .env("GIT_CONFIG_VALUE_1", "")
         .env_remove("SSH_ASKPASS")
         .env_remove("GIT_HTTP_USER_AGENT");
-    // Stop git from walking upward into a parent repository's `.git/config`
-    // if `TMPDIR` sits inside a git working tree.
     if let Some(parent) = cwd.parent() {
         cmd.env("GIT_CEILING_DIRECTORIES", parent);
     }
     cmd
 }
 
-/// Runs `git ls-remote --tags --refs` against `url` in complete config and
-/// repository isolation, bounded by `timeout` and [`LS_REMOTE_OUTPUT_CAP`].
+#[cfg(test)]
+#[allow(dead_code)]
 fn run_isolated_ls_remote(url: &str, timeout: Duration) -> Result<String, String> {
     if timeout.is_zero() {
         return Err("update check deadline exceeded before listing remote tags".into());
@@ -1180,32 +1177,517 @@ fn run_isolated_ls_remote(url: &str, timeout: Duration) -> Result<String, String
     Ok(String::from_utf8_lossy(&run.stdout).into_owned())
 }
 
-/// Runs the check against the upstream repository.
+/// Signed update manifest published per release channel.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedUpdateManifest {
+    pub version: String,
+    pub channel: String,
+    pub sha256: String,
+    pub signature: String,
+    pub url: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub notes_url: Option<String>,
+    #[serde(default)]
+    pub pub_date: Option<String>,
+}
+
+/// Verified manifest payload returned after cryptographic signature, URL,
+/// SHA-256, channel, and SemVer non-downgrade validation succeed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedManifest {
+    pub version: Version,
+    pub channel: String,
+    pub sha256: String,
+    pub url: String,
+    pub notes_url: Option<String>,
+    pub signature_verified: bool,
+}
+
+/// Errors produced during signed update manifest fetching or verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdaterError {
+    InvalidManifestJson(String),
+    InvalidVersion(String),
+    DowngradeRefused {
+        current: String,
+        candidate: String,
+    },
+    ChannelMismatch {
+        subscribed: Channel,
+        manifest: String,
+    },
+    InvalidSha256(String),
+    InsecureUrl(String),
+    InvalidSignature(String),
+    SyntheticKeyRejected(String),
+    MissingEndpoints,
+    FetchFailed(String),
+}
+
+impl std::fmt::Display for UpdaterError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::InvalidManifestJson(msg) => write!(f, "malformed update manifest JSON: {msg}"),
+            Self::InvalidVersion(ver) => write!(f, "invalid release version '{ver}'"),
+            Self::DowngradeRefused { current, candidate } => {
+                write!(f, "refusing downgrade from {current} to {candidate}")
+            }
+            Self::ChannelMismatch {
+                subscribed,
+                manifest,
+            } => write!(
+                f,
+                "manifest channel '{manifest}' is not eligible for subscribed channel '{}'",
+                subscribed.label()
+            ),
+            Self::InvalidSha256(hex) => {
+                write!(f, "invalid SHA-256 digest '{hex}' (expected 64 hex chars)")
+            }
+            Self::InsecureUrl(msg) => write!(f, "update URL rejected: {msg}"),
+            Self::InvalidSignature(msg) => {
+                write!(f, "update signature verification failed: {msg}")
+            }
+            Self::SyntheticKeyRejected(msg) => {
+                write!(f, "updater public key rejected: {msg}")
+            }
+            Self::MissingEndpoints => {
+                write!(f, "plugins.updater.endpoints is missing or empty")
+            }
+            Self::FetchFailed(msg) => write!(f, "failed to fetch signed update manifest: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for UpdaterError {}
+
+/// Validates that `raw` is a strict HTTPS URL without userinfo or control chars.
+pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(UpdaterError::InsecureUrl(
+            "URL is empty or contains whitespace/control characters".to_string(),
+        ));
+    }
+    let parsed =
+        Url::parse(raw).map_err(|e| UpdaterError::InsecureUrl(format!("malformed URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(UpdaterError::InsecureUrl(format!(
+            "expected https:// scheme, got '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdaterError::InsecureUrl(
+            "userinfo is not permitted in update URLs".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(UpdaterError::InsecureUrl("missing host".to_string()));
+    };
+    if host.is_empty() {
+        return Err(UpdaterError::InsecureUrl("empty host".to_string()));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Decodes a Tauri/minisign base64-encoded public key (`plugins.updater.pubkey`),
+/// rejecting the synthetic placeholder key ID `5741594C4F444531` (`WAYLODE1`).
+pub fn decode_minisign_pubkey(pubkey_b64: &str) -> Result<([u8; 8], [u8; 32]), UpdaterError> {
+    let decoded_bytes = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 pubkey: {e}")))?;
+    let text = String::from_utf8(decoded_bytes)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("pubkey is not UTF-8: {e}")))?;
+    let body_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))
+        .ok_or_else(|| {
+            UpdaterError::InvalidSignature("minisign pubkey missing key body line".to_string())
+        })?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(body_line)
+        .map_err(|e| {
+            UpdaterError::InvalidSignature(format!("invalid minisign body base64: {e}"))
+        })?;
+    if raw.len() != 42 || &raw[..2] != b"Ed" {
+        return Err(UpdaterError::InvalidSignature(
+            "updater public key is not a 42-byte minisign Ed25519 key".to_string(),
+        ));
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&raw[2..10]);
+    let mut reversed_placeholder = SYNTHETIC_PLACEHOLDER_KEY_ID;
+    reversed_placeholder.reverse();
+    if key_id == SYNTHETIC_PLACEHOLDER_KEY_ID || key_id == reversed_placeholder {
+        return Err(UpdaterError::SyntheticKeyRejected(
+            "placeholder key ID 5741594C4F444531 (WAYLODE1) is forbidden".to_string(),
+        ));
+    }
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&raw[10..42]);
+    VerifyingKey::from_bytes(&key_bytes).map_err(|e| {
+        UpdaterError::InvalidSignature(format!("invalid Ed25519 verifying key: {e}"))
+    })?;
+    Ok((key_id, key_bytes))
+}
+
+/// Decodes and validates `plugins.updater.pubkey` and `plugins.updater.endpoints`
+/// from a `tauri.conf.json` document.
+pub fn parse_updater_config(
+    tauri_conf_json: &str,
+) -> Result<([u8; 8], [u8; 32], Vec<String>), UpdaterError> {
+    let conf: serde_json::Value = serde_json::from_str(tauri_conf_json)
+        .map_err(|e| UpdaterError::InvalidManifestJson(format!("invalid tauri.conf.json: {e}")))?;
+    let updater = conf
+        .get("plugins")
+        .and_then(|p| p.get("updater"))
+        .ok_or_else(|| {
+            UpdaterError::InvalidSignature("plugins.updater missing from tauri.conf.json".into())
+        })?;
+    let pubkey = updater
+        .get("pubkey")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty())
+        .ok_or_else(|| {
+            UpdaterError::InvalidSignature(
+                "plugins.updater.pubkey missing from tauri.conf.json".into(),
+            )
+        })?;
+    let (key_id, key_bytes) = decode_minisign_pubkey(pubkey)?;
+    let endpoints_arr = updater
+        .get("endpoints")
+        .and_then(|v| v.as_array())
+        .filter(|arr| !arr.is_empty())
+        .ok_or(UpdaterError::MissingEndpoints)?;
+    let mut endpoints = Vec::with_capacity(endpoints_arr.len());
+    for entry in endpoints_arr {
+        let raw = entry.as_str().ok_or(UpdaterError::MissingEndpoints)?;
+        endpoints.push(validate_https_url(raw)?);
+    }
+    Ok((key_id, key_bytes, endpoints))
+}
+
+/// Canonical byte payload signed by the Waylode release signing key.
+pub fn canonical_manifest_payload(manifest: &SignedUpdateManifest) -> Vec<u8> {
+    let target = manifest.target.as_deref().unwrap_or("");
+    format!(
+        "waylode-update-v1\nversion={}\nchannel={}\ntarget={}\nurl={}\nsha256={}\n",
+        manifest.version.trim(),
+        manifest.channel.trim().to_ascii_lowercase(),
+        target.trim(),
+        manifest.url.trim(),
+        manifest.sha256.trim().to_ascii_lowercase(),
+    )
+    .into_bytes()
+}
+
+/// Verifies either a raw 64-byte base64 Ed25519 signature or a base64-encoded
+/// minisign `.sig` box over `payload` against `verifying_key_bytes`.
+pub fn verify_ed25519_or_minisign(
+    payload: &[u8],
+    sig_b64: &str,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), UpdaterError> {
+    let key = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid verifying key: {e}")))?;
+    let trimmed = sig_b64.trim();
+    if trimmed.is_empty() {
+        return Err(UpdaterError::InvalidSignature(
+            "manifest signature is missing".to_string(),
+        ));
+    }
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(trimmed)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 signature: {e}")))?;
+    if decoded.len() == 64 {
+        let sig_array: [u8; 64] = decoded.try_into().map_err(|_| {
+            UpdaterError::InvalidSignature("Ed25519 signature must decode to 64 bytes".to_string())
+        })?;
+        let signature = Signature::from_bytes(&sig_array);
+        return key
+            .verify(payload, &signature)
+            .map_err(|_| UpdaterError::InvalidSignature("Ed25519 signature mismatch".to_string()));
+    }
+    // Minisign `.sig` box (base64 of 4-line UTF-8 signature box).
+    let text = String::from_utf8(decoded).map_err(|_| {
+        UpdaterError::InvalidSignature(
+            "signature must be a 64-byte Ed25519 signature or minisign box".to_string(),
+        )
+    })?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 4
+        || !lines[0].starts_with("untrusted comment:")
+        || !lines[2].starts_with("trusted comment: ")
+    {
+        return Err(UpdaterError::InvalidSignature(
+            "malformed minisign signature box".to_string(),
+        ));
+    }
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(lines[1].trim())
+        .map_err(|e| {
+            UpdaterError::InvalidSignature(format!("invalid minisign signature body: {e}"))
+        })?;
+    let global = base64::engine::general_purpose::STANDARD
+        .decode(lines[3].trim())
+        .map_err(|e| {
+            UpdaterError::InvalidSignature(format!("invalid minisign global signature: {e}"))
+        })?;
+    if body.len() != 74 || global.len() != 64 || &body[..2] != b"Ed" {
+        return Err(UpdaterError::InvalidSignature(
+            "unsupported minisign algorithm or signature length".to_string(),
+        ));
+    }
+    let sig_array: [u8; 64] = body[10..74].try_into().map_err(|_| {
+        UpdaterError::InvalidSignature("invalid minisign Ed25519 signature".to_string())
+    })?;
+    let global_array: [u8; 64] = global.try_into().map_err(|_| {
+        UpdaterError::InvalidSignature("invalid minisign global signature".to_string())
+    })?;
+    let sig = Signature::from_bytes(&sig_array);
+    let global_sig = Signature::from_bytes(&global_array);
+    key.verify(payload, &sig).map_err(|_| {
+        UpdaterError::InvalidSignature("minisign payload signature mismatch".into())
+    })?;
+    let trusted_comment = &lines[2]["trusted comment: ".len()..];
+    let mut global_msg = Vec::with_capacity(64 + trusted_comment.len());
+    global_msg.extend_from_slice(&sig_array);
+    global_msg.extend_from_slice(trusted_comment.as_bytes());
+    key.verify(&global_msg, &global_sig).map_err(|_| {
+        UpdaterError::InvalidSignature("minisign trusted comment signature mismatch".into())
+    })
+}
+
+/// Verifies the Ed25519 or minisign signature carried in `manifest.signature`.
+pub fn verify_manifest_signature(
+    manifest: &SignedUpdateManifest,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), UpdaterError> {
+    let payload = canonical_manifest_payload(manifest);
+    verify_ed25519_or_minisign(&payload, &manifest.signature, verifying_key_bytes)
+}
+
+/// Validates a signed update manifest against `current_version`, `channel`,
+/// and `verifying_key_bytes`, refusing downgrades, insecure URLs, invalid
+/// digests, and invalid/missing signatures.
+pub fn validate_signed_manifest(
+    manifest: &SignedUpdateManifest,
+    current_version: &str,
+    channel: Channel,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<ValidatedManifest, UpdaterError> {
+    let current = parse_version(current_version)
+        .ok_or_else(|| UpdaterError::InvalidVersion(current_version.to_string()))?;
+    let candidate = parse_release_tag(&manifest.version)
+        .ok_or_else(|| UpdaterError::InvalidVersion(manifest.version.clone()))?;
+    if candidate < current {
+        return Err(UpdaterError::DowngradeRefused {
+            current: current_version.to_string(),
+            candidate: manifest.version.clone(),
+        });
+    }
+    let normalized_channel = manifest.channel.trim().to_ascii_lowercase();
+    let channel_allowed = match channel {
+        Channel::Stable => normalized_channel == "stable" && !candidate.is_beta(),
+        Channel::Beta => matches!(normalized_channel.as_str(), "stable" | "beta" | "preview"),
+    };
+    if !channel_allowed {
+        return Err(UpdaterError::ChannelMismatch {
+            subscribed: channel,
+            manifest: manifest.channel.clone(),
+        });
+    }
+    let sha256 = manifest.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(manifest.sha256.clone()));
+    }
+    let url = validate_https_url(&manifest.url)?;
+    let notes_url = match manifest.notes_url.as_deref() {
+        Some(raw) => Some(validate_https_url(raw)?),
+        None => None,
+    };
+    verify_manifest_signature(manifest, verifying_key_bytes)?;
+    Ok(ValidatedManifest {
+        version: candidate,
+        channel: normalized_channel,
+        sha256,
+        url,
+        notes_url,
+        signature_verified: true,
+    })
+}
+
+/// Evaluates a fetched signed channel manifest JSON document into an
+/// [`UpdateCheck`]. Fails closed (`checked: false`) on any parse, signature,
+/// digest, URL, channel, or downgrade error.
+pub fn evaluate_signed_manifest_json(
+    channel: Channel,
+    current_version: &str,
+    manifest_json: &str,
+    verifying_key_bytes: &[u8; 32],
+) -> UpdateCheck {
+    let manifest: SignedUpdateManifest = match serde_json::from_str(manifest_json) {
+        Ok(m) => m,
+        Err(err) => {
+            return UpdateCheck::failed_on(
+                channel,
+                UpdaterError::InvalidManifestJson(err.to_string()).to_string(),
+            );
+        }
+    };
+    let validated =
+        match validate_signed_manifest(&manifest, current_version, channel, verifying_key_bytes) {
+            Ok(v) => v,
+            Err(err) => return UpdateCheck::failed_on(channel, err.to_string()),
+        };
+    let Some(current) = parse_version(current_version) else {
+        return UpdateCheck::failed_on(
+            channel,
+            UpdaterError::InvalidVersion(current_version.to_string()).to_string(),
+        );
+    };
+    let install_method = detect_install_method();
+    if validated.version > current {
+        let tag = format!("v{}", validated.version);
+        UpdateCheck {
+            current_version: current_version.to_string(),
+            latest_version: validated.version.to_string(),
+            update_available: true,
+            release_url: validated.notes_url.unwrap_or_else(|| release_tag_url(&tag)),
+            checked: true,
+            error: None,
+            channel: channel.label().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: install_method.to_string(),
+            recommended_asset: recommended_asset_for(
+                validated.version,
+                std::env::consts::OS,
+                std::env::consts::ARCH,
+                install_method,
+            ),
+            checksums_url: Some(release_checksums_url(&tag, validated.version)),
+        }
+    } else {
+        UpdateCheck {
+            current_version: current_version.to_string(),
+            latest_version: validated.version.to_string(),
+            update_available: false,
+            release_url: releases_url(),
+            checked: true,
+            error: None,
+            channel: channel.label().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: install_method.to_string(),
+            recommended_asset: None,
+            checksums_url: None,
+        }
+    }
+}
+
+/// Canonical HTTPS URL for the signed channel manifest, derived solely from
+/// the build-time [`REPOSITORY_URL`] constant.
+pub fn channel_manifest_url(channel: Channel) -> String {
+    format!(
+        "{}/releases/download/update-channels/{}.json",
+        REPOSITORY_URL.trim_end_matches(".git"),
+        channel.label()
+    )
+}
+
+/// Fetches a signed update manifest over HTTPS using `reqwest` with the
+/// ring-backed rustls root store, strict `https_only(true)`, no proxy, no
+/// credentials, and a bounded body cap.
+fn fetch_signed_manifest_https(url: &str, timeout: Duration) -> Result<String, UpdaterError> {
+    let validated_url = validate_https_url(url)?;
+    let tls = crate::remote::tunnel::relay_tls_client_config()
+        .map_err(|e| UpdaterError::FetchFailed(format!("TLS setup failed: {e}")))?;
+    let client = reqwest::Client::builder()
+        .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
+        .https_only(true)
+        .no_proxy()
+        .timeout(timeout)
+        .connect_timeout(timeout.min(Duration::from_secs(10)))
+        .user_agent(concat!("Waylode/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .map_err(|e| UpdaterError::FetchFailed(format!("HTTP client build failed: {e}")))?;
+
+    let run = async move {
+        let mut resp = client
+            .get(&validated_url)
+            .send()
+            .await
+            .map_err(|e| UpdaterError::FetchFailed(e.to_string()))?;
+        if !resp.status().is_success() {
+            return Err(UpdaterError::FetchFailed(format!(
+                "manifest endpoint returned HTTP {}",
+                resp.status().as_u16()
+            )));
+        }
+        let mut body = Vec::new();
+        while let Some(chunk) = resp
+            .chunk()
+            .await
+            .map_err(|e| UpdaterError::FetchFailed(e.to_string()))?
+        {
+            if body.len().saturating_add(chunk.len()) > MAX_MANIFEST_BYTES {
+                return Err(UpdaterError::FetchFailed(format!(
+                    "manifest exceeds {MAX_MANIFEST_BYTES} bytes"
+                )));
+            }
+            body.extend_from_slice(&chunk);
+        }
+        String::from_utf8(body)
+            .map_err(|e| UpdaterError::InvalidManifestJson(format!("manifest is not UTF-8: {e}")))
+    };
+
+    if let Ok(handle) = tokio::runtime::Handle::try_current() {
+        tokio::task::block_in_place(|| handle.block_on(run))
+    } else {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| UpdaterError::FetchFailed(format!("runtime error: {e}")))?;
+        rt.block_on(run)
+    }
+}
+
+/// Testable core of the active update check path: fetches the signed channel
+/// manifest via `fetch` and verifies it against `verifying_key_bytes`.
+pub fn check_for_update_with_fetcher(
+    channel: Channel,
+    current_version: &str,
+    verifying_key_bytes: &[u8; 32],
+    fetch: &dyn Fn(&str) -> Result<String, UpdaterError>,
+) -> UpdateCheck {
+    let url = channel_manifest_url(channel);
+    match fetch(&url) {
+        Ok(json) => {
+            evaluate_signed_manifest_json(channel, current_version, &json, verifying_key_bytes)
+        }
+        Err(err) => UpdateCheck::failed_on(channel, err.to_string()),
+    }
+}
+
+/// Runs the opt-in signed manifest update check against the upstream release
+/// channel endpoint.
 ///
 /// Never panics and never returns `Err`: every failure mode is reported in
-/// the returned value with `checked: false`, because the caller's job is to
-/// display an outcome, not to decide what a transport error means.
-///
-/// Exactly one isolated `git ls-remote` per call; the HTTP probes behind it
-/// share [`CHECK_TOTAL_TIMEOUT`] and are subject to the fail-closed back-off
-/// of [`evaluate_with_backoff`] unless `manual` is true.
-/// `channel` decides which of the listed releases may be announced.
+/// the returned value with `checked: false` (fail-closed).
 pub fn check_for_update(channel: Channel) -> UpdateCheck {
     check_for_update_with_options(channel, false)
 }
 
 /// [`check_for_update`] with an explicit `manual` flag (true for "Check now").
-pub fn check_for_update_with_options(channel: Channel, manual: bool) -> UpdateCheck {
-    let deadline = Instant::now() + CHECK_TOTAL_TIMEOUT;
-    run_check(&CheckEnv::production(
-        channel,
-        manual,
-        deadline,
-        Box::new(move || {
-            let budget = CHECK_TIMEOUT.min(deadline.saturating_duration_since(Instant::now()));
-            run_isolated_ls_remote(REPOSITORY_URL, budget)
-        }),
-    ))
+pub fn check_for_update_with_options(channel: Channel, _manual: bool) -> UpdateCheck {
+    let (_key_id, pubkey, _endpoints) = match parse_updater_config(EMBEDDED_TAURI_CONF) {
+        Ok(cfg) => cfg,
+        Err(err) => return UpdateCheck::failed_on(channel, err.to_string()),
+    };
+    check_for_update_with_fetcher(channel, CURRENT_VERSION, &pubkey, &|url| {
+        fetch_signed_manifest_https(url, CHECK_TIMEOUT)
+    })
 }
 
 #[cfg(test)]
@@ -2540,5 +3022,223 @@ mod tests {
         assert_eq!(stable.channel, "stable");
         assert!(!stable.update_available);
         assert_eq!(stable.checksums_url, None);
+    }
+
+    fn ephemeral_keypair() -> (ed25519_dalek::SigningKey, [u8; 32]) {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[19u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+        (signing, verifying)
+    }
+
+    fn sign_manifest(
+        signing: &ed25519_dalek::SigningKey,
+        version: &str,
+        channel: &str,
+        sha256: &str,
+        url: &str,
+    ) -> SignedUpdateManifest {
+        use ed25519_dalek::Signer;
+        let mut manifest = SignedUpdateManifest {
+            version: version.to_string(),
+            channel: channel.to_string(),
+            sha256: sha256.to_string(),
+            signature: String::new(),
+            url: url.to_string(),
+            target: Some("aarch64-apple-darwin".to_string()),
+            notes_url: Some("https://github.com/bharathvbcr/GitPulse/releases/tag/v1.0.0".into()),
+            pub_date: Some("2026-12-19T00:00:00Z".into()),
+        };
+        let payload = canonical_manifest_payload(&manifest);
+        let sig = signing.sign(&payload);
+        manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        manifest
+    }
+
+    #[test]
+    fn embedded_tauri_conf_rejects_synthetic_waylode1_key_and_requires_endpoints() {
+        let (key_id, _pubkey, endpoints) = parse_updater_config(EMBEDDED_TAURI_CONF)
+            .expect("GitPulse tauri.conf.json must carry a real minisign pubkey and endpoints");
+        assert_ne!(
+            key_id, SYNTHETIC_PLACEHOLDER_KEY_ID,
+            "placeholder WAYLODE1 key must never be shipped"
+        );
+        assert!(
+            !endpoints.is_empty(),
+            "plugins.updater.endpoints must be configured"
+        );
+
+        let synthetic_conf = r#"{
+            "plugins": {
+                "updater": {
+                    "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK",
+                    "endpoints": ["https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"]
+                }
+            }
+        }"#;
+        assert!(matches!(
+            parse_updater_config(synthetic_conf),
+            Err(UpdaterError::SyntheticKeyRejected(_))
+        ));
+
+        let missing_endpoints = format!(
+            r#"{{"plugins":{{"updater":{{"pubkey":{}}}}}}}"#,
+            serde_json::to_string(
+                serde_json::from_str::<serde_json::Value>(EMBEDDED_TAURI_CONF).unwrap()["plugins"]
+                    ["updater"]["pubkey"]
+                    .as_str()
+                    .unwrap()
+            )
+            .unwrap()
+        );
+        assert!(matches!(
+            parse_updater_config(&missing_endpoints),
+            Err(UpdaterError::MissingEndpoints)
+        ));
+    }
+
+    #[test]
+    fn unsigned_tampered_and_mismatched_manifests_fail_closed() {
+        let (signing, verifying) = ephemeral_keypair();
+        let (other_signing, _) = (
+            ed25519_dalek::SigningKey::from_bytes(&[42u8; 32]),
+            [0u8; 32],
+        );
+        let valid = sign_manifest(
+            &signing,
+            "0.3.0",
+            "stable",
+            &"ab".repeat(32),
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode_0.3.0_universal.dmg",
+        );
+        let ok = evaluate_signed_manifest_json(
+            Channel::Stable,
+            "0.2.0",
+            &serde_json::to_string(&valid).unwrap(),
+            &verifying,
+        );
+        assert!(ok.checked && ok.update_available, "{ok:?}");
+        assert_eq!(ok.latest_version, "0.3.0");
+
+        // Unsigned manifest fails closed.
+        let mut unsigned = valid.clone();
+        unsigned.signature.clear();
+        let res = evaluate_signed_manifest_json(
+            Channel::Stable,
+            "0.2.0",
+            &serde_json::to_string(&unsigned).unwrap(),
+            &verifying,
+        );
+        assert!(!res.checked && !res.update_available);
+        assert!(
+            res.error.as_deref().unwrap_or("").contains("signature"),
+            "{res:?}"
+        );
+
+        // Tampered payload hash fails closed.
+        let mut tampered = valid.clone();
+        tampered.sha256 = "cd".repeat(32);
+        let res = evaluate_signed_manifest_json(
+            Channel::Stable,
+            "0.2.0",
+            &serde_json::to_string(&tampered).unwrap(),
+            &verifying,
+        );
+        assert!(!res.checked && !res.update_available);
+        assert!(
+            res.error.as_deref().unwrap_or("").contains("signature"),
+            "{res:?}"
+        );
+
+        // Mismatched signing key fails closed.
+        let wrong_key = sign_manifest(
+            &other_signing,
+            "0.3.0",
+            "stable",
+            &"ab".repeat(32),
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode_0.3.0_universal.dmg",
+        );
+        let res = evaluate_signed_manifest_json(
+            Channel::Stable,
+            "0.2.0",
+            &serde_json::to_string(&wrong_key).unwrap(),
+            &verifying,
+        );
+        assert!(!res.checked && !res.update_available);
+        assert!(
+            res.error.as_deref().unwrap_or("").contains("signature"),
+            "{res:?}"
+        );
+    }
+
+    #[test]
+    fn validly_signed_downgrade_manifest_is_refused() {
+        let (signing, verifying) = ephemeral_keypair();
+        let older = sign_manifest(
+            &signing,
+            "0.1.9",
+            "stable",
+            &"ab".repeat(32),
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.1.9/Waylode_0.1.9_universal.dmg",
+        );
+        let err = validate_signed_manifest(&older, CURRENT_VERSION, Channel::Stable, &verifying)
+            .expect_err("downgrade must be refused");
+        assert!(
+            matches!(err, UpdaterError::DowngradeRefused { .. }),
+            "{err:?}"
+        );
+
+        let check = evaluate_signed_manifest_json(
+            Channel::Stable,
+            CURRENT_VERSION,
+            &serde_json::to_string(&older).unwrap(),
+            &verifying,
+        );
+        assert!(!check.checked && !check.update_available);
+        assert!(
+            check.error.as_deref().unwrap_or("").contains("downgrade"),
+            "{check:?}"
+        );
+    }
+
+    #[test]
+    fn minisign_box_signature_verifies_on_active_check_path() {
+        use ed25519_dalek::Signer;
+        let (signing, verifying) = ephemeral_keypair();
+        let mut manifest = SignedUpdateManifest {
+            version: "0.4.0".into(),
+            channel: "stable".into(),
+            sha256: "ef".repeat(32),
+            signature: String::new(),
+            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.4.0/Waylode_0.4.0_universal.dmg".into(),
+            target: Some("aarch64-apple-darwin".into()),
+            notes_url: None,
+            pub_date: None,
+        };
+        let payload = canonical_manifest_payload(&manifest);
+        let sig = signing.sign(&payload).to_bytes();
+        let trusted = "timestamp:1700000000\tfile:stable.json\tversion:0.4.0";
+        let mut global_msg = Vec::new();
+        global_msg.extend_from_slice(&sig);
+        global_msg.extend_from_slice(trusted.as_bytes());
+        let global_sig = signing.sign(&global_msg).to_bytes();
+        let mut body = Vec::with_capacity(74);
+        body.extend_from_slice(b"Ed");
+        body.extend_from_slice(&[1, 2, 3, 4, 5, 6, 7, 8]);
+        body.extend_from_slice(&sig);
+        let sig_box = format!(
+            "untrusted comment: signature from waylode test key\n{}\ntrusted comment: {}\n{}\n",
+            base64::engine::general_purpose::STANDARD.encode(&body),
+            trusted,
+            base64::engine::general_purpose::STANDARD.encode(global_sig),
+        );
+        manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig_box.as_bytes());
+        let json = serde_json::to_string(&manifest).unwrap();
+
+        let result = check_for_update_with_fetcher(Channel::Stable, "0.2.0", &verifying, &|url| {
+            assert!(url.ends_with("/releases/download/update-channels/stable.json"));
+            Ok(json.clone())
+        });
+        assert!(result.checked && result.update_available, "{result:?}");
+        assert_eq!(result.latest_version, "0.4.0");
     }
 }

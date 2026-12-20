@@ -50,6 +50,10 @@ fn main() {
     // slot for hours and then becomes the build. It must start no hook
     // deadline and install no signal handler, so it is decided before either.
     #[cfg(unix)]
+    if let Some(code) = waylode_lib::isolation::landlock::maybe_run_sandbox_exec() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
@@ -2273,6 +2277,8 @@ mod tests {
             allow_missing_path: false,
             agents_filter: None,
             claude_profiles: vec![Some(prof_a.clone()), Some(prof_b.clone())],
+            include_plugins: false,
+            plugin_operation: None,
         };
         let plan = build_plan(&env);
         assert_eq!(
@@ -2392,6 +2398,8 @@ impl InstallCliArgs {
             claude_config_dirs: (!self.claude_config_dirs.is_empty())
                 .then(|| self.claude_config_dirs.clone()),
             all_claude_profiles: self.all_claude_profiles,
+            include_plugins: false,
+            plugin_operation: None,
         }
     }
 }

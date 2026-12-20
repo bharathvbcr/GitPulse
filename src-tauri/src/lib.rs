@@ -114,6 +114,7 @@ pub mod teardown;
 pub mod terminal;
 #[cfg(test)]
 pub(crate) mod test_support;
+pub(crate) mod tls;
 pub mod tool_capability;
 pub mod tool_config;
 pub mod tool_install;
@@ -798,6 +799,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
             cmd_list_tags,
@@ -1082,6 +1084,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_plugin_bundle_plan,
+            cmd_plugin_bundle_apply,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,

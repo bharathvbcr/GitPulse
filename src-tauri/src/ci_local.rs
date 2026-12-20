@@ -26,6 +26,7 @@ use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{capture_command, CapturedOutput};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -2171,6 +2172,148 @@ pub fn run_ci_local_with_manifest(
     Ok(finish_run(&repo, plan, started, attempt_task))
 }
 
+/// Computes a deterministic SHA-256 fingerprint covering the repository's
+/// declarative `.waylode/ci.toml` configuration, toolchain selection
+/// (`cargo-nextest`), resolved CI steps, and pre-resolved test manifest scope.
+///
+/// Any change to `.waylode/ci.toml`, planned CI commands, toolchain
+/// availability, or affected-test narrowing changes this fingerprint and
+/// invalidates stale pre-verify tree cache entries.
+pub fn compute_runner_fingerprint(
+    repo_root: &Path,
+    pre_resolved: Option<&PreResolvedTestManifest>,
+) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"waylode-ci-runner-v1\0");
+
+    let ci_cfg_res = load_declarative_ci_config(repo_root);
+    let use_nextest = match &ci_cfg_res {
+        Ok(Some(cfg)) => {
+            hasher.update(b"ci_toml:some\0");
+            hasher.update(match cfg.nextest {
+                Some(true) => b"nextest:true\0".as_slice(),
+                Some(false) => b"nextest:false\0".as_slice(),
+                None => b"nextest:default\0".as_slice(),
+            });
+            hasher.update(if cfg.replace_auto {
+                b"replace_auto:true\0".as_slice()
+            } else {
+                b"replace_auto:false\0".as_slice()
+            });
+            for step in &cfg.steps {
+                hasher.update(b"cfg_step\0");
+                hasher.update(step.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(step.program.as_bytes());
+                hasher.update(b"\0");
+                for arg in &step.args {
+                    hasher.update(arg.as_bytes());
+                    hasher.update(b"\x1f");
+                }
+                hasher.update(b"\0");
+            }
+            if let Some(lq) = &cfg.land_queue {
+                hasher.update(b"land_queue:some\0");
+                if let Some(default_pol) = lq.scratch_verification_policy {
+                    hasher.update(default_pol.as_str().as_bytes());
+                }
+                hasher.update(b"\0");
+                for (branch, pol) in &lq.target_branch_policies {
+                    hasher.update(branch.as_bytes());
+                    hasher.update(b"=");
+                    hasher.update(pol.as_str().as_bytes());
+                    hasher.update(b"\0");
+                }
+            } else {
+                hasher.update(b"land_queue:none\0");
+            }
+            cfg.nextest.unwrap_or(true) && nextest_installed()
+        }
+        Ok(None) => {
+            hasher.update(b"ci_toml:none\0");
+            nextest_installed()
+        }
+        Err(err) => {
+            hasher.update(b"ci_toml:err\0");
+            hasher.update(err.message().as_bytes());
+            hasher.update(b"\0");
+            false
+        }
+    };
+
+    hasher.update(if use_nextest {
+        b"use_nextest:true\0".as_slice()
+    } else {
+        b"use_nextest:false\0".as_slice()
+    });
+
+    match pre_resolved {
+        Some(manifest)
+            if !manifest.affected.fail_closed
+                && !manifest.seeds.is_empty()
+                && !manifest.affected.tests.items.is_empty() =>
+        {
+            let mut plan =
+                plan_ci_from_affected(repo_root, &manifest.seeds, &manifest.affected, use_nextest);
+            apply_nextest_if_installed(&mut plan.steps, use_nextest);
+            hasher.update(b"scope:");
+            hasher.update(plan.test_scope.mode.as_bytes());
+            hasher.update(b"\0");
+
+            let mut test_files: Vec<String> = manifest
+                .affected
+                .tests
+                .items
+                .iter()
+                .map(|t| t.path.replace('\\', "/"))
+                .collect();
+            test_files.sort();
+            test_files.dedup();
+            for path in &test_files {
+                hasher.update(b"test_file:");
+                hasher.update(path.as_bytes());
+                hasher.update(b"\0");
+            }
+
+            for step in &plan.steps {
+                hasher.update(b"step\0");
+                hasher.update(step.program.as_bytes());
+                hasher.update(b"\0");
+                for arg in &step.args {
+                    hasher.update(arg.as_bytes());
+                    hasher.update(b"\x1f");
+                }
+                hasher.update(b"\0");
+            }
+        }
+        _ => {
+            let mut steps = plan_ci_steps(repo_root);
+            apply_nextest_if_installed(&mut steps, use_nextest);
+            hasher.update(b"scope:full_suite\0");
+            for step in &steps {
+                hasher.update(b"step\0");
+                hasher.update(step.name.as_bytes());
+                hasher.update(b"\0");
+                hasher.update(step.program.as_bytes());
+                hasher.update(b"\0");
+                for arg in &step.args {
+                    hasher.update(arg.as_bytes());
+                    hasher.update(b"\x1f");
+                }
+                hasher.update(b"\0");
+            }
+        }
+    }
+
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 fn finish_run(
     repo: &Path,
     plan: CiPlan,
@@ -2394,7 +2537,7 @@ pub(crate) fn runner_fingerprint(repo: &Path) -> String {
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestedTree {
     head: String,
-    tree_oid: Option<String>,
+    tree_oid: String,
     dirty: bool,
 }
 
@@ -2407,10 +2550,10 @@ impl TestedTree {
             .map_err(|e| e.wrap(|e| format!("could not resolve HEAD: {e}")))?
             .trim()
             .to_string();
-        let tree_oid = git_text(repo, &["rev-parse", "--verify", "HEAD^{tree}"])
-            .ok()
-            .map(|raw| raw.trim().to_string())
-            .filter(|oid| crate::engine::land_proposals::is_full_lowercase_oid(oid));
+        let tree_oid = git_text(repo, &["rev-parse", "HEAD^{tree}"])
+            .map_err(|e| e.wrap(|e| format!("could not resolve HEAD tree: {e}")))?
+            .trim()
+            .to_ascii_lowercase();
         Ok(Self {
             head,
             tree_oid,
@@ -2493,7 +2636,7 @@ fn record_verification_for(
                 .collect::<Vec<_>>()
                 .join(", "),
         ),
-        tree_oid: tested.tree_oid.clone(),
+        tree_oid: Some(tested.tree_oid.clone()),
     };
 
     match crate::engine::provenance::write_verification_note(&repo_str, &head, &note) {
@@ -3638,7 +3781,7 @@ mod verification_note_tests {
                 .to_string();
 
         let tested = TestedTree::capture(dir.path()).expect("capture tested tree");
-        assert_eq!(tested.tree_oid.as_deref(), Some(expected_tree.as_str()));
+        assert_eq!(tested.tree_oid, expected_tree);
 
         let r = report(&[("Clippy", "passed")]);
         let (commit, reason) = record_verification(dir.path(), &r, &Ok(tested));
@@ -4211,6 +4354,105 @@ args = ["check"]
         assert_eq!(
             manifest.affected.fail_closed_reason.as_deref(),
             Some("branch `main` policy requires full suite")
+        );
+    }
+
+    #[test]
+    fn record_verification_for_writes_lowercase_tree_oid_for_clean_checkout() {
+        let dir = crate::test_support::git_repo();
+        std::fs::write(dir.path().join("README.md"), "hello\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "README.md"]);
+        crate::test_support::git_in(dir.path(), &["commit", "-m", "initial"]);
+        let expected_tree = git_text(dir.path(), &["rev-parse", "HEAD^{tree}"])
+            .expect("rev-parse HEAD^{tree}")
+            .trim()
+            .to_ascii_lowercase();
+        assert_eq!(
+            expected_tree.len(),
+            40,
+            "expected 40-char SHA-1 tree OID, got {expected_tree:?}"
+        );
+        assert!(
+            expected_tree
+                .chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()),
+            "tree OID must be lowercase hex: {expected_tree:?}"
+        );
+
+        let report = CiLocalReport {
+            steps: vec![CiStepResult {
+                name: "Rust tests".into(),
+                command: "cargo test".into(),
+                status: "passed".into(),
+                detail: String::new(),
+                duration_ms: 1,
+            }],
+            passed: 1,
+            failed: 0,
+            skipped: 0,
+            total_duration_ms: 1,
+            recorded_commit: String::new(),
+            not_recorded_reason: String::new(),
+            signal_error: String::new(),
+            test_scope: CiTestScope::default(),
+        };
+        let (commit, err) =
+            record_verification_for(dir.path(), &report, &TestedTree::capture(dir.path()), None);
+        assert!(err.is_empty(), "clean checkout must record note: {err}");
+        assert!(!commit.is_empty());
+
+        let note = crate::engine::provenance::read_verification_note(
+            &dir.path().to_string_lossy(),
+            &commit,
+        )
+        .expect("read verification note")
+        .expect("verification note must exist");
+        assert_eq!(
+            note.tree_oid.as_deref(),
+            Some(expected_tree.as_str()),
+            "VerificationNote.tree_oid must match HEAD's 40-char lowercase tree OID"
+        );
+    }
+
+    #[test]
+    fn compute_runner_fingerprint_is_deterministic_and_invalidates_on_config_change() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+
+        let full_manifest_a = PreResolvedTestManifest::full_suite("reason a");
+        let full_manifest_b = PreResolvedTestManifest::full_suite("reason b");
+        let fp1 = compute_runner_fingerprint(repo, Some(&full_manifest_a));
+        let fp2 = compute_runner_fingerprint(repo, Some(&full_manifest_b));
+        assert_eq!(fp1.len(), 64, "expected 64-char SHA-256 hex fingerprint");
+        assert_eq!(
+            fp1, fp2,
+            "identical repo and full-suite scope must yield identical fingerprint"
+        );
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "replace_auto = true\n\n[[step]]\nname = \"Check\"\nprogram = \"cargo\"\nargs = [\"check\"]\n",
+        )
+        .unwrap();
+        crate::test_support::trust_repo(repo);
+
+        let fp_with_toml = compute_runner_fingerprint(repo, Some(&full_manifest_a));
+        assert_ne!(
+            fp1, fp_with_toml,
+            "adding declarative .waylode/ci.toml must change runner_fingerprint"
+        );
+
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "replace_auto = true\n\n[[step]]\nname = \"Test\"\nprogram = \"cargo\"\nargs = [\"test\"]\n",
+        )
+        .unwrap();
+        let fp_modified = compute_runner_fingerprint(repo, Some(&full_manifest_a));
+        assert_ne!(
+            fp_with_toml, fp_modified,
+            "modifying .waylode/ci.toml steps must change runner_fingerprint"
         );
     }
 }
