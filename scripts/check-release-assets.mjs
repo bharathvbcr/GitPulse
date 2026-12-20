@@ -157,11 +157,59 @@ export function bundleArgs(platform, version) {
 }
 
 /**
+ * The 14 binaries shipped in each unified headless suite archive:
+ * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ *
+ * @type {readonly string[]}
+ */
+export const SUITE_BINARIES = Object.freeze([
+  "wl",
+  "wayloded",
+  "waylode-mcp",
+  "waylode-hook",
+  "waylode-ptyd",
+  "devcouncil",
+  "devmap",
+  "dcstore",
+  "dcverify",
+  "dcgrep",
+  "dcredact",
+  "manvi",
+  "manvi-desktop",
+  "anthropic-account",
+]);
+
+/**
+ * Unified headless CLI + sidecar suite archives produced by the `headless-suite`
+ * job in `release.yml`, keyed by target triple.
+ *
+ * @type {Readonly<Record<string, (version: string) => string[]>>}
+ */
+export const PLATFORM_SUITE_ARCHIVES = Object.freeze({
+  "x86_64-unknown-linux-musl": (version) => [`waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`],
+  "aarch64-unknown-linux-musl": (version) => [`waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`],
+  "aarch64-apple-darwin": (version) => [`waylode-suite-${version}-aarch64-apple-darwin.tar.gz`],
+  "x86_64-apple-darwin": (version) => [`waylode-suite-${version}-x86_64-apple-darwin.tar.gz`],
+  "x86_64-pc-windows-msvc": (version) => [`waylode-suite-${version}-x86_64-pc-windows-msvc.zip`],
+  "aarch64-pc-windows-msvc": (version) => [`waylode-suite-${version}-aarch64-pc-windows-msvc.zip`],
+});
+
+/**
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Unified headless suite archive names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSuiteArchiveNames(version) {
+  return Object.values(PLATFORM_SUITE_ARCHIVES).flatMap((names) => names(version)).sort();
 }
 
 /**
@@ -176,13 +224,13 @@ export function expectedHeadlessCliNames(version) {
 
 /**
  * Every primary release artifact uploaded by `publish` on stable/beta releases:
- * desktop installers plus headless CLI archives.
+ * desktop installers, headless CLI archives, and unified headless suite archives.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedPublishedArtifactNames(version) {
-  return [...expectedInstallerNames(version), ...expectedHeadlessCliNames(version)].sort();
+  return [...expectedInstallerNames(version), ...expectedHeadlessCliNames(version), ...expectedSuiteArchiveNames(version)].sort();
 }
 
 /**
@@ -246,6 +294,7 @@ export function supplementNames(version) {
   const checksums = `Waylode_${version}_SHA256SUMS.txt`;
   const spdx = `Waylode_${version}_sbom.spdx.json`;
   const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
+  const suiteLock = "suite-lock.json";
   return {
     checksums,
     checksumsBundle: `${checksums}.sigstore.json`,
@@ -253,12 +302,15 @@ export function supplementNames(version) {
     spdxBundle: `${spdx}.sigstore.json`,
     cargo,
     cargoBundle: `${cargo}.sigstore.json`,
+    suiteLock,
+    suiteLockBundle: `${suiteLock}.sigstore.json`,
   };
 }
 
 /**
  * The complete published set: every desktop installer, every headless CLI
- * archive, plus every supplement.
+ * archive, every unified headless suite archive, signatures, update metadata,
+ * plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
@@ -379,9 +431,9 @@ export function expectedGpgSignatureNames(version) {
 /**
  * What the publish job uploads: every staged release asset (desktop installers,
  * including macOS `.pkg` on stable/beta, and headless Linux bundles), every
- * headless CLI archive on non-nightly releases, the update metadata, every
- * detached updater `.sig`, and every detached Linux GPG `.asc`. The attest
- * stage then adds the supplements.
+ * headless CLI archive and unified headless suite archive on non-nightly
+ * releases, the update metadata, every detached updater `.sig`, and every
+ * detached Linux GPG `.asc`. The attest stage then adds the supplements.
  *
  * @param {string} version
  * @returns {string[]}
@@ -390,6 +442,7 @@ export function expectedUploadNames(version) {
   return [
     ...expectedStagedNames(version),
     ...(channelOf(version) === "nightly" ? [] : expectedHeadlessCliNames(version)),
+    ...(channelOf(version) === "nightly" ? [] : expectedSuiteArchiveNames(version)),
     updateMetaName(version),
     ...expectedSignatureNames(version),
     ...expectedGpgSignatureNames(version),

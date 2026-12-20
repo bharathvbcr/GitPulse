@@ -98,6 +98,7 @@ jobs:
           cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd
           ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
           test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 
       # Every bench runs even if one fails (the loop collects the failures), so
@@ -116,7 +117,15 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: graph_diff watcher repo_read command_timings mcp_protocol terminal_pty idle_wakeups live_index worktree_teardown alerts_worker_throughput notify_stdin_bench leak_scan
+          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
+
+      - name: Run extended real-repo and idle-soak benchmarks (smoke)
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR/extended"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench idle_trim_soak -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/idle_trim_soak.json" || true
+          WAYLODE_BENCH_FETCH_100K=1 cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench real_repo_commit_graph -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/real_repo_commit_graph.json" || true
 
       - name: Upload bench reports
         if: always()

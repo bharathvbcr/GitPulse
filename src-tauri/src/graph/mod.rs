@@ -1,11 +1,19 @@
+pub mod assemble;
 pub mod binary;
 pub mod coarsen;
+pub mod collapse;
 pub mod lane_solver;
 pub mod ref_scope;
 pub mod refs;
 pub mod session_cache;
 pub mod simplify;
 
+pub use assemble::{
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, encode_commit_graph_payload, resolve_mainline_hint,
+    CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
+};
 pub use binary::{
     decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
     GraphPayloadMeta, LaneSegment,
@@ -14,16 +22,22 @@ pub use coarsen::{
     coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
     SupernodeMetadata, DEFAULT_COARSEN_THRESHOLD, DEFAULT_MIN_LINEAR_RUN,
 };
+pub use collapse::{
+    collapse_linear_runs, CollapsedHistory, CollapsedLinearRun, LinearRunCollapseOptions,
+    DEFAULT_COLLAPSE_THRESHOLD,
+};
 pub use lane_solver::{
     mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneSolver, MainlineHint,
     RawCommitNode, VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, UNKNOWN_PARENT,
 };
 pub use ref_scope::{
-    decoration_patterns, hidden_ref_namespaces, hidden_ref_warning, history_rev_args, is_named_ref,
-    HiddenHistory, RefScope,
+    bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,
+    history_rev_args, is_named_ref, HiddenHistory, RefScope, RefScopeBounds,
+    AUTO_BOUNDED_REF_THRESHOLD, DEFAULT_REF_CAP,
 };
 pub use refs::{
-    list_ref_decorations, probe_hidden_history, RefDecoration, RefKind, RefListing, REFS_OTHER_CAP,
+    list_ref_decorations, list_ref_decorations_with_bounds, probe_hidden_history, RefDecoration,
+    RefKind, RefListing, REFS_OTHER_CAP,
 };
 pub use session_cache::{
     global_graph_cache, CommitGraphSlice, CrossingEdge, GraphHandle, GraphSessionCache, SessionKey,

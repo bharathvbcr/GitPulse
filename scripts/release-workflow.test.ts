@@ -193,11 +193,12 @@ describe("release workflow contracts", () => {
   it("runs the tests beside the builds and lets no job write to the release or read a secret before they pass", () => {
     // Core release run 47635513607: 86 minutes of pre-flight, then a 189-minute macOS
     // build that had waited for it. Nothing the tests check is an input to a build.
-    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "publish", "attest", "verify"]);
+    expect(jobNames).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "headless-suite", "publish", "attest", "verify"]);
     expect(needs("preflight")).toEqual([]);
     expect(needs("tests")).toEqual(["preflight"]);
     expect(needs("release")).toEqual(["preflight"]);
     expect(needs("headless-cli")).toEqual(["preflight"]);
+    expect(needs("headless-suite")).toEqual(["preflight"]);
     expect(needs("prepare")).toEqual(["preflight", "tests"]);
     expect(needs("sign")).toEqual(["preflight", "tests", "prepare", "release"]);
     // The builds are build-installers.yml: a matrix for Linux and Windows and three jobs for macOS.
@@ -244,7 +245,7 @@ describe("release workflow contracts", () => {
     // The tests run on the commit preflight identified (checked out by tag, then
     // compared), and a failure is named in the verdict, which is written whatever
     // happened.
-    for (const name of ["tests", "headless-cli"]) {
+    for (const name of ["tests", "headless-cli", "headless-suite"]) {
       const block = job(name);
       expect(block, name).not.toContain("ref: ${{ needs.preflight.outputs.commit }}");
       // The comparison is the step right after the checkout: nothing from the checkout runs before it.
@@ -267,6 +268,7 @@ describe("release workflow contracts", () => {
     // release asks for a week; a nightly, which runs daily, keeps the default day.
     expect(job("release")).toContain("      retention-days: 7\n");
     expect(job("headless-cli")).toContain("retention-days: 7");
+    expect(job("headless-suite")).toContain("retention-days: 7");
     const retention = buildWorkflow.slice(buildWorkflow.indexOf("      retention-days:\n"), buildWorkflow.indexOf("\njobs:\n"));
     expect(retention).toContain("        type: number\n");
     expect(retention).toContain("        default: 1\n");
@@ -275,9 +277,9 @@ describe("release workflow contracts", () => {
     for (const upload of uploads) expect(upload).toContain("          retention-days: ${{ inputs.retention-days }}\n");
     expect(calledWorkflow(jobIn(nightlyWorkflow, "build"))).toBe("build-installers.yml");
     expect(jobIn(nightlyWorkflow, "build")).not.toContain("retention-days");
-    // publish waits for the signatures and headless CLI archives as it waits for the builds, and verify names every job it reports.
-    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli"]);
-    for (const name of ["release", "sign", "headless-cli", "publish", "attest"]) {
+    // publish waits for the signatures, headless CLI archives, and headless suite archives as it waits for the builds, and verify names every job it reports.
+    expect(needs("publish")).toEqual(["preflight", "tests", "prepare", "release", "sign", "headless-cli", "headless-suite"]);
+    for (const name of ["release", "sign", "headless-cli", "headless-suite", "publish", "attest"]) {
       expect(needs("verify"), name).toContain(name);
       expect(verify, name).toContain(`needs.${name}.result }}" != "success"`);
     }
@@ -341,7 +343,7 @@ it("keeps compile jobs contents:read without tauri-action upload tokens and uplo
   expect(release).toContain("uploadUpdaterJson: false");
 
   const publish = workflow.slice(workflow.indexOf("\n  publish:"), workflow.indexOf("\n  attest:"));
-  expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli]");
+  expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]");
   expect(publish).toContain("contents: write");
   expect(publish).toContain("RELEASE_ID: ${{ needs.prepare.outputs.release_id }}");
   expect(publish).toContain("node scripts/release-state.mjs check");
@@ -400,8 +402,8 @@ it("pins third-party actions to the commit their tag resolved to", () => {
 it("does not persist credentials from any checkout", () => {
   const steps = workflow.split(/\n(?= {6}- )/);
   const checkouts = steps.filter((step) => step.includes("uses: actions/checkout@"));
-  // preflight, tests, prepare, headless-cli, publish, attest, verify; the build and sign checkouts live in the reusable workflows.
-  expect(checkouts).toHaveLength(7);
+  // preflight, tests, prepare, headless-cli, headless-suite (3 checkouts), publish, attest, verify; the build and sign checkouts live in the reusable workflows.
+  expect(checkouts).toHaveLength(10);
   for (const step of checkouts) {
     expect(step).toContain("persist-credentials: false");
   }
@@ -480,7 +482,7 @@ function boundedCallsInFinalize(): number {
   const commit = "a".repeat(40);
   const supplements = supplementNames("1.2.3");
   const checksumsName = supplements.checksums;
-  const excludedFromSums = new Set([supplements.checksums, supplements.checksumsBundle, supplements.spdxBundle, supplements.cargoBundle]);
+  const excludedFromSums = new Set([supplements.checksums, supplements.checksumsBundle, supplements.spdxBundle, supplements.cargoBundle, supplements.suiteLockBundle]);
   const rawBytes = (name: string) => Buffer.from(`bytes:${name}`);
   const rawDigest = (name: string) => `sha256:${createHash("sha256").update(rawBytes(name)).digest("hex")}`;
   const sumsBytes = Buffer.from(
@@ -509,7 +511,7 @@ function boundedCallsInFinalize(): number {
   try {
     const result = runReleaseStage({
       stage: "finalize", repo: "owner/repo", tag: "v1.2.3", commit, releaseId: "42", notes: "notes", downloadDir,
-      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"],
+      binaries: ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"],
       fetchAsset: ({asset, dest}) => writeFileSync(dest, stubBytes(asset.name)),
       inspect: ({files}) => ({ok: true, invalid: false, violations: [], opened: Object.keys(files), coverage: "opened 7 of 12 installers"}),
     }, run);
@@ -576,7 +578,7 @@ it("attaches checksums and SBOMs after every installer is published and before f
   expect(signWorkflow).not.toContain("id-token:");
   expect(signWorkflow).not.toContain("attestations:");
   const verify = workflow.slice(workflow.indexOf("\n  verify:"));
-  expect(verify).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, publish, attest]");
+  expect(verify).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite, publish, attest]");
   expect(verify).toContain('if [ "${{ needs.attest.result }}" != "success" ]; then');
 });
 

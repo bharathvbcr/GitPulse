@@ -2,11 +2,14 @@
 //!
 //! A checksum mismatch is a **refusal** — never a fallback to running the
 //! binary anyway. What may be installed is decided in this repository, not by
-//! the server: [`PINNED_RELEASES`] names the exact version, asset and SHA-256
-//! of each prebuilt. A `releases/latest` redirect or a `.sha256` file served
-//! beside the archive proves nothing (whoever can replace the archive can
-//! replace its checksum), so neither is consulted. A platform with no pin is
-//! unavailable with a reason, and the source installs remain.
+//! the server: the compile-time embedded [`DIST_MANIFEST_JSON`] lockfile
+//! (`waylode-dist-manifest.json`) names the exact version, schema bounds,
+//! asset URL, archive format, and SHA-256 of each prebuilt. A `releases/latest`
+//! redirect, unpinned remote manifest, or `.sha256` file served beside the
+//! archive proves nothing (whoever can replace the archive can replace its
+//! checksum), so none of those are consulted. A platform with no pin is
+//! unavailable with an actionable reason pointing to local-checkout builds or
+//! environment overrides (`WAYLODE_DEVMAP_BIN` / `WAYLODE_MANVI_BIN`).
 
 use super::{ExternalTool, PUBLIC_DEVMAP_REPO, PUBLIC_MANVI_REPO};
 use crate::engine::process;
@@ -16,11 +19,13 @@ use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 /// curl follows redirects (`-L`), and by default would follow one to `http`,
@@ -42,7 +47,7 @@ pub enum ReleaseAvailability {
         asset_url: String,
         /// Release tag the pin names, e.g. `v0.2.3`.
         version: String,
-        /// Expected SHA-256 of the archive, from [`PINNED_RELEASES`].
+        /// Expected SHA-256 of the archive, from `waylode-dist-manifest.json`.
         sha256: String,
         asset_name: String,
     },
@@ -96,30 +101,46 @@ pub fn platform_target() -> &'static str {
     }
 }
 
-/// Ordered target-triple candidates for `target`, allowing static Linux `musl`
-/// builds to fall back to `gnu` (and vice versa) when resolving release assets.
-pub fn target_triple_candidates(target: &str) -> Vec<&str> {
+/// Ordered target triple candidates for a given host target triple.
+///
+/// Linux hosts prefer their native ABI (`gnu` or `musl`) and fall back to the
+/// other so static `manvi` `linux-musl` binaries resolve cleanly on glibc Linux
+/// hosts while `devmap` resolves its `linux-gnu` archives.
+pub fn target_triple_candidates_for(target: &str) -> Vec<&str> {
     match target {
-        "x86_64-unknown-linux-musl" => {
-            vec!["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
-        }
         "x86_64-unknown-linux-gnu" => {
             vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
         }
-        "aarch64-unknown-linux-musl" => {
-            vec!["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"]
+        "x86_64-unknown-linux-musl" => {
+            vec!["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
         }
         "aarch64-unknown-linux-gnu" => {
             vec!["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
         }
+        "aarch64-unknown-linux-musl" => {
+            vec!["aarch64-unknown-linux-musl", "aarch64-unknown-linux-gnu"]
+        }
+        "unsupported" | "" => Vec::new(),
         other => vec![other],
     }
+}
+
+/// Ordered target triple candidates for the current build target.
+pub fn target_triple_candidates() -> Vec<&'static str> {
+    target_triple_candidates_for(platform_target())
 }
 
 fn repo_for(tool: ExternalTool) -> &'static str {
     match tool {
         ExternalTool::Devmap => PUBLIC_DEVMAP_REPO,
         ExternalTool::Manvi => PUBLIC_MANVI_REPO,
+    }
+}
+
+fn env_override_hint(tool: ExternalTool) -> &'static str {
+    match tool {
+        ExternalTool::Devmap => "WAYLODE_DEVMAP_BIN",
+        ExternalTool::Manvi => "WAYLODE_MANVI_BIN",
     }
 }
 
@@ -144,32 +165,37 @@ fn platform_supported(tool: ExternalTool) -> Result<(), String> {
 fn platform_supported_for_target(tool: ExternalTool, target: &str) -> Result<(), String> {
     if target == "unsupported" || target.trim().is_empty() {
         return Err(format!(
-            "no prebuilt {} release for this platform",
-            tool.as_str()
+            "no prebuilt {} release for this platform; build from a local checkout or set {}",
+            tool.as_str(),
+            env_override_hint(tool)
         ));
     }
-    if matches!(tool, ExternalTool::Manvi) && target.contains("windows") {
-        return Err(
-            "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
-                .into(),
-        );
+    if tool == ExternalTool::Manvi && target.contains("windows") {
+        return Err(format!(
+            "no prebuilt manvi release for Windows (syscall::O_NOFOLLOW is Unix-only); build from a local checkout or set {}",
+            env_override_hint(tool)
+        ));
     }
     Ok(())
 }
 
-/// How a pinned release asset is packaged. Declared by the pin or signed
+/// How a pinned release asset is packaged. Declared by the lockfile or signed
 /// manifest, never guessed from the file name or the bytes: the digest vouches
-/// for the asset, and the pin/manifest vouches for what it is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// for the asset, and the lockfile/manifest vouches for what it is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum AssetFormat {
     /// `.tar.gz`, unpacked with `tar -xzf`; the binary is found inside.
+    #[serde(rename = "tar.gz")]
     TarGz,
     /// `.tar.xz`, unpacked with `tar -xJf`; the binary is found inside.
+    #[serde(rename = "tar.xz")]
     TarXz,
     /// `.zip` (Windows `devmap` releases), validated for traversal/symlinks
     /// before extraction; the binary is found inside.
+    #[serde(rename = "zip")]
     Zip,
     /// The executable itself (Manvi publishes these): copied, not extracted.
+    #[serde(rename = "raw")]
     Raw,
 }
 
@@ -192,6 +218,39 @@ impl AssetFormat {
             Self::Raw => "raw",
         }
     }
+}
+
+/// Expected store schema versions recorded in `waylode-dist-manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ExpectedSchemas {
+    pub devmap_store_schema: i32,
+    pub dc_store_schema: u32,
+    pub workbench_schema: i64,
+}
+
+/// One target asset entry inside a sidecar release pin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarAssetPin {
+    pub target: String,
+    pub asset_name: String,
+    pub asset_url: String,
+    pub format: AssetFormat,
+    /// 64 lowercase hex characters.
+    pub sha256: String,
+}
+
+/// One sidecar release record in `waylode-dist-manifest.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SidecarReleasePin {
+    /// Release tag, `vMAJOR.MINOR.PATCH`.
+    pub version: String,
+    #[serde(default)]
+    pub devmap_store_schema: Option<i32>,
+    #[serde(default)]
+    pub dc_store_schema: Option<u32>,
+    #[serde(default)]
+    pub workbench_schema: Option<i64>,
+    pub assets: Vec<SidecarAssetPin>,
 }
 
 /// Supported schema version of [`SignedReleaseManifest`].
@@ -623,7 +682,7 @@ pub fn select_manifest_asset<'a>(
     manifest: &'a SignedReleaseManifest,
     host_target: &str,
 ) -> Option<&'a ManifestAssetEntry> {
-    for candidate in target_triple_candidates(host_target) {
+    for candidate in target_triple_candidates_for(host_target) {
         if let Some(asset) = manifest
             .assets
             .iter()
@@ -636,26 +695,29 @@ pub fn select_manifest_asset<'a>(
 }
 
 /// Resolve the best prebuilt release for `tool` on `host_target` from a
-/// compile-time `table` and an optional already-verified [`SignedReleaseManifest`].
+/// compile-time `dist_manifest` and an optional already-verified
+/// [`SignedReleaseManifest`].
 ///
 /// A verified signed manifest is preferred when it supplies a version `>=` the
 /// pinned baseline (or when no pin exists). A manifest older than a compiled-in
 /// pin is refused rather than silently downgrading.
 #[cfg(test)]
 fn resolve_release_from_sources(
-    table: &[PinnedRelease],
+    dist_manifest: &DistManifest,
     manifest: Option<&SignedReleaseManifest>,
     tool: ExternalTool,
     host_target: &str,
 ) -> Result<ResolvedPrebuilt, String> {
     platform_supported_for_target(tool, host_target)?;
 
-    let pinned = pinned_for_candidates(table, tool, host_target).map(|pin| ResolvedPrebuilt {
-        asset_url: pinned_asset_url(tool, pin),
-        version: pin.version.to_string(),
-        sha256: pin.sha256.to_ascii_lowercase(),
-        asset_name: pin.asset_name.to_string(),
-        format: pin.format,
+    let pinned = resolve_asset_in(dist_manifest, tool, host_target).map(|(release, asset)| {
+        ResolvedPrebuilt {
+            asset_url: asset.asset_url.clone(),
+            version: release.version.clone(),
+            sha256: asset.sha256.to_ascii_lowercase(),
+            asset_name: asset.asset_name.clone(),
+            format: asset.format,
+        }
     });
 
     if let Some(m) = manifest {
@@ -745,7 +807,7 @@ fn resolve_manifest_prebuilt_with_keys(
     verify_schema_parity(tool, manifest)?;
     refuse_downgrade(installed_version, &manifest.version)?;
 
-    let candidates = target_triple_candidates(target);
+    let candidates = target_triple_candidates_for(target);
     let found = candidates.iter().find_map(|candidate| {
         manifest
             .assets
@@ -815,11 +877,11 @@ pub fn resolve_manifest_release(
     resolve_manifest_release_with_keys(manifest, tool, target, installed_version, &key)
 }
 
-/// Resolves a prebuilt release by consulting `pinned` first, then an optional
-/// verified `signed_manifest`, and returning a structured fallback verdict when
-/// neither yields a verified compatible prebuilt.
+/// Resolves a prebuilt release by consulting `dist_manifest` first, then an
+/// optional verified `signed_manifest`, and returning a structured fallback
+/// verdict when neither yields a verified compatible prebuilt.
 pub fn resolve_with_fallback(
-    pinned: &[PinnedRelease],
+    dist_manifest: &DistManifest,
     signed_manifest: Option<(&SignedReleaseManifest, &[u8; 32])>,
     tool: ExternalTool,
     target: &str,
@@ -836,8 +898,8 @@ pub fn resolve_with_fallback(
         };
     }
 
-    if let Some(pin) = pinned_for_candidates(pinned, tool, target) {
-        if let Err(reason) = refuse_downgrade(installed_version, pin.version) {
+    if let Some((release, asset)) = resolve_asset_in(dist_manifest, tool, target) {
+        if let Err(reason) = refuse_downgrade(installed_version, &release.version) {
             return ReleaseResolution {
                 availability: ReleaseAvailability::Unavailable { reason },
                 source: "pinned_table".to_string(),
@@ -846,10 +908,10 @@ pub fn resolve_with_fallback(
         }
         return ReleaseResolution {
             availability: ReleaseAvailability::Available {
-                asset_url: pinned_asset_url(tool, pin),
-                version: pin.version.to_string(),
-                sha256: pin.sha256.to_ascii_lowercase(),
-                asset_name: pin.asset_name.to_string(),
+                asset_url: asset.asset_url.clone(),
+                version: release.version.clone(),
+                sha256: asset.sha256.to_ascii_lowercase(),
+                asset_name: asset.asset_name.clone(),
             },
             source: "pinned_table".to_string(),
             requires_toolchain_fallback: false,
@@ -870,8 +932,9 @@ pub fn resolve_with_fallback(
     ReleaseResolution {
         availability: ReleaseAvailability::Unavailable {
             reason: format!(
-                "no verified prebuilt {} release for {target}; falling back to toolchain or local checkout install",
-                tool.as_str()
+                "no verified prebuilt {} release for {target}; falling back to local checkout install or {}",
+                tool.as_str(),
+                env_override_hint(tool)
             ),
         },
         source: "fallback_toolchain".to_string(),
@@ -879,27 +942,14 @@ pub fn resolve_with_fallback(
     }
 }
 
-/// One prebuilt this build of GitPulse will install: a release tag, the asset
-/// in it for one target, and that asset's SHA-256 as recorded here.
-#[derive(Debug, Clone, Copy)]
-pub struct PinnedRelease {
-    pub tool: &'static str,
-    /// Release tag, `vMAJOR.MINOR.PATCH`.
-    pub version: &'static str,
-    pub target: &'static str,
-    pub asset_name: &'static str,
-    pub format: AssetFormat,
-    /// 64 lowercase hex characters.
-    pub sha256: &'static str,
-}
-
-/// The prebuilts GitPulse will install.
+/// Raw `waylode-dist-manifest.json` lockfile embedded at compile time.
 ///
 /// A SHA-256 is only worth pinning for an artifact that was downloaded,
 /// checked against its release's published sums, run, and found compatible
 /// with what this build reads. The unpacker handles every format the sibling
-/// projects publish (`devmap-cli-<target>.tar.xz`, Manvi's raw binaries), but
-/// no published release is compatible yet, so the table is empty:
+/// projects publish (`devmap-cli-<target>.tar.xz`, `.zip`, Manvi's raw
+/// binaries), but no published release is compatible yet, so `sidecars` is
+/// empty:
 ///
 /// BEGIN GENERATED: gitpulse-release-rs-compat
 /// - devmap: the latest published release, v0.2.3, writes store schema 22 and this
@@ -911,41 +961,227 @@ pub struct PinnedRelease {
 ///
 /// END GENERATED: gitpulse-release-rs-compat
 ///
-/// Pin a tool once a release that reads the current schemas is published,
-/// downloaded and checked; until then the rung reports itself unavailable and
-/// the pinned source installs are used.
-pub const PINNED_RELEASES: &[PinnedRelease] = &[];
+/// Pin a tool via `scripts/sync-sidecar-manifest.mjs` once a signed release
+/// that reads the current schemas is published.
+pub const DIST_MANIFEST_JSON: &str = include_str!("../../../waylode-dist-manifest.json");
 
-/// The pin for `tool` on `target`, if the table has one.
-fn pinned_for<'a>(
-    table: &'a [PinnedRelease],
-    tool: ExternalTool,
-    target: &str,
-) -> Option<&'a PinnedRelease> {
-    table
+/// Committed distribution lockfile (`waylode-dist-manifest.json`) embedded at
+/// compile time.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DistManifest {
+    pub schema_version: u32,
+    #[serde(default)]
+    pub expected_schemas: Option<ExpectedSchemas>,
+    #[serde(default)]
+    pub sidecars: BTreeMap<String, SidecarReleasePin>,
+}
+
+fn is_valid_semver_tag(tag: &str) -> bool {
+    let Some(rest) = tag.strip_prefix('v') else {
+        return false;
+    };
+    let mut parts = rest.split('.');
+    let Some(a) = parts.next() else { return false };
+    let Some(b) = parts.next() else { return false };
+    let Some(c) = parts.next() else { return false };
+    if parts.next().is_some() {
+        return false;
+    }
+    [a, b, c]
         .iter()
-        .find(|pin| pin.tool == tool.as_str() && pin.target == target)
+        .all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
 }
 
-/// The pin for `tool` matching any candidate triple in [`target_triple_candidates`].
-fn pinned_for_candidates<'a>(
-    table: &'a [PinnedRelease],
+/// Parse a `waylode-dist-manifest.json` document without validating bounds.
+pub fn parse_dist_manifest(raw: &str) -> Result<DistManifest, String> {
+    serde_json::from_str::<DistManifest>(raw)
+        .map_err(|e| format!("failed to parse waylode-dist-manifest.json: {e}"))
+}
+
+/// Validate a parsed [`DistManifest`] against this build's vendored store
+/// schema constants and strict URL/digest invariants.
+pub fn validate_dist_manifest(manifest: &DistManifest) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err(format!(
+            "unsupported dist manifest schema_version {} (expected 1)",
+            manifest.schema_version
+        ));
+    }
+
+    let min_devmap = devmap_store::schema::MIN_READER_SCHEMA_VERSION;
+    let cur_devmap = devmap_store::schema::CURRENT_SCHEMA_VERSION;
+    let expected_dc = dc_store::SCHEMA_VERSION;
+    let expected_wb = dc_store::workbench::WORKBENCH_SCHEMA;
+
+    if let Some(expected) = &manifest.expected_schemas {
+        if expected.devmap_store_schema != cur_devmap {
+            return Err(format!(
+                "expected_schemas.devmap_store_schema ({}) != vendored CURRENT_SCHEMA_VERSION ({cur_devmap})",
+                expected.devmap_store_schema
+            ));
+        }
+        if expected.dc_store_schema != expected_dc {
+            return Err(format!(
+                "expected_schemas.dc_store_schema ({}) != vendored dc_store::SCHEMA_VERSION ({expected_dc})",
+                expected.dc_store_schema
+            ));
+        }
+        if expected.workbench_schema != expected_wb {
+            return Err(format!(
+                "expected_schemas.workbench_schema ({}) != vendored dc_store::workbench::WORKBENCH_SCHEMA ({expected_wb})",
+                expected.workbench_schema
+            ));
+        }
+    }
+
+    for (tool, release) in &manifest.sidecars {
+        if tool != "devmap" && tool != "manvi" {
+            return Err(format!(
+                "unsupported sidecar tool {tool:?} in dist manifest"
+            ));
+        }
+        if !is_valid_semver_tag(&release.version) {
+            return Err(format!(
+                "sidecars.{tool}.version ({:?}) must be vMAJOR.MINOR.PATCH",
+                release.version
+            ));
+        }
+
+        if tool == "devmap" {
+            let schema = release
+                .devmap_store_schema
+                .ok_or_else(|| "sidecars.devmap.devmap_store_schema is required".to_string())?;
+            if !(min_devmap..=cur_devmap).contains(&schema) {
+                return Err(format!(
+                    "sidecars.devmap.devmap_store_schema ({schema}) outside vendored bounds [{min_devmap}..={cur_devmap}]"
+                ));
+            }
+        } else if let Some(schema) = release.devmap_store_schema {
+            if !(min_devmap..=cur_devmap).contains(&schema) {
+                return Err(format!(
+                    "sidecars.{tool}.devmap_store_schema ({schema}) outside vendored bounds [{min_devmap}..={cur_devmap}]"
+                ));
+            }
+        }
+
+        if tool == "manvi" {
+            let dc = release
+                .dc_store_schema
+                .ok_or_else(|| "sidecars.manvi.dc_store_schema is required".to_string())?;
+            if dc != expected_dc {
+                return Err(format!(
+                    "sidecars.manvi.dc_store_schema ({dc}) != vendored dc_store::SCHEMA_VERSION ({expected_dc})"
+                ));
+            }
+            let wb = release
+                .workbench_schema
+                .ok_or_else(|| "sidecars.manvi.workbench_schema is required".to_string())?;
+            if wb != expected_wb {
+                return Err(format!(
+                    "sidecars.manvi.workbench_schema ({wb}) != vendored dc_store::workbench::WORKBENCH_SCHEMA ({expected_wb})"
+                ));
+            }
+        } else {
+            if let Some(dc) = release.dc_store_schema {
+                if dc != expected_dc {
+                    return Err(format!(
+                        "sidecars.{tool}.dc_store_schema ({dc}) != vendored dc_store::SCHEMA_VERSION ({expected_dc})"
+                    ));
+                }
+            }
+            if let Some(wb) = release.workbench_schema {
+                if wb != expected_wb {
+                    return Err(format!(
+                        "sidecars.{tool}.workbench_schema ({wb}) != vendored dc_store::workbench::WORKBENCH_SCHEMA ({expected_wb})"
+                    ));
+                }
+            }
+        }
+
+        if release.assets.is_empty() {
+            return Err(format!("sidecars.{tool}.assets must not be empty"));
+        }
+
+        let mut seen_targets = HashSet::new();
+        let expected_suffix = format!("/releases/download/{}/", release.version);
+        for asset in &release.assets {
+            if asset.target.is_empty() || !seen_targets.insert(asset.target.as_str()) {
+                return Err(format!(
+                    "duplicate or empty target {:?} in sidecars.{tool}",
+                    asset.target
+                ));
+            }
+            if tool == "manvi" && asset.target.contains("windows") {
+                return Err(format!(
+                    "Windows manvi prebuilt target {:?} is unsupported (syscall::O_NOFOLLOW is Unix-only)",
+                    asset.target
+                ));
+            }
+            if asset.asset_name.is_empty()
+                || asset.asset_name.contains('/')
+                || asset.asset_name.contains('\\')
+                || asset.asset_name.contains("..")
+            {
+                return Err(format!(
+                    "invalid asset_name {:?} in sidecars.{tool}",
+                    asset.asset_name
+                ));
+            }
+            if !asset.asset_url.starts_with("https://")
+                || asset
+                    .asset_url
+                    .chars()
+                    .any(|c| c.is_whitespace() || c.is_control())
+                || asset.asset_url.contains("/releases/latest")
+                || asset.asset_url.ends_with(".sha256")
+                || !asset
+                    .asset_url
+                    .ends_with(&format!("{expected_suffix}{}", asset.asset_name))
+            {
+                return Err(format!(
+                    "invalid asset_url {:?} in sidecars.{tool}",
+                    asset.asset_url
+                ));
+            }
+            if asset.sha256.len() != 64 || !asset.sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+                return Err(format!(
+                    "invalid sha256 {:?} in sidecars.{tool} ({})",
+                    asset.sha256, asset.target
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Return the compile-time embedded and validated [`DistManifest`].
+pub fn embedded_dist_manifest() -> &'static DistManifest {
+    static MANIFEST: OnceLock<DistManifest> = OnceLock::new();
+    MANIFEST.get_or_init(|| {
+        let parsed = parse_dist_manifest(DIST_MANIFEST_JSON)
+            .unwrap_or_else(|e| panic!("embedded waylode-dist-manifest.json invalid: {e}"));
+        validate_dist_manifest(&parsed).unwrap_or_else(|e| {
+            panic!("embedded waylode-dist-manifest.json failed validation: {e}")
+        });
+        parsed
+    })
+}
+
+/// Resolve the pinned release and target asset for `tool` on `target`,
+/// consulting [`target_triple_candidates_for`] in priority order.
+fn resolve_asset_in<'a>(
+    manifest: &'a DistManifest,
     tool: ExternalTool,
     target: &str,
-) -> Option<&'a PinnedRelease> {
-    target_triple_candidates(target)
-        .into_iter()
-        .find_map(|cand| pinned_for(table, tool, cand))
-}
-
-/// Where `pin` is downloaded from: an exact tag, never `latest`.
-fn pinned_asset_url(tool: ExternalTool, pin: &PinnedRelease) -> String {
-    format!(
-        "{}/releases/download/{}/{}",
-        repo_for(tool).trim_end_matches(".git"),
-        pin.version,
-        pin.asset_name
-    )
+) -> Option<(&'a SidecarReleasePin, &'a SidecarAssetPin)> {
+    let release = manifest.sidecars.get(tool.as_str())?;
+    for candidate in target_triple_candidates_for(target) {
+        if let Some(asset) = release.assets.iter().find(|a| a.target == candidate) {
+            return Some((release, asset));
+        }
+    }
+    None
 }
 
 /// HTTPS URL of the signed `waylode-sidecar-manifest.json` for `tool`.
@@ -959,37 +1195,37 @@ pub fn sidecar_manifest_url(tool: ExternalTool) -> String {
     )
 }
 
-fn release_urls_in(table: &[PinnedRelease], tool: ExternalTool) -> ReleaseAvailability {
-    release_urls_in_for_target(table, tool, platform_target())
+fn release_urls_in(manifest: &DistManifest, tool: ExternalTool) -> ReleaseAvailability {
+    release_urls_in_for_target(manifest, tool, platform_target())
 }
 
 fn release_urls_in_for_target(
-    table: &[PinnedRelease],
+    manifest: &DistManifest,
     tool: ExternalTool,
     target: &str,
 ) -> ReleaseAvailability {
     if let Err(reason) = platform_supported_for_target(tool, target) {
         return ReleaseAvailability::Unavailable { reason };
     }
-    match pinned_for_candidates(table, tool, target) {
-        Some(pin) => ReleaseAvailability::Available {
-            asset_url: pinned_asset_url(tool, pin),
-            version: pin.version.to_string(),
-            sha256: pin.sha256.to_ascii_lowercase(),
-            asset_name: pin.asset_name.to_string(),
+    match resolve_asset_in(manifest, tool, target) {
+        Some((release, asset)) => ReleaseAvailability::Available {
+            asset_url: asset.asset_url.clone(),
+            version: release.version.clone(),
+            sha256: asset.sha256.to_ascii_lowercase(),
+            asset_name: asset.asset_name.clone(),
         },
         None => ReleaseAvailability::Unavailable {
             reason: format!(
-                "no pinned prebuilt {} release for {target}; Waylode installs only releases whose \
-                 checksum it carries",
-                tool.as_str()
+                "no pinned prebuilt {} release for {target} in waylode-dist-manifest.json; build from a local checkout or set {}",
+                tool.as_str(),
+                env_override_hint(tool)
             ),
         },
     }
 }
 
 pub fn release_urls(tool: ExternalTool) -> ReleaseAvailability {
-    release_urls_in(PINNED_RELEASES, tool)
+    release_urls_in(embedded_dist_manifest(), tool)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1220,42 +1456,43 @@ fn fetch_signed_manifest(tool: ExternalTool) -> Result<SignedReleaseManifest, St
 }
 
 fn resolve_prebuilt_with_keys(
-    table: &[PinnedRelease],
+    manifest: &DistManifest,
     tool: ExternalTool,
     target: &str,
     installed_version: Option<&str>,
     verifying_keys: &[SidecarVerifyingKey],
 ) -> Result<ResolvedPrebuilt, String> {
     platform_supported_for_target(tool, target)?;
-    if let Some(pin) = pinned_for_candidates(table, tool, target) {
-        refuse_downgrade(installed_version, pin.version)?;
+    if let Some((release, asset)) = resolve_asset_in(manifest, tool, target) {
+        refuse_downgrade(installed_version, &release.version)?;
         return Ok(ResolvedPrebuilt {
-            asset_url: pinned_asset_url(tool, pin),
-            version: pin.version.to_string(),
-            sha256: pin.sha256.to_ascii_lowercase(),
-            asset_name: pin.asset_name.to_string(),
-            format: pin.format,
+            asset_url: asset.asset_url.clone(),
+            version: release.version.clone(),
+            sha256: asset.sha256.to_ascii_lowercase(),
+            asset_name: asset.asset_name.clone(),
+            format: asset.format,
         });
     }
     if verifying_keys.is_empty() {
         return Err(format!(
-            "no pinned prebuilt {} release for {target} and no production sidecar verifying keys configured",
-            tool.as_str()
+            "no pinned prebuilt {} release for {target} in waylode-dist-manifest.json; build from a local checkout or set {}",
+            tool.as_str(),
+            env_override_hint(tool)
         ));
     }
     let manifest = fetch_signed_manifest(tool)?;
     resolve_manifest_prebuilt_with_keys(&manifest, tool, target, installed_version, verifying_keys)
 }
 
-/// Probe whether a verified prebuilt release asset exists (pinned table first,
-/// then Ed25519-signed sidecar manifest verified against `verifying_keys`).
+/// Probe whether a verified prebuilt release asset exists (embedded lockfile
+/// first, then Ed25519-signed sidecar manifest verified against `verifying_keys`).
 /// Soft: a network failure is "unavailable", not an install error yet.
 pub fn probe_release_with_keys(
     tool: ExternalTool,
     verifying_keys: &[SidecarVerifyingKey],
 ) -> ReleaseAvailability {
     let resolved = match resolve_prebuilt_with_keys(
-        PINNED_RELEASES,
+        embedded_dist_manifest(),
         tool,
         platform_target(),
         None,
@@ -1929,7 +2166,7 @@ pub fn install_work_dir() -> Result<PathBuf, String> {
     Ok(dir)
 }
 
-/// Download the verified prebuilt asset (from [`PINNED_RELEASES`] or an
+/// Download the verified prebuilt asset (from [`DIST_MANIFEST_JSON`] or an
 /// Ed25519-signed sidecar manifest verified against `verifying_keys`), check
 /// its SHA-256 digest (refuse on mismatch), refuse a downgrade, and install
 /// into the app bin dir.
@@ -1945,7 +2182,7 @@ pub fn install_prebuilt_with_keys(
     };
 
     let resolved = resolve_prebuilt_with_keys(
-        PINNED_RELEASES,
+        embedded_dist_manifest(),
         tool,
         platform_target(),
         installed.as_deref(),
@@ -2137,10 +2374,23 @@ mod tests {
         assert!(err.contains("refusing"));
     }
 
+    fn sample_manifest(sidecars: BTreeMap<String, SidecarReleasePin>) -> DistManifest {
+        DistManifest {
+            schema_version: 1,
+            expected_schemas: Some(ExpectedSchemas {
+                devmap_store_schema: devmap_store::schema::CURRENT_SCHEMA_VERSION,
+                dc_store_schema: dc_store::SCHEMA_VERSION,
+                workbench_schema: dc_store::workbench::WORKBENCH_SCHEMA,
+            }),
+            sidecars,
+        }
+    }
+
     #[test]
     fn an_empty_pin_table_makes_the_release_rung_unavailable_not_latest() {
+        let empty = sample_manifest(BTreeMap::new());
         let ReleaseAvailability::Unavailable { reason } =
-            release_urls_in(&[], ExternalTool::Devmap)
+            release_urls_in(&empty, ExternalTool::Devmap)
         else {
             panic!("no pin must mean unavailable");
         };
@@ -2149,52 +2399,218 @@ mod tests {
             reason.contains("pinned") || reason.contains("platform"),
             "{reason}"
         );
+        assert!(
+            reason.contains("local checkout") && reason.contains("WAYLODE_DEVMAP_BIN"),
+            "unavailable reason should direct user to local checkout or env override: {reason}"
+        );
     }
 
     #[test]
     fn a_pinned_release_downloads_a_tag_and_carries_its_own_digest() {
         let digest = "AB".repeat(32);
-        let table = [PinnedRelease {
-            tool: "devmap",
-            version: "v0.2.3",
-            target: platform_target(),
-            asset_name: "devmap-x.tar.gz",
-            format: AssetFormat::TarGz,
-            sha256: Box::leak(digest.into_boxed_str()),
-        }];
+        let mut sidecars = BTreeMap::new();
+        sidecars.insert(
+            "devmap".to_string(),
+            SidecarReleasePin {
+                version: "v0.3.0".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![SidecarAssetPin {
+                    target: platform_target().to_string(),
+                    asset_name: "devmap-cli-x.tar.xz".to_string(),
+                    asset_url:
+                        "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x.tar.xz"
+                            .to_string(),
+                    format: AssetFormat::TarXz,
+                    sha256: digest,
+                }],
+            },
+        );
+        let manifest = sample_manifest(sidecars);
         if platform_supported(ExternalTool::Devmap).is_err() {
             return;
         }
+        validate_dist_manifest(&manifest).expect("valid manifest");
         let ReleaseAvailability::Available {
             asset_url,
             version,
             sha256,
             ..
-        } = release_urls_in(&table, ExternalTool::Devmap)
+        } = release_urls_in(&manifest, ExternalTool::Devmap)
         else {
             panic!("a pinned target is available");
         };
         assert!(
-            asset_url.contains("/releases/download/v0.2.3/"),
+            asset_url.contains("/releases/download/v0.3.0/"),
             "{asset_url}"
         );
         assert!(!asset_url.contains("latest"), "{asset_url}");
-        assert_eq!(version, "v0.2.3");
+        assert_eq!(version, "v0.3.0");
         assert_eq!(sha256, "ab".repeat(32));
         // Another tool on the same target has no pin.
         assert!(matches!(
-            release_urls_in(&table, ExternalTool::Manvi),
+            release_urls_in(&manifest, ExternalTool::Manvi),
             ReleaseAvailability::Unavailable { .. }
         ));
     }
 
     #[test]
-    fn every_shipped_pin_is_well_formed() {
-        for pin in PINNED_RELEASES {
-            assert!(pin.sha256.len() == 64 && pin.sha256.chars().all(|c| c.is_ascii_hexdigit()));
-            assert!(version_triple(pin.version).is_some(), "{}", pin.version);
-            assert!(pin.version.starts_with('v'));
+    fn embedded_dist_manifest_validates_against_vendored_schemas() {
+        let manifest = parse_dist_manifest(DIST_MANIFEST_JSON)
+            .expect("embedded waylode-dist-manifest.json must parse");
+        validate_dist_manifest(&manifest)
+            .expect("embedded waylode-dist-manifest.json must satisfy vendored schema bounds");
+        let expected = manifest
+            .expected_schemas
+            .as_ref()
+            .expect("expected_schemas must be recorded");
+        assert_eq!(
+            expected.devmap_store_schema,
+            devmap_store::schema::CURRENT_SCHEMA_VERSION
+        );
+        assert_eq!(expected.dc_store_schema, dc_store::SCHEMA_VERSION);
+        assert_eq!(
+            expected.workbench_schema,
+            dc_store::workbench::WORKBENCH_SCHEMA
+        );
+        assert_eq!(embedded_dist_manifest().schema_version, 1);
+    }
+
+    #[test]
+    fn dist_manifest_validation_rejects_bad_digests_urls_and_out_of_bounds_schemas() {
+        let good_sha = "0123456789abcdef".repeat(4);
+        let base_devmap = || {
+            SidecarReleasePin {
+            version: "v0.3.0".to_string(),
+            devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+            workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+            assets: vec![SidecarAssetPin {
+                target: "x86_64-unknown-linux-gnu".to_string(),
+                asset_name: "devmap-cli-x86_64-unknown-linux-gnu.tar.xz".to_string(),
+                asset_url: "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.xz".to_string(),
+                format: AssetFormat::TarXz,
+                sha256: good_sha.clone(),
+            }],
         }
+        };
+
+        // Out-of-bounds devmap_store_schema (e.g., v0.2.3 schema 22 < MIN_READER_SCHEMA_VERSION).
+        let mut stale_devmap = base_devmap();
+        stale_devmap.devmap_store_schema =
+            Some(devmap_store::schema::MIN_READER_SCHEMA_VERSION - 1);
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "devmap".to_string(),
+            stale_devmap,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("devmap_store_schema"), "{err}");
+
+        // Future devmap_store_schema above CURRENT_SCHEMA_VERSION.
+        let mut future_devmap = base_devmap();
+        future_devmap.devmap_store_schema = Some(devmap_store::schema::CURRENT_SCHEMA_VERSION + 1);
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "devmap".to_string(),
+            future_devmap,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("devmap_store_schema"), "{err}");
+
+        // Stale manvi dc_store_schema (e.g., v0.0.5 schema 9 != 11) and workbench_schema mismatch.
+        let bad_manvi = SidecarReleasePin {
+            version: "v0.0.5".to_string(),
+            devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            dc_store_schema: Some(dc_store::SCHEMA_VERSION - 1),
+            workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+            assets: vec![SidecarAssetPin {
+                target: "x86_64-unknown-linux-musl".to_string(),
+                asset_name: "manvi-v0.0.5-linux-amd64".to_string(),
+                asset_url: "https://github.com/bharathvbcr/Manvi/releases/download/v0.0.5/manvi-v0.0.5-linux-amd64".to_string(),
+                format: AssetFormat::Raw,
+                sha256: good_sha.clone(),
+            }],
+        };
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "manvi".to_string(),
+            bad_manvi,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("dc_store_schema"), "{err}");
+
+        let bad_wb = SidecarReleasePin {
+            version: "v0.1.0".to_string(),
+            devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+            workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA - 1),
+            assets: vec![SidecarAssetPin {
+                target: "aarch64-apple-darwin".to_string(),
+                asset_name: "manvi-v0.1.0-darwin-arm64".to_string(),
+                asset_url: "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-darwin-arm64".to_string(),
+                format: AssetFormat::Raw,
+                sha256: good_sha.clone(),
+            }],
+        };
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "manvi".to_string(),
+            bad_wb,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("workbench_schema"), "{err}");
+
+        // Non-HTTPS URL.
+        let mut http_url = base_devmap();
+        http_url.assets[0].asset_url = http_url.assets[0]
+            .asset_url
+            .replacen("https://", "http://", 1);
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "devmap".to_string(),
+            http_url,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("asset_url"), "{err}");
+
+        // releases/latest URL.
+        let mut latest_url = base_devmap();
+        latest_url.assets[0].asset_url =
+            "https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-x86_64-unknown-linux-gnu.tar.xz".to_string();
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "devmap".to_string(),
+            latest_url,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("asset_url"), "{err}");
+
+        // Malformed SHA-256 digest.
+        let mut bad_sha = base_devmap();
+        bad_sha.assets[0].sha256 = "not-a-hex-digest".to_string();
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "devmap".to_string(),
+            bad_sha,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("sha256"), "{err}");
+
+        // Windows manvi target is excluded.
+        let win_manvi = SidecarReleasePin {
+            version: "v0.1.0".to_string(),
+            devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+            workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+            assets: vec![SidecarAssetPin {
+                target: "x86_64-pc-windows-msvc".to_string(),
+                asset_name: "manvi-v0.1.0-windows-amd64.exe".to_string(),
+                asset_url: "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-windows-amd64.exe".to_string(),
+                format: AssetFormat::Raw,
+                sha256: good_sha,
+            }],
+        };
+        let err = validate_dist_manifest(&sample_manifest(BTreeMap::from([(
+            "manvi".to_string(),
+            win_manvi,
+        )])))
+        .unwrap_err();
+        assert!(err.contains("Windows"), "{err}");
     }
 
     #[test]
@@ -2375,33 +2791,79 @@ mod tests {
     }
 
     #[test]
-    fn manvi_windows_target_is_supported_when_pinned() {
-        let err = platform_supported_for_target(ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+    fn manvi_windows_target_is_excluded_and_linux_musl_fallback_resolves() {
+        let win_err = platform_supported_for_target(ExternalTool::Manvi, "x86_64-pc-windows-msvc")
             .unwrap_err();
-        assert!(err.contains("Windows"), "{err}");
-        assert!(err.contains("go install"), "{err}");
+        assert!(win_err.contains("Windows"), "{win_err}");
+        assert!(win_err.contains("WAYLODE_MANVI_BIN"), "{win_err}");
+        assert!(
+            platform_supported_for_target(ExternalTool::Devmap, "x86_64-pc-windows-msvc").is_ok()
+        );
         assert!(platform_supported_for_target(ExternalTool::Manvi, "unsupported").is_err());
 
+        assert_eq!(
+            target_triple_candidates_for("x86_64-unknown-linux-gnu"),
+            vec!["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+        );
+        assert_eq!(
+            target_triple_candidates_for("aarch64-unknown-linux-gnu"),
+            vec!["aarch64-unknown-linux-gnu", "aarch64-unknown-linux-musl"]
+        );
+        assert_eq!(
+            target_triple_candidates_for("x86_64-unknown-linux-musl"),
+            vec!["x86_64-unknown-linux-musl", "x86_64-unknown-linux-gnu"]
+        );
+        assert_eq!(
+            target_triple_candidates_for("aarch64-apple-darwin"),
+            vec!["aarch64-apple-darwin"]
+        );
+
         let digest = "cd".repeat(32);
-        let table = [PinnedRelease {
-            tool: "manvi",
-            version: "v0.1.0",
-            target: "x86_64-pc-windows-msvc",
-            asset_name: "manvi-v0.1.0-windows-amd64.exe",
-            format: AssetFormat::Raw,
-            sha256: Box::leak(digest.into_boxed_str()),
-        }];
-        let ReleaseAvailability::Unavailable { reason } =
-            release_urls_in_for_target(&table, ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+        let mut sidecars = BTreeMap::new();
+        sidecars.insert(
+            "manvi".to_string(),
+            SidecarReleasePin {
+                version: "v0.1.0".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![SidecarAssetPin {
+                    target: "x86_64-unknown-linux-musl".to_string(),
+                    asset_name: "manvi-v0.1.0-linux-amd64".to_string(),
+                    asset_url: "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.0/manvi-v0.1.0-linux-amd64".to_string(),
+                    format: AssetFormat::Raw,
+                    sha256: digest.clone(),
+                }],
+            },
+        );
+        let manifest = sample_manifest(sidecars);
+        validate_dist_manifest(&manifest).expect("valid manvi manifest");
+
+        // A glibc Linux host resolves the static linux-musl manvi binary via fallback.
+        let ReleaseAvailability::Available {
+            asset_url,
+            version,
+            sha256,
+            asset_name,
+        } = release_urls_in_for_target(&manifest, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
         else {
-            panic!(
-                "Windows Manvi must return clean unavailable fallback until a Windows engine ships"
-            );
+            panic!("linux-gnu host must fall back to linux-musl manvi asset");
+        };
+        assert!(asset_url.ends_with("/releases/download/v0.1.0/manvi-v0.1.0-linux-amd64"));
+        assert_eq!(version, "v0.1.0");
+        assert_eq!(sha256, digest);
+        assert_eq!(asset_name, "manvi-v0.1.0-linux-amd64");
+
+        // Windows Manvi returns Unavailable with an actionable message.
+        let ReleaseAvailability::Unavailable { reason } =
+            release_urls_in_for_target(&manifest, ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+        else {
+            panic!("Windows manvi must remain unavailable");
         };
         assert!(reason.contains("Windows"), "{reason}");
 
         let resolved = resolve_with_fallback(
-            &table,
+            &manifest,
             None,
             ExternalTool::Manvi,
             "x86_64-pc-windows-msvc",
@@ -2525,37 +2987,129 @@ mod tests {
         assert!(!dest.exists());
     }
 
-    /// Manvi v0.0.5 links dc-store schema 9 (DevCouncil `97741aec`); this
-    /// build's task store is newer and migrates one way. Until a Manvi release
-    /// that links the current dc-store is pinned, the table must not install a
-    /// stale reader of the shared profile.
-    #[test]
-    fn no_manvi_pin_ships_while_the_published_release_links_an_older_dc_store() {
-        const PUBLISHED_MANVI_DC_STORE_SCHEMA: u32 = 9;
-        const {
-            assert!(
-                PUBLISHED_MANVI_DC_STORE_SCHEMA < dc_store::SCHEMA_VERSION,
-                "the published Manvi now links the current dc-store: pin it and delete this test"
-            );
+    /// Build a minimal uncompressed (STORE, method 0) single-file ZIP archive
+    /// in pure Rust so zip extraction tests do not depend on an external `zip`
+    /// creator binary.
+    fn write_minimal_zip(path: &Path, entry_name: &str, data: &[u8]) {
+        fn crc32(bytes: &[u8]) -> u32 {
+            let mut crc: u32 = 0xffff_ffff;
+            for &b in bytes {
+                crc ^= u32::from(b);
+                for _ in 0..8 {
+                    let mask = (crc & 1).wrapping_neg();
+                    crc = (crc >> 1) ^ (0xedb8_8320 & mask);
+                }
+            }
+            !crc
         }
-        assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "manvi"),
-            "a manvi pin ships a stale reader of the shared task store"
-        );
+
+        let name_bytes = entry_name.as_bytes();
+        let crc = crc32(data);
+        let size = data.len() as u32;
+        let name_len = name_bytes.len() as u16;
+
+        let mut out = Vec::new();
+        // Local file header
+        out.extend_from_slice(&0x0403_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression: store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(data);
+
+        let cd_offset = out.len() as u32;
+        // Central directory file header
+        out.extend_from_slice(&0x0201_4b50u32.to_le_bytes());
+        out.extend_from_slice(&20u16.to_le_bytes()); // version made by
+        out.extend_from_slice(&20u16.to_le_bytes()); // version needed
+        out.extend_from_slice(&0u16.to_le_bytes()); // flags
+        out.extend_from_slice(&0u16.to_le_bytes()); // compression: store
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod time
+        out.extend_from_slice(&0u16.to_le_bytes()); // mod date
+        out.extend_from_slice(&crc.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(&name_len.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // extra len
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // internal attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // external attrs
+        out.extend_from_slice(&0u32.to_le_bytes()); // local header offset
+        out.extend_from_slice(name_bytes);
+
+        let cd_size = (out.len() as u32) - cd_offset;
+        // End of central directory record
+        out.extend_from_slice(&0x0605_4b50u32.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // disk number
+        out.extend_from_slice(&0u16.to_le_bytes()); // cd start disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // entries on disk
+        out.extend_from_slice(&1u16.to_le_bytes()); // total entries
+        out.extend_from_slice(&cd_size.to_le_bytes());
+        out.extend_from_slice(&cd_offset.to_le_bytes());
+        out.extend_from_slice(&0u16.to_le_bytes()); // comment len
+
+        fs::write(path, out).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_archive_is_unpacked_and_junk_or_missing_binary_is_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let archive = dir.path().join("devmap-cli.zip");
+        write_minimal_zip(&archive, "nested/devmap", b"#!/bin/sh\necho fixture\n");
+        let dest = dir.path().join("out").join("devmap");
+        unpack_asset(&archive, AssetFormat::Zip, ExternalTool::Devmap, &dest).unwrap();
+        assert_installed_executable(&dest);
+
+        // Non-zip bytes are refused cleanly.
+        let junk = dir.path().join("junk.zip");
+        fs::write(&junk, b"not a zip").unwrap();
+        let junk_dest = dir.path().join("out2").join("devmap");
+        let err =
+            unpack_asset(&junk, AssetFormat::Zip, ExternalTool::Devmap, &junk_dest).unwrap_err();
+        assert!(err.contains("zip extract failed"), "{}", err.message());
+        assert!(!junk_dest.exists());
+
+        // Zip without the expected binary is refused cleanly.
+        let wrong = dir.path().join("wrong.zip");
+        write_minimal_zip(&wrong, "nested/something-else", b"hello");
+        let wrong_dest = dir.path().join("out3").join("devmap");
+        let err =
+            unpack_asset(&wrong, AssetFormat::Zip, ExternalTool::Devmap, &wrong_dest).unwrap_err();
+        assert!(err.contains("did not contain devmap"), "{}", err.message());
+        assert!(!wrong_dest.exists());
     }
 
     #[test]
-    fn shipped_pins_name_a_unique_tool_and_target_and_their_own_version_in_the_asset() {
-        let mut seen = std::collections::HashSet::new();
-        for pin in PINNED_RELEASES {
-            assert!(seen.insert((pin.tool, pin.target)), "duplicate {pin:?}");
-            assert!(pin.asset_name.contains(pin.version), "{pin:?}");
-            assert!(pin.tool == "manvi" || pin.tool == "devmap", "{pin:?}");
+    fn shipped_manifest_has_unique_targets_and_compatible_schemas() {
+        let manifest = embedded_dist_manifest();
+        validate_dist_manifest(manifest).expect("shipped dist manifest must validate");
+        for (tool, release) in &manifest.sidecars {
+            let mut seen = std::collections::HashSet::new();
+            for asset in &release.assets {
+                assert!(
+                    seen.insert((tool.as_str(), asset.target.as_str())),
+                    "duplicate {tool}/{}",
+                    asset.target
+                );
+                assert!(
+                    asset.asset_url.contains(&release.version),
+                    "{tool}: {}",
+                    asset.asset_url
+                );
+            }
         }
     }
-
-    /// Devmap v0.2.3 writes store schema 22; this reader needs 29. Until a
-    /// release that writes the current schema is pinned, the table must not
+    /// Devmap v0.2.3 writes store schema 22; this reader needs 30. Until a
+    /// release that writes the current schema is pinned, the lockfile must not
     /// hand out an install that GitPulse then refuses.
     #[test]
     fn no_devmap_pin_ships_while_the_published_release_is_below_the_reader_minimum() {
@@ -2567,7 +3121,7 @@ mod tests {
             );
         }
         assert!(
-            PINNED_RELEASES.iter().all(|pin| pin.tool != "devmap"),
+            !embedded_dist_manifest().sidecars.contains_key("devmap"),
             "a devmap pin ships a binary this build rejects"
         );
     }
@@ -2804,9 +3358,9 @@ mod tests {
             assert!(verify_sidecar_manifest_signature(&tampered, &verifying).is_err());
         }
 
-        // Verify Linux -gnu hosts resolve golden -musl manvi assets via target_triple_candidates.
+        // Verify Linux -gnu hosts resolve golden -musl manvi assets via target_triple_candidates_for.
         for gnu_target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
-            let candidates = target_triple_candidates(gnu_target);
+            let candidates = target_triple_candidates_for(gnu_target);
             assert!(
                 candidates
                     .iter()
@@ -3076,7 +3630,7 @@ mod tests {
         );
 
         let from_manifest = resolve_with_fallback(
-            &[],
+            embedded_dist_manifest(),
             Some((&manvi_manifest, &verifying)),
             ExternalTool::Manvi,
             "x86_64-unknown-linux-gnu",
@@ -3344,26 +3898,42 @@ mod tests {
                 .expect("manvi musl asset must resolve on Linux gnu host");
             assert_eq!(mv.target, expected_manvi);
 
-            let resolved_mv =
-                resolve_release_from_sources(&[], Some(&manvi_manifest), ExternalTool::Manvi, host)
-                    .expect("resolve_release_from_sources must resolve musl manvi");
+            let empty_manifest = sample_manifest(BTreeMap::new());
+            let resolved_mv = resolve_release_from_sources(
+                &empty_manifest,
+                Some(&manvi_manifest),
+                ExternalTool::Manvi,
+                host,
+            )
+            .expect("resolve_release_from_sources must resolve musl manvi");
             assert_eq!(resolved_mv.format, AssetFormat::Raw);
             assert_eq!(resolved_mv.asset_name, mv.asset_name);
         }
 
-        // Also verify pinned_for_candidates accepts musl pins on Linux gnu hosts.
+        // Also verify resolve_asset_in accepts musl pins on Linux gnu hosts.
         let digest = "ef".repeat(32);
-        let table = [PinnedRelease {
-            tool: "manvi",
-            version: "v0.1.3",
-            target: "x86_64-unknown-linux-musl",
-            asset_name: "manvi-v0.1.3-linux-amd64",
-            format: AssetFormat::Raw,
-            sha256: Box::leak(digest.into_boxed_str()),
-        }];
-        let pin = pinned_for_candidates(&table, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
-            .expect("musl pin must match linux-gnu host");
-        assert_eq!(pin.target, "x86_64-unknown-linux-musl");
+        let mut sidecars = BTreeMap::new();
+        sidecars.insert(
+            "manvi".to_string(),
+            SidecarReleasePin {
+                version: "v0.1.3".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![SidecarAssetPin {
+                    target: "x86_64-unknown-linux-musl".to_string(),
+                    asset_name: "manvi-v0.1.3-linux-amd64".to_string(),
+                    asset_url: "https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-linux-amd64".to_string(),
+                    format: AssetFormat::Raw,
+                    sha256: digest,
+                }],
+            },
+        );
+        let manifest = sample_manifest(sidecars);
+        let (_release, asset) =
+            resolve_asset_in(&manifest, ExternalTool::Manvi, "x86_64-unknown-linux-gnu")
+                .expect("musl pin must match linux-gnu host");
+        assert_eq!(asset.target, "x86_64-unknown-linux-musl");
     }
 
     #[test]
@@ -3378,14 +3948,24 @@ mod tests {
         let devmap_manifest: SignedReleaseManifest =
             serde_json::from_value(golden["devmap"]["manifest"].clone()).unwrap(); // v0.3.0
 
-        let older_pin = [PinnedRelease {
-            tool: "devmap",
-            version: "v0.2.9",
-            target: "x86_64-pc-windows-msvc",
-            asset_name: "devmap-cli-x86_64-pc-windows-msvc.zip",
-            format: AssetFormat::Zip,
-            sha256: "1111111111111111111111111111111111111111111111111111111111111111",
-        }];
+        let mut older_sidecars = BTreeMap::new();
+        older_sidecars.insert(
+            "devmap".to_string(),
+            SidecarReleasePin {
+                version: "v0.2.9".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![SidecarAssetPin {
+                    target: "x86_64-pc-windows-msvc".to_string(),
+                    asset_name: "devmap-cli-x86_64-pc-windows-msvc.zip".to_string(),
+                    asset_url: "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.2.9/devmap-cli-x86_64-pc-windows-msvc.zip".to_string(),
+                    format: AssetFormat::Zip,
+                    sha256: "1111111111111111111111111111111111111111111111111111111111111111".to_string(),
+                }],
+            },
+        );
+        let older_pin = sample_manifest(older_sidecars);
         let resolved = resolve_release_from_sources(
             &older_pin,
             Some(&devmap_manifest),
@@ -3396,14 +3976,24 @@ mod tests {
         assert_eq!(resolved.version, "v0.3.0");
         assert_eq!(resolved.format, AssetFormat::Zip);
 
-        let newer_pin = [PinnedRelease {
-            tool: "devmap",
-            version: "v0.4.0",
-            target: "x86_64-pc-windows-msvc",
-            asset_name: "devmap-cli-x86_64-pc-windows-msvc.zip",
-            format: AssetFormat::Zip,
-            sha256: "2222222222222222222222222222222222222222222222222222222222222222",
-        }];
+        let mut newer_sidecars = BTreeMap::new();
+        newer_sidecars.insert(
+            "devmap".to_string(),
+            SidecarReleasePin {
+                version: "v0.4.0".to_string(),
+                devmap_store_schema: Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+                dc_store_schema: Some(dc_store::SCHEMA_VERSION),
+                workbench_schema: Some(dc_store::workbench::WORKBENCH_SCHEMA),
+                assets: vec![SidecarAssetPin {
+                    target: "x86_64-pc-windows-msvc".to_string(),
+                    asset_name: "devmap-cli-x86_64-pc-windows-msvc.zip".to_string(),
+                    asset_url: "https://github.com/bharathvbcr/DevCouncil/releases/download/v0.4.0/devmap-cli-x86_64-pc-windows-msvc.zip".to_string(),
+                    format: AssetFormat::Zip,
+                    sha256: "2222222222222222222222222222222222222222222222222222222222222222".to_string(),
+                }],
+            },
+        );
+        let newer_pin = sample_manifest(newer_sidecars);
         let kept_pin = resolve_release_from_sources(
             &newer_pin,
             Some(&devmap_manifest),

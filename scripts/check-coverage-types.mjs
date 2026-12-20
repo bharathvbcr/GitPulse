@@ -13,8 +13,8 @@
  *   (c) a shared field whose normalized wire type or backend-required
  *       presence no longer agrees.
  *
- * SCOPE: see CONTRACTS below for exactly what is checked — 183 contracts over
- * 488 structs, spanning both wire surfaces: command returns and event payloads.
+ * SCOPE: see CONTRACTS below for exactly what is checked — 184 contracts over
+ * 489 structs, spanning both wire surfaces: command returns and event payloads.
  * Enums are still skipped here and covered separately, by
  * scripts/enum-variant-contract.test.ts. That is most, not all, of the named types crossing the IPC
  * boundary: the ones still missing declare their TypeScript interface inside a
@@ -182,7 +182,7 @@ export const CONTRACTS = Object.freeze([
   { label: "guarded", rustPath: rust("commands", "policy.rs"), tsPath: ts("stores", "harnessStore.ts"), structs: ["Guarded"] },
   { label: "branches", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("branches", "types.ts"), structs: ["BranchInfo", "TagInfo", "TagList"] },
   { label: "commits", rustPath: rust("engine", "git_reader.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitDetails", "CommitFileChange"] },
-  { label: "graph", rustPath: rust("commands", "commit_graph.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
+  { label: "graph", rustPath: rust("graph", "assemble.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CommitGraphPayload"] },
   { label: "graph-slice", rustPath: rust("graph", "session_cache.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["CrossingEdge", "CommitGraphSlice"] },
   { label: "refs", rustPath: rust("graph", "refs.rs"), tsPath: ts("stores", "graphStore.ts"), structs: ["RefDecoration"] },
   { label: "stack", rustPath: rust("stack", "stack_tree.rs"), tsPath: ts("stack", "types.ts"), structs: ["StackHierarchyPayload", "StackedBranchNode", "BranchAncestryChain"] },
@@ -360,6 +360,7 @@ export const CONTRACTS = Object.freeze([
   { label: "stash-options", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashSaveOptions"] },
   { label: "file-delete", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("files", "types.ts"), structs: ["DeleteOutcome"] },
   { label: "checkout-outcome", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("repos", "storeTypes.ts"), structs: ["CheckoutOutcome"] },
+  { label: "rebase-range", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("rebase", "planner.ts"), structs: ["RebaseRangeCommit"] },
   { label: "content-search", rustPath: rust("engine", "content_search.rs"), tsPath: ts("search", "types.ts"), structs: ["ContentMatch", "ContentSearchReport", "ContentSearchOptions"] },
   { label: "stash", rustPath: rust("engine", "stash.rs"), tsPath: ts("repos", "stash.ts"), structs: ["StashEntry", "StashList"] },
   { label: "remotes", rustPath: rust("engine", "remotes.rs"), tsPath: ts("repos", "remotes.ts"), structs: ["RemoteInfo", "RemoteList"] },
@@ -1163,6 +1164,11 @@ export function runTypeCheck({ rustPath, tsPath, structs = CHECKED_STRUCTS, flat
   // `#[serde(flatten)]` writes the inner struct's fields into the outer object.
   for (const [outer, parsed] of rust.structs) {
     for (const inner of parsed.flattened) {
+      // Unknown-key passthrough maps (`#[serde(flatten)] pub extra: serde_json::Map<String, serde_json::Value>`)
+      // preserve future keys on disk without declaring fixed wire fields.
+      if (/^(?:serde_json::)?Map<\s*String\s*,\s*(?:serde_json::)?Value\s*>$/.test(inner)) {
+        continue;
+      }
       const source = readFileSync(flattenFrom ?? rustPath, "utf8");
       const found = parseRustStructs(source, [inner]);
       const innerStruct = found.structs.get(inner);

@@ -1117,7 +1117,8 @@
   // --- selection and staging ----------------------------------------------
 
   let isWorkingTreeFile = $derived(
-    $repoStore.selectedCommitId === null &&
+    $repoStore.selectionKind === "file" &&
+      $repoStore.selectedCommitId === null &&
       $repoStore.statuses.some((s) => s.path === $repoStore.selectedFilePath)
   );
   let isStaged = $derived($repoStore.selectedIsStaged);
@@ -1781,11 +1782,13 @@
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
       case "git.stage_file":
-        if (!isWorkingTreeFile || isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (isStaged || stagingBlocked) return true;
         void toggleSelectedFileStaged();
         return true;
       case "git.unstage_file":
-        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (!isStaged || stagingBlocked) return true;
         void toggleSelectedFileStaged();
         return true;
       case "git.stage_hunk":
@@ -1797,7 +1800,8 @@
         void stageHunk(currentHunk.index);
         return true;
       case "git.discard_changes":
-        if (!isWorkingTreeFile || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (stagingBlocked) return true;
         void discardSelectedFile();
         return true;
       case "code.goto_definition": {
@@ -3246,7 +3250,12 @@
           <LazyMount
             load={loadTurnCheckpointsPanel}
             name="Agent turn checkpoints"
-            props={{ repoPath: $repoStore.currentPath }}
+            props={{
+              repoPath: $repoStore.currentPath,
+              onRestored: () => {
+                void repoStore.refresh($repoStore.currentPath ?? undefined);
+              },
+            }}
           />
         {/snippet}
       </DiffFileRail>

@@ -1311,6 +1311,11 @@ impl DeltaStore {
 /// imply, so a stacked architecture query sees the lane's edits. Every delta
 /// writer that upserts an extraction calls this; the rows cascade away with
 /// the file's `delta_files` row. The caller has run [`DELTA_ARCH_DDL`].
+///
+/// `delta_file_subsystems` intentionally stores per-file rows only (keyed by
+/// `path`); intermediate ancestor subsystems (`file_count = 0`) are
+/// materialized identically to cold builds in
+/// `devmap_query::architecture::merge_architecture_structure` on stacked reads.
 fn insert_file_architecture(
     conn: &Connection,
     rel_path: &str,

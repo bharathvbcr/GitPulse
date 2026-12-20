@@ -95,14 +95,14 @@ describe("pinned contract packages", () => {
   it("fails closed when a contract file in contracts/ is omitted from contracts/CHECKSUMS", () => {
     const clone = cloneConsumerSubset();
     const checksumsPath = path.join(clone, "contracts", "CHECKSUMS");
-    const withoutServe = readFileSync(checksumsPath, "utf8")
+    const withoutDevmap = readFileSync(checksumsPath, "utf8")
       .split("\n")
-      .filter((line) => !line.endsWith("serve.ops.schema.json"))
+      .filter((line) => !line.endsWith("devmap.mcp.schema.json"))
       .join("\n");
-    writeFileSync(checksumsPath, withoutServe, "utf8");
+    writeFileSync(checksumsPath, withoutDevmap, "utf8");
 
     const result = verifyLocalChecksums(clone);
     expect(result.ok).toBe(false);
-    expect(result.errors.some((e) => e.includes("contracts/serve.ops.schema.json is untracked"))).toBe(true);
+    expect(result.errors.some((e) => e.includes("contracts/devmap.mcp.schema.json is untracked"))).toBe(true);
   });
 });

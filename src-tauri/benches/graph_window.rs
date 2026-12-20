@@ -45,13 +45,12 @@ use std::collections::HashMap;
 use common::{interleave, Case, Report, Sample};
 use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{
-    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
-    decode_commit_graph_payload, encode_commit_graph_payload, CommitGraphPayload, GraphNotes,
-};
 use waylode_lib::graph::{
-    decode_graph_binary, CoarsenMode, CoarsenOptions, CommitGraphSlice, LaneHint, RawCommitNode,
-    SessionKey, SolvedGraphSession, VisualCommitRow, DEFAULT_VIEWPORT_SLICE_ROWS,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_options, decode_commit_graph_payload, decode_graph_binary,
+    encode_commit_graph_payload, CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice,
+    GraphNotes, LaneHint, LinearRunCollapseOptions, RawCommitNode, RefDecoration, RefKind,
+    SessionKey, SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
@@ -120,6 +119,57 @@ fn assemble_owned(commits: Vec<RawCommitNode>, mode: CoarsenMode) -> CommitGraph
 
 fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload {
     assemble_owned(commits.to_vec(), mode)
+}
+
+fn assemble_bounded_linear(commits: &[RawCommitNode]) -> CommitGraphPayload {
+    let coarsen_off = CoarsenOptions {
+        mode: CoarsenMode::Off,
+        ..CoarsenOptions::default()
+    };
+    assemble_commit_graph_full(
+        commits.to_vec(),
+        commits.len(),
+        &CommitFilter::default(),
+        Vec::new(),
+        Some("main"),
+        commits.first().map(|c| c.id.clone()),
+        GraphNotes::default(),
+        &HashMap::new(),
+        &coarsen_off,
+        &LinearRunCollapseOptions::enabled(),
+    )
+}
+
+/// Synthetic multi-worktree/multi-branch fixture with `branch_count` concurrent
+/// branches forked from one shared mainline root, capped to `kept_branches`
+/// (simulating bounded ref-scope selection of HEAD + mainline + newest refs).
+fn multi_branch_fixture(
+    branch_count: usize,
+    kept_branches: usize,
+) -> (Vec<RawCommitNode>, Vec<RefDecoration>) {
+    let root_id = format!("{:040x}", 1usize);
+    let mut commits = Vec::with_capacity(kept_branches + 1);
+    let mut refs = Vec::with_capacity(kept_branches);
+    let active = kept_branches.min(branch_count).max(1);
+    // Keep mainline + the newest (active - 1) branches.
+    for i in 0..active {
+        let id = format!("{:040x}", 10_000 + i);
+        let name = if i == 0 {
+            "main".to_string()
+        } else {
+            format!("worktree-{i:03}")
+        };
+        commits.push(node(10_000 + i, vec![root_id.clone()]));
+        refs.push(RefDecoration {
+            name,
+            kind: RefKind::Local,
+            commit_id: id,
+            is_head: i == 0,
+            remote: None,
+        });
+    }
+    commits.push(node(1, Vec::new()));
+    (commits, refs)
 }
 
 fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> u64 {
@@ -245,6 +295,15 @@ fn main() {
         decoded_coarsened_check.rows.len(),
         coarsened_100k_payload.rows.len()
     );
+
+    // 100k commits with virtualized linear-run collapsing enabled.
+    let commits_100k = &fixtures[2].1;
+    let bounded_linear_100k = assemble_bounded_linear(commits_100k);
+    let bounded_linear_100k_bytes = encode_commit_graph_payload(&bounded_linear_100k);
+
+    // 100-branch worktree width stress fixture: uncapped vs bounded (cap = 32).
+    let (branches_100_uncapped, refs_100_uncapped) = multi_branch_fixture(100, 100);
+    let (branches_100_bounded, refs_100_bounded) = multi_branch_fixture(100, DEFAULT_REF_CAP);
     let unchanged = CommitGraphPayload {
         rows: Vec::new(),
         head_id: fixtures[0].1.first().map(|c| c.id.clone()),
@@ -370,6 +429,58 @@ fn main() {
         std::hint::black_box(&decoded);
         Sample::default().counter("payload_bytes", coarsened_100k_bytes.len() as u64)
     }));
+    cases.push(Case::new("assemble 100k bounded-linear", move || {
+        let payload = assemble_bounded_linear(commits_100k);
+        let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&payload);
+        Sample::default()
+            .counter("rows", payload.rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+    cases.push(Case::new("serialize 100k bounded-linear", move || {
+        let out = encode_commit_graph_payload(&bounded_linear_100k);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", bounded_linear_100k.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+    }));
+    cases.push(Case::new("decode 100k bounded-linear", move || {
+        let decoded = decode_graph_binary(&bounded_linear_100k_bytes).expect("decode");
+        std::hint::black_box(&decoded);
+        Sample::default().counter("payload_bytes", bounded_linear_100k_bytes.len() as u64)
+    }));
+    cases.push(Case::new("assemble 100-branch uncapped", move || {
+        let payload = assemble_commit_graph(
+            branches_100_uncapped.clone(),
+            branches_100_uncapped.len(),
+            &CommitFilter::default(),
+            refs_100_uncapped.clone(),
+            Some("main"),
+            branches_100_uncapped.first().map(|c| c.id.clone()),
+            GraphNotes::default(),
+        );
+        let peak_width = payload.rows.iter().map(|r| r.lane).max().unwrap_or(0) + 1;
+        std::hint::black_box(&payload);
+        Sample::default()
+            .counter("rows", payload.rows.len() as u64)
+            .counter("peak_lanes", peak_width as u64)
+    }));
+    cases.push(Case::new("assemble 100-branch bounded-32", move || {
+        let payload = assemble_commit_graph(
+            branches_100_bounded.clone(),
+            branches_100_bounded.len(),
+            &CommitFilter::default(),
+            refs_100_bounded.clone(),
+            Some("main"),
+            branches_100_bounded.first().map(|c| c.id.clone()),
+            GraphNotes::default(),
+        );
+        let peak_width = payload.rows.iter().map(|r| r.lane).max().unwrap_or(0) + 1;
+        std::hint::black_box(&payload);
+        Sample::default()
+            .counter("rows", payload.rows.len() as u64)
+            .counter("peak_lanes", peak_width as u64)
+    }));
     cases.push(Case::new("unchanged payload serialize", || {
         let out = encode_commit_graph_payload(&unchanged);
         std::hint::black_box(&out);
@@ -379,7 +490,8 @@ fn main() {
     let rows = interleave(cases, opts.samples(7), opts.warmup(1));
     report.note(
         "fixture generated in process: mainline with a 3-commit side branch merged every 12th \
-         commit, ~55-character subjects; synthetic, so byte counts belong to this fixture"
+         commit, ~55-character subjects; includes 100k bounded-linear collapse and 100-branch \
+         bounded-width (cap 32) stress cases"
             .to_string(),
     );
     report.extend(rows);

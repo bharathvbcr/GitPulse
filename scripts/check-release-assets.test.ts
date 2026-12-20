@@ -12,6 +12,8 @@ import {
   HEADLESS_BINARIES,
   PLATFORM_HEADLESS_BUNDLES,
   PLATFORM_INSTALLERS,
+  PLATFORM_SUITE_ARCHIVES,
+  SUITE_BINARIES,
   bundleArgs,
   bundleSpecs,
   checkSevenZipListing,
@@ -27,6 +29,7 @@ import {
   expectedPublishedArtifactNames,
   expectedSignatureNames,
   expectedStagedNames,
+  expectedSuiteArchiveNames,
   expectedUploadNames,
   gpgSignedInstallerNames,
   hasPeAuthenticodeSignature,
@@ -156,12 +159,14 @@ describe("release asset completeness contract", () => {
     expect(result.violations.filter((violation) => !violation.startsWith("missing: "))).toEqual([]);
     const supplements = Object.values(supplementNames("0.0.3"));
     const headless = expectedHeadlessCliNames("0.0.3");
+    const suites = expectedSuiteArchiveNames("0.0.3");
     const arm = expectedInstallerNames("0.0.3").filter((name) => /aarch64|arm64/.test(name));
     const pkg = "Waylode_0.0.3_universal.pkg";
     expect(arm).toHaveLength(5);
     expect(headless).toHaveLength(6);
+    expect(suites).toHaveLength(6);
     expect(result.violations.map((violation) => violation.slice("missing: ".length)).sort())
-      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
+      .toEqual([...arm, pkg, ...expectedHeadlessBundleNames("0.0.3"), ...headless, ...suites, ...expectedSignatureNames("0.0.3"), ...expectedGpgSignatureNames("0.0.3"), updateMetaName("0.0.3"), ...supplements].sort());
     expect(result.actual).toEqual(expectedInstallerNames("0.0.3").filter((name) => !arm.includes(name) && name !== pkg));
     // Signatures arrived with the updater: 7 for a stable release (macOS app
     // archive, 2 NSIS, 2 AppImage, 2 MSI) plus the update metadata's, none for
@@ -283,7 +288,7 @@ describe("a beta ships no rpm", () => {
     const betaDraft = expectedAssetNames("0.2.0")
       .filter((name) => !name.endsWith(".rpm") && !name.endsWith(".rpm.asc") && !name.endsWith(".msi.sig"))
       .map((name) => name.replace("0.2.0", beta));
-    expect(betaDraft).toHaveLength(36); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 3 supplements + 3 Sigstore bundles
+    expect(betaDraft).toHaveLength(44); // 11 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 6 updater sigs + 4 Linux GPG .asc + update-meta + 4 supplements + 4 Sigstore bundles
     expect(inspectReleaseAssets({ tag: `v${beta}`, json: payload(beta, betaDraft) })).toMatchObject({ ok: true, violations: [] });
     const stable = expectedAssetNames("0.2.0").filter((name) => !name.endsWith(".rpm"));
     const result = inspectReleaseAssets({ tag: "v0.2.0", json: payload("0.2.0", stable) });
@@ -436,6 +441,48 @@ describe("declared binaries", () => {
   it("finds the six executables this crate builds, so a seventh would be required automatically", () => {
     const cargo = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
     expect(declaredBinaryNames(cargo).sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
+  });
+});
+
+describe("headless suite archives", () => {
+  it("pins all 14 suite binaries and 6 cross-platform suite archive targets", () => {
+    expect(SUITE_BINARIES).toEqual([
+      "wl",
+      "wayloded",
+      "waylode-mcp",
+      "waylode-hook",
+      "waylode-ptyd",
+      "devcouncil",
+      "devmap",
+      "dcstore",
+      "dcverify",
+      "dcgrep",
+      "dcredact",
+      "manvi",
+      "manvi-desktop",
+      "anthropic-account",
+    ]);
+    expect(Object.keys(PLATFORM_SUITE_ARCHIVES).sort()).toEqual([
+      "aarch64-apple-darwin",
+      "aarch64-pc-windows-msvc",
+      "aarch64-unknown-linux-musl",
+      "x86_64-apple-darwin",
+      "x86_64-pc-windows-msvc",
+      "x86_64-unknown-linux-musl",
+    ]);
+    const suiteArchives = expectedSuiteArchiveNames("1.2.3");
+    expect(suiteArchives).toEqual([
+      "waylode-suite-1.2.3-aarch64-apple-darwin.tar.gz",
+      "waylode-suite-1.2.3-aarch64-pc-windows-msvc.zip",
+      "waylode-suite-1.2.3-aarch64-unknown-linux-musl.tar.gz",
+      "waylode-suite-1.2.3-x86_64-apple-darwin.tar.gz",
+      "waylode-suite-1.2.3-x86_64-pc-windows-msvc.zip",
+      "waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz",
+    ]);
+    for (const archive of suiteArchives) {
+      expect(expectedUploadNames("1.2.3")).toContain(archive);
+      expect(expectedAssetNames("1.2.3")).toContain(archive);
+    }
   });
 });
 
@@ -1483,6 +1530,7 @@ describe("signed updater assets and the nightly installer set", () => {
       expect(expectedUploadNames(version)).toEqual([
         ...expectedStagedNames(version),
         ...(version === nightly ? [] : expectedHeadlessCliNames(version)),
+        ...(version === nightly ? [] : expectedSuiteArchiveNames(version)),
         updateMetaName(version),
         ...expectedSignatureNames(version),
         ...expectedGpgSignatureNames(version),

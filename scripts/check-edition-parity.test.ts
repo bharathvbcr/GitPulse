@@ -6,10 +6,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkLocalContractChecksum,
+  checkLocalDcStoreSchemaVersion,
   checkPublicBoundaryDenylist,
   checkRelayCapabilityParity,
   checkSharedSvelteParity,
   checkSiblingContractParity,
+  checkSiblingDcStoreParity,
   collect,
   parseArgs,
   summarize,
@@ -201,5 +203,78 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(rustLintStart).toBeGreaterThan(frontendStart);
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("wires check:edition-parity -- --mode primary into GitPulse release.yml tests job", () => {
+    const release = readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
+    const testsStart = release.indexOf("\n  tests:\n");
+    expect(testsStart).toBeGreaterThan(-1);
+    const nextJob = release.indexOf("\n  build-", testsStart);
+    const testsJob = nextJob > testsStart ? release.slice(testsStart, nextJob) : release.slice(testsStart);
+    expect(testsJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("rejects any file placed under labs/ using the repository denylist and omits nonexistent labs.rs", () => {
+    const denylistPath = fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url));
+    const doc = JSON.parse(readFileSync(denylistPath, "utf8"));
+    expect(doc.denied_paths).toContain("labs");
+    expect(doc.denied_paths).not.toContain("src-tauri/src/commands/labs.rs");
+
+    const repo = makeTempDir("primary-labs-prefix-");
+    writeFile(repo, "contracts/public-boundary-denylist.json", JSON.stringify(doc));
+    writeFile(repo, "labs/src/lib/secret.ts", "export const secret = true;\n");
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("labs");
+  });
+
+  it("excludes labs/ from shared Svelte parity and flags Labs-only Svelte files left under src/", () => {
+    const labsRepo = makeTempDir("labs-svelte-");
+    const primaryRepo = makeTempDir("primary-svelte-");
+    writeFile(labsRepo, "contracts/svelte-parity-allowlist.json", JSON.stringify({ allowlist: {} }));
+    writeFile(labsRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(primaryRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(labsRepo, "labs/src/lib/components/LabsOnly.svelte", "<div>labs</div>\n");
+
+    expect(checkSharedSvelteParity(labsRepo, primaryRepo).verdict).toBe("match");
+
+    writeFile(labsRepo, "src/lib/components/LeakedLabs.svelte", "<div>leaked</div>\n");
+    const leaked = checkSharedSvelteParity(labsRepo, primaryRepo);
+    expect(leaked.verdict).toBe("stale");
+    expect(leaked.detail).toContain("Labs-only Svelte files outside labs/");
+    expect(leaked.detail).toContain("src/lib/components/LeakedLabs.svelte");
+  });
+
+  it("detects unversioned dc-store schema drift and version mismatches across editions", () => {
+    const oss = makeTempDir("dcstore-oss-");
+    const labs = makeTempDir("dcstore-labs-");
+    const seed = (root: string, version: string, schema: number) => {
+      writeFile(root, "src-tauri/vendored/dc-store/Cargo.toml", `[package]\nname = "dc-store"\nversion = "${version}"\n`);
+      writeFile(
+        root,
+        "src-tauri/vendored/dc-store/src/workbench/mod.rs",
+        `pub const WORKBENCH_SCHEMA: i64 = ${schema};\n`,
+      );
+    };
+
+    seed(oss, "0.2.6", 19);
+    seed(labs, "0.2.6", 19);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("match");
+    expect(checkSiblingDcStoreParity(oss, labs).verdict).toBe("match");
+
+    // Unversioned schema drift: schemas diverge while Cargo.toml version is unchanged.
+    seed(oss, "0.2.5", 19);
+    seed(labs, "0.2.5", 17);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("stale");
+    const drift = checkSiblingDcStoreParity(oss, labs);
+    expect(drift.verdict).toBe("stale");
+    expect(drift.detail).toContain("unversioned dc-store schema drift");
+
+    // Matching schemas with mismatched crate versions also fail.
+    seed(oss, "0.2.6", 19);
+    seed(labs, "0.2.7", 19);
+    const verMismatch = checkSiblingDcStoreParity(oss, labs);
+    expect(verMismatch.verdict).toBe("stale");
+    expect(verMismatch.detail).toContain("version mismatch");
   });
 });

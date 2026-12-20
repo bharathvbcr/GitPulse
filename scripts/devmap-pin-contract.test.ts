@@ -124,7 +124,9 @@ describe("devmap pin contract", () => {
       expect(pin, `${path} builds devmap from ${pin}, the vendored devmap crates come from ${vendored}`).toBe(vendored);
     }
 
-    const sidecarPins = JSON.parse(read("sidecar-pins.json")) as { manvi_rev?: string };
+    const sidecarPins = JSON.parse(read("sidecar-pins.json")) as { devmap_rev?: string; manvi_rev?: string };
+    expect(sidecarPins.devmap_rev, "sidecar-pins.json missing 40-char devmap_rev").toMatch(/^[0-9a-f]{40}$/);
+    expect(sidecarPins.devmap_rev, "sidecar-pins.json devmap_rev diverges from VENDOR.json").toBe(vendored);
     expect(sidecarPins.manvi_rev, "sidecar-pins.json missing 40-char manvi_rev").toMatch(/^[0-9a-f]{40}$/);
     const manviPins: [string, string | undefined][] = [
       ...[".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/test-parallel.yml", ".github/workflows/release.yml"].map(
@@ -136,13 +138,20 @@ describe("devmap pin contract", () => {
       expect(pin, `${path} builds manvi from ${pin}, sidecar-pins.json pins ${sidecarPins.manvi_rev}`).toBe(sidecarPins.manvi_rev);
     }
 
-    // Rung 3 remote source installs in Rust must derive their pins from
-    // build.rs env! values rather than carrying hardcoded 40-hex commit SHAs.
+    // Headless suite packaging must read companion pins from sidecar-pins.json rather than checking out floating branches.
+    const releaseWorkflow = read(".github/workflows/release.yml");
+    const headlessSuite = jobText(releaseWorkflow, "headless-suite");
+    expect(headlessSuite, "release.yml missing headless-suite job").not.toBe("");
+    expect(headlessSuite).toContain("sidecar-pins.json");
+    expect(headlessSuite).toContain("ref: ${{ steps.pins.outputs.devmap_rev }}");
+    expect(headlessSuite).toContain("ref: ${{ steps.pins.outputs.manvi_rev }}");
+
+    // Rung 3 remote source-build installs have been removed in favor of the
+    // embedded `waylode-dist-manifest.json` lockfile; `tool_install/mod.rs`
+    // must not reintroduce remote install pin constants or hardcoded 40-hex SHAs.
     const toolInstall = read("src-tauri/src/tool_install/mod.rs");
-    expect(toolInstall).toContain('pub const PUBLIC_DEVMAP_REV: &str = env!("WAYLODE_DEVMAP_REV");');
-    expect(toolInstall).toContain('pub const MANVI_GO_REV: &str = env!("WAYLODE_MANVI_REV");');
-    expect(toolInstall).toContain('pub const MANVI_GO_INSTALL: &str = env!("WAYLODE_MANVI_GO_INSTALL");');
-    expect(toolInstall).not.toMatch(/pub const (?:PUBLIC_DEVMAP_REV|MANVI_GO_REV|MANVI_GO_INSTALL): &str =\s*"[^"]*[0-9a-f]{40}/);
+    expect(toolInstall).not.toMatch(/pub const (?:PUBLIC_DEVMAP_REV|MANVI_GO_REV|MANVI_GO_INSTALL)\b/);
+    expect(toolInstall).not.toMatch(/pub const [A-Z0-9_]+:\s*&str\s*=\s*"[^"]*[0-9a-f]{40}/);
   });
 
   it("the coverage ordering rule fails on a job that installs devmap late or never", () => {

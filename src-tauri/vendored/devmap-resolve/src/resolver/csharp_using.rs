@@ -30,7 +30,7 @@ type CSharpTarget = (String, String, SymbolKind);
 
 /// Global using directives and `.csproj` diagnostics belonging to a single C#
 /// project root (`""` for files with no enclosing `.csproj`).
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 struct CSharpProjectGlobalUsings {
     /// Global `using Ns;` targets (`global using Ns;`, `.csproj` `<Using Include="Ns" />`,
     /// and `<ImplicitUsings>` SDK namespaces).
@@ -89,6 +89,7 @@ impl CSharpProjectGlobalUsings {
 
 /// Corpus-wide C# namespace, type, and member index built during
 /// [`Resolver::index_extractions`].
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct CSharpIndex {
     /// Every dotted namespace path declared in any indexed C# file (plus all
     /// dotted prefixes: `"A.B"` inserts `"A"` and `"A.B"`).

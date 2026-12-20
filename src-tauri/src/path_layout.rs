@@ -34,6 +34,12 @@ pub const WAYLODE_CONFIG_DIR_ENV: &str = "WAYLODE_CONFIG_DIR";
 pub const WAYLODE_STATE_DIR_ENV: &str = "WAYLODE_STATE_DIR";
 pub const WAYLODE_RUNTIME_DIR_ENV: &str = "WAYLODE_RUNTIME_DIR";
 
+/// Channel subdirectory names separating OSS and Labs profile databases.
+pub const CHANNEL_OSS: &str = "oss";
+pub const CHANNEL_LABS: &str = "labs";
+/// Active profile channel for this build (GitPulse OSS).
+pub const ACTIVE_CHANNEL: &str = CHANNEL_OSS;
+
 /// Maximum usable Unix domain socket path length excluding the trailing NUL
 /// (`sizeof(sockaddr_un.sun_path) - 1`: 103 on macOS, 107 on Linux).
 #[cfg(target_os = "macos")]
@@ -326,6 +332,18 @@ pub(crate) fn validated_runtime_subdir_in(
     candidate
 }
 
+/// Resolves a channel-scoped profile state directory (`<state_dir>/<channel>`).
+pub fn channel_state_dir(channel: &str) -> Option<PathBuf> {
+    Some(state_dir()?.join(channel))
+}
+
+/// Resolves a durable state file or directory `name` inside the given channel
+/// subdirectory (`<state_dir>/<channel>/<name>`), isolating edition databases
+/// (`oss/` vs `labs/`).
+pub fn resolve_channel_state_entry(channel: &str, name: &str) -> Option<PathBuf> {
+    Some(channel_state_dir(channel)?.join(name))
+}
+
 /// Resolves a durable state file or directory `name` inside [`state_dir`].
 ///
 /// On Linux when no `WAYLODE_*` override is active and `state_dir != config_dir`,
@@ -605,5 +623,20 @@ mod tests {
         let short = PathBuf::from("/tmp/wl-ok");
         let normal = validated_socket_path_in(&short, "agent-notify.sock");
         assert_eq!(normal, short.join("agent-notify.sock"));
+    }
+
+    #[test]
+    fn channel_state_entry_isolates_oss_profile_under_oss_subdir() {
+        let serial = env_serial();
+        let root = tempfile::tempdir().expect("tempdir");
+        let wl_state = root.path().join("state");
+        let _env = bind_env(&serial)
+            .remove(WAYLODE_HOME_ENV)
+            .set(WAYLODE_STATE_DIR_ENV, &wl_state);
+
+        assert_eq!(ACTIVE_CHANNEL, CHANNEL_OSS);
+        let db = resolve_channel_state_entry(ACTIVE_CHANNEL, "workbench.sqlite")
+            .expect("channel db path");
+        assert_eq!(db, wl_state.join("oss").join("workbench.sqlite"));
     }
 }

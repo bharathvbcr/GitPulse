@@ -1,0 +1,187 @@
+import { readFileSync } from "node:fs";
+import { describe, expect, it, vi } from "vitest";
+import { compile } from "svelte/compiler";
+import { render } from "svelte/server";
+import MaviTriggerMenu from "./MaviTriggerMenu.svelte";
+import { buildAgentModelOptions } from "../../mavi/composerTriggers";
+
+const triggerMenuSource = readFileSync(new URL("./MaviTriggerMenu.svelte", import.meta.url), "utf8");
+const composerSource = readFileSync(new URL("./MaviComposer.svelte", import.meta.url), "utf8");
+const newThreadSource = readFileSync(new URL("./MaviNewThread.svelte", import.meta.url), "utf8");
+
+describe("MaviTriggerMenu", () => {
+  it("compiles cleanly without warnings", () => {
+    const { warnings } = compile(triggerMenuSource, { generate: "client", filename: "MaviTriggerMenu.svelte" });
+    expect(warnings).toEqual([]);
+  });
+
+  it("renders inline filesError with Try again and hides empty-filter copy when @ listing fails", () => {
+    const html = render(MaviTriggerMenu, {
+      props: {
+        trigger: { kind: "@", query: "", start: 0, end: 1 },
+        commands: [],
+        files: [],
+        filesLoading: false,
+        filesError: "Couldn't read repository files.",
+        agentModels: [],
+        modelsLoading: false,
+        selectedIndex: 0,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onRetryFiles: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+
+    expect(html).toContain('data-testid="mavi-trigger-files-error"');
+    expect(html).toContain("text-warn");
+    expect(html).toContain("Couldn't read repository files.");
+    expect(html).toContain('data-testid="mavi-trigger-retry-files"');
+    expect(html).toContain("Try again");
+    expect(html).not.toContain("No matching files");
+  });
+
+  it("keeps cached files visible below the warning row when a forced refresh fails", () => {
+    const html = render(MaviTriggerMenu, {
+      props: {
+        trigger: { kind: "@", query: "app", start: 0, end: 4 },
+        commands: [],
+        files: ["src/app.css", "src/App.svelte"],
+        filesLoading: false,
+        filesError: "Permission denied",
+        agentModels: [],
+        modelsLoading: false,
+        selectedIndex: 0,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onRetryFiles: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+
+    expect(html).toContain('data-testid="mavi-trigger-files-error"');
+    expect(html).toContain("Permission denied");
+    expect(html).toContain("app.css");
+    expect(html).toContain("App.svelte");
+    expect(html.indexOf("mavi-trigger-files-error")).toBeLessThan(html.indexOf("app.css"));
+  });
+
+  it("renders modelsError above the & list even when fallback options exist", () => {
+    const fallbackModels = buildAgentModelOptions({});
+    const html = render(MaviTriggerMenu, {
+      props: {
+        trigger: { kind: "&", query: "", start: 0, end: 1 },
+        commands: [],
+        files: [],
+        filesLoading: false,
+        agentModels: fallbackModels,
+        modelsLoading: false,
+        modelsError: "Antigravity: Couldn't reach model catalog.",
+        selectedIndex: 0,
+        onSelectCommand: vi.fn(),
+        onSelectFile: vi.fn(),
+        onSelectAgentModel: vi.fn(),
+        onRetryModels: vi.fn(),
+        onHoverIndex: vi.fn(),
+        onClose: vi.fn(),
+      },
+    }).body;
+
+    expect(html).toContain('data-testid="mavi-trigger-models-error"');
+    expect(html).toContain("text-warn");
+    expect(html).toContain("Antigravity: Couldn't reach model catalog.");
+    expect(html).toContain('data-testid="mavi-trigger-retry-models"');
+    expect(html).toContain("Try again");
+    expect(html).toContain("Claude Code");
+    expect(html).toContain("Antigravity");
+    expect(html.indexOf("mavi-trigger-models-error")).toBeLessThan(html.indexOf("Claude Code"));
+  });
+
+  it("retries only failed launchers with refresh=true via loadAgentModels", async () => {
+    const mockInvoke = vi.fn();
+    vi.doMock("@tauri-apps/api/core", () => ({ invoke: (...args: unknown[]) => mockInvoke(...args) }));
+    vi.doMock("../../platform", () => ({ isTauri: () => true }));
+    vi.resetModules();
+
+    const { get } = await import("svelte/store");
+    const { agentModelCatalogs, loadAgentModels, resetAgentModelCatalogsForTests } = await import(
+      "../../terminal/agentModelCatalog"
+    );
+    const { failedAgentCatalogLaunchers, formatAgentCatalogError } = await import("../../mavi/composerTriggers");
+    resetAgentModelCatalogsForTests();
+
+    mockInvoke.mockImplementation((cmd: string, args: { launcher: string; refresh: boolean }) => {
+      if (cmd !== "cmd_agent_models") return Promise.reject(new Error(`unexpected ${cmd}`));
+      if (args.launcher === "claude") {
+        return Promise.resolve({
+          launcher: "claude",
+          models: [{ id: "opus", label: "Opus", source: "cli" }],
+          listing: "known",
+          command: null,
+          fetched_at: 1,
+          cached: false,
+          skipped: 0,
+          truncated: false,
+          error: null,
+        });
+      }
+      if (!args.refresh) {
+        return Promise.resolve({
+          launcher: "agy",
+          models: [],
+          listing: "listed",
+          command: "agy models",
+          fetched_at: 1,
+          cached: false,
+          skipped: 0,
+          truncated: false,
+          error: "agy models timed out",
+        });
+      }
+      return Promise.resolve({
+        launcher: "agy",
+        models: [{ id: "gemini-2.5-pro", label: "Gemini 2.5 Pro", source: "cli" }],
+        listing: "listed",
+        command: "agy models",
+        fetched_at: 2,
+        cached: false,
+        skipped: 0,
+        truncated: false,
+        error: null,
+      });
+    });
+
+    await Promise.all([loadAgentModels("claude"), loadAgentModels("agy")]);
+    const afterInitial = get(agentModelCatalogs);
+    expect(formatAgentCatalogError(afterInitial)).toBe("Antigravity: agy models timed out");
+    expect(failedAgentCatalogLaunchers(afterInitial)).toEqual(["agy"]);
+
+    mockInvoke.mockClear();
+    for (const launcher of failedAgentCatalogLaunchers(afterInitial)) {
+      await loadAgentModels(launcher, true);
+    }
+
+    expect(mockInvoke).toHaveBeenCalledTimes(1);
+    expect(mockInvoke).toHaveBeenCalledWith("cmd_agent_models", { launcher: "agy", refresh: true });
+    expect(formatAgentCatalogError(get(agentModelCatalogs))).toBeNull();
+  });
+
+  it("preserves textarea focus on retry button mousedown and wires both composers", () => {
+    const retrySectionMatches = triggerMenuSource.match(/data-testid="mavi-trigger-retry-(?:files|models)"[\s\S]*?onmousedown=\{\(e\) => e\.preventDefault\(\)\}/g);
+    expect(retrySectionMatches).toHaveLength(2);
+
+    for (const source of [composerSource, newThreadSource]) {
+      expect(source).toContain("createRepoFileTriggerLoader");
+      expect(source).toContain("formatAgentCatalogError");
+      expect(source).toContain("failedAgentCatalogLaunchers");
+      expect(source).toContain("loadAgentModels(launcher, true)");
+      expect(source).toContain('describeError(err, "files")');
+      expect(source).toContain("onRetryFiles=");
+      expect(source).toContain("onRetryModels=");
+    }
+  });
+});
