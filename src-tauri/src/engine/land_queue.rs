@@ -5720,7 +5720,7 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+pub(crate) fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
     let repo_str = repo
         .to_str()
         .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;

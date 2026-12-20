@@ -38,6 +38,16 @@ research-patch-fusion = []
 # (optional `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH=1` disables collision push
 # while keeping drift detection active).
 research-watchdog = []
+# Study 009 opt-in research prototype for multi-hop semantic collision prediction
+# and bounded DevMap MCP AST verification.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_SEMANTIC_COLLISION=1` at runtime.
+research-semantic-collision = []
+# Study 010 opt-in research prototype for blast-radius-aware DAG task routing
+# and deterministic complexity-based fan-out recommendations.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_TASK_ROUTING=1` at runtime.
+research-task-routing = []
 # Stage 3 GPUI merge gate (`crates/waylode-gpui-views/STAGE3_REPORT.md`): keeps
 # `crates/waylode-gpui-views` isolated from default and headless builds until
 # Stages 1 & 2 receive owner sign-off.
@@ -404,6 +414,24 @@ required-features = ["research-watchdog"]
 [[test]]
 name = "unix_agent_deliver"
 required-features = ["gui"]
+
+[[example]]
+name = "waylode-semantic-collision"
+path = "examples/waylode-semantic-collision.rs"
+required-features = ["research-semantic-collision"]
+
+[[test]]
+name = "research_semantic_collision"
+required-features = ["research-semantic-collision"]
+
+[[example]]
+name = "waylode-task-routing"
+path = "examples/waylode-task-routing.rs"
+required-features = ["research-task-routing"]
+
+[[test]]
+name = "research_task_routing"
+required-features = ["research-task-routing"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

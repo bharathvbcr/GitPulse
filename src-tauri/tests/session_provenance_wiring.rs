@@ -521,6 +521,17 @@ fn best_of_n_promote_winner_records_winner_lane_and_provider_session_note() {
     let (_tmp, repo) = init_trusted_repo();
     let repo_str = repo.to_string_lossy().to_string();
 
+    // `promote_winner` now lands through `LandQueue` with `verify_in_scratch = true`,
+    // so the test repository needs a minimal `.waylode/ci.toml` manifest.
+    std::fs::create_dir_all(repo.join(".waylode")).expect("create .waylode");
+    std::fs::write(
+        repo.join(".waylode/ci.toml"),
+        "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+    )
+    .expect("write .waylode/ci.toml");
+    git(&repo, &["add", ".waylode/ci.toml"]);
+    git(&repo, &["commit", "-q", "-m", "chore: add ci.toml"]);
+
     let coordinator = BestOfNCoordinator::new();
     let specs = [
         BestOfNCandidateSpec {
