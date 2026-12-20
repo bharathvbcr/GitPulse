@@ -798,6 +798,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_resolve_path_target,
             cmd_list_folder_files,
             cmd_get_folder_file_blob,
+            cmd_list_rebase_commits,
             cmd_rebase_interactive,
             cmd_get_stack_hierarchy,
             cmd_list_tags,

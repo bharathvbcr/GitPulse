@@ -1,23 +1,19 @@
 import { describe, expect, it } from "vitest";
-import { moveRebaseItem, rebasePlanProblem, seedRebasePlan, shouldReseed, shouldSeed, type PlannerAction } from "./planner";
+import {
+  moveRebaseItem,
+  rebasePlanProblem,
+  seedRebasePlan,
+  shouldReseed,
+  shouldSeed,
+  type PlannerAction,
+  type RebaseRangeCommit,
+} from "./planner";
 import planCases from "./planCases.json";
-import type { VisualCommitRow } from "../canvas/GraphRenderer";
 
-function row(id: string): VisualCommitRow {
+function rangeCommit(id: string): RebaseRangeCommit {
   return {
     id,
-    parent_ids: [],
     summary: `summary ${id}`,
-    author_name: "a",
-    author_email: "a@x",
-    timestamp: 1,
-    lane: 0,
-    color_index: 0,
-    active_lanes: [0],
-    active_lane_colors: [0],
-    connections: [],
-    is_merge: false,
-    is_root: false,
   };
 }
 
@@ -50,24 +46,23 @@ describe("rebasePlanProblem", () => {
 });
 
 describe("seedRebasePlan", () => {
-  it("orders oldest-first and caps the window", () => {
-    // Store history is newest-first; the plan must run oldest-first.
-    const commits = ["c3", "c2", "c1"].map(row);
+  it("preserves oldest-first range order and defaults every step to Pick", () => {
+    const commits = ["c1", "c2", "c3"].map(rangeCommit);
     const plan = seedRebasePlan(commits);
     expect(plan.map((p) => p.id)).toEqual(["c1", "c2", "c3"]);
+    expect(plan.map((p) => p.summary)).toEqual(["summary c1", "summary c2", "summary c3"]);
     expect(plan.every((p) => p.action === "Pick")).toBe(true);
   });
 
-  it("caps at the window size keeping the newest commits", () => {
-    // c0 is newest … c19 is oldest.
-    const commits = Array.from({ length: 20 }, (_, i) => row(`c${i}`));
-    const plan = seedRebasePlan(commits, 12);
-    expect(plan).toHaveLength(12);
-    expect(plan[0]?.id).toBe("c11");
-    expect(plan[11]?.id).toBe("c0");
+  it("does not truncate ranges longer than 12 commits", () => {
+    const commits = Array.from({ length: 25 }, (_, i) => rangeCommit(`c${i}`));
+    const plan = seedRebasePlan(commits);
+    expect(plan).toHaveLength(25);
+    expect(plan[0]?.id).toBe("c0");
+    expect(plan[24]?.id).toBe("c24");
   });
 
-  it("empty history seeds an empty plan", () => {
+  it("empty range seeds an empty plan", () => {
     expect(seedRebasePlan([])).toEqual([]);
   });
 });
