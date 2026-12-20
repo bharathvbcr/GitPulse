@@ -340,6 +340,35 @@ pub(crate) fn stamp(repo: &Path, namespaces: &[&str]) -> Option<Stamp> {
     RefStamp::read(repo, namespaces).map(Stamp::new)
 }
 
+/// Settled fingerprint of ONLY the history-rewriting inputs (`shallow`,
+/// `info/grafts`, `refs/replace`, `config`, `config.worktree`, and user
+/// configs). Unlike a full ref stamp, this stays constant across normal ref
+/// moves (commits, fetches, branch updates) and changes or becomes `None`
+/// whenever history-rewriting files or replace-ref configuration change.
+pub(crate) fn history_rewrite_fingerprint(repo: &Path) -> Option<u64> {
+    let (private, common) = crate::repository_trust::git_directories(repo).ok()?;
+    let mut walk = Walk::default();
+    for file in [
+        private.join("config.worktree"),
+        common.join("config"),
+        common.join("shallow"),
+        common.join("info").join("grafts"),
+    ] {
+        walk.leaf(file)?;
+    }
+    for path in user_config_paths() {
+        walk.leaf(path)?;
+    }
+    walk.tree(common.join("refs").join("replace"))?;
+    walk.entries.sort_by(|a, b| a.0.cmp(&b.0));
+    walk.entries.dedup_by(|a, b| a.0 == b.0);
+    let stamp = Stamp::new(RefStamp {
+        entries: walk.entries,
+        newest: walk.newest.unwrap_or(SystemTime::UNIX_EPOCH),
+    });
+    stamp.settled_fingerprint()
+}
+
 impl Stamp {
     /// A hash of the state this stamp describes, for a caller that carries it
     /// to a later ask, or `None` while a write inside the same timestamp tick

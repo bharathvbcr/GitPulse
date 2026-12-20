@@ -13,6 +13,18 @@ import {
 export type OptionAsAlt = "auto" | "left" | "right";
 export type KeyScope = "global" | "terminal" | "tasks" | "diff" | `view:${string}`;
 export type KeymapPresetId = "default" | "vim-triage" | "git-keyboard";
+export type KeymapPlatformId = "macos" | "windows" | "linux";
+
+export interface ScopedKeyOverrides {
+  global?: Record<string, string>;
+  terminal?: Record<string, string>;
+  tasks?: Record<string, string>;
+  diff?: Record<string, string>;
+  views?: Record<string, Record<string, string>>;
+  leader?: Record<string, string>;
+}
+
+export type PlatformKeyOverrides = Partial<Record<KeymapPlatformId, ScopedKeyOverrides>>;
 
 export interface UserUiConfig {
   appearance?: string;
@@ -29,13 +41,16 @@ export interface UserUiConfig {
 }
 
 export interface UserKeysConfig {
-  version: number;
+  version?: number;
+  preset?: KeymapPresetId;
+  leader_key?: string;
   global: Record<string, string>;
   terminal: Record<string, string>;
   tasks: Record<string, string>;
   diff: Record<string, string>;
   views: Record<string, Record<string, string>>;
   leader: Record<string, string>;
+  platform?: PlatformKeyOverrides;
 }
 
 export interface ConfigFileError {
@@ -46,6 +61,7 @@ export interface ConfigFileError {
 
 export interface UserConfigSnapshot {
   config_dir: string;
+  file_exists?: boolean;
   ui: UserUiConfig;
   keys: UserKeysConfig;
   errors: ConfigFileError[];
@@ -104,8 +120,41 @@ function buildDefaultScopeMap(scope: "global" | "diff"): Record<string, string> 
   return map;
 }
 
+export const KEY_ACTION_BY_ID: ReadonlyMap<string, KeyActionDescriptor> = new Map(
+  KEY_ACTION_CATALOG.map((entry) => [entry.id, entry]),
+);
+
+const DEFAULT_PLATFORM_OVERRIDES: PlatformKeyOverrides = {
+  macos: {
+    global: {
+      "Alt+Cmd+1": "view.code",
+      "Alt+Cmd+2": "view.history",
+      "Alt+Cmd+3": "view.insights",
+      "Alt+Cmd+4": "view.mavi",
+    },
+  },
+  windows: {
+    global: {
+      "Ctrl+Shift+1": "view.code",
+      "Ctrl+Shift+2": "view.history",
+      "Ctrl+Shift+3": "view.insights",
+      "Ctrl+Shift+4": "view.mavi",
+    },
+  },
+  linux: {
+    global: {
+      "Ctrl+Shift+1": "view.code",
+      "Ctrl+Shift+2": "view.history",
+      "Ctrl+Shift+3": "view.insights",
+      "Ctrl+Shift+4": "view.mavi",
+    },
+  },
+};
+
 export const DEFAULT_KEYS: UserKeysConfig = {
   version: 2,
+  preset: "default",
+  leader_key: "Ctrl+Space",
   global: buildDefaultScopeMap("global"),
   terminal: {},
   tasks: {},
@@ -114,6 +163,7 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     code: {
       gd: "code.goto_definition",
     },
+    history: {},
   },
   leader: {
     n: "agent.next",
@@ -124,16 +174,21 @@ export const DEFAULT_KEYS: UserKeysConfig = {
     z: "focus.toggle",
     k: "palette.open",
     t: "terminal.dock",
+    c: "git.commit",
+    b: "git.branch_checkout",
     "?": "shortcuts.open",
   },
+  platform: DEFAULT_PLATFORM_OVERRIDES,
 };
 
 /**
  * Opt-in Vim triage preset: preserves all standard chords while defaulting
- * leader to `Space` and expanding diff/triage single-key & bracket bindings.
+ * leader to `Space` and expanding diff/triage/graph single-key & bracket bindings.
  */
 export const VIM_TRIAGE_KEYS: UserKeysConfig = {
   version: 2,
+  preset: "vim-triage",
+  leader_key: "Space",
   global: {
     ...DEFAULT_KEYS.global,
     "Alt+J": "mavi.next_waiting",
@@ -157,6 +212,10 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
       ...DEFAULT_KEYS.views.code,
       gd: "code.goto_definition",
     },
+    history: {
+      j: "git.graph_next",
+      k: "git.graph_prev",
+    },
   },
   leader: {
     ...DEFAULT_KEYS.leader,
@@ -164,7 +223,9 @@ export const VIM_TRIAGE_KEYS: UserKeysConfig = {
     l: "worktree.next_review",
     s: "diff.stage_line",
     d: "code.goto_definition",
+    g: "git.push",
   },
+  platform: DEFAULT_PLATFORM_OVERRIDES,
 };
 
 /**
@@ -235,6 +296,14 @@ const ALIAS_MAP: Readonly<Record<string, string>> = {
   "zoom-in": "zoom.in",
   "zoom-out": "zoom.out",
   "reset-zoom": "zoom.reset",
+  refresh: "git.refresh",
+  quick_commit: "git.quick_commit",
+  fetch: "git.fetch",
+  pull: "git.pull",
+  push: "git.push",
+  stash: "git.stash_save",
+  stash_pop: "git.stash_pop",
+  new_branch: "git.create_branch",
 };
 
 export function canonicalAction(raw: string): string {
@@ -269,6 +338,21 @@ function normKey(raw: string): string {
 export function normalizeChord(raw: string, mac: boolean): string | null {
   const t = raw.trim();
   if (!t) return null;
+  if (/[⌘⌥⌃⇧]/.test(t)) {
+    const mods = new Set<string>();
+    let rest = t;
+    for (;;) {
+      if (rest.startsWith("⌘")) { mods.add("cmd"); rest = rest.slice(1); continue; }
+      if (rest.startsWith("⌥")) { mods.add("alt"); rest = rest.slice(1); continue; }
+      if (rest.startsWith("⌃")) { mods.add("ctrl"); rest = rest.slice(1); continue; }
+      if (rest.startsWith("⇧")) { mods.add("shift"); rest = rest.slice(1); continue; }
+      break;
+    }
+    const key = normKey(rest);
+    if (!key) return null;
+    const sorted = [...mods].sort();
+    return sorted.length > 0 ? `${sorted.join("+")}+${key}` : key;
+  }
   let parts: string[];
   if (t.includes("+")) {
     parts = t.endsWith("++") ? [...t.slice(0, -2).split("+").filter(Boolean), "+"] : t.split("+");
@@ -339,9 +423,23 @@ export function eventToConfigChord(e: KeyEventLike, mac = isMacOS()): string | n
           ? "Backspace"
           : key === "space"
             ? "Space"
-            : key.length === 1
-              ? key.toUpperCase()
-              : key.toUpperCase();
+            : key === "arrowup"
+              ? "ArrowUp"
+              : key === "arrowdown"
+                ? "ArrowDown"
+                : key === "arrowleft"
+                  ? "ArrowLeft"
+                  : key === "arrowright"
+                    ? "ArrowRight"
+                    : key === "delete"
+                      ? "Delete"
+                      : key === "pageup"
+                        ? "PageUp"
+                        : key === "pagedown"
+                          ? "PageDown"
+                          : key.length === 1
+                            ? key.toUpperCase()
+                            : key.toUpperCase();
   return mods.length > 0 ? `${mods.join("+")}+${displayKey}` : displayKey;
 }
 
@@ -368,11 +466,25 @@ export function chordToKeyTokens(chord: string, os: HostOS): string[] {
             ? "Tab"
             : key === "space"
               ? "Space"
-              : key === "-"
-                ? "−"
-                : key.length === 1
-                  ? key.toUpperCase()
-                  : key.toUpperCase();
+              : key === "arrowup"
+                ? "↑"
+                : key === "arrowdown"
+                  ? "↓"
+                  : key === "arrowleft"
+                    ? "←"
+                    : key === "arrowright"
+                      ? "→"
+                      : key === "delete"
+                        ? "Del"
+                        : key === "pageup"
+                          ? "PgUp"
+                          : key === "pagedown"
+                            ? "PgDn"
+                            : key === "-"
+                              ? "−"
+                              : key.length === 1
+                                ? key.toUpperCase()
+                                : key.toUpperCase();
   tokens.push(keyLabel);
   return tokens;
 }
@@ -384,6 +496,38 @@ export interface KeymapState {
   leaderKey: string;
   errors: ConfigFileError[];
   revision: number;
+  configDir?: string;
+  fileExists?: boolean;
+}
+
+export type KeymapPersistenceHandler = (
+  keys: UserKeysConfig,
+  options?: { force?: boolean; migrated?: boolean },
+) => void;
+
+function cloneScopedOverrides(src: ScopedKeyOverrides | undefined): ScopedKeyOverrides | undefined {
+  if (!src) return undefined;
+  const out: ScopedKeyOverrides = {};
+  if (src.global) out.global = { ...src.global };
+  if (src.terminal) out.terminal = { ...src.terminal };
+  if (src.tasks) out.tasks = { ...src.tasks };
+  if (src.diff) out.diff = { ...src.diff };
+  if (src.leader) out.leader = { ...src.leader };
+  if (src.views) {
+    const views: Record<string, Record<string, string>> = {};
+    for (const [k, v] of Object.entries(src.views)) views[k] = { ...v };
+    out.views = views;
+  }
+  return out;
+}
+
+function clonePlatformOverrides(src: PlatformKeyOverrides | undefined): PlatformKeyOverrides | undefined {
+  if (!src) return undefined;
+  const out: PlatformKeyOverrides = {};
+  if (src.macos) out.macos = cloneScopedOverrides(src.macos);
+  if (src.windows) out.windows = cloneScopedOverrides(src.windows);
+  if (src.linux) out.linux = cloneScopedOverrides(src.linux);
+  return Object.keys(out).length > 0 ? out : undefined;
 }
 
 export function cloneKeysConfig(source: UserKeysConfig): UserKeysConfig {
@@ -391,8 +535,10 @@ export function cloneKeysConfig(source: UserKeysConfig): UserKeysConfig {
   for (const [k, v] of Object.entries(source.views ?? {})) {
     views[k] = { ...v };
   }
-  return {
+  const cloned: UserKeysConfig = {
     version: source.version ?? 2,
+    ...(source.preset ? { preset: source.preset } : {}),
+    ...(source.leader_key !== undefined ? { leader_key: source.leader_key } : {}),
     global: { ...(source.global ?? {}) },
     terminal: { ...(source.terminal ?? {}) },
     tasks: { ...(source.tasks ?? {}) },
@@ -400,6 +546,9 @@ export function cloneKeysConfig(source: UserKeysConfig): UserKeysConfig {
     views,
     leader: { ...(source.leader ?? {}) },
   };
+  const platform = clonePlatformOverrides(source.platform);
+  if (platform) cloned.platform = platform;
+  return cloned;
 }
 
 function cloneDefaultKeys(preset: KeymapPresetId = "default"): UserKeysConfig {
@@ -423,11 +572,67 @@ function mergeMissingDefaults(keys: UserKeysConfig, preset: KeymapPresetId): Use
   return next;
 }
 
+function resolvePlatformId(mac: boolean, os?: HostOS): KeymapPlatformId {
+  if (os === "macos" || os === "windows" || os === "linux") return os;
+  return mac ? "macos" : "linux";
+}
+
+/** Merges base scope bindings with optional per-platform overrides. */
+export function effectiveScopeMap(
+  keys: UserKeysConfig,
+  scope: "global" | "terminal" | "tasks" | "diff" | "leader" | `view:${string}`,
+  os: HostOS,
+): Record<string, string> {
+  const platformId = resolvePlatformId(os === "macos", os);
+  const platformScope = keys.platform?.[platformId];
+  if (scope.startsWith("view:")) {
+    const viewName = scope.slice(5);
+    return {
+      ...(keys.views?.[viewName] ?? {}),
+      ...(platformScope?.views?.[viewName] ?? {}),
+    };
+  }
+  const key = scope as "global" | "terminal" | "tasks" | "diff" | "leader";
+  return {
+    ...(keys[key] ?? {}),
+    ...(platformScope?.[key] ?? {}),
+  };
+}
+
+/** Resolves the bound chord for `actionId` in a given `KeymapState`, `scope`, and host `os`. */
+export function chordForAction(
+  state: KeymapState,
+  scope: KeyScope,
+  actionId: string,
+  os: HostOS,
+): string | null {
+  const canonical = canonicalAction(actionId);
+  const scopes: Record<string, string>[] = [];
+  if (scope === "terminal") scopes.push(effectiveScopeMap(state.keys, "terminal", os));
+  else if (scope === "tasks") scopes.push(effectiveScopeMap(state.keys, "tasks", os));
+  else if (scope === "diff") scopes.push(effectiveScopeMap(state.keys, "diff", os));
+  else if (scope.startsWith("view:")) {
+    scopes.push(effectiveScopeMap(state.keys, scope, os));
+  }
+  scopes.push(effectiveScopeMap(state.keys, "global", os));
+
+  for (const map of scopes) {
+    for (const [chord, rawAction] of Object.entries(map)) {
+      if (canonicalAction(rawAction) === canonical) {
+        return chord;
+      }
+    }
+  }
+  return null;
+}
+
 /** Detects normalized chord collisions within each scope of `keys`. */
 export function detectKeybindingConflicts(
   keys: UserKeysConfig,
   mac = isMacOS(),
+  os?: HostOS,
 ): KeybindingConflict[] {
+  const platformId = resolvePlatformId(mac, os);
   const conflicts: KeybindingConflict[] = [];
   const checkMap = (scope: string, map: Record<string, string> | undefined) => {
     if (!map) return;
@@ -446,13 +651,17 @@ export function detectKeybindingConflicts(
       }
     }
   };
-  checkMap("global", keys.global);
-  checkMap("diff", keys.diff);
-  checkMap("terminal", keys.terminal);
-  checkMap("tasks", keys.tasks);
-  checkMap("leader", keys.leader);
-  for (const [view, map] of Object.entries(keys.views ?? {})) {
-    checkMap(`view:${view}`, map);
+  checkMap("global", effectiveScopeMap(keys, "global", platformId));
+  checkMap("diff", effectiveScopeMap(keys, "diff", platformId));
+  checkMap("terminal", effectiveScopeMap(keys, "terminal", platformId));
+  checkMap("tasks", effectiveScopeMap(keys, "tasks", platformId));
+  checkMap("leader", effectiveScopeMap(keys, "leader", platformId));
+  const viewNames = new Set([
+    ...Object.keys(keys.views ?? {}),
+    ...Object.keys(keys.platform?.[platformId]?.views ?? {}),
+  ]);
+  for (const view of viewNames) {
+    checkMap(`view:${view}`, effectiveScopeMap(keys, `view:${view}`, platformId));
   }
   return conflicts;
 }
@@ -516,6 +725,48 @@ function sanitizeRecord(value: unknown): Record<string, string> {
   return out;
 }
 
+function sanitizeScopedOverrides(value: unknown): ScopedKeyOverrides | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const out: ScopedKeyOverrides = {};
+  if (obj.global && typeof obj.global === "object" && !Array.isArray(obj.global)) {
+    out.global = sanitizeRecord(obj.global);
+  }
+  if (obj.terminal && typeof obj.terminal === "object" && !Array.isArray(obj.terminal)) {
+    out.terminal = sanitizeRecord(obj.terminal);
+  }
+  if (obj.tasks && typeof obj.tasks === "object" && !Array.isArray(obj.tasks)) {
+    out.tasks = sanitizeRecord(obj.tasks);
+  }
+  if (obj.diff && typeof obj.diff === "object" && !Array.isArray(obj.diff)) {
+    out.diff = sanitizeRecord(obj.diff);
+  }
+  if (obj.leader && typeof obj.leader === "object" && !Array.isArray(obj.leader)) {
+    out.leader = sanitizeRecord(obj.leader);
+  }
+  if (obj.views && typeof obj.views === "object" && !Array.isArray(obj.views)) {
+    const views: Record<string, Record<string, string>> = {};
+    for (const [k, v] of Object.entries(obj.views as Record<string, unknown>)) {
+      views[k] = sanitizeRecord(v);
+    }
+    out.views = views;
+  }
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
+function sanitizePlatformOverrides(value: unknown): PlatformKeyOverrides | undefined {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return undefined;
+  const obj = value as Record<string, unknown>;
+  const out: PlatformKeyOverrides = {};
+  const macos = sanitizeScopedOverrides(obj.macos);
+  const windows = sanitizeScopedOverrides(obj.windows);
+  const linux = sanitizeScopedOverrides(obj.linux);
+  if (macos) out.macos = macos;
+  if (windows) out.windows = windows;
+  if (linux) out.linux = linux;
+  return Object.keys(out).length > 0 ? out : undefined;
+}
+
 export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
     return cloneDefaultKeys();
@@ -528,15 +779,74 @@ export function sanitizeUserKeysConfig(raw: unknown): UserKeysConfig {
   for (const [k, v] of Object.entries(viewsRaw)) {
     views[k] = sanitizeRecord(v);
   }
+  const preset: KeymapPresetId | undefined =
+    obj.preset === "vim-triage" ? "vim-triage" : obj.preset === "default" ? "default" : undefined;
+  const leaderKey =
+    typeof obj.leader_key === "string"
+      ? obj.leader_key.trim()
+      : typeof obj.leaderKey === "string"
+        ? obj.leaderKey.trim()
+        : undefined;
+  const platform = sanitizePlatformOverrides(obj.platform);
   return {
     version: typeof obj.version === "number" && Number.isFinite(obj.version) ? obj.version : 2,
+    ...(preset ? { preset } : {}),
+    ...(leaderKey !== undefined ? { leader_key: leaderKey } : {}),
     global: sanitizeRecord(obj.global),
     terminal: sanitizeRecord(obj.terminal),
     tasks: sanitizeRecord(obj.tasks),
     diff: sanitizeRecord(obj.diff),
     views,
     leader: sanitizeRecord(obj.leader),
+    ...(platform ? { platform } : {}),
   };
+}
+
+/** Produces a canonical `keybindings.json` document from a `KeymapState`. */
+export function serializeKeymapStateToFile(state: Pick<KeymapState, "keys" | "preset" | "leaderKey">): UserKeysConfig {
+  const cloned = cloneKeysConfig(state.keys);
+  cloned.version = 2;
+  cloned.preset = state.preset;
+  cloned.leader_key = state.leaderKey;
+  return cloned;
+}
+
+/**
+ * Merges legacy `interfaceStore.keymapOverrides` (actionId -> chord) into a
+ * `UserKeysConfig`, normalizing action aliases (`dock.toggle` -> `terminal.dock`).
+ * Returns `{ keys, migratedCount }`.
+ */
+export function migrateLegacyKeymapOverrides(
+  legacyOverrides: Readonly<Record<string, string>>,
+  baseKeys: UserKeysConfig,
+): { keys: UserKeysConfig; migratedCount: number } {
+  const next = cloneKeysConfig(baseKeys);
+  let migratedCount = 0;
+  for (const [rawAction, rawChord] of Object.entries(legacyOverrides)) {
+    const chord = typeof rawChord === "string" ? rawChord.trim() : "";
+    if (!chord) continue;
+    const action = canonicalAction(rawAction);
+    if (action === UNBIND_VALUE) continue;
+    for (const [existingChord, existingAct] of Object.entries(next.global)) {
+      if (canonicalAction(existingAct) === action) {
+        delete next.global[existingChord];
+      }
+    }
+    if (next.platform) {
+      for (const osKey of ["macos", "windows", "linux"] as const) {
+        const osGlobal = next.platform[osKey]?.global;
+        if (!osGlobal) continue;
+        for (const [existingChord, existingAct] of Object.entries(osGlobal)) {
+          if (canonicalAction(existingAct) === action) {
+            delete osGlobal[existingChord];
+          }
+        }
+      }
+    }
+    next.global[chord] = action;
+    migratedCount += 1;
+  }
+  return { keys: next, migratedCount };
 }
 
 function loadPersistedState(): {
@@ -608,11 +918,28 @@ function createKeymapStore() {
     revision: 0,
   };
   let leaderTimer: ReturnType<typeof setTimeout> | null = null;
+  let persistenceHandler: KeymapPersistenceHandler | null = null;
   const { subscribe, set } = writable<KeymapState>(state);
 
-  function publish(next: KeymapState, save = false) {
+  function publish(
+    next: KeymapState,
+    save = false,
+    options?: { force?: boolean; migrated?: boolean; skipFilePersist?: boolean },
+  ) {
     state = next;
-    if (save) persistState(next, migratedLegacyOverrides);
+    if (save) {
+      persistState(next, migratedLegacyOverrides);
+      if (
+        persistenceHandler &&
+        !options?.skipFilePersist &&
+        (next.errors.length === 0 || options?.force)
+      ) {
+        persistenceHandler(serializeKeymapStateToFile(next), {
+          force: options?.force,
+          migrated: options?.migrated,
+        });
+      }
+    }
     set(next);
   }
 
@@ -638,32 +965,34 @@ function createKeymapStore() {
     }, LEADER_TIMEOUT_MS);
   }
 
-  function resolve(e: KeyEventLike, scope: KeyScope, mac = isMacOS()): KeyMatchResult {
+  function resolve(e: KeyEventLike, scope: KeyScope, mac = isMacOS(), os?: HostOS): KeyMatchResult {
     if (isEscapeHatchEvent(e)) return null;
     const chord = eventToChord(e);
+    const platformId = resolvePlatformId(mac, os);
     if (scope === "terminal") {
-      const hit = lookupMap(state.keys.terminal, chord, mac);
+      const hit = lookupMap(effectiveScopeMap(state.keys, "terminal", platformId), chord, mac);
       if (hit) return hit;
     } else if (scope === "tasks") {
-      const hit = lookupMap(state.keys.tasks, chord, mac);
+      const hit = lookupMap(effectiveScopeMap(state.keys, "tasks", platformId), chord, mac);
       if (hit) return hit;
     } else if (scope === "diff") {
-      const hit = lookupMap(state.keys.diff, chord, mac);
+      const hit = lookupMap(effectiveScopeMap(state.keys, "diff", platformId), chord, mac);
       if (hit) return hit;
     } else if (scope.startsWith("view:")) {
-      const hit = lookupMap(state.keys.views[scope.slice(5)], chord, mac);
+      const hit = lookupMap(effectiveScopeMap(state.keys, scope, platformId), chord, mac);
       if (hit) return hit;
     }
-    return lookupMap(state.keys.global, chord, mac);
+    return lookupMap(effectiveScopeMap(state.keys, "global", platformId), chord, mac);
   }
 
-  function resolveLeaderStroke(e: KeyEventLike): string | null {
+  function resolveLeaderStroke(e: KeyEventLike, os?: HostOS): string | null {
     if (e.key === "Escape") {
       exitLeader();
       return null;
     }
     const key = e.key.length === 1 ? e.key : normKey(e.key);
-    const direct = state.keys.leader[key] ?? state.keys.leader[key.toLowerCase()];
+    const leaderMap = effectiveScopeMap(state.keys, "leader", resolvePlatformId(isMacOS(), os));
+    const direct = leaderMap[key] ?? leaderMap[key.toLowerCase()];
     exitLeader();
     if (!direct) return null;
     const action = canonicalAction(direct);
@@ -823,14 +1152,26 @@ function createKeymapStore() {
     newChord: string,
   ): void {
     const next = cloneKeysConfig(state.keys);
+    const canonical = canonicalAction(actionId);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         delete bucket[chord];
       }
     }
+    if (next.platform) {
+      for (const osKey of ["macos", "windows", "linux"] as const) {
+        const osBucket = next.platform[osKey]?.[scope];
+        if (!osBucket) continue;
+        for (const [chord, act] of Object.entries(osBucket)) {
+          if (canonicalAction(act) === canonical) {
+            delete osBucket[chord];
+          }
+        }
+      }
+    }
     if (newChord.trim()) {
-      bucket[newChord.trim()] = canonicalAction(actionId);
+      bucket[newChord.trim()] = canonical;
     }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
   }
@@ -840,10 +1181,22 @@ function createKeymapStore() {
     actionId: string,
   ): void {
     const next = cloneKeysConfig(state.keys);
+    const canonical = canonicalAction(actionId);
     const bucket = next[scope];
     for (const [chord, act] of Object.entries(bucket)) {
-      if (canonicalAction(act) === canonicalAction(actionId)) {
+      if (canonicalAction(act) === canonical) {
         bucket[chord] = UNBIND_VALUE;
+      }
+    }
+    if (next.platform) {
+      for (const osKey of ["macos", "windows", "linux"] as const) {
+        const osBucket = next.platform[osKey]?.[scope];
+        if (!osBucket) continue;
+        for (const [chord, act] of Object.entries(osBucket)) {
+          if (canonicalAction(act) === canonical) {
+            osBucket[chord] = UNBIND_VALUE;
+          }
+        }
       }
     }
     publish({ ...state, keys: next, revision: state.revision + 1 }, true);
@@ -869,6 +1222,9 @@ function createKeymapStore() {
   return {
     subscribe,
     getState: () => state,
+    setPersistenceHandler: (handler: KeymapPersistenceHandler | null) => {
+      persistenceHandler = handler;
+    },
     setLeaderKey: (leaderKey: string) => {
       const trimmed = leaderKey.trim();
       if (state.leaderKey === trimmed) return;
@@ -878,24 +1234,72 @@ function createKeymapStore() {
       );
     },
     applySnapshot: (snap: UserConfigSnapshot) => {
+      const hasErrors = Array.isArray(snap.errors) && snap.errors.length > 0;
+      if (hasErrors) {
+        publish(
+          {
+            ...state,
+            errors: snap.errors,
+            revision: snap.revision ?? state.revision + 1,
+            configDir: snap.config_dir ?? state.configDir,
+            fileExists: snap.file_exists ?? state.fileExists,
+          },
+          true,
+          { skipFilePersist: true },
+        );
+        return;
+      }
+      const snapPreset: KeymapPresetId =
+        snap.keys?.preset === "vim-triage"
+          ? "vim-triage"
+          : snap.keys?.preset === "git-keyboard"
+            ? "git-keyboard"
+            : snap.keys?.preset === "default"
+              ? "default"
+              : state.preset;
+      const leaderRaw = snap.ui?.leader_key ?? snap.keys?.leader_key ?? state.leaderKey;
       publish(
         {
           ...state,
-          keys: snap.keys ?? cloneDefaultKeys(state.preset),
-          leaderKey: (snap.ui?.leader_key ?? state.leaderKey).trim(),
+          preset: snapPreset,
+          keys: snap.keys ?? cloneDefaultKeys(snapPreset),
+          leaderKey: leaderRaw.trim(),
           errors: snap.errors ?? [],
           revision: snap.revision ?? state.revision + 1,
+          configDir: snap.config_dir ?? state.configDir,
+          fileExists: snap.file_exists ?? state.fileExists,
         },
         true,
+        { skipFilePersist: true },
       );
     },
-    applyKeys: (keys: UserKeysConfig) => {
-      publish({ ...state, keys: cloneKeysConfig(keys), revision: state.revision + 1 }, true);
+    applyKeys: (keys: UserKeysConfig, options?: { force?: boolean; migrated?: boolean }) => {
+      const nextPreset: KeymapPresetId =
+        keys.preset === "vim-triage"
+          ? "vim-triage"
+          : keys.preset === "git-keyboard"
+            ? "git-keyboard"
+            : keys.preset === "default"
+              ? "default"
+              : state.preset;
+      const nextLeader =
+        typeof keys.leader_key === "string" ? keys.leader_key.trim() : state.leaderKey;
+      publish(
+        {
+          ...state,
+          preset: nextPreset,
+          leaderKey: nextLeader,
+          keys: cloneKeysConfig(keys),
+          revision: state.revision + 1,
+        },
+        true,
+        options,
+      );
     },
     rebindAction,
     unbindAction,
     applyPreset,
-    resetToDefaults: () => {
+    resetToDefaults: (options?: { force?: boolean }) => {
       clearLeaderTimer();
       const defaults = cloneDefaultKeys("default");
       publish(
@@ -903,11 +1307,13 @@ function createKeymapStore() {
           ...state,
           preset: "default",
           keys: defaults,
+          leaderKey: defaults.leader_key ?? "Ctrl+Space",
           leaderActive: false,
           errors: [],
           revision: state.revision + 1,
         },
         true,
+        { force: options?.force ?? true },
       );
     },
     enterLeader,
@@ -924,42 +1330,46 @@ function createKeymapStore() {
       prefix: string,
       e: KeyEventLike,
       scope: KeyScope,
+      os?: HostOS,
     ): KeyMatchResult => {
       if (isEscapeHatchEvent(e)) return null;
       if (e.metaKey || e.ctrlKey || e.altKey || e.key.length !== 1) return null;
       const sequence = `${prefix}${e.key}`;
+      const platformId = resolvePlatformId(isMacOS(), os);
       if (scope === "terminal") {
-        const hit = lookupSequence(state.keys.terminal, sequence);
+        const hit = lookupSequence(effectiveScopeMap(state.keys, "terminal", platformId), sequence);
         if (hit) return hit;
       } else if (scope === "tasks") {
-        const hit = lookupSequence(state.keys.tasks, sequence);
+        const hit = lookupSequence(effectiveScopeMap(state.keys, "tasks", platformId), sequence);
         if (hit) return hit;
       } else if (scope === "diff") {
-        const hit = lookupSequence(state.keys.diff, sequence);
+        const hit = lookupSequence(effectiveScopeMap(state.keys, "diff", platformId), sequence);
         if (hit) return hit;
       } else if (scope.startsWith("view:")) {
-        const hit = lookupSequence(state.keys.views[scope.slice(5)], sequence);
+        const hit = lookupSequence(effectiveScopeMap(state.keys, scope, platformId), sequence);
         if (hit) return hit;
       }
-      return lookupSequence(state.keys.global, sequence);
+      return lookupSequence(effectiveScopeMap(state.keys, "global", platformId), sequence);
     },
-    hasSequencePrefix: (prefix: string, scope: KeyScope): boolean => {
-      if (scope === "terminal" && mapHasSequencePrefix(state.keys.terminal, prefix)) return true;
-      if (scope === "tasks" && mapHasSequencePrefix(state.keys.tasks, prefix)) return true;
-      if (scope === "diff" && mapHasSequencePrefix(state.keys.diff, prefix)) return true;
-      if (scope.startsWith("view:") && mapHasSequencePrefix(state.keys.views[scope.slice(5)], prefix)) {
+    hasSequencePrefix: (prefix: string, scope: KeyScope, os?: HostOS): boolean => {
+      const platformId = resolvePlatformId(isMacOS(), os);
+      if (scope === "terminal" && mapHasSequencePrefix(effectiveScopeMap(state.keys, "terminal", platformId), prefix)) return true;
+      if (scope === "tasks" && mapHasSequencePrefix(effectiveScopeMap(state.keys, "tasks", platformId), prefix)) return true;
+      if (scope === "diff" && mapHasSequencePrefix(effectiveScopeMap(state.keys, "diff", platformId), prefix)) return true;
+      if (scope.startsWith("view:") && mapHasSequencePrefix(effectiveScopeMap(state.keys, scope, platformId), prefix)) {
         return true;
       }
-      return mapHasSequencePrefix(state.keys.global, prefix);
+      return mapHasSequencePrefix(effectiveScopeMap(state.keys, "global", platformId), prefix);
     },
     resolveLeaderStroke,
-    isTerminalPassthrough: (e: KeyEventLike, mac = isMacOS()): boolean => {
+    isTerminalPassthrough: (e: KeyEventLike, mac = isMacOS(), os?: HostOS): boolean => {
       if (isEscapeHatchEvent(e)) return false;
-      const hit = lookupMap(state.keys.terminal, eventToChord(e), mac);
+      const platformId = resolvePlatformId(mac, os);
+      const hit = lookupMap(effectiveScopeMap(state.keys, "terminal", platformId), eventToChord(e), mac);
       return hit?.kind === "terminal";
     },
     chordTokensForAction,
-    conflicts: (mac = isMacOS()) => detectKeybindingConflicts(state.keys, mac),
+    conflicts: (mac = isMacOS(), os?: HostOS) => detectKeybindingConflicts(state.keys, mac, os),
   };
 }
 

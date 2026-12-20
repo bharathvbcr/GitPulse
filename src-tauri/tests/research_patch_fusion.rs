@@ -8,7 +8,11 @@ use std::collections::BTreeMap;
 use std::path::Path;
 use std::process::Command;
 use std::time::Duration;
-use waylode_lib::engine::best_of_n::{CandidateMetrics, CiVerdictSummary, DiffMetrics};
+use waylode_lib::ci_local::{CiLocalReport, CiStepResult, CiTestScope};
+use waylode_lib::engine::best_of_n::{
+    BestOfNCandidateSpec, BestOfNCoordinator, CandidateMetrics, CiVerdictSummary, DiffMetrics,
+    FusionMaterializationPath,
+};
 use waylode_lib::engine::research_patch_fusion::{
     apply_atoms_to_content, extract_test_atoms, fuse_candidates,
     materialize_fused_atoms_quarantined, merge_candidates_quarantined, parse_unified_diff,
@@ -409,5 +413,240 @@ fn quarantined_materialization_and_cross_verify_and_distinguish() {
             g.path().to_path_buf()
         };
         assert!(!scratch_path.exists());
+    });
+}
+
+fn ci_report_stub(passed: usize, failed: usize) -> CiLocalReport {
+    CiLocalReport {
+        steps: vec![CiStepResult {
+            name: "test".into(),
+            command: "cargo test".into(),
+            status: if failed == 0 { "passed" } else { "failed" }.into(),
+            detail: String::new(),
+            duration_ms: 50,
+        }],
+        passed,
+        failed,
+        skipped: 0,
+        total_duration_ms: 50,
+        recorded_commit: String::new(),
+        not_recorded_reason: String::new(),
+        signal_error: String::new(),
+        test_scope: CiTestScope::default(),
+    }
+}
+
+#[test]
+fn race_fusion_hook_refuses_without_runtime_flag_and_fast_paths_clean_commits() {
+    let dir = init_temp_repo();
+    let repo = dir.path();
+    common::trust_repo(repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/a.txt"), "alpha\n").unwrap();
+    std::fs::write(repo.join("src/b.txt"), "beta\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+    );
+
+    let coordinator = BestOfNCoordinator::new();
+    let race = coordinator
+        .create_race(
+            &repo_str,
+            "Study 007b fast path",
+            "Fix alpha and beta independently",
+            &[
+                BestOfNCandidateSpec {
+                    label: "Claude".into(),
+                    provider: "claude".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "Codex".into(),
+                    provider: "codex".into(),
+                    model: None,
+                },
+            ],
+            None,
+        )
+        .expect("create race");
+
+    // Candidate 1 modifies src/a.txt; Candidate 2 modifies src/b.txt (non-conflicting).
+    let wt1 = Path::new(&race.candidates[0].worktree_path);
+    std::fs::write(wt1.join("src/a.txt"), "alpha-fixed\n").unwrap();
+    git(wt1, &["add", "."]);
+    git(
+        wt1,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "fix a"],
+    );
+
+    let wt2 = Path::new(&race.candidates[1].worktree_path);
+    std::fs::write(wt2.join("src/b.txt"), "beta-fixed\n").unwrap();
+    git(wt2, &["add", "."]);
+    git(
+        wt2,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "fix b"],
+    );
+
+    let head_before = git(repo, &["rev-parse", "HEAD"]);
+    let status_before = git(repo, &["status", "--porcelain"]);
+    let refs_before = git(repo, &["show-ref"]);
+
+    // 1. Without WAYLODE_RESEARCH_PATCH_FUSION=1, evaluation must be refused.
+    {
+        let serial = common::env::env_serial();
+        let _unset = common::env::bind_env(&serial).remove(ENV_FLAG);
+        let refused =
+            coordinator.evaluate_race_fusion(&race.id, &FusionConfig::default(), None, None);
+        assert!(
+            refused.is_err(),
+            "fusion must refuse when runtime flag is unset"
+        );
+    }
+
+    // 2. With WAYLODE_RESEARCH_PATCH_FUSION=1, non-conflicting candidates must take
+    //    the ObjectQuarantine::open_stream fast path without atom-level index synthesis.
+    with_env_enabled(|| {
+        let trust = TrustPolicy {
+            explicitly_trusted: true,
+            allow_test_execution: true,
+        };
+        let mut verifier_calls = 0usize;
+        let mut verifier = |worktree: &Path, _label: &str| -> Result<(), String> {
+            verifier_calls += 1;
+            let a = std::fs::read_to_string(worktree.join("src/a.txt")).unwrap_or_default();
+            let b = std::fs::read_to_string(worktree.join("src/b.txt")).unwrap_or_default();
+            if a.contains("alpha-fixed") && b.contains("beta-fixed") {
+                Ok(())
+            } else {
+                Err("missing one fix".to_string())
+            }
+        };
+
+        let eval = coordinator
+            .evaluate_race_fusion(
+                &race.id,
+                &FusionConfig::default(),
+                Some(trust),
+                Some(&mut verifier),
+            )
+            .expect("fast-path fusion evaluation");
+
+        assert_eq!(
+            eval.materialization_path,
+            FusionMaterializationPath::MergeTreeStreamFastPath
+        );
+        assert!(
+            eval.ecf_plan.is_none(),
+            "fast path must not invoke ECF atom synthesis"
+        );
+        assert!(eval.merge_tree_conflict_paths.is_empty());
+        assert_eq!(eval.merge_tree_steps, 1);
+        assert!(eval.fused_tree_oid.is_some());
+        assert!(eval.fused_differs_from_top_single);
+        // Fused tree differs from top single candidate -> triggers cross-verification.
+        assert!(eval.cross_verification_triggered);
+        assert!(verifier_calls > 0);
+        assert_eq!(
+            eval.cross_verification
+                .as_ref()
+                .and_then(|m| m.top_ranked_solution_id.as_deref()),
+            Some("fused")
+        );
+    });
+
+    // Main repository HEAD, refs, and working tree must remain untouched.
+    assert_eq!(git(repo, &["rev-parse", "HEAD"]), head_before);
+    assert_eq!(git(repo, &["status", "--porcelain"]), status_before);
+    assert_eq!(git(repo, &["show-ref"]), refs_before);
+}
+
+#[test]
+fn race_fusion_falls_back_to_ecf_on_conflict_and_gates_cross_verification() {
+    let dir = init_temp_repo();
+    let repo = dir.path();
+    common::trust_repo(repo);
+    let repo_str = repo.to_string_lossy().into_owned();
+    std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
+    git(repo, &["add", "."]);
+    git(
+        repo,
+        &["-c", "commit.gpgsign=false", "commit", "-m", "base"],
+    );
+
+    let coordinator = BestOfNCoordinator::new();
+    let race = coordinator
+        .create_race(
+            &repo_str,
+            "Study 007b ECF fallback",
+            "Fix v()",
+            &[
+                BestOfNCandidateSpec {
+                    label: "Passing".into(),
+                    provider: "claude".into(),
+                    model: None,
+                },
+                BestOfNCandidateSpec {
+                    label: "Failing".into(),
+                    provider: "codex".into(),
+                    model: None,
+                },
+            ],
+            None,
+        )
+        .expect("create race");
+
+    // Both candidates edit the exact same line -> merge-tree conflict.
+    let wt1 = Path::new(&race.candidates[0].worktree_path);
+    std::fs::write(wt1.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+    git(wt1, &["add", "."]);
+    git(wt1, &["-c", "commit.gpgsign=false", "commit", "-m", "good"]);
+
+    let wt2 = Path::new(&race.candidates[1].worktree_path);
+    std::fs::write(wt2.join("lib.rs"), "pub fn v() -> i32 { 999 }\n").unwrap();
+    git(wt2, &["add", "."]);
+    git(wt2, &["-c", "commit.gpgsign=false", "commit", "-m", "bad"]);
+
+    // Only cand-1 passes base CI; cand-2 fails base CI.
+    coordinator
+        .record_candidate_verification(&race.id, "cand-1", &ci_report_stub(3, 0), None)
+        .unwrap();
+    coordinator
+        .record_candidate_verification(&race.id, "cand-2", &ci_report_stub(1, 2), None)
+        .unwrap();
+
+    with_env_enabled(|| {
+        let trust = TrustPolicy {
+            explicitly_trusted: true,
+            allow_test_execution: true,
+        };
+        let mut verifier_calls = 0usize;
+        let mut verifier = |_worktree: &Path, _label: &str| -> Result<(), String> {
+            verifier_calls += 1;
+            Ok(())
+        };
+
+        let eval = coordinator
+            .evaluate_race_fusion(
+                &race.id,
+                &FusionConfig::default(),
+                Some(trust),
+                Some(&mut verifier),
+            )
+            .expect("ECF fallback evaluation");
+
+        assert_eq!(
+            eval.materialization_path,
+            FusionMaterializationPath::AtomIndexFallback
+        );
+        assert!(!eval.merge_tree_conflict_paths.is_empty());
+        assert!(eval.ecf_plan.is_some());
+        // ECF pruned cand-2's failing hunk, so fused tree == cand-1's tree and only 1 candidate
+        // passed base CI -> Requirement 8 skips cross-candidate verification!
+        assert!(!eval.fused_differs_from_top_single);
+        assert!(!eval.cross_verification_triggered);
+        assert_eq!(verifier_calls, 0);
     });
 }
