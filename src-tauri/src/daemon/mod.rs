@@ -7,6 +7,7 @@
 
 pub mod handlers;
 pub mod protocol;
+pub mod ptyd_handoff;
 
 #[cfg(test)]
 mod tests;

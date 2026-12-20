@@ -22,6 +22,7 @@ use std::path::{Path, PathBuf};
 /// Fixed trusted OS sandbox binary paths (never resolved from mutable `PATH`).
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
+pub const LINUX_PASTA: &str = "/usr/bin/pasta";
 pub const LINUX_SLIRP4NETNS: &str = "/usr/bin/slirp4netns";
 
 /// Whether this spec requires Linux `slirp4netns` network namespace isolation
@@ -30,6 +31,64 @@ pub fn requires_slirp4netns(spec: &IsolationSpawnSpec) -> bool {
     spec.owner == SandboxOwner::WaylodeBwrap
         && spec.egress.mode == EgressMode::Allowlist
         && spec.egress_proxy_bridge_socket.is_none()
+}
+
+/// Probe result for Linux OS containment backends (`bwrap`, `pasta`, and native
+/// Landlock + seccomp-bpf).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LinuxContainmentProbe {
+    pub bwrap_path: Option<PathBuf>,
+    pub bwrap_usable: bool,
+    pub bwrap_reason: Option<String>,
+    pub pasta_path: Option<PathBuf>,
+    pub pasta_usable: bool,
+    pub pasta_reason: Option<String>,
+    pub landlock_abi: Option<u32>,
+    pub helper_path: Option<PathBuf>,
+}
+
+/// Probes the current Linux host for trusted `bwrap` / `pasta` binaries (with
+/// live user-namespace validation) and kernel Landlock ABI support.
+pub fn probe_linux_containment() -> LinuxContainmentProbe {
+    use crate::isolation::landlock;
+
+    let bwrap_path = landlock::find_trusted_linux_binary("bwrap");
+    let (bwrap_usable, bwrap_reason) = match &bwrap_path {
+        Some(path) => match landlock::probe_bwrap_live(path) {
+            Ok(()) => (true, None),
+            Err(reason) => (false, Some(reason)),
+        },
+        None => (
+            false,
+            Some("bwrap not found in trusted non-writable directories".to_owned()),
+        ),
+    };
+
+    let pasta_path = landlock::find_trusted_linux_binary("pasta");
+    let (pasta_usable, pasta_reason) = match &pasta_path {
+        Some(path) => match landlock::probe_pasta_live(path) {
+            Ok(()) => (true, None),
+            Err(reason) => (false, Some(reason)),
+        },
+        None => (
+            false,
+            Some("pasta not found in trusted non-writable directories".to_owned()),
+        ),
+    };
+
+    let landlock_abi = landlock::probe_landlock_abi();
+    let helper_path = landlock::resolve_landlock_helper_path().ok();
+
+    LinuxContainmentProbe {
+        bwrap_path,
+        bwrap_usable,
+        bwrap_reason,
+        pasta_path,
+        pasta_usable,
+        pasta_reason,
+        landlock_abi,
+        helper_path,
+    }
 }
 
 /// Environment variables that MUST be stripped in OS sandboxes: the ones that
@@ -444,6 +503,7 @@ pub fn build_linux_bwrap_args(
         spec,
         None,
         None,
+        true,
         resolve_egress_bridge_binary,
     )
 }
@@ -463,6 +523,7 @@ pub fn build_linux_bwrap_args_with_fds(
         spec,
         info_fd,
         block_fd,
+        true,
         resolve_egress_bridge_binary,
     )
 }
@@ -476,7 +537,34 @@ pub(crate) fn build_linux_bwrap_args_with_bridge<F>(
 where
     F: FnOnce() -> Result<PathBuf, String>,
 {
-    build_linux_bwrap_args_with_fds_and_bridge(program, args, spec, None, None, resolve_bridge)
+    build_linux_bwrap_args_with_fds_and_bridge(
+        program,
+        args,
+        spec,
+        None,
+        None,
+        true,
+        resolve_bridge,
+    )
+}
+
+fn build_linux_bwrap_args_inner(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
+    unshare_net_for_allowlist: bool,
+) -> Result<Vec<String>, String> {
+    build_linux_bwrap_args_with_fds_and_bridge(
+        program,
+        args,
+        spec,
+        info_fd,
+        block_fd,
+        unshare_net_for_allowlist,
+        resolve_egress_bridge_binary,
+    )
 }
 
 fn build_linux_bwrap_args_with_fds_and_bridge<F>(
@@ -485,6 +573,7 @@ fn build_linux_bwrap_args_with_fds_and_bridge<F>(
     spec: &IsolationSpawnSpec,
     info_fd: Option<i32>,
     block_fd: Option<i32>,
+    unshare_net_for_allowlist: bool,
     resolve_bridge: F,
 ) -> Result<Vec<String>, String>
 where
@@ -600,24 +689,26 @@ where
                         "Fail-closed: an Allowlist sandbox needs an egress proxy bridge socket or egress proxy address with a port"
                             .to_owned()
                     })?;
-                // Unshare user + network namespaces so slirp4netns can attach from the
-                // host via `/proc/<child_pid>/ns/{user,net}` while dropping all capabilities
-                // inside the sandboxed process.
-                bwrap.extend([
-                    "--unshare-user".to_owned(),
-                    "--uid".to_owned(),
-                    "0".to_owned(),
-                    "--gid".to_owned(),
-                    "0".to_owned(),
-                    "--cap-drop".to_owned(),
-                    "ALL".to_owned(),
-                    "--unshare-net".to_owned(),
-                ]);
-                if let Some(fd) = info_fd {
-                    bwrap.extend(["--info-fd".to_owned(), fd.to_string()]);
-                }
-                if let Some(fd) = block_fd {
-                    bwrap.extend(["--block-fd".to_owned(), fd.to_string()]);
+                if unshare_net_for_allowlist {
+                    // Unshare user + network namespaces so slirp4netns can attach from the
+                    // host via `/proc/<child_pid>/ns/{user,net}` while dropping all capabilities
+                    // inside the sandboxed process.
+                    bwrap.extend([
+                        "--unshare-user".to_owned(),
+                        "--uid".to_owned(),
+                        "0".to_owned(),
+                        "--gid".to_owned(),
+                        "0".to_owned(),
+                        "--cap-drop".to_owned(),
+                        "ALL".to_owned(),
+                        "--unshare-net".to_owned(),
+                    ]);
+                    if let Some(fd) = info_fd {
+                        bwrap.extend(["--info-fd".to_owned(), fd.to_string()]);
+                    }
+                    if let Some(fd) = block_fd {
+                        bwrap.extend(["--block-fd".to_owned(), fd.to_string()]);
+                    }
                 }
                 bwrap.push("--".to_owned());
                 bwrap.push(program.to_owned());
@@ -632,6 +723,197 @@ where
     }
 
     Ok(bwrap)
+}
+
+/// Builds `waylode-hook sandbox-exec --policy-json <json> -- <program> <args...>`
+/// argv for native Linux Landlock + seccomp-bpf containment.
+///
+/// Fails closed if `EgressMode::Allowlist` is requested (Landlock alone cannot
+/// confine TCP egress to a localhost proxy port) or if any `deny_read` secret
+/// path overlaps an allowed Landlock root (Requirement 6).
+pub fn build_linux_landlock_args(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+) -> Result<Vec<String>, String> {
+    if spec.egress.mode == EgressMode::Allowlist {
+        return Err(
+            "Fail-closed: Linux Landlock cannot isolate TCP egress to the localhost allowlist proxy; install pasta + bwrap with working user namespaces or use a Tier 2 OCI container runtime"
+                .to_owned(),
+        );
+    }
+
+    let mut rw_paths = Vec::new();
+    if let Some(repo) = &spec.repo_root {
+        let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
+        rw_paths.push(canonicalize_for_sandbox(&toplevel));
+        let repo_canon = canonicalize_for_sandbox(Path::new(repo));
+        if !rw_paths.contains(&repo_canon) {
+            rw_paths.push(repo_canon);
+        }
+    }
+    for extra in &spec.allow_write {
+        rw_paths.push(canonicalize_for_sandbox(Path::new(extra)));
+    }
+    let tmp = PathBuf::from("/tmp");
+    if tmp.exists() {
+        rw_paths.push(tmp);
+    }
+
+    let denied_read: Vec<PathBuf> = spec.deny_read.iter().map(PathBuf::from).collect();
+    let policy = crate::isolation::landlock::build_landlock_policy_for_paths(
+        &rw_paths,
+        &[],
+        &denied_read,
+        spec.egress.mode == EgressMode::DenyAll,
+    )?;
+    let policy_json = serde_json::to_string(&policy)
+        .map_err(|e| format!("Fail-closed: serialize Landlock policy: {e}"))?;
+
+    let mut argv = Vec::with_capacity(5 + args.len());
+    argv.push(crate::isolation::landlock::SANDBOX_EXEC_SUBCOMMAND.to_owned());
+    argv.push("--policy-json".to_owned());
+    argv.push(policy_json);
+    argv.push("--".to_owned());
+    argv.push(program.to_owned());
+    argv.extend(args.iter().cloned());
+    Ok(argv)
+}
+
+/// Deterministic Linux containment wrapper parameterized by a [`LinuxContainmentProbe`].
+///
+/// - Under `EgressMode::Allowlist`: requires live `pasta` + `bwrap` (never falls
+///   back to Landlock alone, since Landlock cannot confine TCP egress to the
+///   localhost proxy port).
+/// - Under `EgressMode::Open` or `EgressMode::DenyAll`: prefers live `bwrap`,
+///   and falls back to native Landlock + seccomp-bpf when user namespaces are
+///   unavailable (e.g., Ubuntu 24.04 AppArmor `apparmor_restrict_unprivileged_userns=1`)
+///   and the kernel supports Landlock ABI >= 1.
+#[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+pub fn wrap_linux_command_with_probe(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    probe: &LinuxContainmentProbe,
+) -> Result<OsSandboxCommand, String> {
+    if spec.owner.is_provider_owned() {
+        return Err(format!(
+            "Refusing OS sandbox wrap: provider '{}' owns containment ({}); never nest Seatbelt/bwrap.",
+            spec.provider.as_deref().unwrap_or("unknown"),
+            spec.owner.as_str()
+        ));
+    }
+    if spec.owner != SandboxOwner::WaylodeBwrap {
+        return Err(format!(
+            "Invalid sandbox owner '{}' on Linux",
+            spec.owner.as_str()
+        ));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    let env = build_os_sandbox_env(spec);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let env = Vec::new();
+
+    if spec.egress.mode == EgressMode::Allowlist {
+        if spec.egress_proxy_bridge_socket.is_some() {
+            let bwrap_path = probe
+                .bwrap_path
+                .as_ref()
+                .filter(|_| probe.bwrap_usable)
+                .ok_or_else(|| {
+                    format!(
+                        "Fail-closed: Linux Allowlist egress bridge requires working bwrap; bwrap unavailable ({})",
+                        probe.bwrap_reason.as_deref().unwrap_or("missing or userns blocked")
+                    )
+                })?;
+            let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
+            return Ok(OsSandboxCommand {
+                program: bwrap_path.to_string_lossy().into_owned(),
+                args: wrapped_args,
+                owner: SandboxOwner::WaylodeBwrap,
+                profile_summary: "bwrap+egress-bridge".to_owned(),
+                env,
+                env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+            });
+        }
+        let port = spec
+            .egress_proxy_addr
+            .as_deref()
+            .and_then(crate::isolation::policy::proxy_port)
+            .ok_or_else(|| {
+                "Fail-closed: Linux Allowlist sandbox requires an egress proxy address with a port"
+                    .to_owned()
+            })?;
+        let bwrap_path = probe
+            .bwrap_path
+            .as_ref()
+            .filter(|_| probe.bwrap_usable)
+            .ok_or_else(|| {
+                format!(
+                    "Fail-closed: Linux Allowlist egress requires working bwrap + pasta (or a Tier 2 OCI container runtime); bwrap unavailable ({})",
+                    probe.bwrap_reason.as_deref().unwrap_or("missing or userns blocked")
+                )
+            })?;
+        let pasta_path = probe
+            .pasta_path
+            .as_ref()
+            .filter(|_| probe.pasta_usable)
+            .ok_or_else(|| {
+                format!(
+                    "Fail-closed: Linux Allowlist egress requires working pasta + bwrap (or a Tier 2 OCI container runtime); pasta unavailable ({})",
+                    probe.pasta_reason.as_deref().unwrap_or("missing or userns blocked")
+                )
+            })?;
+        let bwrap_args = build_linux_bwrap_args_inner(program, args, spec, None, None, false)?;
+        let mut pasta_args = crate::isolation::landlock::build_pasta_args(port);
+        pasta_args.push("--".to_owned());
+        pasta_args.push(bwrap_path.to_string_lossy().into_owned());
+        pasta_args.extend(bwrap_args);
+        return Ok(OsSandboxCommand {
+            program: pasta_path.to_string_lossy().into_owned(),
+            args: pasta_args,
+            owner: SandboxOwner::WaylodeBwrap,
+            profile_summary: format!("pasta+bwrap(port={port})"),
+            env,
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+        });
+    }
+
+    if probe.bwrap_usable {
+        if let Some(bwrap_path) = &probe.bwrap_path {
+            let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
+            return Ok(OsSandboxCommand {
+                program: bwrap_path.to_string_lossy().into_owned(),
+                args: wrapped_args,
+                owner: SandboxOwner::WaylodeBwrap,
+                profile_summary: "bwrap".to_owned(),
+                env,
+                env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+            });
+        }
+    }
+
+    if let Some(abi) = probe.landlock_abi.filter(|v| *v >= 1) {
+        let helper_path = probe.helper_path.as_ref().ok_or_else(|| {
+            "Fail-closed: Linux Landlock helper binary (`waylode-hook`) could not be resolved"
+                .to_owned()
+        })?;
+        let wrapped_args = build_linux_landlock_args(program, args, spec)?;
+        return Ok(OsSandboxCommand {
+            program: helper_path.to_string_lossy().into_owned(),
+            args: wrapped_args,
+            owner: SandboxOwner::WaylodeBwrap,
+            profile_summary: format!("landlock(abi=v{abi})+seccomp"),
+            env,
+            env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
+        });
+    }
+
+    Err(format!(
+        "Fail-closed: Linux containment unavailable (bwrap: {}; Landlock ABI unavailable)",
+        probe.bwrap_reason.as_deref().unwrap_or("missing")
+    ))
 }
 
 /// Wraps `program` + `args` in Waylode's OS sandbox if and only if `spec.owner` is
@@ -656,14 +938,45 @@ pub fn wrap_command_with_fds(
     info_fd: Option<i32>,
     block_fd: Option<i32>,
 ) -> Result<OsSandboxCommand, String> {
-    wrap_command_with_binary_check_and_fds(
-        program,
-        args,
-        spec,
-        |bin| Path::new(bin).is_file(),
-        info_fd,
-        block_fd,
-    )
+    #[cfg(target_os = "linux")]
+    {
+        if info_fd.is_some() || block_fd.is_some() {
+            return wrap_command_with_binary_check_and_fds(
+                program,
+                args,
+                spec,
+                |bin| Path::new(bin).is_file(),
+                info_fd,
+                block_fd,
+            );
+        }
+        if spec.owner.is_provider_owned() {
+            return Err(format!(
+                "Refusing OS sandbox wrap: provider '{}' owns containment ({}); never nest Seatbelt/bwrap.",
+                spec.provider.as_deref().unwrap_or("unknown"),
+                spec.owner.as_str()
+            ));
+        }
+        if !spec.owner.is_waylode_os_sandbox() {
+            return Err(format!(
+                "OS sandbox wrapper called with non-OS owner '{}'",
+                spec.owner.as_str()
+            ));
+        }
+        let probe = probe_linux_containment();
+        wrap_linux_command_with_probe(program, args, spec, &probe)
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        wrap_command_with_binary_check_and_fds(
+            program,
+            args,
+            spec,
+            |bin| Path::new(bin).is_file(),
+            info_fd,
+            block_fd,
+        )
+    }
 }
 
 #[cfg(test)]
@@ -2166,6 +2479,117 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
                 .any(|e| e.decision == EgressDecision::Allowed && e.target_host == "127.0.0.1"),
             "expected Allowed 127.0.0.1 entry in EgressAuditLog, got: {entries:?}"
         );
+    }
+
+    #[test]
+    fn linux_falls_back_to_landlock_when_apparmor_blocks_bwrap_userns() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh = tmp.path().join("ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh);
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::DenyAll;
+
+        let probe = LinuxContainmentProbe {
+            bwrap_path: Some(PathBuf::from("/usr/bin/bwrap")),
+            bwrap_usable: false,
+            bwrap_reason: Some("AppArmor blocked unprivileged userns (EPERM)".into()),
+            pasta_path: None,
+            pasta_usable: false,
+            pasta_reason: Some("missing".into()),
+            landlock_abi: Some(3),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+        };
+
+        let wrapped = wrap_linux_command_with_probe("/bin/echo", &["hi".into()], &spec, &probe)
+            .expect("Landlock fallback must succeed for DenyAll when userns is blocked");
+        assert_eq!(wrapped.program, "/usr/local/bin/waylode-hook");
+        assert_eq!(wrapped.args[0], "sandbox-exec");
+        assert_eq!(wrapped.args[1], "--policy-json");
+        assert!(wrapped.profile_summary.contains("landlock(abi=v3)+seccomp"));
+        let policy: crate::isolation::landlock::LandlockSeccompPolicy =
+            serde_json::from_str(&wrapped.args[2]).unwrap();
+        assert!(policy.deny_all_sockets);
+    }
+
+    #[test]
+    fn linux_allowlist_requires_pasta_and_bwrap_and_never_falls_back_to_landlock() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        let ssh = tmp.path().join("ssh");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::create_dir_all(&ssh).unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &ssh);
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some("127.0.0.1:49123".into());
+
+        // Landlock ABI v4 present, but pasta missing -> must fail closed.
+        let landlock_only = LinuxContainmentProbe {
+            bwrap_path: Some(PathBuf::from("/usr/bin/bwrap")),
+            bwrap_usable: true,
+            bwrap_reason: None,
+            pasta_path: None,
+            pasta_usable: false,
+            pasta_reason: Some("pasta not installed".into()),
+            landlock_abi: Some(4),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+        };
+        let err = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &landlock_only).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+        assert!(err.contains("pasta"), "{err}");
+
+        // Both pasta and bwrap usable -> wraps with pasta + bwrap forwarding only proxy port.
+        let full_probe = LinuxContainmentProbe {
+            bwrap_path: Some(PathBuf::from("/run/current-system/sw/bin/bwrap")),
+            bwrap_usable: true,
+            bwrap_reason: None,
+            pasta_path: Some(PathBuf::from("/run/current-system/sw/bin/pasta")),
+            pasta_usable: true,
+            pasta_reason: None,
+            landlock_abi: Some(4),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+        };
+        let wrapped = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &full_probe).unwrap();
+        assert_eq!(wrapped.program, "/run/current-system/sw/bin/pasta");
+        assert!(wrapped.args.contains(&"-T".to_owned()));
+        assert!(wrapped.args.contains(&"49123".to_owned()));
+        assert!(wrapped
+            .args
+            .contains(&"/run/current-system/sw/bin/bwrap".to_owned()));
+        assert!(!wrapped.args.contains(&"--unshare-net".to_owned()));
+    }
+
+    #[test]
+    fn linux_landlock_fails_closed_when_secret_env_file_inside_worktree() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let env_file = repo.join(".env");
+        std::fs::write(&env_file, "SECRET=1").unwrap();
+
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &env_file);
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::DenyAll;
+
+        let probe = LinuxContainmentProbe {
+            bwrap_path: None,
+            bwrap_usable: false,
+            bwrap_reason: Some("missing".into()),
+            pasta_path: None,
+            pasta_usable: false,
+            pasta_reason: Some("missing".into()),
+            landlock_abi: Some(3),
+            helper_path: Some(PathBuf::from("/usr/local/bin/waylode-hook")),
+        };
+
+        let err = wrap_linux_command_with_probe("/bin/sh", &[], &spec, &probe).unwrap_err();
+        assert!(err.contains("Fail-closed"), "{err}");
+        assert!(err.contains(".env"), "{err}");
     }
 
     #[test]

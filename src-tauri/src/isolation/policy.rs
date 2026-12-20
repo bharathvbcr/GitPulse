@@ -356,8 +356,10 @@ pub struct IsolationPolicy {
 pub struct EffectiveIsolation {
     pub owner: SandboxOwner,
     pub posture: IsolationPosture,
+    #[serde(default)]
     pub runtime: ContainerRuntimeKind,
     pub egress_mode: EgressMode,
+    #[serde(default)]
     pub limits: ResourceLimits,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
