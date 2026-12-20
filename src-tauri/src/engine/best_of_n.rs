@@ -12,16 +12,24 @@
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
-use crate::engine::git_writer::validate_ref_name;
+use crate::engine::git_writer::{
+    record_commit_session_note, validate_ref_name, CommitSessionContext, GitWriter,
+};
+#[cfg(any(feature = "gui", test))]
+use crate::engine::land_queue::harness_policy_gate;
+use crate::engine::land_queue::{global_land_queue, LandError, LandRequest};
 use crate::engine::worktree::{
-    add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
+    add_worktree_extended, remove_worktree, remove_worktree_argv, user_changed_paths,
+    MergeTeardownResult,
 };
 use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
+#[cfg(any(feature = "gui", feature = "research-patch-fusion"))]
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "research-patch-fusion")]
@@ -35,8 +43,6 @@ use crate::engine::research_patch_fusion::{
     CrossCandidateVerifier, DualExecutionMatrix, FusionConfig, FusionOutcome, FusionPlan,
     TrustPolicy,
 };
-#[cfg(feature = "research-patch-fusion")]
-use std::time::Instant;
 
 /// Minimum candidate lanes required for a Best-of-N race.
 pub const MIN_RACE_CANDIDATES: usize = 2;
@@ -344,6 +350,7 @@ pub struct BestOfNCandidateResult {
 pub struct BestOfNRaceView {
     pub id: String,
     pub repo_path: String,
+    pub base_oid: String,
     pub title: String,
     pub prompt: String,
     pub status: String,
@@ -357,6 +364,7 @@ impl BestOfNRace {
         BestOfNRaceView {
             id: self.id.clone(),
             repo_path: self.repo_path.clone(),
+            base_oid: self.base_oid.clone(),
             title: self.title.clone(),
             prompt: self.prompt.clone(),
             status: self.status.as_str().to_string(),
@@ -386,12 +394,82 @@ impl BestOfNRace {
     }
 }
 
+/// Request handed to a [`CandidateLauncher`] to start one candidate agent
+/// session inside its isolated worktree.
+#[derive(Debug, Clone)]
+pub struct CandidateLaunchRequest {
+    pub race_id: String,
+    pub candidate_id: String,
+    pub repo_path: String,
+    pub worktree_path: String,
+    pub provider: String,
+    pub model: Option<String>,
+    pub prompt: String,
+}
+
+/// Outcome reported when a launched candidate agent finishes execution.
+#[derive(Debug, Clone)]
+pub struct CandidateRunOutcome {
+    pub duration_ms: u64,
+    pub cost_usd: f64,
+    pub error: Option<String>,
+}
+
+/// Handle to a live candidate agent session so cancellation or promotion can
+/// terminate it cleanly.
+pub struct ActiveCandidateHandle {
+    pub session_id: Option<String>,
+    stop: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ActiveCandidateHandle {
+    pub fn new(session_id: Option<String>, stop: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            session_id,
+            stop: Some(Box::new(stop)),
+        }
+    }
+
+    pub fn terminate(mut self) {
+        if let Some(stop) = self.stop.take() {
+            stop();
+        }
+    }
+}
+
+/// Abstraction over Waylode's terminal/agent launcher path so production GUI
+/// builds spawn real PTY agent sessions while tests inject deterministic local
+/// mock launchers without live LLM API keys.
+pub trait CandidateLauncher: Send + Sync {
+    fn launch(
+        &self,
+        req: CandidateLaunchRequest,
+        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+    ) -> Result<ActiveCandidateHandle, CommandError>;
+}
+
+#[derive(Clone)]
+enum CoordinatorRef {
+    Arc(Arc<BestOfNCoordinator>),
+    Static(&'static BestOfNCoordinator),
+}
+
+impl CoordinatorRef {
+    fn as_ref(&self) -> &BestOfNCoordinator {
+        match self {
+            Self::Arc(arc) => arc.as_ref(),
+            Self::Static(coord) => coord,
+        }
+    }
+}
+
 /// Coordinates Best-of-N candidate worktree races with durable per-repository
 /// JSON persistence under `<git-common-dir>/gitpulse/races/<race_id>.json`.
 #[derive(Default)]
 pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
     hydrated_repos: Mutex<HashSet<PathBuf>>,
+    active_sessions: Mutex<BTreeMap<(String, String), ActiveCandidateHandle>>,
 }
 
 /// Summary of repository hydration and `.gitpulse/races/` worktree reconciliation.
@@ -797,6 +875,147 @@ impl BestOfNCoordinator {
         Ok(race)
     }
 
+    /// Provisions `N` candidate worktrees and launches one agent session per
+    /// candidate via `launcher`. Launched candidates transition to
+    /// [`CandidateStatus::Running`]; failed launches are marked
+    /// [`CandidateStatus::Failed`] with their error recorded; completion
+    /// callbacks invoke [`Self::record_candidate_run`] automatically.
+    pub fn start_race_with_launcher(
+        self: &Arc<Self>,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+        launcher: &dyn CandidateLauncher,
+    ) -> Result<BestOfNRace, CommandError> {
+        start_race_with_launcher_inner(
+            CoordinatorRef::Arc(Arc::clone(self)),
+            repo_path,
+            title,
+            prompt,
+            specs,
+            worktree_parent_dir,
+            launcher,
+        )
+    }
+
+    /// `'static` companion to [`Self::start_race_with_launcher`] for the
+    /// process-wide shared coordinator used by Tauri IPC commands.
+    pub fn start_race_with_launcher_static(
+        &'static self,
+        repo_path: &str,
+        title: &str,
+        prompt: &str,
+        specs: &[BestOfNCandidateSpec],
+        worktree_parent_dir: Option<&Path>,
+        launcher: &dyn CandidateLauncher,
+    ) -> Result<BestOfNRace, CommandError> {
+        start_race_with_launcher_inner(
+            CoordinatorRef::Static(self),
+            repo_path,
+            title,
+            prompt,
+            specs,
+            worktree_parent_dir,
+            launcher,
+        )
+    }
+
+    fn clear_active_session(&self, race_id: &str, candidate_id: &str) {
+        self.active_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&(race_id.to_string(), candidate_id.to_string()));
+    }
+
+    fn terminate_race_sessions(&self, race_id: &str) {
+        let handles: Vec<ActiveCandidateHandle> = {
+            let mut guard = self
+                .active_sessions
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let keys: Vec<(String, String)> = guard
+                .keys()
+                .filter(|(r, _)| r == race_id)
+                .cloned()
+                .collect();
+            keys.into_iter()
+                .filter_map(|key| guard.remove(&key))
+                .collect()
+        };
+        for handle in handles {
+            handle.terminate();
+        }
+    }
+
+    /// Hydrates `repo_path` if needed and verifies that `race_id` belongs to
+    /// `repo_path`, preventing cross-repository reads or mutations.
+    fn hydrate_and_verify_ownership(
+        &self,
+        repo_path: &str,
+        race_id: &str,
+    ) -> Result<(PathBuf, BestOfNRace), CommandError> {
+        let expected_repo = validate_repo(repo_path)?;
+        self.hydrate_repo_if_needed(repo_path);
+        let race = self.get_race(race_id)?;
+        if Path::new(&race.repo_path) != expected_repo.as_path() {
+            return Err(CommandError::plain(
+                "Race does not belong to the requested repository.",
+            ));
+        }
+        Ok((expected_repo, race))
+    }
+
+    /// Cold-start-safe wrapper around [`Self::verify_candidate_with_ci`].
+    pub fn verify_candidate_in_repo(
+        &self,
+        repo_path: &str,
+        race_id: &str,
+        candidate_id: &str,
+    ) -> Result<ComparisonMatrix, CommandError> {
+        let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
+        crate::repository_trust::require(&expected_repo)?;
+        self.verify_candidate_with_ci(race_id, candidate_id)
+    }
+
+    /// Cold-start-safe wrapper around [`Self::comparison_matrix`].
+    pub fn comparison_matrix_in_repo(
+        &self,
+        repo_path: &str,
+        race_id: &str,
+    ) -> Result<ComparisonMatrix, CommandError> {
+        let _ = self.hydrate_and_verify_ownership(repo_path, race_id)?;
+        self.comparison_matrix(race_id)
+    }
+
+    /// Cold-start-safe wrapper around [`Self::cancel_race`].
+    pub fn cancel_race_in_repo(
+        &self,
+        repo_path: &str,
+        race_id: &str,
+    ) -> Result<BestOfNRace, CommandError> {
+        let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
+        crate::repository_trust::require(&expected_repo)?;
+        self.cancel_race(race_id)?;
+        self.get_race(race_id)
+    }
+
+    /// Cold-start-safe wrapper around [`Self::record_candidate_run`].
+    pub fn record_candidate_run_in_repo(
+        &self,
+        repo_path: &str,
+        race_id: &str,
+        candidate_id: &str,
+        duration_ms: u64,
+        cost_usd: f64,
+        error: Option<String>,
+    ) -> Result<BestOfNRace, CommandError> {
+        let (expected_repo, _) = self.hydrate_and_verify_ownership(repo_path, race_id)?;
+        crate::repository_trust::require(&expected_repo)?;
+        self.record_candidate_run(race_id, candidate_id, duration_ms, cost_usd, error)
+    }
+
     /// Lists races (optionally filtered to `repo_path`), newest first.
     pub fn list_races(&self, repo_path: Option<&str>) -> Vec<BestOfNRace> {
         if let Some(p) = repo_path {
@@ -868,6 +1087,9 @@ impl BestOfNCoordinator {
         let race = guard
             .get_mut(race_id)
             .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{race_id}'.")))?;
+        if matches!(race.status, RaceStatus::Cancelled | RaceStatus::Promoted) {
+            return Ok(race.clone());
+        }
         let cand = race
             .candidates
             .iter_mut()
@@ -1095,15 +1317,127 @@ impl BestOfNCoordinator {
             .unwrap_or(&race.base_branch)
             .to_string();
 
-        let merge = merge_and_teardown_worktree(
+        let repo = validate_repo(&race.repo_path)?;
+        crate::repository_trust::require(&repo)?;
+
+        let merge_flag = if squash { "--squash" } else { "--no-edit" };
+        gate(&["merge", merge_flag, &winner.branch])?;
+
+        let target_ref = format!("refs/heads/{target}^{{commit}}");
+        let before_oid = git_text(&repo, &["rev-parse", "--verify", &target_ref])?
+            .trim()
+            .to_string();
+        let winner_ref = format!("refs/heads/{}^{{commit}}", winner.branch);
+        let source_oid = git_text(&repo, &["rev-parse", "--verify", &winner_ref])?
+            .trim()
+            .to_string();
+        let commits_merged = git_text(
+            &repo,
+            &[
+                "rev-list",
+                "--count",
+                &format!("refs/heads/{target}..refs/heads/{}", winner.branch),
+            ],
+        )
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+
+        let actor_kind = {
+            let provider = winner.provider.trim();
+            if provider.is_empty() {
+                "agent".to_string()
+            } else {
+                provider.to_string()
+            }
+        };
+        let summary = match winner
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|m| !m.is_empty())
+        {
+            Some(model) => format!(
+                "Best-of-N winner {} ({}/{}) from {}",
+                winner.id, actor_kind, model, winner.branch
+            ),
+            None => format!(
+                "Best-of-N winner {} ({}) from {}",
+                winner.id, actor_kind, winner.branch
+            ),
+        };
+        let winner_session = CommitSessionContext {
+            session_id: format!("best-of-n:{}:{}", race.id, winner.id),
+            actor_kind,
+            transcript_path: None,
+            summary: Some(summary),
+        };
+
+        let mut req = LandRequest::new(&repo, &winner.branch, &target, &source_oid);
+        req.squash = squash;
+        req.verify_in_scratch = true;
+        req.session = Some(winner_session.clone());
+
+        let landed = global_land_queue()
+            .submit_static(req)
+            .map_err(|err| map_land_error_to_command_error(&winner.id, err))?;
+
+        if let Some(reverted_by) = landed.reverted_by.as_deref() {
+            return Err(CommandError::plain(format!(
+                "Cannot promote '{}': branch '{}' was previously landed and reverted by {reverted_by}.",
+                winner.id, winner.branch
+            )));
+        }
+
+        // Stop any remaining live candidate agent sessions before tearing down worktrees.
+        self.terminate_race_sessions(race_id);
+
+        let (worktree_removed, removal_error, branch_deleted, branch_error) = teardown_winner_lane(
             &race.repo_path,
             &winner.worktree_path,
-            Some(&target),
+            &winner.branch,
             squash,
-            None,
             gate,
-        )
-        .map_err(|err| CommandError::plain(format!("Failed to promote '{winner_id}': {err:?}")))?;
+        );
+
+        let merge = MergeTeardownResult {
+            merged: true,
+            merged_branch: winner.branch.clone(),
+            target_branch: target.clone(),
+            commits_merged,
+            before_oid,
+            after_oid: Some(landed.landed_oid),
+            base_oid: Some(winner.base_oid.clone()),
+            worktree_removed,
+            removal_error,
+            branch_deleted,
+            branch_error,
+            hook_error: None,
+            hook_notice: None,
+            cleanup_error: None,
+            sweep_problems: Vec::new(),
+            candidate_oid: Some(landed.batch_tip),
+            checkout_advanced: landed.checkout_advanced,
+            checkout_fallback: false,
+            checkout_note: landed.checkout_note,
+        };
+
+        let promoted_sha = merge
+            .after_oid
+            .clone()
+            .or_else(|| merge.candidate_oid.clone())
+            .or_else(|| {
+                git_text(
+                    Path::new(&race.repo_path),
+                    &["rev-parse", &format!("refs/heads/{target}")],
+                )
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            });
+        if let Some(sha) = promoted_sha.as_deref() {
+            record_commit_session_note(Path::new(&race.repo_path), sha, Some(&winner_session))?;
+        }
 
         let mut retired = Vec::new();
         for loser in &race.candidates {
@@ -1152,7 +1486,8 @@ impl BestOfNCoordinator {
         })
     }
 
-    /// Cancels a race and retires all candidate worktrees and branches.
+    /// Cancels a race, terminates any active candidate sessions, and retires
+    /// all candidate worktrees and branches.
     pub fn cancel_race(&self, race_id: &str) -> Result<Vec<RetiredCandidateOutcome>, CommandError> {
         let race = self.get_race(race_id)?;
         if race.status == RaceStatus::Promoted {
@@ -1160,6 +1495,7 @@ impl BestOfNCoordinator {
                 "Best-of-N race '{race_id}' is already promoted."
             )));
         }
+        self.terminate_race_sessions(race_id);
         let mut retired = Vec::with_capacity(race.candidates.len());
         for cand in &race.candidates {
             if cand.status != CandidateStatus::Retired && cand.status != CandidateStatus::Promoted {
@@ -1771,6 +2107,360 @@ fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut Di
     }
 }
 
+fn start_race_with_launcher_inner(
+    coord: CoordinatorRef,
+    repo_path: &str,
+    title: &str,
+    prompt: &str,
+    specs: &[BestOfNCandidateSpec],
+    worktree_parent_dir: Option<&Path>,
+    launcher: &dyn CandidateLauncher,
+) -> Result<BestOfNRace, CommandError> {
+    let race = coord
+        .as_ref()
+        .create_race(repo_path, title, prompt, specs, worktree_parent_dir)?;
+
+    let mut launched_ids = Vec::with_capacity(race.candidates.len());
+    let mut launch_errors: Vec<(String, String)> = Vec::new();
+
+    for cand in &race.candidates {
+        let req = CandidateLaunchRequest {
+            race_id: race.id.clone(),
+            candidate_id: cand.id.clone(),
+            repo_path: race.repo_path.clone(),
+            worktree_path: cand.worktree_path.clone(),
+            provider: cand.provider.clone(),
+            model: cand.model.clone(),
+            prompt: race.prompt.clone(),
+        };
+        let coord_cb = coord.clone();
+        let cb_race_id = race.id.clone();
+        let cb_cand_id = cand.id.clone();
+        let on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static> =
+            Box::new(move |outcome| {
+                coord_cb
+                    .as_ref()
+                    .clear_active_session(&cb_race_id, &cb_cand_id);
+                let _ = coord_cb.as_ref().record_candidate_run(
+                    &cb_race_id,
+                    &cb_cand_id,
+                    outcome.duration_ms,
+                    outcome.cost_usd,
+                    outcome.error,
+                );
+            });
+
+        match launcher.launch(req, on_complete) {
+            Ok(handle) => {
+                coord
+                    .as_ref()
+                    .active_sessions
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .insert((race.id.clone(), cand.id.clone()), handle);
+                launched_ids.push(cand.id.clone());
+            }
+            Err(err) => {
+                launch_errors.push((cand.id.clone(), err.into_message()));
+            }
+        }
+    }
+
+    let updated = {
+        let mut guard = coord
+            .as_ref()
+            .races
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let stored = guard
+            .get_mut(&race.id)
+            .ok_or_else(|| CommandError::plain(format!("Unknown Best-of-N race '{}'.", race.id)))?;
+        for cand_id in &launched_ids {
+            if let Some(cand) = stored.candidates.iter_mut().find(|c| c.id == *cand_id) {
+                // Keep Completed/Failed if a synchronous launcher already fired on_complete.
+                if cand.status == CandidateStatus::Provisioned {
+                    cand.status = CandidateStatus::Running;
+                }
+            }
+        }
+        for (cand_id, err_msg) in &launch_errors {
+            if let Some(cand) = stored.candidates.iter_mut().find(|c| c.id == *cand_id) {
+                cand.status = CandidateStatus::Failed;
+                cand.error = Some(err_msg.clone());
+            }
+        }
+        if stored.candidates.iter().all(|c| {
+            matches!(
+                c.status,
+                CandidateStatus::Completed | CandidateStatus::Failed
+            )
+        }) && stored.status == RaceStatus::Running
+        {
+            stored.status = RaceStatus::ReadyForSelection;
+        }
+        stored.clone()
+    };
+    save_race(&updated)?;
+    Ok(updated)
+}
+
+fn map_land_error_to_command_error(winner_id: &str, err: LandError) -> CommandError {
+    match err {
+        LandError::Conflict {
+            message,
+            paths,
+            total,
+        } => {
+            let preview = if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" (conflicting files: {} of {total})", paths.join(", "))
+            };
+            CommandError::plain(format!(
+                "Cannot promote '{winner_id}': merge conflict in LandQueue — {message}{preview}"
+            ))
+        }
+        other => CommandError::plain(format!(
+            "Failed to promote '{winner_id}' through LandQueue: {other}"
+        )),
+    }
+}
+
+fn teardown_winner_lane(
+    repo_path: &str,
+    worktree_path: &str,
+    branch: &str,
+    squash: bool,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> (bool, Option<String>, bool, Option<String>) {
+    let mut worktree_removed = false;
+    let mut removal_error = None;
+    let mut branch_deleted = false;
+    let mut branch_error = None;
+
+    let clean = user_changed_paths(worktree_path)
+        .map(|(dirty, truncated)| dirty.is_empty() && !truncated)
+        .unwrap_or(false);
+    let mut safe_to_delete_branch = true;
+    if !clean {
+        removal_error = Some(
+            "Winner worktree has uncommitted changes or could not be checked, so it was kept."
+                .to_string(),
+        );
+        safe_to_delete_branch = false;
+    } else {
+        let remove_argv = remove_worktree_argv(worktree_path, false);
+        let remove_refs: Vec<&str> = remove_argv.iter().map(String::as_str).collect();
+        let remove_args = remove_refs.strip_prefix(&["git"]).unwrap_or(&remove_refs);
+        match gate(remove_args) {
+            Ok(()) => match remove_worktree(repo_path, worktree_path, false) {
+                Ok(_) => worktree_removed = true,
+                Err(err) => {
+                    removal_error = Some(err.into_message());
+                    safe_to_delete_branch = false;
+                }
+            },
+            Err(err) => {
+                removal_error = Some(err.into_message());
+                safe_to_delete_branch = false;
+            }
+        }
+    }
+
+    if safe_to_delete_branch {
+        match GitWriter::delete_branch_argv(branch, squash) {
+            Ok(del_argv) => {
+                let del_refs: Vec<&str> = del_argv.iter().map(String::as_str).collect();
+                let del_args = del_refs.strip_prefix(&["git"]).unwrap_or(&del_refs);
+                match gate(del_args) {
+                    Ok(()) => match GitWriter::delete_branch(repo_path, branch, squash) {
+                        Ok(_) => branch_deleted = true,
+                        Err(err) => branch_error = Some(err.into_message()),
+                    },
+                    Err(err) => branch_error = Some(err.into_message()),
+                }
+            }
+            Err(err) => branch_error = Some(err.into_message()),
+        }
+    }
+
+    (
+        worktree_removed,
+        removal_error,
+        branch_deleted,
+        branch_error,
+    )
+}
+
+#[cfg(feature = "gui")]
+struct BestOfNSessionObserver {
+    run_id: String,
+    started_at: Instant,
+    on_complete: Mutex<Option<Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>>>,
+}
+
+#[cfg(feature = "gui")]
+impl BestOfNSessionObserver {
+    fn new(
+        run_id: String,
+        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+    ) -> Self {
+        Self {
+            run_id,
+            started_at: Instant::now(),
+            on_complete: Mutex::new(Some(on_complete)),
+        }
+    }
+
+    fn fire(&self, error: Option<String>) {
+        let cb = self
+            .on_complete
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(on_complete) = cb {
+            on_complete(CandidateRunOutcome {
+                duration_ms: self.started_at.elapsed().as_millis() as u64,
+                cost_usd: 0.0,
+                error,
+            });
+        }
+    }
+}
+
+#[cfg(feature = "gui")]
+impl crate::terminal::SessionObserver for BestOfNSessionObserver {
+    fn run_id(&self) -> &str {
+        &self.run_id
+    }
+
+    fn before_spawn(&self, _session_id: &str) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn started(
+        &self,
+        _session_id: &str,
+        _process: Result<(u32, String), String>,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+
+    fn spawn_failed(&self, _session_id: &str, reason: &str) {
+        self.fire(Some(reason.to_string()));
+    }
+
+    fn finished(&self, payload: &crate::terminal::TerminalExitPayload) {
+        let error = if let Some(err) = payload.error.as_deref().filter(|s| !s.is_empty()) {
+            Some(err.to_string())
+        } else if payload.ended_by_gitpulse {
+            Some("Candidate session terminated by Waylode.".to_string())
+        } else if let Some(code) = payload.exit_code {
+            if code == 0 {
+                None
+            } else {
+                Some(format!("Candidate agent exited with status {code}."))
+            }
+        } else if !payload.signal.is_empty() {
+            Some(format!(
+                "Candidate agent terminated by signal {}.",
+                payload.signal
+            ))
+        } else {
+            None
+        };
+        self.fire(error);
+    }
+}
+
+#[cfg(feature = "gui")]
+struct TerminalCandidateLauncher {
+    app: tauri::AppHandle,
+    terminals: crate::terminal::TerminalSessions,
+}
+
+#[cfg(feature = "gui")]
+impl CandidateLauncher for TerminalCandidateLauncher {
+    fn launch(
+        &self,
+        req: CandidateLaunchRequest,
+        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+    ) -> Result<ActiveCandidateHandle, CommandError> {
+        let provider = req.provider.trim();
+        let wt_path = PathBuf::from(&req.worktree_path);
+        let defaults = crate::tool_config::agent_defaults();
+        let sources = defaults.claude_setting_sources_arg();
+        let hook = crate::workbench::claude_hook::for_launch(provider);
+        let collision_hook = crate::workbench::claude_hook::for_collision_guard(provider);
+        let _ = crate::workbench::terminal_command::apply_provider_collision_gate(
+            provider,
+            &wt_path,
+            collision_hook.binary(),
+        );
+
+        let model_choice = match req.model.as_deref() {
+            Some(model) => {
+                let mut choice = defaults.model_for(provider).cloned().unwrap_or_default();
+                choice.model = Some(model.to_owned());
+                Some(choice)
+            }
+            None => defaults.model_for(provider).cloned(),
+        };
+
+        let prompt_argv = crate::workbench::terminal_command::prompt_args(provider, &req.prompt)
+            .map_err(CommandError::plain)?;
+        let with_flags = crate::workbench::terminal_command::with_launch_flags(
+            Some(provider),
+            &crate::workbench::terminal_command::LaunchOptions {
+                notify: crate::tool_config::session_alerts().configure_agents,
+                setting_sources: sources.as_deref(),
+                model: model_choice.as_ref(),
+                hook: hook.binary(),
+            },
+            Some(prompt_argv),
+        )
+        .map_err(CommandError::plain)?;
+        let args = crate::workbench::terminal_command::apply_permission_mode(
+            Some(provider),
+            None,
+            false,
+            with_flags,
+        )
+        .map_err(CommandError::plain)?
+        .unwrap_or_default();
+
+        let launcher_kind = crate::terminal::session_identity::Launcher::from_name(provider)
+            .unwrap_or(crate::terminal::session_identity::Launcher::Shell);
+        let observer = Arc::new(BestOfNSessionObserver::new(
+            format!("{}:{}", req.race_id, req.candidate_id),
+            on_complete,
+        ));
+        let spawned = crate::terminal::spawn_tracked_session_isolated(
+            &self.app,
+            &self.terminals,
+            &req.worktree_path,
+            24,
+            120,
+            launcher_kind,
+            provider.to_owned(),
+            args,
+            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+            observer,
+            None,
+        )?;
+        let session_id = spawned.id;
+        let terminals = self.terminals.clone();
+        let kill_id = session_id.clone();
+        Ok(ActiveCandidateHandle::new(Some(session_id), move || {
+            let _ = crate::terminal::kill_session(
+                &terminals,
+                &kill_id,
+                crate::terminal::lifecycle::KillOrigin::BatchClose,
+            );
+        }))
+    }
+}
+
 fn shared_coordinator() -> &'static BestOfNCoordinator {
     static COORDINATOR: OnceLock<BestOfNCoordinator> = OnceLock::new();
     COORDINATOR.get_or_init(BestOfNCoordinator::new)
@@ -1788,48 +2478,55 @@ pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView
 }
 
 /// Wave-3 IPC helper: starts a new Best-of-N worktree race across heterogeneous
-/// candidate providers/models.
+/// candidate providers/models and launches one agent session per candidate worktree.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_start(
+    app: tauri::AppHandle,
+    terminals: tauri::State<'_, crate::terminal::TerminalSessions>,
     repo_path: String,
     title: String,
     prompt: String,
     candidates: Vec<BestOfNCandidateSpec>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    let terminals = terminals.inner().clone();
     crate::commands::off_thread(move || {
-        let race =
-            shared_coordinator().create_race(&repo_path, &title, &prompt, &candidates, None)?;
+        let launcher = TerminalCandidateLauncher { app, terminals };
+        let race = shared_coordinator().start_race_with_launcher_static(
+            &repo_path,
+            &title,
+            &prompt,
+            &candidates,
+            None,
+            &launcher,
+        )?;
         Ok(race.to_view())
     })
     .await
 }
 
 /// Wave-3 IPC helper: promotes the selected winning candidate into the race's
-/// base branch and retires all losing worktrees.
+/// base branch through `LandQueueRegistry` with `ci_local` and `harness_policy_gate`
+/// enforcement, and retires all losing worktrees.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_promote(
     repo_path: String,
     race_id: String,
     candidate_id: String,
+    require_ci_pass: Option<bool>,
 ) -> Result<BestOfNRaceView, IpcError> {
     crate::commands::off_thread(move || {
-        shared_coordinator().hydrate_repo_if_needed(&repo_path);
-        let race = shared_coordinator().get_race(&race_id)?;
-        let expected_repo = validate_repo(&repo_path)?;
-        if Path::new(&race.repo_path) != expected_repo.as_path() {
-            return Err(CommandError::plain(
-                "Race does not belong to the requested repository.",
-            ));
-        }
-        let mut gate = |_argv: &[&str]| Ok(());
+        let (expected_repo, _) =
+            shared_coordinator().hydrate_and_verify_ownership(&repo_path, &race_id)?;
+        crate::repository_trust::require(&expected_repo)?;
+        let mut gate = |argv: &[&str]| harness_policy_gate(&expected_repo, argv);
         shared_coordinator().promote_winner(
             &race_id,
             &candidate_id,
             None,
             false,
-            false,
+            require_ci_pass.unwrap_or(true),
             &mut gate,
         )?;
         let updated = shared_coordinator().get_race(&race_id)?;
@@ -1839,24 +2536,73 @@ pub async fn cmd_best_of_n_promote(
 }
 
 /// Wave-3 Rust/IPC helper: runs `ci_local` verification inside a candidate lane
-/// and returns the updated comparison matrix.
+/// (hydrating persisted race state on cold start) and returns the updated matrix.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_verify(
+    repo_path: String,
     race_id: String,
     candidate_id: String,
 ) -> Result<ComparisonMatrix, IpcError> {
     crate::commands::off_thread(move || {
-        shared_coordinator().verify_candidate_with_ci(&race_id, &candidate_id)
+        shared_coordinator().verify_candidate_in_repo(&repo_path, &race_id, &candidate_id)
     })
     .await
 }
 
-/// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`.
+/// Wave-3 Rust/IPC helper: returns the current comparison matrix for `race_id`,
+/// hydrating persisted race state from disk on cold start.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
-pub async fn cmd_best_of_n_compare(race_id: String) -> Result<ComparisonMatrix, IpcError> {
-    crate::commands::off_thread(move || shared_coordinator().comparison_matrix(&race_id)).await
+pub async fn cmd_best_of_n_compare(
+    repo_path: String,
+    race_id: String,
+) -> Result<ComparisonMatrix, IpcError> {
+    crate::commands::off_thread(move || {
+        shared_coordinator().comparison_matrix_in_repo(&repo_path, &race_id)
+    })
+    .await
+}
+
+/// Wave-3 IPC helper: cancels a Best-of-N race, terminates active candidate
+/// sessions, retires all candidate worktrees/branches, and returns the updated view.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_cancel(
+    repo_path: String,
+    race_id: String,
+) -> Result<BestOfNRaceView, IpcError> {
+    crate::commands::off_thread(move || {
+        let updated = shared_coordinator().cancel_race_in_repo(&repo_path, &race_id)?;
+        Ok(updated.to_view())
+    })
+    .await
+}
+
+/// Wave-3 IPC helper: records a candidate's run metrics (duration, USD spend,
+/// optional error) and refreshes its diff metrics and race status.
+#[cfg(feature = "gui")]
+#[tauri::command(async)]
+pub async fn cmd_best_of_n_record_run(
+    repo_path: String,
+    race_id: String,
+    candidate_id: String,
+    duration_ms: u64,
+    cost_usd: f64,
+    error: Option<String>,
+) -> Result<BestOfNRaceView, IpcError> {
+    crate::commands::off_thread(move || {
+        let updated = shared_coordinator().record_candidate_run_in_repo(
+            &repo_path,
+            &race_id,
+            &candidate_id,
+            duration_ms,
+            cost_usd,
+            error,
+        )?;
+        Ok(updated.to_view())
+    })
+    .await
 }
 
 #[cfg(test)]
@@ -1896,6 +2642,12 @@ mod tests {
         let root = std::fs::canonicalize(dir.path()).unwrap();
         git(&root, &["init", "-b", "main", "-q"]);
         crate::test_support::trust_repo(&root);
+        std::fs::create_dir_all(root.join(".waylode")).unwrap();
+        std::fs::write(
+            root.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
         std::fs::write(root.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").unwrap();
         git(&root, &["add", "."]);
         git(&root, &["commit", "-qm", "initial"]);
@@ -2283,5 +3035,390 @@ mod tests {
 
         let after = coordinator.get_race(&race.id).unwrap();
         assert_eq!(after.candidates[0].status, CandidateStatus::Provisioned);
+    }
+
+    struct MockCandidateLauncher {
+        fail_provider: Option<String>,
+        launched: Mutex<Vec<CandidateLaunchRequest>>,
+        callbacks: Mutex<
+            Vec<(
+                String,
+                Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+            )>,
+        >,
+        terminated: Arc<Mutex<Vec<String>>>,
+    }
+
+    impl MockCandidateLauncher {
+        fn new(fail_provider: Option<&str>) -> Self {
+            Self {
+                fail_provider: fail_provider.map(str::to_owned),
+                launched: Mutex::new(Vec::new()),
+                callbacks: Mutex::new(Vec::new()),
+                terminated: Arc::new(Mutex::new(Vec::new())),
+            }
+        }
+
+        fn complete_candidate(&self, candidate_id: &str, outcome: CandidateRunOutcome) {
+            let mut guard = self
+                .callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let idx = guard
+                .iter()
+                .position(|(id, _)| id == candidate_id)
+                .expect("callback registered for candidate");
+            let (_, cb) = guard.remove(idx);
+            drop(guard);
+            cb(outcome);
+        }
+    }
+
+    impl CandidateLauncher for MockCandidateLauncher {
+        fn launch(
+            &self,
+            req: CandidateLaunchRequest,
+            on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+        ) -> Result<ActiveCandidateHandle, CommandError> {
+            if self.fail_provider.as_deref() == Some(req.provider.as_str()) {
+                return Err(CommandError::plain(format!(
+                    "simulated launch failure for {}",
+                    req.provider
+                )));
+            }
+            let session_id = format!("mock-sess-{}", req.candidate_id);
+            let cand_id = req.candidate_id.clone();
+            self.launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(req);
+            self.callbacks
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((cand_id, on_complete));
+            let terminated = Arc::clone(&self.terminated);
+            let term_id = session_id.clone();
+            Ok(ActiveCandidateHandle::new(Some(session_id), move || {
+                terminated
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(term_id);
+            }))
+        }
+    }
+
+    #[test]
+    fn start_race_with_launcher_runs_candidates_and_records_completion_callbacks() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = Arc::new(BestOfNCoordinator::new());
+        let launcher = MockCandidateLauncher::new(None);
+
+        let race = coordinator
+            .start_race_with_launcher(
+                &root_str,
+                "Wire execution",
+                "Implement feature cleanly",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Claude".into(),
+                        provider: "claude".into(),
+                        model: Some("sonnet".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Codex".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+                &launcher,
+            )
+            .expect("start race with launcher");
+
+        assert_eq!(race.status, RaceStatus::Running);
+        assert_eq!(race.candidates[0].status, CandidateStatus::Running);
+        assert_eq!(race.candidates[1].status, CandidateStatus::Running);
+        assert_eq!(
+            launcher
+                .launched
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .len(),
+            2
+        );
+        assert!(!race.to_view().base_oid.is_empty());
+
+        // Simulate candidate 1 making a commit and completing via callback.
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 100 }\n").unwrap();
+        git(&c1_wt, &["add", "."]);
+        git(&c1_wt, &["commit", "-qm", "cand-1 patch"]);
+        launcher.complete_candidate(
+            "cand-1",
+            CandidateRunOutcome {
+                duration_ms: 2_500,
+                cost_usd: 0.04,
+                error: None,
+            },
+        );
+
+        let mid = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(mid.status, RaceStatus::Running);
+        assert_eq!(mid.candidates[0].status, CandidateStatus::Completed);
+        assert_eq!(mid.candidates[0].metrics.duration_ms, 2_500);
+        assert_eq!(mid.candidates[0].metrics.diff.files_changed, 1);
+
+        // Candidate 2 finishes with error -> race transitions to ReadyForSelection.
+        launcher.complete_candidate(
+            "cand-2",
+            CandidateRunOutcome {
+                duration_ms: 1_200,
+                cost_usd: 0.01,
+                error: Some("candidate crashed".into()),
+            },
+        );
+
+        let done = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(done.status, RaceStatus::ReadyForSelection);
+        assert_eq!(done.candidates[1].status, CandidateStatus::Failed);
+        assert_eq!(
+            done.candidates[1].error.as_deref(),
+            Some("candidate crashed")
+        );
+    }
+
+    #[test]
+    fn start_race_with_launcher_marks_failed_candidate_on_launch_error() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = Arc::new(BestOfNCoordinator::new());
+        let launcher = MockCandidateLauncher::new(Some("codex"));
+
+        let race = coordinator
+            .start_race_with_launcher(
+                &root_str,
+                "Partial launch failure",
+                "Test failure handling",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Claude".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Codex".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+                &launcher,
+            )
+            .expect("race created with partial launch failure");
+
+        assert_eq!(race.candidates[0].status, CandidateStatus::Running);
+        assert_eq!(race.candidates[1].status, CandidateStatus::Failed);
+        assert!(race.candidates[1]
+            .error
+            .as_deref()
+            .unwrap_or_default()
+            .contains("simulated launch failure"));
+    }
+
+    #[test]
+    fn promote_winner_enforces_policy_gate_and_ci_pass_and_lands_via_land_queue() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Gated promotion",
+                "Enforce policy gate and LandQueue",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 99 }\n").unwrap();
+        git(&c1_wt, &["add", "."]);
+        git(&c1_wt, &["commit", "-qm", "alpha change"]);
+        coordinator
+            .record_candidate_run(&race.id, "cand-1", 1_000, 0.02, None)
+            .unwrap();
+
+        // 1. Unverified candidate must be rejected when require_ci_pass == true.
+        let mut policy_gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let err = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut policy_gate)
+            .expect_err("unverified candidate must be rejected");
+        assert!(
+            err.message()
+                .contains("ci_local verification has not passed"),
+            "{}",
+            err.message()
+        );
+
+        // Verify candidate with real ci_local (minimal .waylode/ci.toml).
+        let matrix = coordinator
+            .verify_candidate_in_repo(&root_str, &race.id, "cand-1")
+            .expect("verify cand-1");
+        assert_eq!(matrix.rows[0].ci_passed, Some(true));
+
+        // 2. Policy gate denial must block promotion before landing.
+        let mut denying_gate =
+            |_argv: &[&str]| Err(CommandError::plain("blocked by harness policy gate"));
+        let denied = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut denying_gate)
+            .expect_err("policy gate denial must block promotion");
+        assert!(
+            denied.message().contains("blocked by harness policy gate"),
+            "{}",
+            denied.message()
+        );
+        assert_eq!(
+            git(&root, &["show", "main:lib.rs"]),
+            "pub fn v() -> i32 { 1 }"
+        );
+
+        // 3. With real harness_policy_gate and passing CI, winner lands through global_land_queue().
+        let mut real_gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let report = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut real_gate)
+            .expect("promote cand-1 through LandQueue");
+        assert!(report.merge.merged);
+        assert!(report.merge.worktree_removed);
+        assert!(report.merge.branch_deleted);
+        assert_eq!(
+            git(&root, &["show", "main:lib.rs"]),
+            "pub fn v() -> i32 { 99 }"
+        );
+    }
+
+    #[test]
+    fn cancel_race_terminates_active_sessions_and_retires_all_lanes() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = Arc::new(BestOfNCoordinator::new());
+        let launcher = MockCandidateLauncher::new(None);
+
+        let race = coordinator
+            .start_race_with_launcher(
+                &root_str,
+                "Cancel active race",
+                "Cancel me",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+                &launcher,
+            )
+            .expect("start race");
+
+        let cancelled = coordinator
+            .cancel_race_in_repo(&root_str, &race.id)
+            .expect("cancel race");
+        assert_eq!(cancelled.status, RaceStatus::Cancelled);
+        assert!(cancelled
+            .candidates
+            .iter()
+            .all(|c| c.status == CandidateStatus::Retired));
+        for cand in &race.candidates {
+            assert!(!Path::new(&cand.worktree_path).exists());
+        }
+        let mut terminated = launcher
+            .terminated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        terminated.sort();
+        assert_eq!(terminated, vec!["mock-sess-cand-1", "mock-sess-cand-2"]);
+    }
+
+    #[test]
+    fn cold_start_hydration_supports_compare_verify_record_and_cancel() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let (_other_dir, other_root) = init_repo();
+        let other_str = other_root.to_string_lossy().into_owned();
+
+        let original = BestOfNCoordinator::new();
+        let race = original
+            .create_race(
+                &root_str,
+                "Cold start",
+                "Verify cold-start hydration",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+        drop(original);
+
+        // Fresh coordinator with empty in-memory map: compare must hydrate and succeed.
+        let fresh_compare = BestOfNCoordinator::new();
+        let matrix = fresh_compare
+            .comparison_matrix_in_repo(&root_str, &race.id)
+            .expect("cold-start compare");
+        assert_eq!(matrix.race_id, race.id);
+
+        // Cross-repo compare must be refused.
+        assert!(fresh_compare
+            .comparison_matrix_in_repo(&other_str, &race.id)
+            .is_err());
+
+        // Fresh coordinator: record_run must hydrate and persist.
+        let fresh_record = BestOfNCoordinator::new();
+        let recorded = fresh_record
+            .record_candidate_run_in_repo(&root_str, &race.id, "cand-1", 3_000, 0.03, None)
+            .expect("cold-start record_run");
+        assert_eq!(recorded.candidates[0].metrics.duration_ms, 3_000);
+
+        // Fresh coordinator: verify must hydrate and run ci_local.
+        let fresh_verify = BestOfNCoordinator::new();
+        let verified = fresh_verify
+            .verify_candidate_in_repo(&root_str, &race.id, "cand-1")
+            .expect("cold-start verify");
+        assert_eq!(verified.rows[0].ci_passed, Some(true));
+
+        // Fresh coordinator: cancel must hydrate and retire lanes.
+        let fresh_cancel = BestOfNCoordinator::new();
+        let cancelled = fresh_cancel
+            .cancel_race_in_repo(&root_str, &race.id)
+            .expect("cold-start cancel");
+        assert_eq!(cancelled.status, RaceStatus::Cancelled);
     }
 }

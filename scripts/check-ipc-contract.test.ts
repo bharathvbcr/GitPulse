@@ -425,10 +425,11 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 483 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
     // 501 with turn checkpoint and claim guard settings commands.
     // 506 with cmd_verify_tag_signature (plus 4 commands added on main).
-    // 512 on main (including cmd_plan_wave_batch).
-    // 514 with cmd_auto_resolve_conflict and cmd_auto_resolve_all_conflicts.
+    // 510 on main; 512 with cmd_lappi_pr_triage_batch and cmd_plan_wave_batch.
+    // 514 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
+    // 516 with cmd_auto_resolve_conflict and cmd_auto_resolve_all_conflicts.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(514);
+    expect(found.size).toBe(516);
     expect(found.has("cmd_auto_resolve_conflict")).toBe(true);
     expect(found.has("cmd_auto_resolve_all_conflicts")).toBe(true);
     expect(found.has("cmd_verify_tag_signature")).toBe(true);
@@ -446,6 +447,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_ledger_sync")).toBe(true);
     expect(found.has("cmd_best_of_n_verify")).toBe(true);
     expect(found.has("cmd_best_of_n_compare")).toBe(true);
+    expect(found.has("cmd_best_of_n_cancel")).toBe(true);
+    expect(found.has("cmd_best_of_n_record_run")).toBe(true);
     for (const isoCmd of [
       "cmd_isolation_probe_backends",
       "cmd_isolation_audit_devcontainer",

@@ -1186,6 +1186,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             engine::best_of_n::cmd_best_of_n_promote,
             engine::best_of_n::cmd_best_of_n_verify,
             engine::best_of_n::cmd_best_of_n_compare,
+            engine::best_of_n::cmd_best_of_n_cancel,
+            engine::best_of_n::cmd_best_of_n_record_run,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,

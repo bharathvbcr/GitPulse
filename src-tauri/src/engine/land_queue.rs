@@ -36,7 +36,9 @@ use crate::engine::conflict_resolver::resolve_conflict_file;
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
-use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::git_writer::{
+    apply_provenance_trailers, is_full_oid, repo_mutation_lock, CommitSessionContext, GitWriter,
+};
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
     read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
@@ -52,6 +54,7 @@ use crate::engine::object_quarantine::{
     MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
+use crate::engine::provenance::{read_session_note, write_session_note};
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
@@ -409,6 +412,11 @@ pub struct LandRequest {
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional verified session provenance attached to commits published by
+    /// this landing. When omitted, `LandQueue` checks whether `source_oid`
+    /// already carries a recorded `SessionEpisodeNote` and attaches that
+    /// session attribution to any newly created merge or squash commit SHA.
+    pub session: Option<CommitSessionContext>,
 }
 
 impl LandRequest {
@@ -430,6 +438,7 @@ impl LandRequest {
             branch_wide_ticket: false,
             verify_in_scratch: true,
             cancel: None,
+            session: None,
         }
     }
 }
@@ -1509,6 +1518,7 @@ impl LandQueueRegistry {
             &actual_tip,
             &candidate_commit_oid,
             &identities,
+            &[],
             1,
             verified_tip,
             true,
@@ -2384,6 +2394,7 @@ impl LandQueueRegistry {
                     &base_tip,
                     &ready.cur_tip,
                     &ready.recorded_identities,
+                    &ready.recorded_sessions,
                     ready.members.len(),
                     ready.verified_tip.as_deref(),
                     false,
@@ -3168,6 +3179,7 @@ impl LandQueueRegistry {
                     &tip,
                     &attempt.cur_tip,
                     &attempt.recorded_identities,
+                    &attempt.recorded_sessions,
                     attempt.members.len(),
                     verified_tip.as_deref(),
                     sub.from_hook_rejection && attempt.members.len() == 1,
@@ -3650,6 +3662,7 @@ impl LandQueueRegistry {
                 members: attempt.members,
                 member_count_before: attempt.member_count_before,
                 recorded_identities: attempt.recorded_identities,
+                recorded_sessions: attempt.recorded_sessions,
                 steps: attempt.steps,
                 verified_tip,
                 verify_outcome,
@@ -4063,6 +4076,7 @@ impl LandQueueRegistry {
                 &base_tip,
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
+                &attempt.recorded_sessions,
                 attempt.members.len(),
                 verify_res.verified_tip.as_deref(),
                 is_solo_fallback,
@@ -4494,6 +4508,7 @@ impl LandQueueRegistry {
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
         let mut recorded_identities: Vec<(String, String)> = Vec::new();
+        let mut recorded_sessions: Vec<(String, CommitSessionContext)> = Vec::new();
         let mut steps: Vec<(usize, StepResult)> = Vec::with_capacity(remaining.len());
         let mut discovered_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
         let mut auto_resolved_verdicts: Vec<FileResolutionVerdict> = Vec::new();
@@ -4687,6 +4702,7 @@ impl LandQueueRegistry {
                 }
             };
 
+            let effective_session = resolve_request_session(repo, req);
             let cur_tree = quarantine.tree_of(&cur)?;
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
@@ -4715,7 +4731,7 @@ impl LandQueueRegistry {
                     ));
                     continue;
                 }
-                let message = match req
+                let raw_message = match req
                     .commit_message
                     .as_deref()
                     .filter(|m| !m.trim().is_empty())
@@ -4724,6 +4740,8 @@ impl LandQueueRegistry {
                     None if req.squash => format!("Merge branch '{}' (squashed)", req.branch),
                     None => format!("Merge branch '{}' into {target_branch}", req.branch),
                 };
+                let message =
+                    apply_provenance_trailers(repo, &raw_message, effective_session.as_ref());
                 let second = if req.squash {
                     None
                 } else {
@@ -4741,6 +4759,11 @@ impl LandQueueRegistry {
             members.push(orig_idx);
             landed_as.insert(req.source_oid.clone(), cur.clone());
             recorded_identities.push((req.source_oid.clone(), cur.clone()));
+            if let Some(session_ctx) = effective_session {
+                if cur != req.source_oid || req.session.is_some() {
+                    recorded_sessions.push((cur.clone(), session_ctx));
+                }
+            }
             steps.push((
                 orig_idx,
                 StepResult::Merged {
@@ -4756,6 +4779,7 @@ impl LandQueueRegistry {
             members,
             member_count_before,
             recorded_identities,
+            recorded_sessions,
             steps,
             discovered_conflicts,
             auto_resolved_verdicts,
@@ -4771,6 +4795,7 @@ impl LandQueueRegistry {
         expected_tip: &str,
         candidate_tip: &str,
         identities: &[(String, String)],
+        session_notes: &[(String, CommitSessionContext)],
         member_count: usize,
         verified_tip: Option<&str>,
         is_solo_fallback: bool,
@@ -4856,6 +4881,19 @@ impl LandQueueRegistry {
             &mut gate,
         ) {
             Ok(landed) => {
+                if !session_notes.is_empty() {
+                    let repo_str = repo.to_string_lossy();
+                    for (landed_oid, session_ctx) in session_notes {
+                        if let Some(note) = session_ctx.to_note() {
+                            if let Err(err) = write_session_note(&repo_str, landed_oid, &note) {
+                                log::warn!(
+                                    "LandQueue confirmed CAS but failed to write session note for {landed_oid}: {}",
+                                    err.message()
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Err(err) = confirm_land_intent(repo, &invocation_id) {
                     log::warn!("LandQueue confirmed CAS but failed to update intent row: {err}");
                 }
@@ -4877,6 +4915,36 @@ impl LandQueueRegistry {
     }
 }
 
+/// Resolves the effective session provenance for a landing request:
+/// prefers explicit `req.session` when non-blank, otherwise falls back to a
+/// recorded `SessionEpisodeNote` on `req.source_oid` so commits authored via
+/// `waylode_worktree_commit` retain deterministic attribution across merge and
+/// squash landings (never copying `VerificationNote` per owner decision 10).
+fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
+    if let Some(ref ctx) = req.session {
+        if !ctx.session_id.trim().is_empty() {
+            return Some(ctx.clone());
+        }
+    }
+    let repo_str = repo.to_string_lossy();
+    read_session_note(&repo_str, &req.source_oid)
+        .ok()
+        .flatten()
+        .and_then(|note| {
+            let sid = note.session_id.trim();
+            if sid.is_empty() {
+                None
+            } else {
+                Some(CommitSessionContext {
+                    session_id: sid.to_string(),
+                    actor_kind: note.actor_kind,
+                    transcript_path: note.transcript_path,
+                    summary: note.summary,
+                })
+            }
+        })
+}
+
 struct AttemptState {
     quarantine: QuarantineSession,
     cur_tip: String,
@@ -4884,6 +4952,7 @@ struct AttemptState {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
+    recorded_sessions: Vec<(String, CommitSessionContext)>,
     steps: Vec<(usize, StepResult)>,
     discovered_conflicts: Vec<devmap_query::ExternalConflictPair>,
     auto_resolved_verdicts: Vec<FileResolutionVerdict>,
@@ -5322,6 +5391,7 @@ struct PreparedAttempt {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
+    recorded_sessions: Vec<(String, CommitSessionContext)>,
     steps: Vec<(usize, StepResult)>,
     verified_tip: Option<String>,
     verify_outcome: Option<ScratchVerifyOutcome>,
@@ -5743,7 +5813,7 @@ fn read_target_tip(repo: &Path, target_branch: &str) -> Result<String, LandError
     })
 }
 
-fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
+pub(crate) fn harness_policy_gate(repo: &Path, args: &[&str]) -> Result<(), CommandError> {
     let repo_str = repo
         .to_str()
         .ok_or_else(|| CommandError::plain("repository path is not valid UTF-8"))?;

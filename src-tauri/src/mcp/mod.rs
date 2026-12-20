@@ -2541,6 +2541,24 @@ tool_args! {
         allow_secrets: Option<bool> = Spec::flag(
             "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         ),
+        session_id: Option<String> = Spec::bytes(
+            "Optional Waylode session ID to record in refs/notes/gitpulse/sessions for deterministic commit provenance",
+            1,
+            256,
+        ),
+        actor_kind: Option<String> = Spec::bytes(
+            "Optional actor kind for session provenance (e.g. 'agent', 'human'; defaults to 'agent' when session_id is provided)",
+            1,
+            64,
+        ),
+        transcript_path: Option<String> = path_spec(
+            "Optional transcript file path associated with the committing session",
+        ),
+        summary: Option<String> = Spec::chars(
+            "Optional short summary of the session episode recorded on the commit note",
+            1,
+            512,
+        ),
     }
 }
 
@@ -9931,12 +9949,37 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
         );
     }
     let secret_policy = crate::engine::git_writer::SecretPolicy::Enforce;
+    let session_ctx = a
+        .session_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(
+            |session_id| crate::engine::git_writer::CommitSessionContext {
+                session_id: session_id.to_string(),
+                actor_kind: a
+                    .actor_kind
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("agent")
+                    .to_string(),
+                transcript_path: a.transcript_path.clone(),
+                summary: a.summary.clone(),
+            },
+        );
 
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
-        crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, secret_policy, false)
-            .map_err(CommandError::into_message)?
+        crate::engine::GitWriter::quick_commit_with_session(
+            wt_str,
+            &a.message,
+            secret_policy,
+            false,
+            session_ctx.as_ref(),
+        )
+        .map_err(CommandError::into_message)?
     } else {
         if stage_all {
             crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
@@ -9958,12 +10001,13 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             commit_argv.push("--amend");
         }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_policy(
+        crate::engine::GitWriter::commit_with_session(
             wt_str,
             &a.message,
             amend,
             secret_policy,
             false,
+            session_ctx.as_ref(),
         )
         .map_err(CommandError::into_message)?
     };
