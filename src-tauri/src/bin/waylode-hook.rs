@@ -50,6 +50,10 @@ fn main() {
     // slot for hours and then becomes the build. It must start no hook
     // deadline and install no signal handler, so it is decided before either.
     #[cfg(unix)]
+    if let Some(code) = waylode_lib::isolation::landlock::maybe_run_sandbox_exec() {
+        std::process::exit(code);
+    }
+    #[cfg(unix)]
     if let Some(code) = hooks::lease_wrapper::maybe_run() {
         std::process::exit(code);
     }
@@ -2135,9 +2139,12 @@ mod tests {
             remove_waylode_hooks_from_settings,
         };
 
+        /// One recorded CLI call: program, arguments, extra environment.
+        type RecordedCall = (String, Vec<String>, Vec<(String, String)>);
+
         struct RecordingRunner {
-            adds: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
-            removes: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
+            adds: RefCell<Vec<RecordedCall>>,
+            removes: RefCell<Vec<RecordedCall>>,
             registered_cmd: RefCell<Option<String>>,
         }
         impl CliRunner for RecordingRunner {

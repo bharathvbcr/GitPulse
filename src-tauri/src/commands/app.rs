@@ -65,6 +65,30 @@ pub async fn cmd_agent_connect_apply(
     off_thread(move || Ok(crate::agent_connect::apply_for_this_app_with_options(&opts))).await
 }
 
+/// Previews offline plugin bundle installation, status, or uninstallation.
+/// Always read-only: enforces `dry_run = true` so preview calls never mutate disk.
+#[tauri::command(async)]
+pub async fn cmd_plugin_bundle_plan(
+    options: Option<crate::plugin_bundle::PluginOptions>,
+) -> Result<crate::plugin_bundle::PluginPlan, IpcError> {
+    let opts = crate::plugin_bundle::read_only_plan_options(options);
+    off_thread(move || Ok(crate::plugin_bundle::run_for_this_host(&opts).plan)).await
+}
+
+/// Applies an offline plugin bundle operation (install or uninstall) after
+/// user confirmation. Re-plans before and after applying so the returned
+/// outcome reflects live disk state.
+#[tauri::command(async)]
+pub async fn cmd_plugin_bundle_apply(
+    options: Option<crate::plugin_bundle::PluginOptions>,
+) -> Result<crate::plugin_bundle::PluginOutcome, IpcError> {
+    let opts = options.unwrap_or_else(|| crate::plugin_bundle::PluginOptions {
+        operation: crate::plugin_bundle::PluginOperation::Install,
+        ..crate::plugin_bundle::PluginOptions::default()
+    });
+    off_thread(move || Ok(crate::plugin_bundle::run_for_this_host(&opts))).await
+}
+
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
 /// whether a sibling checkout can feed an in-app install.
 #[tauri::command(async)]
@@ -570,10 +594,7 @@ pub async fn cmd_turn_checkpoint_settings_save(
     enabled: bool,
 ) -> Result<TurnCheckpointSettingsView, IpcError> {
     off_thread(move || {
-        crate::tool_config::set_turn_checkpoint_settings(
-            crate::tool_config::TurnCheckpointSettings { enabled },
-        )
-        .map_err(CommandError::from)?;
+        crate::tool_config::set_turn_checkpoints_enabled(enabled).map_err(CommandError::from)?;
         Ok(TurnCheckpointSettingsView::from_stored(
             crate::tool_config::turn_checkpoint_settings(),
         ))

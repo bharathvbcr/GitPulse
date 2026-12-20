@@ -686,11 +686,11 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
             continue;
         };
         let canon_a = merged[i].members[0].number;
-        for j in (i + 1)..merged.len() {
-            let Some(ref fp_b) = merged[j].ast_fp else {
+        for other in &merged[(i + 1)..] {
+            let Some(ref fp_b) = other.ast_fp else {
                 continue;
             };
-            let canon_b = merged[j].members[0].number;
+            let canon_b = other.members[0].number;
             let pair = if canon_a < canon_b {
                 (canon_a, canon_b)
             } else {
@@ -1998,13 +1998,13 @@ mod tests {
         assert!(Command::new("git")
             .args(["add", "lib.rs"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         assert!(Command::new("git")
             .args(["commit", "-m", "add lib.rs"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .unwrap()
             .success());
 
@@ -2172,13 +2172,13 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         assert!(Command::new("git")
             .args(["add", "lib.rs", "config.json"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .unwrap()
             .success());
         assert!(Command::new("git")
             .args(["commit", "-m", "add lib.rs and config.json"])
             .current_dir(dir.path())
-            .status()
+            .status_locked()
             .unwrap()
             .success());
 
@@ -2191,7 +2191,7 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             assert!(Command::new("git")
                 .args(["checkout", "-B", &branch, "main"])
                 .current_dir(dir.path())
-                .status()
+                .status_locked()
                 .unwrap()
                 .success());
             std::fs::write(dir.path().join("lib.rs"), rs).unwrap();
@@ -2199,20 +2199,20 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             assert!(Command::new("git")
                 .args(["add", "lib.rs", "config.json"])
                 .current_dir(dir.path())
-                .status()
+                .status_locked()
                 .unwrap()
                 .success());
             assert!(Command::new("git")
                 .args(["commit", "-m", &format!("PR {pr_num}")])
                 .current_dir(dir.path())
-                .status()
+                .status_locked()
                 .unwrap()
                 .success());
             let sha = String::from_utf8(
                 Command::new("git")
                     .args(["rev-parse", "HEAD"])
                     .current_dir(dir.path())
-                    .output()
+                    .output_locked()
                     .unwrap()
                     .stdout,
             )
@@ -2222,13 +2222,13 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             assert!(Command::new("git")
                 .args(["update-ref", &format!("{PR_REF_PREFIX}{pr_num}/head"), &sha])
                 .current_dir(dir.path())
-                .status()
+                .status_locked()
                 .unwrap()
                 .success());
             assert!(Command::new("git")
                 .args(["checkout", "main"])
                 .current_dir(dir.path())
-                .status()
+                .status_locked()
                 .unwrap()
                 .success());
         };

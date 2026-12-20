@@ -4710,9 +4710,12 @@ pub fn turn_checkpoint_settings_in(dir: &Path) -> TurnCheckpointSettings {
         .unwrap_or_default()
 }
 
-pub fn set_turn_checkpoint_settings(next: TurnCheckpointSettings) -> Result<(), String> {
+/// Turns turn checkpoints on or off. Only the switch changes: keys a newer
+/// build stored beside it ([`TurnCheckpointSettings::extra`]) are kept, which
+/// replacing the whole block would drop on every save.
+pub fn set_turn_checkpoints_enabled(enabled: bool) -> Result<(), String> {
     update(|cfg| {
-        cfg.turn_checkpoints = next;
+        cfg.turn_checkpoints.enabled = enabled;
         Ok(())
     })
 }
@@ -5257,6 +5260,34 @@ mod tests {
     fn write_raw(path: &Path, json: &str) {
         fs::write(path, json).unwrap();
         invalidate_cache();
+    }
+
+    /// Saving the turn-checkpoint switch keeps keys a newer build stored in the
+    /// same block, and changes nothing but `enabled`.
+    #[test]
+    fn saving_the_turn_checkpoint_switch_keeps_unknown_keys() {
+        with_temp_config(|path| {
+            write_raw(
+                path,
+                r#"{"version":1,"turn_checkpoints":{"enabled":false,"retention_days":7}}"#,
+            );
+            set_turn_checkpoints_enabled(true).unwrap();
+            let stored = turn_checkpoint_settings();
+            assert!(stored.enabled);
+            assert_eq!(
+                stored.extra.get("retention_days"),
+                Some(&serde_json::json!(7)),
+                "a newer build's key was dropped: {:?}",
+                stored.extra
+            );
+            set_turn_checkpoints_enabled(false).unwrap();
+            let stored = turn_checkpoint_settings();
+            assert!(!stored.enabled);
+            assert_eq!(
+                stored.extra.get("retention_days"),
+                Some(&serde_json::json!(7))
+            );
+        });
     }
 
     /// A webview can call the save command directly, so a new binary path or

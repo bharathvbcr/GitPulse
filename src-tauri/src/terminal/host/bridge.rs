@@ -118,12 +118,9 @@ where
     W: Write + Send + 'static,
 {
     let mut first = [0u8; 1];
-    match read_one(&mut stdin, &mut first)? {
-        false => {
-            let _ = stream.shutdown(Shutdown::Both);
-            return Ok(());
-        }
-        true => {}
+    if !read_one(&mut stdin, &mut first)? {
+        let _ = stream.shutdown(Shutdown::Both);
+        return Ok(());
     }
     let is_ndjson = matches!(first[0], b'{' | b' ' | b'\t' | b'\r' | b'\n');
     let chained = io::Cursor::new(first).chain(stdin);

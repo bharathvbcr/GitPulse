@@ -775,7 +775,7 @@ fn test_corrupt_dag_cycle_and_disconnected_subgraphs() {
     let mut solver = LaneSolver::new(12);
 
     // Create a cyclic graph: c1 -> c2 -> c1 (simulating corrupt or circular git graph)
-    let cyclic_commits = vec![
+    let cyclic_commits = [
         RawCommitNode {
             id: "c1".to_string(),
             parent_ids: vec!["c2".to_string()],
