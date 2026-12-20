@@ -413,3 +413,20 @@ describe("ConflictEditor external mergetool and multi-file bulk resolve", () => 
   });
 });
 
+describe("ConflictEditor ODB proposal discovery and handoff", () => {
+  it("lists proposals via listConflictProposals instead of truncated nonStandardRefInventory", () => {
+    expect(source).toContain("listConflictProposals(repo)");
+    expect(source).not.toContain("nonStandardRefInventory");
+    expect(source).toContain("{item.requested_by} · {item.resolver} · {item.ref_name}");
+  });
+
+  it("consumes pending conflictsProposalRequest handoff and invokes inspectProposal", () => {
+    expect(source).toContain("const requestedRef = $conflictsProposalRequest;");
+    expect(source).toContain("const refName = takeConflictsProposalRef();");
+    expect(source).toContain("proposalPanelOpen = true;");
+    expect(source).toContain("selectedProposalRef = refName;");
+    expect(source).toContain("void inspectProposal(refName);");
+    expect(source).toContain('bind:open={proposalPanelOpen}');
+  });
+});
+

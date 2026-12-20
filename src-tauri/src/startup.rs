@@ -354,8 +354,8 @@ mod tests {
             "ModWatcher::start must not run synchronously before window creation"
         );
         assert!(
-            !lib_rs.contains("bridge_migration::run_bridge_handoff_default()"),
-            "bridge_migration::run_bridge_handoff_default() must run in startup::spawn_post_webview_tasks, not synchronously in lib.rs setup"
+            !lib_rs.contains("bridge_migration::run_bridge_handoff_default"),
+            "bridge_migration::run_bridge_handoff_default must run in startup::spawn_post_webview_tasks, not synchronously in lib.rs setup"
         );
     }
 }

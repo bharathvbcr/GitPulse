@@ -139,6 +139,7 @@
     getMergetoolConfig,
     launchMergetool,
     bulkResolveConflicts,
+    listConflictProposals,
     type BulkResolveSide,
     type ConflictDraft,
     type ConflictFileChoice,
@@ -148,12 +149,13 @@
     type MergetoolConfig,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
+    type ProposalSummary,
     type ResolutionState,
     type ResolvedProposalLandOutcome,
     type ResolvedProposalTree,
     type WholeFileChoice,
   } from "../diff/conflictSession";
-  import { nonStandardRefInventory } from "../ops/model";
+  import { conflictsProposalRequest, takeConflictsProposalRef } from "../ui/workConflicts";
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
@@ -611,7 +613,8 @@
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
-  let proposalRefs = $state<string[]>([]);
+  let proposalItems = $state<ProposalSummary[]>([]);
+  let proposalPanelOpen = $state(false);
   let selectedProposalRef = $state("");
   let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
   let proposalTargetBranch = $state("");
@@ -622,29 +625,23 @@
   let proposalError = $state<string | null>(null);
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
   let landedProposal = $state<ResolvedProposalLandOutcome | null>(null);
+  let proposalLoadGuard: AsyncGuard | null = null;
 
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
     if (!repo) {
-      proposalRefs = [];
+      proposalItems = [];
       return;
     }
     try {
-      const inv = await nonStandardRefInventory(repo);
-      const refs: string[] = [];
-      for (const ns of inv.namespaces ?? []) {
-        for (const sample of ns.samples ?? []) {
-          if (sample.refname.startsWith("refs/gitpulse/proposals/")) {
-            refs.push(sample.refname);
-          }
-        }
-      }
-      proposalRefs = refs;
-      if (!selectedProposalRef && refs.length > 0) {
-        selectedProposalRef = refs[0];
+      const report = await listConflictProposals(repo);
+      if ($currentRepoPath !== repo) return;
+      proposalItems = report.proposals ?? [];
+      if (!selectedProposalRef && proposalItems.length > 0) {
+        selectedProposalRef = proposalItems[0].ref_name;
       }
     } catch (e) {
-      if (surfaceError) {
+      if (surfaceError && $currentRepoPath === repo) {
         proposalError = formatError(e);
       }
     }
@@ -654,12 +651,16 @@
     const repo = $currentRepoPath;
     const targetRef = (refOverride ?? selectedProposalRef).trim();
     if (!repo || !targetRef) return;
+    proposalLoadGuard?.cancel();
+    const guard = createAsyncGuard();
+    proposalLoadGuard = guard;
     proposalLoading = true;
     proposalError = null;
     resolvedProposalTree = null;
     landedProposal = null;
     try {
       const snap = await loadConflictProposal(repo, targetRef);
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       proposalSnapshot = snap;
       proposalTargetBranch = snap.target_branch ?? "";
       const nextChoices: Record<string, ProposalResolutionChoiceInput> = {};
@@ -670,10 +671,11 @@
       }
       proposalChoices = nextChoices;
     } catch (e) {
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       proposalError = formatError(e);
       reportPanelError("conflict", e);
     } finally {
-      proposalLoading = false;
+      if (guard.isLive()) proposalLoading = false;
     }
   }
 
@@ -761,9 +763,23 @@
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
-      proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
+      proposalLoadGuard?.cancel(); proposalLoading = false;
+      proposalItems = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
       proposalChoices = {}; proposalError = null; resolvedProposalTree = null; landedProposal = null;
       void refreshProposalRefs(false);
+    });
+  });
+
+  $effect(() => {
+    const requestedRef = $conflictsProposalRequest;
+    const repo = $currentRepoPath;
+    if (!requestedRef || !repo) return;
+    untrack(() => {
+      const refName = takeConflictsProposalRef();
+      if (!refName) return;
+      proposalPanelOpen = true;
+      selectedProposalRef = refName;
+      void inspectProposal(refName);
     });
   });
 </script>
@@ -778,18 +794,20 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
-    <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
+  <details class="recovery-panel" data-testid="odb-proposal-panel" bind:open={proposalPanelOpen}>
+    <summary>Pure-ODB conflict proposals{#if proposalItems.length > 0} · {proposalItems.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
-        {#if proposalRefs.length > 0}
+        {#if proposalItems.length > 0}
           <select
             class="gp-select"
             data-testid="proposal-ref-select"
             bind:value={selectedProposalRef}
           >
-            {#each proposalRefs as refName (refName)}
-              <option value={refName}>{refName}</option>
+            {#each proposalItems as item (item.ref_name)}
+              <option value={item.ref_name}>
+                {item.requested_by} · {item.resolver} · {item.ref_name}
+              </option>
             {/each}
           </select>
         {/if}

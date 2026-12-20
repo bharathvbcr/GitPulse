@@ -59,8 +59,17 @@ pub struct HarnessStatus {
     pub error_code: String,
 }
 
+static HARNESS_PROBE_CALLS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl HarnessStatus {
+    /// Total number of `HarnessStatus::probe()` executions in this process.
+    /// Used by regression tests and benchmarks to verify probe deduplication.
+    pub fn probe_call_count() -> u64 {
+        HARNESS_PROBE_CALLS.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     pub fn probe() -> Self {
+        HARNESS_PROBE_CALLS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         match sidecar::handshake() {
             Ok((binary, hello)) => HarnessStatus {
                 available: true,

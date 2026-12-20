@@ -922,3 +922,12 @@ describe("gate posture on the tab strip (spec 004 T-05)", () => {
     expect(source).toContain("const { [id]: _isolation, ...isolations } = tabIsolation;");
   });
 });
+
+describe("TerminalPanel split-peer polling visibility gate", () => {
+  it("gates fetchAgentPeers and the 30s timer on visible via startSplitPeersPolling", () => {
+    expect(source).toContain("startSplitPeersPolling({");
+    expect(source).toContain("const isVisible = visible;");
+    expect(source).toContain("visible: isVisible,");
+    expect(source).toContain("fetchPeers: fetchAgentPeers,");
+  });
+});

@@ -1,6 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { whenMainReady } from "../boot/bootReady";
 import { invoke } from "../ipc/invoke";
 import type { MaviSummary } from "../mavi/types";
 import type { TokenTotals } from "../ledger/runTimeline";
@@ -95,6 +96,22 @@ export const spendApi = {
   saveBreakers: async (config: SpendBreakerConfig): Promise<SpendBreakerConfig> =>
     invoke<SpendBreakerConfig>("cmd_spend_breakers_save", { config }),
 };
+
+/**
+ * Waits for `cmd_main_ready` before invoking `cmd_spend_summary` so the
+ * monthly ledger scan never contends with initial hydration or first paint.
+ * Re-checks `isCurrent()` after waking so superseded or unmounted HUD
+ * instances skip the IPC.
+ */
+export async function fetchSpendSummaryWhenReady(
+  repoPath: string,
+  isCurrent: () => boolean,
+  summaryFn: (repo: string) => Promise<SpendSummary> = spendApi.summary,
+): Promise<SpendSummary | null> {
+  await whenMainReady();
+  if (!isCurrent()) return null;
+  return summaryFn(repoPath);
+}
 
 /**
  * Estimates USD cost from token totals when no explicit `costUsd` was reported.
