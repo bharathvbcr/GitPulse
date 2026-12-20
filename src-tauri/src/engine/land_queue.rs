@@ -3372,7 +3372,36 @@ impl LandQueueRegistry {
             });
         }
         let conflict_cache = &lane.conflict_cache;
-        let indices: Vec<usize> = (0..batch.len()).collect();
+        let mut indices: Vec<usize> = (0..batch.len()).collect();
+        if batch.len() > 1 {
+            let plan_tip = read_target_tip(&repo, &lane.key.target_branch)
+                .unwrap_or_else(|_| spec_base_tip.to_string());
+            let planned = plan_remaining_lanes(
+                &repo,
+                &plan_tip,
+                &batch,
+                &indices,
+                &[],
+                self.config.plan_budget_ms,
+            );
+            if planned.groups.len() > 1
+                || planned
+                    .degraded_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("violated dependency order"))
+            {
+                return Some(SpeculativePrepared {
+                    batch,
+                    base_tip: spec_base_tip.to_string(),
+                    prepared: SpeculativePrepOutcome::NeedsFullExecution,
+                });
+            }
+            if planned.plan_applied {
+                if let Some(single_group) = planned.groups.into_iter().next() {
+                    indices = single_group;
+                }
+            }
+        }
         let attempt = match self.run_quarantine_attempt(
             &repo,
             &lane.key.target_branch,
@@ -4941,6 +4970,53 @@ fn plan_remaining_lanes(
         }
     }
 
+    plan_batches_from_report(remaining, oid_to_indices, report)
+}
+
+/// Lightweight post-plan invariant validator ensuring every directed dependency edge
+/// (`"a_calls_b"` / `"b_calls_a"`) places the callee in a strictly earlier compatible
+/// batch than the caller. Fails closed if an older `devmap-serve` binary or a regressed
+/// vendor sync ever returns an inverted batch order.
+fn validate_dependency_batch_order(
+    report: &devmap_query::MergeQueuePlanReport,
+) -> Result<(), String> {
+    let mut target_batch: HashMap<&str, usize> = HashMap::new();
+    for (pos, cb) in report.compatible_batches.iter().enumerate() {
+        for target in &cb.targets {
+            target_batch.entry(target.as_str()).or_insert(pos);
+        }
+    }
+
+    for edge in &report.conflict_matrix {
+        let (callee, caller) = match edge.dependency_direction.as_deref() {
+            Some("a_calls_b") => (edge.target_b.as_str(), edge.target_a.as_str()),
+            Some("b_calls_a") => (edge.target_a.as_str(), edge.target_b.as_str()),
+            _ => continue,
+        };
+        match (target_batch.get(callee), target_batch.get(caller)) {
+            (Some(&callee_batch), Some(&caller_batch)) if callee_batch < caller_batch => {}
+            (Some(&callee_batch), Some(&caller_batch)) => {
+                return Err(format!(
+                    "merge-queue plan violated dependency order: callee `{callee}` (batch {callee_batch}) must precede caller `{caller}` (batch {caller_batch}); falling back to FIFO order"
+                ));
+            }
+            (None, Some(&caller_batch)) => {
+                return Err(format!(
+                    "merge-queue plan violated dependency order: callee `{callee}` missing from compatible_batches while caller `{caller}` is in batch {caller_batch}; falling back to FIFO order"
+                ));
+            }
+            _ => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn plan_batches_from_report(
+    remaining: &[usize],
+    mut oid_to_indices: HashMap<String, Vec<usize>>,
+    report: devmap_query::MergeQueuePlanReport,
+) -> PlannedBatches {
     if !report.verified || report.compatible_batches.is_empty() {
         let reason = report.degraded_reason.unwrap_or_else(|| {
             format!(
@@ -4948,6 +5024,10 @@ fn plan_remaining_lanes(
                 report.status
             )
         });
+        return fifo_fallback(remaining, Some(reason));
+    }
+
+    if let Err(reason) = validate_dependency_batch_order(&report) {
         return fifo_fallback(remaining, Some(reason));
     }
 
@@ -10560,6 +10640,473 @@ qa = "require_full_suite"
             "callee commit must be ancestor of caller commit"
         );
         assert_ne!(callee_out.landed_oid, caller_out.landed_oid);
+    }
+
+    fn seed_indexed_repo_with_shared_callee_and_two_callers_csr() -> tempfile::TempDir {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main", "."]);
+        git(repo, &["config", "user.email", "test@gitpulse.local"]);
+        git(repo, &["config", "user.name", "GitPulse Tester"]);
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let caller_1_src = "pub fn probe_caller_1() -> i32 { crate::callee::probe_callee() }\n";
+        let caller_2_src = "pub fn probe_caller_2() -> i32 { crate::callee::probe_callee() }\n";
+        let callee_src = "pub fn probe_callee() -> i32 { 1 }\n";
+        std::fs::write(repo.join("src/caller_1.rs"), caller_1_src).unwrap();
+        std::fs::write(repo.join("src/caller_2.rs"), caller_2_src).unwrap();
+        std::fs::write(repo.join("src/callee.rs"), callee_src).unwrap();
+        git(repo, &["add", "."]);
+        git(repo, &["commit", "-q", "-m", "initial"]);
+        crate::test_support::trust_repo(repo);
+
+        let canon = repo.canonicalize().unwrap();
+        let head_sha = git(&canon, &["rev-parse", "HEAD"]);
+        let scanned = devmap_extract::scan_tree(&canon).unwrap();
+        let hashes: BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+
+        let db = crate::codeintel::devmap_db_path(&canon.to_string_lossy());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db).unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        drop(store);
+
+        let root_str = canon.to_string_lossy().into_owned();
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, ?2, ?3)",
+            (
+                &head_sha,
+                r#"{"total_files":3,"total_symbols":3,"total_edges":2,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#,
+                &root_str,
+            ),
+        )
+        .unwrap();
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+
+        let entries = [
+            (
+                "src/caller_1.rs",
+                "probe_caller_1",
+                caller_1_src.len() as i64,
+            ),
+            (
+                "src/caller_2.rs",
+                "probe_caller_2",
+                caller_2_src.len() as i64,
+            ),
+            ("src/callee.rs", "probe_callee", callee_src.len() as i64),
+        ];
+        for (idx, (path, sym, span_end)) in entries.iter().enumerate() {
+            let id = (idx + 1) as i64;
+            let raw_hash = *hashes.get(*path).expect("scanned hash");
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, *path))
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": *path,
+                "language": "rust",
+                "content_hash": raw_hash,
+                "parse_outcome": "Clean",
+                "symbols": [{
+                    "name": *sym,
+                    "qualified_name": format!("{path}::{sym}"),
+                    "kind": "Function",
+                    "span": { "start_byte": 0, "end_byte": *span_end as usize },
+                    "is_exported": true
+                }],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+                (
+                    id,
+                    raw_hash as i64,
+                    &engine_json,
+                    &extraction_json,
+                    &grammar_ver,
+                    &analyzer_ver,
+                ),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+                 VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+            let qname = format!("{path}::{sym}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?3, 'Function', 0, ?4, 1)",
+                (id, *sym, &qname, *span_end),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                 VALUES (?1, ?2, ?3, ?4)",
+                (id << 24, *sym, &qname, *path),
+            )
+            .unwrap();
+        }
+        // Two leaf callers both call the shared callee (file 3).
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id,
+                source_symbol, target_symbol, edge_kind, confidence,
+                valid_from, valid_to)
+             VALUES
+               (0, 1, 3, 'probe_caller_1', 'probe_callee', 'Calls', 0.95, 1, NULL),
+               (1, 2, 3, 'probe_caller_2', 'probe_callee', 'Calls', 0.95, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let store = devmap_store::Store::open(&db).unwrap();
+        let (_, edge_index) = store.generation_edges_with_id().unwrap().unwrap();
+        let csr_path = devmap_store::Store::csr_sidecar_path(&db);
+        edge_index.to_csr_writer().write_to_file(&csr_path).unwrap();
+        drop(store);
+        dir
+    }
+
+    #[test]
+    fn merge_planner_lands_higher_risk_shared_callee_in_batch_zero_ahead_of_two_leaf_callers() {
+        let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        let caller_1_oid = make_branch_commit(
+            repo,
+            "feat/caller-1",
+            "src/caller_1.rs",
+            "pub fn probe_caller_1() -> i32 { crate::callee::probe_callee() + 10 }\n",
+            &base,
+        );
+        let caller_2_oid = make_branch_commit(
+            repo,
+            "feat/caller-2",
+            "src/caller_2.rs",
+            "pub fn probe_caller_2() -> i32 { crate::callee::probe_callee() + 20 }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        // Sanity check the raw planner report: shared callee has strictly higher risk_score
+        // than both leaf callers yet still lands in batch 0 ahead of both callers in batch 1.
+        let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+        let store = devmap_store::Store::open_read_only(&db_path).unwrap();
+        let targets = [
+            caller_1_oid.clone(),
+            caller_2_oid.clone(),
+            callee_oid.clone(),
+        ];
+        let mut report = devmap_query::plan_merge_queue(
+            repo,
+            &store,
+            &targets,
+            &devmap_query::MergeQueuePlanOptions {
+                base_ref: Some(base.clone()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        drop(store);
+        if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse") {
+            if let Ok(remote_report) = crate::devmap::serve::plan_merge_queue_via_mcp(
+                repo,
+                &targets,
+                Some(&base),
+                devmap_query::DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
+                devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
+                Duration::from_millis(devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+            ) {
+                report = remote_report;
+            }
+        }
+        assert!(
+            report.verified,
+            "expected verified planner report, got status={} degraded_reason={:?}",
+            report.status, report.degraded_reason
+        );
+        let callee_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == callee_oid)
+            .unwrap();
+        let caller_1_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == caller_1_oid)
+            .unwrap();
+        let caller_2_risk = report
+            .targets
+            .iter()
+            .find(|t| t.target == caller_2_oid)
+            .unwrap();
+        assert!(
+            callee_risk.risk_score > caller_1_risk.risk_score
+                && callee_risk.risk_score > caller_2_risk.risk_score,
+            "shared callee must have strictly higher risk_score ({}) than leaf callers ({}, {})",
+            callee_risk.risk_score,
+            caller_1_risk.risk_score,
+            caller_2_risk.risk_score
+        );
+
+        let reg = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(40),
+                ..Default::default()
+            },
+            passing_scratch_verifier(),
+        ));
+
+        // Submit in reverse order: [caller_1, caller_2, callee].
+        let results = reg.submit_batch_with_plan(vec![
+            LandRequest::new(repo, "feat/caller-1", "main", &caller_1_oid),
+            LandRequest::new(repo, "feat/caller-2", "main", &caller_2_oid),
+            LandRequest::new(repo, "feat/callee", "main", &callee_oid),
+        ]);
+        assert_eq!(results.len(), 3);
+
+        let (c1_res, c1_meta) = &results[0];
+        let (c2_res, c2_meta) = &results[1];
+        let (callee_res, callee_meta) = &results[2];
+        let c1_out = c1_res.as_ref().expect("caller-1 should land");
+        let c2_out = c2_res.as_ref().expect("caller-2 should land");
+        let callee_out = callee_res.as_ref().expect("callee should land");
+
+        assert!(callee_meta.plan_applied);
+        assert!(c1_meta.plan_applied);
+        assert!(c2_meta.plan_applied);
+        assert_eq!(callee_meta.batch_index, Some(0));
+        assert_eq!(c1_meta.batch_index, Some(1));
+        assert_eq!(c2_meta.batch_index, Some(1));
+
+        // Callee commit must be an ancestor of both caller commits on main.
+        assert!(git(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &callee_out.landed_oid,
+                &c1_out.landed_oid
+            ],
+        )
+        .is_empty());
+        assert!(git(
+            repo,
+            &[
+                "merge-base",
+                "--is-ancestor",
+                &callee_out.landed_oid,
+                &c2_out.landed_oid
+            ],
+        )
+        .is_empty());
+    }
+
+    #[test]
+    fn plan_batches_from_report_fails_closed_to_fifo_on_inverted_dependency_edge() {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        for (direction, target_a, target_b) in [
+            ("a_calls_b", caller_oid.clone(), callee_oid.clone()),
+            ("b_calls_a", callee_oid.clone(), caller_oid.clone()),
+        ] {
+            let report = devmap_query::MergeQueuePlanReport {
+                index_state: devmap_query::IndexState::Ready,
+                recovery_action: None,
+                source_freshness: devmap_query::SourceFreshness::default(),
+                status: "conflicts".to_string(),
+                verified: true,
+                csr_graph_available: true,
+                csr_generation: Some(1),
+                base_head_sha: None,
+                degraded_reason: None,
+                diagnostic_note: None,
+                has_conflicts: Some(true),
+                targets_requested: 2,
+                targets_analyzed: 2,
+                truncated: false,
+                targets: vec![],
+                recommended_order: vec![caller_oid.clone(), callee_oid.clone()],
+                conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                    target_a,
+                    target_b,
+                    relation: "caller_callee_1hop".to_string(),
+                    direct_symbol_overlap: 0,
+                    path_add_add_collisions: 0,
+                    caller_callee_links: 1,
+                    git_merge_tree_conflict: false,
+                    direct_symbols: vec![],
+                    added_path_collisions: vec![],
+                    caller_callee_edges: vec![],
+                    merge_tree_paths: vec![],
+                    dependency_direction: Some(direction.to_string()),
+                    semantic_interference_findings: vec![],
+                }],
+                compatible_batches: vec![
+                    devmap_query::CompatibleBatch {
+                        batch_index: 0,
+                        targets: vec![caller_oid.clone()],
+                        max_risk_score: 28,
+                        total_risk_score: 28,
+                    },
+                    devmap_query::CompatibleBatch {
+                        batch_index: 1,
+                        targets: vec![callee_oid.clone()],
+                        max_risk_score: 73,
+                        total_risk_score: 73,
+                    },
+                ],
+                experimental_semantic_conflict_status: None,
+            };
+
+            let mut oid_to_indices = HashMap::new();
+            oid_to_indices.insert(caller_oid.clone(), vec![0]);
+            oid_to_indices.insert(callee_oid.clone(), vec![1]);
+
+            let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+            assert!(
+                !planned.plan_applied,
+                "inverted {direction} edge must fail closed to FIFO"
+            );
+            assert_eq!(planned.groups, vec![vec![0, 1]]);
+            assert!(
+                planned
+                    .degraded_reason
+                    .as_deref()
+                    .is_some_and(|r| r.contains("violated dependency order")),
+                "expected diagnostic degraded_reason for {direction}, got: {:?}",
+                planned.degraded_reason
+            );
+        }
+    }
+
+    #[test]
+    fn run_speculative_slot_defers_multi_batch_caller_callee_stack_to_needs_full_execution() {
+        let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "main"]);
+
+        let caller_1_oid = make_branch_commit(
+            repo,
+            "feat/caller-1",
+            "src/caller_1.rs",
+            "pub fn probe_caller_1() -> i32 { crate::callee::probe_callee() + 10 }\n",
+            &base,
+        );
+        let caller_2_oid = make_branch_commit(
+            repo,
+            "feat/caller-2",
+            "src/caller_2.rs",
+            "pub fn probe_caller_2() -> i32 { crate::callee::probe_callee() + 20 }\n",
+            &base,
+        );
+        let callee_oid = make_branch_commit(
+            repo,
+            "feat/callee",
+            "src/callee.rs",
+            "pub fn probe_callee() -> i32 { 42 }\n",
+            &base,
+        );
+        git(repo, &["checkout", "-q", "main"]);
+
+        let verify_calls = Arc::new(AtomicUsize::new(0));
+        let verify_calls_clone = Arc::clone(&verify_calls);
+        let reg = LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(1),
+                speculative_train_enabled: true,
+                ..Default::default()
+            },
+            Arc::new(move |_repo: &Path, _candidate: &str| {
+                verify_calls_clone.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }),
+        );
+
+        let lane = Arc::new(Lane {
+            key: LaneKey {
+                repo_common_dir: repo.join(".git"),
+                target_branch: "main".to_string(),
+            },
+            queue: Mutex::new(VecDeque::new()),
+            cv: Condvar::new(),
+            max_size: Mutex::new(8),
+            conflict_cache: Mutex::new(ConflictVerdictCache::new()),
+            active_speculation: Mutex::new(None),
+        });
+
+        {
+            let mut q = lane.queue.lock().unwrap();
+            let past = Instant::now() - Duration::from_secs(1);
+            for (id, (branch, oid)) in [
+                ("feat/caller-1", &caller_1_oid),
+                ("feat/caller-2", &caller_2_oid),
+                ("feat/callee", &callee_oid),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut req = LandRequest::new(repo, branch, "main", oid);
+                req.verify_in_scratch = true;
+                q.push_back(Arc::new(QueueEntry {
+                    id: (id + 1) as u64,
+                    req,
+                    enqueued: past,
+                    state: Mutex::new(EntryState::Queued),
+                    outcome: Mutex::new(None),
+                    plan_meta: Mutex::new(LandPlanMeta::default()),
+                    done_cv: Condvar::new(),
+                }));
+            }
+        }
+
+        let stop_flag = AtomicBool::new(false);
+        let prepared = reg
+            .run_speculative_slot(&lane, &base, 1, &stop_flag)
+            .expect("speculative slot should return a SpeculativePrepared outcome");
+        assert!(
+            matches!(
+                prepared.prepared,
+                SpeculativePrepOutcome::NeedsFullExecution
+            ),
+            "multi-batch caller-callee stack must defer to NeedsFullExecution"
+        );
+        assert_eq!(
+            verify_calls.load(Ordering::SeqCst),
+            0,
+            "speculative slot must not verify a caller ahead of its unlanded callee"
+        );
     }
 
     #[test]

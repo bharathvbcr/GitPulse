@@ -495,13 +495,77 @@ impl Resolver {
                 .external_module_roots
                 .get(caller_file)
                 .is_some_and(|roots| roots.contains(root))
+                || self
+                    .rust_cargo_external_roots
+                    .get(caller_file)
+                    .is_some_and(|roots| roots.contains(root))
             {
                 return true;
             }
         }
-        self.external_imports
+        if self
+            .external_imports
             .get(caller_file)
             .is_some_and(|imports| imports.contains_key(type_name))
+        {
+            return true;
+        }
+        if self
+            .import_bindings
+            .get(caller_file)
+            .is_some_and(|bindings| bindings.contains_key(type_name))
+        {
+            return false;
+        }
+        // A split-file child module writing `use super::*;` inherits its parent
+        // module's external imports (e.g. `use tree_sitter::{Node, Tree};` in
+        // `treesitter.rs` used from `treesitter/calls.rs`).
+        let mut current = vec![caller_file.to_string()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for file in &current {
+                let has_super_glob = self
+                    .rust_site_scope
+                    .get(file)
+                    .is_some_and(|scope| scope.visible_globs(0).contains(&"super"));
+                if !has_super_glob {
+                    continue;
+                }
+                for parent in self.rust_module_graph.parent_files_of(file) {
+                    let parent_declares_local =
+                        self.symbol_index.get(type_name).into_iter().flatten().any(
+                            |(path, kind, candidate_family, _)| {
+                                path == &parent
+                                    && LangFamily::Rust.admits(*candidate_family)
+                                    && matches!(
+                                        kind,
+                                        SymbolKind::Class
+                                            | SymbolKind::Struct
+                                            | SymbolKind::Enum
+                                            | SymbolKind::Interface
+                                            | SymbolKind::Trait
+                                    )
+                            },
+                        );
+                    if parent_declares_local {
+                        return false;
+                    }
+                    if self
+                        .external_imports
+                        .get(&parent)
+                        .is_some_and(|imports| imports.contains_key(type_name))
+                    {
+                        return true;
+                    }
+                    next.push(parent);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            current = next;
+        }
+        false
     }
 
     /// The indexed type declares no member of this name on itself, on any

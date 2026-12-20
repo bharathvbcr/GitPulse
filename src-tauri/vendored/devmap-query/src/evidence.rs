@@ -115,6 +115,10 @@ pub struct RankedEvidenceFile {
 /// An `ask` answer grouped by file. Envelope fields are `ask`'s, unchanged.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EvidencePack {
+    #[serde(default)]
+    pub index_state: crate::model::IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<crate::model::RecoveryAction>,
     pub files: Vec<EvidenceFile>,
     /// Full deduplicated file-level ranking before snippet token budgeting,
     /// capped at [`EVIDENCE_MAX_RANKED_FILES`].
@@ -273,6 +277,8 @@ pub fn assemble(
         .collect();
 
     Ok(EvidencePack {
+        index_state: crate::model::IndexState::Ready,
+        recovery_action: None,
         files,
         ranked_files: Vec::new(),
         related_tests,
