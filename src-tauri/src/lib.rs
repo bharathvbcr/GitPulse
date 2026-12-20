@@ -1084,6 +1084,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_mcp_info,
             cmd_agent_connect_plan,
             cmd_agent_connect_apply,
+            cmd_plugin_bundle_plan,
+            cmd_plugin_bundle_apply,
             cmd_external_tools_status,
             cmd_external_tool_install,
             cmd_external_tool_install_cancel,
