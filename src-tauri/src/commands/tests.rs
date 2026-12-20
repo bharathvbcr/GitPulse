@@ -529,21 +529,41 @@ fn conflict_save_surfaces_the_file_verdict_not_only_the_last_command() {
 
 /// Lockstep test for commit_amend_argv against GitWriter::commit_inner's
 /// branching: empty-message amend is --amend --no-edit, everything else
-/// is -m <msg> with an optional trailing --amend.
+/// is -m <msg> with an optional trailing --amend, and no_verify appends
+/// --no-verify at the end.
 #[test]
 fn commit_amend_argv_mirrors_commit_inner() {
     assert_eq!(
-        commit_amend_argv("feat: thing", false),
+        commit_amend_argv("feat: thing", false, false),
         vec!["git", "commit", "-m", "feat: thing"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", true),
+        commit_amend_argv("feat: thing", false, true),
+        vec!["git", "commit", "-m", "feat: thing", "--no-verify"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: thing", true, false),
         vec!["git", "commit", "-m", "feat: thing", "--amend"]
     );
-    // The Squash/Fixup path amends with no message at all.
     assert_eq!(
-        commit_amend_argv("", true),
+        commit_amend_argv("feat: thing", true, true),
+        vec![
+            "git",
+            "commit",
+            "-m",
+            "feat: thing",
+            "--amend",
+            "--no-verify"
+        ]
+    );
+    // The Squash/Fixup and amend no-edit paths amend with no message at all.
+    assert_eq!(
+        commit_amend_argv("", true, false),
         vec!["git", "commit", "--amend", "--no-edit"]
+    );
+    assert_eq!(
+        commit_amend_argv("", true, true),
+        vec!["git", "commit", "--amend", "--no-edit", "--no-verify"]
     );
 }
 
@@ -555,8 +575,12 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
         .collect();
     assert_eq!(add_argv, vec!["git", "add", "--all"]);
     assert_eq!(
-        commit_amend_argv("feat: all", false),
+        commit_amend_argv("feat: all", false, false),
         vec!["git", "commit", "-m", "feat: all"]
+    );
+    assert_eq!(
+        commit_amend_argv("feat: all", false, true),
+        vec!["git", "commit", "-m", "feat: all", "--no-verify"]
     );
 }
 

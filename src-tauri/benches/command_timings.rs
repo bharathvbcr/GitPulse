@@ -68,6 +68,17 @@ const TIPS_SPEC: Spec = Spec {
     linked_worktrees: 0,
 };
 
+/// The Work-view snapshot fixture: 49 linked worktrees (50 in all), each with
+/// a dirty file, plus anchor-ledger bindings and a parked operation so both the
+/// legacy multi-command sequence and `build_work_snapshot` exercise every facet.
+const WORK_SNAPSHOT_SPEC: Spec = Spec {
+    files: 40,
+    dirs: 4,
+    extra_commits: 4,
+    touch: 2,
+    linked_worktrees: 49,
+};
+
 /// Refs in the tip-counts fixture.
 const TIP_REFS: usize = 2000;
 
@@ -780,6 +791,183 @@ fn main() {
         return;
     }
 
+    // 50-worktree Work-view snapshot A/B: legacy multi-command sequence vs
+    // composite `work_snapshot::build_work_snapshot`.
+    let work_snapshot_cases = || -> Vec<Case<'_>> {
+        use std::collections::{HashMap, HashSet};
+        use waylode_lib::engine::git_cli::{git_text, validate_repo};
+        use waylode_lib::engine::repo_op;
+        use waylode_lib::work_snapshot::{
+            build_work_snapshot, LEDGER_WINDOW, MAX_BINDING_LOOKUPS, MAX_OPERATION_PROBES,
+            MAX_TITLE_LOOKUPS,
+        };
+
+        let ws_repo = build_repo(&temp.path().join("work-snapshot-50wt"), &WORK_SNAPSHOT_SPEC);
+        let ws_path = ws_repo.path().to_string();
+        let initial_wts =
+            waylode_lib::engine::worktree::list_worktrees_scanned(&ws_path, ScanDepth::Listing)
+                .expect("list 50 worktrees");
+        assert_eq!(
+            initial_wts.len(),
+            WORK_SNAPSHOT_SPEC.linked_worktrees + 1,
+            "work_snapshot fixture must have 50 worktrees"
+        );
+        // Bind 10 linked worktrees in the anchor ledger so bindings & scopes run.
+        for (idx, wt) in initial_wts.iter().skip(1).take(10).enumerate() {
+            waylode_lib::ledger::bindings::bind(&ws_path, &wt.path, &format!("TASK-{idx:02}"))
+                .expect("bind fixture worktree");
+        }
+        // Park a merge marker on one linked worktree to exercise repo_op::detect.
+        let parked_wt = Path::new(&initial_wts[11].path);
+        let parked_git_dir_raw =
+            git_text(parked_wt, &["rev-parse", "--git-dir"]).expect("rev-parse --git-dir");
+        let parked_git_dir = {
+            let p = std::path::PathBuf::from(parked_git_dir_raw.trim());
+            if p.is_absolute() {
+                p
+            } else {
+                parked_wt.join(p)
+            }
+        };
+        let head_oid = git_text(parked_wt, &["rev-parse", "HEAD"])
+            .expect("rev-parse HEAD")
+            .trim()
+            .to_string();
+        std::fs::write(parked_git_dir.join("MERGE_HEAD"), format!("{head_oid}\n"))
+            .expect("write MERGE_HEAD");
+        let grants_file = waylode_lib::grants::grants_path(&ws_path);
+        if let Some(parent) = grants_file.parent() {
+            std::fs::create_dir_all(parent).expect("create grants parent");
+        }
+        std::fs::write(&grants_file, r#"{"grants":[]}"#).expect("write grants");
+
+        // Legacy multi-command sequence mirroring pre-consolidation `loadWork`:
+        // separate repo/anchor validation per handler, per-worktree `repo_op::detect`,
+        // per-worktree `ledger::bindings::resolve`, and `tasks::scopes`.
+        let run_baseline = |repo_path: &str| -> (usize, usize, usize) {
+            let v1 = validate_repo(repo_path).expect("validate tasks");
+            let a1 = waylode_lib::ledger::bindings::repository_address(&v1.to_string_lossy())
+                .expect("addr tasks");
+            let tasks = waylode_lib::tasks::view(&a1.anchor);
+
+            let worktrees =
+                waylode_lib::engine::worktree::list_worktrees_scanned(repo_path, ScanDepth::Dirty)
+                    .expect("list worktrees dirty");
+
+            let v2 = validate_repo(repo_path).expect("validate ledger");
+            let a2 = waylode_lib::ledger::bindings::repository_address(&v2.to_string_lossy())
+                .expect("addr ledger");
+            let ledger =
+                waylode_lib::ledger::tail(&a2.anchor, 0, LEDGER_WINDOW).expect("ledger tail");
+
+            let grants = waylode_lib::grants::view(repo_path);
+
+            let mut ops = HashMap::with_capacity(MAX_OPERATION_PROBES);
+            for wt in worktrees
+                .iter()
+                .filter(|w| !w.is_bare)
+                .take(MAX_OPERATION_PROBES)
+            {
+                let v = validate_repo(&wt.path).expect("validate wt op");
+                let op = repo_op::detect(&v).expect("detect op");
+                ops.insert(wt.path.clone(), op);
+            }
+
+            let mut bindings = HashMap::new();
+            for wt in worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+                if let Some(task_id) = waylode_lib::ledger::bindings::resolve(repo_path, &wt.path)
+                    .expect("resolve binding")
+                {
+                    bindings.insert(wt.path.clone(), task_id);
+                }
+            }
+
+            let mut seen = HashSet::new();
+            let mut task_ids = Vec::new();
+            if tasks.available && tasks.error.is_empty() {
+                for lease in &tasks.leases {
+                    if seen.insert(lease.task_id.clone()) {
+                        task_ids.push(lease.task_id.clone());
+                    }
+                }
+            }
+            for wt in worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+                if let Some(task_id) = bindings.get(&wt.path) {
+                    if seen.insert(task_id.clone()) {
+                        task_ids.push(task_id.clone());
+                    }
+                }
+            }
+            task_ids.truncate(MAX_TITLE_LOOKUPS);
+            let v3 = validate_repo(repo_path).expect("validate scopes");
+            let a3 = waylode_lib::ledger::bindings::repository_address(&v3.to_string_lossy())
+                .expect("addr scopes");
+            let scopes = waylode_lib::tasks::scopes(&a3.anchor, &task_ids).expect("tasks::scopes");
+            std::hint::black_box((&tasks, &ledger, &grants, &scopes));
+            (worktrees.len(), ops.len(), bindings.len())
+        };
+
+        let run_composite = |repo_path: &str| -> (usize, usize, usize) {
+            let snap = build_work_snapshot(repo_path, LEDGER_WINDOW);
+            assert!(
+                snap.tasks.ok
+                    && snap.worktrees.ok
+                    && snap.operations.ok
+                    && snap.bindings.ok
+                    && snap.scopes.ok
+                    && snap.ledger.ok
+                    && snap.grants.ok,
+                "composite work_snapshot returned a failed facet"
+            );
+            let wt_len = snap.worktrees.value.as_ref().map_or(0, Vec::len);
+            let op_len = snap
+                .operations
+                .value
+                .as_ref()
+                .map_or(0, |o| o.by_path.len());
+            let bind_len = snap.bindings.value.as_ref().map_or(0, |b| b.by_path.len());
+            std::hint::black_box(&snap);
+            (wt_len, op_len, bind_len)
+        };
+
+        let (_, baseline_procs) = count_git_processes(|| run_baseline(&ws_path));
+        let (_, composite_procs) = count_git_processes(|| run_composite(&ws_path));
+        let ws_path_base = ws_path.clone();
+        let ws_path_comp = ws_path;
+
+        vec![
+            Case::new("work_snapshot baseline (50 wt)", move || {
+                let (wts, ops, binds) = run_baseline(&ws_path_base);
+                Sample::default()
+                    .counter("worktrees", wts as u64)
+                    .counter("ops_probed", ops as u64)
+                    .counter("bindings_found", binds as u64)
+                    .counter("git_processes", baseline_procs)
+            }),
+            Case::new("work_snapshot composite (50 wt)", move || {
+                let (wts, ops, binds) = run_composite(&ws_path_comp);
+                Sample::default()
+                    .counter("worktrees", wts as u64)
+                    .counter("ops_probed", ops as u64)
+                    .counter("bindings_found", binds as u64)
+                    .counter("git_processes", composite_procs)
+            }),
+        ]
+    };
+
+    // `GITPULSE_BENCH_WORK_SNAPSHOT_ONLY=1` times just the 50-worktree
+    // Work-view snapshot A/B comparison without the rest of the suite.
+    if std::env::var_os("GITPULSE_BENCH_WORK_SNAPSHOT_ONLY").is_some() {
+        let rows = interleave(
+            work_snapshot_cases(),
+            report.opts.samples(15),
+            report.opts.warmup(2),
+        );
+        report.extend(rows);
+        report.finish();
+        return;
+    }
+
     let repo = build_repo(&temp.path().join("fixture"), &SPEC);
     let path = repo.path().to_string();
     let commit = head(&repo);
@@ -988,6 +1176,7 @@ fn main() {
         }),
     ]);
     cases.extend(hook_collision_cases(&repo));
+    cases.extend(work_snapshot_cases());
     let mut rows = interleave(cases, report.opts.samples(15), report.opts.warmup(2));
 
     // The cold pass: a fresh repository and transcript set per sample, built
