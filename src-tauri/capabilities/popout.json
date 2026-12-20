@@ -300,6 +300,8 @@
     "allow-cmd-revoke-repository-trust",
     "allow-cmd-adopt-ledger",
     "allow-cmd-save-conflict",
+    "allow-cmd-auto-resolve-conflict",
+    "allow-cmd-auto-resolve-all-conflicts",
     "allow-cmd-save-export",
     "allow-cmd-scan-coverage",
     "allow-cmd-scan-deps-health",

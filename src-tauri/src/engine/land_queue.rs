@@ -874,6 +874,15 @@ pub fn global_land_queue() -> &'static LandQueueRegistry {
     LandQueueRegistry::global().as_ref()
 }
 
+/// Prunes old DevMap generations for `repo` while pinning every merge-base SHA
+/// currently referenced by active entries in the global [`LandQueueRegistry`].
+pub fn prune_devmap_generations_with_active_pins(
+    repo: &Path,
+    keep_generations: usize,
+) -> Result<usize, String> {
+    global_land_queue().prune_devmap_generations_for_repo(repo, keep_generations)
+}
+
 #[derive(Clone)]
 enum RegistryRef {
     Arc(Arc<LandQueueRegistry>),
@@ -950,6 +959,90 @@ impl LandQueueRegistry {
             #[cfg(test)]
             speculative_lookahead_runs: std::sync::atomic::AtomicUsize::new(0),
         }
+    }
+
+    /// Returns deduplicated merge-base SHAs for every queued or executing land
+    /// entry targeting `repo`, so DevMap generation pruning can pin in-flight
+    /// base generations while branches remain queued.
+    pub fn active_merge_base_shas(&self, repo: &Path) -> Vec<String> {
+        let common_dir = resolve_git_common_dir(repo)
+            .ok()
+            .and_then(|p| p.canonicalize().ok())
+            .or_else(|| repo.canonicalize().ok())
+            .unwrap_or_else(|| repo.to_path_buf());
+
+        let matching_lanes: Vec<Arc<Lane>> = {
+            let inner = self
+                .inner
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            inner
+                .lanes
+                .iter()
+                .filter(|(key, _)| key.repo_common_dir == common_dir)
+                .map(|(_, lane)| Arc::clone(lane))
+                .collect()
+        };
+
+        let mut active_pairs: Vec<(String, String)> = Vec::new();
+        for lane in matching_lanes {
+            let q = lane
+                .queue
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            for entry in q.iter() {
+                if entry.is_canceled() {
+                    continue;
+                }
+                let state = *entry
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if state != EntryState::Done {
+                    active_pairs.push((
+                        entry.req.target_branch.clone(),
+                        entry.req.source_oid.clone(),
+                    ));
+                }
+            }
+        }
+
+        let mut pinned = Vec::new();
+        let mut seen = HashSet::new();
+        for (target_branch, source_oid) in active_pairs {
+            let target_ref = format!("refs/heads/{target_branch}");
+            if let Ok(mb) =
+                crate::engine::git_cli::git_text(repo, &["merge-base", &target_ref, &source_oid])
+            {
+                let sha = mb.trim().to_string();
+                if !sha.is_empty() && seen.insert(sha.clone()) {
+                    pinned.push(sha);
+                }
+            }
+        }
+        pinned
+    }
+
+    /// Prunes old DevMap generations for `repo` via
+    /// [`devmap_store::Store::prune_generations_keeping`], pinning every active
+    /// Land Queue merge-base SHA so in-flight branches retain their base spans.
+    pub fn prune_devmap_generations_for_repo(
+        &self,
+        repo: &Path,
+        keep_generations: usize,
+    ) -> Result<usize, String> {
+        let canon = repo.canonicalize().unwrap_or_else(|_| repo.to_path_buf());
+        let db_path = devmap_extract::paths::store_path(&canon);
+        if !db_path.is_file() {
+            return Ok(0);
+        }
+        let pinned = self.active_merge_base_shas(&canon);
+        let pin_refs: Vec<&str> = pinned.iter().map(String::as_str).collect();
+        let store = devmap_store::Store::open(&db_path)
+            .map_err(|e| format!("failed to open DevMap store for pruning: {e}"))?;
+        store
+            .prune_generations_keeping(keep_generations, &pin_refs)
+            .map_err(|e| format!("failed to prune DevMap generations: {e}"))
     }
 
     #[cfg(test)]
@@ -10949,9 +11042,30 @@ qa = "require_full_suite"
         registry
             .submit(LandRequest::new(repo, "sym-a", "main", &oid_a))
             .expect("sym-a lands cleanly");
+
+        // Simulate DevMap re-indexing `main` after `sym-a` landed: latest
+        // generation now holds `ours_src`'s content_hash, while generation 1's
+        // base payload remains in `file_payloads`.
+        let main_after_a = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oa_start = ours_src.find("fn alpha").unwrap();
+        let oa_end = ours_src[oa_start..].find('}').unwrap() + oa_start + 1;
+        let ob_start = ours_src.find("fn beta").unwrap();
+        let ob_end = ours_src[ob_start..].find('}').unwrap() + ob_start + 1;
+        append_devmap_generation_symbols(
+            repo,
+            2,
+            2,
+            &main_after_a,
+            "src/lib.rs",
+            ours_src,
+            &[("alpha", oa_start, oa_end), ("beta", ob_start, ob_end)],
+        );
+
         let landed = registry
             .submit(LandRequest::new(repo, "sym-b", "main", &oid_b))
-            .expect("disjoint DevMap symbol edits must auto-resolve and land");
+            .expect(
+                "disjoint DevMap symbol edits must auto-resolve and land even after HEAD re-index",
+            );
         assert_eq!(
             git(repo, &["rev-parse", "refs/heads/main"]),
             landed.landed_oid
@@ -10960,6 +11074,227 @@ qa = "require_full_suite"
         let merged = git(repo, &["show", "refs/heads/main:src/lib.rs"]);
         assert!(merged.contains("use std::fs;"));
         assert!(merged.contains("use std::io;"));
+        assert!(merged.contains("10"));
+        assert!(merged.contains("20"));
+        assert!(!merged.contains("<<<<<<<"));
+    }
+
+    fn append_devmap_generation_symbols(
+        repo: &Path,
+        gen_id: i64,
+        payload_id: i64,
+        head_sha: &str,
+        rel_path: &str,
+        source: &str,
+        symbols: &[(&str, usize, usize)],
+    ) {
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let analysis = format!(
+            r#"{{"total_files":1,"total_symbols":{},"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+            symbols.len()
+        );
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                gen_id,
+                gen_id as f64,
+                head_sha,
+                &analysis,
+                canon.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        let content_hash = devmap_extract::source_identity(source) as i64;
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+        let sym_json: Vec<serde_json::Value> = symbols
+            .iter()
+            .map(|(name, start, end)| {
+                serde_json::json!({
+                    "name": name,
+                    "qualified_name": format!("{rel_path}::{name}"),
+                    "kind": "Function",
+                    "span": { "start_byte": start, "end_byte": end },
+                    "is_exported": true
+                })
+            })
+            .collect();
+        let extraction_json = serde_json::json!({
+            "file_path": rel_path,
+            "language": "rust",
+            "content_hash": content_hash as u64,
+            "parse_outcome": "Clean",
+            "symbols": sym_json,
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, 1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+            (
+                payload_id,
+                content_hash,
+                &engine_json,
+                &extraction_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE file_rows SET valid_to = ?1 WHERE file_id = 1 AND valid_to IS NULL",
+            [gen_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (1, ?1, ?2, NULL)",
+            (payload_id, gen_id),
+        )
+        .unwrap();
+        for (ord, (name, start, end)) in symbols.iter().enumerate() {
+            let qname = format!("{rel_path}::{name}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+                (
+                    payload_id,
+                    ord as i64,
+                    *name,
+                    &qname,
+                    *start as i64,
+                    *end as i64,
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tiered_resolver_pruned_generation_falls_back_to_bound_devmap_cli() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let base_src = "use std::collections::HashMap;\n\nfn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let alpha_start = base_src.find("fn alpha").unwrap();
+        let alpha_end = base_src[alpha_start..].find('}').unwrap() + alpha_start + 1;
+        let beta_start = base_src.find("fn beta").unwrap();
+        let beta_end = base_src[beta_start..].find('}').unwrap() + beta_start + 1;
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), base_src).unwrap();
+        git(repo, &["add", "src/lib.rs"]);
+        git(repo, &["commit", "-m", "base lib"]);
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Build a separate fixture DevMap store representing what the local
+        // `devmap` CLI extracts on-demand from `base_src`.
+        let cli_fixture_dir = tempfile::tempdir().unwrap();
+        seed_devmap_file_symbols(
+            cli_fixture_dir.path(),
+            &base,
+            "src/lib.rs",
+            base_src,
+            &[
+                ("alpha", alpha_start, alpha_end),
+                ("beta", beta_start, beta_end),
+            ],
+        );
+        let cli_fixture_db =
+            devmap_extract::paths::store_path(&cli_fixture_dir.path().canonicalize().unwrap());
+
+        let rel_store = devmap_extract::paths::store_path(Path::new("."));
+        let rel_store_parent = rel_store.parent().unwrap();
+        let stub_script = cli_fixture_dir.path().join("devmap-stub.sh");
+        std::fs::write(
+            &stub_script,
+            format!(
+                "#!/bin/sh\nmkdir -p '{}'\ncp '{}' '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+                rel_store_parent.display(),
+                cli_fixture_db.display(),
+                rel_store.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_script, perms).unwrap();
+
+        // Seed repo store at base, land sym-a, re-index HEAD, and prune generation 1.
+        seed_devmap_file_symbols(
+            repo,
+            &base,
+            "src/lib.rs",
+            base_src,
+            &[
+                ("alpha", alpha_start, alpha_end),
+                ("beta", beta_start, beta_end),
+            ],
+        );
+
+        let ours_src = "use std::collections::HashMap;\nuse std::fs;\n\nfn alpha() -> i32 {\n    10\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let theirs_src = "use std::collections::HashMap;\nuse std::io;\n\nfn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    20\n}\n";
+        let oid_a = make_branch_commit(repo, "sym-a", "src/lib.rs", ours_src, &base);
+        let oid_b = make_branch_commit(repo, "sym-b", "src/lib.rs", theirs_src, &base);
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        ));
+
+        registry
+            .submit(LandRequest::new(repo, "sym-a", "main", &oid_a))
+            .expect("sym-a lands cleanly");
+
+        let main_after_a = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oa_start = ours_src.find("fn alpha").unwrap();
+        let oa_end = ours_src[oa_start..].find('}').unwrap() + oa_start + 1;
+        let ob_start = ours_src.find("fn beta").unwrap();
+        let ob_end = ours_src[ob_start..].find('}').unwrap() + ob_start + 1;
+        append_devmap_generation_symbols(
+            repo,
+            2,
+            2,
+            &main_after_a,
+            "src/lib.rs",
+            ours_src,
+            &[("alpha", oa_start, oa_end), ("beta", ob_start, ob_end)],
+        );
+
+        // Prune generation 1 completely (no active pins because queue is idle).
+        let pruned = registry
+            .prune_devmap_generations_for_repo(repo, 1)
+            .expect("prune generations");
+        assert_eq!(pruned, 1, "generation 1 must be pruned");
+
+        // Bind the devmap CLI stub (without holding env_serial across the
+        // Land Queue worker thread) and verify sym-b still resolves via fallback.
+        let _binding =
+            crate::devmap::cli::bind_test_binary_for_worker(stub_script.to_string_lossy());
+        let landed = registry
+            .submit(LandRequest::new(repo, "sym-b", "main", &oid_b))
+            .expect("pruned generation must resolve via bound devmap CLI fallback");
+        assert_eq!(
+            git(repo, &["rev-parse", "refs/heads/main"]),
+            landed.landed_oid
+        );
+        let merged = git(repo, &["show", "refs/heads/main:src/lib.rs"]);
         assert!(merged.contains("10"));
         assert!(merged.contains("20"));
         assert!(!merged.contains("<<<<<<<"));

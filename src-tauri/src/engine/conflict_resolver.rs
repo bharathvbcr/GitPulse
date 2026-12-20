@@ -25,9 +25,11 @@
 //!     [`crate::diff::conflict::ConflictResolver::validate_marker_free`].
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
-use std::path::Path;
+use std::path::{Component, Path};
+use std::time::Duration;
 
 use devmap_extract::model::Span;
+use serde::{Deserialize, Serialize};
 
 use crate::diff::conflict::ConflictResolver;
 use crate::engine::land_proposals::{
@@ -36,8 +38,25 @@ use crate::engine::land_proposals::{
 
 const DEFAULT_MARKER_SIZE: usize = 7;
 
+/// Strict wall-clock budget for on-demand local `devmap` CLI base extraction
+/// when historical `file_payloads` misses.
+const BASE_EXTRACT_FALLBACK_DEADLINE: Duration = Duration::from_secs(5);
+
+#[cfg(test)]
+thread_local! {
+    static TEST_FALLBACK_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
+}
+
+fn base_extract_fallback_deadline() -> Duration {
+    #[cfg(test)]
+    if let Some(deadline) = TEST_FALLBACK_DEADLINE.with(std::cell::Cell::get) {
+        return deadline;
+    }
+    BASE_EXTRACT_FALLBACK_DEADLINE
+}
+
 /// Which deterministic tier resolved a conflicted file.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ResolutionTier {
     Tier1Imports,
     Tier1ManifestJson,
@@ -67,65 +86,88 @@ pub fn resolve_conflict_file(
     ours_bytes: Option<&[u8]>,
     theirs_bytes: Option<&[u8]>,
 ) -> DeterministicResolution {
-    let unresolved = || DeterministicResolution {
-        verdict: FileResolutionVerdict::unresolved(key.clone(), ResolutionOrigin::Rule),
-        tier: None,
+    resolve_conflict_file_with_reason(repo, key, base_bytes, ours_bytes, theirs_bytes).0
+}
+
+/// Same deterministic Tier 1 -> Tier 2 resolution as [`resolve_conflict_file`],
+/// plus a human-readable fail-closed reason when the file cannot be resolved
+/// deterministically.
+pub fn resolve_conflict_file_with_reason(
+    repo: &Path,
+    key: &ConflictFileKey,
+    base_bytes: Option<&[u8]>,
+    ours_bytes: Option<&[u8]>,
+    theirs_bytes: Option<&[u8]>,
+) -> (DeterministicResolution, Option<String>) {
+    let unresolved = |reason: &str| {
+        (
+            DeterministicResolution {
+                verdict: FileResolutionVerdict::unresolved(key.clone(), ResolutionOrigin::Rule),
+                tier: None,
+            },
+            Some(reason.to_string()),
+        )
     };
 
     // Fail closed on missing 3-way stages (delete/modify or add/add without base)
     // or non-regular/divergent Git modes (symlinks, submodules, mode conflicts).
     let (Some(base_raw), Some(ours_raw), Some(theirs_raw)) = (base_bytes, ours_bytes, theirs_bytes)
     else {
-        return unresolved();
+        return unresolved("Missing 3-way merge stages (delete/modify or add/add conflict)");
     };
     if key.base_oid.is_empty() || key.ours_oid.is_empty() || key.theirs_oid.is_empty() {
-        return unresolved();
+        return unresolved("Missing Git object IDs for one or more 3-way stages");
     }
     if !matches!(key.ours_mode.as_str(), "100644" | "100755")
         || key.ours_mode != key.theirs_mode
         || (!key.base_mode.is_empty() && key.base_mode != key.ours_mode)
     {
-        return unresolved();
+        return unresolved("Non-regular or divergent Git file modes require manual resolution");
     }
     if base_raw.len() > MAX_PROPOSAL_FILE_BYTES
         || ours_raw.len() > MAX_PROPOSAL_FILE_BYTES
         || theirs_raw.len() > MAX_PROPOSAL_FILE_BYTES
     {
-        return unresolved();
+        return unresolved("File exceeds deterministic resolution size limit");
     }
     if base_raw.contains(&0) || ours_raw.contains(&0) || theirs_raw.contains(&0) {
-        return unresolved();
+        return unresolved("Binary file cannot be deterministically auto-resolved");
     }
     let (Ok(base), Ok(ours), Ok(theirs)) = (
         std::str::from_utf8(base_raw),
         std::str::from_utf8(ours_raw),
         std::str::from_utf8(theirs_raw),
     ) else {
-        return unresolved();
+        return unresolved("Non-UTF-8 file cannot be deterministically auto-resolved");
     };
 
     let resolved = try_tier1(key, base, ours, theirs)
         .or_else(|| try_tier2_devmap(repo, &key.path, base, ours, theirs));
 
     let Some((merged, tier)) = resolved else {
-        return unresolved();
+        return unresolved(
+            "Overlapping or ambiguous edits (not eligible for Tier 1 mechanical or Tier 2 symbol-disjoint merge)",
+        );
     };
 
     if merged.len() > MAX_PROPOSAL_FILE_BYTES {
-        return unresolved();
+        return unresolved("Merged output exceeds deterministic resolution size limit");
     }
     if ConflictResolver::validate_marker_free(&merged, DEFAULT_MARKER_SIZE).is_err() {
-        return unresolved();
+        return unresolved("Synthesized output still contains conflict markers");
     }
 
-    DeterministicResolution {
-        verdict: FileResolutionVerdict::resolved_by_rule(
-            key.clone(),
-            Some(key.ours_mode.clone()),
-            Some(merged.into_bytes()),
-        ),
-        tier: Some(tier),
-    }
+    (
+        DeterministicResolution {
+            verdict: FileResolutionVerdict::resolved_by_rule(
+                key.clone(),
+                Some(key.ours_mode.clone()),
+                Some(merged.into_bytes()),
+            ),
+            tier: Some(tier),
+        },
+        None,
+    )
 }
 
 fn try_tier1(
@@ -959,26 +1001,22 @@ struct LineHunk {
     replacement: Vec<String>,
 }
 
-fn load_fresh_devmap_top_level_spans(
-    repo: &Path,
-    rel_path: &str,
+fn build_top_level_symbols(
+    rows: &[devmap_store::StoredSymbol],
     base_text: &str,
+    base_hash: u64,
 ) -> Option<Vec<TopLevelSymbol>> {
-    let repo_str = repo.to_str()?;
-    let store = crate::codeintel::open_repo_map(repo_str).ok()?;
-    let page = store.latest_symbols_for_file(rel_path).ok()??;
-    if page.rows.is_empty() {
+    if rows.is_empty() {
         return None;
     }
 
     // Fail closed if DevMap spans are stale relative to the base blob bytes.
-    let base_hash = devmap_extract::source_identity(base_text);
-    if page.rows.iter().any(|r| r.content_hash != base_hash) {
+    if rows.iter().any(|r| r.content_hash != base_hash) {
         return None;
     }
 
     let mut raw_spans: Vec<Span> = Vec::new();
-    for row in &page.rows {
+    for row in rows {
         if row.kind.eq_ignore_ascii_case("file") {
             continue;
         }
@@ -1034,6 +1072,94 @@ fn load_fresh_devmap_top_level_spans(
     } else {
         Some(top_level)
     }
+}
+
+fn validate_isolated_rel_path(rel_path: &str) -> Option<String> {
+    let norm = rel_path.replace('\\', "/");
+    if norm.trim().is_empty() {
+        return None;
+    }
+    let mut saw_normal = false;
+    for comp in Path::new(&norm).components() {
+        match comp {
+            Component::Normal(seg) => {
+                if seg.to_string_lossy().eq_ignore_ascii_case(".git") {
+                    return None;
+                }
+                saw_normal = true;
+            }
+            _ => return None,
+        }
+    }
+    if !saw_normal || !devmap_extract::is_indexable_source(&norm) {
+        return None;
+    }
+    Some(norm)
+}
+
+/// Bounded fallback that invokes the local `devmap` CLI inside an isolated
+/// temporary directory holding only `base_text` at `rel_path`.
+///
+/// Never modifies `.git`, the working tree, or the repository's `.devmap`
+/// store. The temporary directory is removed on every exit path via RAII.
+fn extract_base_top_level_spans_via_devmap_cli(
+    rel_path: &str,
+    base_text: &str,
+    base_hash: u64,
+) -> Option<Vec<TopLevelSymbol>> {
+    let norm_path = validate_isolated_rel_path(rel_path)?;
+    let tmp_dir = tempfile::Builder::new()
+        .prefix("waylode-base-extract-")
+        .tempdir()
+        .ok()?;
+    let target_file = tmp_dir.path().join(&norm_path);
+    if let Some(parent) = target_file.parent() {
+        std::fs::create_dir_all(parent).ok()?;
+    }
+    std::fs::write(&target_file, base_text.as_bytes()).ok()?;
+
+    let rows = crate::devmap::cli::extract_file_symbols_in_dir(
+        tmp_dir.path(),
+        &norm_path,
+        base_hash,
+        base_extract_fallback_deadline(),
+    )
+    .ok()?;
+    drop(tmp_dir);
+
+    build_top_level_symbols(&rows, base_text, base_hash)
+}
+
+fn load_fresh_devmap_top_level_spans(
+    repo: &Path,
+    rel_path: &str,
+    base_text: &str,
+) -> Option<Vec<TopLevelSymbol>> {
+    let base_hash = devmap_extract::source_identity(base_text);
+
+    if let Some(store) = repo
+        .to_str()
+        .and_then(|repo_str| crate::codeintel::open_repo_map(repo_str).ok())
+    {
+        // Fast path: latest DevMap generation matches `base_text` exactly.
+        if let Ok(Some(page)) = store.latest_symbols_for_file(rel_path) {
+            if let Some(symbols) = build_top_level_symbols(&page.rows, base_text, base_hash) {
+                return Some(symbols);
+            }
+        }
+
+        // Historical cache path: `HEAD` moved on and DevMap re-indexed, but the
+        // merge-base payload is still retained in `file_payloads`.
+        if let Ok(Some(rows)) = store.symbols_for_file_by_content_hash(rel_path, base_hash) {
+            if let Some(symbols) = build_top_level_symbols(&rows, base_text, base_hash) {
+                return Some(symbols);
+            }
+        }
+    }
+
+    // Cache miss or pruned generation: bounded on-demand extraction via local
+    // `devmap` CLI in an isolated temporary directory.
+    extract_base_top_level_spans_via_devmap_cli(rel_path, base_text, base_hash)
 }
 
 fn try_tier2_devmap(
@@ -1492,5 +1618,352 @@ mod tests {
         assert!(merged.contains("name = \"alpha\""));
         assert!(merged.contains("name = \"beta\""));
         assert!(merged.contains("name = \"gamma\""));
+    }
+
+    fn seed_devmap_generation(
+        db_path: &Path,
+        repo_root: &Path,
+        gen_id: i64,
+        payload_id: i64,
+        head_sha: &str,
+        rel_path: &str,
+        source: &str,
+        symbols: &[(&str, usize, usize)],
+    ) {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        let store = devmap_store::Store::open(db_path).unwrap();
+        store.bind_repo_root(repo_root).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(db_path).unwrap();
+        conn.execute(
+            "INSERT OR IGNORE INTO paths (id, path) VALUES (1, ?1)",
+            [rel_path],
+        )
+        .unwrap();
+        let analysis = format!(
+            r#"{{"total_files":1,"total_symbols":{},"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+            symbols.len()
+        );
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            (
+                gen_id,
+                gen_id as f64,
+                head_sha,
+                &analysis,
+                repo_root.to_string_lossy().as_ref(),
+            ),
+        )
+        .unwrap();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+        crate::test_support::stamp_current_resolver_epoch(&conn);
+        let content_hash = devmap_extract::source_identity(source) as i64;
+        let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+            grammar: "rust".to_string(),
+            grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+        })
+        .unwrap();
+        let sym_json: Vec<serde_json::Value> = symbols
+            .iter()
+            .map(|(name, start, end)| {
+                serde_json::json!({
+                    "name": name,
+                    "qualified_name": format!("{rel_path}::{name}"),
+                    "kind": "Function",
+                    "span": { "start_byte": start, "end_byte": end },
+                    "is_exported": true
+                })
+            })
+            .collect();
+        let extraction_json = serde_json::json!({
+            "file_path": rel_path,
+            "language": "rust",
+            "content_hash": content_hash as u64,
+            "parse_outcome": "Clean",
+            "symbols": sym_json,
+            "imports": [],
+            "calls": []
+        })
+        .to_string();
+        conn.execute(
+            "INSERT INTO file_payloads
+               (payload_id, file_id, content_hash, language,
+                parse_outcome_json, engine_json, extraction_json,
+                entry_wiring_json, grammar_version, analyzer_version)
+             VALUES (?1, 1, ?2, 'rust', '\"Clean\"', ?3, ?4, '[]', ?5, ?6)",
+            (
+                payload_id,
+                content_hash,
+                &engine_json,
+                &extraction_json,
+                &grammar_ver,
+                &analyzer_ver,
+            ),
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE file_rows SET valid_to = ?1 WHERE file_id = 1 AND valid_to IS NULL",
+            [gen_id],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+             VALUES (1, ?1, ?2, NULL)",
+            (payload_id, gen_id),
+        )
+        .unwrap();
+        for (ord, (name, start, end)) in symbols.iter().enumerate() {
+            let qname = format!("{rel_path}::{name}");
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind,
+                    span_start, span_end, is_exported)
+                 VALUES (?1, ?2, ?3, ?4, 'Function', ?5, ?6, 1)",
+                (
+                    payload_id,
+                    ord as i64,
+                    *name,
+                    &qname,
+                    *start as i64,
+                    *end as i64,
+                ),
+            )
+            .unwrap();
+        }
+    }
+
+    fn count_base_extract_temp_dirs() -> usize {
+        std::fs::read_dir(std::env::temp_dir())
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(Result::ok)
+            .filter(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("waylode-base-extract-")
+            })
+            .count()
+    }
+
+    #[test]
+    fn tier2_resolves_via_historical_file_payloads_after_head_reindex() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+
+        let base_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let a_s = base_src.find("fn alpha").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("fn beta").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+
+        let ours_src = "fn alpha() -> i32 {\n    10\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let oa_s = ours_src.find("fn alpha").unwrap();
+        let oa_e = ours_src[oa_s..].find('}').unwrap() + oa_s + 1;
+        let ob_s = ours_src.find("fn beta").unwrap();
+        let ob_e = ours_src[ob_s..].find('}').unwrap() + ob_s + 1;
+
+        let theirs_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    20\n}\n";
+
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            1,
+            1,
+            &"1".repeat(40),
+            "src/lib.rs",
+            base_src,
+            &[("alpha", a_s, a_e), ("beta", b_s, b_e)],
+        );
+        // Re-index HEAD to `ours_src` in generation 2 so latest_symbols_for_file has a different hash.
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            2,
+            2,
+            &"2".repeat(40),
+            "src/lib.rs",
+            ours_src,
+            &[("alpha", oa_s, oa_e), ("beta", ob_s, ob_e)],
+        );
+
+        let res = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/lib.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_src.as_bytes()),
+            Some(theirs_src.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier2DevMapSymbolDisjoint));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("10"));
+        assert!(merged.contains("20"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_cli_extracts_base_spans_when_pruned_and_cleans_up_temp_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let base_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let a_s = base_src.find("fn alpha").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("fn beta").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+        let fixture_db = fixture_dir.path().join("fixture.sqlite");
+        seed_devmap_generation(
+            &fixture_db,
+            fixture_dir.path(),
+            1,
+            1,
+            &"a".repeat(40),
+            "src/lib.rs",
+            base_src,
+            &[("alpha", a_s, a_e), ("beta", b_s, b_e)],
+        );
+
+        let rel_store = devmap_extract::paths::store_path(Path::new("."));
+        let rel_store_parent = rel_store.parent().unwrap();
+        let stub_script = fixture_dir.path().join("fake-devmap.sh");
+        std::fs::write(
+            &stub_script,
+            format!(
+                "#!/bin/sh\nmkdir -p '{}'\ncp '{}' '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+                rel_store_parent.display(),
+                fixture_db.display(),
+                rel_store.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_script, perms).unwrap();
+
+        let _binding = crate::devmap::cli::bind_test_binary(stub_script.to_string_lossy());
+        let before = count_base_extract_temp_dirs();
+        let spans = load_fresh_devmap_top_level_spans(
+            Path::new("/nonexistent-repo-for-fallback"),
+            "src/lib.rs",
+            base_src,
+        );
+        let after = count_base_extract_temp_dirs();
+        assert_eq!(
+            after, before,
+            "isolated temp directory must be removed on exit"
+        );
+        let spans = spans.expect("fallback devmap CLI must extract base spans");
+        assert_eq!(spans.len(), 2);
+    }
+
+    #[test]
+    fn fallback_returns_none_cleanly_when_devmap_cli_is_missing() {
+        let _binding = crate::devmap::cli::bind_test_binary("/nonexistent/devmap-binary-missing");
+        let base_src = "fn alpha() -> i32 {\n    1\n}\n";
+        let before = count_base_extract_temp_dirs();
+        let spans = load_fresh_devmap_top_level_spans(
+            Path::new("/nonexistent-repo-for-missing-cli"),
+            "src/lib.rs",
+            base_src,
+        );
+        let after = count_base_extract_temp_dirs();
+        assert!(spans.is_none());
+        assert_eq!(
+            after, before,
+            "no temp directories may remain on missing CLI"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_returns_none_cleanly_on_timeout_and_removes_temp_dir() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let slow_script = dir.path().join("slow-devmap.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow_script, perms).unwrap();
+
+        let _binding = crate::devmap::cli::bind_test_binary(slow_script.to_string_lossy());
+        TEST_FALLBACK_DEADLINE.with(|slot| slot.set(Some(Duration::from_millis(120))));
+        let before = count_base_extract_temp_dirs();
+        let start = std::time::Instant::now();
+        let spans = load_fresh_devmap_top_level_spans(
+            Path::new("/nonexistent-repo-for-timeout"),
+            "src/lib.rs",
+            "fn alpha() -> i32 {\n    1\n}\n",
+        );
+        let elapsed = start.elapsed();
+        TEST_FALLBACK_DEADLINE.with(|slot| slot.set(None));
+        let after = count_base_extract_temp_dirs();
+
+        assert!(spans.is_none(), "timed-out CLI fallback must fail closed");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "fallback must enforce strict timeout, elapsed={elapsed:?}"
+        );
+        assert_eq!(
+            after, before,
+            "no temp directories may remain after timeout"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fallback_fails_closed_when_cli_returns_overlapping_spans() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture_dir = tempfile::tempdir().unwrap();
+        let base_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let fixture_db = fixture_dir.path().join("overlap.sqlite");
+        // Partially overlapping spans: [0..25) and [10..40) must fail closed.
+        seed_devmap_generation(
+            &fixture_db,
+            fixture_dir.path(),
+            1,
+            1,
+            &"b".repeat(40),
+            "src/lib.rs",
+            base_src,
+            &[("alpha", 0, 25), ("beta", 10, 40)],
+        );
+
+        let rel_store = devmap_extract::paths::store_path(Path::new("."));
+        let rel_store_parent = rel_store.parent().unwrap();
+        let stub_script = fixture_dir.path().join("overlap-devmap.sh");
+        std::fs::write(
+            &stub_script,
+            format!(
+                "#!/bin/sh\nmkdir -p '{}'\ncp '{}' '{}'\nprintf '{{\"ok\":true}}\\n'\n",
+                rel_store_parent.display(),
+                fixture_db.display(),
+                rel_store.display(),
+            ),
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&stub_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&stub_script, perms).unwrap();
+
+        let _binding = crate::devmap::cli::bind_test_binary(stub_script.to_string_lossy());
+        let spans = load_fresh_devmap_top_level_spans(
+            Path::new("/nonexistent-repo-for-overlap"),
+            "src/lib.rs",
+            base_src,
+        );
+        assert!(
+            spans.is_none(),
+            "partially overlapping spans from fallback CLI must fail closed"
+        );
     }
 }
