@@ -424,11 +424,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 481 on main;
     // 483 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
     // 501 with turn checkpoint and claim guard settings commands.
-    // 509 with PR orchestration commands: cmd_github_pr_sync_refs,
+    // 511 on main (including cmd_verify_tag_signature and recent additions).
+    // 515 with PR orchestration commands: cmd_github_pr_sync_refs,
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(509);
+    expect(found.size).toBe(515);
+    expect(found.has("cmd_verify_tag_signature")).toBe(true);
     expect(found.has("cmd_github_pr_sync_refs")).toBe(true);
     expect(found.has("cmd_github_pr_cluster")).toBe(true);
     expect(found.has("cmd_github_pr_plan_dry_run")).toBe(true);

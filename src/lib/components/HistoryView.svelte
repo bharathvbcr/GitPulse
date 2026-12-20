@@ -12,6 +12,14 @@
   const view = "history" as const;
   import { filterStore } from "../stores/filterStore";
   import {
+    getActivePickaxe,
+    parseGraphFilterTokens,
+    setPickaxeFilter,
+    toggleFilterFlag,
+    type GraphFilterFlag,
+    type PickaxeMode,
+  } from "../filter/graphFilterTokens";
+  import {
     providePageSearchScope,
     registerPageSearch,
     registerStandingFilter,
@@ -73,6 +81,71 @@
     },
   ];
 
+  const PICKAXE_MODES: readonly { value: PickaxeMode; label: string; title: string }[] = [
+    {
+      value: "string",
+      label: "-S",
+      title: "String pickaxe (git log -S): commits that add or remove occurrences of exact text",
+    },
+    {
+      value: "regex",
+      label: "-G",
+      title: "Regex pickaxe (git log -G): commits whose diff matches an extended regex",
+    },
+  ];
+
+  const GREP_MODE_FLAGS: readonly { flag: GraphFilterFlag; label: string; title: string }[] = [
+    {
+      flag: "grep-regex",
+      label: "Regex",
+      title: "Use extended regular expressions (--extended-regexp) for grep: commit message search",
+    },
+    {
+      flag: "grep-case",
+      label: "Case",
+      title: "Match case-sensitively (omits --regexp-ignore-case for grep: and author:)",
+    },
+    {
+      flag: "invert-grep",
+      label: "Invert",
+      title: "Show commits that do NOT match grep: (--invert-grep)",
+    },
+  ];
+
+  const parsedTokens = $derived(parseGraphFilterTokens($filterStore.searchQuery));
+  const activePickaxe = $derived(getActivePickaxe($filterStore.searchQuery));
+  let pickaxeMode = $state<PickaxeMode>("string");
+  let pickaxeDraft = $state("");
+
+  $effect(() => {
+    if (activePickaxe.value) {
+      pickaxeMode = activePickaxe.mode;
+    }
+    pickaxeDraft = activePickaxe.value;
+  });
+
+  function isGrepFlagActive(flag: GraphFilterFlag): boolean {
+    if (flag === "grep-regex") return parsedTokens.grepRegex;
+    if (flag === "grep-case") return parsedTokens.grepCase;
+    if (flag === "invert-grep") return parsedTokens.invertGrep;
+    return false;
+  }
+
+  function toggleGrepFlag(flag: GraphFilterFlag) {
+    filterStore.setSearch(toggleFilterFlag($filterStore.searchQuery, flag));
+  }
+
+  function applyPickaxe(mode: PickaxeMode, value: string) {
+    filterStore.setSearch(setPickaxeFilter($filterStore.searchQuery, mode, value));
+  }
+
+  function selectPickaxeMode(mode: PickaxeMode) {
+    pickaxeMode = mode;
+    if (pickaxeDraft.length > 0 || activePickaxe.value.length > 0) {
+      applyPickaxe(mode, pickaxeDraft);
+    }
+  }
+
   // The suspects answer belongs to one repository; a switch drops it before
   // any list or chip can draw it under another repository's name.
   $effect(() => {
@@ -90,7 +163,7 @@
     return registerPageSearch("history:graph", {
       kind: "filter",
       label: "Filter commits",
-      placeholder: "Filter commits by message, author or path (author:alice, feat:)…",
+      placeholder: "Filter commits (author:alice, grep:auth, -S:token, -G:regex, path:src/, feat:)…",
       query: () => $filterStore.searchQuery,
       setQuery: (next) => filterStore.setSearch(next),
       chip: () =>
@@ -127,7 +200,62 @@
         onselect={(next) => repoStore.setHistoryList(next)}
       />
       {#if list === "commits"}
-        <div class="ml-auto">
+        <div class="flex min-w-0 items-center gap-2 ml-auto">
+          <div
+            class="gp-segmented"
+            role="group"
+            aria-label="Grep match options"
+            data-size="sm"
+          >
+            {#each GREP_MODE_FLAGS as option (option.flag)}
+              {@const active = isGrepFlagActive(option.flag)}
+              <button
+                type="button"
+                onclick={() => toggleGrepFlag(option.flag)}
+                aria-pressed={active}
+                data-active={active ? "true" : "false"}
+                class="gp-seg-btn"
+                title={option.title}
+              >
+                {option.label}
+              </button>
+            {/each}
+          </div>
+          <div class="flex items-center gap-1" role="group" aria-label="Pickaxe diff search">
+            <SettingSegment
+              size="sm"
+              ariaLabel="Pickaxe mode"
+              options={PICKAXE_MODES}
+              value={pickaxeMode}
+              onselect={selectPickaxeMode}
+            />
+            <input
+              type="search"
+              aria-label="Pickaxe diff search query"
+              placeholder={pickaxeMode === "regex" ? "Diff regex (-G)…" : "Diff text (-S)…"}
+              title={pickaxeMode === "regex"
+                ? "Search repository-wide diffs by regex (-G:). Press Enter to apply."
+                : "Search repository-wide diffs by string (-S:). Press Enter to apply."}
+              bind:value={pickaxeDraft}
+              oninput={() => {
+                if (pickaxeDraft === "" && activePickaxe.value !== "") {
+                  applyPickaxe(pickaxeMode, "");
+                }
+              }}
+              onchange={() => applyPickaxe(pickaxeMode, pickaxeDraft)}
+              onkeydown={(e) => {
+                if (e.key === "Enter") {
+                  e.preventDefault();
+                  applyPickaxe(pickaxeMode, pickaxeDraft);
+                } else if (e.key === "Escape" && pickaxeDraft !== "") {
+                  e.preventDefault();
+                  pickaxeDraft = "";
+                  applyPickaxe(pickaxeMode, "");
+                }
+              }}
+              class="h-6 w-36 rounded-md border border-edge bg-surface px-2 text-xs text-textPrimary placeholder:text-textMuted focus:border-accent focus:outline-none"
+            />
+          </div>
           <SettingSegment
             size="sm"
             ariaLabel="History coarsening"

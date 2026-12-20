@@ -15,7 +15,13 @@
    */
   import { invoke } from "../../ipc/invoke";
   import { describeFailure } from "../../ui/copy/describeFailure";
-  import { extractPatchPaths, runPrTriage, type PrTriageReport } from "../../stores/lappiStore";
+  import {
+    cachePrTriageReport,
+    extractPatchPaths,
+    runPrTriage,
+    triageRiskTone,
+    type PrTriageReport,
+  } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { verdictLabel } from "../../stores/harnessStore";
@@ -275,6 +281,7 @@
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) {
         detail = next;
+        void refreshTriage();
         if (next.state === "OPEN") {
           void loadPreflight();
           void loadPrOrder();
@@ -421,11 +428,16 @@
       const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
       const next = await runPrTriage({
         repoPath,
+        prNumber: number,
         baseRef: detail.base_ref,
         headRef: detail.head_ref,
+        headOid: detail.head_oid,
         paths,
       });
-      if (guard.isLive()) triage = next;
+      if (guard.isLive()) {
+        triage = next;
+        cachePrTriageReport(repoPath, number, detail.head_oid, next);
+      }
     } catch (error) {
       if (guard.isLive()) triageError = failure("triage", `#${number}`, error);
     } finally {
@@ -434,9 +446,8 @@
   }
 
   function triageTone(risk: string): string {
-    if (risk === "high") return "danger";
-    if (risk === "medium") return "warn";
-    return "ok";
+    if (risk === "unknown") return "neutral";
+    return triageRiskTone(risk);
   }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
@@ -487,6 +498,9 @@
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        if ((!triage || triage.diff.source === "empty") && next.patch) {
+          void refreshTriage();
+        }
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);
@@ -850,6 +864,16 @@
                 Lappi: {triage.advisor.advisory_label}
               </span>
             {/if}
+            {#if triage.advisor.stack_conflict_label && triage.advisor.stack_conflict_label !== "none"}
+              <span class="gp-chip" data-tone="warn" data-testid="pr-triage-stack-advisory">
+                Stack: {triage.advisor.stack_conflict_label}
+              </span>
+            {/if}
+            {#if triage.advisor.reviewer_route_label}
+              <span class="gp-chip" data-tone="neutral" data-testid="pr-triage-reviewer-route">
+                Route: {triage.advisor.reviewer_route_label}
+              </span>
+            {/if}
           {/if}
         </div>
         <button
@@ -875,6 +899,14 @@
             Worktree collisions: {triage.collisions.overlapping_pr_files}
             {#if !triage.collisions.scan_ok}(partial scan){/if}
           </span>
+          {#if triage.stack_conflicts}
+            <span>
+              Stack overlap: {triage.stack_conflicts.conflicting_prs} PR{triage.stack_conflicts.conflicting_prs === 1 ? "" : "s"}
+              {#if triage.stack_conflicts.overlapping_files > 0}
+                ({triage.stack_conflicts.overlapping_files} file{triage.stack_conflicts.overlapping_files === 1 ? "" : "s"})
+              {/if}
+            </span>
+          {/if}
           <span>
             {#if triage.impact.available}
               Impact: {triage.impact.total_impacted_files} file{triage.impact.total_impacted_files === 1 ? "" : "s"} ({triage.impact.total_impacted_edges} edges)

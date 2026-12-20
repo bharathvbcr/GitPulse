@@ -3752,6 +3752,46 @@ fn latest_binding(
     })
 }
 
+/// Queries the newest bind/unbind row for every `(original_path, canonical,
+/// stored_worktree)` tuple in one SQLite connection pass: one
+/// [`refuse_foreign_rows`] check and one cached prepared statement.
+pub(crate) fn latest_bindings_batch(
+    repo_path: &str,
+    worktrees: &[(String, String, String)],
+) -> Result<std::collections::HashMap<String, String>, LedgerError> {
+    let mut bindings = std::collections::HashMap::new();
+    if worktrees.is_empty() {
+        return Ok(bindings);
+    }
+    #[cfg(test)]
+    tests::LEDGER_READS.with(|reads| reads.set(reads.get() + 1));
+    with_conn(repo_path, |conn| {
+        refuse_foreign_rows(conn, repo_path)?;
+        let mut stmt = conn
+            .prepare_cached(LATEST_BINDING_SQL)
+            .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+        for (original_path, canonical, stored_worktree) in worktrees {
+            let found = stmt
+                .query_row(params![canonical, stored_worktree], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .optional()
+                .map_err(|e| LedgerError::new("query_failed", e.to_string()))?;
+            if let Some((action, task_id, ts_utc)) = found {
+                flag_far_future_binding(&action, &ts_utc);
+                if let Some(task) = bound_task(&action, task_id) {
+                    bindings.insert(original_path.clone(), task);
+                }
+            }
+        }
+        Ok(bindings)
+    })
+}
+
 /// [`latest_binding`] over a read-only connection that is opened, queried and
 /// dropped, never cached.
 ///

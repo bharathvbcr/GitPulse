@@ -56,8 +56,15 @@ export function createSessionBook(
    * one (`hydrateFlight.ts`).
    */
   const hydrates = createHydrateFlight({ now });
-  /** Per tab: when its last snapshot landed, so an activation can tell a fresh one from a stale one. */
+  /** Per tab: when its last full snapshot landed, so an activation can tell a fresh one from a stale one. */
   const hydratedAt = new Map<string, number>();
+  /**
+   * Tabs that have completed a full (`"all"`) hydration, kept separate from
+   * `session.hasHydrated` so background badge-only (`"status"`) hydration can
+   * display dirty-file badges while `activateTab` still fetches branches and
+   * metadata on demand.
+   */
+  const fullHydrated = new Set<string>();
   /**
    * Per tab: the tips (and the base they are measured against) of the last
    * branch-stats drain that finished cleanly. While the branch list still
@@ -74,6 +81,7 @@ export function createSessionBook(
     mutationEchoUntil,
     hydrates,
     hydratedAt,
+    fullHydrated,
     statsDrained,
     /** Drop every record of a closed tab. An in-flight read that finds its run gone discards its result. */
     forget(id: string, path: string | null): void {
@@ -84,6 +92,7 @@ export function createSessionBook(
       statsInflight.delete(id);
       hydrates.forget(id);
       hydratedAt.delete(id);
+      fullHydrated.delete(id);
       statsDrained.delete(id);
       if (path === null) return;
       for (const key of [...mutationEchoUntil.keys()]) if (sameRepo(key, path)) mutationEchoUntil.delete(key);
@@ -99,6 +108,7 @@ export function createSessionBook(
         mutationEchoUntil.size +
         hydrates.busy().length +
         hydratedAt.size +
+        fullHydrated.size +
         statsDrained.size
       );
     },
