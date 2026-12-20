@@ -7224,10 +7224,18 @@ dependencies = [
  "tree-sitter-javascript",
  "url",
  "vt100",
+ "waylode-core-lib",
  "waylode-protocol",
  "windows-sys 0.61.2",
  "wry",
  "zeroize",
+]
+
+[[package]]
+name = "waylode-core-lib"
+version = "0.1.0"
+dependencies = [
+ "serde",
 ]
 
 [[package]]
