@@ -7110,6 +7110,83 @@ fn compute_semantic_conflicts(
     conflicts
 }
 
+/// Study 009 double-gated multi-hop semantic collision prediction extending
+/// [`compute_semantic_conflicts`] with bounded k-hop CSR blast-radius intersection,
+/// colliding symbol names, edge paths, and optional DevMap MCP AST checks.
+#[cfg(feature = "research-semantic-collision")]
+pub fn compute_semantic_conflicts_multihop(
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::compute_multihop_semantic_conflicts(
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 009 double-gated multi-hop preflight check extending `preflight_lane_change`
+/// with bounded k-hop CSR blast-radius intersection and colliding symbol metadata.
+#[cfg(feature = "research-semantic-collision")]
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_lane_change_multihop(
+    checkout_ref: &str,
+    cand_branch: Option<&str>,
+    cand_bits: &RoaringBitmap,
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::preflight_multihop_lane_change(
+        checkout_ref,
+        cand_branch,
+        cand_bits,
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 010 double-gated complexity-adaptive provider-class fan-out extending
+/// [`resolve_provider_class`] with deterministic local-metric target capping.
+#[cfg(feature = "research-task-routing")]
+pub fn resolve_provider_class_adaptive(
+    peers: &[ReconciledPeer],
+    target: &str,
+    from_peer: &str,
+    metrics: &crate::engine::research_task_routing::RepoComplexityMetrics,
+) -> Result<
+    (
+        Vec<ReconciledPeer>,
+        crate::engine::research_task_routing::BusFanoutRecommendation,
+    ),
+    crate::engine::research_task_routing::TaskRoutingError,
+> {
+    let mut matched = resolve_provider_class(peers, target, from_peer).map_err(|e| {
+        crate::engine::research_task_routing::TaskRoutingError::OperationFailed(format!("{e:?}"))
+    })?;
+    matched.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
+    let rec =
+        crate::engine::research_task_routing::recommend_agent_bus_fanout(metrics, matched.len())?;
+    matched.truncate(rec.max_targets);
+    Ok((matched, rec))
+}
+
 fn merge_file_claims_into_radar_holders(
     repo: &Path,
     lanes: &[AgentLaneClaim],

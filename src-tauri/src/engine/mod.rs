@@ -43,6 +43,10 @@ pub mod research_drift_watchdog;
 pub mod research_patch_fusion;
 #[cfg(feature = "research-push-watchdog")]
 pub mod research_push_watchdog;
+#[cfg(feature = "research-semantic-collision")]
+pub mod research_semantic_collision;
+#[cfg(feature = "research-task-routing")]
+pub mod research_task_routing;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
