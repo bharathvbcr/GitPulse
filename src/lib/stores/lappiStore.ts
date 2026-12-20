@@ -144,14 +144,18 @@ export async function saveLappi(settings: LappiSettings): Promise<LappiView> {
 /** Runs deterministic local-first PR triage (with optional local qd advisor). */
 export async function runPrTriage(params: {
   repoPath: string;
+  prNumber?: number | null;
   baseRef?: string | null;
   headRef?: string | null;
+  headOid?: string | null;
   paths?: string[] | null;
 }): Promise<PrTriageReport> {
   return invoke<PrTriageReport>("cmd_lappi_pr_triage", {
     repoPath: params.repoPath,
+    prNumber: params.prNumber ?? null,
     baseRef: params.baseRef ?? null,
     headRef: params.headRef ?? null,
+    headOid: params.headOid ?? null,
     paths: params.paths ?? null,
   });
 }

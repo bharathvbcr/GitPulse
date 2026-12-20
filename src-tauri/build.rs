@@ -23,12 +23,15 @@ fn main() {
     build_tauri();
 }
 
-/// Embeds the pinned `@bharathvbcr/shared-contracts` version and canonical
-/// SHA-256 manifest digest at compile time so `verify_devmap` and
-/// `verify_manvi` can validate binary compatibility offline at startup.
+/// Embeds the pinned `@bharathvbcr/shared-contracts` version, canonical
+/// SHA-256 manifest digest, and `schema-versions/v1.json` SHA-256 digest at
+/// compile time so `verify_devmap`, `verify_manvi`, and `dc-compat` probes can
+/// validate binary compatibility offline at startup.
 fn emit_contract_metadata() {
     let manifest_path = "../packages/shared-contracts/manifest.json";
+    let v1_path = "../packages/shared-contracts/schema-versions/v1.json";
     println!("cargo:rerun-if-changed={manifest_path}");
+    println!("cargo:rerun-if-changed={v1_path}");
     let raw = std::fs::read_to_string(manifest_path).unwrap_or_else(|error| {
         panic!("cannot read shared contracts manifest at {manifest_path}: {error}")
     });
@@ -49,8 +52,27 @@ fn emit_contract_metadata() {
     if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
         panic!("shared contracts manifest {manifest_path} has invalid sha256 digest {digest:?}");
     }
+    let compat_digest = extract("schema-versions/v1.json").unwrap_or_else(|| {
+        panic!(
+            "shared contracts manifest {manifest_path} missing non-empty \"schema-versions/v1.json\""
+        )
+    });
+    if compat_digest.len() != 64 || !compat_digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!(
+            "shared contracts manifest {manifest_path} has invalid sha256 digest for schema-versions/v1.json: {compat_digest:?}"
+        );
+    }
+    let v1_bytes = std::fs::read(v1_path)
+        .unwrap_or_else(|error| panic!("cannot read {v1_path} to verify compat digest: {error}"));
+    let actual_v1_digest = sha256_hex(&v1_bytes);
+    if actual_v1_digest != compat_digest {
+        panic!(
+            "shared contracts manifest {manifest_path} records schema-versions/v1.json={compat_digest}, but {v1_path} hashes to {actual_v1_digest}"
+        );
+    }
     println!("cargo:rustc-env=WAYLODE_CONTRACT_PACKAGE_VERSION={version}");
     println!("cargo:rustc-env=WAYLODE_CONTRACT_MANIFEST_DIGEST={digest}");
+    println!("cargo:rustc-env=WAYLODE_COMPAT_MANIFEST_DIGEST={compat_digest}");
 }
 
 /// Names the build for crash reports: `WAYLODE_BUILD_ID` is the short commit,

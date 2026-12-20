@@ -115,4 +115,28 @@ describe("Overview refresh lifecycle", () => {
     await vi.advanceTimersByTimeAsync(WORK_TIMEOUT_MS);
     expect(vi.getTimerCount()).toBe(0);
   });
+
+  it("publishes local rows via onLocal and starts collisions while GitHub overlay is still pending", async () => {
+    const full = deferred<typeof projection>();
+    const collision = deferred<CollisionRisk>();
+    const collisions = vi.fn(() => collision.promise);
+    const load = vi.fn((_repo: string, deps?: { onLocal?: (p: typeof projection) => void }) => {
+      deps?.onLocal?.(projection);
+      return full.promise;
+    });
+    const view = observer();
+    createWorkRefresh({ load, collisions }).request("/a", view);
+    await tick();
+    expect(view.projection).toHaveBeenCalledTimes(1);
+    expect(collisions).toHaveBeenCalledTimes(1);
+    expect(view.finished).not.toHaveBeenCalled();
+    collision.resolve(risk);
+    await tick();
+    expect(view.collisions).toHaveBeenCalledWith(risk, null);
+    expect(view.finished).not.toHaveBeenCalled();
+    full.resolve(projection);
+    await tick();
+    expect(view.projection).toHaveBeenCalledTimes(2);
+    expect(view.finished).toHaveBeenCalledWith(null);
+  });
 });
