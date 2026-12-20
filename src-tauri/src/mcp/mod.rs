@@ -7096,12 +7096,23 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
             if !a.force.unwrap_or(false) {
+                let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+                    &repo_path,
+                    a.claimed_files.as_deref().unwrap_or(&[]),
+                    a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    &[
+                        a.prompt.as_deref().unwrap_or(""),
+                        a.title.as_deref().unwrap_or(""),
+                        a.command.as_deref().unwrap_or(""),
+                    ],
+                );
                 let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
                     repo_path: repo_path.clone(),
                     checkout_path: a.cwd.clone().or_else(|| Some(repo_path.clone())),
                     target_branch: a.worktree_branch.clone(),
-                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
-                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_files: resolved_scope.candidate_files,
+                    candidate_symbols: resolved_scope.candidate_symbols,
+                    scope_source: resolved_scope.source,
                     exclude_agent_id: None,
                     exclude_session_id: caller_session_id.clone(),
                     exclude_run_id: None,
@@ -7152,6 +7163,10 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 isolate_worktree: a.isolate_worktree,
                 worktree_branch: a.worktree_branch,
                 pool_id: a.pool_id,
+                claimed_files: a.claimed_files,
+                claimed_symbols: a.claimed_symbols,
+                // Preflight was already evaluated above (or explicitly forced).
+                force: Some(true),
             })
         }
         "waylode_terminal_exec" => {
@@ -7542,12 +7557,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             // Run the unified 3-layer preflight conflict gate BEFORE creating any
             // worktree, updating task state to `in_progress`, or registering lane claims.
             if !a.force.unwrap_or(false) {
+                let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+                    &a.repo_path,
+                    a.claimed_files.as_deref().unwrap_or(&[]),
+                    a.claimed_symbols.as_deref().unwrap_or(&[]),
+                    &[instructions],
+                );
                 let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
                     repo_path: a.repo_path.clone(),
                     checkout_path: Some(a.repo_path.clone()),
                     target_branch: Some(branch.clone()),
-                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
-                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
+                    candidate_files: resolved_scope.candidate_files,
+                    candidate_symbols: resolved_scope.candidate_symbols,
+                    scope_source: resolved_scope.source,
                     exclude_agent_id: Some(a.to_agent.clone()),
                     exclude_session_id: None,
                     exclude_run_id: None,
@@ -19917,6 +19939,64 @@ mod deferral_retry_tests {
         assert!(
             kickoff_forced.get("refused").is_none(),
             "forced kickoff must not be refused: {kickoff_forced}"
+        );
+    }
+
+    #[test]
+    fn mcp_preflight_infers_scope_from_prompt_and_blocks_unscoped_isolated_kickoff() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/shared.rs"), "pub fn shared() {}\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "src/shared.rs"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed shared.rs"]);
+
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "agent-sibling",
+            "feat/sibling",
+            None,
+            &[],
+            &["src/shared.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. waylode_terminal_spawn without claimed_files infers `src/shared.rs` from prompt.
+        let inferred_spawn = handle_tool_call(
+            "waylode_terminal_spawn",
+            &json!({
+                "repo_path": repo_path,
+                "prompt": "Update `src/shared.rs` to handle timeouts",
+                "isolate_worktree": true,
+            }),
+        )
+        .expect("inferred spawn preflight refusal");
+        assert_eq!(inferred_spawn["code"], "preflight_conflict");
+        assert_eq!(inferred_spawn["preflight"]["blocked"], true);
+        assert_eq!(inferred_spawn["preflight"]["scope_source"], "inferred");
+
+        // 2. waylode_kickoff_agent without claimed_files or file mentions hits strict unscoped block.
+        let unscoped_kickoff = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker",
+                "task_id": "task-unscoped",
+                "branch": "feat/unscoped",
+                "instructions": "Explore options for improving startup latency.",
+            }),
+        )
+        .expect("unscoped kickoff preflight refusal");
+        assert_eq!(unscoped_kickoff["code"], "preflight_conflict");
+        assert_eq!(unscoped_kickoff["preflight"]["blocked"], true);
+        assert_eq!(unscoped_kickoff["preflight"]["scope_source"], "empty");
+        assert!(
+            unscoped_kickoff["preflight"]["holding_lanes"]
+                .as_array()
+                .is_some_and(|lanes| lanes.iter().any(|l| l == "agent-sibling")),
+            "expected agent-sibling in holding_lanes: {unscoped_kickoff}"
         );
     }
 }

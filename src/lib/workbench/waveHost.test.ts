@@ -185,3 +185,62 @@ describe("an answer missing the coverage fields", () => {
     }
   });
 });
+
+describe("strict preflight blocks and explicit override in wave planning", () => {
+  it("holds back an unscoped candidate with scopeSource=empty and surfaces the strict reason", () => {
+    const preflights = new Map([
+      ["a", {
+        blocked: true,
+        reason: "sibling lane holds active claims",
+        scopeSource: "empty" as const,
+      }],
+      ["b", { blocked: false, reason: "", scopeSource: "explicit" as const }],
+    ]);
+    const plan = planBatch(
+      [{ id: "a", title: "Task a" }, { id: "b", title: "Task b" }],
+      new Map([["a", []], ["b", ["b.rs"]]]),
+      2,
+      new Set(),
+      { caseInsensitive: false },
+      [],
+      undefined,
+      preflights,
+    );
+    expect(plan.chosen.map((c) => c.id)).toEqual(["b"]);
+    expect(plan.skipped).toEqual([
+      expect.objectContaining({
+        id: "a",
+        reason: "unscoped isolated launch blocked: sibling lane holds active claims",
+      }),
+    ]);
+  });
+
+  it("allows blocked candidates through when overridePreflight is explicitly set", () => {
+    const preflights = new Map([
+      ["a", {
+        blocked: true,
+        reason: "Unscoped isolated launch blocked while sibling lane holds active claims",
+        scopeSource: "empty" as const,
+      }],
+    ]);
+    const plan = planBatch(
+      [{ id: "a", title: "Task a" }],
+      new Map([["a", []]]),
+      1,
+      new Set(),
+      { caseInsensitive: false },
+      [],
+      undefined,
+      preflights,
+      true,
+    );
+    expect(plan.chosen.map((c) => c.id)).toEqual(["a"]);
+    expect(plan.skipped).toEqual([]);
+    expect(plan.notices).toEqual([
+      expect.objectContaining({
+        id: "a",
+        reason: expect.stringContaining("preflight overridden"),
+      }),
+    ]);
+  });
+});

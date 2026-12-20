@@ -36,6 +36,7 @@
 import { MergeTeardownFailure } from "../branches/mergeTeardown";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
+import type { PreflightScopeSource } from "../insights/preflightTypes";
 import type { ReadinessCheck } from "./readiness";
 
 export const DEFAULT_WAVE_SIZE = 3;
@@ -87,6 +88,8 @@ export interface WaveRecord {
   seq: number;
   /** The person allowed launching from a ranking with unchecked verification; kept so a restart honours the same choice. Absent is not allowed. */
   acceptUnchecked?: boolean;
+  /** The person explicitly overrode preflight conflict/unscoped blocks for this wave. Absent is strict (no override). */
+  overridePreflight?: boolean;
   /** The Suggest next panel's priority filter the wave asks with, kept so a restart asks the same. Absent is any priority. */
   maxPriority?: number;
 }
@@ -171,7 +174,7 @@ export interface WaveDeps {
    * Per-candidate 3-layer preflight conflict verdicts (dirty worktree paths,
    * active claims, 1-hop semantic dependencies, and ODB merge conflicts).
    */
-  preflight?(candidates: readonly { id: string; files: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
+  preflight?(candidates: readonly { id: string; title?: string; files: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
   /** DAG dependency readiness by task id (`items.readiness`). Fail-closed when provided. */
   readiness?(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, ReadinessCheck>>;
   now(): number;
@@ -240,6 +243,7 @@ export interface CandidatePreflight {
   blocked: boolean;
   reason: string;
   degraded?: string;
+  scopeSource?: PreflightScopeSource;
 }
 export interface BatchPlan {
   chosen: Candidate[];
@@ -264,6 +268,7 @@ export function planBatch(
   held: readonly Held[] = [],
   readiness?: ReadonlyMap<string, ReadinessCheck>,
   preflight?: ReadonlyMap<string, CandidatePreflight>,
+  overridePreflight = false,
 ): BatchPlan {
   const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
   // A scope with any entry that cannot be read is an unknown scope, which runs alone.
@@ -294,8 +299,12 @@ export function planBatch(
       continue;
     }
     const verdict = preflight?.get(candidate.id);
-    if (verdict?.blocked) {
-      skipped.push({ id: candidate.id, title: candidate.title, reason: verdict.reason || "blocked by preflight conflict check" });
+    if (verdict?.blocked && !overridePreflight) {
+      const detail = verdict.reason || "blocked by preflight conflict check";
+      const reason = verdict.scopeSource === "empty" && !/unscoped/i.test(detail)
+        ? `unscoped isolated launch blocked: ${detail}`
+        : detail;
+      skipped.push({ id: candidate.id, title: candidate.title, reason });
       continue;
     }
     const clash = chosen.find((other) => {
@@ -308,7 +317,9 @@ export function planBatch(
       skipped.push({ id: candidate.id, title: candidate.title, reason: unknown ? `its file scope is unknown next to "${clash.title}"` : path ? `its files overlap "${clash.title}" on ${path}` : `its files overlap "${clash.title}"` });
       continue;
     }
-    if (verdict?.degraded) {
+    if (verdict?.blocked && overridePreflight) {
+      notices.push({ id: candidate.id, title: candidate.title, reason: `preflight overridden (${verdict.reason || "conflict"})` });
+    } else if (verdict?.degraded) {
       notices.push({ id: candidate.id, title: candidate.title, reason: verdict.degraded });
     }
     chosen.push(candidate);
@@ -364,8 +375,8 @@ function validPriority(value: unknown): value is number {
 }
 
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
-  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
+export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
+  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true, ...(input.overridePreflight === true ? { overridePreflight: true } : {}) };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
   return drive(record, deps, true);
 }
@@ -444,9 +455,9 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     const readiness = deps.readiness ? await deps.readiness(openIds, abort.signal) : undefined;
     const claimed = deps.heldPaths ? await deps.heldPaths(abort.signal) : { held: [] };
     const preflight = deps.preflight
-      ? await deps.preflight(open.map((c) => ({ id: c.id, files: scopes.get(c.id) ?? [] })), abort.signal)
+      ? await deps.preflight(open.map((c) => ({ id: c.id, title: c.title, files: scopes.get(c.id) ?? [] })), abort.signal)
       : undefined;
-    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight);
+    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, record.overridePreflight === true);
     const members = plan.chosen.map((c) => member(c, deps));
     const base = caveat + (plan.skipped.length ? `Held back from this batch: ${plan.skipped.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "");
     const extras = [

@@ -411,14 +411,25 @@ pub async fn cmd_launch_preflight(
     candidate_files: Option<Vec<String>>,
     candidate_symbols: Option<Vec<String>>,
     isolate_worktree: Option<bool>,
+    prompt_text: Option<String>,
 ) -> Result<crate::engine::agent_bus::LaunchPreflightVerdict, IpcError> {
     off_thread(move || {
+        let explicit_files = candidate_files.unwrap_or_default();
+        let explicit_symbols = candidate_symbols.unwrap_or_default();
+        let prompt_slice = prompt_text.as_deref().unwrap_or("");
+        let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+            &repo_path,
+            &explicit_files,
+            &explicit_symbols,
+            &[prompt_slice],
+        );
         let req = crate::engine::agent_bus::LaunchPreflightRequest {
             repo_path,
             checkout_path,
             target_branch,
-            candidate_files: candidate_files.unwrap_or_default(),
-            candidate_symbols: candidate_symbols.unwrap_or_default(),
+            candidate_files: resolved_scope.candidate_files,
+            candidate_symbols: resolved_scope.candidate_symbols,
+            scope_source: resolved_scope.source,
             exclude_agent_id: None,
             exclude_session_id: None,
             exclude_run_id: None,

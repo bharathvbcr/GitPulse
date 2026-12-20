@@ -189,6 +189,20 @@ describe("launching a member", () => {
     expect(read).toEqual({ state: "running", exitCode: null, cwd: "/wt/a", reason: "" });
   });
 
+  it("forwards override_conflicts=true to prepareTaskRun when overridePreflight is enabled", async () => {
+    mocks.getTask.mockResolvedValue({ id: "t1", revision: 9 });
+    mocks.prepareTaskRun.mockResolvedValue({ id: "prepared" });
+    mocks.startPreparedAttempt.mockResolvedValue({ ok: true, run: run() });
+    const deps = await waveDeps("repo-1", async () => {}, undefined, true);
+    await deps.launch("t1", { runId: "run-2", requestId: "req-2" }, live());
+    expect(mocks.prepareTaskRun).toHaveBeenCalledWith(
+      expect.objectContaining({
+        id: "run-2",
+        override_conflicts: true,
+      }),
+    );
+  });
+
   it("throws the host's reason when the prepared run would not start", async () => {
     mocks.getTask.mockResolvedValue({ id: "t1", revision: 1 });
     mocks.prepareTaskRun.mockResolvedValue({ id: "prepared" });

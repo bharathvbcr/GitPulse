@@ -2228,6 +2228,12 @@ pub enum OrchestrateCall {
         worktree_branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimed_files: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimed_symbols: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
     },
     Exec {
         repo_path: String,
@@ -5042,6 +5048,9 @@ pub(crate) fn execute_with_shell_reads(
             isolate_worktree,
             worktree_branch,
             pool_id,
+            claimed_files,
+            claimed_symbols,
+            force,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -5052,6 +5061,58 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
+            if !force.unwrap_or(false) {
+                let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+                    &canonical_repo,
+                    claimed_files.as_deref().unwrap_or(&[]),
+                    claimed_symbols.as_deref().unwrap_or(&[]),
+                    &[
+                        prompt.as_deref().unwrap_or(""),
+                        title.as_deref().unwrap_or(""),
+                        command.as_deref().unwrap_or(""),
+                    ],
+                );
+                let checkout_path = cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != ".")
+                    .map(|sub| {
+                        let p = Path::new(sub);
+                        if p.is_absolute() {
+                            sub.to_string()
+                        } else {
+                            repo_buf.join(p).to_string_lossy().into_owned()
+                        }
+                    })
+                    .unwrap_or_else(|| canonical_repo.clone());
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: canonical_repo.clone(),
+                    checkout_path: Some(checkout_path),
+                    target_branch: worktree_branch.clone(),
+                    candidate_files: resolved_scope.candidate_files,
+                    candidate_symbols: resolved_scope.candidate_symbols,
+                    scope_source: resolved_scope.source,
+                    exclude_agent_id: None,
+                    exclude_session_id: caller_session_id.clone(),
+                    exclude_run_id: None,
+                    isolate_worktree: isolate_worktree.unwrap_or(false)
+                        || worktree_branch.is_some(),
+                };
+                match crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req) {
+                    Ok(verdict) if verdict.blocked => {
+                        return Err(crate::engine::agent_bus::format_preflight_refusal(&verdict));
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        if repo_buf.join(".git").exists() {
+                            return Err(format!(
+                                "Preflight conflict check failed ({}). Pass --force to override preflight.",
+                                err.message()
+                            ));
+                        }
+                    }
+                }
+            }
             let res = spawn_child_internal(
                 state,
                 ui,
@@ -6663,6 +6724,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("parent_a spawns child");
@@ -6800,6 +6864,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         );
         assert!(
@@ -6830,6 +6897,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("clean child spawn")["child_session_id"]
@@ -6949,6 +7019,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn child");
@@ -7138,6 +7211,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn child");
@@ -7272,6 +7348,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn child");
@@ -7665,6 +7744,9 @@ pub(crate) mod tests {
                     isolate_worktree: None,
                     worktree_branch: None,
                     pool_id: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
+                    force: None,
                 },
             )
             .expect("spawn child within cap");
@@ -7695,6 +7777,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap_err();
@@ -7782,6 +7867,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn replacement in freed slot");
@@ -8143,6 +8231,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn child");
@@ -8194,6 +8285,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn child");
@@ -8557,6 +8651,9 @@ pub(crate) mod tests {
             isolate_worktree: None,
             worktree_branch: None,
             pool_id: None,
+            claimed_files: None,
+            claimed_symbols: None,
+            force: None,
         }
     }
 
@@ -9523,6 +9620,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap_err();
@@ -9581,6 +9681,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap_err();
@@ -9633,6 +9736,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .expect("spawn named child");
@@ -9882,6 +9988,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: Some("workers".into()),
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap();
@@ -9911,6 +10020,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: Some("workers".into()),
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap();
@@ -10228,6 +10340,9 @@ pub(crate) mod tests {
                 isolate_worktree: Some(true),
                 worktree_branch: Some(branch.into()),
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
             },
         )
         .unwrap_err();
@@ -10352,5 +10467,135 @@ pub(crate) mod tests {
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
         );
+    }
+
+    #[test]
+    fn orchestrate_spawn_infers_prompt_scope_blocks_unscoped_isolated_and_allows_force() {
+        let (_trusted, repo) = init_trusted_repo();
+        let repo_path = Path::new(&repo);
+        std::fs::create_dir_all(repo_path.join("src")).unwrap();
+        std::fs::write(repo_path.join("src/conflict.rs"), "pub fn clash() {}\n").unwrap();
+        crate::test_support::git_in(repo_path, &["add", "src/conflict.rs"]);
+        crate::test_support::git_in(repo_path, &["commit", "-q", "-m", "add conflict.rs"]);
+
+        // Active sibling lane claims src/conflict.rs.
+        crate::engine::agent_bus::register_or_update_lane(
+            &repo,
+            "agent-holder",
+            "feat/holder",
+            None,
+            &[],
+            &["src/conflict.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent = "term-91201-1";
+        let token = state.orchestration.register_test_parent(parent, repo_path);
+
+        // 1. Prompt naming `src/conflict.rs` (without claimed_files) is blocked via scope inference.
+        let inferred_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: Some("Refactor `src/conflict.rs` to simplify error handling".into()),
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(true),
+                worktree_branch: None,
+                pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            inferred_err.contains("src/conflict.rs"),
+            "inferred prompt overlap must name src/conflict.rs: {inferred_err}"
+        );
+
+        // 2. Unscoped isolated spawn with no file/symbol mentions is strictly blocked while sibling holds claims.
+        let unscoped_err = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: Some("Investigate performance".into()),
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(true),
+                worktree_branch: None,
+                pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
+            },
+        )
+        .unwrap_err();
+        assert!(
+            unscoped_err.contains("unscoped isolated launch")
+                && unscoped_err.contains("agent-holder"),
+            "unscoped isolated spawn must name strict block and holding lane: {unscoped_err}"
+        );
+
+        // 3. Explicit force: Some(true) bypasses preflight.
+        let forced = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo.clone(),
+                caller_session_id: Some(parent.into()),
+                caller_token: Some(token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: Some("true".into()),
+                prompt: None,
+                title: None,
+                split: Some(false),
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+                claimed_files: Some(vec!["src/conflict.rs".into()]),
+                claimed_symbols: None,
+                force: Some(true),
+            },
+        )
+        .expect("force=true must bypass preflight");
+        assert_eq!(forced["ok"], true);
     }
 }

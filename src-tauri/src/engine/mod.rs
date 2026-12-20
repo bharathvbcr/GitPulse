@@ -43,6 +43,7 @@ pub mod research_drift_watchdog;
 pub mod research_patch_fusion;
 #[cfg(feature = "research-push-watchdog")]
 pub mod research_push_watchdog;
+pub mod scope_inference;
 pub mod sqlite_wal;
 pub mod stash;
 pub mod submodules;
