@@ -6,7 +6,8 @@
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
 use crate::graph::{
-    global_graph_cache, mainline_chain_ids, CommitGraphSlice, LaneHint, SessionKey, VisualCommitRow,
+    global_graph_cache, mainline_chain_ids, CommitGraphSlice, LaneHint, SessionKey,
+    SolvedCommitRow, SolvedGraph,
 };
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
@@ -14,10 +15,12 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use crate::graph::assemble::{
-    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
+    assemble_commit_graph_solved, assemble_commit_graph_with_coarsening,
     assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
-    decode_commit_graph_payload, encode_commit_graph_payload, resolve_mainline_hint,
-    CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
+    decode_commit_graph_payload, encode_commit_graph_payload, encode_solved_commit_graph_payload,
+    resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
+    SolvedCommitGraphPayload, MAINLINE_NAME_FALLBACKS,
 };
 
 /// A failed `git rev-parse HEAD` on a branch with no commits yet (a brand-new
@@ -108,7 +111,7 @@ pub async fn cmd_get_commit_graph(
         // In force on the pool thread; `commit_graph_page` carries it into the
         // walk, whether the walk runs beside the probes or after them.
         let _cancellable = read.enter();
-        let payload = commit_graph_page_full(
+        let payload = commit_graph_page_full_wire(
             repo_path,
             max_commits,
             query,
@@ -124,7 +127,7 @@ pub async fn cmd_get_commit_graph(
             expanded_runs,
             viewport_rows,
         )?;
-        Ok(encode_commit_graph_payload(&payload))
+        Ok(payload.encode_binary())
     })
     .await?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -523,7 +526,7 @@ fn collect_tip_ids(refs: &[RefDecoration], head_id: Option<&str>) -> Vec<String>
     tips
 }
 
-fn build_lane_hints(rows: &[VisualCommitRow]) -> HashMap<String, LaneHint> {
+fn build_lane_hints(rows: &[SolvedCommitRow]) -> HashMap<String, LaneHint> {
     let mut hints = HashMap::with_capacity(rows.len());
     for row in rows {
         hints.insert(
@@ -535,6 +538,28 @@ fn build_lane_hints(rows: &[VisualCommitRow]) -> HashMap<String, LaneHint> {
         );
     }
     hints
+}
+
+enum CommitGraphWirePayload {
+    Sparse(SolvedCommitGraphPayload),
+    Dense(CommitGraphPayload),
+}
+
+impl CommitGraphWirePayload {
+    fn encode_binary(&self) -> Vec<u8> {
+        match self {
+            Self::Sparse(p) => encode_solved_commit_graph_payload(p),
+            Self::Dense(p) => encode_commit_graph_payload(p),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_payload(self) -> CommitGraphPayload {
+        match self {
+            Self::Sparse(p) => p.into_payload(),
+            Self::Dense(p) => p,
+        }
+    }
 }
 
 /// Attempts an incremental `old-tips..new-tips` walk and splices the prefix
@@ -730,6 +755,7 @@ pub(super) fn commit_graph_page_with_options(
 
 /// Full [`cmd_get_commit_graph`] execution on the calling thread with coarsening,
 /// bounded ref-scope, linear-run collapse, and viewport windowing options.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page_full(
     repo_path: String,
@@ -747,6 +773,42 @@ pub(super) fn commit_graph_page_full(
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full_wire(
+        repo_path,
+        max_commits,
+        query,
+        revision,
+        skip,
+        ref_scope,
+        known_token,
+        coarsen_mode,
+        expanded_span_ids,
+        max_refs,
+        pinned_refs,
+        collapse_linear_runs,
+        expanded_runs,
+        viewport_rows,
+    )
+    .map(CommitGraphWirePayload::into_payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_graph_page_full_wire(
+    repo_path: String,
+    max_commits: usize,
+    query: Option<String>,
+    revision: Option<String>,
+    skip: Option<usize>,
+    ref_scope: Option<RefScope>,
+    known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
+    max_refs: Option<usize>,
+    pinned_refs: Option<Vec<String>>,
+    collapse_linear_runs: Option<bool>,
+    expanded_runs: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
+) -> Result<CommitGraphWirePayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
         // dropped before lanes are solved. This arithmetic and the reader's
@@ -1047,8 +1109,8 @@ pub(super) fn commit_graph_page_full(
                         .ok()
                         .and_then(|mut cache| cache.touch_by_token(&repo_path, view, known))
                 });
-                return Ok(CommitGraphPayload {
-                    rows: Vec::new(),
+                return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                    graph: SolvedGraph::default(),
                     head_id,
                     refs: Vec::new(),
                     has_more: false,
@@ -1064,7 +1126,7 @@ pub(super) fn commit_graph_page_full(
                     handle: cached_meta.as_ref().map(|s| s.handle.clone()),
                     total_rows: cached_meta.as_ref().map(|s| s.rows.len()),
                     max_lane: cached_meta.as_ref().map(|s| s.max_lane),
-                });
+                }));
             }
         }
 
@@ -1183,8 +1245,8 @@ pub(super) fn commit_graph_page_full(
                         cache.update_token_for_view(&repo_path, view, known, token.clone())
                     })
                 });
-                return Ok(CommitGraphPayload {
-                    rows: Vec::new(),
+                return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                    graph: SolvedGraph::default(),
                     head_id,
                     refs,
                     has_more: false,
@@ -1198,7 +1260,7 @@ pub(super) fn commit_graph_page_full(
                     handle,
                     total_rows: None,
                     max_lane: None,
-                });
+                }));
             }
         }
         let empty_hints = HashMap::new();
@@ -1210,7 +1272,7 @@ pub(super) fn commit_graph_page_full(
         } else {
             None
         };
-        let mut payload = assemble_commit_graph_full(
+        let mut payload = assemble_commit_graph_full_solved(
             raw_commits,
             max_commits,
             &filter,
@@ -1240,7 +1302,7 @@ pub(super) fn commit_graph_page_full(
                 if crate::engine::ref_cache::history_rewrite_fingerprint(Path::new(&repo_path))
                     == Some(rw_stamp)
                 {
-                    let lane_hints = build_lane_hints(&payload.rows);
+                    let lane_hints = build_lane_hints(&payload.graph.rows);
                     let approx_bytes =
                         estimate_window_bytes(&raw_cached, &new_tips, &lane_hints, new_token);
                     window_cache_insert(
@@ -1260,25 +1322,27 @@ pub(super) fn commit_graph_page_full(
         }
         if let Some(viewport_count) = viewport_rows {
             let slice_count = viewport_count.max(1);
-            let total_rows = payload.rows.len();
+            let total_rows = payload.graph.rows.len();
             if let Ok(mut cache) = global_graph_cache().lock() {
-                let full_rows = std::mem::take(&mut payload.rows);
-                let session = cache.insert(
+                let full_graph = std::mem::take(&mut payload.graph);
+                let session = cache.insert_solved(
                     SessionKey {
                         repo_path,
                         view_key: view,
                         graph_token: payload.graph_token.clone(),
                     },
-                    full_rows,
+                    full_graph,
                 );
                 let initial = session.slice(0, slice_count);
-                payload.rows = initial.rows;
-                payload.handle = Some(session.handle.clone());
-                payload.total_rows = Some(total_rows);
-                payload.max_lane = Some(session.max_lane);
+                let mut dense = payload.into_payload();
+                dense.rows = initial.rows;
+                dense.handle = Some(session.handle.clone());
+                dense.total_rows = Some(total_rows);
+                dense.max_lane = Some(session.max_lane);
+                return Ok(CommitGraphWirePayload::Dense(dense));
             }
         }
-        Ok(payload)
+        Ok(CommitGraphWirePayload::Sparse(payload))
     }
 }
 
