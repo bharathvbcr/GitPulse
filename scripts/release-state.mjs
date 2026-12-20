@@ -76,6 +76,8 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Tests (every OS shard ran)",
     "Gusset engine (Linux)",
     "No commit authored as a test fixture",
+    "REUSE / SPDX license compliance",
+    "DCO 1.1 Signoff Check",
   ]),
   "coverage.yml": Object.freeze([
     "Generate Code Coverage Reports",

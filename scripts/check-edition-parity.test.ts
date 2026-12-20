@@ -9,6 +9,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkLabsDenylistCoverage,
+  checkLicenseBoundary,
   checkLocalContractChecksum,
   checkLocalDcStoreSchemaVersion,
   checkPrimaryLabsSymbolScan,
@@ -236,6 +237,65 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(rustLintStart).toBeGreaterThan(frontendStart);
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  describe("checkLicenseBoundary", () => {
+    function makeCleanPrimaryRepo(): string {
+      const repo = makeTempDir("primary-license-clean-");
+      writeFile(repo, "LICENSE", "Dual-licensed under MIT OR Apache-2.0\n");
+      writeFile(repo, "LICENSE-MIT", "MIT License\n");
+      writeFile(repo, "LICENSE-APACHE", "Apache License 2.0\n");
+      return repo;
+    }
+
+    function makeCleanLabsRepo(): string {
+      const repo = makeTempDir("labs-license-clean-");
+      writeFile(repo, "LICENSE", "Waylode Labs Proprietary License. All rights reserved.\n");
+      writeFile(repo, "package.json", JSON.stringify({ name: "waylode", private: true, license: "UNLICENSED" }));
+      writeFile(
+        repo,
+        "src-tauri/Cargo.toml",
+        '[package]\nname = "waylode"\npublish = false\nlicense-file = "../LICENSE"\n',
+      );
+      return repo;
+    }
+
+    it("passes on clean Primary and Labs trees", () => {
+      expect(checkLicenseBoundary(makeCleanPrimaryRepo(), "primary").verdict).toBe("match");
+      expect(checkLicenseBoundary(makeCleanLabsRepo(), "labs").verdict).toBe("match");
+    });
+
+    it("fails in --mode primary when proprietary Labs directories appear", () => {
+      for (const dir of ["cloud", "src-tauri/src/account", "src-tauri/src/team"]) {
+        const repo = makeCleanPrimaryRepo();
+        writeFile(repo, `${dir}/mod.rs`, "// proprietary\n");
+        const row = checkLicenseBoundary(repo, "primary");
+        expect(row.verdict).toBe("stale");
+        expect(row.detail).toContain(dir);
+      }
+    });
+
+    it("fails in --mode labs when root OSS license files or MIT OR Apache-2.0 manifests are injected", () => {
+      const repoMit = makeCleanLabsRepo();
+      writeFile(repoMit, "LICENSE-MIT", "MIT\n");
+      expect(checkLicenseBoundary(repoMit, "labs").verdict).toBe("stale");
+
+      const repoPkg = makeCleanLabsRepo();
+      writeFile(repoPkg, "package.json", JSON.stringify({ name: "waylode", license: "MIT OR Apache-2.0" }));
+      const pkgRow = checkLicenseBoundary(repoPkg, "labs");
+      expect(pkgRow.verdict).toBe("stale");
+      expect(pkgRow.detail).toContain("package.json");
+
+      const repoCargo = makeCleanLabsRepo();
+      writeFile(
+        repoCargo,
+        "src-tauri/Cargo.toml",
+        '[package]\nname = "waylode"\nlicense = "MIT OR Apache-2.0"\n',
+      );
+      const cargoRow = checkLicenseBoundary(repoCargo, "labs");
+      expect(cargoRow.verdict).toBe("stale");
+      expect(cargoRow.detail).toContain("src-tauri/Cargo.toml");
+    });
   });
 
   it("omits nonexistent src-tauri/src/commands/labs.rs and covers previously unprotected Labs paths", () => {
