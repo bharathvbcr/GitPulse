@@ -9,14 +9,18 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  cancelBestOfNRace,
   compareBestOfNRace,
   computeCampaignDagLayers,
   createCampaign,
   exportCampaignReplayBundle,
   formatDurationMs,
+  getBestOfNCandidateCompareDiff,
+  getBestOfNCandidateCompareFiles,
   listBestOfNRaces,
   listCampaigns,
   promoteBestOfNWinner,
+  recordBestOfNCandidateRun,
   startBestOfNRace,
   verifyBestOfNCandidate,
 } from "./client";
@@ -92,16 +96,53 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     });
 
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
-    await verifyBestOfNCandidate("race-1", "cand-1");
+    await verifyBestOfNCandidate("/repo", "race-1", "cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_verify", {
+      repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
     });
 
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
-    await compareBestOfNRace("race-1");
+    await compareBestOfNRace("/repo", "race-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_compare", {
+      repoPath: "/repo",
       raceId: "race-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "cancelled" });
+    await cancelBestOfNRace("/repo", "race-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_cancel", {
+      repoPath: "/repo",
+      raceId: "race-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ id: "race-1", status: "ready_for_selection" });
+    await recordBestOfNCandidateRun("/repo", "race-1", "cand-1", 4200, 0.05, null);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_record_run", {
+      repoPath: "/repo",
+      raceId: "race-1",
+      candidateId: "cand-1",
+      durationMs: 4200,
+      costUsd: 0.05,
+      error: null,
+    });
+
+    invokeMock.mockResolvedValueOnce({ files: [] });
+    await getBestOfNCandidateCompareFiles("/repo", "abc123", "race/r1/cand-1");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_files", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+    });
+
+    invokeMock.mockResolvedValueOnce({ text: "+ok", truncated: false, truncation_reason: null });
+    await getBestOfNCandidateCompareDiff("/repo", "abc123", "race/r1/cand-1", "src/lib.rs");
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_get_compare_diff", {
+      repoPath: "/repo",
+      from: "abc123",
+      to: "race/r1/cand-1",
+      filePath: "src/lib.rs",
     });
   });
 });

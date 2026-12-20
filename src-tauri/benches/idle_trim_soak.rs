@@ -20,41 +20,9 @@ use common::fixture::{git, trust_repo};
 use common::{interleave, Case, Report, Sample};
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::graph::RefScope;
-use waylode_lib::idle_trim::run_idle_trim_core;
+use waylode_lib::idle_trim::{current_rss_bytes, run_idle_trim_core};
 
 const TAB_COUNT: usize = 6;
-
-fn current_rss_bytes() -> u64 {
-    #[cfg(target_os = "linux")]
-    {
-        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
-            let pages: u64 = statm
-                .split_whitespace()
-                .nth(1)
-                .and_then(|s| s.parse().ok())
-                .unwrap_or(0);
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
-            return pages.saturating_mul(page_size);
-        }
-        0
-    }
-    #[cfg(not(target_os = "linux"))]
-    {
-        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
-        if rc == 0 {
-            #[cfg(target_os = "macos")]
-            {
-                return usage.ru_maxrss as u64;
-            }
-            #[cfg(not(target_os = "macos"))]
-            {
-                return (usage.ru_maxrss as u64).saturating_mul(1024);
-            }
-        }
-        0
-    }
-}
 
 fn self_cpu_us() -> u64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };

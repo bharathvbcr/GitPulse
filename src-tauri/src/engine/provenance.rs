@@ -359,6 +359,16 @@ pub fn write_session_note(
     write_note(&repo, SESSION_NOTES_REF, commit_sha, &payload)
 }
 
+/// Reads a deterministic session episode note for a commit under
+/// [`SESSION_NOTES_REF`]. Returns `Ok(None)` when no note exists for the commit.
+pub fn read_session_note(
+    repo_path: &str,
+    commit_sha: &str,
+) -> Result<Option<SessionEpisodeNote>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    read_note(&repo, SESSION_NOTES_REF, commit_sha)
+}
+
 /// Reads a verification note for a commit. See [`read_note`] for what each
 /// outcome means — in particular, why a failed read is not `Ok(None)`.
 pub fn read_verification_note(
@@ -3433,6 +3443,7 @@ mod batch_tests {
                         &format!("feat: branch {i:03}"),
                         false,
                         SecretPolicy::Enforce,
+                        false,
                         Some(&session),
                     )
                     .expect("commit_with_session");
@@ -3442,6 +3453,7 @@ mod batch_tests {
                         repo.as_str(),
                         &format!("feat: quick branch {i:03}"),
                         SecretPolicy::Enforce,
+                        false,
                         Some(&session),
                     )
                     .expect("quick_commit_with_session");

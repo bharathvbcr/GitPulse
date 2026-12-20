@@ -5,15 +5,15 @@
   "arch": "x86_64",
   "benches": {
     "fleet_coordination": {
-      "commit": "b825c1efcdba18a5e0ac80c6623be754a3466766",
+      "commit": "a3153b264fc3bb98fa3567c05fe4782c4a822a14",
       "smoke": true,
       "cpu_count": 4,
-      "load1": 0.71,
+      "load1": 1.86,
       "rows": {
         "plain_git_100_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1373285660,
+          "min_ns": 1273409602,
           "counters": {
             "branches": 100,
             "collisions_caught_before_landing": 0,
@@ -27,7 +27,7 @@
         "plain_git_10_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 120741326,
+          "min_ns": 116545546,
           "counters": {
             "branches": 10,
             "collisions_caught_before_landing": 0,
@@ -41,7 +41,7 @@
         "plain_git_50_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 649625075,
+          "min_ns": 582351383,
           "counters": {
             "branches": 50,
             "collisions_caught_before_landing": 0,
@@ -55,12 +55,12 @@
         "waylode_100_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 16339839417,
+          "min_ns": 17014552455,
           "counters": {
-            "attributed_commits": 0,
+            "attributed_commits": 100,
             "branches": 100,
             "collisions_caught_before_landing": 128,
-            "git_processes": 2012,
+            "git_processes": 2319,
             "landed_branches": 80,
             "lanes_updated": 100,
             "lost_or_conflicting_work": 20,
@@ -71,12 +71,12 @@
         "waylode_10_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 1450803623,
+          "min_ns": 1485042340,
           "counters": {
-            "attributed_commits": 0,
+            "attributed_commits": 10,
             "branches": 10,
             "collisions_caught_before_landing": 2,
-            "git_processes": 218,
+            "git_processes": 249,
             "landed_branches": 8,
             "lanes_updated": 10,
             "lost_or_conflicting_work": 2,
@@ -87,12 +87,12 @@
         "waylode_50_branches": {
           "n": 3,
           "time_gated": true,
-          "min_ns": 7322912279,
+          "min_ns": 7696903750,
           "counters": {
-            "attributed_commits": 0,
+            "attributed_commits": 50,
             "branches": 50,
             "collisions_caught_before_landing": 90,
-            "git_processes": 1018,
+            "git_processes": 1179,
             "landed_branches": 40,
             "lanes_updated": 50,
             "lost_or_conflicting_work": 10,

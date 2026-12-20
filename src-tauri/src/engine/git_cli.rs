@@ -1052,6 +1052,22 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     Ok(text_from_bytes(bytes))
 }
 
+/// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
+/// binary and extended `PATH`, returning the child PID immediately.
+pub fn git_spawn_detached(repo: &Path, args: &[&str]) -> Result<u32, CommandError> {
+    let mut cmd = git_command(Some(repo), args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = crate::procguard::LockedSpawn::spawn_locked(&mut cmd).map_err(|e| {
+        CommandError::from(format!(
+            "Failed to launch git {}: {e}",
+            args.first().copied().unwrap_or("")
+        ))
+    })?;
+    Ok(child.id())
+}
+
 /// Like [`git_text`], but an over-cap stream is data rather than an error:
 /// returns what arrived plus the truncation flag. For callers whose input
 /// tolerates a prefix (coverage family detection), where failing the whole

@@ -14,8 +14,8 @@
 //! 2. Deterministic conflict seeding: a fixed share of branches touch disjoint lane files
 //!    and a fixed share edit overlapping `shared/hot_{0,1}.rs` lines (both committed and
 //!    dirty in their worktrees) so both arms face real merge contention.
-//! 3. Honest session attribution read (`provenance::freshness_batch`) without synthetic
-//!    `write_session_note` pre-seeding, keeping production attribution gaps visible.
+//! 3. Production session attribution (`GitWriter::commit_files_with_session` +
+//!    `provenance::freshness_batch`) without synthetic `write_session_note` pre-seeding.
 //! 4. Pre-land collision radar (`insights::collision_risk`, `insights::collision_for_path`,
 //!    `engine::agent_bus::scan_parallel_agent_radar`) and `agent_bus` lane updates.
 //! 5. Real cumulative landing onto `refs/heads/fleet/target` (reset outside the timed span
@@ -67,6 +67,7 @@ use waylode_lib::engine::agent_bus::{
 };
 use waylode_lib::engine::cow_clone::CacheSelection;
 use waylode_lib::engine::git_cli::{git_text, git_with_stdin};
+use waylode_lib::engine::git_writer::{CommitSessionContext, GitWriter};
 use waylode_lib::engine::land_queue::{LandError, LandQueueConfig, LandQueueRegistry, LandRequest};
 use waylode_lib::engine::provenance::freshness_batch;
 use waylode_lib::engine::worktree::add_worktree_cached;
@@ -134,6 +135,7 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 fn init_anchor_repo(
     tmp: &tempfile::TempDir,
     branches: usize,
+    with_session_provenance: bool,
 ) -> (PathBuf, Vec<String>, Vec<String>, String) {
     let main = tmp.path().join("main");
     std::fs::create_dir_all(&main).expect("create main dir");
@@ -185,41 +187,98 @@ fn init_anchor_repo(
     stream.push_str(&format!("reset refs/heads/{TARGET_BRANCH}\nfrom :1\n\n"));
 
     let mut branch_names = Vec::with_capacity(branches);
-    for i in 0..branches {
-        let branch = format!("fleet/b{i:03}");
-        let msg = format!("feat(lane-{i:03}): concurrent agent work\n");
-        let file_body = format!("pub fn lane_{i:03}_work() -> usize {{\n    {i} * 17 + 3\n}}\n");
-        stream.push_str(&format!(
-            "commit refs/heads/{branch}\ncommitter Fleet Bench <fleet@example.com> {BASE_TIMESTAMP} +0000\ndata {}\n{msg}from :1\nM 100644 inline lanes/lane_{i:03}.rs\ndata {}\n{file_body}\n",
-            msg.len(),
-            file_body.len()
-        ));
-        if i == 0 || (i >= clean_count && i % 2 == 0) {
-            let hot_body = format!(
-                "pub fn hot_symbol_0() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
-                1_000 + i
-            );
-            stream.push_str(&format!(
-                "M 100644 inline shared/hot_0.rs\ndata {}\n{hot_body}\n",
-                hot_body.len()
-            ));
-        } else if i == 1 || (i >= clean_count && i % 2 == 1) {
-            let hot_body = format!(
-                "pub fn hot_symbol_1() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
-                2_000 + i
-            );
-            stream.push_str(&format!(
-                "M 100644 inline shared/hot_1.rs\ndata {}\n{hot_body}\n",
-                hot_body.len()
-            ));
-        }
-        stream.push('\n');
-        branch_names.push(branch);
-    }
+    let tip_shas = if with_session_provenance {
+        git_with_stdin(&main, &["fast-import", "--quiet"], stream.as_bytes())
+            .expect("fast-import fleet base");
+        git(&main, &["checkout", "-q", "-f", "main"]);
+        let base_sha = git(&main, &["rev-parse", "main"]).trim().to_string();
 
-    git_with_stdin(&main, &["fast-import", "--quiet"], stream.as_bytes())
-        .expect("fast-import fleet branches");
-    git(&main, &["checkout", "-q", "-f", "main"]);
+        // Create all N concurrent branch commits through production GitWriter session
+        // wiring so deterministic refs/notes/gitpulse/sessions notes are recorded by
+        // the real commit path rather than manual fixture seeding.
+        let mut shas = Vec::with_capacity(branches);
+        let repo_str = main.to_str().expect("utf-8 repo path");
+        for i in 0..branches {
+            let branch = format!("fleet/b{i:03}");
+            git(&main, &["checkout", "-q", "-B", &branch, &base_sha]);
+            std::fs::create_dir_all(main.join("lanes")).expect("create lanes dir");
+            let lane_path = format!("lanes/lane_{i:03}.rs");
+            let file_body =
+                format!("pub fn lane_{i:03}_work() -> usize {{\n    {i} * 17 + 3\n}}\n");
+            std::fs::write(main.join(&lane_path), file_body).expect("write lane file");
+            let mut touched = vec![lane_path];
+            if i == 0 || (i >= clean_count && i % 2 == 0) {
+                let hot_body = format!(
+                    "pub fn hot_symbol_0() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
+                    1_000 + i
+                );
+                std::fs::write(main.join("shared/hot_0.rs"), hot_body).expect("write hot_0 file");
+                touched.push("shared/hot_0.rs".to_string());
+            } else if i == 1 || (i >= clean_count && i % 2 == 1) {
+                let hot_body = format!(
+                    "pub fn hot_symbol_1() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
+                    2_000 + i
+                );
+                std::fs::write(main.join("shared/hot_1.rs"), hot_body).expect("write hot_1 file");
+                touched.push("shared/hot_1.rs".to_string());
+            }
+            let msg = format!("feat(lane-{i:03}): concurrent agent work");
+            let session = CommitSessionContext {
+                session_id: format!("fleet-session-{branches}-{i:03}"),
+                actor_kind: "agent".to_string(),
+                transcript_path: None,
+                summary: Some(format!("agent commit on {branch}")),
+            };
+            GitWriter::commit_files_with_session(repo_str, &msg, &touched, Some(&session))
+                .expect("commit branch via production GitWriter session wiring");
+            let sha = git(&main, &["rev-parse", "HEAD"]).trim().to_string();
+            branch_names.push(branch);
+            shas.push(sha);
+        }
+        git(&main, &["checkout", "-q", "-f", "main"]);
+        shas
+    } else {
+        for i in 0..branches {
+            let branch = format!("fleet/b{i:03}");
+            let msg = format!("feat(lane-{i:03}): concurrent agent work\n");
+            let file_body =
+                format!("pub fn lane_{i:03}_work() -> usize {{\n    {i} * 17 + 3\n}}\n");
+            stream.push_str(&format!(
+                "commit refs/heads/{branch}\ncommitter Fleet Bench <fleet@example.com> {BASE_TIMESTAMP} +0000\ndata {}\n{msg}from :1\nM 100644 inline lanes/lane_{i:03}.rs\ndata {}\n{file_body}\n",
+                msg.len(),
+                file_body.len()
+            ));
+            if i == 0 || (i >= clean_count && i % 2 == 0) {
+                let hot_body = format!(
+                    "pub fn hot_symbol_0() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
+                    1_000 + i
+                );
+                stream.push_str(&format!(
+                    "M 100644 inline shared/hot_0.rs\ndata {}\n{hot_body}\n",
+                    hot_body.len()
+                ));
+            } else if i == 1 || (i >= clean_count && i % 2 == 1) {
+                let hot_body = format!(
+                    "pub fn hot_symbol_1() -> usize {{\n    let base = {};\n    base + 1\n}}\n",
+                    2_000 + i
+                );
+                stream.push_str(&format!(
+                    "M 100644 inline shared/hot_1.rs\ndata {}\n{hot_body}\n",
+                    hot_body.len()
+                ));
+            }
+            stream.push('\n');
+            branch_names.push(branch);
+        }
+
+        git_with_stdin(&main, &["fast-import", "--quiet"], stream.as_bytes())
+            .expect("fast-import fleet branches");
+        git(&main, &["checkout", "-q", "-f", "main"]);
+        branch_names
+            .iter()
+            .map(|branch| git(&main, &["rev-parse", branch]).trim().to_string())
+            .collect()
+    };
 
     // Seed a small ignored cache tree in the anchor checkout so `add_worktree_cached`
     // exercises CoW cache cloning and plain-Git performs the equivalent manual cache copy.
@@ -232,10 +291,6 @@ fn init_anchor_repo(
     .expect("write ignored cache file");
 
     let base_sha = git(&main, &["rev-parse", "main"]).trim().to_string();
-    let tip_shas: Vec<String> = branch_names
-        .iter()
-        .map(|branch| git(&main, &["rev-parse", branch]).trim().to_string())
-        .collect();
 
     (main, branch_names, tip_shas, base_sha)
 }
@@ -274,7 +329,7 @@ fn build_waylode_fixture(branches: usize) -> FleetArmFixture {
         .prefix(&format!("fleet-waylode-{branches}-"))
         .tempdir()
         .expect("create waylode fleet temp dir");
-    let (main, branch_names, tip_shas, base_sha) = init_anchor_repo(&tmp, branches);
+    let (main, branch_names, tip_shas, base_sha) = init_anchor_repo(&tmp, branches, true);
     let repo_str = main.to_str().expect("utf-8 repo path");
     let cache_selection = CacheSelection::default();
 
@@ -328,7 +383,7 @@ fn build_plain_git_fixture(branches: usize) -> FleetArmFixture {
         .prefix(&format!("fleet-plaingit-{branches}-"))
         .tempdir()
         .expect("create plain-git fleet temp dir");
-    let (main, branch_names, tip_shas, base_sha) = init_anchor_repo(&tmp, branches);
+    let (main, branch_names, tip_shas, base_sha) = init_anchor_repo(&tmp, branches, false);
     let anchor_cache = main.join("node_modules");
 
     let mut worktrees = Vec::with_capacity(branches);

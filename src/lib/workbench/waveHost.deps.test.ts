@@ -16,6 +16,8 @@ const mocks = vi.hoisted(() => ({
   runVerification: vi.fn(),
   startPreparedAttempt: vi.fn(),
   getCollisionRisk: vi.fn(),
+  getLaunchPreflight: vi.fn(),
+  planWaveBatch: vi.fn(),
   invoke: vi.fn(),
   checkTasksReadiness: vi.fn(),
   loadTaskScopes: vi.fn(),
@@ -41,7 +43,11 @@ vi.mock("./client", async (importOriginal) => ({
 }));
 vi.mock("./verification", () => ({ getVerification: mocks.getVerification, runVerification: mocks.runVerification }));
 vi.mock("./taskTerminal", () => ({ startPreparedAttempt: mocks.startPreparedAttempt }));
-vi.mock("../insights/client", () => ({ getCollisionRisk: mocks.getCollisionRisk }));
+vi.mock("../insights/client", () => ({
+  getCollisionRisk: mocks.getCollisionRisk,
+  getLaunchPreflight: mocks.getLaunchPreflight,
+  planWaveBatch: mocks.planWaveBatch,
+}));
 vi.mock("../ipc/invoke", () => ({ invoke: mocks.invoke }));
 vi.mock("./readiness", () => ({ checkTasksReadiness: mocks.checkTasksReadiness }));
 vi.mock("../tasks/scopes", () => ({ loadTaskScopes: mocks.loadTaskScopes }));
@@ -116,13 +122,61 @@ describe("the wave's reads", () => {
 
   it("flattens each task's planned and agent-appended files into one list keyed by id", async () => {
     mocks.loadTaskScopes.mockResolvedValue({
-      a: { id: "a", planned_files: ["x.ts"], agent_appended_files: ["y.ts"] },
-      b: { id: "b", planned_files: [], agent_appended_files: [] },
+      a: { id: "a", planned_files: ["x.ts"], agent_appended_files: ["y.ts"], planned_symbols: ["foo::bar"], agent_appended_symbols: ["baz::qux"] },
+      b: { id: "b", planned_files: [], agent_appended_files: [], planned_symbols: [], agent_appended_symbols: [] },
     });
     const deps = await build();
     const scopes = await deps.scopes(["a", "b"], live());
     expect(mocks.loadTaskScopes).toHaveBeenCalledWith(mocks.invoke, "/repo", ["a", "b"]);
     expect(scopes).toEqual(new Map([["a", ["x.ts", "y.ts"]], ["b", []]]));
+
+    // symbolScopes reuses the cached scope read without issuing a second IPC call
+    const symbols = await deps.symbolScopes!(["a", "b"], live());
+    expect(mocks.loadTaskScopes).toHaveBeenCalledTimes(1);
+    expect(symbols).toEqual(new Map([["a", ["foo::bar", "baz::qux"]], ["b", []]]));
+  });
+
+  it("forwards candidate symbols to launch preflight and forwards candidates to planWaveBatch", async () => {
+    mocks.getLaunchPreflight.mockResolvedValue({
+      blocked: false,
+      degraded: false,
+      summary: "No conflicts detected.",
+      conflicts: [],
+    });
+    mocks.planWaveBatch.mockResolvedValue({
+      chosen_ids: ["a"],
+      waves: [{ wave_index: 1, candidate_ids: ["a"] }],
+      deferred: [],
+      edges: [],
+      csr_graph_available: true,
+      degraded: false,
+      degraded_notice: null,
+    });
+    const deps = await build();
+    const preflight = await deps.preflight!(
+      [{ id: "a", files: ["src/a.rs"], symbols: ["auth::verify_token"] }],
+      live(),
+    );
+    expect(mocks.getLaunchPreflight).toHaveBeenCalledWith({
+      repoPath: "/repo",
+      checkoutPath: "/repo",
+      candidateFiles: ["src/a.rs"],
+      candidateSymbols: ["auth::verify_token"],
+      isolateWorktree: true,
+    });
+    expect(preflight.get("a")).toEqual({ blocked: false, reason: "No conflicts detected." });
+
+    const plan = await deps.planBatchGraph!(
+      [{ id: "a", title: "Task a", rank: 0, files: ["src/a.rs"], symbols: ["auth::verify_token"] }],
+      2,
+      live(),
+    );
+    expect(mocks.planWaveBatch).toHaveBeenCalledWith({
+      repoPath: "/repo",
+      maxBatchSize: 2,
+      candidates: [{ id: "a", title: "Task a", rank: 0, files: ["src/a.rs"], symbols: ["auth::verify_token"] }],
+    });
+    expect(plan.chosen_ids).toEqual(["a"]);
   });
 
   it("turns the collision risk into held paths", async () => {
