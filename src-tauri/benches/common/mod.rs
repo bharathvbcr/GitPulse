@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one harness every bench in this directory shares.
 //!
 //! Declared with `mod common;` by each bench, which is also what makes the

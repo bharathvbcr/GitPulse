@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Totality of the language classifiers.
 //!
 //! These run over every path and every file in a scanned repository, so their

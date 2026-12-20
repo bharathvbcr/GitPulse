@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded writes to inherited process streams. A host may stop reading a
 //! pipe without closing it; moving the write off the caller is necessary even
 //! when every I/O error is handled. There is at most one worker per stream,

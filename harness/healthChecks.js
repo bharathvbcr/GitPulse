@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Behaviour checks for HealthPanel's remediation, agent launch, GitHub
 // separation, scan lifecycle and honesty states.
 //

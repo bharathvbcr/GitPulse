@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Symbol classification for one already-reported overlapping path.
 //!
 //! The porcelain collision scan stays path-only and cheap. This module runs

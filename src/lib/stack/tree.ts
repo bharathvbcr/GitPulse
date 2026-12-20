@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Shaping the stacked-branch payload into what the Stack page renders and acts on.
  *

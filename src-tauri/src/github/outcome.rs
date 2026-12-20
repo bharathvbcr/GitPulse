@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a GitHub Actions run's outcome means, decided once.
 //!
 //! Two places used to decide this on their own: the Remote panel's banner for

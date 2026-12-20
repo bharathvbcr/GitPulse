@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The CI watcher against a real store and a scripted GitHub: what it watches,
 //! what it refuses to ask, what it records, and that a recorded failure is a
 //! notice the native coordinator would post.

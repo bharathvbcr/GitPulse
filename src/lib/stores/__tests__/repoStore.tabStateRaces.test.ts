@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Two asynchronous reads a tab keeps in flight must not leave the tab
  * looking finished when they were not:

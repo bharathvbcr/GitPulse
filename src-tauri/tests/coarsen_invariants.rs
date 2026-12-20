@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Property-based invariant, round-trip parity, and 100k-scale tests for
 //! supernode coarsening (`waylode_lib::graph::coarsen`).
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Locate and drive the installed `devmap` binary.
 //!
 //! Modelled on [`crate::harness::sidecar::resolve_binary`]: a GUI app does not

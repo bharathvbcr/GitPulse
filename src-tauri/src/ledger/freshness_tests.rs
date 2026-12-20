@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Freshness, recording honesty and drop scope of read-only ledger answers.
 
 use crate::ledger::*;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A bounded ring of the WebKit content processes' footprints, so a content
 //! process the OS or WebKit kills leaves its last readings behind.
 //!

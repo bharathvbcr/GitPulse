@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `git` processes and time for the two graph-shaped loads that walk history:
 //! the commit graph's default page and the Stack view's refresh.
 //!

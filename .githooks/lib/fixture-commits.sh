@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 #
 # Lists commits authored or committed as a test fixture.
 #

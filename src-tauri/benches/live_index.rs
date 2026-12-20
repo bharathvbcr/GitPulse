@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live-index duty cycle under a synthetic edit storm.
 //!
 //! Run with `cargo bench --manifest-path src-tauri/Cargo.toml --bench live_index`.

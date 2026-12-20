@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! A responder TunnelSession decrypts arbitrary frames after a real handshake.
 //! The input is a script of steps `(tag, len, bytes)`: raw bytes are delivered as

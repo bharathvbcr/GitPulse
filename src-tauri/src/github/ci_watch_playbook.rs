@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Event-driven `ci_watch` auto-fix playbook engine.
 //!
 //! Matches settled CI failure events (`RunOutcome::Failed`) against declarative

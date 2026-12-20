@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of the ref listings (list_branches, list_tags) against odd refs.
 //! Public API only, so the same file runs on main and on the lane for an A/B.
 mod common;

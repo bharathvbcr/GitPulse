@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversary round 2 for ft-38ec498d: how a pass attributes a path to a root
 //! (`transcript::RootSet`, reached through `deepest_root`) and
 //! `repository_trust::directory_key`. Each test that stands for a pass builds

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { motionDuration } from "../motion/easing";
   const wait = motionDuration(260);

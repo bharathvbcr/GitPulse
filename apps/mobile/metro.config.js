@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Learn more: https://docs.expo.dev/guides/monorepos/
 const path = require("path");
 const { getDefaultConfig } = require("expo/metro-config");

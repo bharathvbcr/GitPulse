@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Portless routes detection and deterministic port hashing for worktrees.
 //!
 //! Replaces random port conflicts with stable, named local URLs or deterministic ports.

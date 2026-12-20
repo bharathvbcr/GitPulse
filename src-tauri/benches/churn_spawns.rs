@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `git` processes and time for `branch_stats` after the default branch moves
 //! for a reason that has nothing to do with the branches (S4-06).
 //!

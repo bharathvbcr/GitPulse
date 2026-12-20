@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! When the 6 s status poll may skip its `git status`, and when it may not.
 //!
 //! The rule is deliberately dumb. A kept status read may be returned again only

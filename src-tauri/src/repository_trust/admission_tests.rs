@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Inert admission, trusted folders and "always ask", through the same entry
 //! points the rest of the program uses: `require`, `require_git_safe`,
 //! `check_command`, `inspect`, `grant`, `revoke`, the listing and the store.

@@ -1647,3 +1647,63 @@ jobs:
           fi
           echo "Checking $(git rev-list --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
           bun run check:fixture-authors "$TIP" "$BASE"
+
+  # Enforces FSFE REUSE 3.3 per-file SPDX copyright/license compliance and
+  # rejects any proprietary Waylode Labs license annotation in the public repo.
+  reuse-lint:
+    name: REUSE / SPDX license compliance
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Install REUSE CLI and lint repository
+        shell: bash
+        run: |
+          set -euo pipefail
+          python3 -m venv /tmp/reuse-venv
+          /tmp/reuse-venv/bin/pip install --quiet reuse==6.3.0
+          /tmp/reuse-venv/bin/reuse lint
+
+      - name: Reject proprietary Labs license annotations
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/check-license-boundary.sh
+
+  # Enforces Developer Certificate of Origin (DCO 1.1) Signed-off-by trailers
+  # on pull request commits (modeled on fixture-authors above). Runs only on
+  # pull_request ranges so GitHub merge commits on main do not block push runs.
+  dco-check:
+    name: DCO 1.1 commit signoff check
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Verify Signed-off-by trailers on pull request commits
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          TIP: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "Skipping DCO pull-request check on $EVENT_NAME event."
+            exit 0
+          fi
+          if [[ -z "$BASE" ]] || ! git cat-file -e "$BASE^{commit}" 2>/dev/null; then
+            BASE="$(git rev-parse --verify "origin/$DEFAULT_BRANCH")"
+          fi
+          echo "Checking DCO signoff on $(git rev-list --no-merges --count "$TIP" --not "$BASE") commit(s) in $BASE..$TIP"
+          bash scripts/check-dco.sh "$TIP" "$BASE"
+

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Fixtures shared by the crate's unit tests.
 //!
 //! `git_in` existed seven times over — in `engine::git_cli`, `engine::worktree`,

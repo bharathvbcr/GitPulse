@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * True when the keystroke belongs to an IME composition session rather than
  * plain key input. During Japanese/Chinese/Korean composition the browser

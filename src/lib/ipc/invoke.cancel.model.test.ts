@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterAll, afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
 import { MAX_DEFERRED_RETRIES } from "../async/deferral";
 import { configureReadCancellation, configureSharedReads, ipcErrorKind, withDeferralRetryProbed } from "./invoke";

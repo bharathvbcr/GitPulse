@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # W4a adversary: run a command in a podman Linux image against a source tree.
 #
 #   run.sh <src-dir> <command...>

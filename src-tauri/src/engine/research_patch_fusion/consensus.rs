@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic edit-atom consensus and Evidence-Constrained Fusion (ECF).
 //!
 //! Inspired by PatchFusion (`arXiv:2607.01597`), this module decomposes

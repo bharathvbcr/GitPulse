@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial wire checks, through the real socket and the real hub: an old
 //! hook's bytes against this bridge, the size of every reply (both hooks read
 //! at most 64 bytes of it), hostile `seq` values, and mixed fleets.

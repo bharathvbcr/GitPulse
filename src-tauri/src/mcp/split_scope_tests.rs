@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `split: "mine"` on `waylode_agent_peers` and `to_peer: "split:mine"` on `waylode_agent_send`,
 //! end to end: peers registered through the real tool, a split published through the real store,
 //! the caller named by its environment.

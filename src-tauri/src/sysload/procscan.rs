@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The process table, read once per tick: which agent sessions are running
 //! and where, which processes GitPulse launched and what they cost, who else
 //! is heavy, whether memguard is watching, and which foreign processes look

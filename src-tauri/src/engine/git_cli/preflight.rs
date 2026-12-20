@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Is there a git this app can drive?
 //!
 //! Every feature assumes one, and without this probe the first sign of a

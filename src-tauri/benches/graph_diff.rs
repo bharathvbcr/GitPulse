@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Intra-line word diff and the stable-column lane solver, on generated input.
 //!
 //! Run with `cargo bench --manifest-path src-tauri/Cargo.toml --bench graph_diff`

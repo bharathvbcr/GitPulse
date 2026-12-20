@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Cursor's push delivery: the shipped `cursor-hooks.json` registers
 //! `waylode-hook peer-inbox` with no `--host` flag, so the host has to come
 //! from the payload alone, and the answer has to be Cursor's `additional_context`.

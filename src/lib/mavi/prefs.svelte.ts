@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Persistent UI preferences for Mavi: panel widths, conversation layout,
  * timeline visibility toggles, and composer send-key behavior.

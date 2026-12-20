@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { Search } from "@lucide/svelte";
 import { fuzzyMatch } from "../branches/groupBranches";
 import { isRecord } from "../record";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Measures whether xterm's WebGL renderer leaves stale pixels behind when the
  * terminal background is translucent (xterm.js #5847, Tauri / WKWebView).

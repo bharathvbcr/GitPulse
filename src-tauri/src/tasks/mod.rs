@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Read-only view of DevCouncil's task and lease store.
 //!
 //! A worktree stops being a directory and becomes *a task in flight* once it is

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { themePreview } from "../ui/appearance/presets";
   import type { GitPulseTheme } from "../ui/appearance/themeSchema";

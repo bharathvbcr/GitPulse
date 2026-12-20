@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Long-lived data the cleaner reports and never touches.
 //!
 //! A full disk with "the cleaner found nothing" needs an explanation: space is

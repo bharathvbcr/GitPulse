@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Build folders agents leave in places the repository scan never looks: the
 //! per-session scratchpads Claude Code keeps under the system temp directory,
 //! scratch build directories inside a repository, and temp directories nobody

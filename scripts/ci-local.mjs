@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Run the local gates (`--list` prints them) on this machine, without letting
  * one failure hide the rest. It is not all of CI: `bun audit`, `cargo deny`, the

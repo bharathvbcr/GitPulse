@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which git processes GitPulse starts, how often, and what each costs; and
 //! (Phase 2) the in-process answers that replace the hot ones.
 //!

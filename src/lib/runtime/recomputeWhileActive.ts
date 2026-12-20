@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * For a `$derived.by` in a view that stays mounted while hidden (Fleet and
  * Agents sit behind `class:hidden` so the repo pane and its terminals are not

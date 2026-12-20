@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration coverage for the repository operations module.
 //!
 //! `ops` decides three things a user acts on directly: which branches are safe

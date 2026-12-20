@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bytes that deleting a file would free right now, on APFS.
 //!
 //! `st_size` is a file's logical length. A file made by `clonefile(2)` or

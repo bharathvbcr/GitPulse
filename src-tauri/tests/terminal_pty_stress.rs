@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Real OS PTYs through the production spawn/write/resize/kill functions.
 //! MockRuntime supplies only the event sink; shells and PTYs are real.
 #![cfg(unix)]

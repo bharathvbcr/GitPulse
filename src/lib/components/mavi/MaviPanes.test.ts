@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Mavi page with conversations split side by side: one pane per layout
  * entry, each with its own thread, header controls that only make sense with

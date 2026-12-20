@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::index_file_tests::index_bytes;
 use super::*;
 use proptest::prelude::*;

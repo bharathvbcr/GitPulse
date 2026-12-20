@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Teardown of a worktree holding 100k ignored files: how long the repository
 //! mutation lock is held, and what a second mutation waits meanwhile.
 //!

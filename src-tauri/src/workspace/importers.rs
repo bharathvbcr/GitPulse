@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Read-only, non-destructive importers for migrating repositories, workspace
 //! groups, and MCP server entries from VS Code / Cursor (`.code-workspace`
 //! JSONC + `~/.cursor/mcp.json`), GitKraken recent profiles, Claude Code

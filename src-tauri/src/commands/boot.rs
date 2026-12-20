@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Coalesced static boot snapshot command (`cmd_boot_snapshot`).
 //!
 //! Cold launch previously fired ~19 uncoalesced shell IPCs during mount. This

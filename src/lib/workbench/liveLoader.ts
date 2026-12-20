@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { createListenerTracker } from "../dom/listenerTracker";
 import { bindForegroundChanges, readBackgroundDocument, readHiddenDocument } from "../runtime/foreground";
 import { subscribeWorkbenchChanges } from "./client";

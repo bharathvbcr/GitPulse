@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, beforeEach } from "vitest";
 import { STRESS_TIMEOUT_MS } from "../__tests__/perfBudget";
 import {

@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Sealed wake-push previews and relay request signatures arrive from the relay.
 //! Opening or verifying them must never panic, and only the genuine bytes may

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the repo-config refusal (W8-L3). Each test states the
 //! npm/bun behaviour it relies on; a failing test is a way to tell the scanner
 //! about a registry, credential or proxy that `repo_config_refusal` misses.

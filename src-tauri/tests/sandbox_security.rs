@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests for sandbox hardening: symlink escapes through
 //! `sandbox_write` and working-tree reads, plus the bounded `gh` CLI probe.
 

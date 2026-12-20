@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The life of the per-sidecar scratch directory.
 //!
 //! [`super::sidecar`] gives every `manvi serve` child a private state directory,

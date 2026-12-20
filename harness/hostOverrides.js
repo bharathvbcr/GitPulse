@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Host values a harness page fakes: a window size, a hidden document, the clipboard.
 //
 // Loaded as a classic script, before any module on the page runs. A page fakes one of these with

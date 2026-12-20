@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `external_changes` without a window (`--no-default-features`, spec 004 T-25).
 //!
 //! The real module polls the app window's state and refreshes it when files move

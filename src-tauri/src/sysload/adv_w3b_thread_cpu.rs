@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversary tests for lane W3b item 2: can the CPU-bounded tests pass
 //! vacuously on a host that has the clock, and is `cpu_since` right?
 // Every test here is gated to the hosts that have the thread CPU clock, so the

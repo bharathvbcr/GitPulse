@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Silent loopback TCP port radar for live terminal sessions.
 //!
 //! Queries process file descriptors directly via OS kernel tables (`proc_pidinfo`

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-2 adversarial review of the deterministic transcript ulid and of root
 //! retirement (lane W4-L1). Synthetic fixtures only.
 

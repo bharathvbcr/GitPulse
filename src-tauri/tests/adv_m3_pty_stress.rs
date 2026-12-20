@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial empirical stress suite for Milestone 3 terminal session hardening:
 //! 1. kqueue EVFILT_PROC ESRCH / exit handling on macOS.
 //! 2. Hidden / backgrounded tab backpressure: verifies child process is NOT terminated

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which terminal sessions share a split group in the app's terminal dock, so the agents in those
 //! panes can find and message each other on the A2A bus.
 //!

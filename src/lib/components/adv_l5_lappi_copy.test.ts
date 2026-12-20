@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Adversarial check on lane L5's Lappi copy (ft-878db72b).
  * A failing test here is a claim that is false.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! History walks with the commit-graph off, on, and on with changed-path
 //! Bloom filters, over a 5k-commit and a 50k-commit repository.
 //!

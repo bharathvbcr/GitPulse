@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Conflict proposal persistence in the Git object database (`refs/gitpulse/proposals/`),
 //! conflict-file verdict caching (`ConflictFileKey`), bounded TTL/cap sweeping (`ProposalSweeper`),
 //! and the tree-OID verification safety gate (`decide_land`).

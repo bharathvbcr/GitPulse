@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Event time: a ledger row's `ts_utc` is when it was appended; the time the
 //! thing happened rides in `detail_json.occurred_at`, with the task that was
 //! bound *then* (`task_basis`), never the one bound when the pass ran.

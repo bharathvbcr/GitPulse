@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Build, sign, and verify Waylode updater manifests (`Waylode_<v>_update-meta.json`
  * and its detached minisign signature `Waylode_<v>_update-meta.json.sig`).

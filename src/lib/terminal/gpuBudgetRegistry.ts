@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Lightweight state registry decoupling eager boot wiring (`resourceBudgetWiring.ts`
  * and `idleShedderWiring.ts`) from `gpuRenderer.ts` so the WebGL terminal renderer

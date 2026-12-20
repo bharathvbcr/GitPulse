@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Persisted paths for optional external CLIs (`devmap`, `manvi`).
 //!
 //! Lives in the platform config dir (mirroring [`crate::logging`]'s

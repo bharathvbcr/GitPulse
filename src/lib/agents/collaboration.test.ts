@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import type { AgentInboxThread, InboxDecomposeReceipt, InboxMessageReceipt, InboxSnapshot, ReconciledPeer } from "./inboxTypes";
 import { WorkbenchError, type Repository, type Task, type TaskCard, type TaskRun } from "../workbench/client";

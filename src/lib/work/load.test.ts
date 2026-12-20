@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { loadWork, MAX_BINDING_LOOKUPS, MAX_OPERATION_PROBES } from "./load";
 import { degradedSummary, UNBOUND_ROW_ID } from "./projection";

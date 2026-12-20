@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Canonical owner for Vespin-style batch inbox triage, multi-agent kickoff
  * (`claude`, `agy`, `codex` across `terminal` and warm `managed` modes), and

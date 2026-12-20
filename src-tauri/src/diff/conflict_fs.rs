@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Worktree entries are accessed relative to a pinned, symlink-free directory.
 //! A concurrent ancestor rename cannot redirect resolution I/O through a link.
 use super::conflict_session::Worktree;

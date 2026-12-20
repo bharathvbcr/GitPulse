@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Language logo and file type identifiers for GitPulse.
  * Maps programming languages, file extensions, and special filenames

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Recall and precision corpus for the engine.
 //!
 //! Recall: one planted credential per shape the table claims, in the vendor's

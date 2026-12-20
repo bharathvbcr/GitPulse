@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The governor's added inputs (swap, compressor segments, CPU load, thermal,
 //! power source, free disk), over the pure `decide` and the hysteresis.
 

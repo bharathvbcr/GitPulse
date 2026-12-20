@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts" module>
   /** The static plate index.html paints before any script runs. */
   export const SPLASH_ID = "gp-boot";

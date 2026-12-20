@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Whether a session's request for attention becomes an OS banner.
 //!
 //! Every rule that can *silence* a notification lives here, together, for one

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W5b adversary: macOS (`Dialect::Bsd`) old/new differential for the signal
 //! guard (ft-1d9f44d5). The hard rule is that no command line the guard asked
 //! about or refused on 1ba087a0 may become quieter. This file is run, unchanged,

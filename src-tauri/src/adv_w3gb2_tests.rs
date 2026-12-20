@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-2 adversarial tests for lane W3-L2 (pop by oid, tree-check budget). Test-only.
 
 use crate::engine::deadbranch::{

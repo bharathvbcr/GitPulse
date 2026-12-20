@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The coverage and dependency scans: the copy a cache hit pays, the
 //! end-of-file read a cold scan pays, and the time a dependency scan takes
 //! when one auditor hangs.

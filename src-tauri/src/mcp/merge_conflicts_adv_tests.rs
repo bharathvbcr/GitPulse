@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the `waylode_merge_conflicts` contract: hostile and
 //! oversized input is refused before any read, and the answer matches its
 //! output schema in the truncated and all-unknown states too.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Parsers for the Rust supply-chain tools that sit beside `cargo audit`.
 //!
 //! `cargo deny check --format sarif` (cargo-deny 0.20) writes one SARIF

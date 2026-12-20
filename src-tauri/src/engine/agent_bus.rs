@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Lock-free/atomic multi-agent worktree coordination bus and 3-layer collision radar.
 //!
 //! Coordinates parallel coding agents working across sibling Git worktrees without

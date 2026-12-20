@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The disk fill rule, over the real tracker and the real hysteresis: a replay
 //! of an earlier incident, when free disk fell from 99 to 45 GiB in twenty
 //! minutes under one coverage build and the governor, which looked only at the

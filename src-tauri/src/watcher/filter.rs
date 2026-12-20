@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The native callback's gate for the recursive worktree-root watch.
 //!
 //! On macOS the worktree root is watched recursively: FSEvents is recursive in

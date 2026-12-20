@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CLI entrypoint for `waylode-gpui-term`:
 //! - `--local-pty-bench --bench-runs <N> [--agent] [--json-out <path>] [--md-out <path>]`
 //! - `--socket <ptyd-v6.sock> --session <id> [--cols <N>] [--rows <N>] [--agent] [--exit-on-session-end]`

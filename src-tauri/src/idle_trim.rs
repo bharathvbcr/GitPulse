@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Idle memory trimming pass run when the main WebView hibernates.
 //!
 //! Releases cold in-process caches (`engine::ref_cache`, `docs::vault_cache`),

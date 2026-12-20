@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial cover for the spawn seam the installation-health report
 //! depends on: the `PATH` every spawned tool is handed.
 //!

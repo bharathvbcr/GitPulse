@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { summarize, trialMetrics, quantile } from "./terminal-scroll-bench.mjs";
 import { armsFor, gesture, roundOrder } from "../harness/scrollScript";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { HostLoadSettings, HostLoadStatus, IdleReport, LeaseStatus, PreviousBoot, ProcView, Reading, TracePeaks, TraceRecord } from "../src/lib/stores/hostLoadStore";
 
 /**

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Test-only helper used by `scripts/e2e-driver-smoke.mjs` to persist a real
 //! repository trust record inside the E2E run's isolated config directory
 //! (`XDG_CONFIG_HOME` / `APPDATA`) without adding any trust bypass to the

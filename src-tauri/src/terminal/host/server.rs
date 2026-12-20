@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse-ptyd`: the process that holds the terminals.
 //!
 //! It runs the same engine the app runs in-process — `start_session`, the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Empirical adversarial stress test suite for Milestone 1 (GitPulse Agent Inbox & Bus).
 //! Authored by Challenger 1.
 

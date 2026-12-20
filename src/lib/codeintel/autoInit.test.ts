@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi, beforeEach, afterEach } from "vitest";
 import { blockedOnMissingTool, createAutoInit, stoppedShortUnderLoad } from "./autoInit";
 import type { InitReport } from "./types";

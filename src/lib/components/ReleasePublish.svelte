@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { AlertTriangle, LoaderCircle, Rocket, Tag } from "@lucide/svelte";
   import { describeFailure } from "../ui/copy/describeFailure";

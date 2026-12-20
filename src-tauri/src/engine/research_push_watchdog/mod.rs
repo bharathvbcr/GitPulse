@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Study 008 research prototype: proactive collision push advisories and
 //! deterministic stall, retry-loop, edit-oscillation, and scope-drift watchdog.
 //!

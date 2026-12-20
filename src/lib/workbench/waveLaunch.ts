@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Running the board in waves: launch the top N suggested tasks, wait for each
  * to finish with a verified verdict, merge the verified ones one at a time,

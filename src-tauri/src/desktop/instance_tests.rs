@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The single-instance guard, attacked from the outside.
 //!
 //! The in-process cases pin each branch of `claim`. The multi-process cases

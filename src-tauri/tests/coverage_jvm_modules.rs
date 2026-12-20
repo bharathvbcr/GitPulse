@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Multi-module Maven and Gradle builds write each module's JaCoCo report under
 //! that module (`<module>/target/site/jacoco/jacoco.xml`), never at the root.
 //! The scanner looked only at the root locations, so a multi-module build read

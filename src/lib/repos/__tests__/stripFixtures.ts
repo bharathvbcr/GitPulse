@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Test-only builders for strip layouts. Lives under __tests__, so coverage and the app never see it. */
 import type { OpenRepoTab } from "../../stores/repoStore";
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { formatAuditCounts, formatAuditCoverage } from "./format";
 import { cappedSuffix, observedTotal as observedScanTotal } from "../scan/limits";
 import { safeText } from "../terminal/agentPromptText";

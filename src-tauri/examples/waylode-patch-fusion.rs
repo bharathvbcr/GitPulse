@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Study 007 standalone benchmark CLI harness for deterministic edit-atom
 //! patch fusion.
 //!

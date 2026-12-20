@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Model-based fuzz of a whole tab's session lifecycle (`createSessionLifecycle`)
  * against a backend that answers in the words the Rust lanes really use, after

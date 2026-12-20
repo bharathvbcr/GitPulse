@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Exercise inherited OS streams at the real executable boundary.
 // The hermetic test environment: a per-process home, git config and trust
 // store, rewritten before `main`. See `src/test_support/env.rs`.

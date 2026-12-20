@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded local Git LFS object preview reader and inline `git lfs pull` runner.
 //!
 //! Reads cached LFS objects directly from `<git-common-dir>/lfs/objects/<aa>/<bb>/<oid>`

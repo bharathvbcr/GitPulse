@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `git_config_value` must hand git back exactly the text it was given.
 //!
 //! The Windows failure this guards (`fatal: bad config line N`, ~40 tests)

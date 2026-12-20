@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Claude-only steady-state pass benchmark (2000 unchanged files), identical in
 //! the base and the lane. Run by name from each build, interleaved.
 

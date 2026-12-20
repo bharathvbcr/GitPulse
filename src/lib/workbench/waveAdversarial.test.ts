@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Adversarial review of the run-in-waves runner (task ft-007a2b4b). Each test
  * either pins a behaviour the review attacked and found sound, or documents a

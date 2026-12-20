@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What one graph window costs once git has answered: assembling and
 //! lane-solving it, serializing it, decoding it, and the size of the
 //! `unchanged` answer that replaces the payload when a revision token still

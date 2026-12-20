@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A turn checkpoint ref write (`refs/gitpulse/turns/`) must not refresh the
 //! repository, and no other ref may stop doing so.
 

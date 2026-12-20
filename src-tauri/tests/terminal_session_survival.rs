@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A session ends when its process does, or when someone closes it — never
 //! because the view showing it fell behind or went away.
 //!

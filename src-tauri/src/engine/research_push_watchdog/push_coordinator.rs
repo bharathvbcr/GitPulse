@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded, debounced proactive collision push coordinator.
 //!
 //! Invokes [`crate::engine::agent_bus::scan_parallel_agent_radar`] on claim

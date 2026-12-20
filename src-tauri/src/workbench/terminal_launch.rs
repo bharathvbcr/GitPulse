@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native preparation for a task-linked terminal attempt. The canonical store
 //! owns the snapshot and capacity transaction; this adapter supplies observed
 //! checkout identity. Preparation neither spawns a process nor grants access.

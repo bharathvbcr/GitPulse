@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The newest output of one session, kept whatever happens to its view.
 //!
 //! A view that takes a session over (`attach_session`) starts from an empty

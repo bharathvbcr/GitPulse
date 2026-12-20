@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { EnhancementField, Task, TaskCard, TaskStatus } from "./client";
 import { DEFAULT_PRIORITY, numericPriority } from "./taskPriority";
 export type { BoardLayout } from "../ui/taskView";

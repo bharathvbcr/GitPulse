@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Runs against the production components and a disposable, real Manvi profile.
 // The scripted model proves lifecycle behavior, not semantic rewrite quality.
 export async function runWorkbenchChecks(): Promise<string[]> {

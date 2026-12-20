@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Caller records: `lappi.caller_record` version 1, written locally and never sent.
 //!
 //! `docs/caller-contract.md` §5 in Lappi-decision is the contract, and its

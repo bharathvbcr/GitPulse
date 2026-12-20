@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The AI transport's loopback guarantee.
 //!
 //! SECURITY.md states that AI requests are restricted to loopback, and the

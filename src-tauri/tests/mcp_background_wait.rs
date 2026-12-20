@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The MCP configuration end to end, in a process of its own: both switches
 //! `gitpulse-mcp`'s `main` makes, then real spawns from a worker thread (as a
 //! request thread is). The per-thread flag the switch seeds must reach threads

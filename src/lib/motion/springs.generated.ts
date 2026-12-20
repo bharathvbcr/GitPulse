@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // GENERATED FILE - do not edit by hand.
 // Source: scripts/bake-springs.mjs (damped harmonic oscillator, unit mass, step response).
 // Regenerate: node scripts/bake-springs.mjs

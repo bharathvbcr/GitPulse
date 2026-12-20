@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Facade over [`crate::desktop::updater`], the single unified custom Rust
 //! updater owner backed by signed `update-channels` manifests, production
 //! minisign keyring rotation, and atomic swaps with automatic rollback.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review (round 2) of the rebuilt `gitpulse_landed` and the object
 //! quarantine, against real git in temporary repositories.
 //!

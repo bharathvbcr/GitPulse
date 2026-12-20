@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Code intelligence module: in-process devmap querying over devmap's resolved state directory.
 //!
 //! Links `devmap-query` and `devmap-store` directly without requiring a background

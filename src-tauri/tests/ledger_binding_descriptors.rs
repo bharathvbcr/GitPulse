@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Binding resolution and consolidation must not hold descriptors.
 //!
 //! A terminal session resolves the worktree's binding at spawn, so a handle kept

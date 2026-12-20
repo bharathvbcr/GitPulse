@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Background incremental Git maintenance scheduler for trusted repositories.
 //!
 //! Runs bounded `git maintenance run --task=...` tasks (`commit-graph`,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Run DevCouncil's per-repository setup when a repository is opened, instead
  * of asking the user to run it by hand in every clone.

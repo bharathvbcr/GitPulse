@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitPulse's own AI features: commit messages, commit explanations, branch
 //! names, health plans and coverage reports.
 //!

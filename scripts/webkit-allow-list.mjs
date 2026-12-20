@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Swift WebKit runner's source with `page` appended to its harness
  * allow-list, for scripts that open a page BROWSER_HARNESSES does not list.

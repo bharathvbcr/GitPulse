@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A quarantined object directory: run a git command that must write objects
 //! (`git merge-tree --write-tree`) without the repository's object database
 //! gaining a byte.

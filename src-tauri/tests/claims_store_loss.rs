@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! No claim is silently lost. Every append that returned `Ok` has to be in the
 //! store at the end, however many hook processes were writing, whether a
 //! compaction or a repair ran meanwhile, and whatever else was in the file.

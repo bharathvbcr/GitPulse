@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native authority for managed coding sessions. The renderer supplies only a
 //! saved attempt identity; checkout and process evidence come from this host.
 

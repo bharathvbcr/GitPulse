@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Process-wide LRU pool of `gix::ThreadSafeRepository` handles keyed per
 //! canonical worktree path.
 //!

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts" module>
   // One cache per app: re-parses only when selectedDiff's string identity
   // changes, so unrelated store publications cost O(1) and the exact parsed

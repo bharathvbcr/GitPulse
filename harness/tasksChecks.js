@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import "../src/app.css";
 import { mount, tick } from "svelte";
 import { emit } from "@tauri-apps/api/event";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Canonical in-memory and sessionStorage-backed draft store for all authoring
  * composers (Mavi new thread, PR creation, PR review body/replies, and inline

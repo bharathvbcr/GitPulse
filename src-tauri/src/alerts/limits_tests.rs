@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a connected same-uid peer can no longer do: report for a session the
 //! terminal registry does not hold, or faster than a session can.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import * as checkIpcContract from "./check-ipc-contract.mjs";
 import * as checkCoverageTypes from "./check-coverage-types.mjs";

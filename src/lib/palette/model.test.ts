@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { actionFailure, FRECENCY_KEY, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, PALETTE_MODES, parsePaletteQuery, rankItems, readFrecency, recordFrecency, type PaletteStorage } from "./model";
 

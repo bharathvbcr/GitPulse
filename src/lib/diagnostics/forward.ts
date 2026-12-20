@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Sends the frontend's warnings and errors to the durable log on disk, so a
  * UI failure is in the same seven-day record as the backend's own lines.

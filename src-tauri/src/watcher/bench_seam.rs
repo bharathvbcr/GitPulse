@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one door `benches/watcher.rs` uses to reach the event classifier.
 //!
 //! `record_event_signal` is the per-event decision inside the debounce loop

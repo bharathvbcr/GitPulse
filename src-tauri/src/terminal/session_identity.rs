@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a session is, minted once when it spawns (spec 004, `data-model.md`
 //! "SessionIdentity" and "SessionObserved"; shared with the isolation lane
 //! through `contracts/session-identity.schema.json`).

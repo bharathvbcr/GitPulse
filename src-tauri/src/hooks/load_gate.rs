@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The load verdict in `command-gate`: refuse a heavy command the host cannot
 //! take right now, and say so when it could not tell.
 //!

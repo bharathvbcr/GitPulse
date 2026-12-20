@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-protocol`: mobile-safe shared protocol, Noise `IK` E2EE tunnel,
 //! P-256 hardware approval verification, and deterministic canonicalization crate.
 //!

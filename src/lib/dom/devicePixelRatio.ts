@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** What a watcher needs of a window: the ratio and the media-query list that reports its changes. */
 export interface PixelRatioWindow {
   readonly devicePixelRatio: number;

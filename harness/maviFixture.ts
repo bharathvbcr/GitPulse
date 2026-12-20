@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A Mavi thread as the host would replay it: Claude Code stream-json lines
  * (shapes taken from the captures in src/lib/mavi/__fixtures__) plus the

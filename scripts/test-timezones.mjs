@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Run local-time frontend tests (due dates, pulse metrics, commit cadence) across
  * non-UTC timezones with DST transitions and a half-hour offset.

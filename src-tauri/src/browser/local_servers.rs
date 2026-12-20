@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Discovery of loopback local dev servers and `gitpulse-run.sh` previews.
 
 use std::collections::HashSet;

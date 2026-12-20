@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded timing observations for the existing native command seam.
 //! Labels come from compiler type names, never captured command arguments.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { formatDate, formatRelativeTime, shortHash, signatureLabel, withoutTrailingPeriod } from "./format";
 import type { CommitSignatureCheck } from "./pulse/types";

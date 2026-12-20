@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Wall-clock measurement of repository-watcher registration, not a pass/fail
 //! gate. `#[ignore]`d for the reason the `[[bench]]` targets set `test =
 //! false`: a timing assertion fails on a loaded machine for reasons that have

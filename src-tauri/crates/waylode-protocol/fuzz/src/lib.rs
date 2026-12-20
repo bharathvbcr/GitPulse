@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Shared fixtures for the `waylode-protocol` fuzz targets.
 //!
 //! Every key is a fixed test value, so a crash reproduces from the input file

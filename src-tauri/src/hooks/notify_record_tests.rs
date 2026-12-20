@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hook's half of the durable record of notify replies it stopped waiting
 //! for (ft-6d8ff969, item 4): one line per miss, appended beside the socket the
 //! hook resolved, and nothing for any other outcome.

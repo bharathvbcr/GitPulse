@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Differential test: the wrapper with its intercepts off against the raw
 //! engine on synthetic streams. Cells must match exactly except for WRAPLINE,
 //! and the wrapper's WRAPLINE set must contain the raw engine's. With every

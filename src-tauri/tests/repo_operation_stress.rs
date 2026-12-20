@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Stress and adversarial coverage for parked-operation detection.
 //!
 //! The integration suite proves each operation is handled correctly once. This

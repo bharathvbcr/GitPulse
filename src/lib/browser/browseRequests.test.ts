@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { MAX_QUEUED_BROWSE, createBrowseQueue, parseBrowseRequest, type BrowseDeps } from "./browseRequests";

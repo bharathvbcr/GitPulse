@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The prompt box under an agent terminal: a real text field whose text goes
  * into the agent the way the person's own typing does.

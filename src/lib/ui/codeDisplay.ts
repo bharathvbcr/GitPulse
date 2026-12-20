@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * How code is drawn wherever GitPulse renders it — the diff, the file viewer,
  * blame and the conflict editor.

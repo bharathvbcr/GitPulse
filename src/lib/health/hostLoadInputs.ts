@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The governor's inputs as Settings shows them: what each one is called, what
  * it measures, the unit its thresholds are in, and the live reading beside it.

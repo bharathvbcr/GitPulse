@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Tool lookup, scrubbed spawn, fixed argv, and scan scheduling for Kingfisher.
 
 use super::parse::{parse_kingfisher_json, SecretsReport};

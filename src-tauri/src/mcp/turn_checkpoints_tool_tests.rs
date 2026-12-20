@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode_turn_checkpoints` as an agent meets it: advertised read-only, its
 //! answers match the declared schema, a list and a patch reach the wire, and
 //! a read that could not run says so instead of answering with an empty list.

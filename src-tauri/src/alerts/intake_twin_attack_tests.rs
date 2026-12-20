@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Attacks on the twin fold in `Intake::offer_stamped` (W7-L3 adversarial
 //! review). Each test names the claim it tries to falsify.
 

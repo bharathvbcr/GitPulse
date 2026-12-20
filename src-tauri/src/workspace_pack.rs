@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Offline, local-first workspace pack and unpack (`waylode workspace pack` /
 //! `waylode workspace unpack`).
 //!

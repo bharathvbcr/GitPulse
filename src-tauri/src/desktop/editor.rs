@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! "Open this repository file in my editor", at a line when one is known.
 //!
 //! GitPulse cannot host editor extensions, so it hands the file to the editor

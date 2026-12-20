@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { resolveLinkAction, resolveRepoFile } from "../terminal/links";
 
 export const ASSET_SCHEME_RE = /^[A-Za-z][A-Za-z0-9+.-]*:/;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! No production code slices by `len() - N` on text it did not write.
 //!
 //! `text[text.len() - 4..]` panics when the cut lands inside a multi-byte

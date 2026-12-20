@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Merging board tasks for an agent: the work of several cards folded into one
 //! card that stays, and the others deleted.
 //!

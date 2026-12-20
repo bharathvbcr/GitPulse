@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitHub avatars for commit authors, resolved from commit oids.
 //!
 //! A commit's author email says nothing about a GitHub account (private

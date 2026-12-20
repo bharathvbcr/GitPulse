@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One exchange with a running Lappi agent, read as one of six closed outcomes.
 //!
 //! The reference client is `qd_runtime::oneshot::ask_over_socket` in

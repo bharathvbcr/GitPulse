@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Line accounting: how many lines of a file are code, comment, or blank.
 //!
 //! The previous counter classified a line by one test — "does the trimmed line

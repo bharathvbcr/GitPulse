@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The one TypeScript owner of the task priority scale: 0 = Urgent, 1 = High,
  * 2 = Normal (the default), 3 = Low. The board, the store, `gitpulse_add_task`

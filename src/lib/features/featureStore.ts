@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { writable, get, type Readable } from "svelte/store";
 import { invoke as defaultInvoke } from "../ipc/invoke";
 import { browserStorage, type StorageLike } from "../repos/persist";

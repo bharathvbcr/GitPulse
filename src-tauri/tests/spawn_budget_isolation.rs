@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! An integration-test process never touches the user's per-user spawn budget.
 //!
 //! Every `tests/*.rs` crate links the library without `cfg(test)`, so it gets

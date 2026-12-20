@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The NDJSON wire Mavi speaks with Claude Code's `--input-format stream-json
 //! --output-format stream-json --permission-prompt-tool stdio` mode.
 //!

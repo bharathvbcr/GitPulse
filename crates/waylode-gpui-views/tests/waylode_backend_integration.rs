@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests for [`WaylodeLappiBackend`] wired into [`LappiSettingsView`].
 //!
 //! Exercises real `waylode_lib::lappi::view()` telemetry (`LAPPI_COLLECT=0`,

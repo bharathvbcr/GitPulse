@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W6-L1 adversarial review of `classify_incoming`: every case that cannot be
 //! placed in HEAD's lines must ask (FileLevel), and every case that can be
 //! placed must name the symbol the edit really lands in. A `DisjointSymbols`

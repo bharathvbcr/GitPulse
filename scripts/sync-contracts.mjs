@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Deterministically syncs every shared contract and protocol copy from its
  * single canonical owner (declared in `scripts/contract-ownership.json`) to

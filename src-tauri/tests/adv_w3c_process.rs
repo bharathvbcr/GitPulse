@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W3c adversary pass: the durable record of missed notify replies, driven
 //! through the real `gitpulse-hook` process (the `dispatch` path with its
 //! `PROCESS_DROPS` sink) against a listener that accepts and never answers.

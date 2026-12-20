@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end `gitpulse_worktree_create` on a trusted fixture, with a per-phase
 //! timeline.
 //!

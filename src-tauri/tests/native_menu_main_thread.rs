@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `build_native_menu` on the thread it actually requires.
 //!
 //! `desktop_menu_integration.rs` records that `install_menu` "is not exercised

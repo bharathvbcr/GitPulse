@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
 import type { CatalogState } from "../terminal/agentModelCatalog";
 

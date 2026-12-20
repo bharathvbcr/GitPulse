@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Starts verification for an agent's held `done`, and settles the card when
 //! the verdict comes back.
 //!

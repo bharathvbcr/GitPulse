@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Syntax highlighting via MarkDev Tree-sitter (fast path) and `syntect`
 //! fallback (100+ languages).
 //!

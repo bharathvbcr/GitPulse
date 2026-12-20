@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A measurement, not a check: the real driver swept over a copy of a real
 //! profile for a fixed window, with Manvi's start stubbed, so the children it
 //! spawns can be counted from outside (a sampler rooted at this process) and

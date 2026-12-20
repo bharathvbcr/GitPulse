@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GPUI root view + `wry` child webview host + headless bridge runner.
 //!
 //! On desktop hosts with a native webview backend (`macOS` WKWebView, `Windows`

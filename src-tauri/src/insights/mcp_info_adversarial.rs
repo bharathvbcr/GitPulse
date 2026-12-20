@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for `mcp_info` (W6-L5, ft-eeb28bf6 review). `break_*`
 //! tests are expected to FAIL on the reviewed tree; `held_*` pass.
 

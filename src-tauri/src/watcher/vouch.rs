@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A live watch's word about a worktree, for the engine's status cell.
 //!
 //! The status cell (`engine::worktree::status_cell`) keeps one `git status` of

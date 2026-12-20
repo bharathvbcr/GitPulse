@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::engine::process::{mark_user_action, refusal_message, Refusal};
 use crate::engine::stash::STALE_STACK_HINT;

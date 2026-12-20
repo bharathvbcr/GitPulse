@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What runs on the runner: the agent's argument vector and the `start.sh`
 //! that execs it.
 //!

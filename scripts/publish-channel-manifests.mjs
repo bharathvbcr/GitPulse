@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Publish the Tauri updater's static manifests: stable.json, beta.json and
  * nightly.json, rolling assets of the `update-channels` release, and run the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The split-group notice: one context line telling an agent in a Waylode terminal pane which
 //! agents share its split group and how to reach them over the A2A bus.
 //!

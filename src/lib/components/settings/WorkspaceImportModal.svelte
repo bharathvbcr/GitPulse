@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { fade, scale } from "svelte/transition";
   import { FolderGit2, Plug, RefreshCw, X } from "@lucide/svelte";

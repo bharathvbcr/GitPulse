@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A worktree the MCP tools seed with a DevMap store is brought to its own
 //! tree. The seed is the main checkout's generation; DevMap's SessionStart
 //! hook builds only where no store exists, so without the worktree's own

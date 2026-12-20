@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The contrast guard: one function that both the runtime (derived themes,
  * custom accents, imported themes) and the contract tests use to decide

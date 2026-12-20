@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   /** The verdict on a board card: a small chip, drawn only for a task that has been verified. */
   import { VERDICT_HINTS, VERDICT_LABELS, type CardVerdict } from "../workbench/verification";

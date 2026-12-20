@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What of DevCouncil is actually installed on this machine.
 //!
 //! [`super::ExternalTool`] covers the two binaries GitPulse *manages* — it can

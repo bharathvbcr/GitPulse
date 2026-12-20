@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Transcript ingest across the worktrees of one repository: what a family
 //! pass must leave exactly as the per-worktree passes did, and what it must no
 //! longer do (read one corpus file once per worktree).

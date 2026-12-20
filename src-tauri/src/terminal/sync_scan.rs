@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Where DEC 2026 synchronized-update blocks (`ESC[?2026h` ... `ESC[?2026l`)
 //! begin and end in the bytes the reader is gathering, so a visible session's
 //! reader does not cut a message inside one.

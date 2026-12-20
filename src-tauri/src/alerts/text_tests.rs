@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The notification text cleaner against `scripts/fixtures/sanitize-cases.json`,
 //! the table `sessionActivity.test.ts` reads too, so the two sides cannot
 //! disagree about a row without one of them failing.

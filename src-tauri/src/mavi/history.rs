@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A conversation's earlier turns, read from Claude Code's own transcript.
 //!
 //! When Mavi resumes a conversation (after a quit, after "Bring back to Mavi",

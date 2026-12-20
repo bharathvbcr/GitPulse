@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Retiring a recorded transcript root that is confirmed absent (ft-02a20716):
 //! a source that has used two roots must go on forgetting the cursors of
 //! transcripts that are gone, and a root that is merely unreadable must never

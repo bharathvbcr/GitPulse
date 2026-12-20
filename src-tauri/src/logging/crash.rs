@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a launch needs to know about how the last one ended.
 //!
 //! Files in `<log dir>/crash/`, and who writes them:

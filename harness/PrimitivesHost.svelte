@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import Toggle from "../src/lib/components/Toggle.svelte";
   import Checkbox from "../src/lib/components/Checkbox.svelte";

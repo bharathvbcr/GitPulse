@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export * from "./protocol/types";
 export * from "./agents/paths";
 export * from "./agents/vocabulary";

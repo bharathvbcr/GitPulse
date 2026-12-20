@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Lane integration in the object database.
 //!
 //! `merge-tree` writes the merged tree into the repository's own object

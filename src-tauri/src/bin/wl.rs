@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`).
 //!
 //! Compiles with `--no-default-features` (no `gui`, Tauri, GTK, or WebKit2GTK)

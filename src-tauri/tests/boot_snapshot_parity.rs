@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Parity, fault-isolation, and startup-ordering tests for `cmd_boot_snapshot`
 //! and deferred post-window desktop setup.
 

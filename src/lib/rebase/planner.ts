@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
 
 export interface RebaseRangeCommit {

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native notifications for agent sessions.
 //!
 //! An agent CLI running in a GitPulse terminal tab used to be silent. It would

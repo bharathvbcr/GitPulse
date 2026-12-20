@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Thread records: what the page remembers about a Mavi thread across
  * launches, and the status a thread shows in the rail.

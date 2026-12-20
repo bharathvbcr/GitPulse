@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Kept apart from `reloadRestore.ts` on purpose. The session bridge runs this
  * at start-up, in the entry chunk, while `reloadRestore` pulls in the split-tree

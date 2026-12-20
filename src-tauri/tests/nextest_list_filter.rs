@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! libtest's name-filter rule as the `harness = false` native targets apply it
 //! (`common/nextest_list.rs`). Those targets have no harness to run unit tests
 //! in, so the rule is tested here.

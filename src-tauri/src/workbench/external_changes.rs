@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live updates for task writes made by other processes.
 //!
 //! `workbench-changed` fired only for writes this process made. A task an

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The caller contract, attacked from the outside: a fake agent on a real Unix
 //! socket for every outcome and every way a reply can go wrong, the admission
 //! rule, the record writer's caps and permissions, and the records themselves

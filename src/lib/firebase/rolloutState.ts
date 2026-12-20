@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure vocabulary for App Hosting rollout states. Kept out of the panel so the
  * mapping from Firebase's states to what a reader sees — which decides whether

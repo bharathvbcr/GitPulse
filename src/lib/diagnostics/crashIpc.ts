@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The crash dialog's real effects: the backend commands, the clipboard and the
  * external opener. The command names are module constants so `check:ipc` can

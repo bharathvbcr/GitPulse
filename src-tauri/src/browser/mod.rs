@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Browser sessions: web pages shown inside GitPulse's main window, as a
 //! session type of the terminal dock, for a developer and their agents to look
 //! at the UI they are building (board tasks `gp-browser-m0-hosting-spike` and

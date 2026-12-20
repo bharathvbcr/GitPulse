@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of lane L5: how often a bind counts a catch-up failure
 //! once the corpus has more transcripts than the walk lists. Tests only.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Git's output format and environment are pinned, whatever the developer's
 //! own configuration and shell say.
 //!

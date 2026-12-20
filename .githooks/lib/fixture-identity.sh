@@ -1,3 +1,6 @@
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # shellcheck shell=bash
 #
 # Which git identities are test fixtures. Sourced by the hooks, never run.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Task-Board Campaign DAG supervisor and deterministic Failed-Run Replay Bundle exporter.
 
 #[cfg(feature = "gui")]

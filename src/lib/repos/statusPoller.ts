@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { diagnostics } from "../diagnostics/diagnostics";
 import type { InvokeFn } from "../stores/graphStore";
 import { createForegroundBinding, readBackgroundDocument } from "../runtime/foreground";

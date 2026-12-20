@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { BUSY_GRACE_FAILURES, BUSY_GRACE_MS, createBusyGrace, isBusy } from "./busyGrace";
 import { WorkbenchError } from "./client";

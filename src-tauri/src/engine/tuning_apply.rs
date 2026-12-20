@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The user-clicked apply of recommended git tuning (owner decision,
 //! 2026-11-06): the only code that runs a config-writing or maintenance argv.
 //!

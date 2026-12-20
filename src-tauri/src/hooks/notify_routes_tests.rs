@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The notify vocabulary guard: which host hook reports which event.
 //!
 //! `scripts/fixtures/notify-routes.json` lists every route. The shipped

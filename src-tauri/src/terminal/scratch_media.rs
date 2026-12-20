@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Ephemeral `0600` scratch PNG storage for terminal clipboard attachments and
 //! native browser-pane snapshots.
 //!

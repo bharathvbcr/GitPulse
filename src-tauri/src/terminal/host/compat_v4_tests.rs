@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The v4 shapes pinned against literal JSON that never changes: what a v4 host
 //! sends. `PROTOCOL` moved to 5 (the `screen` notice channel), so the parity
 //! test against `proto.rs` that held while it spoke protocol 4 was retired in

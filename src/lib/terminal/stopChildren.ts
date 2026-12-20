@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The question before "Stop children" ends the sessions an agent spawned.
  * Always asked: each child is running by definition and nothing here has

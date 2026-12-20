@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { readable, type Readable } from "svelte/store";
 import { VIEW_PANE_ID } from "../views/viewRegistry";
 import { eventTargetElement } from "./dismiss";

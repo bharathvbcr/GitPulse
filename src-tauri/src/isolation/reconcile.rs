@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3: Orphan container reaper using `waylode.managed=true` + `boot_id` labels.
 //!
 //! Runs on Waylode / `waylode-ptyd` startup and teardown so containers left behind

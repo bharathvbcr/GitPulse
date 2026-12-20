@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! When a view that takes a session over makes the program redraw by changing
 //! the PTY's size (`repaint`): a program that handles `SIGWINCH` by printing
 //! `winch` shows which attaches did.

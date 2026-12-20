@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial bench for lane W4b: what a background `fork` costs the NEXT
 //! foreground spawn, and how the background spawn scales with the parent's
 //! resident size.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { CommitDetails } from "../stores/graphStore";
 
 /** What the commit pane says about how much of the commit it is showing. */

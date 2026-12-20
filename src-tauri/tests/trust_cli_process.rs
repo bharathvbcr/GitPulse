@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-mcp trust`, at the real executable boundary.
 //!
 //! The grant logic and every refusal are unit-tested in `trust_cli` with

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Backward-compatibility wrapper for hostedClaude plus Claude-specific fork
  * source resolution for lane forking.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Adversarial Challenger Stress Harness for Feature 10: TaskBoard & FleetView Virtualization.
  *

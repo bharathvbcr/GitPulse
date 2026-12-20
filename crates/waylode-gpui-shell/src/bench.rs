@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Repeatable Stage 2 bridge benchmark harness.
 //!
 //! Runs `N >= 7` repeated rounds comparing:

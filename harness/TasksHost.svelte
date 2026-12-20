@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import PromptModal from "../src/lib/components/PromptModal.svelte";
   import TaskBoard from "../src/lib/components/TaskBoard.svelte";

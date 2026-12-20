@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 .gp-warn-box {
   @apply border-warn/35 bg-warn/15 text-warn;
 }

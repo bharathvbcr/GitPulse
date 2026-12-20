@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * "Open in editor" as the surfaces use it: the file goes to the editor the user
  * chose in Settings, and a failure is told to them rather than swallowed.

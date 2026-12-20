@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { MAX_COLUMN_PAGES, MAX_RELOAD_PAGES, fillColumns, pagesLoaded, readOn, readToEnd, reloadPaged, reloadSize, samePage, sameRecords } from "./boardPaging";
 import type { Page } from "./client";

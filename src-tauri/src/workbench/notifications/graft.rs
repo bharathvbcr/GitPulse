@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Best-effort copy of a delivered banner to Graft's local notification socket.
 //!
 //! Graft.app (the Mac side of the phone pairing) listens on a Unix socket and

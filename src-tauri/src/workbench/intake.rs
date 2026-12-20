@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Task intake: the one path by which a task authored outside the board — an
 //! agent over MCP, or a brief in a repository's `tasks/` folder — becomes a
 //! workbench item, which is the only thing the task board renders.

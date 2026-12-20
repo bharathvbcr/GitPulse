@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { render } from "svelte/server";
 import InterruptedAgentsNotice from "../components/InterruptedAgentsNotice.svelte";

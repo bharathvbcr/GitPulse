@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Runs the shared Stage 1 cross-engine parity fixture corpus against
 //! `crates/waylode-gpui-term` (`TerminalPaneState`), asserting zero divergences
 //! against the exact same JSON fixtures executed in `@xterm/xterm`.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The load governor is asked in exactly the places it was designed to be.
 //!
 //! `sysload::admit` may refuse an agent launch, so where it is called is the

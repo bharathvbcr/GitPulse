@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One owner for "has this store changed since I last looked".
 //!
 //! SQLite's `data_version` changes, on a connection, whenever *another*

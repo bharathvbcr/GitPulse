@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Core terminal pane state wrapping `waylode_vt::VtCore` with Stage 1 parity:
 //! - Scrollback defaults (10,000 shell / 4,000 agent), 100..50,000 bounds, bottom-pin guard
 //! - Selection & normalized copy (trailing-whitespace strip, interior spacing, drag-coalesced copy)

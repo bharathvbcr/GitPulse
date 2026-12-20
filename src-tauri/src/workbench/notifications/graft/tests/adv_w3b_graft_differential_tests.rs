@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversary tests for lane W3b item 1: graft's exchange on `DeadlineStream`
 //! against the exchange it replaced.
 //!

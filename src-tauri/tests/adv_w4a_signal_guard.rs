@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W4a adversary pass over the Linux signal guard (ft-06723bb7).
 //!
 //! The guard's job on Linux is to refuse or ask about any command whose real

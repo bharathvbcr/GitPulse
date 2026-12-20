@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Win32 process access, in one place.
 //!
 //! Two callers share it: the Windows process scan (`procscan::os`) and the

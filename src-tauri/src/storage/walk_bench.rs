@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Walker timing probe (W6-L5 review). Run: `GITPULSE_BENCH_TREE=<dir> cargo
 //! test --lib walk_bench -- --ignored --nocapture`. Builds a 200k-file tree on
 //! first use, then prints min-of-N milliseconds for `size_tree` and

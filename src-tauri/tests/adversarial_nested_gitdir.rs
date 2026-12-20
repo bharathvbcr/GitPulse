@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of ft-8f398bb6 (nested gitdir guard, dotgit spellings,
 //! byte-exact Overwrite). Tests marked `#[ignore = "break: ..."]` assert the
 //! behaviour the guard should have and currently does not; run them with

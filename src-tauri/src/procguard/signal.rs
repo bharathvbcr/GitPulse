@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one place GitPulse sends a signal to a process.
 //!
 //! A signal aimed at the wrong number is the worst thing this app can do: a

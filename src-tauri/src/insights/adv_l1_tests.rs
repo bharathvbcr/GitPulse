@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on the commit-rhythm walk: `--since-as-filter` against
 //! the count-bounded fallback, out-of-order committer dates, a window edge at
 //! an exact commit timestamp, and what `truncated` means.

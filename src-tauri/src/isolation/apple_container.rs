@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 3: macOS `apple/container` microVM backend adapter (`container` CLI).
 //!
 //! Runs each container lane inside its own lightweight Linux microVM on Apple Silicon:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Which repository the Agents view is narrowed to, when a surface opened it
  * for one (Fleet's agent count). Session-only: a scope a person did not ask

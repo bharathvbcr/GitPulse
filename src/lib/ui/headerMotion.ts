@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { TransitionConfig } from "svelte/transition";
 import { motionDuration, type MediaMatch } from "../motion/easing";
 import { DURATION_MS, EASING, EXIT_EASE, EXIT_MS } from "../motion/tokens";

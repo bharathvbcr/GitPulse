@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { MutationOutcome } from "../repos/storeTypes";
 import { failureLine } from "../ui/copy/describeFailure";
 import { toastStore } from "./toastStore";

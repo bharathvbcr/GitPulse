@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The app's side of the terminal host.
 //!
 //! [`HostClient`] is what `TerminalSessions` holds when the host backend is

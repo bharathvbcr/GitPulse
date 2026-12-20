@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One run of a slow call per key, however many callers ask at once.
 //!
 //! The caches that sit in front of a subprocess or a sidecar round trip used

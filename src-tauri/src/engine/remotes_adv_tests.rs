@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on remote credential redaction and configured-remote
 //! membership. Tests marked `#[ignore = "break: ..."]` document a reproduced
 //! defect and must start passing when it is fixed.

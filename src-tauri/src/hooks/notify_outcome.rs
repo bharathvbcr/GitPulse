@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What became of one `notify` report, told in terms the binary can act on.
 //!
 //! A report that did not arrive is one of several different facts, and the old

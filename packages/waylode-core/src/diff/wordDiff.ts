@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure TypeScript unified diff parser and bounded intra-line word diff engine.
  * Extracted from `src/lib/diff/wordDiff.ts` with zero Svelte/DOM/Tauri imports.

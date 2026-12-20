@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::sysload::lease::{Priority, MAX_SLOTS};
 use crate::sysload::{Binding, PublishedVerdict, Tier};

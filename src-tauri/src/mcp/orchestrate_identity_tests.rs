@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which owner key `gitpulse-mcp` orchestrates as when it has no terminal
 //! credentials: `mcp-<pid>`, or the Mavi thread key the host put in
 //! `GITPULSE_ORCHESTRATE_CALLER`.

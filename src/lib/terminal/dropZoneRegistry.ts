@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Unified drop-zone hit-testing for OS Finder file drops (`onDragDropEvent`)
  * and in-app Explorer HTML5 file drags (`FileTreePanel`).

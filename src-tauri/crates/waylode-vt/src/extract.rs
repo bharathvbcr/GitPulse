@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Logical-line extraction: the same output contract as the app's
 //! `extract_parser_logical_lines` (src-tauri/src/terminal/orchestrate.rs), over the
 //! engine grid instead of a vt100 screen.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Slow process start-up as a governor input: it sheds background work and
 //! nothing else, and it neither enters nor leaves on one reading.
 

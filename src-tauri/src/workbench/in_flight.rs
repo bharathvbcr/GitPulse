@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Launches that are exclusive per attempt, never per host.
 //!
 //! One attempt must not be launched twice at once: the store's claim is

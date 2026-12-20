@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Color math for the theme engine: sRGB, linear light, OKLab, OKLCH, hex and
  * the WCAG 2 contrast ratio. Pure functions, no dependencies.

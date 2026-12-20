@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Drive workbench-preview.mjs enhancement checks headlessly and print the verdict.
 import { execFile, spawn } from "node:child_process";
 import { createServer } from "node:http";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Runs one measurement page under `harness/` in headless Chrome or in the
  * system WKWebView and returns what the page reported. The measurement pages

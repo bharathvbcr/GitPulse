@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Soft-wrap continuation flag: the engine drops WRAPLINE when a write lands in
 //! the last cell of a wrapped row; the wrapper keeps it. Each case runs the raw
 //! engine (every correction off) to show the defect is real, then the wrapper.

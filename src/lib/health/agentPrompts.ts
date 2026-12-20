@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { formatCoverageAgentPrompt } from "../coverage/report";
 import { formatSecretsAgentPrompt } from "../secrets/agentPrompt";
 import { formatStorageAgentPrompt } from "../storage/agentPrompt";

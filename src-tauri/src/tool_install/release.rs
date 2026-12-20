@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Prebuilt release install rung: download, verify checksum, install.
 //!
 //! A checksum mismatch is a **refusal** — never a fallback to running the

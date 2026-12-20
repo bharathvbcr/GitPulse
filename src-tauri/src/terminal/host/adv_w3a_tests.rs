@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! ADVERSARY tests for lane W3a (ft-c113d00b), written against `ab931635`:
 //! adopt reads `vouched.late` after its scan of `proxies`.
 //!

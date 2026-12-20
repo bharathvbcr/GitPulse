@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Spec 004 [T-36]: an agent's kickoff cannot choose where its worker runs.
 //!
 //! Running on a remote host is a person's decision made on the Mac (an

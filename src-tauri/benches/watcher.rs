@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The watcher's per-event classifier over a 10k-event burst.
 //!
 //! Run with `cargo bench --manifest-path src-tauri/Cargo.toml --bench watcher`.

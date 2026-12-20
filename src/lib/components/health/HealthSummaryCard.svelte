@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   // `ShieldQuestionMark`, not the `ShieldQuestion` alias: that one is
   // deprecated upstream and resolves through the aliases barrel.

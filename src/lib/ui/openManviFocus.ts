@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { repoStore } from "../stores/repoStore";
 import { MANVI_FOCUS_TARGETS, requestManviFocus, type ManviFocusId } from "./manviFocus";
 

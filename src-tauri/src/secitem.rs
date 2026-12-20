@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-process access to generic-password Keychain items.
 //!
 //! Waylode's own secrets (the Claude API key, hotspot passphrases) are written

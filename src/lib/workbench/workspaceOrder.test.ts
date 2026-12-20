@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { WorkbenchError, type Workspace } from "./client";
 import { applyMove, moveWrites, navigatorOrder, WORKSPACE_SPACING, type MoveIO } from "./workspaceOrder";

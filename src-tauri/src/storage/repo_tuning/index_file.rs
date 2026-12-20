@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A bounded structural read of a whole git index (gitformat-index).
 //!
 //! The twelve byte header says how many entries the file claims; it does not

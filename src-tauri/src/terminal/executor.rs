@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Where terminal commands run, instead of the pool every git command shares.
 //!
 //! `commands::off_thread` puts a command on tokio's blocking pool, which a

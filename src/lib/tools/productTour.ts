@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { writable } from "svelte/store";
 
 // Product learning is independent of optional CLI installation and its config.

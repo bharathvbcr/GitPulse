@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Event-storm bounds for the watch pipeline: several repositories watched at
 //! once while build tools write tens of thousands of files into ignored
 //! directories, thousands of tracked paths change, and git churns its own

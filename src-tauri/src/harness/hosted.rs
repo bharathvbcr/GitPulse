@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Hosting `manvi serve` outside this process, so managed runs can outlive it.
 //!
 //! The stdio sidecar ([`super::sidecar`]) lives and dies with GitPulse, and a

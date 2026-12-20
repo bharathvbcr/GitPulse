@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Core isolation policy types, monotonic tier enforcement, and enterprise floor evaluation.
 //!
 //! Aligns 1:1 with DevCouncil's canonical `protocols/isolation/v1.schema.json` contract so

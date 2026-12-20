@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 /* an animation named in a comment: .commented { animation: x 1s } */
 .listed {
   animation: gp-spin 1s linear infinite;

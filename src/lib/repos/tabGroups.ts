@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { normalizeRepoPath, pathSegments } from "./paths";
 import { familyLabels, familyName } from "./repoFamily";
 import type { OpenRepoTab } from "../stores/repoStore";

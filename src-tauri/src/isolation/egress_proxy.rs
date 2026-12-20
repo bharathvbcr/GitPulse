@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Step 2/3: Tokio async HTTP/CONNECT domain-allowlist & credential-injecting egress proxy.
 //!
 //! Security invariants:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Tauri IPC handlers for macOS lid-closed Keep Awake (`cmd_awake_*`).
 
 use super::model::{AwakeConfig, AwakeSnapshot, RunningAppInfo, SudoersSetupInfo};

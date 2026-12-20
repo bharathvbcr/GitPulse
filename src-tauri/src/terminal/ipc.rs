@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The async face of the latency-sensitive terminal commands.
 //!
 //! `commands::terminals` is the Tauri surface; these are what it awaits. Each

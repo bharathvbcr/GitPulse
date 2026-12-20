@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Scoped registry linking visible inline `FindField` controls inside a file
  * pane (`FileViewer` or `TerminalFilePane`) so keyboard chords (`⌘F`, `⌘G`)

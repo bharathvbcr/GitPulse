@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The route a terminal close came by: the optional `origin` argument of
  * `cmd_terminal_kill`, mirrored from `terminal::lifecycle::KillOrigin`.

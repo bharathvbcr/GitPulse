@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Desktop startup phase orchestration: separates pre-WebView work from
 //! non-window-blocking background tasks spawned after the main window exists.
 //!

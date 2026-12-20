@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Cost of one `buildFileTree` on synthetic paths: `bun scripts/tree-build-bench.ts [runs]`.
 //
 // What a rebuild costs the Code view each time the array feeding it changes.

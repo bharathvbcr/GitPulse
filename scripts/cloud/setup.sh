@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Install DevMap for a Claude Code cloud environment, an SSH host, or the dev
 # container. Idempotent.
 #

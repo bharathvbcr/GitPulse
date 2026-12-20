@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Cross-platform desktop notification fallback paths for Linux and Windows.
 //!
 //! macOS uses `UNUserNotificationCenter` via `workbench::notifications::macos`.

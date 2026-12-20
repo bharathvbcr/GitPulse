@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests verifying that `crates/waylode-gpui-shell` mounts
 //! [`LappiSettingsView`] backed by [`WaylodeLappiBackend`] with working
 //! keyboard navigation (`Tab`, `Space`, `Enter`, `r`) and disk persistence.

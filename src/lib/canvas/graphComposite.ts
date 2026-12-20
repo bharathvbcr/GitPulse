@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { GraphRenderer, GraphTheme, VisualCommitRow } from "./GraphRenderer";
 import type { CrossingEdge } from "../stores/graphStore";
 import { themeSignatureOf, type GraphStaticCache } from "./graphCache";

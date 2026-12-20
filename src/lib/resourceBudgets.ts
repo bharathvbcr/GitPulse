@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The capacity budgets the resource profile hands the app
  * (`src-tauri/src/sysload/profile.rs`).

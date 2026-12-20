@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The backend's spawn gate declines to start more git under load and says so
  * with one marker (`DEFERRED_MARKER` in src-tauri/src/engine/process/gate.rs). A

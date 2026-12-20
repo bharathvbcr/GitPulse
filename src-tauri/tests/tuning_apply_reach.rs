@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Who can reach the tuning apply (owner decision ft-6b68be32, 2026-11-06).
 //!
 //! The apply writes git config and starts maintenance, so it has to be a click

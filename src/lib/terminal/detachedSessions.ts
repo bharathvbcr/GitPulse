@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Sessions left running with no tab: a reloaded page's, or a tab that went
  * away without being closed (its repository tab closed, its pane failed).

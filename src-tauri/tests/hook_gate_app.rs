@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The command gate over the running app's mailbox, at the process boundary.
 //!
 //! One test, run sequentially, because the app half is this process and it

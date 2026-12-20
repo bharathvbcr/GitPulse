@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Keeps a real-AppKit test out of the person's way.
 //!
 //! Tao's macOS event loop launches with `ActivationPolicy::Regular` and

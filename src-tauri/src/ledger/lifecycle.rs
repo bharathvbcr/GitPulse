@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A session's lifecycle, as the ledger keeps it: `session.state` rows.
 //!
 //! The hook bridge hears what an agent session is doing (a prompt submitted, a

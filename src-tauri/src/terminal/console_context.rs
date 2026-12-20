@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Proactive Console context discovery and read-only Manvi policy preview.
 //!
 //! Reads repository manifests (strictly capped at 64 KiB), runs bounded Git

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Open Agent Client Protocol (ACP) JSON-RPC 2.0 wire types and bounded NDJSON
 //! framing.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /* W4a adversary decoy: a process that logs every catchable signal it is sent
  * to $SINK_LOG and otherwise sleeps, so a real `pkill`/`killall` can be aimed
  * at it with a real signal and the signal that arrived can be read back.

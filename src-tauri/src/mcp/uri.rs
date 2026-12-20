@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse://` resource URIs: minting, parsing, and the boundary check.
 //!
 //! Two shapes, both RFC 3986:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { EN, type Catalogue, type MessageKey } from "./messages";
 
 export type MessageParams = Readonly<Record<string, string | number>>;

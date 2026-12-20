@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * This machine's own names for the terminal's OSC 7 host check, and the
  * per-tab tracker that applies an OSC 7 cwd only when its `file://` host is
