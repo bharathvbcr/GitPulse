@@ -38,15 +38,21 @@ describe("update check privacy contract", () => {
   const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
 
-  it("runs the check outside any repository", () => {
-    // A repo-scoped invocation would put the user's repository path on the
-    // command line or read `.git/config`. The isolated command runs in temp_dir
-    // with GIT_CEILING_DIRECTORIES stopping upward `.git` discovery.
-    expect(entryBody).toContain("run_isolated_ls_remote");
+  it("runs the signed HTTPS manifest check outside any repository with no ambient credentials", () => {
+    // Phase 1 signed manifest check fetches the channel manifest directly over
+    // HTTPS with no ambient tokens, repository paths, or git credential helpers.
+    expect(entryBody).toContain("fetch_signed_manifest_https");
+    expect(entryBody).toContain("parse_updater_config");
+    expect(entryBody).toContain("check_for_update_with_fetcher");
+    expect(updates).toContain("evaluate_signed_manifest_json");
+    expect(entryBody).not.toContain("git_with_timeout(");
+    expect(entryBody).not.toMatch(/repo_path|repo:/);
+    expect(updates).toContain(".https_only(true)");
+    expect(updates).toContain("SYNTHETIC_PLACEHOLDER_KEY_ID");
+    // Legacy isolated git helpers remain hardened for regression coverage.
     expect(gitCmdWrapperBody).toContain("std::env::temp_dir()");
     expect(gitCmdBody).toContain('"GIT_CEILING_DIRECTORIES"');
     expect(gitCmdBody).toContain('"GIT_DISCOVERY_ACROSS_FILESYSTEM"');
-    expect(entryBody).not.toContain("git_with_timeout(");
     expect(lsRemoteBody).not.toMatch(/repo_path|repo:/);
   });
 
@@ -68,15 +74,15 @@ describe("update check privacy contract", () => {
     expect(gitCmdBody).toContain('env_remove("GIT_HTTP_USER_AGENT")');
   });
 
-  it("contacts only the project's own upstream, from a build-time constant", () => {
-    expect(entryBody).toContain("REPOSITORY_URL");
+  it("contacts only the project's own upstream, from a build-time constant or configured HTTPS endpoint", () => {
+    expect(entryBody).toContain("parse_updater_config");
     // A URL assembled at runtime could carry something derived from the user.
     expect(updates).toContain('pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY")');
     expect(entryBody).not.toContain("format!");
     expect(probeBody).toContain("release_checksums_url");
   });
 
-  it("sends only tag plumbing, with no credential or identity flags", () => {
+  it("sends no credential or identity flags on either HTTPS or legacy tag plumbing", () => {
     expect(lsRemoteBody).toContain('"ls-remote"');
     expect(lsRemoteBody).toContain('"--tags"');
     expect(lsRemoteBody).toContain('"--refs"');
@@ -86,9 +92,8 @@ describe("update check privacy contract", () => {
     }
   });
 
-  it("bounds both git ls-remote and the shared total deadline", () => {
+  it("bounds the manifest check timeout", () => {
     expect(entryBody).toContain("CHECK_TIMEOUT");
-    expect(entryBody).toContain("CHECK_TOTAL_TIMEOUT");
   });
 
   it("hardens the curl HEAD probe against ~/.curlrc, protocol downgrade, redirect loops and truncation", () => {

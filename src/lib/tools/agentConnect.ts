@@ -83,6 +83,51 @@ export interface ConnectOutcome {
   plan: ConnectPlan;
 }
 
+export type PluginTarget = "claude" | "codex" | "cursor" | "antigravity";
+
+export type PluginPathProbeStatus =
+  | { status: "ok" }
+  | { status: "missing_from_path"; local_bin: string; remediation: string[] }
+  | { status: "shadowed"; binary: string; expected: string; found: string; remediation: string[] };
+
+export interface PluginOptions {
+  operation?: PluginOperation;
+  agents?: PluginTarget[];
+  claude_config_dirs?: string[];
+  all_claude_profiles?: boolean;
+  dry_run?: boolean;
+  json?: boolean;
+}
+
+export interface PluginStep {
+  id: string;
+  agent: string | null;
+  title: string;
+  target: string;
+  state: ConnectActionState;
+  detail: string;
+  commands: string[];
+}
+
+export interface PluginPlan {
+  operation: PluginOperation;
+  dry_run: boolean;
+  path_status: PluginPathProbeStatus;
+  claude_profiles: string[];
+  steps: PluginStep[];
+}
+
+export interface PluginStepResult {
+  id: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface PluginOutcome {
+  plan: PluginPlan;
+  results: PluginStepResult[];
+}
+
 export function getAgentConnectPlan(options?: ConnectOptions): Promise<ConnectPlan> {
   return options
     ? invoke<ConnectPlan>("cmd_agent_connect_plan", { options })
@@ -95,9 +140,33 @@ export function applyAgentConnect(options?: ConnectOptions): Promise<ConnectOutc
     : invoke<ConnectOutcome>("cmd_agent_connect_apply");
 }
 
+/** Previews offline plugin bundle status, installation, or uninstallation without mutating disk. */
+export function getPluginBundlePlan(options?: PluginOptions): Promise<PluginPlan> {
+  return options
+    ? invoke<PluginPlan>("cmd_plugin_bundle_plan", { options })
+    : invoke<PluginPlan>("cmd_plugin_bundle_plan");
+}
+
+/** Applies an offline plugin bundle operation (install or uninstall) after user confirmation. */
+export function applyPluginBundle(options?: PluginOptions): Promise<PluginOutcome> {
+  return options
+    ? invoke<PluginOutcome>("cmd_plugin_bundle_apply", { options })
+    : invoke<PluginOutcome>("cmd_plugin_bundle_apply");
+}
+
 /** Applying is only offered when something would change. */
 export function canConnect(plan: ConnectPlan): boolean {
   return plan.available && plan.actions.some((a) => a.state === "todo");
+}
+
+/** Plugin apply is only offered when at least one step is pending. */
+export function canApplyPluginBundle(plan: PluginPlan): boolean {
+  return plan.steps.some((step) => step.state === "todo");
+}
+
+/** Whether at least one managed plugin bundle is currently installed. */
+export function hasInstalledPlugins(plan: PluginPlan): boolean {
+  return plan.steps.some((step) => step.id.startsWith("plugin:") && step.state === "done");
 }
 
 /** The one-line state under the card title. */
@@ -108,6 +177,22 @@ export function connectSummary(plan: ConnectPlan): string {
   const blocked = plan.actions.filter((a) => a.state === "blocked").length;
   if (blocked > 0) return "Nothing to change; some items were left alone (see below).";
   return "Connected. Nothing to change.";
+}
+
+/** The one-line summary for the offline plugin bundle section. */
+export function pluginBundleSummary(plan: PluginPlan): string {
+  const todo = plan.steps.filter((s) => s.state === "todo").length;
+  const blocked = plan.steps.filter((s) => s.state === "blocked").length;
+  if (todo > 0 && blocked > 0) {
+    return `${todo} plugin step${todo === 1 ? "" : "s"} ready; ${blocked} blocked (see below).`;
+  }
+  if (todo > 0) {
+    return `${todo} offline plugin step${todo === 1 ? "" : "s"} ready. Nothing is written until you confirm.`;
+  }
+  if (blocked > 0) {
+    return `${blocked} plugin step${blocked === 1 ? "" : "s"} blocked; see remediation below.`;
+  }
+  return "Offline plugin bundles installed. Nothing to change.";
 }
 
 /** The confirmation text: every action with its path or command. */
@@ -123,6 +208,20 @@ export function connectConfirmText(plan: ConnectPlan): string {
     hasPlugins
       ? "Links go in ~/.local/bin; agents are registered through their own CLI or host config, and offline plugin bundles are written into managed plugin directories. Nothing else is touched."
       : "Links go in ~/.local/bin; agents are registered through their own CLI or host config. Nothing else is touched.",
+  );
+  return lines.join("\n");
+}
+
+/** The confirmation text for installing or uninstalling offline plugin bundles. */
+export function pluginBundleConfirmText(plan: PluginPlan): string {
+  const verb = plan.operation === "uninstall" ? "remove" : "install";
+  const lines = [`Waylode will ${verb} these offline plugin steps:`, ""];
+  for (const step of plan.steps.filter((s) => s.state === "todo")) {
+    lines.push(`- ${step.title}`, `  ${step.target}`);
+  }
+  lines.push(
+    "",
+    "Uses the bundled offline manifests without network access. Unowned directories and shell profiles are never modified.",
   );
   return lines.join("\n");
 }

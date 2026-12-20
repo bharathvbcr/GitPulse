@@ -399,13 +399,13 @@ function record(value) {
  * neither the network nor 7-Zip.
  *
  * @param {{stage: string, repo: string, tag: string, commit: string, releaseId?: string, notes?: string, sboms?: {spdx: string, cargo: string},
- *   downloadDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
+ *   downloadDir?: string, checksumsDir?: string, binaries?: string[], fetchAsset?: AssetFetcher, inspect?: typeof inspectBundleContents,
  *   signBlob?: BlobSigner, attestSubjectsPath?: string,
  *   now?: () => number, bundleBudgetMs?: number}} options
  * @param {Runner} [run]
  */
 export function runReleaseStage(options, run = runCommand) {
-  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, signBlob = signReleaseBlob, attestSubjectsPath, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
+  const { stage, repo, tag, commit, releaseId, notes, sboms, downloadDir, checksumsDir, binaries, fetchAsset = fetchReleaseAsset, inspect = inspectBundleContents, signBlob = signReleaseBlob, attestSubjectsPath, now = Date.now, bundleBudgetMs = BUNDLE_CHECK_BUDGET_MS } = options;
   if (!["prepare", "check", "attest", "finalize", "ready"].includes(stage)) throw new Error("Expected prepare, check, attest, finalize, or ready");
   if (!/^[A-Za-z0-9][A-Za-z0-9-]*\/[A-Za-z0-9_][A-Za-z0-9_.-]*$/.test(repo)) throw new Error("Invalid repository");
   const parsed = parseTag(tag);
@@ -982,6 +982,10 @@ export function runReleaseStage(options, run = runCommand) {
     ]);
     const sumsHash = sha256(sums);
     local.set(names.checksums, sumsHash);
+    if (checksumsDir) {
+      mkdirSync(String(checksumsDir), { recursive: true });
+      writeFileSync(path.join(String(checksumsDir), names.checksums), sums, "utf8");
+    }
     const signDir = mkdtempSync(path.join(tmpdir(), "waylode-release-sign-"));
     /** @type {Record<string, string>} */
     const bundles = {};
@@ -1140,7 +1144,7 @@ export function main(argv = process.argv.slice(2)) {
     }
     const result = runReleaseStage({stage: argv[0], repo, tag,
       commit, releaseId: process.env.RELEASE_ID, notes, sboms, binaries, downloadDir: process.env.RELEASE_DOWNLOAD_DIR,
-      attestSubjectsPath: process.env.RELEASE_ATTEST_SUBJECTS_PATH});
+      checksumsDir: process.env.RELEASE_CHECKSUMS_DIR, attestSubjectsPath: process.env.RELEASE_ATTEST_SUBJECTS_PATH});
     if (process.env.GITHUB_OUTPUT && result.release_id) appendFileSync(process.env.GITHUB_OUTPUT, `release_id=${result.release_id}\n`);
     console.log(JSON.stringify(result));
     return 0;
