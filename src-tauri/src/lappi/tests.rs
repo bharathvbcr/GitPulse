@@ -1481,11 +1481,12 @@ fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_da
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).expect("create repo dir");
 
+    use crate::procguard::LockedSpawn as _;
     let run = |cwd: &Path, args: &[&str]| {
         let out = std::process::Command::new("git")
             .current_dir(cwd)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap_or_else(|err| panic!("spawn git {args:?} failed: {err}"));
         assert!(
             out.status.success(),

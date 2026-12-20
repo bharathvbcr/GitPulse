@@ -3107,9 +3107,9 @@ fn blake2b_512(input: &[u8]) -> [u8; 64] {
 
     fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
         let mut m = [0u64; 16];
-        for i in 0..16 {
+        for (i, word) in m.iter_mut().enumerate() {
             let o = i * 8;
-            m[i] = u64::from_le_bytes([
+            *word = u64::from_le_bytes([
                 block[o],
                 block[o + 1],
                 block[o + 2],
@@ -3209,7 +3209,7 @@ pub enum PreflightDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DualLayerError {
     Preflight(UpdaterError),
-    NotEligible(PreflightDecision),
+    NotEligible(Box<PreflightDecision>),
     PluginVerificationFailed(String),
 }
 
@@ -3508,7 +3508,7 @@ pub fn verify_dual_layer_update(
             payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
             Ok(target)
         }
-        other => Err(DualLayerError::NotEligible(other)),
+        other => Err(DualLayerError::NotEligible(Box::new(other))),
     }
 }
 

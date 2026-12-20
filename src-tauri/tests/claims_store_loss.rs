@@ -44,6 +44,7 @@ fn observed(tag: &str, i: usize, ts: u64) -> FileClaim {
         worktree: WORKTREE.into(),
         ts_ms: ts,
         cwd: Some(WORKTREE.into()),
+        claimed_symbols: Vec::new(),
     }
 }
 
@@ -57,6 +58,7 @@ fn declared(id: usize, k: usize, j: usize, pad: usize, ts: u64) -> FileClaim {
         worktree: "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/lane".into(),
         ts_ms: ts,
         cwd: None,
+        claimed_symbols: Vec::new(),
     }
 }
 
