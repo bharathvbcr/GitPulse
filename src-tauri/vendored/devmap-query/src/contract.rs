@@ -23,7 +23,12 @@ pub use crate::model::{Response as BudgetedEnvelope, SourceFreshness};
 /// Bumped from `2` to `3` when `access_result` and `writers_result` retyped
 /// `walk_incomplete` from a boolean to a nullable string (`["string", "null"]`)
 /// and removed `items` and `walk_incomplete_reason` (see `protocols/devmap/stdio.v3.json`).
-pub const HOST_CONTRACT_VERSION: u32 = 3;
+///
+/// Bumped from `3` to `4` when `protocols/devmap/stdio.v4.json` added
+/// `repo_map_result` and `lean_tcb_result` and unified `walk_incomplete` to
+/// nullable string (`["string", "null"]`) across all `devmap --json` structs
+/// and `DevMapCompletenessEnvelope` v2.
+pub const HOST_CONTRACT_VERSION: u32 = 4;
 
 /// Canonical required fields on a budgeted query envelope (`devmap-serve`).
 pub const CANONICAL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[

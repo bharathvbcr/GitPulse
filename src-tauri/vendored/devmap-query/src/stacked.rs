@@ -15227,6 +15227,39 @@ mod tests {
     }
 
     #[cfg(feature = "parse")]
+    fn subsystem_signature(
+        report: &crate::ArchitectureReport,
+    ) -> Vec<(String, Option<String>, u32, String, u32, u32)> {
+        let mut sig: Vec<(String, Option<String>, u32, String, u32, u32)> = report
+            .subsystems
+            .iter()
+            .map(|s| {
+                (
+                    s.subsystem_id.clone(),
+                    s.parent_id.clone(),
+                    s.depth,
+                    s.layer.clone(),
+                    s.file_count,
+                    s.symbol_count,
+                )
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
+    fn layer_signature(report: &crate::ArchitectureReport) -> Vec<(String, i32, u32, u32)> {
+        let mut sig: Vec<(String, i32, u32, u32)> = report
+            .layers
+            .iter()
+            .map(|l| (l.layer.clone(), l.rank, l.subsystem_count, l.file_count))
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
     #[test]
     fn stacked_architecture_matches_full_build_for_rust_go_and_typescript() {
         // 1. Rust: dirty edit adds `use crate::store::fetch_row;` + `use std::collections::HashMap;`
@@ -15291,6 +15324,16 @@ mod tests {
                 edge_signature(&live),
                 edge_signature(&full),
                 "Rust live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "Rust live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "Rust live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
             assert!(
                 live.edges
@@ -15365,6 +15408,16 @@ mod tests {
                 edge_signature(&full),
                 "Go live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "Go live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "Go live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
             assert!(
                 live.edges.iter().any(|e| {
                     e.source_subsystem == "api" && e.target_subsystem == "internal/store"
@@ -15437,6 +15490,16 @@ mod tests {
                 edge_signature(&full),
                 "TS live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "TS live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "TS live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
             assert!(
                 !live
                     .edges
@@ -15446,6 +15509,143 @@ mod tests {
             );
             let _ = remove_readonly_tree(&root);
         }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_materialized_ancestors_match_cold_build_across_add_promote_demote_delete(
+    ) {
+        let root = temp_repo_dir("arch-parity-ancestors");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::write(
+            anchor.join("api/handler.ts"),
+            "export function handle(): number { return 1; }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["api/handler.ts"]);
+
+        let lane = add_lane(&anchor, &root, "lane-ancestors");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let assert_parity = |label: &str, tracked: &[&str]| {
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live architecture");
+            let full = full_build_architecture_report(&lane, tracked);
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "{label}: stacked vs cold subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "{label}: stacked vs cold layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "{label}: stacked vs cold edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            let ids: BTreeSet<&str> = live
+                .subsystems
+                .iter()
+                .map(|s| s.subsystem_id.as_str())
+                .collect();
+            for sub in &live.subsystems {
+                if let Some(ref parent) = sub.parent_id {
+                    assert!(
+                        ids.contains(parent.as_str()),
+                        "{label}: dangling parent_id `{parent}` for `{}`",
+                        sub.subsystem_id
+                    );
+                }
+            }
+            live
+        };
+
+        // 1. Add a deeply nested file in the lane: stacked must materialize
+        //    empty ancestors `pkg` and `pkg/deep`, matching a cold build.
+        fs::create_dir_all(lane.join("pkg/deep/leaf")).unwrap();
+        fs::write(
+            lane.join("pkg/deep/leaf/mod.ts"),
+            "export function leaf(): number { return 7; }\n",
+        )
+        .unwrap();
+        let after_add = assert_parity("deep-add", &["api/handler.ts", "pkg/deep/leaf/mod.ts"]);
+        assert!(
+            after_add
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "pkg" && s.file_count == 0),
+            "expected materialized empty ancestor `pkg`"
+        );
+        assert!(
+            after_add
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "pkg/deep" && s.file_count == 0),
+            "expected materialized empty ancestor `pkg/deep`"
+        );
+
+        // 2. Promote empty ancestor `pkg` to a non-empty subsystem with a test file
+        //    so its inferred layer changes (`other` -> `tests`), matching a cold build.
+        fs::write(
+            lane.join("pkg/helper.test.ts"),
+            "export function testHelper(): boolean { return true; }\n",
+        )
+        .unwrap();
+        let after_promote = assert_parity(
+            "promote-ancestor",
+            &[
+                "api/handler.ts",
+                "pkg/helper.test.ts",
+                "pkg/deep/leaf/mod.ts",
+            ],
+        );
+        let pkg_promoted = after_promote
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "pkg")
+            .expect("pkg");
+        assert_eq!(pkg_promoted.file_count, 1);
+        assert_eq!(pkg_promoted.layer, "tests");
+
+        // 3. Demote `pkg` back to an empty ancestor by deleting `pkg/helper.test.ts`
+        //    while `pkg/deep/leaf/mod.ts` remains: layer must revert to `core`.
+        fs::remove_file(lane.join("pkg/helper.test.ts")).unwrap();
+        let after_demote = assert_parity(
+            "demote-ancestor",
+            &["api/handler.ts", "pkg/deep/leaf/mod.ts"],
+        );
+        let pkg_demoted = after_demote
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "pkg")
+            .expect("pkg");
+        assert_eq!(pkg_demoted.file_count, 0);
+        assert_eq!(pkg_demoted.layer, "core");
+
+        // 4. Delete the last nested file: orphan empty ancestors `pkg/deep` and `pkg`
+        //    must be pruned identically to a cold build.
+        fs::remove_file(lane.join("pkg/deep/leaf/mod.ts")).unwrap();
+        let after_delete = assert_parity("delete-last-nested", &["api/handler.ts"]);
+        assert!(!after_delete
+            .subsystems
+            .iter()
+            .any(|s| s.subsystem_id.starts_with("pkg")));
+
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]

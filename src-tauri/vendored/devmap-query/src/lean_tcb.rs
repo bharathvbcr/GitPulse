@@ -68,7 +68,7 @@ pub struct LeanTcbSkippedPath {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LeanTcbTreeReport {
     pub root: String,
-    /// `true` iff `!walk_incomplete`, `truncated_files == 0`, every audited
+    /// `true` iff `walk_incomplete.is_none()`, `truncated_files == 0`, every audited
     /// `.lean` file satisfied `sound_tcb == true`, and any `--require-kernel`
     /// toolchain check succeeded.
     pub sound: bool,
@@ -76,7 +76,7 @@ pub struct LeanTcbTreeReport {
     pub verification_tier: LeanVerificationTier,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel_note: Option<String>,
-    pub walk_incomplete: bool,
+    pub walk_incomplete: Option<String>,
     pub truncated_files: usize,
     pub files_audited: usize,
     pub unsound_files: usize,
@@ -378,8 +378,17 @@ pub fn audit_lean_tcb_tree_with_mode(
         (min_tier, first_note, ok)
     };
 
-    let walk_incomplete = !skipped.is_empty() || truncated_files > 0;
-    let sound = !walk_incomplete && unsound_files == 0 && toolchain_ok;
+    let walk_incomplete = match (!skipped.is_empty(), truncated_files > 0) {
+        (true, true) => Some(format!(
+            "{} path(s) skipped and {} file(s) truncated",
+            skipped.len(),
+            truncated_files
+        )),
+        (true, false) => Some(format!("{} path(s) skipped", skipped.len())),
+        (false, true) => Some(format!("{truncated_files} file(s) truncated")),
+        (false, false) => None,
+    };
+    let sound = walk_incomplete.is_none() && unsound_files == 0 && toolchain_ok;
 
     Ok(LeanTcbTreeReport {
         root: canonical_root.to_string_lossy().into_owned(),
