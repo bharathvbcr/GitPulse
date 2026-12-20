@@ -5231,6 +5231,166 @@ fn config_get_exact(repo: &Path, name: &str) -> Result<Option<String>, CommandEr
     config_get_outcome(name, git_captured(repo, &["config", "--get", name])?)
 }
 
+/// Configured external `merge.tool` status for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergetoolConfig {
+    pub configured: bool,
+    pub tool: Option<String>,
+}
+
+/// Side to keep when bulk-resolving conflicted paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BulkResolveSide {
+    Ours,
+    Theirs,
+}
+
+/// Per-file failure recorded during a bulk conflict resolution batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkResolveFileError {
+    pub path: String,
+    pub error: String,
+}
+
+/// Structured summary of a bulk conflict resolution batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkResolveConflictsOutcome {
+    pub op_snapshot_ref: String,
+    pub resolved: Vec<String>,
+    pub failed: Vec<BulkResolveFileError>,
+}
+
+/// Parses `git ls-files -u -z` output into a map from normalized relative path
+/// to the set of present unmerged index stages (`1` = base, `2` = ours, `3` = theirs).
+fn parse_unmerged_stages(raw: &str) -> HashMap<String, HashSet<u8>> {
+    let mut map: HashMap<String, HashSet<u8>> = HashMap::new();
+    for record in raw.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some(stage_str) = meta.split_whitespace().nth(2) else {
+            continue;
+        };
+        if let Ok(stage) = stage_str.parse::<u8>() {
+            map.entry(path.to_string()).or_default().insert(stage);
+        }
+    }
+    map
+}
+
+impl GitWriter {
+    /// Reads `merge.tool` for the repository and returns the tool name and configured status.
+    pub fn get_mergetool_config(repo_path: &str) -> Result<MergetoolConfig, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let raw = config_get_exact(&repo, "merge.tool")?;
+        let tool = raw.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        Ok(MergetoolConfig {
+            configured: tool.is_some(),
+            tool,
+        })
+    }
+
+    /// Validates `repo_path` and `file_path`, verifies `merge.tool` is configured,
+    /// and spawns `git mergetool --no-prompt -- <file_path>` detached without blocking.
+    pub fn launch_mergetool(repo_path: &str, file_path: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        if file_path.trim().is_empty() {
+            return Err("File path must not be empty".into());
+        }
+        sandbox_join(&repo, file_path)?;
+        let cfg = Self::get_mergetool_config(repo_path)?;
+        let Some(tool) = cfg.tool else {
+            return Err(
+                "No external merge tool is configured. Configure one with: git config merge.tool <tool>"
+                    .into(),
+            );
+        };
+        crate::engine::git_cli::git_spawn_detached(
+            &repo,
+            &["mergetool", "--no-prompt", "--", file_path],
+        )?;
+        Ok(tool)
+    }
+
+    /// Resolves multiple conflicted files as `Ours` or `Theirs` under `worktree_mutation_lock`.
+    /// Records one pre-operation undo snapshot before mutating any file, handles delete/modify
+    /// conflicts via stage inspection (`git rm -f` when the chosen side deleted the path), and
+    /// collects per-file successes and failures without aborting valid paths.
+    pub fn bulk_resolve_conflicts(
+        repo_path: &str,
+        paths: &[String],
+        side: BulkResolveSide,
+    ) -> Result<BulkResolveConflictsOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let literal = literal_paths(&repo, paths)?;
+        let wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = wt_lock.lock().map_err(|_| {
+            CommandError::from(
+                "A previous repository mutation panicked; restart Waylode before resolving",
+            )
+        })?;
+
+        let (side_flag, target_stage, side_label) = match side {
+            BulkResolveSide::Ours => ("--ours", 2u8, "ours"),
+            BulkResolveSide::Theirs => ("--theirs", 3u8, "theirs"),
+        };
+
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("bulk-resolve-conflicts ({side_label})"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+
+        let ls_raw = git_text(&repo, &["ls-files", "-u", "-z"])?;
+        let stages_by_path = parse_unmerged_stages(&ls_raw);
+
+        let mut resolved = Vec::new();
+        let mut failed = Vec::new();
+
+        for literal_path in &literal {
+            let raw_path = literal_path
+                .strip_prefix(":(literal)")
+                .unwrap_or(literal_path.as_str());
+            let Some(stages) = stages_by_path.get(raw_path) else {
+                failed.push(BulkResolveFileError {
+                    path: raw_path.to_string(),
+                    error: "File is not in a conflicted (unmerged) state".to_string(),
+                });
+                continue;
+            };
+
+            let step_result = if stages.contains(&target_stage) {
+                git_text(&repo, &["checkout", side_flag, "--", literal_path])
+                    .and_then(|_| git_text(&repo, &["add", "--", literal_path]))
+            } else {
+                git_text(&repo, &["rm", "-f", "--", literal_path])
+            };
+
+            match step_result {
+                Ok(_) => resolved.push(raw_path.to_string()),
+                Err(err) => failed.push(BulkResolveFileError {
+                    path: raw_path.to_string(),
+                    error: err.message().to_string(),
+                }),
+            }
+        }
+
+        Ok(BulkResolveConflictsOutcome {
+            op_snapshot_ref: op_snapshot.op_ref,
+            resolved,
+            failed,
+        })
+    }
+}
+
 /// Whether a branch publishes somewhere by its own configuration.
 #[derive(Debug, PartialEq, Eq)]
 enum BranchUpstream {
@@ -6632,7 +6792,20 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
+        let stash_oid = match crate::engine::stash::stash_create_in(&repo) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let lower = err.message().to_ascii_lowercase();
+                if lower.contains("unmerged")
+                    || lower.contains("needs merge")
+                    || lower.contains("cannot save the current index state")
+                {
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
