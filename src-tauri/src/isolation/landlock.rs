@@ -817,14 +817,20 @@ mod tests {
         std::fs::write(&env_file, "SECRET=1\n").unwrap();
 
         // Clean worktree with ~/.ssh outside repo succeeds.
-        let ok = build_landlock_policy_for_paths(&[repo.clone()], &[], &[ssh.clone()], true)
-            .expect("clean worktree should succeed");
+        let ok = build_landlock_policy_for_paths(
+            std::slice::from_ref(&repo),
+            &[],
+            std::slice::from_ref(&ssh),
+            true,
+        )
+        .expect("clean worktree should succeed");
         assert!(ok.deny_all_sockets);
         assert!(!ok.read_write_paths.iter().any(|p| p.contains(".ssh")));
 
         // .env inside worktree cannot be excluded by Landlock -> fail closed.
-        let err = build_landlock_policy_for_paths(&[repo.clone()], &[], &[env_file], true)
-            .expect_err(".env inside worktree must fail closed");
+        let err =
+            build_landlock_policy_for_paths(std::slice::from_ref(&repo), &[], &[env_file], true)
+                .expect_err(".env inside worktree must fail closed");
         assert!(err.contains("Fail-closed"), "{err}");
 
         // Home directory as worktree exposes ~/.ssh -> fail closed.

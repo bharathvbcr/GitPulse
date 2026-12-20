@@ -3929,7 +3929,7 @@ fn reach_desktop_agent_deliver_delivers_live_wake_over_unix_socket() {
         }))
     }));
 
-    let result = reach_desktop_agent_deliver(
+    let result = super::a2a::reach_desktop_agent_deliver(
         &repo,
         "claude:worker-linux",
         "msg-cross-unix-1",
@@ -3979,18 +3979,18 @@ fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_r
         .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
 
     let sid = "77777777-7777-4777-8777-777777777771";
-    let provenance = EnvelopeProvenance::PeerAgent {
+    let provenance = crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
         msg_id: "msg-fallback-1".to_string(),
         from_peer: "waylode:radar".to_string(),
         provider: "waylode".to_string(),
         branch: "main".to_string(),
         thread_key: "collision-advisory".to_string(),
         hop: 0,
-        max_hops: agent_bus::DEFAULT_MAX_HOPS,
+        max_hops: crate::engine::agent_bus::DEFAULT_MAX_HOPS,
         truncated_in_bus: false,
         repo_root: repo.clone(),
     };
-    let outcome = deliver_agent_or_mailbox_fallback(
+    let outcome = super::a2a::deliver_agent_or_mailbox_fallback(
         &repo,
         "claude:fallback-peer",
         "msg-fallback-1",

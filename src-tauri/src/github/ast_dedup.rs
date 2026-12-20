@@ -72,7 +72,6 @@ pub struct AstMatchResult {
 
 #[derive(Debug, Clone)]
 struct ExtractedSymbolSig {
-    name: String,
     kind: &'static str,
     declaration_hash: u64,
     body: Option<BodySignature>,
@@ -557,7 +556,6 @@ fn extract_js_treesitter(src: &str) -> Option<BTreeMap<String, ExtractedSymbolSi
             out.insert(
                 unique_name.clone(),
                 ExtractedSymbolSig {
-                    name: unique_name,
                     kind: if kind == "class_declaration" {
                         "Class"
                     } else {
@@ -581,7 +579,6 @@ fn extract_js_treesitter(src: &str) -> Option<BTreeMap<String, ExtractedSymbolSi
         out.insert(
             "<module>".to_string(),
             ExtractedSymbolSig {
-                name: "<module>".to_string(),
                 kind: "Module",
                 declaration_hash: hash_tokens_exact(&tokens),
                 body,
@@ -692,7 +689,6 @@ fn extract_lexical_symbols(src: &str, hash_comments: bool) -> BTreeMap<String, E
                 out.insert(
                     unique_name.clone(),
                     ExtractedSymbolSig {
-                        name: unique_name,
                         kind: sym_kind,
                         declaration_hash: decl_hash,
                         body,
@@ -757,7 +753,6 @@ fn extract_lexical_symbols(src: &str, hash_comments: bool) -> BTreeMap<String, E
                     out.insert(
                         unique_name.clone(),
                         ExtractedSymbolSig {
-                            name: unique_name,
                             kind: sym_kind,
                             declaration_hash: decl_hash,
                             body,
@@ -777,7 +772,6 @@ fn extract_lexical_symbols(src: &str, hash_comments: bool) -> BTreeMap<String, E
         out.insert(
             "<module>".to_string(),
             ExtractedSymbolSig {
-                name: "<module>".to_string(),
                 kind: "Module",
                 declaration_hash: hash_tokens_exact(&tokens),
                 body,

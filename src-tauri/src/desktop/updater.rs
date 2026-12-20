@@ -57,8 +57,70 @@ pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
 
 /// Embedded production Ed25519 minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
-/// Key ID: `6B37F0E13B68AD97` (non-synthetic production key).
-pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK";
+/// Key ID: `134CAE792A6B5409`: the owner's release key, whose private half is the
+/// `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
+pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK";
+
+/// Optional next rotation minisign public key matching
+/// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`) when key rotation
+/// is in progress. `None` when only the active production key is configured.
+pub const EMBEDDED_UPDATER_NEXT_PUBKEY: Option<&str> = None;
+
+/// Production minisign keyring supporting zero-downtime key rotation with an
+/// `active` key and an optional `next` rotation key.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdaterKeyring {
+    pub active: String,
+    pub next: Option<String>,
+}
+
+impl UpdaterKeyring {
+    /// Constructs a production keyring, verifying that both `active` and any
+    /// `next` key are valid non-placeholder Ed25519 minisign public keys.
+    pub fn new(active: impl Into<String>, next: Option<String>) -> Result<Self, UpdaterError> {
+        let active = active.into().trim().to_string();
+        assert_not_placeholder_pubkey(&active)?;
+        let next = match next {
+            Some(raw) => {
+                let trimmed = raw.trim().to_string();
+                if trimmed.is_empty() {
+                    None
+                } else {
+                    assert_not_placeholder_pubkey(&trimmed)?;
+                    Some(trimmed)
+                }
+            }
+            None => None,
+        };
+        Ok(Self { active, next })
+    }
+
+    /// Constructs a single-key production keyring.
+    pub fn single(active: impl Into<String>) -> Result<Self, UpdaterError> {
+        Self::new(active, None)
+    }
+
+    /// Internal helper for callers supplying an explicit verification key
+    /// (including unit-test keys) without re-running production placeholder checks.
+    fn from_verification_key(active: &str) -> Self {
+        Self {
+            active: active.trim().to_string(),
+            next: None,
+        }
+    }
+
+    /// Returns all configured public keys in verification order (`active`, then `next`).
+    pub fn keys(&self) -> Vec<&str> {
+        let mut out = vec![self.active.as_str()];
+        if let Some(ref next) = self.next {
+            if !next.is_empty() {
+                out.push(next.as_str());
+            }
+        }
+        out
+    }
+}
 
 /// Synthetic placeholder key IDs (`WAYLODE1` in big-endian or little-endian)
 /// that must never be accepted in compiled production updater config.
@@ -1204,6 +1266,13 @@ pub fn assert_not_placeholder_pubkey(pubkey_b64: &str) -> Result<(), UpdaterErro
 /// Reads the compiled-in `plugins.updater.pubkey` from `src-tauri/tauri.conf.json`
 /// and verifies it is a valid non-placeholder production Ed25519 minisign key.
 pub fn compiled_updater_pubkey() -> Result<String, UpdaterError> {
+    Ok(compiled_updater_keyring()?.active)
+}
+
+/// Reads the compiled-in production minisign keyring (`plugins.updater.pubkey`
+/// and optional `plugins.updater.nextPubkey`) from `src-tauri/tauri.conf.json`,
+/// rejecting synthetic placeholder keys (`WAYLODE1`) in both slots.
+pub fn compiled_updater_keyring() -> Result<UpdaterKeyring, UpdaterError> {
     let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
         .map_err(|e| UpdaterError::InvalidSignature(format!("invalid tauri.conf.json: {e}")))?;
     let pubkey = conf
@@ -1216,8 +1285,44 @@ pub fn compiled_updater_pubkey() -> Result<String, UpdaterError> {
                 "plugins.updater.pubkey missing from tauri.conf.json".to_string(),
             )
         })?;
-    assert_not_placeholder_pubkey(pubkey)?;
-    Ok(pubkey.to_string())
+    let next_pubkey = conf
+        .pointer("/plugins/updater/nextPubkey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    UpdaterKeyring::new(pubkey, next_pubkey)
+}
+
+/// Reads the canonical HTTPS channel manifest endpoints from
+/// `src-tauri/tauri.conf.json` (`plugins.updater.endpoints`) and validates that
+/// every endpoint uses HTTPS.
+pub fn compiled_updater_endpoints() -> Result<Vec<String>, UpdaterError> {
+    let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+        .map_err(|e| UpdaterError::InvalidManifestJson(format!("invalid tauri.conf.json: {e}")))?;
+    let endpoints = conf
+        .pointer("/plugins/updater/endpoints")
+        .and_then(|v| v.as_array())
+        .ok_or_else(|| {
+            UpdaterError::InvalidManifestJson(
+                "plugins.updater.endpoints missing from tauri.conf.json".to_string(),
+            )
+        })?;
+    if endpoints.is_empty() {
+        return Err(UpdaterError::InvalidManifestJson(
+            "plugins.updater.endpoints must not be empty".to_string(),
+        ));
+    }
+    let mut validated = Vec::with_capacity(endpoints.len());
+    for entry in endpoints {
+        let raw = entry.as_str().ok_or_else(|| {
+            UpdaterError::InvalidManifestJson(
+                "plugins.updater.endpoints must contain only strings".to_string(),
+            )
+        })?;
+        validated.push(validate_https_url(raw)?);
+    }
+    Ok(validated)
 }
 
 /// Parses a base64-encoded minisign public key (`plugins.updater.pubkey`) into
@@ -1344,6 +1449,52 @@ pub fn verify_minisign_signature_box(
     Ok(())
 }
 
+/// Verifies a minisign signature box against any key in `keyring` (`active` or
+/// `next` rotation key). Succeeds if at least one key matches the signature's
+/// key ID and passes Ed25519 + global trusted-comment verification.
+pub fn verify_minisign_signature_box_with_keyring(
+    keyring: &UpdaterKeyring,
+    sig_b64: &str,
+    payload: Option<&[u8]>,
+    expected_file: &str,
+    expected_version: &str,
+) -> Result<(), UpdaterError> {
+    let mut last_err = UpdaterError::InvalidSignature("updater keyring is empty".to_string());
+    for pubkey_b64 in keyring.keys() {
+        let (key_id, key_bytes) = parse_minisign_pubkey(pubkey_b64)?;
+        match verify_minisign_signature_box(
+            sig_b64,
+            payload,
+            expected_file,
+            expected_version,
+            &key_id,
+            &key_bytes,
+        ) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
+}
+
+/// Verifies a detached minisign signature over `payload` against any key in
+/// `keyring` (`active` or `next` rotation key).
+pub fn verify_minisign_signature_with_keyring(
+    keyring: &UpdaterKeyring,
+    sig_b64: &str,
+    payload: &[u8],
+    expected_file: &str,
+    expected_version: &str,
+) -> Result<(), UpdaterError> {
+    verify_minisign_signature_box_with_keyring(
+        keyring,
+        sig_b64,
+        Some(payload),
+        expected_file,
+        expected_version,
+    )
+}
+
 /// Builds the shared `rustls`-backed HTTPS-only `reqwest::Client` for manifest
 /// and update payload downloads. Never bypasses the shared `ring` + OS roots
 /// TLS configuration.
@@ -1359,16 +1510,17 @@ pub fn updater_http_client(timeout: Duration) -> Result<reqwest::Client, Updater
 }
 
 /// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
-/// with explicit current channel, Labs entitlement gating, and track-aware
-/// downgrade policy.
+/// against a production [`UpdaterKeyring`] (`active` + optional `next` rotation
+/// key), with explicit current channel, Labs entitlement gating, and
+/// track-aware downgrade policy.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_channel_manifest_with_options(
+pub fn evaluate_channel_manifest_with_keyring(
     manifest_json: &str,
     current_version: &str,
     current_channel: ReleaseChannel,
     subscribed_channel: ReleaseChannel,
     target_platform: &str,
-    pubkey_b64: &str,
+    keyring: &UpdaterKeyring,
     install_id: &str,
     mode: ChannelCheckMode,
     outcome: &PolicyLoadOutcome,
@@ -1417,18 +1569,16 @@ pub fn evaluate_channel_manifest_with_options(
     }
     validate_https_url(&manifest.waylode.notes_url)?;
 
-    let (key_id, verifying_key) = parse_minisign_pubkey(pubkey_b64)?;
     let meta_bytes = base64::engine::general_purpose::STANDARD
         .decode(manifest.waylode.meta.trim())
         .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 waylode.meta: {e}")))?;
     let meta_file_name = format!("Waylode_{}_update-meta.json", manifest.version.trim());
-    verify_minisign_signature_box(
+    verify_minisign_signature_box_with_keyring(
+        keyring,
         &manifest.waylode.meta_sig,
         Some(&meta_bytes),
         &meta_file_name,
         manifest.version.trim(),
-        &key_id,
-        &verifying_key,
     )?;
 
     let meta: SignedUpdateMeta = serde_json::from_slice(&meta_bytes).map_err(|e| {
@@ -1468,12 +1618,21 @@ pub fn evaluate_channel_manifest_with_options(
     let current = SemVer::parse(current_version)?;
     let candidate = SemVer::parse(&manifest.version)?;
     let is_downgrade = candidate < current;
-    if is_downgrade && !downgrade_policy.allows(current_channel.track(), effective_channel.track())
-    {
-        return Err(UpdaterError::DowngradeRefused {
-            current: current_version.to_string(),
-            candidate: manifest.version.clone(),
-        });
+    if is_downgrade {
+        let auto_allowed = matches!(
+            downgrade_policy,
+            DowngradePolicy::AllowLabsToOss {
+                reason: DowngradeReason::EntitlementRevoked
+            }
+        );
+        let permitted = downgrade_policy.allows(current_channel.track(), effective_channel.track())
+            && (mode == ChannelCheckMode::Manual || auto_allowed);
+        if !permitted {
+            return Err(UpdaterError::DowngradeRefused {
+                current: current_version.to_string(),
+                candidate: manifest.version.clone(),
+            });
+        }
     }
 
     let platform_entry = manifest
@@ -1492,13 +1651,12 @@ pub fn evaluate_channel_manifest_with_options(
     let url = validate_https_url(&platform_entry.url)?;
     enforce_custom_base_url(&url, required_base_url)?;
 
-    verify_minisign_signature_box(
+    verify_minisign_signature_box_with_keyring(
+        keyring,
         &platform_entry.signature,
         None,
         &meta_platform.file,
         manifest.version.trim(),
-        &key_id,
-        &verifying_key,
     )?;
 
     let bucket = rollout_bucket(install_id, manifest.version.trim());
@@ -1533,6 +1691,39 @@ pub fn evaluate_channel_manifest_with_options(
             signature_verified: true,
         },
     })
+}
+
+/// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
+/// with explicit current channel, Labs entitlement gating, and track-aware
+/// downgrade policy.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_channel_manifest_with_options(
+    manifest_json: &str,
+    current_version: &str,
+    current_channel: ReleaseChannel,
+    subscribed_channel: ReleaseChannel,
+    target_platform: &str,
+    pubkey_b64: &str,
+    install_id: &str,
+    mode: ChannelCheckMode,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> Result<ChannelUpdateDecision, UpdaterError> {
+    let keyring = UpdaterKeyring::from_verification_key(pubkey_b64);
+    evaluate_channel_manifest_with_keyring(
+        manifest_json,
+        current_version,
+        current_channel,
+        subscribed_channel,
+        target_platform,
+        &keyring,
+        install_id,
+        mode,
+        outcome,
+        entitlement,
+        downgrade_policy,
+    )
 }
 
 /// Backward-compatible wrapper over [`evaluate_channel_manifest_with_options`]
@@ -1733,7 +1924,7 @@ pub async fn check_channel_manifest_with_options_async(
         return UpdateCheck::failed_on(effective_channel, err.to_string());
     }
 
-    let pubkey = match compiled_updater_pubkey() {
+    let keyring = match compiled_updater_keyring() {
         Ok(k) => k,
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
@@ -1777,13 +1968,13 @@ pub async fn check_channel_manifest_with_options_async(
         ChannelCheckMode::Automatic
     };
     let install_id = local_install_id();
-    match evaluate_channel_manifest_with_options(
+    match evaluate_channel_manifest_with_keyring(
         &body,
         CURRENT_VERSION,
         current_channel,
         effective_channel,
         current_updater_target(),
-        &pubkey,
+        &keyring,
         &install_id,
         mode,
         &policy_outcome,
@@ -1949,12 +2140,11 @@ pub fn stage_verified_payload_with_space_check(
     let safe_name = Path::new(&target.file_name)
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n == target.file_name && !n.contains('/') && !n.contains('\\'))
+        .filter(|n| {
+            !n.is_empty() && *n == target.file_name && !n.contains('/') && !n.contains('\\')
+        })
         .ok_or_else(|| {
-            UpdaterError::StagingIo(format!(
-                "invalid staged file name '{}'",
-                target.file_name
-            ))
+            UpdaterError::StagingIo(format!("invalid staged file name '{}'", target.file_name))
         })?;
     let staged_path = staging_dir.join(safe_name);
     write_private_atomic(&staged_path, payload_bytes)?;
@@ -2012,13 +2202,14 @@ pub fn load_staged_update(staging_dir: &Path) -> Result<Option<StagedUpdate>, Up
     Ok(Some(staged))
 }
 
-/// Downloads a verified target over `rustls`-backed HTTPS, enforces enterprise
-/// policy and Labs entitlement gating, verifies SHA-256 + minisign signature,
-/// and stages the payload privately.
-pub async fn download_and_stage_update(
+/// Streams a verified target over `rustls`-backed HTTPS in bounded chunks,
+/// enforces enterprise policy and Labs entitlement gating, verifies both
+/// SHA-256 and minisign signature against `keyring` before writing to the
+/// staged directory, and stages the payload privately.
+pub async fn download_and_stage_update_with_keyring(
     staging_dir: &Path,
     target: &VerifiedUpdaterTarget,
-    encoded_pubkey: &str,
+    keyring: &UpdaterKeyring,
     outcome: &PolicyLoadOutcome,
     entitlement: &LabsEntitlementState,
     is_downgrade: bool,
@@ -2044,7 +2235,7 @@ pub async fn download_and_stage_update(
     enforce_custom_base_url(&url, required_base)?;
 
     let client = updater_http_client(PAYLOAD_DOWNLOAD_TIMEOUT)?;
-    let resp = client
+    let mut resp = client
         .get(&url)
         .send()
         .await
@@ -2065,19 +2256,97 @@ pub async fn download_and_stage_update(
         ensure_private_staging_dir(staging_dir)?;
         check_disk_space(staging_dir, len, None)?;
     }
-    let bytes = resp
-        .bytes()
+
+    let mut buffer = Vec::new();
+    let mut hasher = Sha256::new();
+    let mut total_bytes: u64 = 0;
+    while let Some(chunk) = resp
+        .chunk()
         .await
-        .map_err(|e| UpdaterError::Network(format!("failed to read payload body: {e}")))?;
+        .map_err(|e| UpdaterError::Network(format!("failed to stream payload chunk: {e}")))?
+    {
+        total_bytes = total_bytes.saturating_add(chunk.len() as u64);
+        if total_bytes > MAX_PAYLOAD_BYTES {
+            return Err(UpdaterError::PayloadTooLarge {
+                size: total_bytes,
+                max: MAX_PAYLOAD_BYTES,
+            });
+        }
+        hasher.update(&chunk);
+        buffer.extend_from_slice(&chunk);
+    }
+
+    // Verify incremental SHA-256 and minisign signature before touching disk.
+    let expected_sha = target.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(target.sha256.clone()));
+    }
+    let streamed_sha: String = hasher
+        .finalize()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    if streamed_sha != expected_sha {
+        return Err(UpdaterError::PayloadDigestMismatch {
+            expected: expected_sha,
+            actual: streamed_sha,
+        });
+    }
+    verify_minisign_signature_with_keyring(
+        keyring,
+        &target.signature,
+        &buffer,
+        &target.file_name,
+        &target.version,
+    )?;
+
+    // Delegate staging write using the matching key from the keyring.
+    let verified_key = keyring
+        .keys()
+        .into_iter()
+        .find(|k| {
+            verify_minisign_signature(
+                k,
+                &target.signature,
+                &buffer,
+                &target.file_name,
+                &target.version,
+            )
+            .is_ok()
+        })
+        .unwrap_or(keyring.active.as_str());
 
     stage_verified_payload(
         staging_dir,
         target,
-        &bytes,
-        encoded_pubkey,
+        &buffer,
+        verified_key,
         entitlement,
         is_downgrade,
     )
+}
+
+/// Downloads a verified target over `rustls`-backed HTTPS, enforces enterprise
+/// policy and Labs entitlement gating, verifies SHA-256 + minisign signature,
+/// and stages the payload privately.
+pub async fn download_and_stage_update(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    encoded_pubkey: &str,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+) -> Result<StagedUpdate, UpdaterError> {
+    let keyring = UpdaterKeyring::from_verification_key(encoded_pubkey);
+    download_and_stage_update_with_keyring(
+        staging_dir,
+        target,
+        &keyring,
+        outcome,
+        entitlement,
+        is_downgrade,
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------
@@ -2098,19 +2367,18 @@ pub fn load_swap_journal(staging_dir: &Path) -> Result<Option<SwapJournal>, Upda
 
 fn write_swap_journal(staging_dir: &Path, journal: &SwapJournal) -> Result<(), UpdaterError> {
     let path = staging_dir.join(SWAP_JOURNAL_FILE);
-    let json = serde_json::to_string_pretty(journal)
-        .map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
+    let json =
+        serde_json::to_string_pretty(journal).map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
     write_private_atomic(&path, format!("{json}\n").as_bytes())
 }
 
 fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterError> {
     refuse_if_symlink(src)?;
-    std::fs::create_dir_all(dst).map_err(|e| {
-        UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display()))
-    })?;
-    for entry in std::fs::read_dir(src).map_err(|e| {
-        UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display()))
-    })? {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display())))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display())))?
+    {
         let entry = entry.map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
         let entry_path = entry.path();
         let meta = std::fs::symlink_metadata(&entry_path)
@@ -2138,14 +2406,12 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterE
 
 fn remove_path_if_exists(path: &Path) -> Result<(), UpdaterError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            }
-            .map_err(|e| UpdaterError::SwapIo(format!("failed to remove '{}': {e}", path.display())))
+        Ok(meta) => if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
         }
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to remove '{}': {e}", path.display()))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(UpdaterError::SwapIo(format!(
             "failed to stat '{}': {err}",
@@ -2842,9 +3108,9 @@ fn blake2b_512(input: &[u8]) -> [u8; 64] {
 
     fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
         let mut m = [0u64; 16];
-        for i in 0..16 {
+        for (i, word) in m.iter_mut().enumerate() {
             let o = i * 8;
-            m[i] = u64::from_le_bytes([
+            *word = u64::from_le_bytes([
                 block[o],
                 block[o + 1],
                 block[o + 2],
@@ -2944,7 +3210,7 @@ pub enum PreflightDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DualLayerError {
     Preflight(UpdaterError),
-    NotEligible(PreflightDecision),
+    NotEligible(Box<PreflightDecision>),
     PluginVerificationFailed(String),
 }
 
@@ -3243,7 +3509,7 @@ pub fn verify_dual_layer_update(
             payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
             Ok(target)
         }
-        other => Err(DualLayerError::NotEligible(other)),
+        other => Err(DualLayerError::NotEligible(Box::new(other))),
     }
 }
 
@@ -3293,6 +3559,28 @@ mod tests {
         assert!(assert_not_placeholder_pubkey(placeholder).is_err());
     }
 
+    /// The trust root is the owner's key, 134CAE792A6B5409, and nothing else:
+    /// the private half is what CI signs with, so any other key here makes
+    /// every genuine update fail verification. Bot-generated keys have been
+    /// merged over it before; this names the key so that cannot pass silently.
+    #[test]
+    fn the_trust_root_is_the_owners_release_key() {
+        const OWNER_KEY_ID: u64 = 0x134C_AE79_2A6B_5409;
+        let (key_id, _) = parse_minisign_pubkey(EMBEDDED_UPDATER_PUBKEY).unwrap();
+        // minisign prints a key id as the little-endian u64 of its 8 bytes.
+        assert_eq!(u64::from_le_bytes(key_id), OWNER_KEY_ID);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(EMBEDDED_UPDATER_PUBKEY)
+            .unwrap();
+        let text = String::from_utf8(decoded).unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("untrusted comment: minisign public key: 134CAE792A6B5409"),
+            "the comment line must name the same key as its body"
+        );
+        assert_eq!(compiled_updater_pubkey().unwrap(), EMBEDDED_UPDATER_PUBKEY);
+    }
+
     #[test]
     fn blake2b_512_matches_rfc_7693_abc_vector() {
         let digest = blake2b_512(b"abc");
@@ -3315,7 +3603,10 @@ mod tests {
 
         assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::OssStable);
         save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
-        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+        assert_eq!(
+            load_channel_from(&path).unwrap(),
+            ReleaseChannel::LabsStable
+        );
         assert_eq!(
             ReleaseChannel::parse("preview").unwrap(),
             ReleaseChannel::LabsStable
@@ -3330,7 +3621,10 @@ mod tests {
         );
 
         std::fs::write(&path, "{\"channel\":\"preview\"}\n").unwrap();
-        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+        assert_eq!(
+            load_channel_from(&path).unwrap(),
+            ReleaseChannel::LabsStable
+        );
 
         save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
         #[cfg(unix)]
@@ -3357,9 +3651,13 @@ mod tests {
         );
         let json = serde_json::to_string(&manifest).unwrap();
 
-        let ok =
-            validate_manifest_json(&json, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying)
-                .expect("valid signed labs manifest");
+        let ok = validate_manifest_json(
+            &json,
+            "0.2.0-labs.1",
+            ReleaseChannel::LabsStable,
+            &verifying,
+        )
+        .expect("valid signed labs manifest");
         assert!(ok.signature_verified);
         assert_eq!(ok.version, "0.2.0-labs.2");
 
@@ -3371,7 +3669,12 @@ mod tests {
         let mut tampered = manifest.clone();
         tampered.sha256 = "cd".repeat(32);
         assert!(matches!(
-            validate_manifest(&tampered, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying),
+            validate_manifest(
+                &tampered,
+                "0.2.0-labs.1",
+                ReleaseChannel::LabsStable,
+                &verifying
+            ),
             Err(UpdaterError::InvalidSignature(_))
         ));
 
@@ -3382,7 +3685,12 @@ mod tests {
             "http://example.com/waylode.dmg",
         );
         assert!(matches!(
-            validate_manifest(&http_manifest, "0.2.0", ReleaseChannel::OssStable, &verifying),
+            validate_manifest(
+                &http_manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                &verifying
+            ),
             Err(UpdaterError::InsecureUrl(_))
         ));
 
@@ -3465,10 +3773,12 @@ mod tests {
             Err(UpdaterError::ChannelLockedByPolicy { .. })
         ));
 
-        assert!(
-            save_channel_with_policy(&channel_path, ReleaseChannel::OssStable, &pinned_outcome)
-                .is_ok()
-        );
+        assert!(save_channel_with_policy(
+            &channel_path,
+            ReleaseChannel::OssStable,
+            &pinned_outcome
+        )
+        .is_ok());
 
         let (signing, verifying) = test_keypair();
         let github_manifest = signed_manifest(
@@ -3559,5 +3869,262 @@ mod tests {
             load_channel_with_policy(&channel_path, &PolicyLoadOutcome::Absent).unwrap(),
             ReleaseChannel::LabsStable
         );
+    }
+
+    fn test_minisign_keypair(seed: [u8; 32], key_id: [u8; 8]) -> (SigningKey, String) {
+        let signing = SigningKey::from_bytes(&seed);
+        let mut raw_pub = Vec::with_capacity(42);
+        raw_pub.extend_from_slice(b"Ed");
+        raw_pub.extend_from_slice(&key_id);
+        raw_pub.extend_from_slice(&signing.verifying_key().to_bytes());
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(&raw_pub);
+        let key_file = format!("untrusted comment: minisign public key: test\n{pub_b64}\n");
+        let encoded_pubkey = base64::engine::general_purpose::STANDARD.encode(key_file.as_bytes());
+        (signing, encoded_pubkey)
+    }
+
+    fn test_minisign_sign(
+        signing: &SigningKey,
+        key_id: [u8; 8],
+        content: &[u8],
+        file_name: &str,
+        version: &str,
+    ) -> String {
+        let sig = signing.sign(content);
+        let sig_bytes = sig.to_bytes();
+        let mut body = Vec::with_capacity(74);
+        body.extend_from_slice(b"Ed");
+        body.extend_from_slice(&key_id);
+        body.extend_from_slice(&sig_bytes);
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode(&body);
+
+        let trusted = format!("timestamp:1700000000\tfile:{file_name}\tversion:{version}");
+        let mut global_msg = Vec::with_capacity(sig_bytes.len() + trusted.len());
+        global_msg.extend_from_slice(&sig_bytes);
+        global_msg.extend_from_slice(trusted.as_bytes());
+        let global_sig = signing.sign(&global_msg);
+        let global_b64 = base64::engine::general_purpose::STANDARD.encode(global_sig.to_bytes());
+
+        let box_text = format!(
+            "untrusted comment: signature from test\n{body_b64}\ntrusted comment: {trusted}\n{global_b64}\n"
+        );
+        base64::engine::general_purpose::STANDARD.encode(box_text.as_bytes())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn test_signed_channel_manifest_json(
+        signing: &SigningKey,
+        key_id: [u8; 8],
+        version: &str,
+        channel: &str,
+        eligible_channels: &[&str],
+        base_url: &str,
+        halted: bool,
+        rollout_percent: u8,
+    ) -> String {
+        let notes = format!("Waylode {version} release notes");
+        let installer_name = format!("Waylode_{version}_amd64.AppImage");
+        let installer_bytes = format!("signed-installer-payload-{version}");
+        let installer_sha = sha256_hex(installer_bytes.as_bytes());
+        let installer_sig = test_minisign_sign(
+            signing,
+            key_id,
+            installer_bytes.as_bytes(),
+            &installer_name,
+            version,
+        );
+
+        let mut meta_platforms = BTreeMap::new();
+        meta_platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            SignedPlatformHash {
+                file: installer_name.clone(),
+                sha256: installer_sha,
+            },
+        );
+
+        let meta = SignedUpdateMeta {
+            schema: 1,
+            version: version.to_string(),
+            channels: eligible_channels.iter().map(|s| s.to_string()).collect(),
+            min_supported: None,
+            critical: false,
+            notes_sha256: sha256_hex(notes.as_bytes()),
+            platforms: meta_platforms,
+        };
+        let meta_text = serde_json::to_string_pretty(&meta).unwrap();
+        let meta_name = format!("Waylode_{version}_update-meta.json");
+        let meta_sig =
+            test_minisign_sign(signing, key_id, meta_text.as_bytes(), &meta_name, version);
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            PlatformTarget {
+                url: format!("{base_url}/releases/download/v{version}/{installer_name}"),
+                signature: installer_sig,
+            },
+        );
+
+        let manifest = ChannelManifest {
+            version: version.to_string(),
+            notes,
+            pub_date: "2026-12-19T00:00:00Z".to_string(),
+            platforms,
+            waylode: WaylodeManifestBlock {
+                schema: 1,
+                channel: channel.to_string(),
+                halted,
+                halt_reason: String::new(),
+                rollout: RolloutConfig {
+                    percent: rollout_percent,
+                },
+                notes_url: format!("{base_url}/releases/tag/v{version}"),
+                meta: base64::engine::general_purpose::STANDARD.encode(meta_text.as_bytes()),
+                meta_sig,
+            },
+        };
+        serde_json::to_string(&manifest).unwrap()
+    }
+
+    #[test]
+    fn keyring_rotation_accepts_active_and_next_keys_and_rejects_placeholder() {
+        let (active_sk, active_pub) = test_minisign_keypair([0x31; 32], *b"ACTVKEY1");
+        let (next_sk, next_pub) = test_minisign_keypair([0x32; 32], *b"NEXTKEY2");
+        let (rogue_sk, _rogue_pub) = test_minisign_keypair([0x33; 32], *b"ROGUEKEY");
+
+        let keyring = UpdaterKeyring::new(&active_pub, Some(next_pub.clone()))
+            .expect("valid active + next keyring");
+
+        let payload = b"waylode-signed-rotation-payload";
+        let active_sig = test_minisign_sign(
+            &active_sk,
+            *b"ACTVKEY1",
+            payload,
+            "Waylode_0.4.0.AppImage",
+            "0.4.0",
+        );
+        let next_sig = test_minisign_sign(
+            &next_sk,
+            *b"NEXTKEY2",
+            payload,
+            "Waylode_0.4.0.AppImage",
+            "0.4.0",
+        );
+        let rogue_sig = test_minisign_sign(
+            &rogue_sk,
+            *b"ROGUEKEY",
+            payload,
+            "Waylode_0.4.0.AppImage",
+            "0.4.0",
+        );
+
+        verify_minisign_signature_with_keyring(
+            &keyring,
+            &active_sig,
+            payload,
+            "Waylode_0.4.0.AppImage",
+            "0.4.0",
+        )
+        .expect("active key must verify");
+        verify_minisign_signature_with_keyring(
+            &keyring,
+            &next_sig,
+            payload,
+            "Waylode_0.4.0.AppImage",
+            "0.4.0",
+        )
+        .expect("next rotation key must verify");
+        assert!(matches!(
+            verify_minisign_signature_with_keyring(
+                &keyring,
+                &rogue_sig,
+                payload,
+                "Waylode_0.4.0.AppImage",
+                "0.4.0",
+            ),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+
+        // Synthetic WAYLODE1 key must be rejected in both active and next slots.
+        let placeholder = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK";
+        assert!(matches!(
+            UpdaterKeyring::new(placeholder, None),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+        assert!(matches!(
+            UpdaterKeyring::new(&active_pub, Some(placeholder.to_string())),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+    }
+
+    #[test]
+    fn compiled_updater_endpoints_and_keyring_are_valid_https() {
+        let keyring = compiled_updater_keyring().expect("compiled keyring must be valid");
+        assert_eq!(keyring.active, EMBEDDED_UPDATER_PUBKEY);
+        let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
+        assert_eq!(endpoints.len(), 4);
+        for url in &endpoints {
+            assert!(url.starts_with("https://"), "endpoint must be HTTPS: {url}");
+        }
+    }
+
+    #[test]
+    fn automatic_downgrade_is_refused_while_explicit_labs_to_oss_succeeds() {
+        let (sk, pub_b64) = test_minisign_keypair([0x44; 32], *b"DWNGRD01");
+        let keyring = UpdaterKeyring::new(&pub_b64, None).expect("valid keyring");
+        let manifest_json = test_signed_channel_manifest_json(
+            &sk,
+            *b"DWNGRD01",
+            "0.2.0",
+            "oss-stable",
+            &["oss-stable"],
+            "https://github.com/bharathvbcr/GitPulse",
+            false,
+            100,
+        );
+        let entitlement = LabsEntitlementState::NotEntitled {
+            reason: "oss".to_string(),
+        };
+
+        // Automatic check with UserConfirmed downgrade must still be refused.
+        assert!(matches!(
+            evaluate_channel_manifest_with_keyring(
+                &manifest_json,
+                "0.3.0-labs.1",
+                ReleaseChannel::LabsStable,
+                ReleaseChannel::OssStable,
+                "linux-x86_64-appimage",
+                &keyring,
+                "install-1",
+                ChannelCheckMode::Automatic,
+                &PolicyLoadOutcome::Absent,
+                &entitlement,
+                DowngradePolicy::AllowLabsToOss {
+                    reason: DowngradeReason::UserConfirmed,
+                },
+            ),
+            Err(UpdaterError::DowngradeRefused { .. })
+        ));
+
+        // Explicit manual Labs-to-OSS switch succeeds.
+        let decision = evaluate_channel_manifest_with_keyring(
+            &manifest_json,
+            "0.3.0-labs.1",
+            ReleaseChannel::LabsStable,
+            ReleaseChannel::OssStable,
+            "linux-x86_64-appimage",
+            &keyring,
+            "install-1",
+            ChannelCheckMode::Manual,
+            &PolicyLoadOutcome::Absent,
+            &entitlement,
+            DowngradePolicy::AllowLabsToOss {
+                reason: DowngradeReason::UserConfirmed,
+            },
+        )
+        .expect("explicit manual Labs-to-OSS downgrade must succeed");
+        assert!(decision.is_downgrade);
+        assert!(decision.offer_update);
     }
 }

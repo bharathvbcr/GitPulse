@@ -31,8 +31,15 @@ fn it_reads_the_documented_key() {
 
 #[test]
 fn an_unreadable_block_or_file_is_off_and_costs_no_other_setting() {
-    for text in [
+    // A key a newer build added is not unreadable: it is kept beside the switch
+    // (TurnCheckpointSettings::extra), and the switch still reads as written.
+    let newer = dir_with(Some(
         r#"{"version":1,"turn_checkpoints":{"enabled":true,"surprise":1}}"#,
+    ));
+    let kept = turn_checkpoint_settings_in(newer.path());
+    assert!(kept.enabled);
+    assert_eq!(kept.extra.get("surprise"), Some(&serde_json::json!(1)));
+    for text in [
         r#"{"version":1,"turn_checkpoints":{"enabled":"yes"}}"#,
         r#"{"version":1,"turn_checkpoints":7}"#,
     ] {

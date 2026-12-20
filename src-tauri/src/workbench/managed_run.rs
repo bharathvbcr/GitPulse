@@ -2176,8 +2176,10 @@ rl.on("line", (line) => {
 
         let dir = tempfile::tempdir().unwrap();
         let (state, _root) = prepared_attempt(dir.path(), "claude");
-        let mut policy = IsolationPolicy::default();
-        policy.posture = IsolationPosture::Contained;
+        let mut policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..IsolationPolicy::default()
+        };
         policy.egress.mode = EgressMode::DenyAll;
 
         let mut saw_isolation = None;
@@ -2288,8 +2290,10 @@ rl.on("line", (line) => {
         for (label, receipt, expected_code) in cases {
             let dir = tempfile::tempdir().unwrap();
             let (state, _root) = prepared_attempt(dir.path(), "claude");
-            let mut policy = IsolationPolicy::default();
-            policy.posture = IsolationPosture::Contained;
+            let mut policy = IsolationPolicy {
+                posture: IsolationPosture::Contained,
+                ..IsolationPolicy::default()
+            };
             policy.egress.mode = EgressMode::DenyAll;
 
             let mut stopped = false;

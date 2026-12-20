@@ -448,13 +448,7 @@ pub(crate) fn deliver_agent_or_mailbox_fallback(
             };
             mb_res
                 .and_then(|mb| {
-                    mb.deposit_peer_or_overflow(
-                        sid,
-                        msg_id,
-                        body,
-                        provenance,
-                        SystemTime::now(),
-                    )
+                    mb.deposit_peer_or_overflow(sid, msg_id, body, provenance, SystemTime::now())
                 })
                 .is_ok()
         }
@@ -462,16 +456,9 @@ pub(crate) fn deliver_agent_or_mailbox_fallback(
     };
 
     let desktop_attempted = cfg!(unix);
-    if let Some(Ok(reply)) = reach_desktop_agent_deliver(
-        repo_root,
-        peer_id,
-        msg_id,
-        None,
-        None,
-        None,
-        None,
-        None,
-    ) {
+    if let Some(Ok(reply)) =
+        reach_desktop_agent_deliver(repo_root, peer_id, msg_id, None, None, None, None, None)
+    {
         let outcome = reply["delivery_outcome"]
             .as_str()
             .unwrap_or("queued_for_hook_boundary")
