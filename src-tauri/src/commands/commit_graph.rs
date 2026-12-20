@@ -1512,6 +1512,8 @@ mod pushdown_tests {
                 ],
             );
         }
+        // `commit_graph_page_full` admits only a repository a person approved.
+        crate::test_support::trust_repo(dir.path());
 
         let repo_path = dir
             .path()

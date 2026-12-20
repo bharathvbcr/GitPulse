@@ -1623,7 +1623,7 @@
 {#if createTagRequest}
   <div
     use:portal={"body"}
-    class="fixed inset-0 flex items-center justify-center bg-black/50 p-4"
+    class="gp-scrim flex items-center justify-center bg-black/50 p-4"
     style="z-index: {LAYERS.MODAL};"
     role="dialog"
     aria-modal="true"

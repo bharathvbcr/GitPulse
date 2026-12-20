@@ -5357,8 +5357,17 @@ impl GitWriter {
         })
     }
 
+    /// Git's argv for opening the configured external merge tool on one file.
+    /// The command judges this line and [`Self::launch_mergetool`] spawns it, so
+    /// the judged line is the run line.
+    pub fn launch_mergetool_argv(file_path: &str) -> Vec<String> {
+        ["git", "mergetool", "--no-prompt", "--", file_path]
+            .map(String::from)
+            .to_vec()
+    }
+
     /// Validates `repo_path` and `file_path`, verifies `merge.tool` is configured,
-    /// and spawns `git mergetool --no-prompt -- <file_path>` detached without blocking.
+    /// and spawns [`Self::launch_mergetool_argv`] detached without blocking.
     pub fn launch_mergetool(repo_path: &str, file_path: &str) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if file_path.trim().is_empty() {
@@ -5372,10 +5381,8 @@ impl GitWriter {
                     .into(),
             );
         };
-        crate::engine::git_cli::git_spawn_detached(
-            &repo,
-            &["mergetool", "--no-prompt", "--", file_path],
-        )?;
+        let argv = Self::launch_mergetool_argv(file_path);
+        crate::engine::git_cli::git_spawn_detached(&repo, &Self::argv_refs(&argv)[1..])?;
         Ok(tool)
     }
 
