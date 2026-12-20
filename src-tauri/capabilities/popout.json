@@ -392,6 +392,8 @@
     "allow-cmd-create-file",
     "allow-cmd-spend-summary",
     "allow-cmd-spend-breakers-save",
+    "allow-cmd-plugin-bundle-apply",
+    "allow-cmd-plugin-bundle-plan",
     "allow-cmd-policy-dry-run",
     "allow-cmd-create-capability-grant",
     "allow-cmd-revoke-capability-grant",

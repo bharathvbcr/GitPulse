@@ -25,7 +25,7 @@ use crate::workbench::agy_plugin::{
     SKILL_SUBFILES,
 };
 use crate::workbench::conversation::config_dirs_in;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::ffi::{OsStr, OsString};
 use std::path::{Path, PathBuf};
 
@@ -69,7 +69,7 @@ pub const CLAUDE_MARKETPLACE_DIR_NAME: &str = "waylode-marketplace";
 pub const CLAUDE_PLUGIN_ID: &str = "waylode@waylode";
 
 /// Supported target agents for `waylode-hook plugin`.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginTarget {
     Claude,
@@ -140,7 +140,7 @@ impl PluginTarget {
 }
 
 /// Operation requested on `waylode-hook plugin`.
-#[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum PluginOperation {
     Install,
@@ -240,10 +240,11 @@ pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -
                         binary: bin.to_string(),
                         expected,
                         found: candidate.clone(),
-                        remediation: vec![
-                            format!("rm {}", shell_quote(&candidate.to_string_lossy())),
-                            format!("export PATH=\"{}:$PATH\"", local_bin.display()),
-                        ],
+                        remediation: shadowed_path_remediation_for(
+                            local_bin,
+                            &candidate,
+                            cfg!(windows),
+                        ),
                     };
                 }
             }
@@ -253,7 +254,25 @@ pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -
     PathProbeStatus::Ok
 }
 
+fn ps_quote(text: &str) -> String {
+    format!("'{}'", text.replace('\'', "''"))
+}
+
 fn missing_path_remediation(local_bin: &Path) -> Vec<String> {
+    missing_path_remediation_for(local_bin, cfg!(windows))
+}
+
+fn missing_path_remediation_for(local_bin: &Path, windows: bool) -> Vec<String> {
+    if windows {
+        let local_bin_str = local_bin.to_string_lossy();
+        let quoted = ps_quote(&local_bin_str);
+        return vec![
+            format!("$env:PATH = \"{local_bin_str};$env:PATH\""),
+            format!(
+                "[Environment]::SetEnvironmentVariable('PATH', {quoted} + ';' + [Environment]::GetEnvironmentVariable('PATH', 'User'), 'User')"
+            ),
+        ];
+    }
     vec![
         format!("export PATH=\"{}:$PATH\"", local_bin.display()),
         format!(
@@ -263,8 +282,26 @@ fn missing_path_remediation(local_bin: &Path) -> Vec<String> {
     ]
 }
 
-/// CLI options for `waylode-hook plugin`.
-#[derive(Clone, Debug)]
+fn shadowed_path_remediation_for(local_bin: &Path, candidate: &Path, windows: bool) -> Vec<String> {
+    if windows {
+        let local_bin_str = local_bin.to_string_lossy();
+        return vec![
+            format!(
+                "Remove-Item -LiteralPath {}",
+                ps_quote(&candidate.to_string_lossy())
+            ),
+            format!("$env:PATH = \"{local_bin_str};$env:PATH\""),
+        ];
+    }
+    vec![
+        format!("rm {}", shell_quote(&candidate.to_string_lossy())),
+        format!("export PATH=\"{}:$PATH\"", local_bin.display()),
+    ]
+}
+
+/// CLI and IPC options for `waylode-hook plugin` and desktop plugin commands.
+#[derive(Deserialize, Clone, Debug, PartialEq, Eq)]
+#[serde(default, deny_unknown_fields)]
 pub struct PluginOptions {
     pub operation: PluginOperation,
     pub agents: Vec<PluginTarget>,
@@ -272,6 +309,16 @@ pub struct PluginOptions {
     pub all_claude_profiles: bool,
     pub dry_run: bool,
     pub json: bool,
+}
+
+/// Normalizes optional caller options for read-only preview (`cmd_plugin_bundle_plan`).
+///
+/// Always forces `dry_run = true` so preview calls can inspect `status`,
+/// `install`, or `uninstall` plans without ever mutating disk state.
+pub fn read_only_plan_options(options: Option<PluginOptions>) -> PluginOptions {
+    let mut opts = options.unwrap_or_default();
+    opts.dry_run = true;
+    opts
 }
 
 impl Default for PluginOptions {
@@ -2562,5 +2609,156 @@ mod tests {
         let foreign_out = execute(&foreign_env, &uninstall_opts);
         assert!(!foreign_out.all_ok());
         assert!(foreign_out.plan.has_blocked());
+    }
+
+    #[test]
+    fn plugin_options_deserialization_uses_strict_defaults_and_rejects_invalid_values() {
+        let defaults: PluginOptions = serde_json::from_str("{}").unwrap();
+        assert_eq!(defaults, PluginOptions::default());
+        assert_eq!(defaults.operation, PluginOperation::Status);
+        assert_eq!(defaults.agents, PluginTarget::ALL.to_vec());
+        assert!(!defaults.dry_run);
+
+        let install: PluginOptions = serde_json::from_str(
+            r#"{"operation":"install","agents":["claude","cursor"],"all_claude_profiles":true}"#,
+        )
+        .unwrap();
+        assert_eq!(install.operation, PluginOperation::Install);
+        assert_eq!(
+            install.agents,
+            vec![PluginTarget::Claude, PluginTarget::Cursor]
+        );
+        assert!(install.all_claude_profiles);
+
+        // Unknown agent name is rejected
+        assert!(serde_json::from_str::<PluginOptions>(r#"{"agents":["unknown_agent"]}"#).is_err());
+        // Unknown operation is rejected
+        assert!(serde_json::from_str::<PluginOptions>(r#"{"operation":"nuke"}"#).is_err());
+        // Unknown field is rejected
+        assert!(serde_json::from_str::<PluginOptions>(r#"{"unexpected":true}"#).is_err());
+    }
+
+    #[test]
+    fn read_only_plan_options_enforces_dry_run_and_never_mutates_disk() {
+        let default_plan = read_only_plan_options(None);
+        assert_eq!(default_plan.operation, PluginOperation::Status);
+        assert!(default_plan.dry_run);
+
+        let install_preview = read_only_plan_options(Some(PluginOptions {
+            operation: PluginOperation::Install,
+            agents: vec![PluginTarget::Cursor],
+            dry_run: false,
+            ..Default::default()
+        }));
+        assert_eq!(install_preview.operation, PluginOperation::Install);
+        assert!(install_preview.dry_run);
+
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let (mcp, hook) = make_fake_bins(tmp.path());
+        let runner = MockRunner::new(|_prog, _args, _envs| {
+            panic!("read-only plan must not invoke mutating CLIs")
+        });
+        let find = |_name: &str| None;
+        let env = env_with_path(
+            home.clone(),
+            mcp,
+            hook,
+            Some(local_bin.as_os_str().to_os_string()),
+            &find,
+            &runner,
+        );
+
+        let outcome = execute(&env, &install_preview);
+        assert!(outcome.results.is_empty());
+        assert!(!home.join(".cursor/plugins/local/waylode").exists());
+    }
+
+    #[test]
+    fn missing_path_and_unowned_plugin_dir_fail_closed_as_blocked() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path().join("home");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        let (mcp, hook) = make_fake_bins(tmp.path());
+        let runner =
+            MockRunner::new(|_prog, _args, _envs| panic!("blocked plan must not invoke host CLIs"));
+        let find = |_name: &str| None;
+
+        // Missing PATH blocks install and emits remediation commands
+        let missing_path_env = env_with_path(
+            home.clone(),
+            mcp.clone(),
+            hook.clone(),
+            Some(OsString::from("/usr/bin")),
+            &find,
+            &runner,
+        );
+        let install_cursor = PluginOptions {
+            operation: PluginOperation::Install,
+            agents: vec![PluginTarget::Cursor],
+            ..Default::default()
+        };
+        let blocked_path = execute(&missing_path_env, &install_cursor);
+        assert!(blocked_path.plan.has_blocked());
+        assert!(!blocked_path.all_ok());
+        assert!(blocked_path
+            .plan
+            .steps
+            .iter()
+            .any(|s| s.state == ConnectActionState::Blocked && !s.commands.is_empty()));
+        assert!(!home.join(".cursor/plugins/local/waylode").exists());
+
+        // Unowned target directory (no .waylode-managed marker) blocks install and is never overwritten
+        let unowned_dir = home.join(".cursor/plugins/local/waylode");
+        std::fs::create_dir_all(&unowned_dir).unwrap();
+        std::fs::write(unowned_dir.join("user-file.txt"), b"keep me").unwrap();
+
+        let ok_path_env = env_with_path(
+            home.clone(),
+            mcp,
+            hook,
+            Some(local_bin.as_os_str().to_os_string()),
+            &find,
+            &runner,
+        );
+        let blocked_unowned = execute(&ok_path_env, &install_cursor);
+        let cursor_step = blocked_unowned
+            .plan
+            .steps
+            .iter()
+            .find(|s| s.id == "plugin:cursor")
+            .unwrap();
+        assert_eq!(cursor_step.state, ConnectActionState::Blocked);
+        assert_eq!(
+            std::fs::read_to_string(unowned_dir.join("user-file.txt")).unwrap(),
+            "keep me"
+        );
+    }
+
+    #[test]
+    fn path_remediation_emits_windows_powershell_lines_when_windows_is_true() {
+        let local_bin = Path::new(r"C:\Users\me\.local\bin");
+        let candidate = Path::new(r"C:\Users\me\.cargo\bin\waylode-mcp.exe");
+
+        let win_missing = missing_path_remediation_for(local_bin, true);
+        assert!(win_missing.iter().any(|l| l.contains("$env:PATH")));
+        assert!(win_missing
+            .iter()
+            .any(|l| l.contains("SetEnvironmentVariable")));
+        assert!(!win_missing.iter().any(|l| l.contains("export PATH=")));
+        assert!(!win_missing.iter().any(|l| l.contains("~/.zshrc")));
+
+        let win_shadowed = shadowed_path_remediation_for(local_bin, candidate, true);
+        assert!(win_shadowed
+            .iter()
+            .any(|l| l.contains("Remove-Item -LiteralPath")));
+        assert!(win_shadowed.iter().any(|l| l.contains("$env:PATH")));
+        assert!(!win_shadowed.iter().any(|l| l.starts_with("rm ")));
+
+        let posix_missing = missing_path_remediation_for(Path::new("/home/me/.local/bin"), false);
+        assert!(posix_missing.iter().any(|l| l.contains("export PATH=")));
     }
 }

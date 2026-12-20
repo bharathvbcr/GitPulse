@@ -79,6 +79,52 @@ export interface ConnectOutcome {
   plan: ConnectPlan;
 }
 
+export type PluginTarget = "claude" | "codex" | "cursor" | "antigravity";
+export type PluginOperation = "install" | "status" | "uninstall";
+
+export type PluginPathProbeStatus =
+  | { status: "ok" }
+  | { status: "missing_from_path"; local_bin: string; remediation: string[] }
+  | { status: "shadowed"; binary: string; expected: string; found: string; remediation: string[] };
+
+export interface PluginOptions {
+  operation?: PluginOperation;
+  agents?: PluginTarget[];
+  claude_config_dirs?: string[];
+  all_claude_profiles?: boolean;
+  dry_run?: boolean;
+  json?: boolean;
+}
+
+export interface PluginStep {
+  id: string;
+  agent: string | null;
+  title: string;
+  target: string;
+  state: ConnectActionState;
+  detail: string;
+  commands: string[];
+}
+
+export interface PluginPlan {
+  operation: PluginOperation;
+  dry_run: boolean;
+  path_status: PluginPathProbeStatus;
+  claude_profiles: string[];
+  steps: PluginStep[];
+}
+
+export interface PluginStepResult {
+  id: string;
+  ok: boolean;
+  message: string;
+}
+
+export interface PluginOutcome {
+  plan: PluginPlan;
+  results: PluginStepResult[];
+}
+
 export function getAgentConnectPlan(options?: ConnectOptions): Promise<ConnectPlan> {
   return options
     ? invoke<ConnectPlan>("cmd_agent_connect_plan", { options })
@@ -91,9 +137,33 @@ export function applyAgentConnect(options?: ConnectOptions): Promise<ConnectOutc
     : invoke<ConnectOutcome>("cmd_agent_connect_apply");
 }
 
+/** Previews offline plugin bundle status, installation, or uninstallation without mutating disk. */
+export function getPluginBundlePlan(options?: PluginOptions): Promise<PluginPlan> {
+  return options
+    ? invoke<PluginPlan>("cmd_plugin_bundle_plan", { options })
+    : invoke<PluginPlan>("cmd_plugin_bundle_plan");
+}
+
+/** Applies an offline plugin bundle operation (install or uninstall) after user confirmation. */
+export function applyPluginBundle(options?: PluginOptions): Promise<PluginOutcome> {
+  return options
+    ? invoke<PluginOutcome>("cmd_plugin_bundle_apply", { options })
+    : invoke<PluginOutcome>("cmd_plugin_bundle_apply");
+}
+
 /** Applying is only offered when something would change. */
 export function canConnect(plan: ConnectPlan): boolean {
   return plan.available && plan.actions.some((a) => a.state === "todo");
+}
+
+/** Plugin apply is only offered when at least one step is pending. */
+export function canApplyPluginBundle(plan: PluginPlan): boolean {
+  return plan.steps.some((step) => step.state === "todo");
+}
+
+/** Whether at least one managed plugin bundle is currently installed. */
+export function hasInstalledPlugins(plan: PluginPlan): boolean {
+  return plan.steps.some((step) => step.id.startsWith("plugin:") && step.state === "done");
 }
 
 /** The one-line state under the card title. */
@@ -104,6 +174,22 @@ export function connectSummary(plan: ConnectPlan): string {
   const blocked = plan.actions.filter((a) => a.state === "blocked").length;
   if (blocked > 0) return "Nothing to change; some items were left alone (see below).";
   return "Connected. Nothing to change.";
+}
+
+/** The one-line summary for the offline plugin bundle section. */
+export function pluginBundleSummary(plan: PluginPlan): string {
+  const todo = plan.steps.filter((s) => s.state === "todo").length;
+  const blocked = plan.steps.filter((s) => s.state === "blocked").length;
+  if (todo > 0 && blocked > 0) {
+    return `${todo} plugin step${todo === 1 ? "" : "s"} ready; ${blocked} blocked (see below).`;
+  }
+  if (todo > 0) {
+    return `${todo} offline plugin step${todo === 1 ? "" : "s"} ready. Nothing is written until you confirm.`;
+  }
+  if (blocked > 0) {
+    return `${blocked} plugin step${blocked === 1 ? "" : "s"} blocked; see remediation below.`;
+  }
+  return "Offline plugin bundles installed. Nothing to change.";
 }
 
 /** The confirmation text: every action with its path or command. */
@@ -119,6 +205,20 @@ export function connectConfirmText(plan: ConnectPlan): string {
   return lines.join("\n");
 }
 
+/** The confirmation text for installing or uninstalling offline plugin bundles. */
+export function pluginBundleConfirmText(plan: PluginPlan): string {
+  const verb = plan.operation === "uninstall" ? "remove" : "install";
+  const lines = [`Waylode will ${verb} these offline plugin steps:`, ""];
+  for (const step of plan.steps.filter((s) => s.state === "todo")) {
+    lines.push(`- ${step.title}`, `  ${step.target}`);
+  }
+  lines.push(
+    "",
+    "Uses the bundled offline manifests without network access. Unowned directories and shell profiles are never modified.",
+  );
+  return lines.join("\n");
+}
+
 /**
  * Claude Code's plugin commands for Waylode's marketplace
  * (`.claude-plugin/marketplace.json` at the public repository's root, plugin
@@ -130,6 +230,10 @@ export const CLAUDE_PLUGIN_INSTALL = "claude plugin install waylode@waylode";
 
 function sh(text: string): string {
   return `'${text.replace(/'/g, `'\\''`)}'`;
+}
+
+function ps(text: string): string {
+  return `'${text.replace(/'/g, "''")}'`;
 }
 
 /**
@@ -158,10 +262,26 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
     "",
     "Steps. Run each one, never overwrite an existing file or link, and stop and tell me if something already exists with different contents:",
     "1. Make the binaries reachable by name. Only if the destination does not already exist:",
-    "   mkdir -p ~/.local/bin",
-    `   ln -s ${sh(plan.mcp_path)} ~/.local/bin/waylode-mcp`,
   );
-  if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
+  if (windows) {
+    lines.push(
+      '   New-Item -ItemType Directory -Force -Path "$env:USERPROFILE\\.local\\bin" | Out-Null',
+      `   New-Item -ItemType HardLink -Path "$env:USERPROFILE\\.local\\bin\\waylode-mcp.exe" -Target ${ps(plan.mcp_path)}`,
+      `   # If on a different volume, fall back to: Copy-Item -LiteralPath ${ps(plan.mcp_path)} -Destination "$env:USERPROFILE\\.local\\bin\\waylode-mcp.exe"`,
+    );
+    if (plan.hook_path) {
+      lines.push(
+        `   New-Item -ItemType HardLink -Path "$env:USERPROFILE\\.local\\bin\\waylode-hook.exe" -Target ${ps(plan.hook_path)}`,
+        `   # If on a different volume, fall back to: Copy-Item -LiteralPath ${ps(plan.hook_path)} -Destination "$env:USERPROFILE\\.local\\bin\\waylode-hook.exe"`,
+      );
+    }
+  } else {
+    lines.push(
+      "   mkdir -p ~/.local/bin",
+      `   ln -s ${sh(plan.mcp_path)} ~/.local/bin/waylode-mcp`,
+    );
+    if (plan.hook_path) lines.push(`   ln -s ${sh(plan.hook_path)} ~/.local/bin/waylode-hook`);
+  }
   lines.push(
     "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:",
     "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.",
@@ -177,14 +297,29 @@ export function buildSetupPrompt(plan: ConnectPlan, windows = false): string {
     lines.push(`   ${command.label}: ${command.verify}`);
   }
   lines.push("   The server is named waylode. Tell me which agents you registered it with, and which you skipped and why.");
-  lines.push(
-    "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.",
-    "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
-  );
+  if (windows) {
+    lines.push(
+      "4. Check that %USERPROFILE%\\.local\\bin is on my PATH ($env:PATH -split ';'). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which PowerShell or user environment command would add it; do not edit my profile yourself.",
+      "5. Check for older copies: if %USERPROFILE%\\.cargo\\bin\\waylode-mcp.exe or %USERPROFILE%\\.cargo\\bin\\waylode-hook.exe (or legacy gitpulse-mcp.exe / gitpulse-hook.exe) exists, it is from an earlier source install and may come before %USERPROFILE%\\.local\\bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
+    );
+  } else {
+    lines.push(
+      "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). The registration above uses the full path, so the MCP server works either way, but Waylode's Claude Code and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.",
+      "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).",
+    );
+  }
+
+  const offlinePluginCmd = plan.hook_path
+    ? windows
+      ? `& ${ps(plan.hook_path)} plugin install`
+      : `${sh(plan.hook_path)} plugin install`
+    : "waylode-hook plugin install";
 
   lines.push(
     "",
-    "Optional, only if I say yes: Waylode's Claude Code plugin adds its hooks (collision guard, command gate) and skills, and provides the waylode server itself. Install it with Claude Code's own plugin commands:",
+    "Optional, only if I say yes: install Waylode's bundled offline plugin bundles (hooks, skills, and MCP config for Claude Code, Codex, Cursor, and Antigravity) without network access:",
+    `   ${offlinePluginCmd}`,
+    "   If you prefer Claude Code's online GitHub marketplace fallback instead, run:",
     `   ${CLAUDE_PLUGIN_MARKETPLACE_ADD}`,
     `   ${CLAUDE_PLUGIN_INSTALL}`,
     "   If you registered waylode with Claude Code in step 2, remove that registration afterwards (`claude mcp remove waylode -s user`) so there is one server, not two.",
