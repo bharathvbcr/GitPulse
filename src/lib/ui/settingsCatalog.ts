@@ -520,6 +520,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     keywords: "branches remotes tags namespaces all named checkpoints prefetch",
   },
   {
+    id: "ref-cap",
+    section: "graph",
+    label: "Branch & remote cap",
+    keywords: "bounded ref scope limit 32 64 unlimited branches worktrees lanes",
+  },
+  {
+    id: "linear-run-collapse",
+    section: "graph",
+    label: "Collapse linear runs",
+    keywords: "virtualized linear run collapse large history performance 100k",
+  },
+  {
     id: "graph-avatars",
     section: "graph",
     label: "Author avatars",
