@@ -6551,7 +6551,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map(|_| ())
                     .map_err(CommandError::plain)
             };
-            let selection = crate::engine::cow_clone::CacheSelection::default();
+            let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
             let (worktree_path, devmap, sparse_cone, cache_error, low_disk, hook_error) =
                 if let Some(ref sparse) = a.sparse_paths.filter(|p| !p.is_empty()) {
                     let created = match layout {
@@ -6622,12 +6622,19 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             let mut command_exit_code = None;
             let mut command_error = None;
             if let Some(argv) = command_argv.as_deref() {
+                let cache_env_pairs = crate::terminal::resolve_shared_build_cache_env(
+                    std::path::Path::new(&worktree_path),
+                );
+                let cache_env_refs: Vec<(&str, &str)> = cache_env_pairs
+                    .iter()
+                    .map(|(k, v)| (*k, v.as_str()))
+                    .collect();
                 match crate::engine::process::capture_command(
                     argv[0],
                     &argv[1..],
                     Some(std::path::Path::new(&worktree_path)),
                     std::time::Duration::from_secs(60),
-                    &[],
+                    &cache_env_refs,
                 ) {
                     Ok(output) => {
                         let mut combined = output.stdout_text();
@@ -6750,7 +6757,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     &a.repo_path,
                 ))
                 .map_err(CommandError::into_message)?;
-                let selection = crate::engine::cow_clone::CacheSelection::default();
+                let selection = crate::engine::cow_clone::CacheSelection::for_new_worktree();
                 let created = crate::engine::worktree::add_worktree_with_devmap(
                     &a.repo_path,
                     target_str,
