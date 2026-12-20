@@ -3173,7 +3173,8 @@ fn collision_risk_output() -> Value {
 /// argument. It is immutable and compiled in, so there is nothing to invalidate.
 pub fn tools() -> Vec<Value> {
     let hide_devmap = suppress_devmap_tools();
-    let base: Vec<Value> = catalog()
+    #[allow(unused_mut)]
+    let mut base: Vec<Value> = catalog()
         .iter()
         .filter(|entry| {
             !hide_devmap
@@ -3183,6 +3184,10 @@ pub fn tools() -> Vec<Value> {
         })
         .cloned()
         .collect();
+    #[cfg(feature = "research-watchdog")]
+    if crate::engine::research_watchdog::is_runtime_flag_enabled() {
+        base.push(watchdog_status_tool_definition());
+    }
     if !expose_legacy_aliases() {
         return base;
     }
@@ -3207,6 +3212,53 @@ pub fn tools() -> Vec<Value> {
 fn catalog() -> &'static [Value] {
     static CATALOG: std::sync::OnceLock<Vec<Value>> = std::sync::OnceLock::new();
     CATALOG.get_or_init(build_tools)
+}
+
+/// Read-only Study 008 watchdog status tool definition, advertised only when
+/// built with `--features research-watchdog` AND `WAYLODE_RESEARCH_WATCHDOG=1`.
+#[cfg(feature = "research-watchdog")]
+fn watchdog_status_tool_definition() -> Value {
+    tool(
+        "waylode_watchdog_status",
+        "Read-only deterministic watchdog status",
+        "Strictly read-only Study 008 deterministic watchdog status sweep over claims.json, peers.json, and canonical v2 watchdog.json (zero working-tree or Git-ref mutations). Active only when built with --features research-watchdog and WAYLODE_RESEARCH_WATCHDOG=1.",
+        RepoArgs::properties(),
+        &RepoArgs::required(),
+        json!({
+            "type": "object",
+            "properties": {
+                "ok": { "type": "boolean" },
+                "repo_path": { "type": "string" },
+                "collision_push_enabled": { "type": "boolean" },
+                "report": { "type": "object" }
+            },
+            "required": ["ok", "repo_path", "collision_push_enabled", "report"]
+        }),
+    )
+}
+
+/// Best-effort debounced proactive collision push triggered on claim mutations
+/// when built with `--features research-watchdog` and `WAYLODE_RESEARCH_WATCHDOG=1`
+/// (and `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH != 1`).
+#[cfg(feature = "research-watchdog")]
+pub(crate) fn maybe_trigger_claim_collision_push(repo_path: &str) {
+    use crate::engine::research_watchdog::{
+        is_collision_push_enabled, CollisionPushCoordinator, PushCoordinatorConfig, PushTrigger,
+    };
+
+    if !is_collision_push_enabled() {
+        return;
+    }
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+    let coord = CollisionPushCoordinator::new(repo_path, PushCoordinatorConfig::default());
+    if let Err(err) = coord.poll_once(PushTrigger::ClaimMutation, now_ms) {
+        log::debug!(
+            target: "mcp",
+            "opt-in claim-mutation collision push skipped for {repo_path}: {err}"
+        );
+    }
 }
 
 fn build_tools() -> Vec<Value> {
@@ -7012,6 +7064,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.claimed_symbols.as_deref().unwrap_or(&[]),
                 )
                 .map_err(CommandError::into_message)?;
+            #[cfg(feature = "research-watchdog")]
+            maybe_trigger_claim_collision_push(&a.repo_path);
             Ok(json!({
                 "ok": true,
                 "claim": claim,
@@ -7669,6 +7723,8 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     a.claimed_symbols.as_deref().unwrap_or(&[]),
                 )
                 .map_err(CommandError::into_message)?;
+            #[cfg(feature = "research-watchdog")]
+            maybe_trigger_claim_collision_push(&a.repo_path);
 
             let kickoff = handoff_tools::kickoff_body(&handoff_tools::KickoffParts {
                 repo_path: &a.repo_path,
@@ -7782,6 +7838,27 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 "truncated": report.truncated,
                 // Depends on zc/fix-engine 9b404787 (RadarReport::scan_errors).
                 "scan_errors": report.scan_errors
+            }))
+        }
+        #[cfg(feature = "research-watchdog")]
+        "waylode_watchdog_status" => {
+            let a: RepoArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
+            let report = crate::engine::agent_bus::watchdog::read_status(
+                &a.repo_path,
+                now_ms,
+                &crate::engine::research_watchdog::WatchdogConfig::default(),
+            )
+            .map_err(|e| e.to_string())?;
+            Ok(json!({
+                "ok": true,
+                "repo_path": a.repo_path,
+                "collision_push_enabled": crate::engine::research_watchdog::is_collision_push_enabled(),
+                "report": report,
             }))
         }
         "waylode_campaign_audit" => {
