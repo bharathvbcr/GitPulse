@@ -14,10 +14,10 @@ use std::path::Path;
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub use crate::graph::assemble::{
-    assemble_commit_graph, assemble_commit_graph_with_coarsening, assemble_commit_graph_with_hints,
-    assemble_commit_graph_with_options, decode_commit_graph_payload, encode_commit_graph_payload,
-    resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
-    MAINLINE_NAME_FALLBACKS,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, encode_commit_graph_payload, resolve_mainline_hint,
+    CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
 };
 
 /// A failed `git rev-parse HEAD` on a branch with no commits yet (a brand-new
@@ -94,6 +94,10 @@ pub async fn cmd_get_commit_graph(
     known_token: Option<String>,
     coarsen_mode: Option<CoarsenMode>,
     expanded_span_ids: Option<Vec<String>>,
+    max_refs: Option<usize>,
+    pinned_refs: Option<Vec<String>>,
+    collapse_linear_runs: Option<bool>,
+    expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
 ) -> Result<tauri::ipc::Response, IpcError> {
     // Registered before the body is queued, so a cancel that arrives while
@@ -104,7 +108,7 @@ pub async fn cmd_get_commit_graph(
         // In force on the pool thread; `commit_graph_page` carries it into the
         // walk, whether the walk runs beside the probes or after them.
         let _cancellable = read.enter();
-        let payload = commit_graph_page(
+        let payload = commit_graph_page_full(
             repo_path,
             max_commits,
             query,
@@ -114,6 +118,10 @@ pub async fn cmd_get_commit_graph(
             known_token,
             coarsen_mode,
             expanded_span_ids,
+            max_refs,
+            pinned_refs,
+            collapse_linear_runs,
+            expanded_runs,
             viewport_rows,
         )?;
         Ok(encode_commit_graph_payload(&payload))
@@ -183,6 +191,7 @@ fn hash_of(parts: impl std::hash::Hash) -> u64 {
 /// The hash of the arguments a page is asked for, including coarsening mode
 /// and canonicalized expanded span IDs so toggling coarsening or expanding a
 /// span invalidates `graph_token`.
+#[cfg(test)]
 pub(super) fn view_key(
     repo_path: &str,
     max_commits: usize,
@@ -190,6 +199,32 @@ pub(super) fn view_key(
     ref_scope: RefScope,
     coarsen_mode: CoarsenMode,
     expanded_span_ids: &[String],
+) -> u64 {
+    view_key_with_options(
+        repo_path,
+        max_commits,
+        query,
+        ref_scope,
+        coarsen_mode,
+        expanded_span_ids,
+        &crate::graph::RefScopeBounds::auto(),
+        &crate::graph::LinearRunCollapseOptions::auto(),
+    )
+}
+
+/// The hash of the full page request arguments, including coarsening mode,
+/// expanded spans, bounded ref-scope settings, and linear-run collapse/expansion
+/// options so `graph_token` caching stays exact across all toggles.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn view_key_with_options(
+    repo_path: &str,
+    max_commits: usize,
+    query: Option<&str>,
+    ref_scope: RefScope,
+    coarsen_mode: CoarsenMode,
+    expanded_span_ids: &[String],
+    bounds: &crate::graph::RefScopeBounds,
+    collapse: &crate::graph::LinearRunCollapseOptions,
 ) -> u64 {
     let mut canonical_spans: Vec<&str> = expanded_span_ids.iter().map(String::as_str).collect();
     canonical_spans.sort_unstable();
@@ -201,6 +236,10 @@ pub(super) fn view_key(
         ref_scope == RefScope::All,
         coarsen_mode,
         canonical_spans,
+        bounds.max_refs,
+        &bounds.pinned_refs,
+        collapse.enabled,
+        &collapse.expanded_runs,
     ))
 }
 
@@ -622,6 +661,7 @@ fn try_incremental_splice(
 
 /// [`cmd_get_commit_graph`] on the calling thread, so a test can pin the
 /// clock the stamps are judged by.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page(
     repo_path: String,
@@ -633,6 +673,78 @@ pub(super) fn commit_graph_page(
     known_token: Option<String>,
     coarsen_mode: Option<CoarsenMode>,
     expanded_span_ids: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
+) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full(
+        repo_path,
+        max_commits,
+        query,
+        revision,
+        skip,
+        ref_scope,
+        known_token,
+        coarsen_mode,
+        expanded_span_ids,
+        None,
+        None,
+        None,
+        None,
+        viewport_rows,
+    )
+}
+
+/// [`cmd_get_commit_graph`] on the calling thread with bounded ref-scope and
+/// linear-run collapse options.
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_graph_page_with_options(
+    repo_path: String,
+    max_commits: usize,
+    query: Option<String>,
+    revision: Option<String>,
+    skip: Option<usize>,
+    ref_scope: Option<RefScope>,
+    known_token: Option<String>,
+    max_refs: Option<usize>,
+    pinned_refs: Option<Vec<String>>,
+    collapse_linear_runs: Option<bool>,
+    expanded_runs: Option<Vec<String>>,
+) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full(
+        repo_path,
+        max_commits,
+        query,
+        revision,
+        skip,
+        ref_scope,
+        known_token,
+        None,
+        None,
+        max_refs,
+        pinned_refs,
+        collapse_linear_runs,
+        expanded_runs,
+        None,
+    )
+}
+
+/// Full [`cmd_get_commit_graph`] execution on the calling thread with coarsening,
+/// bounded ref-scope, linear-run collapse, and viewport windowing options.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn commit_graph_page_full(
+    repo_path: String,
+    max_commits: usize,
+    query: Option<String>,
+    revision: Option<String>,
+    skip: Option<usize>,
+    ref_scope: Option<RefScope>,
+    known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
+    max_refs: Option<usize>,
+    pinned_refs: Option<Vec<String>>,
+    collapse_linear_runs: Option<bool>,
+    expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
     {
@@ -657,6 +769,9 @@ pub(super) fn commit_graph_page(
             expanded_span_ids: expanded_span_ids.clone(),
             ..CoarsenOptions::default()
         };
+        let bounds = crate::graph::RefScopeBounds::from_ipc(max_refs, pinned_refs);
+        let collapse_opts =
+            crate::graph::LinearRunCollapseOptions::from_ipc(collapse_linear_runs, expanded_runs);
         // Two lists, not one: see [`GraphNotes`]. `warnings` is what someone
         // has to fix; `notices` is what this graph is honestly not drawing.
         let mut notes = GraphNotes::default();
@@ -697,13 +812,15 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let view = view_key(
+        let view = view_key_with_options(
             &repo_path,
             max_commits,
             query.as_deref(),
             ref_scope,
             coarsen_mode,
             &expanded_span_ids,
+            &bounds,
+            &collapse_opts,
         );
         let cached_window = if tokenable && filter.is_empty() {
             known_token
@@ -734,6 +851,12 @@ pub(super) fn commit_graph_page(
             .zip(stamp_before)
             .is_some_and(|(known, stamp)| token_may_hold(known, view, stamp))
             || can_try_splice;
+        // When bounded ref-scope mode may apply (`RefScope::Named`, no explicit
+        // revision, not explicitly Unlimited), resolve the bounded decoration
+        // listing before launching the history walk so walk set and decoration
+        // set are derived from ONE resolved ref list.
+        let may_bound_refs =
+            revision.is_none() && ref_scope == RefScope::Named && bounds.max_refs != Some(0);
         // A test's governor injection is thread-local, so the helper that walks
         // history takes the command's, as `off_thread` does for the pool thread.
         #[cfg(test)]
@@ -741,38 +864,61 @@ pub(super) fn commit_graph_page(
         // The request's cancel flag is thread-local and does not follow a
         // spawn, so the walk puts it in force on whichever thread runs it.
         let walk_cancel = crate::engine::process::read_cancel::current();
-        let walk = || {
+        let run_walk = |walk_refs: Option<&[String]>| {
             #[cfg(test)]
             let _carried = injected.clone().map(crate::sysload::inject_governor);
             let _cancellable = crate::engine::process::read_cancel::enter(walk_cancel.as_ref());
-            GitReader::read_commit_history_paged(
+            GitReader::read_commit_history_paged_with_refs(
                 &repo_path,
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
                 path_filter.as_deref(),
                 ref_scope,
+                walk_refs,
             )
         };
         let (history, head, refs, default_branch, hidden) = std::thread::scope(|scope| {
-            let history = (!probe_first).then(|| scope.spawn(walk));
+            let overlap_walk = !probe_first && !may_bound_refs;
+            let history = overlap_walk.then(|| scope.spawn(|| run_walk(None)));
             let repo2 = repo_path.clone();
             let head = scope.spawn(move || GitReader::head_id(&repo2));
-            let repo3 = repo_path.clone();
-            let refs = scope.spawn(move || crate::graph::list_ref_decorations(&repo3, ref_scope));
             let repo4 = repo_path.clone();
-            let default_branch = scope.spawn(move || GitReader::default_branch_name(&repo4));
+            let default_branch_handle = scope.spawn(move || GitReader::default_branch_name(&repo4));
             let repo5 = repo_path.clone();
             let hidden = scope.spawn(move || {
                 probe_hidden
                     .then(|| crate::graph::probe_hidden_history(&repo5))
                     .transpose()
             });
+            let (default_branch, refs) = if may_bound_refs {
+                let default_branch = default_branch_handle.join();
+                let default_branch_hint = match &default_branch {
+                    Ok(Ok(name)) => name.as_deref(),
+                    _ => None,
+                };
+                let refs = Ok(crate::graph::list_ref_decorations_with_bounds(
+                    &repo_path,
+                    ref_scope,
+                    &bounds,
+                    default_branch_hint,
+                ));
+                (default_branch, refs)
+            } else {
+                let repo3 = repo_path.clone();
+                let bounds_ref = &bounds;
+                let refs = scope.spawn(move || {
+                    crate::graph::list_ref_decorations_with_bounds(
+                        &repo3, ref_scope, bounds_ref, None,
+                    )
+                });
+                (default_branch_handle.join(), refs.join())
+            };
             (
                 history.map(|walk| walk.join()),
                 head.join(),
-                refs.join(),
-                default_branch.join(),
+                refs,
+                default_branch,
                 hidden.join(),
             )
         });
@@ -801,25 +947,31 @@ pub(super) fn commit_graph_page(
                 None
             }
         };
-        let (refs, tips_complete) = match refs {
+        let (refs, walk_refs, tips_complete) = match refs {
             Ok(Ok(listing)) => {
-                let complete = listing.tags_dropped == 0 && listing.other_dropped == 0;
+                let complete = listing.tags_dropped == 0
+                    && listing.other_dropped == 0
+                    && listing.branches_excluded == 0
+                    && listing.remotes_excluded == 0;
                 // A capped label set must not pass for a complete one: the
                 // rows are still drawn, so silence here would leave a chip
                 // missing with nothing to explain it. A notice rather than a
                 // warning — the listing succeeded and the cap is ours, so
                 // there is nothing here for anyone to fix.
+                if let Some(note) = listing.bounded_ref_notice() {
+                    notes.notices.push(note);
+                }
                 if let Some(note) = listing.truncation_warning() {
                     notes.notices.push(note);
                 }
-                (listing.decorations, complete)
+                (listing.decorations, listing.walk_refs, complete)
             }
             Ok(Err(err)) => {
                 notes.warnings.push(format!(
                     "ref decorations unavailable ({err}); branches/tags will not be labeled",
                     err = err.message()
                 ));
-                (Vec::new(), false)
+                (Vec::new(), None, false)
             }
             Err(_) => {
                 notes.warnings.push(
@@ -827,7 +979,7 @@ pub(super) fn commit_graph_page(
                      branches/tags will not be labeled"
                         .into(),
                 );
-                (Vec::new(), false)
+                (Vec::new(), None, false)
             }
         };
         // The default-branch probe only picks WHICH branch is kept straight;
@@ -951,7 +1103,10 @@ pub(super) fn commit_graph_page(
             None => {
                 let history = match history {
                     Some(history) => history,
-                    None => std::thread::scope(|scope| scope.spawn(walk).join()),
+                    None => std::thread::scope(|scope| {
+                        let walk_refs_ref = walk_refs.as_deref();
+                        scope.spawn(move || run_walk(walk_refs_ref)).join()
+                    }),
                 };
                 let history = match history {
                     Ok(history) => history,
@@ -961,11 +1116,13 @@ pub(super) fn commit_graph_page(
             }
         };
         // What the walk returned, before any lane is solved. Computed for the
-        // plain uncoarsened view only: a filter or active coarsening produces
-        // notices and ref-dependent span boundaries during assembly.
+        // plain uncoarsened/uncollapsed view only: a filter, active coarsening,
+        // or active linear-run collapse produces notices and ref-dependent span
+        // boundaries during assembly.
         let effective_rows = raw_commits.len().min(max_commits);
         let may_coarsen = coarsen_options.should_activate(effective_rows);
-        let window = (filter.is_empty() && !may_coarsen).then(|| {
+        let may_collapse = collapse_opts.should_collapse(effective_rows);
+        let window = (filter.is_empty() && !may_coarsen && !may_collapse).then(|| {
             window_key(
                 &raw_commits,
                 &refs,
@@ -1053,7 +1210,7 @@ pub(super) fn commit_graph_page(
         } else {
             None
         };
-        let mut payload = assemble_commit_graph_with_options(
+        let mut payload = assemble_commit_graph_full(
             raw_commits,
             max_commits,
             &filter,
@@ -1063,6 +1220,7 @@ pub(super) fn commit_graph_page(
             notes,
             prior_hints,
             &coarsen_options,
+            &collapse_opts,
         );
         // Vouched for only if no ref, config or history-rewriting file moved
         // while the page was being drawn: the rows were read after the stamp

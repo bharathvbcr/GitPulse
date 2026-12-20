@@ -161,7 +161,7 @@ fn default_true() -> bool {
     true
 }
 
-fn default_protected_branches() -> Vec<String> {
+pub(crate) fn default_protected_branches() -> Vec<String> {
     DEFAULT_PROTECTED_BRANCHES
         .iter()
         .map(|s| s.to_string())

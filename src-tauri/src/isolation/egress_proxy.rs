@@ -962,25 +962,26 @@ fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
     (authority.trim_end_matches('.').to_owned(), default_port)
 }
 
+/// Test-only helper that binds an egress proxy permitted to dial loopback upstreams
+/// and serves it on the caller's Tokio runtime until the handle is shut down or dropped.
+#[cfg(test)]
+pub(crate) async fn start_egress_proxy_for_test(
+    policy: EgressPolicy,
+    secrets: ProxySecretStore,
+    auth_token: Option<String>,
+) -> Result<EgressProxyHandle, String> {
+    let (handle, server) =
+        start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true)
+            .await?;
+    tokio::spawn(server.serve());
+    Ok(handle)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::isolation::policy::CredentialBinding;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-    /// Binds a proxy that may dial loopback and serves it on the test's
-    /// runtime until the returned handle is shut down or dropped.
-    async fn start_egress_proxy_for_test(
-        policy: EgressPolicy,
-        secrets: ProxySecretStore,
-        auth_token: Option<String>,
-    ) -> Result<EgressProxyHandle, String> {
-        let (handle, server) =
-            start_egress_proxy_inner(policy, secrets, EgressAuditLog::default(), auth_token, true)
-                .await?;
-        tokio::spawn(server.serve());
-        Ok(handle)
-    }
 
     #[test]
     fn blocks_raw_ips_metadata_ssrf_trailing_dots_and_unlisted_domains() {

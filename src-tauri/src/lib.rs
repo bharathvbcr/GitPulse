@@ -25,9 +25,12 @@ pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
+pub mod cli;
 pub mod codeintel;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod core_extension;
+pub use waylode_core_lib;
 pub(crate) mod coverage_toolchain;
 pub mod cred_broker;
 pub mod daemon;
@@ -42,6 +45,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -260,6 +264,11 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_extension(&core_extension::PrimaryEditionExtension);
+}
+
+#[cfg(feature = "gui")]
+pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E) {
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
     let pool_notes = [pools::install_async_runtime(), pools::install_rayon_pool()];
@@ -334,6 +343,7 @@ pub fn run() {
     // puts in the log whether that can work here.
     procguard::containment().log_setup();
     let builder = tauri::Builder::default();
+    let builder = extension.configure_builder(builder);
     // Registered before every other plugin, as this one requires: it decides
     // whether this process is the app or a message to the app, and nothing
     // should have started initialising by the time it answers that. macOS
@@ -349,7 +359,6 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -785,6 +794,7 @@ pub fn run() {
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_land_resolved_proposal,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
@@ -1119,6 +1129,13 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_download_and_stage,
+            cmd_updater_readiness,
+            cmd_updater_apply,
+            cmd_updater_rollback,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,

@@ -1,15 +1,20 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   applyTriggerReplacement,
   buildAgentModelOptions,
+  createRepoFileTriggerLoader,
   detectTrigger,
+  failedAgentCatalogLaunchers,
   filterAgentModels,
   filterRepoFiles,
   filterSlashCommands,
+  formatAgentCatalogError,
+  type RepoFileTriggerState,
 } from "./composerTriggers";
+import type { CatalogState } from "../terminal/agentModelCatalog";
 
 describe("detectTrigger", () => {
   it("triggers at index 0 for /, @, and &", () => {
@@ -283,5 +288,195 @@ describe("buildAgentModelOptions & filterAgentModels", () => {
     expect(filterAgentModels(options, "antigravity").every((o) => o.agent === "agy")).toBe(true);
     expect(filterAgentModels(options, "opus").map((o) => o.id)).toEqual(["claude:opus"]);
     expect(filterAgentModels(options, "agy-model-12").map((o) => o.model)).toEqual(["agy-model-12"]);
+  });
+});
+
+describe("formatAgentCatalogError & failedAgentCatalogLaunchers", () => {
+  const readyState: CatalogState = {
+    status: "ready",
+    catalog: {
+      launcher: "claude",
+      models: [{ id: "opus", label: "Opus", source: "cli" }],
+      listing: "known",
+      command: null,
+      fetched_at: 1,
+      cached: false,
+      skipped: 0,
+      truncated: false,
+      error: null,
+    },
+  };
+  const loadingState: CatalogState = { status: "loading", previous: null };
+
+  it("returns null and empty launchers when no catalog failed", () => {
+    expect(formatAgentCatalogError({})).toBeNull();
+    expect(formatAgentCatalogError({ claude: readyState, agy: loadingState })).toBeNull();
+    expect(failedAgentCatalogLaunchers({ claude: readyState, agy: loadingState })).toEqual([]);
+  });
+
+  it("formats single-launcher catalog failures with the launcher label", () => {
+    const claudeFailed: CatalogState = { status: "failed", message: "Claude CLI not found.", previous: null };
+    const agyFailed: CatalogState = { status: "failed", message: "Antigravity timed out.", previous: null };
+
+    expect(formatAgentCatalogError({ claude: claudeFailed, agy: readyState })).toBe(
+      "Claude Code: Claude CLI not found.",
+    );
+    expect(failedAgentCatalogLaunchers({ claude: claudeFailed, agy: readyState })).toEqual(["claude"]);
+
+    expect(formatAgentCatalogError({ claude: readyState, agy: agyFailed })).toBe(
+      "Antigravity: Antigravity timed out.",
+    );
+    expect(failedAgentCatalogLaunchers({ claude: readyState, agy: agyFailed })).toEqual(["agy"]);
+  });
+
+  it("combines dual-launcher failures and deduplicates identical messages", () => {
+    const claudeFailed: CatalogState = { status: "failed", message: "CLI missing", previous: null };
+    const agyFailed: CatalogState = { status: "failed", message: "Network offline", previous: null };
+    expect(formatAgentCatalogError({ claude: claudeFailed, agy: agyFailed })).toBe(
+      "Claude Code: CLI missing · Antigravity: Network offline",
+    );
+    expect(failedAgentCatalogLaunchers({ claude: claudeFailed, agy: agyFailed })).toEqual(["claude", "agy"]);
+
+    const sameAgy: CatalogState = { status: "failed", message: "CLI missing", previous: null };
+    expect(formatAgentCatalogError({ claude: claudeFailed, agy: sameAgy })).toBe(
+      "Claude Code & Antigravity: CLI missing",
+    );
+  });
+
+  it("falls back to generic copy when a failed state carries a blank message", () => {
+    const blankFailed: CatalogState = { status: "failed", message: "   ", previous: null };
+    expect(formatAgentCatalogError({ agy: blankFailed })).toBe("Antigravity: Couldn't load models.");
+  });
+});
+
+describe("createRepoFileTriggerLoader", () => {
+  function deferred<T>() {
+    let resolve!: (value: T) => void;
+    let reject!: (reason?: unknown) => void;
+    const promise = new Promise<T>((res, rej) => {
+      resolve = res;
+      reject = rej;
+    });
+    return { promise, resolve, reject };
+  }
+
+  it("surfaces listRepoFiles failures, avoids automatic retry loops, and retries with force: true", async () => {
+    const states: RepoFileTriggerState[] = [];
+    const list = vi
+      .fn<(repoPath: string, options?: { force?: boolean }) => Promise<readonly string[]>>()
+      .mockRejectedValueOnce(new Error("permission denied"))
+      .mockResolvedValueOnce(["src/main.ts", "README.md"]);
+
+    const loader = createRepoFileTriggerLoader({
+      list,
+      peek: () => null,
+      describeError: (err) => `files: ${(err as Error).message}`,
+      onChange: (next) => states.push(next),
+    });
+
+    await loader.ensure("/repo/a");
+    expect(list).toHaveBeenCalledTimes(1);
+    expect(list).toHaveBeenLastCalledWith("/repo/a", undefined);
+    expect(loader.getState()).toEqual({
+      files: [],
+      loading: false,
+      error: "files: permission denied",
+    });
+
+    // Subsequent reactive ensure() for the same failed repo must not spin in a retry loop.
+    expect(loader.ensure("/repo/a")).toBeNull();
+    expect(list).toHaveBeenCalledTimes(1);
+
+    // Explicit retry forces a fresh listing and clears the error on success.
+    await loader.retry("/repo/a");
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(list).toHaveBeenLastCalledWith("/repo/a", { force: true });
+    expect(loader.getState()).toEqual({
+      files: ["src/main.ts", "README.md"],
+      loading: false,
+      error: null,
+    });
+  });
+
+  it("preserves previously cached files when a forced refresh fails", async () => {
+    const list = vi
+      .fn<(repoPath: string, options?: { force?: boolean }) => Promise<readonly string[]>>()
+      .mockRejectedValueOnce(new Error("disk busy"));
+
+    const loader = createRepoFileTriggerLoader({
+      list,
+      peek: (path) => (path === "/repo/a" ? ["cached.ts"] : null),
+      describeError: (err) => (err as Error).message,
+      onChange: () => {},
+    });
+
+    loader.syncRepo("/repo/a");
+    expect(loader.getState().files).toEqual(["cached.ts"]);
+
+    await loader.retry("/repo/a");
+    expect(loader.getState()).toEqual({
+      files: ["cached.ts"],
+      loading: false,
+      error: "disk busy",
+    });
+  });
+
+  it("ignores stale listing resolutions and rejections after switching repositories", async () => {
+    const reqA = deferred<readonly string[]>();
+    const reqB = deferred<readonly string[]>();
+    const list = vi.fn((repoPath: string) => (repoPath === "/repo/a" ? reqA.promise : reqB.promise));
+
+    const loader = createRepoFileTriggerLoader({
+      list,
+      peek: () => null,
+      describeError: (err) => String(err),
+      onChange: () => {},
+    });
+
+    const pA = loader.ensure("/repo/a");
+    expect(loader.getState().loading).toBe(true);
+
+    // Switch to /repo/b before /repo/a settles.
+    const pB = loader.ensure("/repo/b");
+    reqB.resolve(["b.ts"]);
+    await pB;
+    expect(loader.getState()).toEqual({
+      files: ["b.ts"],
+      loading: false,
+      error: null,
+    });
+
+    // Stale rejection or resolution from /repo/a must be ignored.
+    reqA.reject(new Error("stale failure"));
+    await pA;
+    expect(loader.getState()).toEqual({
+      files: ["b.ts"],
+      loading: false,
+      error: null,
+    });
+  });
+
+  it("clears previous failure latch when switching back to a repository after changing repos", async () => {
+    const list = vi
+      .fn<(repoPath: string, options?: { force?: boolean }) => Promise<readonly string[]>>()
+      .mockRejectedValueOnce(new Error("offline"))
+      .mockResolvedValueOnce(["a.ts"]);
+
+    const loader = createRepoFileTriggerLoader({
+      list,
+      peek: () => null,
+      describeError: (err) => (err as Error).message,
+      onChange: () => {},
+    });
+
+    await loader.ensure("/repo/a");
+    expect(loader.getState().error).toBe("offline");
+
+    loader.syncRepo("/repo/b");
+    expect(loader.getState()).toEqual({ files: [], loading: false, error: null });
+
+    await loader.ensure("/repo/a");
+    expect(list).toHaveBeenCalledTimes(2);
+    expect(loader.getState()).toEqual({ files: ["a.ts"], loading: false, error: null });
   });
 });

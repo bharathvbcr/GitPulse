@@ -169,7 +169,7 @@ function fixture(change: {
   return {run, calls, patches, uploadedBytes};
 }
 
-const binaries = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"];
+const binaries = ["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"];
 const scratch: string[] = [];
 afterAll(() => { for (const dir of scratch) rmSync(dir, {recursive: true, force: true}); });
 
@@ -830,7 +830,7 @@ describe("attest stage", () => {
   const sha = (text: string) => createHash("sha256").update(text, "utf8").digest("hex");
   function installersOnly(extra: {id: number, name: string}[] = []) {
     const release = draft();
-    // The attest stage runs once the publish job has uploaded the installers, headless CLI archives, and their signatures.
+    // The attest stage runs once the publish job has uploaded the installers, headless CLI archives, headless suite archives, and their signatures.
     const installers = new Set(expectedUploadNames("1.2.3"));
     return {...release, assets: [...release.assets.filter(asset => installers.has(asset.name)),
       ...extra.map(asset => ({...asset, size: 1, state: "uploaded", digest: `sha256:${"d".repeat(64)}`}))]};
@@ -970,7 +970,7 @@ describe("attest stage", () => {
     expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64_en-US.msi").slice("sha256:".length)}  Waylode_1.2.3_arm64_en-US.msi`);
     expect(lines).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
     expect(lines).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
-    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:Waylode[-_]|waylode-cli-)1\.2\.3[-_]/.test(line))).toBe(true);
+    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:Waylode[-_]|waylode-cli-|waylode-suite-)1\.2\.3[-_]/.test(line))).toBe(true);
     expect([...lines].sort((a, b) => compareCodePoints(a.slice(66), b.slice(66)))).toEqual(lines);
   });
 
@@ -992,9 +992,10 @@ describe("attest stage", () => {
 
     const fullDraft = draft();
     const verifiedSums = verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")});
-    expect(verifiedSums.size).toBe(38); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 7 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs
+    expect(verifiedSums.size).toBe(44); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 7 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs
     expect(verifiedSums.has("Waylode_1.2.3_linux_x86_64_headless.tar.gz")).toBe(true);
     expect(verifiedSums.has("Waylode_1.2.3_linux_aarch64_headless.tar.gz")).toBe(true);
+    expect(verifiedSums.has("waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz")).toBe(true);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);

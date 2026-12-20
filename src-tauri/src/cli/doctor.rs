@@ -3,14 +3,14 @@
 
 //! `waylode doctor [--fix] [--json]` diagnostics and safe remediation.
 
+use crate::engine::process::{capture_command, find_external_tool_with};
+use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 use serde::{Deserialize, Serialize};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
 use std::time::SystemTime;
 use std::time::{Duration, UNIX_EPOCH};
-use waylode_lib::engine::process::{capture_command, find_external_tool_with};
-use waylode_lib::procguard::sandbox::{probe_sandbox_support, SandboxSupport};
 
 pub const REQUIRED_BINARIES: [&str; 8] = [
     "devmap",
@@ -197,19 +197,19 @@ fn check_companion_binary(name: &str, version_args: &[&str]) -> BinaryCheck {
 }
 
 fn collect_binary_checks() -> Vec<BinaryCheck> {
-    let suite = waylode_lib::tool_install::components::suite_status();
+    let suite = crate::tool_install::components::suite_status();
     let mut checks = Vec::with_capacity(REQUIRED_BINARIES.len());
 
     for id in ["devmap", "manvi", "dcstore", "dcverify", "dcgrep"] {
         if let Some(comp) = suite.components.iter().find(|c| c.id == id) {
             let version = match &comp.version {
-                waylode_lib::tool_install::components::VersionReading::Reported { version } => {
+                crate::tool_install::components::VersionReading::Reported { version } => {
                     Some(version.clone())
                 }
-                waylode_lib::tool_install::components::VersionReading::NotExposed { detail } => {
+                crate::tool_install::components::VersionReading::NotExposed { detail } => {
                     Some(detail.clone())
                 }
-                waylode_lib::tool_install::components::VersionReading::Unavailable { .. } => None,
+                crate::tool_install::components::VersionReading::Unavailable { .. } => None,
             };
             let mtime = comp
                 .path
@@ -375,10 +375,7 @@ fn check_and_fix_stale_processes(binaries: &[BinaryCheck], fix: bool) -> Vec<Sta
             detect_stale_processes(&out.stdout_text(), now, &targets, std::process::id());
         if fix {
             for proc_entry in &mut stale {
-                match waylode_lib::procguard::terminate_process(
-                    proc_entry.pid,
-                    "waylode doctor --fix",
-                ) {
+                match crate::procguard::terminate_process(proc_entry.pid, "waylode doctor --fix") {
                     Ok(()) => {
                         proc_entry.killed = true;
                         proc_entry.fix_detail = Some(format!(

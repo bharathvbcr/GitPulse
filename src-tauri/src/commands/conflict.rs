@@ -128,6 +128,132 @@ pub async fn cmd_build_resolved_proposal_tree(
     .await
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LandResolvedProposalInput {
+    pub proposal_ref: String,
+    pub target_branch: String,
+    pub expected_proposal_commit_oid: Option<String>,
+    pub expected_target_tip_oid: Option<String>,
+    pub tree_oid: Option<String>,
+    #[serde(default)]
+    pub resolutions: Vec<ProposalFileResolutionInput>,
+    pub resolver: Option<String>,
+    pub requested_by: Option<String>,
+    pub commit_message: Option<String>,
+}
+
+/// Verifies a resolved conflict proposal tree in scratch, evaluates `decide_land`,
+/// atomically CAS-lands onto `target_branch`, and drops the parked proposal ref.
+#[tauri::command(async)]
+pub async fn cmd_land_resolved_proposal(
+    repo_path: String,
+    request: LandResolvedProposalInput,
+) -> Result<crate::engine::land_queue::ResolvedProposalLandOutcome, IpcError> {
+    off_thread(move || {
+        use crate::engine::land_proposals::{
+            extract_conflict_keys, read_proposal_by_ref, ConflictFileKey, FileResolutionVerdict,
+            LandAnswer,
+        };
+        use crate::engine::land_queue::{global_land_queue, ResolvedProposalLandRequest};
+        use std::collections::HashMap;
+
+        crate::engine::process::mark_user_action(&repo_path);
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let pkg = read_proposal_by_ref(&repo, &request.proposal_ref)?
+            .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
+
+        let (tree_oid, expected_target_tip_oid, keys) = if let Some(tree_oid) = request.tree_oid {
+            let target_tip = request
+                .expected_target_tip_oid
+                .unwrap_or_else(|| pkg.summary.tip_oid.clone());
+            let keys = extract_conflict_keys(&repo, &target_tip, &pkg.summary.source_commit_oid)?;
+            (tree_oid, target_tip, keys)
+        } else {
+            let engine_req = conflict_session::BuildProposalTreeRequest {
+                proposal_ref: request.proposal_ref.clone(),
+                expected_proposal_commit_oid: request.expected_proposal_commit_oid.clone(),
+                target_tip_oid: request.expected_target_tip_oid.clone(),
+                resolutions: request
+                    .resolutions
+                    .iter()
+                    .cloned()
+                    .map(|r| conflict_session::ProposalFileResolution {
+                        file_path: r.file_path,
+                        revision: r.revision,
+                        choice: r.choice.into(),
+                    })
+                    .collect(),
+            };
+            let built = conflict_session::build_resolved_proposal_tree(&repo_path, &engine_req)?;
+            (built.tree_oid, built.target_tip_oid, built.keys)
+        };
+
+        let choice_by_path: HashMap<&str, &ProposalResolutionChoiceInput> = request
+            .resolutions
+            .iter()
+            .map(|r| (r.file_path.as_str(), &r.choice))
+            .collect();
+
+        let mut verdicts: Vec<FileResolutionVerdict> = keys
+            .into_iter()
+            .map(|key| match choice_by_path.get(key.path.as_str()) {
+                Some(ProposalResolutionChoiceInput::SessionChoice(_)) => {
+                    FileResolutionVerdict::resolved_by_rule(key, None, None)
+                }
+                _ => FileResolutionVerdict::proposed_by_model(key, None, None),
+            })
+            .collect();
+        if verdicts.is_empty() {
+            verdicts.push(FileResolutionVerdict::proposed_by_model(
+                ConflictFileKey::new(
+                    "proposal",
+                    "0".repeat(40),
+                    "0".repeat(40),
+                    "0".repeat(40),
+                    "100644",
+                    "100644",
+                    "100644",
+                ),
+                None,
+                None,
+            ));
+        }
+
+        let resolver = request
+            .resolver
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!pkg.summary.resolver.trim().is_empty()).then(|| pkg.summary.resolver.clone())
+            })
+            .unwrap_or_else(|| "conflict-editor".to_string());
+        let requested_by = request
+            .requested_by
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                (!pkg.summary.requested_by.trim().is_empty())
+                    .then(|| pkg.summary.requested_by.clone())
+            })
+            .unwrap_or_else(|| "user".to_string());
+
+        global_land_queue()
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo,
+                proposal_ref: request.proposal_ref,
+                target_branch: request.target_branch,
+                expected_proposal_commit_oid: request.expected_proposal_commit_oid,
+                expected_target_tip_oid,
+                tree_oid,
+                answer: LandAnswer { files: verdicts },
+                resolver,
+                requested_by,
+                commit_message: request.commit_message,
+                cancel: None,
+            })
+            .map_err(|err| CommandError::from(err.to_string()))
+    })
+    .await
+}
+
 #[cfg(test)]
 #[path = "conflict_tests.rs"]
 mod tests;

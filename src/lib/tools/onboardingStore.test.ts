@@ -236,7 +236,7 @@ describe("onboardingStore", () => {
       }
       return {};
     });
-    await runInstall("devmap", "toolchain_remote");
+    await runInstall("devmap", "local_checkout");
     expect(get(onboardingStore.lastOutcome)?.ok).toBe(true);
     expect(get(onboardingStore.installing)).toBeNull();
   });
@@ -369,11 +369,10 @@ describe("bestInstallRung & stack install", () => {
         rungs: [
           { rung: "already_on_path", available: true, block: null, command: null, cost: "nothing" },
           { rung: "prebuilt_release", available: false, block: "none", command: null, cost: "s" },
-          { rung: "toolchain_remote", available: true, block: null, command: "cargo install", cost: "m" },
           { rung: "local_checkout", available: true, block: null, command: "cargo install --path", cost: "m" },
         ],
       }),
-    ).toBe("toolchain_remote");
+    ).toBe("local_checkout");
     expect(
       bestInstallRung({
         tool: "manvi",
@@ -409,11 +408,11 @@ describe("bestInstallRung & stack install", () => {
       return {};
     });
 
-    const outcome = await runInstall("devmap", "toolchain_remote", "analysis");
+    const outcome = await runInstall("devmap", "local_checkout", "analysis");
     expect(outcome?.ok).toBe(true);
     expect(invoke).toHaveBeenCalledWith("cmd_external_tool_install", {
       tool: "devmap",
-      rung: "toolchain_remote",
+      rung: "local_checkout",
       preset: "analysis",
     });
   });
@@ -449,10 +448,10 @@ describe("bestInstallRung & stack install", () => {
       if (cmd === "cmd_tool_ladder") {
         return {
           tool: args?.tool,
-          selected: "toolchain_remote",
+          selected: "local_checkout",
           rungs: [
             { rung: "already_on_path", available: false, block: "missing", command: null, cost: "0" },
-            { rung: "toolchain_remote", available: true, block: null, command: "install", cost: "1m" },
+            { rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" },
           ],
         };
       }
@@ -481,8 +480,8 @@ describe("bestInstallRung & stack install", () => {
     await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toEqual([
-      ["cmd_external_tool_install", { tool: "devmap", rung: "toolchain_remote", preset: "analysis" }],
-      ["cmd_external_tool_install", { tool: "manvi", rung: "toolchain_remote" }],
+      ["cmd_external_tool_install", { tool: "devmap", rung: "local_checkout", preset: "analysis" }],
+      ["cmd_external_tool_install", { tool: "manvi", rung: "local_checkout" }],
     ]);
     expect(get(onboardingStore.stackInstall).failed).toBeNull();
   });
@@ -510,8 +509,8 @@ describe("bestInstallRung & stack install", () => {
       if (cmd === "cmd_tool_ladder") {
         return {
           tool: args?.tool,
-          selected: "toolchain_remote",
-          rungs: [{ rung: "toolchain_remote", available: true, block: null, command: "install", cost: "1m" }],
+          selected: "local_checkout",
+          rungs: [{ rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" }],
         };
       }
       if (cmd === "cmd_external_tool_install") {

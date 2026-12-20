@@ -104,6 +104,7 @@
   import TerminalFilePane from "./TerminalFilePane.svelte";
   import ExplorerRail from "./files/ExplorerRail.svelte";
   import DockHeader from "./DockHeader.svelte";
+  import ExtensionSlot from "./ExtensionSlot.svelte";
   import DockAgentsSection, { type DockAgentRow } from "./DockAgentsSection.svelte";
   import DockConsoleSection, { type ConsoleExecutionEntry } from "./DockConsoleSection.svelte";
   import {
@@ -5239,6 +5240,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <!-- Justified: keyboard events bubble from the region's interactive controls; the region itself is not a focus stop. -->
 <div class="relative flex-1 flex flex-col bg-background h-full min-w-0 text-xs font-sans overflow-hidden" role="region" aria-label="Dock" onkeydown={handlePanelKey}>
+  <ExtensionSlot slot="terminal:header-actions" props={{ repoPath }} />
   <DockHeader
     {section}
     onSection={setSection}
@@ -8496,6 +8498,7 @@
       onAskMavi={(prompt) => composeMaviThread(prompt)}
     />
   {/if}
+  <ExtensionSlot slot="terminal:overlays" props={{ repoPath }} />
 </div>
 
 <style>

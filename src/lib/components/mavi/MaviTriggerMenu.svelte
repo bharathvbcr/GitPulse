@@ -33,13 +33,17 @@
     commands,
     files,
     filesLoading = false,
+    filesError = null,
     agentModels,
     modelsLoading = false,
+    modelsError = null,
     selectedIndex,
     placement = "above",
     onSelectCommand,
     onSelectFile,
     onSelectAgentModel,
+    onRetryFiles,
+    onRetryModels,
     onHoverIndex,
     onClose,
   }: {
@@ -47,13 +51,17 @@
     commands: readonly SlashCommandItem[];
     files: readonly string[];
     filesLoading?: boolean;
+    filesError?: string | null;
     agentModels: readonly AgentModelOption[];
     modelsLoading?: boolean;
+    modelsError?: string | null;
     selectedIndex: number;
     placement?: "above" | "below";
     onSelectCommand: (cmd: SlashCommandItem) => void;
     onSelectFile: (path: string) => void;
     onSelectAgentModel: (opt: AgentModelOption) => void;
+    onRetryFiles?: () => void;
+    onRetryModels?: () => void;
     onHoverIndex: (index: number) => void;
     onClose: () => void;
   } = $props();
@@ -123,6 +131,54 @@
       </div>
     </div>
 
+    {#if trigger.kind === "@" && filesError}
+      <div
+        class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1"
+        role="alert"
+        data-testid="mavi-trigger-files-error"
+      >
+        <span class="text-micro text-warn leading-snug min-w-0 flex-1">{filesError}</span>
+        {#if onRetryFiles}
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-variant="ghost"
+            data-size="sm"
+            disabled={filesLoading}
+            data-testid="mavi-trigger-retry-files"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={onRetryFiles}
+          >
+            <RefreshCw size={11} class={filesLoading ? "animate-spin" : ""} aria-hidden="true" />
+            <span>Try again</span>
+          </button>
+        {/if}
+      </div>
+    {:else if trigger.kind === "&" && modelsError}
+      <div
+        class="flex items-center justify-between gap-2 rounded-lg bg-background/50 px-2.5 py-1.5 mb-1"
+        role="alert"
+        data-testid="mavi-trigger-models-error"
+      >
+        <span class="text-micro text-warn leading-snug min-w-0 flex-1">{modelsError}</span>
+        {#if onRetryModels}
+          <button
+            type="button"
+            class="gp-btn shrink-0"
+            data-variant="ghost"
+            data-size="sm"
+            disabled={modelsLoading}
+            data-testid="mavi-trigger-retry-models"
+            onmousedown={(e) => e.preventDefault()}
+            onclick={onRetryModels}
+          >
+            <RefreshCw size={11} class={modelsLoading ? "animate-spin" : ""} aria-hidden="true" />
+            <span>Try again</span>
+          </button>
+        {/if}
+      </div>
+    {/if}
+
     <div
       bind:this={listEl}
       class="mavi-trigger-list"
@@ -164,7 +220,9 @@
         {#if filesLoading && files.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">Listing files…</div>
         {:else if files.length === 0}
-          <div class="px-2.5 py-2 text-meta text-textMuted">No matching files</div>
+          {#if !filesError}
+            <div class="px-2.5 py-2 text-meta text-textMuted">No matching files</div>
+          {/if}
         {:else}
           {#each files as path, i (path)}
             {@const parts = splitPath(path)}
@@ -193,7 +251,9 @@
         {#if modelsLoading && agentModels.length === 0}
           <div class="px-2.5 py-2 text-meta text-textMuted">Loading models…</div>
         {:else if agentModels.length === 0}
-          <div class="px-2.5 py-2 text-meta text-textMuted">No matching agents or models</div>
+          {#if !modelsError}
+            <div class="px-2.5 py-2 text-meta text-textMuted">No matching agents or models</div>
+          {/if}
         {:else}
           {#each agentModels as opt, i (opt.id)}
             <button

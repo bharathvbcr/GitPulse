@@ -15,6 +15,7 @@
  */
 
 import type {
+  CollapsedLinearRun,
   LaneConnection,
   SupernodeMetadata,
   VisualCommitRow,
@@ -322,6 +323,7 @@ interface BinaryMetaTail {
   total_rows?: number | null;
   max_lane?: number | null;
   supernodes?: Array<[number, SupernodeMetadata]>;
+  collapsed_runs?: Array<[number, CollapsedLinearRun]>;
 }
 
 /**
@@ -526,6 +528,19 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
     }
   }
 
+  let collapsedRunsByRow: Map<number, CollapsedLinearRun> | null = null;
+  if (meta.collapsed_runs && meta.collapsed_runs.length > 0) {
+    collapsedRunsByRow = new Map<number, CollapsedLinearRun>();
+    for (const [rowIdx, run] of meta.collapsed_runs) {
+      if (!Number.isInteger(rowIdx) || rowIdx < 0 || rowIdx >= rowCount) {
+        throw new Error(
+          `GPBG collapsed_run row index out of bounds: ${rowIdx} (rowCount ${rowCount})`,
+        );
+      }
+      collapsedRunsByRow.set(rowIdx, run);
+    }
+  }
+
   const laneOfRow = (i: number): number =>
     rowPacked !== null ? rowPacked[i] & 0xffff : rowLaneWide![i];
   const colorOfRow = (i: number): number =>
@@ -708,6 +723,10 @@ export function decodeCommitGraphBinary(input: ArrayBuffer | Uint8Array): Commit
 
     get is_mainline(): boolean {
       return (flagsOfRow(this._i) & ROW_FLAG_IS_MAINLINE) !== 0;
+    }
+
+    get collapsed_run(): CollapsedLinearRun | undefined {
+      return collapsedRunsByRow?.get(this._i);
     }
 
     get supernode(): SupernodeMetadata | undefined {

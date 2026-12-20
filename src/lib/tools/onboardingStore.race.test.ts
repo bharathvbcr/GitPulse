@@ -39,13 +39,13 @@ describe("setup wizard ladder replies are ticketed", () => {
     // The switch clears what the previous tool's ladder left behind.
     expect(get(store.onboardingStore.ladder)).toBeNull();
 
-    gates.get("manvi")!.resolve(ladderFor("manvi", "toolchain_remote"));
-    await vi.waitFor(() => expect(get(store.onboardingStore.ladder)?.selected).toBe("toolchain_remote"));
+    gates.get("manvi")!.resolve(ladderFor("manvi", "prebuilt_release"));
+    await vi.waitFor(() => expect(get(store.onboardingStore.ladder)?.selected).toBe("prebuilt_release"));
     gates.get("devmap")!.resolve(ladderFor("devmap", "local_checkout"));
     await new Promise((r) => setTimeout(r, 10));
 
     expect(get(store.onboardingStore.ladder)?.tool).toBe("manvi");
-    expect(get(store.onboardingStore.ladder)?.selected).toBe("toolchain_remote");
+    expect(get(store.onboardingStore.ladder)?.selected).toBe("prebuilt_release");
     // The late devmap reply must not start a devmap preflight either.
     expect(invokeMock.mock.calls.filter(([cmd, a]) => cmd === "cmd_tool_preflight" && a?.tool === "devmap")).toHaveLength(0);
   });

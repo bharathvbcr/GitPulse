@@ -678,3 +678,101 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         assert!(!answer.rows.is_empty());
     });
 }
+
+/// Ref-cap and linear-run collapse parameters are part of `view_key`: changing
+/// `max_refs`, `pinned_refs`, `collapse_linear_runs`, or `expanded_runs` must
+/// invalidate the token and return a fresh page.
+#[test]
+fn ref_cap_and_linear_collapse_options_invalidate_graph_token() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = window_repo(12);
+        let root = repo.path().to_string_lossy().into_owned();
+
+        let base = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .expect("collapsed page");
+        let token = base.graph_token.clone().expect("settled token");
+        assert!(
+            base.rows.iter().any(|r| r.collapsed_run.is_some()),
+            "linear chain in window_repo(12) should collapse when explicitly enabled"
+        );
+        assert!(
+            base.notices.iter().any(|n| n.contains("unlabelled linear")),
+            "collapsed notice must be emitted: {:?}",
+            base.notices
+        );
+
+        // Changing `max_refs` invalidates the token.
+        let capped = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token.clone()),
+            Some(32),
+            None,
+            Some(true),
+            None,
+        )
+        .expect("capped page");
+        assert!(!capped.unchanged, "changing max_refs must invalidate token");
+
+        // Changing `collapse_linear_runs` invalidates the token and restores full rows.
+        let uncollapsed = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token.clone()),
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .expect("uncollapsed page");
+        assert!(
+            !uncollapsed.unchanged,
+            "toggling collapse_linear_runs must invalidate token"
+        );
+        assert_eq!(uncollapsed.rows.len(), 12);
+        assert!(uncollapsed.rows.iter().all(|r| r.collapsed_run.is_none()));
+
+        // Expanding a collapsed run invalidates the token and expands those rows.
+        let run_id = base
+            .rows
+            .iter()
+            .find_map(|r| r.collapsed_run.as_ref().map(|m| m.start_id.clone()))
+            .expect("collapsed run id");
+        let expanded = commit_graph_page_with_options(
+            root,
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token),
+            None,
+            None,
+            Some(true),
+            Some(vec![run_id]),
+        )
+        .expect("expanded page");
+        assert!(!expanded.unchanged, "expanding a run must invalidate token");
+        assert_eq!(expanded.rows.len(), 12);
+    });
+}

@@ -25,6 +25,7 @@
     Undo2,
     Hash,
     RotateCcw,
+    UnfoldVertical,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -53,6 +54,7 @@
     onFocusRow,
     onBlurRow,
     suspect = null,
+    onExpandRun,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -86,6 +88,8 @@
      * and window), and it goes when that answer does.
      */
     suspect?: SuspectMark | null;
+    /** Called when the user clicks to expand a collapsed linear run on this row. */
+    onExpandRun?: (runId: string) => void;
   } = $props();
 
   let isCopied = $state(false);
@@ -398,6 +402,23 @@
       >
         +{hiddenRefs.length}
       </span>
+    {/if}
+
+    {#if row.collapsed_run}
+      <button
+        type="button"
+        class="gp-chip shrink-0 font-mono cursor-pointer hover:brightness-110"
+        data-tone="info"
+        data-collapsed-run={row.collapsed_run.start_id}
+        title="Expand {row.collapsed_run.count} collapsed linear commits ({row.collapsed_run.start_id.slice(0, 7)}..{row.collapsed_run.end_id.slice(0, 7)})"
+        onclick={(e) => {
+          e.stopPropagation();
+          if (row.collapsed_run) onExpandRun?.(row.collapsed_run.start_id);
+        }}
+      >
+        <UnfoldVertical size={10} class="shrink-0" />
+        <span>+{row.collapsed_run.count} linear</span>
+      </button>
     {/if}
 
     <span class="min-w-[25%] flex-1 basis-0 truncate select-text" title={row.summary || undefined}>{row.summary || "No commit message"}</span>

@@ -7,6 +7,9 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
+  import ExtensionSlot from "./ExtensionSlot.svelte";
+  import { extensionSlotRegistry } from "../ui/extensionSlots";
+  const extensionSettingsSections = extensionSlotRegistry.settingsSections;
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
   import {
@@ -101,7 +104,7 @@
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
-  import type { RefScope } from "../graph/refScope";
+  import type { GraphRefCap, LinearRunCollapseMode, RefScope } from "../graph/refScope";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -904,6 +907,51 @@
     },
   ];
 
+  const REF_CAP_OPTIONS: readonly { value: GraphRefCap; label: string; title: string }[] = [
+    {
+      value: "auto",
+      label: "Auto",
+      title: "Automatically cap at 32 most-recently-active branches/remotes when a repository exceeds 50 refs",
+    },
+    {
+      value: "32",
+      label: "32",
+      title: "Keep HEAD, mainline, pinned refs, and up to 32 most-recently-active branches/remotes",
+    },
+    {
+      value: "64",
+      label: "64",
+      title: "Keep HEAD, mainline, pinned refs, and up to 64 most-recently-active branches/remotes",
+    },
+    {
+      value: "unlimited",
+      label: "Unlimited",
+      title: "Walk and draw every branch and remote ref with no cap",
+    },
+  ];
+
+  const LINEAR_RUN_COLLAPSE_OPTIONS: readonly {
+    value: LinearRunCollapseMode;
+    label: string;
+    title: string;
+  }[] = [
+    {
+      value: "auto",
+      label: "Auto",
+      title: "Collapse unlabelled single-parent linear runs automatically when history exceeds 5,000 commits",
+    },
+    {
+      value: "on",
+      label: "Always",
+      title: "Always collapse unlabelled single-parent linear runs into expandable summary rows",
+    },
+    {
+      value: "off",
+      label: "Off",
+      title: "Render every commit row individually without collapsing linear runs",
+    },
+  ];
+
   const STATUS_BAR_OPTIONS: readonly { value: StatusBarMode; label: string; title: string }[] = [
     { value: "full", label: "Full", title: "Branch, changes, commit cadence and shortcut hints" },
     { value: "minimal", label: "Compact", title: "Branch and anything needing attention only" },
@@ -1571,7 +1619,7 @@
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
@@ -1596,6 +1644,33 @@
                       branches nothing in the UI can name. They are left out by default,
                       and whatever is left out is named above the graph rather than
                       silently dropped.
+                    </p>
+                  </div>
+                  <div data-setting="ref-cap" hidden={!shown("ref-cap")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Branch &amp; remote cap</div>
+                    <SettingSegment
+                      ariaLabel="Branch and remote cap"
+                      options={REF_CAP_OPTIONS}
+                      value={$interfaceStore.graphRefCap}
+                      onselect={(cap) => interfaceStore.setGraphRefCap(cap)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      In repositories with many worktrees or branches, bounding the walked
+                      refs keeps lane width readable while always keeping HEAD, the default
+                      mainline branch, and pinned refs.
+                    </p>
+                  </div>
+                  <div data-setting="linear-run-collapse" hidden={!shown("linear-run-collapse")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Collapse linear runs</div>
+                    <SettingSegment
+                      ariaLabel="Collapse linear runs"
+                      options={LINEAR_RUN_COLLAPSE_OPTIONS}
+                      value={$interfaceStore.graphCollapseLinearRuns}
+                      onselect={(mode) => interfaceStore.setGraphCollapseLinearRuns(mode)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      Collapses unlabelled straight-line commit runs into expandable summary
+                      rows to reduce payload size and decode time on large histories.
                     </p>
                   </div>
                   </section>
@@ -2325,6 +2400,21 @@
                   {/if}
                 </section>
               {/if}
+              <ExtensionSlot slot="settings:section-content" props={{ sectionId: entry.id, searchQuery: query }} />
+            </div>
+          {/each}
+          {#each $extensionSettingsSections as extSection (extSection.id)}
+            <div
+              id="settings-panel-ext-{extSection.id}"
+              role="tabpanel"
+              data-waylode-extension-section={extSection.id}
+              hidden={noMatches}
+            >
+              <LazyMount
+                load={extSection.load}
+                name={extSection.label}
+                props={{ active: isOpen, searchQuery: query }}
+              />
             </div>
           {/each}
         </div>
@@ -2343,7 +2433,10 @@
           <RotateCcw size={11} />
           <span>Restore defaults</span>
         </button>
-        <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        <div class="flex items-center gap-2">
+          <ExtensionSlot slot="settings:section-footer" props={{ sectionId: activeSection }} />
+          <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        </div>
       </div>
     </div>
   </div>

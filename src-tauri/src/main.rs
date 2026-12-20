@@ -2,7 +2,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-mod cli;
+use waylode_lib::cli;
 
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running

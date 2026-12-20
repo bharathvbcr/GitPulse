@@ -93,7 +93,15 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
-    /// Lowercase hex SHA-256 of `contracts/serve.ops.schema.json` embedded into
+    /// Pinned `@bharathvbcr/shared-contracts` version reported by `manvi serve` `hello`.
+    /// `None` means a legacy Manvi build that predates contract bundle handshakes.
+    #[serde(default)]
+    pub contract_package_version: Option<String>,
+    /// Canonical SHA-256 digest of the shared contracts manifest reported by `manvi serve` `hello`.
+    /// `None` means a legacy Manvi build that predates contract bundle handshakes.
+    #[serde(default)]
+    pub contract_manifest_digest: Option<String>,
+    /// Lowercase hex SHA-256 of `packages/shared-contracts/serve.ops.schema.json` embedded into
     /// the running `manvi` binary at build time. `None` means an older `manvi`
     /// that predates digest advertising; callers warn rather than hard-fail.
     #[serde(default)]

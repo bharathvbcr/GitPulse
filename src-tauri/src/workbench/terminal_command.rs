@@ -611,6 +611,122 @@ pub struct LaunchOptions<'a> {
     pub hook: Option<&'a Path>,
 }
 
+/// Provider-specific collision-guard wiring computed at agent launch time.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ProviderCollisionLaunchPlan {
+    pub transport: claude_hook::CollisionGuardTransport,
+    pub cli_flags: Vec<String>,
+    pub env_overrides: Vec<(String, String)>,
+    pub install_pre_push_gate: bool,
+}
+
+/// Computes how collision-guard protection attaches to `provider` for a launch.
+///
+/// - `claude`: injects inline `--settings '{"hooks": ...}'` (existing behavior).
+/// - `cursor` / `agy`: relies on plugin `preToolUse` / `PreToolUse` hooks plus
+///   local `pre-push` enforcement and `WAYLODE_HOOK_PATH` environment wiring.
+/// - `codex` / `gemini` / `opencode`: attaches a deterministic local git
+///   `pre-push` collision gate without passing unsupported CLI flags.
+pub(crate) fn launch_collision_plan(
+    provider: &str,
+    options: &LaunchOptions<'_>,
+) -> Result<Option<ProviderCollisionLaunchPlan>, String> {
+    let Some(transport) = claude_hook::collision_guard_transport(provider) else {
+        return Ok(None);
+    };
+    let Some(binary) = options.hook else {
+        return Ok(None);
+    };
+    let bin_str = binary.to_string_lossy().into_owned();
+    let plan = match transport {
+        claude_hook::CollisionGuardTransport::ClaudeSettings => {
+            let hooks = claude_hook::settings_hooks(binary)?;
+            let mut cli_flags = Vec::new();
+            merge_claude_settings(&mut cli_flags, vec![("hooks", hooks)])?;
+            ProviderCollisionLaunchPlan {
+                transport,
+                cli_flags,
+                env_overrides: vec![
+                    ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
+                    (
+                        "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
+                        "pre-tool-use".to_owned(),
+                    ),
+                ],
+                install_pre_push_gate: false,
+            }
+        }
+        claude_hook::CollisionGuardTransport::CursorPluginAndPrePush => {
+            ProviderCollisionLaunchPlan {
+                transport,
+                cli_flags: Vec::new(),
+                env_overrides: vec![
+                    ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
+                    (
+                        "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
+                        "cursor-pre-tool-use".to_owned(),
+                    ),
+                ],
+                install_pre_push_gate: true,
+            }
+        }
+        claude_hook::CollisionGuardTransport::AntigravityPluginAndPrePush => {
+            ProviderCollisionLaunchPlan {
+                transport,
+                cli_flags: Vec::new(),
+                env_overrides: vec![
+                    ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
+                    (
+                        "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
+                        "agy-pre-tool-use".to_owned(),
+                    ),
+                ],
+                install_pre_push_gate: true,
+            }
+        }
+        claude_hook::CollisionGuardTransport::LocalPrePushGate => ProviderCollisionLaunchPlan {
+            transport,
+            cli_flags: Vec::new(),
+            env_overrides: vec![
+                ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
+                (
+                    "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
+                    "pre-push".to_owned(),
+                ),
+            ],
+            install_pre_push_gate: true,
+        },
+    };
+    Ok(Some(plan))
+}
+
+/// Applies non-CLI collision-guard wiring for `provider` in `repo_root`
+/// (installing the local git `pre-push` gate when required by the provider's
+/// transport) and returns the environment overrides to attach to the launch.
+pub(crate) fn apply_provider_collision_gate(
+    provider: &str,
+    repo_root: &Path,
+    hook_binary: Option<&Path>,
+) -> Vec<(String, String)> {
+    let opts = LaunchOptions {
+        hook: hook_binary,
+        ..LaunchOptions::default()
+    };
+    let Ok(Some(plan)) = launch_collision_plan(provider, &opts) else {
+        return Vec::new();
+    };
+    if plan.install_pre_push_gate {
+        if let Err(err) = crate::hooks::pre_push::install_pre_push_hook(repo_root, hook_binary) {
+            log::warn!(
+                target: "workbench",
+                "could not install local pre-push collision gate for {provider} in {}: {err}",
+                repo_root.display()
+            );
+        }
+    }
+    plan.env_overrides
+}
+
 /// Every flag an agent launch adds for the user's settings rather than for
 /// its permission mode: the notification flags when `notify`, then the
 /// setting sources, then the model choice. The one list both launch paths
@@ -636,9 +752,15 @@ pub(crate) fn launch_flags(
         flags.extend(model);
         merge_claude_settings(&mut flags, settings)?;
     }
-    if let (Some(binary), "claude") = (options.hook, provider) {
-        let hooks = claude_hook::settings_hooks(binary)?;
-        merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+    if let Some(plan) = launch_collision_plan(provider, options)? {
+        if plan.transport == claude_hook::CollisionGuardTransport::ClaudeSettings {
+            if let Some(binary) = options.hook {
+                let hooks = claude_hook::settings_hooks(binary)?;
+                merge_claude_settings(&mut flags, vec![("hooks", hooks)])?;
+            }
+        } else {
+            flags.extend(plan.cli_flags);
+        }
     }
     Ok(flags)
 }
@@ -766,6 +888,7 @@ pub(crate) fn build_container_spawn_spec(
         provider: norm_provider,
         egress_proxy_addr: None,
         degraded_reason: None,
+        slirp4netns_verified: false,
         scoped_git_signing: policy.scoped_git_signing,
         signing_broker_endpoint: None,
     }
@@ -3198,6 +3321,7 @@ mod model_tests {
             effort: s("high"),
             fallback: Some(vec!["sonnet".into(), "haiku".into()]),
             advisor: s("fable"),
+            ..Default::default()
         }
     }
 
@@ -3795,6 +3919,7 @@ mod model_tests {
                     .contains(&"fallback")
                     .then(|| vec!["probe-fallback".to_owned()]),
                 advisor: fields.contains(&"advisor").then(|| "opus".to_owned()),
+                ..Default::default()
             };
             super::check(
                 &program,
@@ -4035,6 +4160,69 @@ mod hook_launch_tests {
                 "{provider}: {flags:?}"
             );
         }
+    }
+
+    #[test]
+    fn cross_provider_collision_launch_plans_cover_cursor_agy_codex_gemini_and_opencode() {
+        use super::super::claude_hook::CollisionGuardTransport;
+
+        let claude = super::launch_collision_plan("claude", &with_hook(false))
+            .unwrap()
+            .expect("claude plan");
+        assert_eq!(claude.transport, CollisionGuardTransport::ClaudeSettings);
+        assert!(claude.cli_flags.iter().any(|f| f == "--settings"));
+        assert!(!claude.install_pre_push_gate);
+
+        let cursor = super::launch_collision_plan("cursor", &with_hook(false))
+            .unwrap()
+            .expect("cursor plan");
+        assert_eq!(
+            cursor.transport,
+            CollisionGuardTransport::CursorPluginAndPrePush
+        );
+        assert!(cursor.cli_flags.is_empty());
+        assert!(cursor.install_pre_push_gate);
+
+        let agy = super::launch_collision_plan("agy", &with_hook(false))
+            .unwrap()
+            .expect("agy plan");
+        assert_eq!(
+            agy.transport,
+            CollisionGuardTransport::AntigravityPluginAndPrePush
+        );
+        assert!(agy.cli_flags.is_empty());
+        assert!(agy.install_pre_push_gate);
+
+        for provider in ["codex", "gemini", "gemini-cli", "opencode"] {
+            let plan = super::launch_collision_plan(provider, &with_hook(false))
+                .unwrap()
+                .unwrap_or_else(|| panic!("{provider} must get a collision plan"));
+            assert_eq!(
+                plan.transport,
+                CollisionGuardTransport::LocalPrePushGate,
+                "{provider}"
+            );
+            assert!(plan.cli_flags.is_empty(), "{provider}");
+            assert!(plan.install_pre_push_gate, "{provider}");
+            assert!(
+                plan.env_overrides
+                    .iter()
+                    .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"),
+                "{provider}: {:?}",
+                plan.env_overrides
+            );
+        }
+
+        // Applying the gate for Codex installs the local pre-push hook in the repo.
+        let repo = crate::test_support::git_repo();
+        let env = super::apply_provider_collision_gate("codex", repo.path(), Some(Path::new(HOOK)));
+        assert!(env.iter().any(|(k, _)| k == "WAYLODE_HOOK_PATH"));
+        let hook_path = crate::hooks::pre_push::resolve_hooks_dir(repo.path())
+            .unwrap()
+            .join("pre-push");
+        assert!(hook_path.is_file(), "pre-push hook must be installed");
+        let content = std::fs::read_to_string(&hook_path).unwrap();
+        assert!(content.contains("pre-push"), "{content}");
     }
 
     #[test]

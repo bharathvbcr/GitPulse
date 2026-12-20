@@ -37,7 +37,7 @@
 mod common;
 
 use common::fixture::{argv_shape, build_repo, git, git_process_profile, GitProc, Repo, Spec};
-use common::Report;
+use common::{Report, Row};
 use std::collections::BTreeMap;
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::engine::worktree::ScanDepth;
@@ -172,6 +172,24 @@ fn render(title: &str, procs: &[GitProc], report: &mut Report) {
         println!("{line}");
         report.note(line);
     }
+    let ref_per_refresh = ref_count as f64 / CYCLES as f64;
+    let mut metrics = BTreeMap::new();
+    metrics.insert("git_processes_per_refresh", per_refresh);
+    metrics.insert("ref_read_processes_per_refresh", ref_per_refresh);
+    let mut metric_ranges = BTreeMap::new();
+    metric_ranges.insert("git_processes_per_refresh", (per_refresh, per_refresh));
+    metric_ranges.insert(
+        "ref_read_processes_per_refresh",
+        (ref_per_refresh, ref_per_refresh),
+    );
+    report.push(Row {
+        name: format!("{title} refresh ({CYCLES} cycles)"),
+        time_gated: false,
+        ns: vec![total_ns.max(1)],
+        counters: Default::default(),
+        metrics,
+        metric_ranges,
+    });
 }
 
 fn main() {

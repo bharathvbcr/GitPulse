@@ -790,6 +790,7 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: Some("127.0.0.1:4444".into()),
                 degraded_reason: None,
+                slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
             }),

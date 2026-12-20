@@ -280,10 +280,168 @@ fn version_of(profile_name: &str, file_name: &str) -> Option<i64> {
     rest.parse().ok()
 }
 
+/// Sets `0o600` permissions on a database or snapshot file on Unix so user
+/// profile data is never group- or world-readable.
+pub(super) fn set_private_file_permissions(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// Outcome of automatically archiving a newer-schema workbench profile and
+/// restoring the highest compatible verified pre-migration snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DowngradeRestoreReport {
+    /// Schema version found in the newer database that was archived.
+    pub from_version: i64,
+    /// Schema version of the verified snapshot that was restored.
+    pub restored_version: i64,
+    /// Timestamped archive path where the newer database was moved.
+    pub archived_path: PathBuf,
+    /// Verified pre-migration snapshot that was copied back into place.
+    pub snapshot_path: PathBuf,
+}
+
+fn next_downgrade_archive_path(profile: &Path, found_version: i64) -> PathBuf {
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let base = format!("{}.downgrade-v{found_version}-{now}.bak", profile.display());
+    let first = PathBuf::from(&base);
+    if std::fs::symlink_metadata(&first).is_err() {
+        return first;
+    }
+    for n in 1usize..10_000 {
+        let candidate = PathBuf::from(format!(
+            "{}.downgrade-v{found_version}-{now}-{n}.bak",
+            profile.display()
+        ));
+        if std::fs::symlink_metadata(&candidate).is_err() {
+            return candidate;
+        }
+    }
+    first
+}
+
+/// Archives `profile` (and any `-wal`/`-shm` companion files) to a timestamped
+/// path and restores the highest verified `<profile>.pre-schema-<v>.bak`
+/// snapshot with `1 <= v <= max_compatible_version`.
+///
+/// Returns `Ok(None)` without modifying `profile` when no verified compatible
+/// snapshot exists.
+pub(super) fn restore_downgrade_snapshot(
+    profile: &Path,
+    found_version: i64,
+    min_compatible_version: i64,
+    max_compatible_version: i64,
+) -> std::result::Result<Option<DowngradeRestoreReport>, String> {
+    let mut best: Option<(i64, PathBuf)> = None;
+    for (version, path) in candidates(profile) {
+        if version < min_compatible_version || version > max_compatible_version {
+            continue;
+        }
+        if verify(&path, Some(version)).is_ok() {
+            best = Some((version, path));
+            break;
+        }
+    }
+    let Some((restored_version, snapshot_path)) = best else {
+        return Ok(None);
+    };
+
+    // Copy and verify into a sibling partial file BEFORE archiving the active
+    // database so a disk-full or I/O error never leaves the profile missing.
+    let partial = PathBuf::from(format!("{}.restore.partial", profile.display()));
+    let _ = std::fs::remove_file(&partial);
+    std::fs::copy(&snapshot_path, &partial).map_err(|error| {
+        let _ = std::fs::remove_file(&partial);
+        format!(
+            "could not stage downgrade snapshot {} for restore: {error}",
+            snapshot_path.display()
+        )
+    })?;
+    if let Err(error) = set_private_file_permissions(&partial) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "could not set 0600 permissions on staged restore {}: {error}",
+            partial.display()
+        ));
+    }
+    if let Err(reason) = verify(&partial, Some(restored_version)) {
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "staged downgrade restore {} failed verification: {reason}",
+            partial.display()
+        ));
+    }
+
+    let archived_path = next_downgrade_archive_path(profile, found_version);
+    std::fs::rename(profile, &archived_path).map_err(|error| {
+        let _ = std::fs::remove_file(&partial);
+        format!(
+            "could not archive newer workbench profile {} to {}: {error}",
+            profile.display(),
+            archived_path.display()
+        )
+    })?;
+    let _ = set_private_file_permissions(&archived_path);
+
+    // Move SQLite WAL/SHM companions alongside the archived newer database so
+    // stale WAL frames from the newer schema are never replayed on the restored
+    // snapshot and the archived database stays recoverable.
+    for suffix in ["-wal", "-shm"] {
+        let src_comp = PathBuf::from(format!("{}{suffix}", profile.display()));
+        if std::fs::symlink_metadata(&src_comp).is_ok() {
+            let dst_comp = PathBuf::from(format!("{}{suffix}", archived_path.display()));
+            if let Err(error) = std::fs::rename(&src_comp, &dst_comp) {
+                eprintln!(
+                    "dc-store: could not archive companion {} to {}: {error}",
+                    src_comp.display(),
+                    dst_comp.display()
+                );
+                let _ = std::fs::remove_file(&src_comp);
+            } else {
+                let _ = set_private_file_permissions(&dst_comp);
+            }
+        }
+    }
+
+    if let Err(error) = std::fs::rename(&partial, profile) {
+        // Attempt to put the archived database back if final rename failed.
+        let _ = std::fs::rename(&archived_path, profile);
+        let _ = std::fs::remove_file(&partial);
+        return Err(format!(
+            "could not move restored snapshot into {}: {error}",
+            profile.display()
+        ));
+    }
+    let _ = set_private_file_permissions(profile);
+
+    eprintln!(
+        "dc-store: workbench profile {} was at schema {found_version} (newer than {max_compatible_version}); archived to {} and restored schema {restored_version} snapshot {}",
+        profile.display(),
+        archived_path.display(),
+        snapshot_path.display()
+    );
+
+    Ok(Some(DowngradeRestoreReport {
+        from_version: found_version,
+        restored_version,
+        archived_path,
+        snapshot_path,
+    }))
+}
+
 /// Every `pre-schema` backup beside `profile`, newest schema first. An
 /// unreadable directory is no candidates: nothing is removed on a listing that
 /// could not be made.
-fn candidates(profile: &Path) -> Vec<(i64, PathBuf)> {
+pub(super) fn candidates(profile: &Path) -> Vec<(i64, PathBuf)> {
     let (Some(dir), Some(name)) = (
         profile.parent().map(|dir| {
             if dir.as_os_str().is_empty() {
@@ -407,5 +565,157 @@ mod tests {
         ] {
             assert_eq!(version(other), None, "{other}");
         }
+    }
+
+    struct TempDir(PathBuf);
+    impl TempDir {
+        fn new(label: &str) -> Self {
+            static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "dc-store-backups-{label}-{}-{n}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).expect("create temp dir");
+            Self(dir)
+        }
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn downgrade_restore_archives_newer_db_and_restores_highest_compatible_snapshot() {
+        let dir = TempDir::new("downgrade-restore");
+        let profile = dir.path().join("workbench.sqlite");
+        // Seed a valid profile at WORKBENCH_SCHEMA via Store::open + workbench_request.
+        {
+            let store = crate::Store::open(&profile).expect("open");
+            store
+                .workbench_request("items.list", r#"{"limit":1}"#)
+                .expect("init workbench");
+        }
+        let target = crate::workbench::WORKBENCH_SCHEMA;
+        let newer = target + 1;
+
+        // Create two verified snapshots: target-1 and target.
+        let snap_older = dir
+            .path()
+            .join(format!("workbench.sqlite.pre-schema-{}.bak", target - 1));
+        let snap_match = dir
+            .path()
+            .join(format!("workbench.sqlite.pre-schema-{target}.bak"));
+        {
+            let conn = Connection::open(&profile).expect("open raw");
+            conn.execute("VACUUM INTO ?1", [snap_match.to_str().unwrap()])
+                .expect("vacuum match");
+            conn.execute("VACUUM INTO ?1", [snap_older.to_str().unwrap()])
+                .expect("vacuum older");
+        }
+        // Stamp snap_older at target - 1 so it verifies at target - 1.
+        Connection::open(&snap_older)
+            .expect("open older")
+            .execute("UPDATE work_meta SET version=?1 WHERE id=1", [target - 1])
+            .expect("stamp older");
+
+        // Bump active profile to newer version (`WORKBENCH_SCHEMA + 1`) and create a dummy -wal.
+        Connection::open(&profile)
+            .expect("open active")
+            .execute("UPDATE work_meta SET version=?1 WHERE id=1", [newer])
+            .expect("stamp newer");
+        let wal = dir.path().join("workbench.sqlite-wal");
+        std::fs::write(&wal, b"newer-wal-bytes").expect("write wal");
+
+        // Opening via Store::open must archive newer DB (and -wal) and restore `target` snapshot.
+        let store = crate::Store::open(&profile).expect("open after downgrade");
+        store
+            .workbench_request("items.list", r#"{"limit":1}"#)
+            .expect("items.list must succeed after downgrade restore");
+
+        // Active profile must now be at `target`.
+        let active_version: i64 = Connection::open(&profile)
+            .unwrap()
+            .query_row("SELECT version FROM work_meta WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_version, target);
+
+        // Newer DB must be archived (not deleted), and its -wal companion archived alongside it.
+        let archived: Vec<PathBuf> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+                    n.starts_with(&format!("workbench.sqlite.downgrade-v{newer}-"))
+                        && n.ends_with(".bak")
+                })
+            })
+            .collect();
+        assert_eq!(archived.len(), 1, "expected exactly one archived newer db");
+        let archived_version: i64 = Connection::open_with_flags(
+            &archived[0],
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )
+        .unwrap()
+        .query_row("SELECT version FROM work_meta WHERE id=1", [], |r| r.get(0))
+        .unwrap();
+        assert_eq!(archived_version, newer);
+        let archived_wal = PathBuf::from(format!("{}-wal", archived[0].display()));
+        assert!(
+            archived_wal.is_file(),
+            "WAL companion must be archived beside newer DB"
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(&profile).unwrap().permissions().mode() & 0o777;
+            assert_eq!(
+                mode, 0o600,
+                "restored workbench.sqlite must have 0o600 permissions"
+            );
+            let arch_mode = std::fs::metadata(&archived[0])
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(
+                arch_mode, 0o600,
+                "archived workbench.sqlite must have 0o600 permissions"
+            );
+        }
+    }
+
+    #[test]
+    fn downgrade_without_compatible_snapshot_leaves_newer_db_untouched() {
+        let dir = TempDir::new("downgrade-no-snap");
+        let profile = dir.path().join("workbench.sqlite");
+        {
+            let store = crate::Store::open(&profile).expect("open");
+            store
+                .workbench_request("items.list", r#"{"limit":1}"#)
+                .expect("init workbench");
+        }
+        let newer = crate::workbench::WORKBENCH_SCHEMA + 1;
+        Connection::open(&profile)
+            .unwrap()
+            .execute("UPDATE work_meta SET version=?1 WHERE id=1", [newer])
+            .unwrap();
+
+        let store = crate::Store::open(&profile).expect("open");
+        let err = store
+            .workbench_request("items.list", r#"{"limit":1}"#)
+            .expect_err("must still refuse schema_unsupported when no snapshot exists");
+        assert_eq!(err.code, "schema_unsupported");
+        let active_version: i64 = Connection::open(&profile)
+            .unwrap()
+            .query_row("SELECT version FROM work_meta WHERE id=1", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(active_version, newer);
     }
 }

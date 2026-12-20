@@ -30,6 +30,7 @@ export interface ProposalSessionFile {
 export interface ProposalSessionSnapshot {
   repo_path: string;
   proposal_ref: string;
+  target_branch?: string | null;
   proposal_commit_oid: string;
   tip_oid: string;
   source_commit_oid: string;
@@ -63,6 +64,33 @@ export interface ResolvedProposalTree {
   keys: ConflictFileKey[];
 }
 
+export interface LandResolvedProposalInput {
+  proposal_ref: string;
+  target_branch: string;
+  expected_proposal_commit_oid: string | null;
+  expected_target_tip_oid: string | null;
+  tree_oid: string | null;
+  resolutions: ProposalFileResolutionInput[];
+  resolver: string | null;
+  requested_by: string | null;
+  commit_message: string | null;
+}
+
+export interface ResolvedProposalLandOutcome {
+  proposal_ref: string;
+  target_branch: string;
+  source_commit_oid: string;
+  tree_oid: string;
+  verified_tree_oid: string;
+  landed_oid: string;
+  green_ref_advanced: boolean;
+  green_ref_note: string | null;
+  checkout_advanced: boolean;
+  checkout_note: string | null;
+  proposal_dropped: boolean;
+  proposes: boolean;
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -75,6 +103,14 @@ export async function buildResolvedProposalTree(
   request: BuildProposalTreeInput,
 ): Promise<ResolvedProposalTree> {
   return invoke<ResolvedProposalTree>("cmd_build_resolved_proposal_tree", { repoPath, request });
+}
+
+/** Verifies a resolved conflict proposal in scratch, evaluates `decide_land`, and lands via CAS. */
+export async function landResolvedProposal(
+  repoPath: string,
+  request: LandResolvedProposalInput,
+): Promise<ResolvedProposalLandOutcome> {
+  return invoke<ResolvedProposalLandOutcome>("cmd_land_resolved_proposal", { repoPath, request });
 }
 
 export interface ConflictStage {

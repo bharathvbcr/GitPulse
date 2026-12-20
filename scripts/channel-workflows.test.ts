@@ -95,7 +95,7 @@ describe("release.yml", () => {
     expect(job(release, "release")).toContain("uses: ./.github/workflows/build-installers.yml");
     expect(job(release, "release")).toContain("commit: ${{ needs.preflight.outputs.commit }}");
     const publish = job(release, "publish");
-    expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli]");
+    expect(publish).toContain("needs: [preflight, tests, prepare, release, sign, headless-cli, headless-suite]");
     expect(publish).toContain("name: release-signatures");
     expect(publish).toContain("expectedUploadNames");
     expect(publish).not.toContain("bun install");

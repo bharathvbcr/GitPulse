@@ -1080,6 +1080,7 @@ pub struct ProposalSessionFile {
 pub struct ProposalSessionSnapshot {
     pub repo_path: String,
     pub proposal_ref: String,
+    pub target_branch: Option<String>,
     pub proposal_commit_oid: String,
     pub tip_oid: String,
     pub source_commit_oid: String,
@@ -1304,9 +1305,28 @@ pub fn load_proposal_for_session(
         });
     }
 
+    let target_branch = git_text(
+        &repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )
+    .ok()
+    .and_then(|raw| {
+        raw.lines().find_map(|branch| {
+            let branch = branch.trim();
+            if branch.is_empty() {
+                return None;
+            }
+            land_proposals::branch_proposal_hash(branch)
+                .ok()
+                .filter(|h| h == &pkg.summary.branch_hash)
+                .map(|_| branch.to_string())
+        })
+    });
+
     Ok(ProposalSessionSnapshot {
         repo_path: repo.to_string_lossy().into_owned(),
         proposal_ref: pkg.summary.ref_name,
+        target_branch,
         proposal_commit_oid: pkg.summary.proposal_commit_oid,
         tip_oid: pkg.summary.tip_oid,
         source_commit_oid: pkg.summary.source_commit_oid,

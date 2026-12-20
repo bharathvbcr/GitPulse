@@ -651,3 +651,97 @@ describe("agent settings deep-links", () => {
     expect(source).toContain("requestedSetting: requestedSettingsSetting");
   });
 });
+
+describe("global Git shortcut guards and awaited lazy palette open", () => {
+  const { script } = scriptAndTemplate(source);
+
+  function caseBlock(action: string, nextMarker: string): string {
+    const start = script.indexOf(`case "${action}":`);
+    expect(start, `missing case "${action}"`).toBeGreaterThan(-1);
+    const end = script.indexOf(nextMarker, start);
+    expect(end, `missing end marker ${nextMarker} after ${action}`).toBeGreaterThan(start);
+    return script.slice(start, end);
+  }
+
+  it("guards working-tree file shortcuts with selectionKind === 'file' and status membership", () => {
+    const stageBlock = caseBlock("git.stage_file", 'case "git.unstage_file":');
+    const unstageBlock = caseBlock("git.unstage_file", 'case "git.discard_changes":');
+    const discardBlock = caseBlock("git.discard_changes", 'case "git.quick_commit":');
+
+    for (const [name, block] of [
+      ["git.stage_file", stageBlock],
+      ["git.unstage_file", unstageBlock],
+      ["git.discard_changes", discardBlock],
+    ] as const) {
+      expect(block, `${name} must guard selectionKind === "file"`).toContain(
+        '$repoStore.selectionKind === "file"',
+      );
+      expect(block, `${name} must guard working-tree status membership`).toContain(
+        "$repoStore.statuses.some((s) => s.path === filePath)",
+      );
+    }
+  });
+
+  it("routes all nine global Git mutation shortcuts through runGitShortcutMutation and reportFailure", () => {
+    expect(script).toContain('import { reportFailure } from "./lib/stores/mutationOutcome"');
+    const helperStart = script.indexOf("async function runGitShortcutMutation(");
+    expect(helperStart).toBeGreaterThan(-1);
+    const helperEnd = script.indexOf("async function openSettingsSection(", helperStart);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    const helperBody = script.slice(helperStart, helperEnd);
+    expect(helperBody).toContain("const outcome = await pending;");
+    expect(helperBody).toContain("return reportFailure(outcome, what);");
+
+    const dispatchStart = script.indexOf("const dispatchKeyAction =");
+    const checkoutPos = script.indexOf('case "git.checkout_branch":', dispatchStart);
+    expect(dispatchStart).toBeGreaterThan(-1);
+    expect(checkoutPos).toBeGreaterThan(dispatchStart);
+    const gitCases = script.slice(dispatchStart, checkoutPos);
+
+    for (const call of [
+      "repoStore.stageFile(",
+      "repoStore.unstageFile(",
+      "repoStore.discardChanges(",
+      "repoStore.fetch(",
+      "repoStore.pull(",
+      "repoStore.push(",
+      "repoStore.stashSave(",
+      "repoStore.stashPop(",
+      "repoStore.createBranch(",
+    ]) {
+      expect(gitCases, `${call} must be wrapped in runGitShortcutMutation`).toMatch(
+        new RegExp(`runGitShortcutMutation\\(\\s*${call.replace(".", "\\.").replace("(", "\\(")}`),
+      );
+    }
+  });
+
+  it("awaits loadCommandPalette() and tick() before dispatching initialQuery without bumping paletteOpenSignal", () => {
+    const helperStart = script.indexOf("async function openCommandPaletteWithQuery(");
+    expect(helperStart).toBeGreaterThan(-1);
+    const helperEnd = script.indexOf("async function runGitShortcutMutation(", helperStart);
+    expect(helperEnd).toBeGreaterThan(helperStart);
+    const helperBody = script.slice(helperStart, helperEnd);
+
+    expect(helperBody).toContain("paletteMounted = true;");
+    expect(helperBody).not.toContain("paletteOpenSignal");
+    expect(helperBody).toContain("await loadCommandPalette();");
+    expect(helperBody).toContain("await tick();");
+    expect(helperBody.indexOf("await loadCommandPalette();")).toBeLessThan(
+      helperBody.indexOf('window.dispatchEvent(new CustomEvent("gitpulse:palette"'),
+    );
+    expect(helperBody).toContain("{ initialQuery }");
+
+    const deferredStart = script.indexOf("const openDeferredPalette =");
+    const deferredEnd = script.indexOf('window.addEventListener("gitpulse:palette", openDeferredPalette)', deferredStart);
+    expect(deferredStart).toBeGreaterThan(-1);
+    expect(deferredEnd).toBeGreaterThan(deferredStart);
+    const deferredBody = script.slice(deferredStart, deferredEnd);
+    expect(deferredBody).toContain("detail?.initialQuery");
+    expect(deferredBody).toContain("openCommandPaletteWithQuery(initialQuery)");
+
+    const checkoutBlock = caseBlock("git.checkout_branch", 'case "agents.open":');
+    expect(checkoutBlock).toContain('openCommandPaletteWithQuery("@")');
+    expect(checkoutBlock).not.toContain("openCommandPalette()");
+  });
+});
+

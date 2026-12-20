@@ -20,6 +20,7 @@
   import { shortcutTextLabel } from "../../ui/platformCopy";
   import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
+  import { describeError } from "../../ui/copy/describeFailure";
   import { terminalDropZones } from "../../terminal/dropZoneRegistry";
   import { extractClipboardImageFiles } from "../../mavi/attachments";
   import type { MaviModeId } from "../../mavi/client";
@@ -27,10 +28,13 @@
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
+    createRepoFileTriggerLoader,
     detectTrigger,
+    failedAgentCatalogLaunchers,
     filterAgentModels,
     filterRepoFiles,
     filterSlashCommands,
+    formatAgentCatalogError,
     type AgentModelOption,
     type SlashCommandItem,
     type TriggerKind,
@@ -122,8 +126,19 @@
 
   let repoFiles = $state<readonly string[]>([]);
   let filesLoading = $state(false);
-  let loadedRepoPath = "";
+  let filesError = $state<string | null>(null);
   let modelsRequested = false;
+
+  const repoFileLoader = createRepoFileTriggerLoader({
+    list: listRepoFiles,
+    peek: peekRepoListing,
+    describeError: (err) => describeError(err, "files"),
+    onChange: (state) => {
+      repoFiles = state.files;
+      filesLoading = state.loading;
+      filesError = state.error;
+    },
+  });
 
   let textClass = $derived(textSize === "sm" ? "text-xs" : textSize === "lg" ? "text-base" : "text-sm");
   let modChord = $derived(shortcutTextLabel("⌘↵", $hostPlatform.os));
@@ -147,6 +162,9 @@
   let agyCatalogState = $derived($agentModelCatalogs.agy);
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+  );
+  let modelsError = $derived(
+    formatAgentCatalogError({ claude: claudeCatalogState, agy: agyCatalogState }),
   );
   let agentModelOptions = $derived.by(() => {
     const claudeModels =
@@ -196,24 +214,9 @@
   });
 
   $effect(() => {
-    const path = repoPath;
-    if (path !== loadedRepoPath) {
-      loadedRepoPath = "";
-      repoFiles = path ? (peekRepoListing(path) ?? []) : [];
-    }
-    if (activeTrigger?.kind === "@" && path && loadedRepoPath !== path) {
-      loadedRepoPath = path;
-      filesLoading = true;
-      void listRepoFiles(path)
-        .then((files) => {
-          if (repoPath === path) repoFiles = files;
-        })
-        .catch(() => {
-          /* keep whatever listing is already held */
-        })
-        .finally(() => {
-          if (repoPath === path) filesLoading = false;
-        });
+    repoFileLoader.syncRepo(repoPath);
+    if (activeTrigger?.kind === "@") {
+      repoFileLoader.ensure(repoPath);
     }
   });
 
@@ -224,6 +227,18 @@
       void loadAgentModels("agy");
     }
   });
+
+  function handleRetryFiles() {
+    repoFileLoader.retry(repoPath);
+  }
+
+  function handleRetryModels() {
+    const failed = failedAgentCatalogLaunchers({ claude: claudeCatalogState, agy: agyCatalogState });
+    const targets = failed.length > 0 ? failed : (["claude", "agy"] as const);
+    for (const launcher of targets) {
+      void loadAgentModels(launcher, true);
+    }
+  }
 
   function syncCaret() {
     if (!field) return;
@@ -580,12 +595,16 @@
         commands={slashCommands}
         files={matchedFiles}
         {filesLoading}
+        {filesError}
         agentModels={matchedModels}
         {modelsLoading}
+        {modelsError}
         selectedIndex={effectiveSelectedIndex}
         onSelectCommand={handleSelectCommand}
         onSelectFile={handleSelectFile}
         onSelectAgentModel={handleSelectAgentModel}
+        onRetryFiles={handleRetryFiles}
+        onRetryModels={handleRetryModels}
         onHoverIndex={(index) => (selectedIndex = index)}
         onClose={() => {
           if (activeTrigger) dismissedKey = `${activeTrigger.kind}:${activeTrigger.start}`;

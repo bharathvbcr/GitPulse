@@ -79,7 +79,7 @@ fn cursor_payload(event: &str, repo: &std::path::Path) -> Value {
 #[test]
 fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additional_context() {
     let commands = shipped_commands();
-    assert_eq!(commands.len(), 2, "{commands:?}");
+    assert_eq!(commands.len(), 3, "{commands:?}");
     let serial = crate::test_support::env::env_serial();
     let dir = tempfile::tempdir().unwrap();
     let home = dir.path().join("home");
@@ -93,14 +93,24 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
         .remove(crate::alerts::bridge::SESSION_ENV)
         .remove(AGENT_KIND_ENV);
 
+    let mut saw_pre_tool_guard = false;
     for (event, command) in commands {
         let words: Vec<&str> = command.split_whitespace().collect();
-        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
         assert!(
             SUBCOMMANDS.contains(&words[1]),
             "{event}: waylode-hook does not know {}",
             words[1]
         );
+        if event == "preToolUse" {
+            assert_eq!(
+                words,
+                ["waylode-hook", "collision-guard"],
+                "{event}: {command}"
+            );
+            saw_pre_tool_guard = true;
+            continue;
+        }
+        assert_eq!(words, ["waylode-hook", "peer-inbox"], "{event}: {command}");
 
         let mailbox = Mailbox::at_default().unwrap();
         mailbox
@@ -134,4 +144,8 @@ fn every_shipped_cursor_hook_runs_peer_inbox_and_a_cursor_payload_gets_additiona
             "{event}: the delivered message is claimed"
         );
     }
+    assert!(
+        saw_pre_tool_guard,
+        "cursor-hooks.json must register preToolUse collision-guard"
+    );
 }

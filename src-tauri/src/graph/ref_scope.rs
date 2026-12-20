@@ -43,6 +43,122 @@ pub enum RefScope {
     All,
 }
 
+/// Default cap on active local and remote refs when bounded ref-scope mode
+/// triggers automatically on repositories with many branches or worktrees.
+pub const DEFAULT_REF_CAP: usize = 32;
+
+/// Number of active local + remote refs above which automatic bounded ref-scope
+/// mode engages (`max_refs: None`). Repositories at or below this threshold
+/// keep the full uncapped `RefScope::Named` walk.
+pub const AUTO_BOUNDED_REF_THRESHOLD: usize = 50;
+
+/// Bounded-width configuration for [`RefScope::Named`].
+///
+/// Repositories with 50+ active worktrees or branches open unbounded concurrent
+/// lanes under `--branches --remotes`. Bounding the ref set caps both the
+/// history walk and the decoration listing from ONE resolved list so the
+/// invariant ("everything drawn is named") holds with zero unlabeled lanes.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct RefScopeBounds {
+    /// Cap on active local + remote refs:
+    /// - `None`: automatic — uncapped up to [`AUTO_BOUNDED_REF_THRESHOLD`] (50),
+    ///   capped to [`DEFAULT_REF_CAP`] (32) when active branches + remotes exceed 50.
+    /// - `Some(0)`: explicitly Unlimited — restores the full uncapped `RefScope::Named` walk.
+    /// - `Some(n)` (`n > 0`): cap active local + remote refs to `n` (never dropping
+    ///   pinned refs: HEAD, the default mainline branch, and `pinned_refs`).
+    pub max_refs: Option<usize>,
+    /// Specific branch or ref names (short name such as `feature/x` or `origin/x`,
+    /// or full refname such as `refs/heads/feature/x`) that must always be kept
+    /// even when they fall outside the top-N recent ref cap.
+    #[serde(default)]
+    pub pinned_refs: Vec<String>,
+}
+
+impl RefScopeBounds {
+    /// Automatic bounded mode (uncapped <= 50 refs, capped at 32 when > 50).
+    pub fn auto() -> Self {
+        Self {
+            max_refs: None,
+            pinned_refs: Vec::new(),
+        }
+    }
+
+    /// Explicitly uncapped (`Some(0)`), restoring the full `RefScope::Named` walk.
+    pub fn unlimited() -> Self {
+        Self {
+            max_refs: Some(0),
+            pinned_refs: Vec::new(),
+        }
+    }
+
+    /// Explicitly capped to `limit` active refs (0 means unlimited).
+    pub fn capped(limit: usize) -> Self {
+        Self {
+            max_refs: Some(limit),
+            pinned_refs: Vec::new(),
+        }
+    }
+
+    /// Constructs bounds from IPC arguments with normalized, deduplicated pinned refs.
+    pub fn from_ipc(max_refs: Option<usize>, pinned_refs: Option<Vec<String>>) -> Self {
+        let mut pinned = pinned_refs.unwrap_or_default();
+        for item in &mut pinned {
+            *item = item.trim().to_string();
+        }
+        pinned.retain(|s| !s.is_empty());
+        pinned.sort();
+        pinned.dedup();
+        Self {
+            max_refs,
+            pinned_refs: pinned,
+        }
+    }
+
+    /// Returns the active ref cap for a repository with `active_ref_count` local
+    /// and remote refs, or `None` when the walk should stay uncapped.
+    pub fn effective_cap(&self, active_ref_count: usize) -> Option<usize> {
+        match self.max_refs {
+            Some(0) => None,
+            Some(cap) => (active_ref_count > cap).then_some(cap),
+            None => (active_ref_count > AUTO_BOUNDED_REF_THRESHOLD).then_some(DEFAULT_REF_CAP),
+        }
+    }
+}
+
+/// Plain-text completeness notice when bounded ref-scope mode excludes older
+/// local or remote refs, or `None` when nothing was excluded.
+pub fn bounded_ref_cap_notice(
+    cap: usize,
+    branches_excluded: usize,
+    remotes_excluded: usize,
+) -> Option<String> {
+    if branches_excluded == 0 && remotes_excluded == 0 {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if branches_excluded > 0 {
+        parts.push(format!(
+            "{branches_excluded} older local {}",
+            if branches_excluded == 1 {
+                "branch"
+            } else {
+                "branches"
+            }
+        ));
+    }
+    if remotes_excluded > 0 {
+        parts.push(format!(
+            "{remotes_excluded} older remote {}",
+            if remotes_excluded == 1 { "ref" } else { "refs" }
+        ));
+    }
+    Some(format!(
+        "Bounded ref scope active (cap: {cap}): {} not drawn (HEAD and default branch are pinned). \
+         Widen the ref cap or switch to Unlimited to show all branches.",
+        parts.join(" and ")
+    ))
+}
+
 /// The namespaces [`RefScope::Named`] covers, as `for-each-ref` patterns.
 ///
 /// These are the prefixes [`crate::graph::list_ref_decorations`] knows how to

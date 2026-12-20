@@ -120,6 +120,10 @@ pub struct FileClaim {
     /// should prefer over the process table.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cwd: Option<String>,
+    /// Symbol-level ownership projected from `AgentLaneClaim::claimed_symbols`
+    /// (empty for whole-file claims).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub claimed_symbols: Vec<String>,
 }
 
 /// What a read found: the live rows, and how many lines it could not use.
@@ -267,6 +271,9 @@ fn validate(claim: &FileClaim) -> Result<(), String> {
     if let Some(cwd) = &claim.cwd {
         bounded(cwd, "a claim cwd")?;
     }
+    for symbol in &claim.claimed_symbols {
+        bounded(symbol, "a claim symbol")?;
+    }
     Ok(())
 }
 
@@ -318,6 +325,13 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
             .map(str::to_string)
             .unwrap_or_else(|| worktree.display().to_string());
         let run_id = Some(format!("lane:{}", lane.agent_id));
+        let mut claimed_symbols = Vec::new();
+        for raw_symbol in &lane.claimed_symbols {
+            let trimmed = raw_symbol.trim();
+            if !trimmed.is_empty() && !claimed_symbols.iter().any(|existing| existing == trimmed) {
+                claimed_symbols.push(trimmed.to_string());
+            }
+        }
         for raw_path in &lane.claimed_files {
             let Ok(path) = normalize_rel(raw_path) else {
                 continue;
@@ -330,6 +344,7 @@ pub fn read_unified(worktree: &Path, now_ms: u64) -> Result<StoreRead, String> {
                 worktree: wt.clone(),
                 ts_ms: lane.updated_at_ms,
                 cwd: lane.worktree_path.clone(),
+                claimed_symbols: claimed_symbols.clone(),
             });
         }
     }
@@ -390,6 +405,7 @@ pub fn record_observed_with(
         worktree: worktree.display().to_string(),
         ts_ms: now_ms,
         cwd: Some(cwd.to_string()),
+        claimed_symbols: Vec::new(),
     };
     append_claims_with(
         &store_path(&common),
@@ -424,6 +440,7 @@ pub fn declare(
             worktree: worktree.to_string(),
             ts_ms: now_ms,
             cwd: None,
+            claimed_symbols: Vec::new(),
         });
     }
     append_claims_with(
@@ -608,6 +625,7 @@ pub(crate) fn transfer_file_claims_with_holders(
             worktree: to_wt_str.clone(),
             ts_ms: now_ms,
             cwd: Some(to_wt_str.clone()),
+            claimed_symbols: Vec::new(),
         });
     }
 
@@ -1628,6 +1646,7 @@ mod tests {
             worktree: "/worktree".into(),
             ts_ms: ts,
             cwd: Some("/worktree".into()),
+            claimed_symbols: Vec::new(),
         }
     }
 
@@ -2304,6 +2323,7 @@ mod tests {
                     worktree: "/wt".into(),
                     ts_ms: now,
                     cwd: None,
+                    claimed_symbols: Vec::new(),
                 },
                 FileClaim {
                     source: ClaimSource::Observed,
@@ -2313,6 +2333,7 @@ mod tests {
                     worktree: "/wt".into(),
                     ts_ms: now,
                     cwd: None,
+                    claimed_symbols: Vec::new(),
                 },
             ],
             cap,
@@ -2332,6 +2353,7 @@ mod tests {
                 worktree: "/wt".into(),
                 ts_ms: now + 1 + i,
                 cwd: None,
+                claimed_symbols: Vec::new(),
             });
         }
         append_entries_with(
@@ -2423,6 +2445,51 @@ mod tests {
         assert!(
             after_evict.dropped >= 1,
             "evicted future rows must increment dropped via EvictedMarker: {after_evict:?}"
+        );
+    }
+
+    #[test]
+    fn read_unified_retains_claimed_symbols_from_live_agent_lane_claims() {
+        let repo = crate::test_support::git_repo();
+        let other_wt = tempfile::tempdir().unwrap();
+        let now = now_ms();
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo.path()).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        fs::create_dir_all(&lanes_dir).unwrap();
+        let claims_payload = serde_json::json!({
+            "version": 1,
+            "lanes": [
+                {
+                    "agent_id": "cursor-worker-1",
+                    "branch": "feat/symbols",
+                    "worktree_path": other_wt.path().to_string_lossy(),
+                    "sparse_cone": [],
+                    "claimed_files": ["src/shared.rs"],
+                    "claimed_symbols": ["parse_header", "  render_body ", "parse_header", ""],
+                    "updated_at_ms": now,
+                    "expires_at_ms": now + 60_000,
+                    "session_id": "sess-cursor-1"
+                }
+            ]
+        });
+        fs::write(
+            lanes_dir.join("claims.json"),
+            serde_json::to_string_pretty(&claims_payload).unwrap(),
+        )
+        .unwrap();
+
+        let unified = read_unified(repo.path(), now).unwrap();
+        assert!(!unified.untrusted);
+        let projected = unified
+            .rows
+            .iter()
+            .find(|row| row.run_id.as_deref() == Some("lane:cursor-worker-1"))
+            .expect("live lane claim must be projected into unified claims");
+        assert_eq!(projected.source, ClaimSource::Declared);
+        assert_eq!(projected.path, "src/shared.rs");
+        assert_eq!(
+            projected.claimed_symbols,
+            vec!["parse_header".to_string(), "render_body".to_string()]
         );
     }
 }

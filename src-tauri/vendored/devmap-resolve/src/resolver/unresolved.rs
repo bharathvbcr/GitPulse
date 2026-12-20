@@ -1269,6 +1269,16 @@ impl Resolver {
             }
         }
 
+        // JS/TS string-literal receivers (`"x".repeat(4)`, `'a,b'.split(',')`,
+        // `` `hi ${name}`.trim() ``): classified strictly by receiver literal
+        // syntax, never by `callee_name`.
+        if family == LangFamily::JsTs
+            && matches!(position, UsePosition::Value { .. })
+            && Self::is_jsts_string_literal_receiver(receiver)
+        {
+            return UnresolvedClass::Builtin;
+        }
+
         // Rust call-result and chained receivers returning `Result`, `Option`,
         // or another `RUST_PRELUDE_TYPES` member from a resolved repo-local
         // declaration (e.g. `Store::open(&p).unwrap()`, `resolver.resolve_all(&e).unwrap()`,
@@ -1322,6 +1332,96 @@ impl Resolver {
                         .chars()
                         .all(|character| character.is_ascii_alphanumeric() || character == '_')
             })
+    }
+
+    /// Whether `receiver` is a single JS/TS string literal (`"..."`, `'...'`,
+    /// or `` `...` ``), including long single literals truncated with `\u{2026}`
+    /// by `bound_receiver_text`.
+    ///
+    /// Rejects compound expressions that merely start with a string literal
+    /// (such as `"x".repeat` or `"a" === "b"`) by requiring the matching
+    /// unescaped closing delimiter to appear at the very end of `receiver`.
+    fn is_jsts_string_literal_receiver(receiver: &str) -> bool {
+        let mut chars = receiver.chars().peekable();
+        let Some(open) = chars.next() else {
+            return false;
+        };
+        match open {
+            '"' | '\'' => {
+                let mut escaped = false;
+                let mut saw_body = false;
+                let mut last_char = None;
+                while let Some(ch) = chars.next() {
+                    last_char = Some(ch);
+                    if escaped {
+                        escaped = false;
+                        saw_body = true;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        saw_body = true;
+                        continue;
+                    }
+                    if ch == open {
+                        return chars.peek().is_none();
+                    }
+                    saw_body = true;
+                }
+                saw_body && last_char == Some('\u{2026}')
+            }
+            '`' => {
+                let mut escaped = false;
+                let mut interp_depth: usize = 0;
+                let mut inner_quote: Option<char> = None;
+                let mut saw_body = false;
+                let mut last_char = None;
+                while let Some(ch) = chars.next() {
+                    last_char = Some(ch);
+                    if interp_depth == 0 {
+                        if escaped {
+                            escaped = false;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '$' && chars.peek() == Some(&'{') {
+                            let _ = chars.next();
+                            interp_depth = 1;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '`' {
+                            return chars.peek().is_none();
+                        }
+                        saw_body = true;
+                    } else if let Some(q) = inner_quote {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == q {
+                            inner_quote = None;
+                        }
+                        saw_body = true;
+                    } else {
+                        match ch {
+                            '\'' | '"' => inner_quote = Some(ch),
+                            '{' => interp_depth += 1,
+                            '}' => interp_depth -= 1,
+                            _ => {}
+                        }
+                        saw_body = true;
+                    }
+                }
+                saw_body && last_char == Some('\u{2026}')
+            }
+            _ => false,
+        }
     }
 
     /// Whether a Rust chained receiver expression is a clean chain rooted at a

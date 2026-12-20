@@ -3,10 +3,10 @@
 
 //! `waylode worktree <args...>` delegation to `waylode-worktree`.
 
+use crate::engine::process::find_external_tool_with;
 use std::ffi::OsString;
 use std::io::Write;
 use std::path::PathBuf;
-use waylode_lib::engine::process::find_external_tool_with;
 
 pub fn locate_worktree_binary() -> Option<PathBuf> {
     if let Some(explicit) = std::env::var_os("WAYLODE_WORKTREE_BIN").filter(|v| !v.is_empty()) {
@@ -57,7 +57,7 @@ pub fn run(args: &[OsString]) -> i32 {
         );
         return 1;
     };
-    match waylode_lib::procguard::run_passthrough(&bin, args) {
+    match crate::procguard::run_passthrough(&bin, args) {
         Ok(status) => status.code().unwrap_or(1),
         Err(err) => {
             let _ = writeln!(

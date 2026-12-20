@@ -2,8 +2,10 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { HANDOFF_MODEL_CHOICES } from "../terminal/agentDefaults";
+import type { CatalogState } from "../terminal/agentModelCatalog";
 
 export type TriggerKind = "/" | "@" | "&";
+export type TriggerAgentKind = "claude" | "agy";
 
 export interface ActiveTrigger {
   readonly kind: TriggerKind;
@@ -492,4 +494,154 @@ export function filterAgentModels(
   }
 
   return [...prefixHits, ...substringHits].slice(0, limit);
+}
+
+const CATALOG_AGENT_LABELS: Record<TriggerAgentKind, string> = {
+  claude: "Claude Code",
+  agy: "Antigravity",
+};
+
+/**
+ * Returns the launchers whose model catalog load is currently in a failed
+ * state, preserving the menu's display order (`claude`, then `agy`).
+ */
+export function failedAgentCatalogLaunchers(catalogs: {
+  claude?: CatalogState;
+  agy?: CatalogState;
+}): TriggerAgentKind[] {
+  const failed: TriggerAgentKind[] = [];
+  if (catalogs.claude?.status === "failed") failed.push("claude");
+  if (catalogs.agy?.status === "failed") failed.push("agy");
+  return failed;
+}
+
+/**
+ * Combines single- or dual-launcher model catalog errors for the `&` trigger
+ * menu so failed fetches surface clearly even when fallback options remain
+ * selectable below.
+ */
+export function formatAgentCatalogError(catalogs: {
+  claude?: CatalogState;
+  agy?: CatalogState;
+}): string | null {
+  const failures: Array<{ launcher: TriggerAgentKind; message: string }> = [];
+  for (const launcher of ["claude", "agy"] as const) {
+    const state = catalogs[launcher];
+    if (state?.status !== "failed") continue;
+    const message = state.message.trim() || "Couldn't load models.";
+    failures.push({ launcher, message });
+  }
+  if (failures.length === 0) return null;
+  if (failures.length === 1) {
+    const { launcher, message } = failures[0];
+    return `${CATALOG_AGENT_LABELS[launcher]}: ${message}`;
+  }
+  const [first, second] = failures;
+  if (first.message === second.message) {
+    return `${CATALOG_AGENT_LABELS[first.launcher]} & ${CATALOG_AGENT_LABELS[second.launcher]}: ${first.message}`;
+  }
+  return `${CATALOG_AGENT_LABELS[first.launcher]}: ${first.message} · ${CATALOG_AGENT_LABELS[second.launcher]}: ${second.message}`;
+}
+
+export interface RepoFileTriggerState {
+  readonly files: readonly string[];
+  readonly loading: boolean;
+  readonly error: string | null;
+}
+
+export interface RepoFileTriggerLoaderDeps {
+  readonly list: (repoPath: string, options?: { force?: boolean }) => Promise<readonly string[]>;
+  readonly peek: (repoPath: string) => readonly string[] | null;
+  readonly describeError: (err: unknown) => string;
+  readonly onChange: (state: RepoFileTriggerState) => void;
+}
+
+/**
+ * Coordinates `@` repository file listing for a composer:
+ * - Resets cached files, errors, and latches on repository switches, and
+ *   invalidates any in-flight response from the previous repository.
+ * - Clears the loaded-repo latch on failure while recording the failed repo
+ *   so reactive `$effect` re-runs do not spin in an automatic retry loop.
+ * - Keeps previously cached files visible when a forced retry fails.
+ */
+export function createRepoFileTriggerLoader(deps: RepoFileTriggerLoaderDeps) {
+  let activeRepoPath: string | null = null;
+  let loadedRepoPath = "";
+  let failedRepoPath = "";
+  let requestId = 0;
+  let state: RepoFileTriggerState = {
+    files: [],
+    loading: false,
+    error: null,
+  };
+
+  function publish(next: RepoFileTriggerState): void {
+    state = next;
+    deps.onChange(state);
+  }
+
+  function syncRepo(repoPath: string | null): void {
+    const normalized = repoPath || null;
+    if (normalized === activeRepoPath) return;
+    activeRepoPath = normalized;
+    loadedRepoPath = "";
+    failedRepoPath = "";
+    requestId += 1;
+    publish({
+      files: normalized ? (deps.peek(normalized) ?? []) : [],
+      loading: false,
+      error: null,
+    });
+  }
+
+  function startLoad(repoPath: string, force: boolean): Promise<void> {
+    loadedRepoPath = repoPath;
+    failedRepoPath = "";
+    const currentRequestId = ++requestId;
+    publish({
+      files: state.files,
+      loading: true,
+      error: null,
+    });
+    return deps
+      .list(repoPath, force ? { force: true } : undefined)
+      .then((files) => {
+        if (currentRequestId !== requestId || activeRepoPath !== repoPath) return;
+        publish({
+          files,
+          loading: false,
+          error: null,
+        });
+      })
+      .catch((err: unknown) => {
+        if (currentRequestId !== requestId || activeRepoPath !== repoPath) return;
+        loadedRepoPath = "";
+        failedRepoPath = repoPath;
+        publish({
+          files: state.files,
+          loading: false,
+          error: deps.describeError(err),
+        });
+      });
+  }
+
+  function ensure(repoPath: string | null): Promise<void> | null {
+    syncRepo(repoPath);
+    if (!activeRepoPath) return null;
+    if (loadedRepoPath === activeRepoPath || failedRepoPath === activeRepoPath) return null;
+    return startLoad(activeRepoPath, false);
+  }
+
+  function retry(repoPath: string | null): Promise<void> | null {
+    syncRepo(repoPath);
+    if (!activeRepoPath) return null;
+    return startLoad(activeRepoPath, true);
+  }
+
+  return {
+    syncRepo,
+    ensure,
+    retry,
+    getState: (): RepoFileTriggerState => state,
+  };
 }

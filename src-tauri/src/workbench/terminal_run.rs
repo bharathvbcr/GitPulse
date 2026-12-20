@@ -339,6 +339,12 @@ pub(super) fn spawn<R: tauri::Runtime>(
     };
     // Decided once, here, so the build is checked for the flags it is given.
     let hook = claude_hook::for_launch(&source.provider);
+    let collision_hook = claude_hook::for_collision_guard(&source.provider);
+    let _ = terminal_command::apply_provider_collision_gate(
+        &source.provider,
+        std::path::Path::new(&source.cwd),
+        collision_hook.binary(),
+    );
     let options = terminal_command::LaunchOptions {
         notify: crate::tool_config::session_alerts().configure_agents,
         setting_sources: sources.as_deref(),

@@ -49,7 +49,7 @@ describe("sync-contracts", () => {
     const dryRun = syncContracts({ checkouts, checkOnly: true });
     expect(dryRun.ok).toBe(false);
     expect(dryRun.updated.length).toBeGreaterThan(0);
-    expect(readFileSync(path.join(gp, "contracts/serve.ops.schema.json"), "utf8")).toBe("stale:serve.ops.schema.json\n");
+    expect(readFileSync(path.join(gp, "packages/shared-contracts/serve.ops.schema.json"), "utf8")).toBe("stale:serve.ops.schema.json\n");
 
     // Actual sync copies all files and regenerates CHECKSUMS.
     const applied = syncContracts({ checkouts });
@@ -58,7 +58,7 @@ describe("sync-contracts", () => {
     expect(sharedContractRows(checkouts).every((r) => r.verdict === "match")).toBe(true);
     expect(verifyChecksumsCompleteness(path.join(gp, "contracts"))).toEqual([]);
     expect(verifyChecksumsCompleteness(path.join(manvi, "contracts"))).toEqual([]);
-    expect(readFileSync(path.join(gp, "contracts/CHECKSUMS"), "utf8")).toContain("serve.ops.schema.json");
+    expect(readFileSync(path.join(gp, "contracts/CHECKSUMS"), "utf8")).toContain("devmap.mcp.schema.json");
     expect(readFileSync(path.join(gp, "contracts/CHECKSUMS"), "utf8")).toContain("edition-boundary.schema.json");
 
     // Second run under --check is clean and idempotent.

@@ -28,6 +28,7 @@
 
 <script lang="ts">
   import { EyeOff, ChevronDown, ChevronRight } from "@lucide/svelte";
+  import { interfaceStore } from "../stores/interfaceStore";
 
   /**
    * Completeness disclosures for a healthy graph load: history outside the
@@ -49,6 +50,9 @@
   let expanded = $state(false);
   const summary = $derived(noticeSummary(notices));
   const many = $derived(notices.length > 1);
+  const hasBoundedRefCapNotice = $derived(
+    notices.some((n) => n.includes("ref cap") || n.includes("capped to")),
+  );
 </script>
 
 {#if notices.length > 0}
@@ -77,6 +81,14 @@
       </span>
       {#if !expanded && summary.overflow}
         <span class="shrink-0 opacity-80">{summary.overflow}</span>
+      {/if}
+      {#if hasBoundedRefCapNotice && $interfaceStore.graphRefCap !== "unlimited"}
+        <button
+          class="gp-btn shrink-0" data-variant="ghost" data-size="sm"
+          onclick={() => interfaceStore.setGraphRefCap("unlimited")}
+        >
+          Show all branches
+        </button>
       {/if}
       <button
         class="gp-btn shrink-0" data-variant="ghost" data-size="sm"

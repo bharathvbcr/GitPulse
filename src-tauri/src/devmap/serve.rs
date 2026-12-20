@@ -351,6 +351,240 @@ pub fn interpret_reply(reply: &[u8], socket: Option<String>) -> DaemonState {
     }
 }
 
+/// MCP protocol revision spoken by `devmap mcp` over stdio.
+const MCP_PROTOCOL_VERSION: &str = "2025-11-25";
+
+/// Hard ceiling on stdout bytes captured from a single `devmap mcp` delegation call.
+const MCP_MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
+
+/// JSON-RPC request ID used for the `tools/call` frame in one-shot MCP delegation.
+const MCP_TOOL_CALL_ID: u64 = 2;
+
+/// Build the newline-delimited JSON-RPC 2.0 stdin payload for a one-shot
+/// `devmap mcp` tool invocation (`initialize` -> `notifications/initialized` -> `tools/call`).
+pub fn build_mcp_tool_call_stdin(
+    tool_name: &str,
+    arguments: &serde_json::Value,
+) -> Result<Vec<u8>, CommandError> {
+    let init = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "initialize",
+        "params": {
+            "protocolVersion": MCP_PROTOCOL_VERSION,
+            "capabilities": {},
+            "clientInfo": {
+                "name": "waylode",
+                "version": env!("CARGO_PKG_VERSION"),
+            }
+        }
+    });
+    let initialized = serde_json::json!({
+        "jsonrpc": "2.0",
+        "method": "notifications/initialized",
+        "params": {}
+    });
+    let call = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": MCP_TOOL_CALL_ID,
+        "method": "tools/call",
+        "params": {
+            "name": tool_name,
+            "arguments": arguments,
+        }
+    });
+    let mut buf = Vec::with_capacity(512);
+    for frame in [&init, &initialized, &call] {
+        serde_json::to_writer(&mut buf, frame)
+            .map_err(|e| CommandError::from(format!("failed to encode MCP frame: {e}")))?;
+        buf.push(b'\n');
+    }
+    Ok(buf)
+}
+
+/// Extract the structured JSON payload for `expected_id` from newline-delimited
+/// `devmap mcp` JSON-RPC 2.0 stdout. Fails closed on protocol errors, `isError`,
+/// or missing/unparseable payloads.
+pub fn parse_mcp_tool_call_response(
+    stdout: &[u8],
+    expected_id: u64,
+) -> Result<serde_json::Value, CommandError> {
+    let text = std::str::from_utf8(stdout)
+        .map_err(|_| CommandError::from("devmap-serve MCP replied with invalid UTF-8"))?;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let Ok(msg) = serde_json::from_str::<serde_json::Value>(line) else {
+            continue;
+        };
+        if msg.get("id").and_then(serde_json::Value::as_u64) != Some(expected_id) {
+            continue;
+        }
+        if let Some(err) = msg.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown JSON-RPC error");
+            return Err(format!("devmap-serve MCP error: {detail}").into());
+        }
+        let result = msg
+            .get("result")
+            .ok_or_else(|| CommandError::from("devmap-serve MCP response missing result"))?;
+        if result
+            .get("isError")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+        {
+            let detail = result
+                .get("content")
+                .and_then(serde_json::Value::as_array)
+                .and_then(|arr| arr.first())
+                .and_then(|item| item.get("text"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("MCP tool returned isError=true");
+            return Err(format!("devmap-serve MCP tool error: {detail}").into());
+        }
+        if let Some(structured) = result.get("structuredContent") {
+            if !structured.is_null() {
+                return Ok(structured.clone());
+            }
+        }
+        if let Some(text_payload) = result
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(serde_json::Value::as_str)
+        {
+            let parsed: serde_json::Value = serde_json::from_str(text_payload).map_err(|e| {
+                CommandError::from(format!(
+                    "devmap-serve MCP text content is not valid JSON: {e}"
+                ))
+            })?;
+            return Ok(parsed);
+        }
+        return Err(
+            "devmap-serve MCP response contained neither structuredContent nor JSON content".into(),
+        );
+    }
+    Err(format!("devmap-serve MCP closed without a response for request id {expected_id}").into())
+}
+
+/// Delegate an AST-backed analysis tool (`devmap_merge_queue_plan`,
+/// `devmap_semantic_conflicts`, `devmap_diff_check`, `devmap_breaking_check`,
+/// etc.) to the external `devmap` binary over stdio MCP JSON-RPC 2.0.
+///
+/// Waylode links `devmap-*` with `default-features = false` so the desktop
+/// binary never embeds the 32 tree-sitter C grammars; when full AST analysis
+/// is required, callers delegate through this bounded helper.
+pub fn call_mcp_tool(
+    repo: &Path,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, CommandError> {
+    use std::io::{Read, Write};
+    use std::process::{Command, Stdio};
+
+    let resolved = resolve_binary()?;
+    let stdin_bytes = build_mcp_tool_call_stdin(tool_name, &arguments)?;
+
+    let mut child = Command::new(&resolved.path)
+        .current_dir(repo)
+        .args(["--root", &repo.to_string_lossy(), "mcp", "--tools", "all"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(e) = stdin.write_all(&stdin_bytes) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("failed to write to devmap mcp stdin: {e}").into());
+        }
+        let _ = stdin.flush();
+        // Drop stdin so `devmap mcp` sees EOF after completing the request.
+    }
+
+    let stdout_pipe = child
+        .stdout
+        .take()
+        .ok_or_else(|| CommandError::from("devmap mcp stdout pipe unavailable"))?;
+
+    let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
+    std::thread::spawn(move || {
+        let mut reader = stdout_pipe.take(MCP_MAX_STDOUT_BYTES as u64 + 1);
+        let mut out = Vec::new();
+        let res = reader
+            .read_to_end(&mut out)
+            .map(|_| out)
+            .map_err(|e| format!("failed reading devmap mcp stdout: {e}"));
+        let _ = tx.send(res);
+    });
+
+    let effective_timeout = timeout.max(Duration::from_millis(50));
+    let raw_stdout = match rx.recv_timeout(effective_timeout) {
+        Ok(Ok(bytes)) => {
+            let _ = child.wait();
+            bytes
+        }
+        Ok(Err(err)) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(err.into());
+        }
+        Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "devmap mcp call '{tool_name}' timed out after {}ms",
+                effective_timeout.as_millis()
+            )
+            .into());
+        }
+    };
+
+    if raw_stdout.len() > MCP_MAX_STDOUT_BYTES {
+        return Err(format!(
+            "devmap mcp call '{tool_name}' exceeded {MCP_MAX_STDOUT_BYTES}-byte stdout cap"
+        )
+        .into());
+    }
+
+    parse_mcp_tool_call_response(&raw_stdout, MCP_TOOL_CALL_ID)
+}
+
+/// Delegate `devmap_merge_queue_plan` to `devmap-serve` over MCP when the
+/// in-process `devmap-query` build lacks tree-sitter AST grammars.
+pub fn plan_merge_queue_via_mcp(
+    repo: &Path,
+    targets: &[String],
+    base_ref: Option<&str>,
+    limit: usize,
+    max_targets: usize,
+    timeout: Duration,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    let mut args = serde_json::json!({
+        "repo_path": repo.to_string_lossy(),
+        "targets": targets,
+        "limit": limit.clamp(1, 128),
+        "max_targets": max_targets.clamp(1, 32),
+    });
+    if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        args["base_ref"] = serde_json::Value::String(base.to_string());
+    }
+    let payload = call_mcp_tool(repo, "devmap_merge_queue_plan", args, timeout)?;
+    serde_json::from_value(payload).map_err(|e| {
+        CommandError::from(format!(
+            "failed to deserialize devmap_merge_queue_plan MCP report: {e}"
+        ))
+    })
+}
+
 /// Is a daemon maintaining this repository's index right now?
 ///
 /// Trust-gated like every other path that runs a tool against a repository.
@@ -365,6 +599,54 @@ pub fn probe(repo_path: &str) -> Result<DaemonState, CommandError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_tool_call_stdin_contains_handshake_and_call_frames() {
+        let stdin = build_mcp_tool_call_stdin(
+            "devmap_merge_queue_plan",
+            &serde_json::json!({ "targets": ["a", "b"] }),
+        )
+        .expect("stdin");
+        let text = String::from_utf8(stdin).expect("utf8");
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines.len(), 3);
+        let init: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(init["method"], "initialize");
+        assert_eq!(init["id"], 1);
+        let notif: serde_json::Value = serde_json::from_str(lines[1]).unwrap();
+        assert_eq!(notif["method"], "notifications/initialized");
+        let call: serde_json::Value = serde_json::from_str(lines[2]).unwrap();
+        assert_eq!(call["method"], "tools/call");
+        assert_eq!(call["id"], MCP_TOOL_CALL_ID);
+        assert_eq!(call["params"]["name"], "devmap_merge_queue_plan");
+    }
+
+    #[test]
+    fn parse_mcp_tool_call_response_extracts_structured_content_and_rejects_errors() {
+        let ok_stdout = concat!(
+            r#"{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":2,"result":{"structuredContent":{"status":"clean","verified":true},"content":[{"type":"text","text":"{}"}]}}"#,
+            "\n"
+        );
+        let parsed =
+            parse_mcp_tool_call_response(ok_stdout.as_bytes(), 2).expect("structuredContent");
+        assert_eq!(parsed["status"], "clean");
+        assert_eq!(parsed["verified"], true);
+
+        let err_stdout = r#"{"jsonrpc":"2.0","id":2,"result":{"isError":true,"content":[{"type":"text","text":"store missing"}]}}"#;
+        let err = parse_mcp_tool_call_response(err_stdout.as_bytes(), 2).unwrap_err();
+        assert!(err.into_message().contains("store missing"));
+
+        let rpc_err_stdout =
+            r#"{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid params"}}"#;
+        let rpc_err = parse_mcp_tool_call_response(rpc_err_stdout.as_bytes(), 2).unwrap_err();
+        assert!(rpc_err.into_message().contains("invalid params"));
+
+        let missing_stdout = r#"{"jsonrpc":"2.0","id":1,"result":{}}"#;
+        let missing = parse_mcp_tool_call_response(missing_stdout.as_bytes(), 2).unwrap_err();
+        assert!(missing.into_message().contains("without a response"));
+    }
 
     fn state(reply: &str) -> DaemonState {
         interpret_reply(reply.as_bytes(), Some("/tmp/x/ipc.sock".into()))

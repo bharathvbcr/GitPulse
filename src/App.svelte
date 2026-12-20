@@ -9,6 +9,8 @@
   import { invoke } from "./lib/ipc/invoke";
   import { listen } from "@tauri-apps/api/event";
   import { currentRepoPath, repoStore, pathsTrustedForBackground } from "./lib/stores/repoStore";
+  import { reportFailure } from "./lib/stores/mutationOutcome";
+  import type { MutationOutcome } from "./lib/repos/storeTypes";
   import { repoMetrics } from "./lib/metrics/repoMetrics";
   import { liveIndex } from "./lib/codeintel/liveIndex";
   import { autoInit } from "./lib/codeintel/autoInit";
@@ -112,6 +114,7 @@
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
+  import ExtensionSlot from "./lib/components/ExtensionSlot.svelte";
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
@@ -283,6 +286,30 @@
   function openCommandPalette() {
     paletteMounted = true;
     paletteOpenSignal += 1;
+  }
+
+  /** Opens the Command Palette with an optional initial query, awaiting the lazy chunk on first open. */
+  async function openCommandPaletteWithQuery(initialQuery?: string) {
+    paletteMounted = true;
+    await tick();
+    try {
+      await loadCommandPalette();
+    } catch {
+      return;
+    }
+    await tick();
+    const detail =
+      typeof initialQuery === "string" && initialQuery.length > 0 ? { initialQuery } : undefined;
+    window.dispatchEvent(new CustomEvent("gitpulse:palette", detail ? { detail } : undefined));
+  }
+
+  /** Awaits a global Git shortcut mutation and reports unsurfaced or refused failures. */
+  async function runGitShortcutMutation(
+    pending: Promise<MutationOutcome>,
+    what: string,
+  ): Promise<boolean> {
+    const outcome = await pending;
+    return reportFailure(outcome, what);
   }
 
   /** Opens Settings directly to a section (and optional setting card), waiting for the lazy chunk on first open. */
@@ -833,7 +860,12 @@
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
-    const openDeferredPalette = () => {
+    const openDeferredPalette = (event: Event) => {
+      const initialQuery = (event as CustomEvent<{ initialQuery?: string }>).detail?.initialQuery;
+      if (!paletteMounted && typeof initialQuery === "string" && initialQuery.length > 0) {
+        void openCommandPaletteWithQuery(initialQuery);
+        return;
+      }
       if (!paletteMounted) openCommandPalette();
     };
     window.addEventListener("gitpulse:palette", openDeferredPalette);
@@ -983,8 +1015,13 @@
         case "git.stage_file": {
           if (dispatchKeymapSurfaceAction(action)) return true;
           const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
-            void repoStore.stageFile(filePath);
+          if (
+            $repoStore.currentPath &&
+            filePath &&
+            $repoStore.selectionKind === "file" &&
+            $repoStore.statuses.some((s) => s.path === filePath)
+          ) {
+            void runGitShortcutMutation(repoStore.stageFile(filePath), "Couldn't stage the file");
             return true;
           }
           return fromLeader;
@@ -992,8 +1029,13 @@
         case "git.unstage_file": {
           if (dispatchKeymapSurfaceAction(action)) return true;
           const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
-            void repoStore.unstageFile(filePath);
+          if (
+            $repoStore.currentPath &&
+            filePath &&
+            $repoStore.selectionKind === "file" &&
+            $repoStore.statuses.some((s) => s.path === filePath)
+          ) {
+            void runGitShortcutMutation(repoStore.unstageFile(filePath), "Couldn't unstage the file");
             return true;
           }
           return fromLeader;
@@ -1001,14 +1043,24 @@
         case "git.discard_changes": {
           if (dispatchKeymapSurfaceAction(action)) return true;
           const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
+          if (
+            $repoStore.currentPath &&
+            filePath &&
+            $repoStore.selectionKind === "file" &&
+            $repoStore.statuses.some((s) => s.path === filePath)
+          ) {
             const target = repoStore.captureTarget();
             void askConfirm({
               title: "Discard changes",
               message: `Discard all uncommitted changes to ${filePath}? This cannot be undone.`,
               confirmLabel: "Discard changes",
             }).then((confirmed) => {
-              if (confirmed) void repoStore.discardChanges(filePath, target);
+              if (confirmed) {
+                void runGitShortcutMutation(
+                  repoStore.discardChanges(filePath, target),
+                  "Couldn't discard the changes",
+                );
+              }
             });
             return true;
           }
@@ -1025,23 +1077,23 @@
           return true;
         case "git.fetch":
           if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.fetch();
+          void runGitShortcutMutation(repoStore.fetch(), "Couldn't fetch");
           return true;
         case "git.pull":
           if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.pull();
+          void runGitShortcutMutation(repoStore.pull(), "Couldn't pull");
           return true;
         case "git.push":
           if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.push();
+          void runGitShortcutMutation(repoStore.push(), "Couldn't push");
           return true;
         case "git.stash_save":
           if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.stashSave();
+          void runGitShortcutMutation(repoStore.stashSave(), "Couldn't stash changes");
           return true;
         case "git.stash_pop":
           if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.stashPop();
+          void runGitShortcutMutation(repoStore.stashPop(), "Couldn't pop the stash");
           return true;
         case "git.create_branch": {
           if (!$repoStore.currentPath) return fromLeader;
@@ -1052,17 +1104,19 @@
             placeholder: "feat/name",
             confirmLabel: "Create",
           }).then((name) => {
-            if (name?.trim()) void repoStore.createBranch(name.trim(), undefined, target);
+            if (name?.trim()) {
+              void runGitShortcutMutation(
+                repoStore.createBranch(name.trim(), undefined, target),
+                "Couldn't create the branch",
+              );
+            }
           });
           return true;
         }
         case "git.checkout_branch":
           if (!$repoStore.currentPath) return fromLeader;
           if (dispatchKeymapSurfaceAction(action)) return true;
-          openCommandPalette();
-          void tick().then(() => {
-            window.dispatchEvent(new CustomEvent("gitpulse:palette", { detail: { initialQuery: "@" } }));
-          });
+          void openCommandPaletteWithQuery("@");
           return true;
         // These three go through the action registry, the owner of their
         // spec 005 gates: a leader stroke must not open a surface or the dock
@@ -1611,8 +1665,12 @@
    * untouched; only a real key change re-arms the window.
    */
   const graphScheduler = createGraphFetchScheduler({
-    load: ({ path, query, revision, refScope }) =>
-      void graphStore.loadGraph(path, query, revision, { refScope }),
+    load: ({ path, query, revision, refScope, refCap, collapseLinearRuns }) =>
+      void graphStore.loadGraph(path, query, revision, {
+        refScope,
+        refCap,
+        collapseLinearRuns,
+      }),
     debounceMs: GRAPH_FETCH_DEBOUNCE_MS,
   });
   onDestroy(() => graphScheduler.reset());
@@ -1628,6 +1686,8 @@
       // filter edit. Without it the setting was inert: the key never moved,
       // the scheduler saw an already-served request, and nothing reloaded.
       refScope: $interfaceStore.graphRefScope,
+      refCap: $interfaceStore.graphRefCap,
+      collapseLinearRuns: $interfaceStore.graphCollapseLinearRuns,
     });
   });
 
@@ -1768,6 +1828,7 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      <ExtensionSlot slot="app:titlebar-right" props={{ repoPath: $currentRepoPath }} />
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2104,6 +2165,7 @@
     {/if}
     <LeaderHud />
     <Tooltip />
+    <ExtensionSlot slot="app:global-overlays" props={{ repoPath: $currentRepoPath }} />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>

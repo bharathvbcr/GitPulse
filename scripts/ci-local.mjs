@@ -169,6 +169,13 @@ export const GATES = [
     covers: ["bun run check:ipc"],
   },
   {
+    id: "shared-contracts",
+    name: "Shared contracts manifest and schema parity",
+    program: "bun",
+    args: ["run", "check:contracts"],
+    covers: ["bun run check:contracts"],
+  },
+  {
     id: "coverage-types",
     name: "Coverage type contract",
     program: "bun",

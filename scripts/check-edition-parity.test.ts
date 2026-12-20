@@ -9,10 +9,12 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   checkLocalContractChecksum,
+  checkLocalDcStoreSchemaVersion,
   checkPublicBoundaryDenylist,
   checkRelayCapabilityParity,
   checkSharedSvelteParity,
   checkSiblingContractParity,
+  checkSiblingDcStoreParity,
   collect,
   parseArgs,
   summarize,
@@ -204,5 +206,38 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(rustLintStart).toBeGreaterThan(frontendStart);
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("detects unversioned dc-store schema drift and version mismatches across editions", () => {
+    const oss = makeTempDir("dcstore-oss-");
+    const labs = makeTempDir("dcstore-labs-");
+    const seed = (root: string, version: string, schema: number) => {
+      writeFile(root, "src-tauri/vendored/dc-store/Cargo.toml", `[package]\nname = "dc-store"\nversion = "${version}"\n`);
+      writeFile(
+        root,
+        "src-tauri/vendored/dc-store/src/workbench/mod.rs",
+        `pub const WORKBENCH_SCHEMA: i64 = ${schema};\n`,
+      );
+    };
+
+    seed(oss, "0.2.6", 19);
+    seed(labs, "0.2.6", 19);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("match");
+    expect(checkSiblingDcStoreParity(oss, labs).verdict).toBe("match");
+
+    // Unversioned schema drift: schemas diverge while Cargo.toml version is unchanged.
+    seed(oss, "0.2.5", 19);
+    seed(labs, "0.2.5", 17);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("stale");
+    const drift = checkSiblingDcStoreParity(oss, labs);
+    expect(drift.verdict).toBe("stale");
+    expect(drift.detail).toContain("unversioned dc-store schema drift");
+
+    // Matching schemas with mismatched crate versions also fail.
+    seed(oss, "0.2.6", 19);
+    seed(labs, "0.2.7", 19);
+    const verMismatch = checkSiblingDcStoreParity(oss, labs);
+    expect(verMismatch.verdict).toBe("stale");
+    expect(verMismatch.detail).toContain("version mismatch");
   });
 });

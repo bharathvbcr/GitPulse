@@ -40,10 +40,13 @@
   import {
     applyTriggerReplacement,
     buildAgentModelOptions,
+    createRepoFileTriggerLoader,
     detectTrigger,
+    failedAgentCatalogLaunchers,
     filterAgentModels,
     filterRepoFiles,
     filterSlashCommands,
+    formatAgentCatalogError,
     type AgentModelOption,
     type SlashCommandItem,
     type TriggerKind,
@@ -61,7 +64,8 @@
   import { effectiveMode, modelChoiceOf } from "../../terminal/agentDefaults";
   import { agentModelCatalogs, loadAgentModels } from "../../terminal/agentModelCatalog";
   import { terminalLaunchRequests } from "../../terminal/launchRequests";
-  import { listRepoFiles } from "../../files/repoListing";
+  import { listRepoFiles, peekRepoListing } from "../../files/repoListing";
+  import { describeError } from "../../ui/copy/describeFailure";
   import { planWorktree, slugFromMessage } from "../../mavi/worktreeStart";
   import { reportFailure } from "../../stores/mutationOutcome";
   import { worktreeSetupNotices } from "../../branches/types";
@@ -226,32 +230,41 @@
 
   let repoFiles = $state<readonly string[]>([]);
   let repoFilesLoading = $state(false);
-  let loadedRepoFor = "";
+  let repoFilesError = $state<string | null>(null);
+
+  const repoFileLoader = createRepoFileTriggerLoader({
+    list: listRepoFiles,
+    peek: peekRepoListing,
+    describeError: (err) => describeError(err, "files"),
+    onChange: (state) => {
+      repoFiles = state.files;
+      repoFilesLoading = state.loading;
+      repoFilesError = state.error;
+    },
+  });
 
   function ensureRepoFiles() {
-    const repo = $currentRepoPath;
-    if (!repo || (loadedRepoFor === repo && repoFiles.length > 0)) return;
-    if (repoFilesLoading && loadedRepoFor === repo) return;
-    loadedRepoFor = repo;
-    repoFilesLoading = true;
-    void listRepoFiles(repo)
-      .then((list) => {
-        if (loadedRepoFor === repo) repoFiles = list;
-      })
-      .catch(() => {
-        if (loadedRepoFor === repo) repoFiles = [];
-      })
-      .finally(() => {
-        if (loadedRepoFor === repo) repoFilesLoading = false;
-      });
+    repoFileLoader.ensure($currentRepoPath);
+  }
+
+  function retryRepoFiles() {
+    repoFileLoader.retry($currentRepoPath);
   }
 
   let requestedCatalogs = false;
   function ensureAgentCatalogs() {
     if (requestedCatalogs) return;
     requestedCatalogs = true;
-    void loadAgentModels("claude").catch(() => {});
-    void loadAgentModels("agy").catch(() => {});
+    void loadAgentModels("claude");
+    void loadAgentModels("agy");
+  }
+
+  function retryAgentCatalogs() {
+    const failed = failedAgentCatalogLaunchers({ claude: claudeCatalogState, agy: agyCatalogState });
+    const targets = failed.length > 0 ? failed : (["claude", "agy"] as const);
+    for (const launcher of targets) {
+      void loadAgentModels(launcher, true);
+    }
   }
 
   let claudeCatalogState = $derived($agentModelCatalogs.claude);
@@ -268,6 +281,9 @@
   );
   let modelsLoading = $derived(
     claudeCatalogState?.status === "loading" || agyCatalogState?.status === "loading",
+  );
+  let modelsError = $derived(
+    formatAgentCatalogError({ claude: claudeCatalogState, agy: agyCatalogState }),
   );
   let activeCatalogState = $derived(agent === "claude" ? claudeCatalogState : agyCatalogState);
   let activeCatalogLoading = $derived(activeCatalogState?.status === "loading");
@@ -287,6 +303,7 @@
 
   let activeTrigger = $derived(triggerSuppressed ? null : rawTrigger);
   $effect(() => {
+    repoFileLoader.syncRepo($currentRepoPath);
     if (!activeTrigger) return;
     if (activeTrigger.kind === "@") ensureRepoFiles();
     else if (activeTrigger.kind === "&") ensureAgentCatalogs();
@@ -896,12 +913,16 @@
       commands={slashCommands}
       files={matchedFiles}
       filesLoading={repoFilesLoading}
+      filesError={repoFilesError}
       agentModels={matchedAgentModels}
       {modelsLoading}
+      {modelsError}
       selectedIndex={activeMenuIndex}
       onSelectCommand={(cmd) => void selectCommand(cmd)}
       onSelectFile={(path) => void selectFile(path)}
       onSelectAgentModel={(opt) => void selectAgentModel(opt)}
+      onRetryFiles={retryRepoFiles}
+      onRetryModels={retryAgentCatalogs}
       onHoverIndex={(idx) => (selectedIndex = idx)}
       onClose={() => (triggerSuppressed = true)}
     />

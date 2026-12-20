@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::git_reader::REFS_TAG_CAP;
 use crate::engine::process::with_spawn_source;
-use crate::graph::ref_scope::{self, HiddenHistory, RefScope};
+use crate::graph::ref_scope::{self, HiddenHistory, RefScope, RefScopeBounds};
 
 /// What a ref is, so the UI can style and order them.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -78,6 +78,16 @@ pub struct RefListing {
     pub tags_dropped: usize,
     /// Non-named refs beyond [`REFS_OTHER_CAP`], dropped oldest-first.
     pub other_dropped: usize,
+    /// Local branches excluded by bounded ref-scope mode, dropped oldest-first.
+    pub branches_excluded: usize,
+    /// Remote-tracking refs excluded by bounded ref-scope mode, dropped oldest-first.
+    pub remotes_excluded: usize,
+    /// Active ref cap applied when bounded ref-scope mode engaged, or `None` when uncapped.
+    pub effective_ref_cap: Option<usize>,
+    /// Exact revision selectors (`"HEAD"` + full refnames) derived from the kept
+    /// decorations when bounded ref-scope mode is active. `None` when uncapped,
+    /// in which case callers use [`ref_scope::history_rev_args`].
+    pub walk_refs: Option<Vec<String>>,
 }
 
 impl RefListing {
@@ -105,6 +115,13 @@ impl RefListing {
              are still drawn, just unlabelled.",
             parts.join(", and ")
         ))
+    }
+
+    /// Plain-text completeness notice when bounded ref-scope mode excluded
+    /// older local branches or remote refs, or `None` when uncapped.
+    pub fn bounded_ref_notice(&self) -> Option<String> {
+        let cap = self.effective_ref_cap?;
+        ref_scope::bounded_ref_cap_notice(cap, self.branches_excluded, self.remotes_excluded)
     }
 }
 
@@ -172,14 +189,47 @@ pub fn probe_hidden_history(repo_path: &str) -> Result<HiddenHistory, CommandErr
 
 /// Reads the refs `scope` covers, and marks the checked-out one.
 pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListing, CommandError> {
+    list_ref_decorations_with_bounds(repo_path, scope, &RefScopeBounds::unlimited(), None)
+}
+
+/// Conventional default-branch names probed when `default_branch` is not known
+/// so bounded ref-scope mode never drops the mainline branch.
+const DEFAULT_MAINLINE_FALLBACKS: [&str; 4] = ["main", "master", "trunk", "develop"];
+
+/// Returns true when a remote ref decoration tracks `branch_name`
+/// (e.g. `origin/main` or `team/fork/main` for `main`).
+fn remote_tracks_branch(d: &RefDecoration, branch_name: &str) -> bool {
+    if d.kind != RefKind::Remote {
+        return false;
+    }
+    let short = match d.remote.as_deref() {
+        Some(remote) => d
+            .name
+            .strip_prefix(remote)
+            .and_then(|rest| rest.strip_prefix('/')),
+        None => d.name.split_once('/').map(|(_, short)| short),
+    };
+    short == Some(branch_name)
+}
+
+/// Reads the refs `scope` covers under optional bounded-width `bounds`, marking
+/// the checked-out branch and deriving both the decoration set and (when
+/// bounded) the exact walk ref list from ONE resolved set so no unlabeled lane
+/// can ever be opened.
+pub fn list_ref_decorations_with_bounds(
+    repo_path: &str,
+    scope: RefScope,
+    bounds: &RefScopeBounds,
+    default_branch: Option<&str>,
+) -> Result<RefListing, CommandError> {
     let repo = validate_repo(repo_path)?;
 
     // A branch name can contain anything but the ASCII control characters and a
     // few specials, so the fields are NUL-separated and the records
-    // \x01-separated rather than parsed out of whitespace. Tags carry their
-    // creatordate so a CI-tagged monorepo with tens of thousands of them can
-    // be capped to the newest REFS_TAG_CAP instead of shipping every chip on
-    // every graph load.
+    // \x01-separated rather than parsed out of whitespace. For commits,
+    // `%(creatordate:unix)` is the committer date; for annotated tags, the
+    // tagger date — allowing both recency ranking for bounded ref-scope mode
+    // and newest-N tag capping (REFS_TAG_CAP) in a single pass.
     let patterns = ref_scope::decoration_patterns(scope);
     let raw = match crate::engine::gix_refs::list_ref_decorations_payload(&repo, patterns)? {
         crate::engine::gix_refs::GixRead::Value(payload) => payload,
@@ -206,13 +256,15 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
             .unwrap_or_else(|| "the current-branch lookup produced no answer".into()));
     }
 
-    let mut decorations = Vec::new();
-    // Tags are held aside so the cap can keep the NEWEST ones; branches and
-    // remotes go straight through uncapped.
-    let mut tags: Vec<(RefDecoration, i64)> = Vec::new();
+    // Active local and remote branches carry their full refname and committer
+    // date so bounded ref-scope mode can rank them by recency and emit exact
+    // walk selectors from the same kept list.
+    let mut active_refs: Vec<(RefDecoration, String, i64)> = Vec::new();
+    // Tags are held aside so the cap can keep the NEWEST ones.
+    let mut tags: Vec<(RefDecoration, String, i64)> = Vec::new();
     // Refs outside branches, remotes and tags carry their own cap: only the
     // all-refs scope produces them, and only in bulk.
-    let mut others: Vec<(RefDecoration, i64)> = Vec::new();
+    let mut others: Vec<(RefDecoration, String, i64)> = Vec::new();
     for record in raw.split('\x01') {
         let record = record.trim_matches(['\n', '\r']);
         if record.trim().is_empty() {
@@ -270,10 +322,11 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
                 .flatten()
                 .map(|(owner, _)| owner.to_string()),
         };
+        let full = refname.to_string();
         match decoration.kind {
-            RefKind::Tag => tags.push((decoration, creatordate)),
-            RefKind::Other => others.push((decoration, creatordate)),
-            _ => decorations.push(decoration),
+            RefKind::Tag => tags.push((decoration, full, creatordate)),
+            RefKind::Other => others.push((decoration, full, creatordate)),
+            _ => active_refs.push((decoration, full, creatordate)),
         }
     }
 
@@ -281,19 +334,103 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
     // keep the newest N, and REMEMBER how many were dropped so the caller can
     // say so. A cap that reports nothing turns a partial label set into an
     // apparently complete one.
-    fn cap_newest(items: &mut Vec<(RefDecoration, i64)>, cap: usize) -> usize {
+    fn cap_newest(items: &mut Vec<(RefDecoration, String, i64)>, cap: usize) -> usize {
         if items.len() <= cap {
             return 0;
         }
-        items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| b.0.name.cmp(&a.0.name)));
+        items.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.0.name.cmp(&a.0.name)));
         let dropped = items.len() - cap;
         items.truncate(cap);
         dropped
     }
     let tags_dropped = cap_newest(&mut tags, REFS_TAG_CAP);
     let other_dropped = cap_newest(&mut others, REFS_OTHER_CAP);
-    decorations.extend(tags.into_iter().map(|(d, _)| d));
-    decorations.extend(others.into_iter().map(|(d, _)| d));
+
+    let effective_ref_cap = if scope == RefScope::Named {
+        bounds.effective_cap(active_refs.len())
+    } else {
+        None
+    };
+
+    let mut branches_excluded = 0usize;
+    let mut remotes_excluded = 0usize;
+    let mut walk_refs: Option<Vec<String>> = None;
+
+    let kept_active: Vec<(RefDecoration, String, i64)> = if let Some(cap) = effective_ref_cap {
+        // Resolve the mainline branch name to pin so it is never dropped.
+        let mainline_name: Option<&str> = default_branch
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                DEFAULT_MAINLINE_FALLBACKS.iter().copied().find(|cand| {
+                    active_refs.iter().any(|(d, _, _)| {
+                        (d.kind == RefKind::Local && d.name == *cand)
+                            || remote_tracks_branch(d, cand)
+                    })
+                })
+            });
+
+        let is_pinned = |d: &RefDecoration, full: &str| -> bool {
+            if d.is_head {
+                return true;
+            }
+            if let Some(main_name) = mainline_name {
+                if (d.kind == RefKind::Local && d.name == main_name)
+                    || remote_tracks_branch(d, main_name)
+                {
+                    return true;
+                }
+            }
+            bounds.pinned_refs.iter().any(|p| p == &d.name || p == full)
+        };
+
+        let mut pinned = Vec::new();
+        let mut unpinned = Vec::new();
+        for item in active_refs {
+            if is_pinned(&item.0, &item.1) {
+                pinned.push(item);
+            } else {
+                unpinned.push(item);
+            }
+        }
+        // Rank non-pinned branches and remotes newest-first by committer date,
+        // with deterministic refname tie-breaking.
+        unpinned.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| b.1.cmp(&a.1)));
+        let remaining_slots = cap.saturating_sub(pinned.len());
+        if unpinned.len() > remaining_slots {
+            for (dropped_dec, _, _) in unpinned.drain(remaining_slots..) {
+                match dropped_dec.kind {
+                    RefKind::Local => branches_excluded += 1,
+                    RefKind::Remote => remotes_excluded += 1,
+                    _ => {}
+                }
+            }
+        }
+        pinned.extend(unpinned);
+
+        // Derive the exact `git log` walk set from the kept decorations (plus
+        // HEAD for detached-HEAD support) so walk set and decoration set can
+        // never drift apart.
+        let mut refs_to_walk = Vec::with_capacity(1 + pinned.len() + tags.len());
+        refs_to_walk.push("HEAD".to_string());
+        for (_, full, _) in &pinned {
+            refs_to_walk.push(full.clone());
+        }
+        for (_, full, _) in &tags {
+            refs_to_walk.push(full.clone());
+        }
+        refs_to_walk[1..].sort();
+        refs_to_walk.dedup();
+        walk_refs = Some(refs_to_walk);
+        pinned
+    } else {
+        active_refs
+    };
+
+    let mut decorations = Vec::with_capacity(kept_active.len() + tags.len() + others.len() + 1);
+    decorations.extend(kept_active.into_iter().map(|(d, _, _)| d));
+    decorations.extend(tags.into_iter().map(|(d, _, _)| d));
+    decorations.extend(others.into_iter().map(|(d, _, _)| d));
 
     // A detached HEAD points at a commit no branch names; without this the
     // graph shows no "you are here" at all.
@@ -333,6 +470,10 @@ pub fn list_ref_decorations(repo_path: &str, scope: RefScope) -> Result<RefListi
         decorations,
         tags_dropped,
         other_dropped,
+        branches_excluded,
+        remotes_excluded,
+        effective_ref_cap,
+        walk_refs,
     })
 }
 

@@ -26,3 +26,5 @@ pub mod identity_migration;
 pub mod instance;
 #[path = "desktop/launch_agent.rs"]
 pub mod launch_agent;
+#[path = "desktop/updater.rs"]
+pub mod updater;

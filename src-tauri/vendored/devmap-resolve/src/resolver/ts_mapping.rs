@@ -85,6 +85,8 @@ impl Resolver {
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.composer_manifests
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.contracts
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_workspaces
@@ -92,6 +94,7 @@ impl Resolver {
             self.csharp_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
         }
+        self.manifests_fingerprint = self.compute_current_manifests_fingerprint();
     }
 
     pub(super) fn dir_depth(dir: &str) -> usize {
