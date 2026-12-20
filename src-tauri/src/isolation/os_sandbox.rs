@@ -1221,7 +1221,8 @@ where
     )
 }
 
-#[cfg(test)]
+/// Only the Linux pasta+bwrap test injects binary paths this way.
+#[cfg(all(test, target_os = "linux"))]
 pub(crate) fn wrap_command_with_resolver<F>(
     program: &str,
     args: &[String],
@@ -2632,18 +2633,16 @@ mod tests {
                     .filter(|p| p.is_file())
             })
             .or_else(|| {
+                // The test binary runs from `<target>/<profile>/deps`, so its
+                // ancestors reach the profile directory wherever
+                // CARGO_TARGET_DIR points; `src-tauri/target` is neither
+                // tracked nor packed for the CI shards (ci-shards-contract).
                 let exe = std::env::current_exe().ok()?;
                 exe.ancestors()
                     .skip(1)
                     .take(5)
                     .map(|dir| dir.join(crate::terminal::host::BINARY))
                     .find(|p| p.is_file())
-            })
-            .or_else(|| {
-                let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-                    .join("target/debug")
-                    .join(crate::terminal::host::BINARY);
-                p.is_file().then_some(p)
             });
         let Some(bridge_bin) = bridge_bin else {
             if std::env::var_os("WAYLODE_TEST_REQUIRE_LIVE_BWRAP").is_some() {
