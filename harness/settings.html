@@ -290,6 +290,91 @@
               plan: connectPlan("done"),
             };
           }
+          if (cmd === "cmd_plugin_bundle_plan") {
+            const installed = Boolean(window.__gpConnect.pluginsInstalled);
+            const op = args?.options?.operation ?? "status";
+            const isUninstall = op === "uninstall";
+            return {
+              operation: op,
+              dry_run: true,
+              path_status: { status: "ok" },
+              claude_profiles: ["~/.claude"],
+              steps: [
+                {
+                  id: "plugin:claude",
+                  agent: "claude",
+                  title: isUninstall ? "Uninstall Claude Code plugin bundle" : "Install Claude Code plugin bundle",
+                  target: "~/.claude/waylode-marketplace",
+                  state: isUninstall ? (installed ? "todo" : "done") : (installed ? "done" : "todo"),
+                  detail: installed ? "Installed offline from Waylode bundle." : "Ready to install offline Claude Code plugin bundle.",
+                  commands: [],
+                },
+                {
+                  id: "plugin:cursor",
+                  agent: "cursor",
+                  title: isUninstall ? "Uninstall Cursor plugin bundle" : "Install Cursor plugin bundle",
+                  target: "~/.cursor/plugins/local/waylode",
+                  state: isUninstall ? (installed ? "todo" : "done") : (installed ? "done" : "todo"),
+                  detail: installed ? "Installed offline from Waylode bundle." : "Ready to install offline Cursor plugin bundle.",
+                  commands: [],
+                },
+                {
+                  id: "plugin:antigravity",
+                  agent: "antigravity",
+                  title: "Install Antigravity plugin bundle",
+                  target: "~/.gemini/config/plugins/waylode",
+                  state: "blocked",
+                  detail: "Directory exists without .waylode-managed marker; refusing to overwrite.",
+                  commands: ["rm -rf ~/.gemini/config/plugins/waylode"],
+                },
+              ],
+            };
+          }
+          if (cmd === "cmd_plugin_bundle_apply") {
+            const op = args?.options?.operation ?? "install";
+            window.__gpConnect.pluginsInstalled = op !== "uninstall";
+            const installed = window.__gpConnect.pluginsInstalled;
+            return {
+              results: [
+                {
+                  id: "plugin:claude",
+                  ok: true,
+                  message: installed ? "Installed Claude Code plugin bundle." : "Removed Claude Code plugin bundle.",
+                },
+                {
+                  id: "plugin:cursor",
+                  ok: true,
+                  message: installed ? "Installed Cursor plugin bundle." : "Removed Cursor plugin bundle.",
+                },
+              ],
+              plan: {
+                operation: op,
+                dry_run: false,
+                path_status: { status: "ok" },
+                claude_profiles: ["~/.claude"],
+                steps: [
+                  {
+                    id: "plugin:claude",
+                    agent: "claude",
+                    title: "Install Claude Code plugin bundle",
+                    target: "~/.claude/waylode-marketplace",
+                    state: installed ? "done" : "todo",
+                    detail: installed ? "Installed offline from Waylode bundle." : "Ready to install offline Claude Code plugin bundle.",
+                    commands: [],
+                  },
+                  {
+                    id: "plugin:cursor",
+                    agent: "cursor",
+                    title: "Install Cursor plugin bundle",
+                    target: "~/.cursor/plugins/local/waylode",
+                    state: installed ? "done" : "todo",
+                    detail: installed ? "Installed offline from Waylode bundle." : "Ready to install offline Cursor plugin bundle.",
+                    commands: [],
+                  },
+                ],
+              },
+            };
+          }
           if (cmd === "cmd_mcp_info") return mcpInfo;
           if (cmd === "cmd_devcouncil_suite_status") return suiteReport;
           if (cmd === "cmd_devmap_integration_survey") {
@@ -644,6 +729,29 @@
             return text.includes("/Applications/GitPulse.app/Contents/MacOS/gitpulse-mcp") && text.includes("claude plugin list --json");
           }));
           check("copying the prompt confirms in the panel", await until(() => connectText().includes("Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity.")));
+
+          // Offline plugin bundles: rendered, blocked remediation shown, gated behind askConfirm.
+          const pluginsSection = () => connect().querySelector('[data-testid="plugin-bundles"]');
+          const pluginPrompt = () => document.querySelector('[role="dialog"][aria-label="Install offline plugins?"]');
+          check("Offline plugin bundles renders its summary and steps", await until(() =>
+            pluginsSection()?.textContent.includes("2 plugin steps ready; 1 blocked")
+            && pluginsSection()?.querySelectorAll('[data-testid="plugin-bundle-step"]').length === 3
+          ));
+          const blockedPluginRow = [...pluginsSection().querySelectorAll('[data-testid="plugin-bundle-step"]')]
+            .find((r) => r.textContent.includes("Antigravity"));
+          check("a blocked plugin step displays remediation commands", Boolean(blockedPluginRow?.querySelector('[data-testid="plugin-bundle-commands"]')));
+          const plansBeforePluginApply = window.__gpConnect.plans;
+          btn(pluginsSection(), "Install plugins").click();
+          check("Install plugins opens the app's confirm dialog", await until(() => pluginPrompt()));
+          check("the plugin confirm dialog lists pending paths and skips blocked ones",
+            pluginPrompt().textContent.includes("~/.claude/waylode-marketplace")
+            && !pluginPrompt().textContent.includes("~/.gemini/config/plugins/waylode"));
+          btn(pluginPrompt(), "Install plugins").click();
+          check("confirming installs plugins and refreshes the MCP connect plan", await until(() =>
+            window.__gpConnect.pluginsInstalled === true
+            && window.__gpConnect.plans > plansBeforePluginApply
+            && pluginsSection().querySelectorAll('[data-testid="plugin-bundle-result"]').length === 2
+          ));
 
           // Scan and pick.
           const scanButton = [...document.querySelectorAll("#manvi-section-model button")].find((b) => b.textContent.includes("Scan local servers"));
