@@ -10,8 +10,7 @@
       "checksums_sha256": "780b9961490f0674d0a7237cbb4176c17195d68116c45408f3ec3b1315e7de6b",
       "files": {
         "serve.ops.schema.json": {
-          "sha256": "4c4acde109029f1e416d009ab2f3ba8b2f5020950b9543dc2dec87c9aed2d6d4",
-          "consumer_path": "contracts/serve.ops.schema.json"
+          "sha256": "4c4acde109029f1e416d009ab2f3ba8b2f5020950b9543dc2dec87c9aed2d6d4"
         }
       }
     },

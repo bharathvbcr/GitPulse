@@ -1,0 +1,97 @@
+import { cpSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { afterAll, describe, expect, it } from "vitest";
+import { checkContracts } from "./check-contracts.mjs";
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const tempDirs: string[] = [];
+
+afterAll(() => {
+  for (const dir of tempDirs) rmSync(dir, { recursive: true, force: true });
+});
+
+function makeFixture(): string {
+  const root = mkdtempSync(path.join(tmpdir(), "waylode-check-contracts-"));
+  tempDirs.push(root);
+  cpSync(path.join(REPO_ROOT, "packages", "shared-contracts"), path.join(root, "packages", "shared-contracts"), {
+    recursive: true,
+  });
+  const filesToCopy = [
+    "src-tauri/tauri.conf.json",
+    "src-tauri/src/harness/protocol.rs",
+    "src-tauri/src/mcp/devmap_parity.rs",
+    "src-tauri/vendored/devmap-store/src/schema.rs",
+    "src-tauri/vendored/devmap-store/src/csr/graph.rs",
+    "src-tauri/vendored/devmap-extract/src/cache.rs",
+    "src-tauri/vendored/devmap-query/src/code_graph.rs",
+    "src-tauri/vendored/devmap-query/src/stacked.rs",
+    "src-tauri/vendored/devmap-query/src/contract.rs",
+    "src-tauri/vendored/devmap-resolve/src/resolver/resolve_all.rs",
+    "src-tauri/vendored/dc-store/src/lib.rs",
+    "src-tauri/vendored/dc-store/src/workbench/mod.rs",
+    "src-tauri/vendored/dc-evidence/src/lib.rs",
+    "src-tauri/vendored/dc-grep/src/lib.rs",
+    "src-tauri/vendored/dc-grep/src/index.rs",
+    "src-tauri/vendored/dc-grep/src/lexical/store.rs",
+    "src-tauri/vendored/dc-grep/src/lexical/ingest.rs",
+  ];
+  for (const rel of filesToCopy) {
+    const dest = path.join(root, rel);
+    mkdirSync(path.dirname(dest), { recursive: true });
+    cpSync(path.join(REPO_ROOT, rel), dest);
+  }
+  return root;
+}
+
+describe("check-contracts", () => {
+  it("passes on the real Waylode repository without sibling checkouts", () => {
+    const res = checkContracts(REPO_ROOT);
+    expect(res.ok, res.errors.join("\n")).toBe(true);
+    expect(res.version).toBe("1.0.0");
+    expect(res.digest).toMatch(/^[0-9a-f]{64}$/);
+  });
+
+  it("fails when manifest.json is tampered with", () => {
+    const root = makeFixture();
+    const manifestPath = path.join(root, "packages", "shared-contracts", "manifest.json");
+    const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+    doc.digest = "0".repeat(64);
+    writeFileSync(manifestPath, `${JSON.stringify(doc, null, 2)}\n`);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("manifest digest mismatch"))).toBe(true);
+  });
+
+  it("fails when legacy duplicated contracts/serve.ops.schema.json is re-introduced", () => {
+    const root = makeFixture();
+    const legacy = path.join(root, "contracts", "serve.ops.schema.json");
+    mkdirSync(path.dirname(legacy), { recursive: true });
+    writeFileSync(legacy, "{}\n");
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("contracts/serve.ops.schema.json still exists"))).toBe(true);
+  });
+
+  it("fails when a vendored schema constant drifts from v1.json", () => {
+    const root = makeFixture();
+    const schemaRs = path.join(root, "src-tauri/vendored/devmap-store/src/schema.rs");
+    const text = readFileSync(schemaRs, "utf8").replace(/CURRENT_SCHEMA_VERSION:\s*i32\s*=\s*\d+;/, "CURRENT_SCHEMA_VERSION: i32 = 999;");
+    writeFileSync(schemaRs, text);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("CURRENT_SCHEMA_VERSION"))).toBe(true);
+  });
+
+  it("fails when tauri.conf.json omits the bundled contract manifest resource", () => {
+    const root = makeFixture();
+    const confPath = path.join(root, "src-tauri", "tauri.conf.json");
+    const conf = JSON.parse(readFileSync(confPath, "utf8"));
+    delete conf.bundle.resources["../packages/shared-contracts/manifest.json"];
+    writeFileSync(confPath, `${JSON.stringify(conf, null, 2)}\n`);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("tauri.conf.json"))).toBe(true);
+  });
+});
