@@ -145,7 +145,7 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
       join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestDetail.svelte"),
       "utf8",
     );
-    expect(detail).toContain("triageRiskTone(");
+    expect(detail).toContain('if (risk === "unknown") return "neutral";');
     expect(detail).toContain("prNumber: number");
     expect(detail).toContain("headOid: detail.head_oid");
     expect(detail).toContain("stack_conflict_label");

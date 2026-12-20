@@ -1532,9 +1532,9 @@ fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_da
         repo.to_str().expect("utf8"),
         &super::pr_triage::PrTriageRequest {
             pr_number: None,
-            head_oid: None,
             base_ref: Some("main"),
             head_ref: Some("feat/triage"),
+            head_oid: None,
             paths: None,
         },
         true,
@@ -1783,7 +1783,7 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
     let store = Store::at(store_dir.clone());
     let pending = Mutex::new(Pending::new());
 
-    let _report = super::pr_triage::triage_pr_with_recording(
+    let _report = super::pr_triage::triage_pr_with_store(
         repo.to_str().expect("utf8"),
         &super::pr_triage::PrTriageRequest {
             pr_number: Some(77),
@@ -1800,16 +1800,14 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
     )
     .expect("triage with recording");
 
-    let appended = super::observe_pr_triage_outcome(
+    let appended = super::pr_triage::observe_pr_action(
         Some(&store),
         &pending,
         repo.to_str().expect("utf8"),
-        77,
-        &record::PrTriageObserved {
-            action: "review",
-            verdict: Some("approve"),
-            merge_method: None,
-            override_preflight: None,
+        &crate::github::PrAction::Review {
+            number: 77,
+            verdict: crate::github::PrReviewVerdict::Approve,
+            body: String::new(),
         },
     );
     assert_eq!(appended, Some(Appended::Written));
@@ -1874,4 +1872,319 @@ fn production_lappi_backend_persists_switches_and_reports_socket_availability() 
     crate::tool_config::invalidate_cache();
     let reloaded = backend.load().expect("reload after restart");
     assert_eq!(reloaded.settings, next);
+}
+
+fn assert_pr_triage_record_shape(line: &[u8]) -> Value {
+    assert!(line.len() <= record::MAX_RECORD_BYTES);
+    let value: Value = serde_json::from_slice(line).expect("a JSON line");
+    assert_eq!(value["record"], "lappi.caller_record");
+    assert_eq!(value["record_version"], 1);
+    assert_eq!(value["admission"], "not_admitted");
+    assert_eq!(value["app"], "gitpulse");
+    assert_eq!(value["decision_point"], "gitpulse.pr_triage");
+    assert_eq!(value["redaction"]["policy"], "gitpulse.ledger.redact");
+    assert!(value["redaction"]["fields_redacted"].is_u64());
+    assert_eq!(
+        keys(&value["redaction"]),
+        set(&["policy", "fields_redacted"])
+    );
+    let id = value["record_id"].as_str().expect("record_id");
+    assert_eq!(id.len(), 32);
+    match value["kind"].as_str() {
+        Some("decision") => {
+            assert_eq!(keys(&value), set(&DECISION_KEYS));
+            assert_eq!(keys(&value["lappi"]), set(&LAPPI_KEYS));
+        }
+        Some("outcome") => assert_eq!(keys(&value), set(&OUTCOME_KEYS)),
+        other => panic!("unknown kind {other:?}"),
+    }
+    value
+}
+
+fn init_pr_triage_repo() -> (tempfile::TempDir, PathBuf, String) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    use crate::procguard::LockedSpawn as _;
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .unwrap_or_else(|err| panic!("spawn git {args:?} failed: {err}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 1 }\n").expect("write lib.rs");
+    run(&["add", "lib.rs"]);
+    run(&["commit", "-m", "initial"]);
+
+    // Commit on a temporary branch, pin its SHA under refs/waylode/pr/42/head,
+    // and delete the local branch so only the Waylode PR ref and commit object exist.
+    run(&["checkout", "-b", "tmp/pr42"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn v() -> i32 { 2 }\n").expect("update lib.rs");
+    std::fs::write(repo.join("extra.rs"), "pub fn e() {}\n").expect("write extra.rs");
+    run(&["add", "lib.rs", "extra.rs"]);
+    run(&["commit", "-m", "feat: pr 42"]);
+    let head_sha = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/42/head", &head_sha]);
+    run(&["update-ref", "refs/remotes/pr/43", &head_sha]);
+    run(&["checkout", "main"]);
+    run(&["branch", "-D", "tmp/pr42"]);
+
+    crate::test_support::trust_repo(&repo);
+    (dir, repo, head_sha)
+}
+
+#[test]
+fn pr_triage_returns_unknown_risk_for_unfetched_branch_with_no_paths() {
+    let (_dir, repo, _head_sha) = init_pr_triage_repo();
+    let report = super::pr_triage::triage_pr_with_options(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(999),
+            base_ref: Some("main"),
+            head_ref: Some("feat/not-fetched"),
+            head_oid: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("triage succeeds");
+
+    assert_eq!(report.diff.source, "empty");
+    assert_eq!(report.diff.file_count, 0);
+    assert_eq!(report.deterministic_risk, "unknown");
+    assert!(
+        report
+            .reasons
+            .iter()
+            .any(|r| r.contains("No local ref or diff paths")),
+        "{:?}",
+        report.reasons
+    );
+}
+
+#[test]
+fn pr_triage_resolves_canonical_waylode_pr_ref_legacy_ref_and_head_oid() {
+    let (_dir, repo, head_sha) = init_pr_triage_repo();
+    let repo_str = repo.to_str().expect("utf8");
+
+    // Canonical refs/waylode/pr/<n>/head resolution.
+    let canonical = super::pr_triage::triage_pr_with_options(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(42),
+            base_ref: Some("main"),
+            head_ref: Some("feat/unfetched-remote-name"),
+            head_oid: None,
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("canonical PR ref resolves locally");
+    assert_eq!(canonical.diff.source, "branch_diff");
+    assert_eq!(canonical.diff.file_count, 2);
+    assert_eq!(canonical.deterministic_risk, "low");
+
+    // Legacy refs/remotes/pr/<n> resolution.
+    let legacy = super::pr_triage::triage_pr_with_options(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(43),
+            base_ref: Some("main"),
+            head_ref: Some("feat/unfetched-remote-name"),
+            head_oid: None,
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("legacy PR ref resolves locally");
+    assert_eq!(legacy.diff.source, "branch_diff");
+    assert_eq!(legacy.diff.file_count, 2);
+
+    // Direct head_oid resolution when commit exists locally.
+    let by_oid = super::pr_triage::triage_pr_with_options(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: None,
+            base_ref: Some("main"),
+            head_ref: Some("feat/unfetched-remote-name"),
+            head_oid: Some(&head_sha),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("local head_oid resolves locally");
+    assert_eq!(by_oid.diff.source, "branch_diff");
+    assert_eq!(by_oid.diff.file_count, 2);
+}
+
+#[test]
+fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_gates() {
+    let _env = crate::test_support::env::env_serial();
+    let (_dir, repo, _head_sha) = init_pr_triage_repo();
+    let repo_str = repo.to_str().expect("utf8");
+    let (_store_root, store) = held_out_store();
+    let pending = Mutex::new(Pending::new());
+
+    // 1. Recording disabled or forced off never looks up the store.
+    for (record_flag, forced_off) in [(false, false), (true, true)] {
+        let settings = crate::tool_config::LappiSettings {
+            ask_on_pr_triage: false,
+            record_caller_data: record_flag,
+            ..Default::default()
+        };
+        let report = super::pr_triage::triage_pr_gated(
+            repo_str,
+            &super::pr_triage::PrTriageRequest {
+                pr_number: Some(42),
+                base_ref: Some("main"),
+                head_ref: None,
+                head_oid: None,
+                paths: None,
+            },
+            &settings,
+            forced_off,
+            |_, _| panic!("recording and asking are off, yet transport was resolved"),
+            &pending,
+            DEADLINE,
+        )
+        .expect("triage succeeds with recording off");
+        assert_eq!(report.diff.source, "branch_diff");
+        assert!(pending.lock().expect("pending").is_empty());
+        assert!(!store.dir().exists(), "no store created when gated off");
+    }
+
+    // 2. Recording enabled writes decision + paired review outcome.
+    let enabled = crate::tool_config::LappiSettings {
+        ask_on_pr_triage: false,
+        record_caller_data: true,
+        ..Default::default()
+    };
+    let report = super::pr_triage::triage_pr_gated(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(42),
+            base_ref: Some("main"),
+            head_ref: None,
+            head_oid: None,
+            paths: None,
+        },
+        &enabled,
+        false,
+        |_, recording| {
+            assert!(recording);
+            (None, Some(&store))
+        },
+        &pending,
+        DEADLINE,
+    )
+    .expect("triage succeeds with recording on");
+    assert_eq!(report.deterministic_risk, "low");
+
+    let review_action = crate::github::PrAction::Review {
+        number: 42,
+        verdict: crate::github::PrReviewVerdict::Approve,
+        body: "secret review body with ghp_0123456789abcdefghijklmnopqrstuvwxyzA".to_string(),
+    };
+    let review_appended = super::pr_triage::record_pr_outcome_gated(
+        &enabled,
+        false,
+        || Some(&store),
+        &pending,
+        repo_str,
+        &review_action,
+    );
+    assert_eq!(review_appended, Some(Appended::Written));
+
+    // A second outcome for the same PR does not double-pair.
+    assert_eq!(
+        super::pr_triage::record_pr_outcome_gated(
+            &enabled,
+            false,
+            || Some(&store),
+            &pending,
+            repo_str,
+            &review_action,
+        ),
+        None
+    );
+
+    // 3. Triage again and pair with a Merge action.
+    super::pr_triage::triage_pr_gated(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(43),
+            base_ref: Some("main"),
+            head_ref: None,
+            head_oid: None,
+            paths: None,
+        },
+        &enabled,
+        false,
+        |_, _| (None, Some(&store)),
+        &pending,
+        DEADLINE,
+    )
+    .expect("second triage succeeds");
+    let merge_action = crate::github::PrAction::Merge {
+        number: 43,
+        method: crate::github::PrMergeMethod::Squash,
+        delete_branch: true,
+        head_oid: "0123456789abcdef".to_string(),
+        override_preflight: false,
+    };
+    assert_eq!(
+        super::pr_triage::record_pr_outcome_gated(
+            &enabled,
+            false,
+            || Some(&store),
+            &pending,
+            repo_str,
+            &merge_action,
+        ),
+        Some(Appended::Written)
+    );
+
+    let lines = read_store(&store);
+    assert_eq!(lines.len(), 4);
+    let d1 = assert_pr_triage_record_shape(lines[0].as_bytes());
+    let o1 = assert_pr_triage_record_shape(lines[1].as_bytes());
+    assert_eq!(d1["record_id"], o1["record_id"]);
+    assert_eq!(d1["app_choice"]["deterministic_risk"], "low");
+    assert_eq!(d1["facts"]["diff_source"], "branch_diff");
+    assert_eq!(d1["facts"]["file_count"], 2);
+    assert_eq!(o1["observed"]["action"], "review");
+    assert_eq!(o1["observed"]["verdict"], "approve");
+    assert!(
+        !lines[1].contains("secret review body") && !lines[1].contains("ghp_"),
+        "review body must never appear in outcome record: {}",
+        lines[1]
+    );
+
+    let d2 = assert_pr_triage_record_shape(lines[2].as_bytes());
+    let o2 = assert_pr_triage_record_shape(lines[3].as_bytes());
+    assert_eq!(d2["record_id"], o2["record_id"]);
+    assert_eq!(o2["observed"]["action"], "merge");
+    assert_eq!(o2["observed"]["merge_method"], "squash");
+    assert_eq!(o2["observed"]["delete_branch"], true);
 }

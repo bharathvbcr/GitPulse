@@ -20,7 +20,7 @@ set -eu
 
 REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"
 CHANNEL="stable"
-VERSION="v0.2.0-beta.2"
+VERSION=""
 PREFIX="${WAYLODE_PREFIX:-$HOME/.local}"
 LOCKFILE="${WAYLODE_SUITE_LOCK:-}"
 LOCKFILE_BUNDLE="${WAYLODE_SUITE_LOCK_BUNDLE:-}"
@@ -38,7 +38,7 @@ Usage:
 
 Options:
   --channel                    Release channel: stable (default) or preview
-  --version                    Explicit suite release tag (default: v0.2.0-beta.2)
+  --version                    Explicit suite release tag (default: latest published tag for --channel)
   --prefix                     Install prefix; all 14 suite binaries land in <prefix>/bin (default: ~/.local)
   --lockfile                   Optional local path or HTTPS URL to suite-lock.json
   --lockfile-bundle            Optional local path or HTTPS URL to suite-lock.json.sigstore.json
@@ -114,17 +114,6 @@ case "$REPO" in
     ;;
 esac
 
-# Validate version tag to prevent path or URL injection.
-case "$VERSION" in
-  v[0-9]*.[0-9]*.[0-9]*) ;;
-  *) die "version must look like vMAJOR.MINOR.PATCH (got '$VERSION')" ;;
-esac
-case "$VERSION" in
-  */*|*\\*|*..*|*" "*|*"	"*)
-    die "version contains disallowed characters: '$VERSION'"
-    ;;
-esac
-
 # Termux / Android notice.
 if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
   cat <<'EOF' >&2
@@ -161,6 +150,216 @@ esac
 command -v curl >/dev/null 2>&1 || die "curl is required"
 command -v awk >/dev/null 2>&1 || die "awk is required"
 
+LOCK_IS_LOCAL=0
+if [ -n "$LOCKFILE" ]; then
+  case "$LOCKFILE" in
+    https://*) ;;
+    http://*|ftp://*|file://*)
+      die "refusing non-HTTPS lockfile URL: $LOCKFILE"
+      ;;
+    *)
+      LOCK_IS_LOCAL=1
+      ;;
+  esac
+fi
+
+resolve_version_for_channel() {
+  _repo="$1"
+  _channel="$2"
+  if [ "$_channel" = "stable" ]; then
+    _api_url="https://api.github.com/repos/${_repo}/releases/latest"
+    _api_json="$(curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
+      -H 'Accept: application/vnd.github+json' \
+      -H 'User-Agent: waylode-suite-installer' \
+      "$_api_url" 2>/dev/null || true)"
+    if [ -z "$_api_json" ]; then
+      die "no published stable release found for ${_repo} (only prereleases may exist); retry with --channel preview or pass --version vX.Y.Z"
+    fi
+    _tag="$(printf '%s\n' "$_api_json" | awk '
+      BEGIN { raw = "" }
+      { raw = raw $0 "\n" }
+      END {
+        n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
+        tag = ""; draft = ""; prerelease = ""
+        while (i <= n) {
+          ch = substr(raw, i, 1)
+          if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
+          if (ch == "{") { depth++; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "}") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "[") { depth++; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "]") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == ":") { expect_val = 1; i++; continue }
+          if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "\"") {
+            i++; s = ""
+            while (i <= n) {
+              c = substr(raw, i, 1)
+              if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
+              if (c == "\"") { i++; break }
+              s = s c; i++
+            }
+            if (depth == 1 && !expect_val) {
+              pending_key = s
+            } else {
+              if (depth == 1 && expect_val && pending_key == "tag_name") tag = s
+              pending_key = ""; expect_val = 0
+            }
+            continue
+          }
+          tok = ""
+          while (i <= n) {
+            c = substr(raw, i, 1)
+            if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+            tok = tok c; i++
+          }
+          if (depth == 1 && expect_val) {
+            if (pending_key == "draft") draft = tok
+            else if (pending_key == "prerelease") prerelease = tok
+          }
+          pending_key = ""; expect_val = 0
+        }
+        if (tag != "" && draft != "true" && prerelease != "true") print tag
+      }
+    ')"
+    if [ -z "$_tag" ]; then
+      die "no published stable release found for ${_repo} (only prereleases may exist); retry with --channel preview or pass --version vX.Y.Z"
+    fi
+    printf '%s\n' "$_tag"
+  else
+    _api_url="https://api.github.com/repos/${_repo}/releases?per_page=20"
+    _api_json="$(curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
+      -H 'Accept: application/vnd.github+json' \
+      -H 'User-Agent: waylode-suite-installer' \
+      "$_api_url" 2>/dev/null || true)"
+    if [ -z "$_api_json" ]; then
+      die "failed to query GitHub releases for ${_repo} on channel '${_channel}'; pass --version vX.Y.Z explicitly"
+    fi
+    _tag="$(printf '%s\n' "$_api_json" | awk '
+      BEGIN { raw = "" }
+      { raw = raw $0 "\n" }
+      END {
+        n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
+        cur_tag = ""; cur_draft = ""
+        while (i <= n) {
+          ch = substr(raw, i, 1)
+          if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
+          if (ch == "{") {
+            if (depth == 1) { cur_tag = ""; cur_draft = "" }
+            depth++; pending_key = ""; expect_val = 0; i++; continue
+          }
+          if (ch == "}") {
+            if (depth == 2) {
+              if (cur_tag != "" && cur_draft != "true") {
+                print cur_tag
+                exit 0
+              }
+              cur_tag = ""; cur_draft = ""
+            }
+            if (depth > 0) depth--
+            pending_key = ""; expect_val = 0; i++; continue
+          }
+          if (ch == "[") { depth++; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "]") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == ":") { expect_val = 1; i++; continue }
+          if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
+          if (ch == "\"") {
+            i++; s = ""
+            while (i <= n) {
+              c = substr(raw, i, 1)
+              if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
+              if (c == "\"") { i++; break }
+              s = s c; i++
+            }
+            if (depth == 2 && !expect_val) {
+              pending_key = s
+            } else {
+              if (depth == 2 && expect_val && pending_key == "tag_name") cur_tag = s
+              pending_key = ""; expect_val = 0
+            }
+            continue
+          }
+          tok = ""
+          while (i <= n) {
+            c = substr(raw, i, 1)
+            if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+            tok = tok c; i++
+          }
+          if (depth == 2 && expect_val && pending_key == "draft") cur_draft = tok
+          pending_key = ""; expect_val = 0
+        }
+      }
+    ')"
+    if [ -z "$_tag" ]; then
+      die "no published preview release found for ${_repo}; pass --version vX.Y.Z explicitly"
+    fi
+    printf '%s\n' "$_tag"
+  fi
+}
+
+read_local_lockfile_version() {
+  awk '
+    BEGIN { raw = "" }
+    { raw = raw $0 "\n" }
+    END {
+      n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
+      while (i <= n) {
+        ch = substr(raw, i, 1)
+        if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
+        if (ch == "{" || ch == "[") { depth++; pending_key = ""; expect_val = 0; i++; continue }
+        if (ch == "}" || ch == "]") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
+        if (ch == ":") { expect_val = 1; i++; continue }
+        if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
+        if (ch == "\"") {
+          i++; s = ""
+          while (i <= n) {
+            c = substr(raw, i, 1)
+            if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
+            if (c == "\"") { i++; break }
+            s = s c; i++
+          }
+          if (depth == 1 && !expect_val) {
+            pending_key = s
+          } else {
+            if (depth == 1 && expect_val && pending_key == "suite_version") {
+              print s
+              exit 0
+            }
+            pending_key = ""; expect_val = 0
+          }
+          continue
+        }
+        while (i <= n) {
+          c = substr(raw, i, 1)
+          if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+          i++
+        }
+        pending_key = ""; expect_val = 0
+      }
+    }
+  ' "$1"
+}
+
+if [ -z "$VERSION" ]; then
+  if [ "$LOCK_IS_LOCAL" -eq 0 ]; then
+    VERSION="$(resolve_version_for_channel "$REPO" "$CHANNEL")"
+  elif [ -f "$LOCKFILE" ]; then
+    VERSION="$(read_local_lockfile_version "$LOCKFILE" || true)"
+  fi
+fi
+
+# Validate version tag to prevent path or URL injection.
+if [ "$LOCK_IS_LOCAL" -eq 0 ] || [ -n "$VERSION" ]; then
+  case "$VERSION" in
+    v[0-9]*.[0-9]*.[0-9]*) ;;
+    *) die "version must look like vMAJOR.MINOR.PATCH (got '$VERSION')" ;;
+  esac
+  case "$VERSION" in
+    */*|*\\*|*..*|*" "*|*"	"*|*[!A-Za-z0-9._+-]*)
+      die "version contains disallowed characters: '$VERSION'"
+      ;;
+  esac
+fi
+
 sha256_file() {
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum "$1" | awk '{print tolower($1)}'
@@ -189,17 +388,6 @@ OIDC_ISSUER="https://token.actions.githubusercontent.com"
 WORKFLOW_PATH="${REPO}/.github/workflows/release.yml"
 WORKFLOW_URI="https://github.com/${WORKFLOW_PATH}@refs/tags/${VERSION}"
 BIN_DIR="${PREFIX}/bin"
-
-LOCK_IS_LOCAL=0
-case "$LOCK_URL" in
-  https://*) ;;
-  http://*|ftp://*|file://*)
-    die "refusing non-HTTPS lockfile URL: $LOCK_URL"
-    ;;
-  *)
-    LOCK_IS_LOCAL=1
-    ;;
-esac
 
 BUNDLE_IS_LOCAL=0
 case "$BUNDLE_URL" in

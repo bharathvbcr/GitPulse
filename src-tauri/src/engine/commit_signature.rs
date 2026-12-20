@@ -21,10 +21,10 @@
 //! appears.
 
 use crate::engine::git_cli::{
-    git_captured, git_observed, git_text_with_timeout, read_objects_batch, validate_repo,
-    BatchObject,
+    git_captured, git_captured_with_env, git_observed, git_text_with_timeout, read_objects_batch,
+    validate_repo, BatchObject,
 };
-use crate::engine::git_writer::validate_oid;
+use crate::engine::git_writer::{validate_oid, validate_short_ref_name};
 use crate::engine::process::{OutputStream, ProcessObserver, DEFAULT_TIMEOUT};
 use crate::engine::ref_cache::{user_config_paths, FileIdentity};
 use crate::ipc_error::CommandError;
@@ -191,6 +191,32 @@ pub(crate) fn classify_header(object: &[u8], format: ObjectFormat) -> CommitSign
     } else {
         CommitSignature::None
     }
+}
+
+/// Classifies an annotated tag object (as printed by `git cat-file -p <oid>`)
+/// by its embedded signature armor, without spawning a signing program.
+///
+/// Tag objects carry their headers (`object`, `type`, `tag`, `tagger`), a blank
+/// line, the tag message, and optionally a trailing armored signature block.
+pub(crate) fn classify_tag_object(object: &[u8]) -> CommitSignature {
+    let body = match object.windows(2).position(|w| w == b"\n\n") {
+        Some(at) => &object[at + 2..],
+        None => return CommitSignature::None,
+    };
+    let mut found: Option<CommitSignature> = None;
+    for line in body.split(|&b| b == b'\n') {
+        let trimmed = line.strip_suffix(b"\r").unwrap_or(line);
+        if trimmed.starts_with(b"-----BEGIN ") {
+            let kind = classify_armor(trimmed);
+            if matches!(
+                kind,
+                CommitSignature::Pgp | CommitSignature::Ssh | CommitSignature::X509
+            ) {
+                found = Some(kind);
+            }
+        }
+    }
+    found.unwrap_or(CommitSignature::None)
 }
 
 /// The signature format named by the first armor line, the way git itself
@@ -814,6 +840,358 @@ fn parse_verifier_output(stdout: &str, signature: CommitSignature) -> Option<Com
         key,
         signer,
     })
+}
+
+/// Verifies the signature of a single tag `tag_name` on demand.
+///
+/// Lightweight tags and unsigned annotated tags return [`SignatureStatus::None`]
+/// without spawning a signing program. Signed tags run `git verify-tag --raw`
+/// under [`VERIFY_TIMEOUT`] and cache verdicts in [`VerifyCache`] keyed by
+/// `(repo, tag_oid)`.
+pub fn verify_tag_signature(
+    repo_path: &str,
+    tag_name: &str,
+) -> Result<CommitSignatureCheck, CommandError> {
+    verify_tag_signature_with(shared_cache(), Instant::now(), repo_path, tag_name)
+}
+
+/// [`verify_tag_signature`] against a given cache and clock.
+pub(crate) fn verify_tag_signature_with(
+    cache: &Mutex<VerifyCache>,
+    now: Instant,
+    repo_path: &str,
+    tag_name: &str,
+) -> Result<CommitSignatureCheck, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_short_ref_name(tag_name)?;
+    let full_ref = format!("refs/tags/{tag_name}");
+
+    let oid_run = git_captured(&repo, &["rev-parse", "--verify", "--quiet", &full_ref])?;
+    if !oid_run.success {
+        return Err(format!("Tag '{tag_name}' not found").into());
+    }
+    let tag_oid = String::from_utf8_lossy(&oid_run.stdout)
+        .trim()
+        .to_ascii_lowercase();
+    if ObjectFormat::of_oid(&tag_oid).is_none() {
+        return Err(format!("Tag '{tag_name}' did not resolve to a valid object id").into());
+    }
+
+    let type_run = git_captured(&repo, &["cat-file", "-t", &tag_oid])?;
+    if !type_run.success {
+        return Err(format!("Could not inspect tag '{tag_name}'").into());
+    }
+    let obj_type = String::from_utf8_lossy(&type_run.stdout);
+    if obj_type.trim() != "tag" {
+        // Lightweight tag pointing directly at a commit (or other object):
+        // short-circuit without invoking gpg/ssh-keygen and without caching
+        // under a commit OID in the shared VerifyCache.
+        return Ok(CommitSignatureCheck {
+            signature: CommitSignature::None,
+            status: SignatureStatus::None,
+            key: String::new(),
+            signer: String::new(),
+        });
+    }
+
+    let fingerprint = signing_fingerprint(&repo);
+    let key = (repo.clone(), tag_oid.clone());
+    let turn = {
+        let mut state = cache.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(fingerprint) = &fingerprint {
+            if let Some(kept) = state.get(&repo, &tag_oid, fingerprint, now) {
+                return Ok(kept);
+            }
+        }
+        match state.flights.get(&key) {
+            Some(flight) => Turn::Follow(flight.clone()),
+            None if state.flights.len() < MAX_FLIGHTS => {
+                let flight = Arc::new(Flight::default());
+                state.flights.insert(key.clone(), flight.clone());
+                Turn::Lead(flight)
+            }
+            None => Turn::Alone,
+        }
+    };
+    match turn {
+        Turn::Follow(flight) => follow(&flight),
+        Turn::Alone => verify_tag_uncached(cache, now, &repo, &full_ref, &tag_oid, fingerprint),
+        Turn::Lead(flight) => {
+            let mut lead = Lead {
+                cache,
+                key,
+                flight,
+                settled: false,
+            };
+            let result = verify_tag_uncached(cache, now, &repo, &full_ref, &tag_oid, fingerprint);
+            lead.settle(result.clone());
+            result
+        }
+    }
+}
+
+fn verify_tag_uncached(
+    cache: &Mutex<VerifyCache>,
+    now: Instant,
+    repo: &Path,
+    full_ref: &str,
+    tag_oid: &str,
+    fingerprint: Option<SigningFingerprint>,
+) -> Result<CommitSignatureCheck, CommandError> {
+    let cat_run = git_captured(repo, &["cat-file", "-p", tag_oid])?;
+    if !cat_run.success {
+        return Err(format!("Could not read tag object {tag_oid}").into());
+    }
+    let signature = classify_tag_object(&cat_run.stdout);
+    let learned = if signature == CommitSignature::None {
+        Some(Vec::new())
+    } else {
+        learn_signing_files(repo)
+    };
+    let check = if signature == CommitSignature::None {
+        CommitSignatureCheck {
+            signature: CommitSignature::None,
+            status: SignatureStatus::None,
+            key: String::new(),
+            signer: String::new(),
+        }
+    } else {
+        run_tag_verifier(repo, full_ref, signature)?
+    };
+    if let (Some(fingerprint), Some(learned)) = (fingerprint, learned) {
+        cache.lock().unwrap_or_else(PoisonError::into_inner).put(
+            repo,
+            tag_oid,
+            fingerprint,
+            learned,
+            check.clone(),
+            now,
+        );
+    }
+    Ok(check)
+}
+
+fn run_tag_verifier(
+    repo: &Path,
+    full_ref: &str,
+    signature: CommitSignature,
+) -> Result<CommitSignatureCheck, CommandError> {
+    let run = git_captured_with_env(
+        repo,
+        &["verify-tag", "--raw", full_ref],
+        VERIFY_TIMEOUT,
+        &[],
+    )
+    .map_err(|e| e.wrap(|m| format!("Signature verification of {full_ref} failed: {m}")))?;
+    if let Some(reason) = &run.incomplete {
+        return Err(format!(
+            "Signature verification of {full_ref} did not complete: git output {}",
+            reason.describe()
+        )
+        .into());
+    }
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    Ok(parse_verify_tag_output(
+        &stdout,
+        &stderr,
+        run.success,
+        signature,
+    ))
+}
+
+/// Parses `git verify-tag --raw` output for both GPG (`[GNUPG:]` status lines)
+/// and SSH (`ssh-keygen -Y verify` output) into [`CommitSignatureCheck`].
+pub(crate) fn parse_verify_tag_output(
+    stdout: &str,
+    stderr: &str,
+    success: bool,
+    signature: CommitSignature,
+) -> CommitSignatureCheck {
+    let combined = if stdout.is_empty() {
+        stderr.to_string()
+    } else if stderr.is_empty() {
+        stdout.to_string()
+    } else {
+        format!("{stderr}\n{stdout}")
+    };
+
+    if signature == CommitSignature::Ssh {
+        return parse_ssh_verify_tag_output(&combined, success, signature);
+    }
+
+    let mut status: Option<SignatureStatus> = None;
+    let mut key = String::new();
+    let mut signer = String::new();
+    let mut untrusted = false;
+
+    for raw_line in combined.lines() {
+        let line = raw_line.trim();
+        let Some(rest) = line.strip_prefix("[GNUPG:] ") else {
+            continue;
+        };
+        let mut parts = rest.splitn(3, ' ');
+        let Some(code) = parts.next() else {
+            continue;
+        };
+        let arg1 = parts.next().unwrap_or("");
+        let arg2 = parts.next().unwrap_or("");
+        match code {
+            "GOODSIG" => {
+                if status.is_none() {
+                    status = Some(SignatureStatus::Good);
+                }
+                if !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+                if !arg2.is_empty() {
+                    signer = arg2.to_string();
+                }
+            }
+            "BADSIG" => {
+                status = Some(SignatureStatus::Bad);
+                if !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+                if !arg2.is_empty() {
+                    signer = arg2.to_string();
+                }
+            }
+            "EXPSIG" => {
+                status = Some(SignatureStatus::Expired);
+                if !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+                if !arg2.is_empty() {
+                    signer = arg2.to_string();
+                }
+            }
+            "EXPKEYSIG" => {
+                status = Some(SignatureStatus::ExpiredKey);
+                if !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+                if !arg2.is_empty() {
+                    signer = arg2.to_string();
+                }
+            }
+            "REVKEYSIG" => {
+                status = Some(SignatureStatus::Revoked);
+                if !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+                if !arg2.is_empty() {
+                    signer = arg2.to_string();
+                }
+            }
+            "ERRSIG" | "NO_PUBKEY" => {
+                if status.is_none() {
+                    status = Some(SignatureStatus::CannotCheck);
+                }
+                if key.is_empty() && !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+            }
+            "VALIDSIG" => {
+                if key.is_empty() && !arg1.is_empty() {
+                    key = arg1.to_string();
+                }
+            }
+            "TRUST_UNDEFINED" | "TRUST_NEVER" => {
+                untrusted = true;
+            }
+            _ => {}
+        }
+    }
+
+    let final_status = match status {
+        Some(SignatureStatus::Good) if untrusted => SignatureStatus::GoodUnknownValidity,
+        Some(s) => s,
+        None => {
+            if success {
+                SignatureStatus::Good
+            } else {
+                let lower = combined.to_ascii_lowercase();
+                if lower.contains("can't check signature")
+                    || lower.contains("no public key")
+                    || lower.contains("cannot run")
+                    || lower.contains("not found")
+                    || lower.contains("no such file")
+                {
+                    SignatureStatus::CannotCheck
+                } else {
+                    SignatureStatus::Bad
+                }
+            }
+        }
+    };
+
+    CommitSignatureCheck {
+        signature,
+        status: final_status,
+        key,
+        signer,
+    }
+}
+
+fn parse_ssh_verify_tag_output(
+    output: &str,
+    success: bool,
+    signature: CommitSignature,
+) -> CommitSignatureCheck {
+    let mut signer = String::new();
+    let mut key = String::new();
+    let mut has_good_sig = false;
+
+    for raw_line in output.lines() {
+        let line = raw_line.trim();
+        // Format 1 (trusted principal):
+        //   Good "git" signature for <signer> with <ALGO> key <key_fp>
+        if let Some(rest) = line.strip_prefix("Good \"git\" signature for ") {
+            has_good_sig = true;
+            if let Some((who, after)) = rest.split_once(" with ") {
+                signer = who.trim().to_string();
+                if let Some((_, k)) = after.rsplit_once(" key ") {
+                    key = k.trim().to_string();
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Good \"git\" signature with ") {
+            // Format 2 (valid cryptographic signature, no principal matched):
+            //   Good "git" signature with <ALGO> key <key_fp>
+            has_good_sig = true;
+            if let Some((_, k)) = rest.rsplit_once(" key ") {
+                key = k.trim().to_string();
+            }
+        }
+    }
+
+    let lower = output.to_ascii_lowercase();
+    let status = if success && has_good_sig {
+        SignatureStatus::Good
+    } else if lower.contains("revoked") {
+        SignatureStatus::Revoked
+    } else if lower.contains("expired") {
+        SignatureStatus::Expired
+    } else if lower.contains("allowedsignersfile needs to be configured")
+        || lower.contains("unable to open allowed keys file")
+        || lower.contains("cannot run")
+        || lower.contains("error: cannot spawn")
+    {
+        SignatureStatus::CannotCheck
+    } else if has_good_sig && lower.contains("no principal matched") {
+        SignatureStatus::GoodUnknownValidity
+    } else if success {
+        SignatureStatus::Good
+    } else {
+        SignatureStatus::Bad
+    };
+
+    CommitSignatureCheck {
+        signature,
+        status,
+        key,
+        signer,
+    }
 }
 
 #[cfg(test)]
@@ -2412,5 +2790,193 @@ mod tests {
         }
         let check = verify_commit_signature_with(&cache, Instant::now(), path, &oid).unwrap();
         assert_eq!(check.signature, CommitSignature::None);
+    }
+
+    #[test]
+    fn classify_tag_object_detects_armor_and_ignores_unsigned() {
+        let unsigned = b"object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag v1.0.0\ntagger A <a@b> 1 +0000\n\nRelease v1.0.0\n";
+        assert_eq!(classify_tag_object(unsigned), CommitSignature::None);
+
+        let pgp_tag = b"object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag v1.0.0\ntagger A <a@b> 1 +0000\n\nRelease v1.0.0\n-----BEGIN PGP SIGNATURE-----\nfake\n-----END PGP SIGNATURE-----\n";
+        assert_eq!(classify_tag_object(pgp_tag), CommitSignature::Pgp);
+
+        let ssh_tag = b"object 4b825dc642cb6eb9a060e54bf8d69288fbee4904\ntype commit\ntag v1.0.0\ntagger A <a@b> 1 +0000\n\nRelease v1.0.0\n-----BEGIN SSH SIGNATURE-----\nfake\n-----END SSH SIGNATURE-----\n";
+        assert_eq!(classify_tag_object(ssh_tag), CommitSignature::Ssh);
+    }
+
+    #[test]
+    fn parse_verify_tag_output_handles_gpg_and_ssh_verdicts() {
+        let gpg_good = parse_verify_tag_output(
+            "",
+            "[GNUPG:] GOODSIG ABC1234567890DEF Alice <alice@example.com>\n[GNUPG:] TRUST_ULTIMATE 0 pgp\n",
+            true,
+            CommitSignature::Pgp,
+        );
+        assert_eq!(gpg_good.status, SignatureStatus::Good);
+        assert_eq!(gpg_good.key, "ABC1234567890DEF");
+        assert_eq!(gpg_good.signer, "Alice <alice@example.com>");
+
+        let gpg_untrusted = parse_verify_tag_output(
+            "",
+            "[GNUPG:] GOODSIG ABC1234567890DEF Alice <alice@example.com>\n[GNUPG:] TRUST_UNDEFINED 0 pgp\n",
+            true,
+            CommitSignature::Pgp,
+        );
+        assert_eq!(gpg_untrusted.status, SignatureStatus::GoodUnknownValidity);
+
+        let gpg_bad = parse_verify_tag_output(
+            "",
+            "[GNUPG:] BADSIG ABC1234567890DEF Alice <alice@example.com>\n",
+            false,
+            CommitSignature::Pgp,
+        );
+        assert_eq!(gpg_bad.status, SignatureStatus::Bad);
+
+        let gpg_missing = parse_verify_tag_output(
+            "",
+            "[GNUPG:] ERRSIG ABC1234567890DEF 1 8 00 1700000000 9 -\n[GNUPG:] NO_PUBKEY ABC1234567890DEF\n",
+            false,
+            CommitSignature::Pgp,
+        );
+        assert_eq!(gpg_missing.status, SignatureStatus::CannotCheck);
+        assert_eq!(gpg_missing.key, "ABC1234567890DEF");
+
+        let ssh_good = parse_verify_tag_output(
+            "",
+            "Good \"git\" signature for dev@example.com with ED25519 key SHA256:abcdef123\n",
+            true,
+            CommitSignature::Ssh,
+        );
+        assert_eq!(ssh_good.status, SignatureStatus::Good);
+        assert_eq!(ssh_good.signer, "dev@example.com");
+        assert_eq!(ssh_good.key, "SHA256:abcdef123");
+
+        let ssh_untrusted = parse_verify_tag_output(
+            "",
+            "Good \"git\" signature with ED25519 key SHA256:abcdef123\nNo principal matched.\n",
+            false,
+            CommitSignature::Ssh,
+        );
+        assert_eq!(ssh_untrusted.status, SignatureStatus::GoodUnknownValidity);
+        assert_eq!(ssh_untrusted.key, "SHA256:abcdef123");
+
+        let ssh_missing_file = parse_verify_tag_output(
+            "",
+            "error: gpg.ssh.allowedSignersFile needs to be configured and exist for ssh signature verification\n",
+            false,
+            CommitSignature::Ssh,
+        );
+        assert_eq!(ssh_missing_file.status, SignatureStatus::CannotCheck);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verify_tag_signature_verifies_valid_tampered_and_unsigned_tags_with_caching() {
+        let (repo, head) = repo_with_commit("");
+        let path = repo.path().to_str().unwrap();
+        let key_dir = tempfile::tempdir().unwrap();
+        let key_path = key_dir.path().join("id_ed25519");
+        let status = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                key_path.to_str().unwrap(),
+            ])
+            .status_locked()
+            .expect("ssh-keygen");
+        assert!(status.success());
+        let pub_key_path = key_dir.path().join("id_ed25519.pub");
+        let pub_key_text = std::fs::read_to_string(&pub_key_path).unwrap();
+        let allowed_path = key_dir.path().join("allowed_signers");
+        std::fs::write(&allowed_path, format!("dev@example.com {pub_key_text}")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(repo.path())
+                .args(args)
+                .output_locked()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).to_string()
+        };
+
+        git(&["config", "user.name", "Dev"]);
+        git(&["config", "user.email", "dev@example.com"]);
+        git(&["config", "gpg.format", "ssh"]);
+        git(&["config", "user.signingkey", pub_key_path.to_str().unwrap()]);
+        git(&[
+            "config",
+            "gpg.ssh.allowedSignersFile",
+            allowed_path.to_str().unwrap(),
+        ]);
+
+        // 1. Lightweight tag: short-circuits to None without caching under commit OID.
+        git(&["tag", "v0.1.0-light", &head]);
+        let cache = fresh_cache();
+        let now = Instant::now();
+        let light = verify_tag_signature_with(&cache, now, path, "v0.1.0-light").unwrap();
+        assert_eq!(light.signature, CommitSignature::None);
+        assert_eq!(light.status, SignatureStatus::None);
+        assert_eq!(cache.lock().unwrap().len(), 0);
+
+        // 2. Unsigned annotated tag: returns None without invoking verifier.
+        git(&["tag", "-a", "v0.2.0-unsigned", "-m", "Unsigned release"]);
+        let unsigned = verify_tag_signature_with(&cache, now, path, "v0.2.0-unsigned").unwrap();
+        assert_eq!(unsigned.signature, CommitSignature::None);
+        assert_eq!(unsigned.status, SignatureStatus::None);
+
+        // 3. Valid SSH-signed tag: returns Good with signer and key, and caches verdict.
+        git(&["tag", "-s", "v1.0.0-ssh", "-m", "Signed release"]);
+        let valid = verify_tag_signature_with(&cache, now, path, "v1.0.0-ssh").unwrap();
+        assert_eq!(valid.signature, CommitSignature::Ssh);
+        assert_eq!(valid.status, SignatureStatus::Good);
+        assert_eq!(valid.signer, "dev@example.com");
+        assert!(
+            valid.key.starts_with("SHA256:"),
+            "unexpected key: {}",
+            valid.key
+        );
+
+        // Cached repeat returns the same verdict.
+        let cached = verify_tag_signature_with(&cache, now, path, "v1.0.0-ssh").unwrap();
+        assert_eq!(cached, valid);
+
+        // 4. Tampered SSH-signed tag: construct a tag object with a corrupted signature payload.
+        let orig_tag = git(&["cat-file", "-p", "refs/tags/v1.0.0-ssh"]);
+        let tampered_tag = orig_tag.replace("Signed release", "Tampered release");
+        let mut child = std::process::Command::new("git")
+            .current_dir(repo.path())
+            .args(["hash-object", "-t", "tag", "-w", "--stdin"])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .spawn_locked()
+            .expect("hash-object");
+        use std::io::Write;
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(tampered_tag.as_bytes())
+            .unwrap();
+        let out = child.wait_with_output().unwrap();
+        assert!(out.status.success());
+        let tampered_oid = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        git(&["update-ref", "refs/tags/v1.0.0-tampered", &tampered_oid]);
+
+        let tampered = verify_tag_signature_with(&cache, now, path, "v1.0.0-tampered").unwrap();
+        assert_eq!(tampered.signature, CommitSignature::Ssh);
+        assert_eq!(tampered.status, SignatureStatus::Bad);
+
+        // 5. Flag-injection / invalid tag name rejected.
+        assert!(verify_tag_signature_with(&cache, now, path, "--raw").is_err());
     }
 }

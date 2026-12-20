@@ -648,6 +648,59 @@ fn ownership_deadline() -> Duration {
     deadline_for(Bound::Ownership, OWNERSHIP_DEADLINE)
 }
 
+/// Maximum commits a single pickaxe (`-S`/`-G`) walk requests before stopping.
+pub const PICKAXE_MAX_COMMITS: usize = 500;
+
+/// Wall-clock deadline for repository-wide pickaxe (`-S`/`-G`) history walks so
+/// slow diff scans return a clear error instead of hanging the IPC worker.
+pub const PICKAXE_HISTORY_DEADLINE: Duration = Duration::from_secs(15);
+
+fn pickaxe_history_deadline() -> Duration {
+    deadline_for(Bound::PickaxeHistory, PICKAXE_HISTORY_DEADLINE)
+}
+
+/// Filter predicates pushed down into `git log` during paged history walks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct HistoryWalkFilter<'a> {
+    pub path: Option<&'a str>,
+    pub author: Option<&'a str>,
+    pub since: Option<&'a str>,
+    pub until: Option<&'a str>,
+    pub grep: Option<&'a str>,
+    pub grep_regex: bool,
+    pub grep_case_sensitive: bool,
+    pub invert_grep: bool,
+    pub no_merges: bool,
+    pub first_parent: bool,
+    pub pickaxe_string: Option<&'a str>,
+    pub pickaxe_regex: Option<&'a str>,
+}
+
+impl<'a> HistoryWalkFilter<'a> {
+    /// Builds a pushdown filter from a parsed [`crate::analyzer::CommitFilter`].
+    pub fn from_commit_filter(filter: &'a crate::analyzer::CommitFilter) -> Self {
+        Self {
+            path: filter.path.as_deref(),
+            author: filter.author.as_deref(),
+            since: filter.since.as_deref(),
+            until: filter.until.as_deref(),
+            grep: filter.grep.as_deref(),
+            grep_regex: filter.grep_regex,
+            grep_case_sensitive: filter.grep_case_sensitive,
+            invert_grep: filter.invert_grep,
+            no_merges: filter.no_merges,
+            first_parent: filter.first_parent,
+            pickaxe_string: filter.pickaxe_string.as_deref(),
+            pickaxe_regex: filter.pickaxe_regex.as_deref(),
+        }
+    }
+
+    /// True when a diff-scanning pickaxe (`-S` or `-G`) is active.
+    pub fn has_pickaxe(&self) -> bool {
+        self.pickaxe_string.is_some() || self.pickaxe_regex.is_some()
+    }
+}
+
 /// The wall-clock bounds a test may replace on its own thread. Each has one
 /// constant; this names the seam, not a second value.
 #[derive(Clone, Copy)]
@@ -655,11 +708,12 @@ enum Bound {
     Ownership,
     LangStats,
     BranchStats,
+    PickaxeHistory,
 }
 
 /// How many [`Bound`]s there are: the size of a thread's override table.
 #[cfg(test)]
-const BOUNDS: usize = 3;
+const BOUNDS: usize = 4;
 
 /// `shipped`, unless this thread's test replaced it. Thread-local, so a test
 /// that lifts a bound cannot lift it for its neighbours.
@@ -1019,8 +1073,18 @@ impl GitReader {
         path: Option<&str>,
         scope: RefScope,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
+        let walk_filter = HistoryWalkFilter {
+            path,
+            ..HistoryWalkFilter::default()
+        };
         Self::read_commit_history_paged_with_refs(
-            repo_path, skip, max_count, revision, path, scope, None,
+            repo_path,
+            skip,
+            max_count,
+            revision,
+            &walk_filter,
+            scope,
+            None,
         )
     }
 
@@ -1032,17 +1096,22 @@ impl GitReader {
         skip: usize,
         max_count: usize,
         revision: Option<&str>,
-        path: Option<&str>,
+        walk_filter: &HistoryWalkFilter<'_>,
         scope: RefScope,
         walk_refs: Option<&[String]>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
         let repo = validate_repo_git_safe(repo_path)?;
-        let count = Self::page_count_limit(max_count);
+        let raw_count = Self::page_count_limit(max_count);
+        let count = if walk_filter.has_pickaxe() {
+            raw_count.min(PICKAXE_MAX_COMMITS.saturating_add(1))
+        } else {
+            raw_count
+        };
         let skipped = skip.min(Self::MAX_HISTORY_COMMITS);
         // History reads Git objects, not today's filesystem. A historical
         // file may now be a dangling link or live below a replaced directory.
         // Lexical confinement and a literal pathspec bound the object query.
-        let spec = match path {
+        let spec = match walk_filter.path {
             Some(file_path) => {
                 sandbox_join(&repo, file_path)?;
                 Some(literal_pathspec(file_path))
@@ -1063,7 +1132,7 @@ impl GitReader {
         let ns_refs: Vec<&str> = ns_owned.iter().map(String::as_str).collect();
         let stamp = ref_cache::stamp(&repo, &ns_refs);
         let stash = std::cell::RefCell::new(HashMap::new());
-        let mut commits = if count <= wire {
+        let mut commits = if walk_filter.has_pickaxe() || count <= wire {
             let run = ChunkRun {
                 stamp: stamp.as_ref(),
                 stash: &stash,
@@ -1077,6 +1146,7 @@ impl GitReader {
                 count,
                 revision,
                 spec.as_deref(),
+                walk_filter,
                 scope,
                 walk_refs,
                 &run,
@@ -1111,6 +1181,7 @@ impl GitReader {
                     wire,
                     revision,
                     spec.as_deref(),
+                    walk_filter,
                     scope,
                     walk_refs,
                     &run,
@@ -1194,11 +1265,12 @@ impl GitReader {
         count: usize,
         revision: Option<&str>,
         spec: Option<&str>,
+        walk_filter: &HistoryWalkFilter<'_>,
         scope: RefScope,
         walk_refs: Option<&[String]>,
         run: &ChunkRun<'_>,
     ) -> Result<Vec<RawCommitNode>, CommandError> {
-        let argv = history_log_args(skip, count, revision, spec, scope, walk_refs)?;
+        let argv = history_log_args(skip, count, revision, spec, walk_filter, scope, walk_refs)?;
         let args: Vec<&str> = argv.iter().map(String::as_str).collect();
         // The graph, the history list and the AI context ask for the same
         // page at once after a change; queued identical walks share a child.
@@ -1209,12 +1281,33 @@ impl GitReader {
             if let Some(text) = run.stash.borrow_mut().remove(&skip) {
                 return Ok((text, true));
             }
+            if walk_filter.has_pickaxe() {
+                let deadline = pickaxe_history_deadline();
+                return git_cli::git_text_with_timeout(repo, &args, deadline)
+                    .map(|text| (text, true))
+                    .map_err(|err| {
+                        if err.message().contains("timed out") {
+                            let budget = if deadline >= Duration::from_secs(1) {
+                                format!("{}s", deadline.as_secs())
+                            } else {
+                                format!("{}ms", deadline.as_millis())
+                            };
+                            format!(
+                                "pickaxe search timed out after {budget}; narrow the search with path: or since:"
+                            )
+                            .into()
+                        } else {
+                            err
+                        }
+                    });
+            }
             if run.last_start > skip && !run.ahead_tried.replace(true) {
                 // Chunks follow this one in the window, and none is held:
                 // one walk from here to the window's last chunk answers all.
                 let wire = run.chunk.saturating_add(1);
                 let rows = run.last_start + wire - skip;
-                let long = history_log_args(skip, rows, revision, spec, scope, walk_refs)?;
+                let long =
+                    history_log_args(skip, rows, revision, spec, walk_filter, scope, walk_refs)?;
                 let long: Vec<&str> = long.iter().map(String::as_str).collect();
                 let (text, cut) = git_cli::git_text_capped_shared(repo, &long, history_walk_cap())?;
                 let mut pieces =
@@ -6051,12 +6144,37 @@ fn history_namespaces(repo: &Path, revision: Option<&str>, scope: RefScope) -> V
     }
 }
 
+fn validate_log_filter_value(label: &str, value: &str) -> Result<(), CommandError> {
+    if value.contains('\0') {
+        return Err(format!("invalid {label} filter: NUL byte not allowed").into());
+    }
+    Ok(())
+}
+
+/// Escapes POSIX extended regular expression metacharacters so an `--author=`
+/// pattern matches literally even when `--extended-regexp` is active for
+/// `--grep=`.
+fn escape_posix_ere(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        if matches!(
+            ch,
+            '\\' | '.' | '^' | '$' | '*' | '+' | '?' | '(' | ')' | '[' | ']' | '{' | '}' | '|'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
 /// The `git log` argv for `count` rows after `skip`.
 fn history_log_args(
     skip: usize,
     count: usize,
     revision: Option<&str>,
     spec: Option<&str>,
+    walk_filter: &HistoryWalkFilter<'_>,
     scope: RefScope,
     walk_refs: Option<&[String]>,
 ) -> Result<Vec<String>, CommandError> {
@@ -6077,6 +6195,77 @@ fn history_log_args(
         // DEFAULT log line; with a custom `--format` it adds no fields, so
         // the record layout below is untouched.
         args.push("--parents".to_string());
+    }
+    if walk_filter.no_merges {
+        args.push("--no-merges".to_string());
+    }
+    if walk_filter.first_parent {
+        args.push("--first-parent".to_string());
+    }
+    if let Some(since) = walk_filter.since {
+        validate_log_filter_value("since", since)?;
+        if !since.is_empty() {
+            args.push(format!("--since={since}"));
+        }
+    }
+    if let Some(until) = walk_filter.until {
+        validate_log_filter_value("until", until)?;
+        if !until.is_empty() {
+            args.push(format!("--until={until}"));
+        }
+    }
+    let active_grep = match walk_filter.grep {
+        Some(grep) => {
+            validate_log_filter_value("grep", grep)?;
+            (!grep.is_empty()).then_some(grep)
+        }
+        None => None,
+    };
+    let active_author = match walk_filter.author {
+        Some(author) => {
+            validate_log_filter_value("author", author)?;
+            (!author.is_empty()).then_some(author)
+        }
+        None => None,
+    };
+    let use_extended_regexp = active_grep.is_some() && walk_filter.grep_regex;
+    if active_grep.is_some() || active_author.is_some() {
+        if use_extended_regexp {
+            args.push("--extended-regexp".to_string());
+        } else {
+            args.push("--fixed-strings".to_string());
+        }
+        if !walk_filter.grep_case_sensitive {
+            args.push("--regexp-ignore-case".to_string());
+        }
+    }
+    if let Some(author) = active_author {
+        let pattern = if use_extended_regexp {
+            escape_posix_ere(author)
+        } else {
+            author.to_string()
+        };
+        args.push(format!("--author={pattern}"));
+    }
+    if let Some(grep) = active_grep {
+        if walk_filter.invert_grep {
+            args.push("--invert-grep".to_string());
+        }
+        args.push(format!("--grep={grep}"));
+    }
+    if let Some(needle) = walk_filter.pickaxe_string {
+        validate_log_filter_value("pickaxe -S", needle)?;
+        if needle.is_empty() {
+            return Err("invalid pickaxe -S filter: value must not be empty".into());
+        }
+        args.push(format!("-S{needle}"));
+    }
+    if let Some(pattern) = walk_filter.pickaxe_regex {
+        validate_log_filter_value("pickaxe -G", pattern)?;
+        if pattern.is_empty() {
+            return Err("invalid pickaxe -G filter: value must not be empty".into());
+        }
+        args.push(format!("-G{pattern}"));
     }
     // Subjects may legally contain any byte except NUL, so the RECORD
     // terminator is %x00 — a hostile subject can no longer split the
@@ -20839,5 +21028,313 @@ mod relocated_cli_cycle_tests {
     ] {
         assert!(!head_is_unborn(dir.path(), err), "{err}");
     }
+    }
+
+    fn init_pushdown_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        git_in(dir.path(), &["config", "user.name", "Test User"]);
+        git_in(dir.path(), &["config", "user.email", "test@example.com"]);
+        git_in(dir.path(), &["config", "commit.gpgsign", "false"]);
+        dir
+    }
+
+    #[test]
+    fn pushdown_author_finds_commit_deeper_than_page_limit() {
+        let dir = init_pushdown_repo();
+        // 30 commits total: legacy-dev is at commit 5 (depth 25 from HEAD),
+        // well past max_commits = 10.
+        for n in 0..30 {
+            let author = if n == 5 {
+                "legacy-dev <legacy-dev@example.com>"
+            } else {
+                "Current Dev <current@example.com>"
+            };
+            git_in(
+                dir.path(),
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "--author",
+                    author,
+                    "-m",
+                    &format!("commit {n}"),
+                ],
+            );
+        }
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        let filter = crate::analyzer::CommitFilter::parse("author:legacy-dev");
+        let walk_filter = HistoryWalkFilter::from_commit_filter(&filter);
+        let rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            10,
+            None,
+            &walk_filter,
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].author_name, "legacy-dev");
+        assert_eq!(rows[0].summary, "commit 5");
+    }
+
+    #[test]
+    fn pushdown_grep_modes_regex_case_and_invert() {
+        let dir = init_pushdown_repo();
+        for msg in [
+            "feat: OAuth2 token refresh",
+            "fix: oauth fallback for legacy clients",
+            "chore: update dependencies",
+            "feat(api): add rate-limit [v2]",
+        ] {
+            git_in(dir.path(), &["commit", "--allow-empty", "-m", msg]);
+        }
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        // Fixed-string ignore-case (default): matches `[v2]` literally without regex interpretation.
+        let fixed_filter = crate::analyzer::CommitFilter::parse(r#"grep:"[v2]""#);
+        let fixed_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&fixed_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(fixed_rows.len(), 1);
+        assert_eq!(fixed_rows[0].summary, "feat(api): add rate-limit [v2]");
+
+        // Extended-regexp mode (`grep-regex`).
+        let regex_filter = crate::analyzer::CommitFilter::parse(r#"grep:"OAuth[0-9]+" grep-regex"#);
+        let regex_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&regex_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(regex_rows.len(), 1);
+        assert_eq!(regex_rows[0].summary, "feat: OAuth2 token refresh");
+
+        // Case-sensitive mode (`grep-case`).
+        let case_filter = crate::analyzer::CommitFilter::parse("grep:OAuth grep-case");
+        let case_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&case_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(case_rows.len(), 1);
+        assert_eq!(case_rows[0].summary, "feat: OAuth2 token refresh");
+
+        // Inverted grep (`invert-grep`): excludes both OAuth/oauth commits.
+        let invert_filter = crate::analyzer::CommitFilter::parse("grep:oauth invert-grep");
+        let invert_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&invert_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(invert_rows.len(), 2);
+        assert!(invert_rows
+            .iter()
+            .all(|r| !r.summary.to_lowercase().contains("oauth")));
+    }
+
+    #[test]
+    fn pushdown_author_escaped_when_grep_regex_active() {
+        let dir = init_pushdown_repo();
+        git_in(
+            dir.path(),
+            &[
+                "commit",
+                "--allow-empty",
+                "--author",
+                "Alice CI <alice+ci@example.com>",
+                "-m",
+                "feat: issue #421 fix",
+            ],
+        );
+        git_in(
+            dir.path(),
+            &[
+                "commit",
+                "--allow-empty",
+                "--author",
+                "Bob <bob@example.com>",
+                "-m",
+                "feat: issue #422 fix",
+            ],
+        );
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        // Without escaping `+` in `alice+ci@example.com`, `--extended-regexp`
+        // would treat `e+` as one-or-more `e`s and fail to match `alice+ci`.
+        let filter = crate::analyzer::CommitFilter::parse(
+            r##"author:alice+ci@example.com grep:"#[0-9]+" grep-regex"##,
+        );
+        let rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].author_email, "alice+ci@example.com");
+    }
+
+    #[test]
+    fn pushdown_pickaxe_string_and_regex_across_multiple_files() {
+        let dir = init_pushdown_repo();
+        std::fs::write(dir.path().join("alpha.rs"), "pub fn init() {}\n").unwrap();
+        git_in(dir.path(), &["add", "alpha.rs"]);
+        git_in(dir.path(), &["commit", "-m", "initial alpha"]);
+
+        std::fs::write(
+            dir.path().join("alpha.rs"),
+            "pub fn init() {}\npub const MAGIC_TOKEN: &str = \"v1\";\n",
+        )
+        .unwrap();
+        git_in(dir.path(), &["add", "alpha.rs"]);
+        git_in(dir.path(), &["commit", "-m", "add magic token in alpha"]);
+
+        std::fs::write(
+            dir.path().join("beta.rs"),
+            "pub fn compute_42() -> i32 { 42 }\n",
+        )
+        .unwrap();
+        git_in(dir.path(), &["add", "beta.rs"]);
+        git_in(dir.path(), &["commit", "-m", "add compute_42 in beta"]);
+
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        // String pickaxe (-S:) finds alpha.rs commit across the whole repo.
+        let s_filter = crate::analyzer::CommitFilter::parse("-S:MAGIC_TOKEN");
+        let s_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&s_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(s_rows.len(), 1);
+        assert_eq!(s_rows[0].summary, "add magic token in alpha");
+
+        // Regex pickaxe (-G:) finds beta.rs commit across the whole repo.
+        let g_filter = crate::analyzer::CommitFilter::parse(r#"-G:"compute_[0-9]+""#);
+        let g_rows = GitReader::read_commit_history_paged_with_refs(
+            path,
+            0,
+            50,
+            None,
+            &HistoryWalkFilter::from_commit_filter(&g_filter),
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        assert_eq!(g_rows.len(), 1);
+        assert_eq!(g_rows[0].summary, "add compute_42 in beta");
+    }
+
+    #[test]
+    fn history_log_args_rejects_nul_bytes_and_empty_pickaxe() {
+        let nul_author = HistoryWalkFilter {
+            author: Some("alice\0bob"),
+            ..HistoryWalkFilter::default()
+        };
+        let err = history_log_args(0, 10, None, None, &nul_author, RefScope::Named, None)
+            .expect_err("NUL byte in author must be rejected");
+        assert!(err.message().contains("NUL"), "{err}", err = err.message());
+
+        let nul_grep = HistoryWalkFilter {
+            grep: Some("foo\0bar"),
+            ..HistoryWalkFilter::default()
+        };
+        assert!(history_log_args(0, 10, None, None, &nul_grep, RefScope::Named, None).is_err());
+
+        let empty_s = HistoryWalkFilter {
+            pickaxe_string: Some(""),
+            ..HistoryWalkFilter::default()
+        };
+        assert!(history_log_args(0, 10, None, None, &empty_s, RefScope::Named, None).is_err());
+
+        let empty_g = HistoryWalkFilter {
+            pickaxe_regex: Some(""),
+            ..HistoryWalkFilter::default()
+        };
+        assert!(history_log_args(0, 10, None, None, &empty_g, RefScope::Named, None).is_err());
+
+        // Leading-dash values remain attached single argv elements.
+        let dash = HistoryWalkFilter {
+            author: Some("--evil"),
+            grep: Some("--exec"),
+            pickaxe_string: Some("-flag"),
+            ..HistoryWalkFilter::default()
+        };
+        let argv = history_log_args(0, 10, None, None, &dash, RefScope::Named, None).unwrap();
+        assert!(argv.contains(&"--author=--evil".to_string()));
+        assert!(argv.contains(&"--grep=--exec".to_string()));
+        assert!(argv.contains(&"-S-flag".to_string()));
+    }
+
+    #[test]
+    fn pickaxe_history_enforces_deadline_override() {
+        let dir = init_pushdown_repo();
+        for n in 0..25 {
+            std::fs::write(dir.path().join("file.txt"), format!("line {n}\n")).unwrap();
+            git_in(dir.path(), &["add", "file.txt"]);
+            git_in(dir.path(), &["commit", "-m", &format!("c{n}")]);
+        }
+        let repo = dir.path().canonicalize().unwrap();
+        let path = repo.to_str().unwrap();
+
+        let filter = HistoryWalkFilter {
+            pickaxe_string: Some("never_matches_anything_here"),
+            ..HistoryWalkFilter::default()
+        };
+        let err = with_deadline(Bound::PickaxeHistory, Duration::from_nanos(1), || {
+            GitReader::read_commit_history_paged_with_refs(
+                path,
+                0,
+                50,
+                None,
+                &filter,
+                RefScope::Named,
+                None,
+            )
+        })
+        .expect_err("1ns pickaxe deadline must time out");
+        assert!(
+            err.message().contains("pickaxe search timed out"),
+            "unexpected error: {}",
+            err.message()
+        );
     }
 }

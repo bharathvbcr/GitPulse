@@ -19,7 +19,6 @@
     cachePrTriageReport,
     extractPatchPaths,
     runPrTriage,
-    triageRiskTone,
     type PrTriageReport,
   } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
@@ -280,6 +279,7 @@
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) {
         detail = next;
+        void refreshTriage();
         if (next.state === "OPEN") {
           void loadPreflight();
           void loadPrOrder();
@@ -444,7 +444,10 @@
   }
 
   function triageTone(risk: string): string {
-    return triageRiskTone(risk);
+    if (risk === "high") return "danger";
+    if (risk === "medium") return "warn";
+    if (risk === "unknown") return "neutral";
+    return "ok";
   }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);
@@ -495,6 +498,9 @@
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        if ((!triage || triage.diff.source === "empty") && next.patch) {
+          void refreshTriage();
+        }
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);

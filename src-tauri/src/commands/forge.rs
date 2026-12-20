@@ -323,50 +323,7 @@ pub async fn cmd_github_pr_action(
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
-        match &action {
-            crate::github::PrAction::Review {
-                number, verdict, ..
-            } => {
-                let verdict_str = match verdict {
-                    crate::github::PrReviewVerdict::Approve => "approve",
-                    crate::github::PrReviewVerdict::RequestChanges => "request_changes",
-                    crate::github::PrReviewVerdict::Comment => "comment",
-                };
-                crate::lappi::record_pr_triage_outcome(
-                    &repo_path,
-                    *number,
-                    &crate::lappi::record::PrTriageObserved {
-                        action: "review",
-                        verdict: Some(verdict_str),
-                        merge_method: None,
-                        override_preflight: None,
-                    },
-                );
-            }
-            crate::github::PrAction::Merge {
-                number,
-                method,
-                override_preflight,
-                ..
-            } => {
-                let method_str = match method {
-                    crate::github::PrMergeMethod::Merge => "merge",
-                    crate::github::PrMergeMethod::Squash => "squash",
-                    crate::github::PrMergeMethod::Rebase => "rebase",
-                };
-                crate::lappi::record_pr_triage_outcome(
-                    &repo_path,
-                    *number,
-                    &crate::lappi::record::PrTriageObserved {
-                        action: "merge",
-                        verdict: None,
-                        merge_method: Some(method_str),
-                        override_preflight: Some(*override_preflight),
-                    },
-                );
-            }
-            crate::github::PrAction::Create { .. } => {}
-        }
+        crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
     })
     .await

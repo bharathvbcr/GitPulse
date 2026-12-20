@@ -16,7 +16,7 @@ param(
     [ValidateSet("stable", "preview")]
     [string]$Channel = "stable",
 
-    [string]$Version = "v0.2.0-beta.2",
+    [string]$Version = "",
 
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA "Waylode"),
 
@@ -36,13 +36,68 @@ $ErrorActionPreference = "Stop"
 
 [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 -bor [Net.SecurityProtocolType]::Tls13
 
-if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
-    throw "Invalid version tag '$Version'. Expected format vMAJOR.MINOR.PATCH."
-}
-
 $Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPulse" }
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
     throw "Invalid WAYLODE_REPO '$Repo'. Expected owner/repo."
+}
+
+$LockIsLocal = $false
+if ($Lockfile) {
+    if ($Lockfile -like "https://*") {
+        $LockIsLocal = $false
+    } elseif ($Lockfile -match '^(http|ftp|file)://') {
+        throw "Refusing non-HTTPS lockfile URL: $Lockfile"
+    } else {
+        $LockIsLocal = $true
+    }
+}
+
+if ([string]::IsNullOrWhiteSpace($Version)) {
+    if (-not $LockIsLocal) {
+        $ApiHeaders = @{
+            Accept       = "application/vnd.github+json"
+            "User-Agent" = "waylode-suite-installer"
+        }
+        if ($Channel -eq "stable") {
+            $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
+            try {
+                $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -Method Get
+            } catch {
+                throw "No published stable release was found for $Repo (only prereleases may exist). Retry with -Channel preview or pass -Version vX.Y.Z. ($($_.Exception.Message))"
+            }
+            if ($null -eq $Release -or $Release.draft -or $Release.prerelease -or [string]::IsNullOrWhiteSpace($Release.tag_name)) {
+                throw "No published stable release was found for $Repo (only prereleases may exist). Retry with -Channel preview or pass -Version vX.Y.Z."
+            }
+            $Version = "$($Release.tag_name)".Trim()
+        } else {
+            $ApiUrl = "https://api.github.com/repos/$Repo/releases?per_page=20"
+            try {
+                $Releases = @(Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -Method Get)
+            } catch {
+                throw "Failed to query GitHub releases for $Repo on channel '$Channel'. Pass -Version vX.Y.Z explicitly. ($($_.Exception.Message))"
+            }
+            $Selected = $Releases | Where-Object { $_ -and (-not $_.draft) -and (-not [string]::IsNullOrWhiteSpace($_.tag_name)) } | Select-Object -First 1
+            if ($null -eq $Selected) {
+                throw "No published preview release was found for $Repo. Pass -Version vX.Y.Z explicitly."
+            }
+            $Version = "$($Selected.tag_name)".Trim()
+        }
+    } elseif (Test-Path $Lockfile) {
+        try {
+            $LocalLock = Get-Content -Path $Lockfile -Raw | ConvertFrom-Json
+            if ($LocalLock.PSObject.Properties["suite_version"] -and -not [string]::IsNullOrWhiteSpace($LocalLock.suite_version)) {
+                $Version = "$($LocalLock.suite_version)".Trim()
+            }
+        } catch {
+            # Defer JSON parsing errors to the main lockfile validation path.
+        }
+    }
+}
+
+if ((-not $LockIsLocal) -or (-not [string]::IsNullOrWhiteSpace($Version))) {
+    if ($Version -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$') {
+        throw "Invalid version tag '$Version'. Expected format vMAJOR.MINOR.PATCH."
+    }
 }
 
 $HostArch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64" -or $env:PROCESSOR_ARCHITEW6432 -eq "ARM64") {
@@ -71,15 +126,6 @@ $SuiteBinaries = @(
     "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact",
     "manvi", "manvi-desktop", "anthropic-account"
 )
-
-$LockIsLocal = $false
-if ($LockUrl -like "https://*") {
-    $LockIsLocal = $false
-} elseif ($LockUrl -match '^(http|ftp|file)://') {
-    throw "Refusing non-HTTPS lockfile URL: $LockUrl"
-} else {
-    $LockIsLocal = $true
-}
 
 $BundleIsLocal = $false
 if ($BundleUrl -like "https://*") {

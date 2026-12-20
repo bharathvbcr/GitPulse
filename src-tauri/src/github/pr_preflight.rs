@@ -9,7 +9,13 @@
 //! 3. Quarantined `git merge-tree --write-tree` dry run against the target base
 //!    branch via [`ObjectQuarantine`], so the repository's working tree,
 //!    branches, and object database are never mutated.
-//! 4. When checking an existing pull request (`number: Some(n)`), individual
+//! 4. Local Collision Radar scan (`scan_parallel_agent_radar`) filtered to the
+//!    target branch so active sibling-worktree ODB, claim, and semantic
+//!    collisions surface before push or merge.
+//! 5. Read-only DevMap change blast-radius summary (`codeintel::affected_tests`)
+//!    over `base_oid...head_oid` changed files, degrading gracefully when DevMap
+//!    data is absent.
+//! 6. When checking an existing pull request (`number: Some(n)`), individual
 //!    failing/pending GitHub Check Runs from `statusCheckRollup`.
 //!
 //! When a pull request's `head_oid` is not yet in the local object store, it is
@@ -56,6 +62,38 @@ pub struct PrPreflightMergeability {
     pub reason: Option<String>,
 }
 
+/// Summary of active local Collision Radar conflicts involving the preflight target.
+///
+/// Surfaces ODB merge, pre-edit claim, and 1-hop semantic collisions alongside
+/// base-branch mergeability so developers see sibling-lane contention before
+/// pushing or merging.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrPreflightCollisionRadar {
+    /// `clean` | `conflict` | `incomplete` | `unknown`.
+    pub state: String,
+    pub odb_conflicts: usize,
+    pub claim_conflicts: usize,
+    pub semantic_conflicts: usize,
+    pub conflict_paths: Vec<String>,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
+/// Read-only DevMap change blast-radius summary computed via the `codeintel`
+/// integration contract (`affected_tests`) over changed files between base and head.
+///
+/// Degrades gracefully (`available: false`) when DevMap data has not been built
+/// for the repository so plain-Git workflows are never blocked.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PrPreflightDevmapBlast {
+    pub available: bool,
+    pub changed_files_count: usize,
+    pub total_impacted: u32,
+    pub affected_tests_count: usize,
+    pub truncated: bool,
+    pub reason: Option<String>,
+}
+
 /// Deterministic local-first preflight report for a pull request or local branch.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrPreflightReport {
@@ -70,6 +108,8 @@ pub struct PrPreflightReport {
     pub dirty_files_count: usize,
     pub ci_note: PrPreflightCiNote,
     pub mergeability: PrPreflightMergeability,
+    pub collision_radar: PrPreflightCollisionRadar,
+    pub devmap_blast: PrPreflightDevmapBlast,
     pub ci_status: String,
     pub failing_checks: Vec<PullRequestCheckRun>,
     pub pending_checks: Vec<PullRequestCheckRun>,
@@ -278,6 +318,197 @@ fn discover_remote_name(repo: &Path) -> Option<String> {
     pick_named_github_remote(&remote_v).map(|r| r.name)
 }
 
+fn normalize_branch_ref(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    trimmed.strip_prefix("refs/heads/").unwrap_or(trimmed)
+}
+
+fn inspect_collision_radar(repo_path: &str, head_ref: &str) -> PrPreflightCollisionRadar {
+    let report = match crate::engine::agent_bus::scan_parallel_agent_radar(repo_path) {
+        Ok(report) => report,
+        Err(err) => {
+            return PrPreflightCollisionRadar {
+                state: "unknown".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: Some(err.into_message()),
+            };
+        }
+    };
+
+    let target = normalize_branch_ref(head_ref);
+    let matches_branch = |branch: Option<&str>| -> bool {
+        if target.is_empty() {
+            true
+        } else {
+            branch.is_some_and(|b| normalize_branch_ref(b) == target)
+        }
+    };
+
+    let mut odb_conflicts = 0usize;
+    let mut odb_unknown = 0usize;
+    let mut path_set = std::collections::BTreeSet::new();
+
+    for c in &report.odb_merge_conflicts {
+        if !matches_branch(c.branch_a.as_deref()) && !matches_branch(c.branch_b.as_deref()) {
+            continue;
+        }
+        if c.state == "conflict" {
+            odb_conflicts += 1;
+            for p in &c.paths {
+                path_set.insert(p.clone());
+            }
+        } else {
+            odb_unknown += 1;
+        }
+    }
+
+    let mut claim_conflicts = 0usize;
+    for c in &report.claim_conflicts {
+        if !matches_branch(Some(&c.branch_a)) && !matches_branch(Some(&c.branch_b)) {
+            continue;
+        }
+        claim_conflicts += 1;
+        for p in &c.overlapping_files {
+            path_set.insert(p.clone());
+        }
+    }
+
+    let semantic_conflicts = report
+        .semantic_conflicts
+        .iter()
+        .filter(|c| matches_branch(c.branch_a.as_deref()) || matches_branch(c.branch_b.as_deref()))
+        .count();
+
+    let total = odb_conflicts + claim_conflicts + semantic_conflicts;
+    let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
+    let (state, reason) = if total > 0 {
+        (
+            "conflict".to_string(),
+            Some(format!(
+                "{odb_conflicts} ODB, {claim_conflicts} claim, {semantic_conflicts} semantic collision(s)"
+            )),
+        )
+    } else if incomplete {
+        (
+            "incomplete".to_string(),
+            Some(format!(
+                "Radar scan incomplete (truncated={}, scan_errors={}, unknown_odb={odb_unknown})",
+                report.truncated,
+                report.scan_errors.len()
+            )),
+        )
+    } else {
+        ("clean".to_string(), None)
+    };
+
+    PrPreflightCollisionRadar {
+        state,
+        odb_conflicts,
+        claim_conflicts,
+        semantic_conflicts,
+        conflict_paths: path_set.into_iter().take(20).collect(),
+        truncated: report.truncated,
+        reason,
+    }
+}
+
+fn inspect_devmap_blast(
+    repo: &Path,
+    repo_path: &str,
+    base_oid: &str,
+    head_oid: &str,
+) -> PrPreflightDevmapBlast {
+    if !is_full_oid(base_oid) || !is_full_oid(head_oid) {
+        return PrPreflightDevmapBlast {
+            available: false,
+            changed_files_count: 0,
+            total_impacted: 0,
+            affected_tests_count: 0,
+            truncated: false,
+            reason: Some("Base or head commit OID is unavailable for DevMap blast check".into()),
+        };
+    }
+
+    let range = format!("{base_oid}...{head_oid}");
+    let diff = match git_captured(repo, &["diff", "--name-only", &range])
+        .and_then(|out| out.require_complete("git diff"))
+    {
+        Ok(out) if out.success => out,
+        Ok(_) => {
+            return PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
+                reason: Some("Could not compute changed files between base and head".into()),
+            };
+        }
+        Err(err) => {
+            return PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
+                reason: Some(err.into_message()),
+            };
+        }
+    };
+
+    let seeds: Vec<String> = String::from_utf8_lossy(&diff.stdout)
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .map(|l| l.replace('\\', "/"))
+        .collect();
+    if seeds.is_empty() {
+        return PrPreflightDevmapBlast {
+            available: false,
+            changed_files_count: 0,
+            total_impacted: 0,
+            affected_tests_count: 0,
+            truncated: false,
+            reason: Some("No changed files between base and head".into()),
+        };
+    }
+
+    let affected = crate::codeintel::affected_tests(
+        repo_path,
+        &seeds,
+        None,
+        crate::codeintel::WalkBounds::default(),
+    );
+    if !affected.available || !affected.blast_radius.layers.available {
+        return PrPreflightDevmapBlast {
+            available: false,
+            changed_files_count: seeds.len(),
+            total_impacted: 0,
+            affected_tests_count: 0,
+            truncated: false,
+            reason: affected
+                .blast_radius
+                .layers
+                .reason
+                .or(affected.fail_closed_reason)
+                .or(affected.reason),
+        };
+    }
+
+    PrPreflightDevmapBlast {
+        available: true,
+        changed_files_count: seeds.len(),
+        total_impacted: affected.blast_radius.total_impacted,
+        affected_tests_count: affected.tests.items.len(),
+        truncated: affected.blast_radius.layers.truncated || affected.tests.truncated,
+        reason: None,
+    }
+}
+
 /// Runs local-first preflight verification for either an existing pull request
 /// (`number: Some(n)`) or the current local branch (`number: None`, before
 /// `gh pr create`).
@@ -336,6 +567,23 @@ pub fn preflight_pull_request(
                     state: "unknown".into(),
                     conflict_paths: Vec::new(),
                     conflict_paths_total: 0,
+                    reason: Some(reason.clone()),
+                },
+                collision_radar: PrPreflightCollisionRadar {
+                    state: "unknown".into(),
+                    odb_conflicts: 0,
+                    claim_conflicts: 0,
+                    semantic_conflicts: 0,
+                    conflict_paths: Vec::new(),
+                    truncated: false,
+                    reason: Some(reason.clone()),
+                },
+                devmap_blast: PrPreflightDevmapBlast {
+                    available: false,
+                    changed_files_count: 0,
+                    total_impacted: 0,
+                    affected_tests_count: 0,
+                    truncated: false,
                     reason: Some(reason.clone()),
                 },
                 ci_status: "unknown".into(),
@@ -478,6 +726,27 @@ pub fn preflight_pull_request(
         _ => {}
     }
 
+    let collision_radar = inspect_collision_radar(repo_path, &head_ref);
+    if collision_radar.odb_conflicts > 0 {
+        blockers.push(format!(
+            "Collision radar detected {} active ODB merge conflict(s) for {head_ref}",
+            collision_radar.odb_conflicts
+        ));
+    }
+    if collision_radar.claim_conflicts > 0 || collision_radar.semantic_conflicts > 0 {
+        warnings.push(format!(
+            "Collision radar detected {} claim and {} semantic overlap(s) for {head_ref}",
+            collision_radar.claim_conflicts, collision_radar.semantic_conflicts
+        ));
+    }
+    if matches!(collision_radar.state.as_str(), "incomplete" | "unknown") {
+        if let Some(ref reason) = collision_radar.reason {
+            warnings.push(format!("Collision radar check: {reason}"));
+        }
+    }
+
+    let devmap_blast = inspect_devmap_blast(&repo, repo_path, &base_oid, &head_oid);
+
     // Explicitly drop staging ref before returning so cleanup is deterministic.
     drop(staging_guard);
 
@@ -502,6 +771,8 @@ pub fn preflight_pull_request(
         dirty_files_count,
         ci_note,
         mergeability,
+        collision_radar,
+        devmap_blast,
         ci_status,
         failing_checks,
         pending_checks,
@@ -661,5 +932,181 @@ mod tests {
         assert_eq!(report.mergeability.state, "clean");
         assert!(report.warnings.iter().any(|w| w.contains("uncommitted")));
         assert!(report.warnings.iter().any(|w| w.contains("ci_local")));
+        assert_eq!(report.collision_radar.state, "clean");
+        assert!(!report.devmap_blast.available);
+    }
+
+    #[test]
+    fn local_preflight_surfaces_collision_radar_conflicts_and_degrades_without_devmap() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "shared.txt", "line1\nbase\nline3\n", "base");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(root, &["checkout", "-b", "feat/pr-a"]);
+        make_commit(root, "shared.txt", "line1\nfrom-a\nline3\n", "feat a");
+
+        let peer_dir = tempfile::tempdir().unwrap();
+        let peer_wt = peer_dir.path().join("wt-peer");
+        git_in(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/pr-b",
+                peer_wt.to_str().unwrap(),
+                &base_branch,
+            ],
+        );
+        make_commit(&peer_wt, "shared.txt", "line1\nfrom-b\nline3\n", "feat b");
+
+        let report =
+            preflight_pull_request(root.to_str().unwrap(), None, Some(&base_branch)).unwrap();
+
+        assert_eq!(report.verdict, "blocked");
+        assert_eq!(report.mergeability.state, "clean");
+        assert_eq!(report.collision_radar.state, "conflict");
+        assert!(report.collision_radar.odb_conflicts >= 1);
+        assert!(report
+            .collision_radar
+            .conflict_paths
+            .iter()
+            .any(|p| p == "shared.txt"));
+        assert!(report
+            .blockers
+            .iter()
+            .any(|b| b.contains("Collision radar detected")));
+        // DevMap store is absent on this repo: degrades gracefully without crashing.
+        assert!(!report.devmap_blast.available);
+        assert_eq!(report.devmap_blast.changed_files_count, 1);
+    }
+
+    #[test]
+    fn local_preflight_surfaces_devmap_blast_radius_when_store_present() {
+        let dir = git_repo();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::create_dir_all(root.join("tests")).unwrap();
+        make_commit(root, "src/callee.rs", "pub fn probe_callee() {}\n", "base");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Create a feature branch modifying src/callee.rs and adding tests/callee_test.rs.
+        git_in(root, &["checkout", "-b", "feat/blast"]);
+        make_commit(
+            root,
+            "src/callee.rs",
+            "pub fn probe_callee() { /* changed */ }\n",
+            "modify callee",
+        );
+        let head_sha = make_commit(
+            root,
+            "tests/callee_test.rs",
+            "#[test]\nfn test_callee() { probe_callee(); }\n",
+            "add test",
+        );
+
+        let canon_root = fs::canonicalize(root).unwrap();
+        let scanned = devmap_extract::scan_tree(&canon_root).unwrap();
+        let hashes: std::collections::BTreeMap<String, u64> = scanned
+            .file_hashes()
+            .into_iter()
+            .map(|(k, v)| (k.to_string(), v))
+            .collect();
+        let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+
+        let db_path = devmap_query::paths::store_path(&canon_root);
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = devmap_store::Store::open(&db_path).unwrap();
+        store.bind_repo_root(&canon_root).unwrap();
+        drop(store);
+
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        let files = ["tests/callee_test.rs", "src/callee.rs"];
+        for (id, path) in (1i64..).zip(files) {
+            conn.execute("INSERT INTO paths (id, path) VALUES (?1, ?2)", (id, path))
+                .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+             VALUES (1, 0.0, ?1, '{\"resolver_epoch\":\"36\",\"total_files\":2,\"total_symbols\":2,\"total_edges\":1,\"dead_symbols\":[],\"communities\":[],\"status\":\"Ok\",\"unresolved_calls\":0}', ?2)",
+            (&head_sha, canon_root.to_string_lossy().as_ref()),
+        )
+        .unwrap();
+        for (id, path) in (1i64..).zip(files) {
+            let hash = hashes.get(path).copied().unwrap_or(id as u64) as i64;
+            conn.execute(
+                "INSERT INTO file_payloads
+                   (payload_id, file_id, content_hash, language,
+                    parse_outcome_json, engine_json, extraction_json,
+                    entry_wiring_json, grammar_version, analyzer_version)
+                 VALUES (?1, ?1, ?2, 'rust', '\"Clean\"', '\"ConfigScanner\"', '{}', '[]', ?3, ?4)",
+                (id, hash, &grammar_ver, &analyzer_ver),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (?1, ?1, 1, NULL)",
+                [id],
+            )
+            .unwrap();
+        }
+        for (file_id, name) in [(1i64, "test_callee"), (2, "probe_callee")] {
+            conn.execute(
+                "INSERT INTO payload_nodes
+                   (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (?1, 0, ?2, ?2, 'Function', 0, 20, 1)",
+                (file_id, name),
+            )
+            .unwrap();
+            let fts_rowid = file_id << 24;
+            conn.execute(
+                "INSERT INTO nodes_fts (rowid, name, qualified_name, path) VALUES (?1, ?2, ?2, ?3)",
+                (fts_rowid, name, files[(file_id - 1) as usize]),
+            )
+            .unwrap();
+        }
+        conn.execute(
+            "INSERT INTO edge_rows
+               (edge_id, source_file_id, target_file_id, source_symbol, target_symbol, edge_kind, confidence, valid_from, valid_to)
+             VALUES (0, 1, 2, 'test_callee', 'probe_callee', 'Calls', 0.9, 1, NULL)",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO build_history
+               (generation_id, built_at, head_sha, files, symbols, edges,
+                dead_confident, dead_ambiguous, parse_failed, languages_covered,
+                build_ms, db_bytes)
+             VALUES (1, 0.0, ?1, 2, 2, 1, 0, 0, 0, 1, NULL, 0)",
+            [&head_sha],
+        )
+        .unwrap();
+        drop(conn);
+
+        let report =
+            preflight_pull_request(canon_root.to_str().unwrap(), None, Some(&base_branch)).unwrap();
+
+        assert!(
+            report.devmap_blast.available,
+            "expected DevMap blast to be available: {:?}",
+            report.devmap_blast
+        );
+        assert_eq!(report.devmap_blast.changed_files_count, 2);
+        assert!(
+            report.devmap_blast.total_impacted >= 1,
+            "expected impacted nodes >= 1: {:?}",
+            report.devmap_blast
+        );
+        assert!(
+            report.devmap_blast.affected_tests_count >= 1,
+            "expected affected tests >= 1: {:?}",
+            report.devmap_blast
+        );
     }
 }

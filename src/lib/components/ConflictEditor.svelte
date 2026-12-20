@@ -120,9 +120,10 @@
   import { tick, untrack } from "svelte";
   import { invoke } from "../ipc/invoke";
   import { harnessStore, type Guarded } from "../stores/harnessStore";
-  import { Check, GitMerge, AlertTriangle, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, Loader2 } from "@lucide/svelte";
+  import { Check, GitMerge, AlertTriangle, ChevronUp, ChevronDown, FileCode2, Search, RotateCcw, Loader2, ExternalLink } from "@lucide/svelte";
   import EmptyState from "./EmptyState.svelte";
   import Skeleton from "./Skeleton.svelte";
+  import Checkbox from "./Checkbox.svelte";
   import { LAYERS } from "../ui/layers";
   import OperationBanner from "./OperationBanner.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
@@ -135,11 +136,16 @@
     loadConflictProposal,
     buildResolvedProposalTree,
     landResolvedProposal,
+    getMergetoolConfig,
+    launchMergetool,
+    bulkResolveConflicts,
+    type BulkResolveSide,
     type ConflictDraft,
     type ConflictFileChoice,
     type ConflictSnapshot,
     type ConflictSaveRequest,
     type ConflictSaveOutcome,
+    type MergetoolConfig,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
     type ResolutionState,
@@ -209,6 +215,24 @@
   let reviewError = $state<string | null>(null);
   let reviewLoading = $state(false);
   let reviewGuard: AsyncGuard | null = null;
+  let mergetoolConfig = $state<MergetoolConfig>({ configured: false, tool: null });
+  let isLaunchingMergetool = $state(false);
+  let mergetoolNotice = $state<string | null>(null);
+  let mergetoolError = $state<string | null>(null);
+  let mergetoolGuard: AsyncGuard | null = null;
+  let selectedBulkPaths = $state<string[]>([]);
+  let isBulkResolving = $state(false);
+  let bulkNotice = $state<string | null>(null);
+  let bulkError = $state<string | null>(null);
+  let allVisibleSelected = $derived(
+    visibleFiles.length > 0 && visibleFiles.every(file => selectedBulkPaths.includes(file.path)),
+  );
+  let selectedBulkCount = $derived(selectedBulkPaths.length);
+  let mergetoolTooltip = $derived(
+    mergetoolConfig.configured && mergetoolConfig.tool
+      ? `Open in external merge tool (${mergetoolConfig.tool})`
+      : "No merge tool configured. Run: git config merge.tool <tool>",
+  );
 
   function customText(chunk: ConflictChunk): string {
     const saved = draft?.state.custom[String(chunk.chunk_index)];
@@ -250,12 +274,41 @@
     if (parsedDoc) await updatePreview(parsedDoc);
   }
   $effect(() => {
-    if (!conflictedFiles.some(file => file.path === selectedFile)) {
-      untrack(() => { selectedFile = conflictedFiles[0]?.path ?? null; });
-    }
+    const activePaths = new Set(conflictedFiles.map(file => file.path));
+    untrack(() => {
+      if (selectedBulkPaths.some(path => !activePaths.has(path))) {
+        selectedBulkPaths = selectedBulkPaths.filter(path => activePaths.has(path));
+      }
+      if (!conflictedFiles.some(file => file.path === selectedFile)) {
+        selectedFile = conflictedFiles[0]?.path ?? null;
+      }
+    });
+  });
+  $effect(() => {
+    const repo = $currentRepoPath;
+    untrack(() => {
+      mergetoolGuard?.cancel();
+      mergetoolConfig = { configured: false, tool: null };
+      mergetoolNotice = null;
+      mergetoolError = null;
+      bulkNotice = null;
+      bulkError = null;
+      selectedBulkPaths = [];
+      if (!repo) return;
+      const nextMergetoolGuard = createAsyncGuard();
+      mergetoolGuard = nextMergetoolGuard;
+      void (async () => {
+        try {
+          const cfg = await getMergetoolConfig(repo);
+          if (nextMergetoolGuard.isLive() && $currentRepoPath === repo) mergetoolConfig = cfg;
+        } catch {
+          if (nextMergetoolGuard.isLive() && $currentRepoPath === repo) mergetoolConfig = { configured: false, tool: null };
+        }
+      })();
+    });
   });
   $effect(() => () => {
-    loadGuard?.cancel(); previewGuard?.cancel(); saveGuard?.cancel(); reviewGuard?.cancel();
+    loadGuard?.cancel(); previewGuard?.cancel(); saveGuard?.cancel(); reviewGuard?.cancel(); mergetoolGuard?.cancel();
     for (const timer of customTimers.values()) clearTimeout(timer);
     conflictSessions.flush();
   });
@@ -473,6 +526,87 @@
     try { const result = await invoke<DiffPayload>("cmd_get_file_diff", { repoPath: repo, filePath: path, isStaged: true, ignoreWhitespace: false }); if (guard.isLive() && $repoStore.currentPath === repo) reviewDiff = result; }
     catch (error) { if (guard.isLive()) reviewError = formatError(error); }
     finally { if (guard.isLive()) reviewLoading = false; }
+  }
+  function toggleBulkPath(path: string) {
+    if (selectedBulkPaths.includes(path)) {
+      selectedBulkPaths = selectedBulkPaths.filter(item => item !== path);
+    } else {
+      selectedBulkPaths = [...selectedBulkPaths, path];
+    }
+  }
+  function toggleSelectAllVisible() {
+    if (allVisibleSelected) {
+      const visibleSet = new Set(visibleFiles.map(file => file.path));
+      selectedBulkPaths = selectedBulkPaths.filter(path => !visibleSet.has(path));
+    } else {
+      const merged = new Set(selectedBulkPaths);
+      for (const file of visibleFiles) merged.add(file.path);
+      selectedBulkPaths = [...merged];
+    }
+  }
+  async function openExternalMergetool(filePath: string | null) {
+    const repo = $repoStore.currentPath;
+    if (!repo || !filePath || isLaunchingMergetool) return;
+    isLaunchingMergetool = true;
+    mergetoolError = null;
+    mergetoolNotice = null;
+    try {
+      const result = await launchMergetool(repo, filePath);
+      harnessStore.recordVerdict(result.policy, repo);
+      harnessStore.recordAction({ repoPath: repo, kind: "resolve", label: `${filePath} (${result.output})`, ok: true });
+      mergetoolNotice = `Launched ${result.output} for ${filePath}. Save in the external tool, then refresh the source.`;
+    } catch (error) {
+      harnessStore.recordAction({ repoPath: repo, kind: "resolve", label: filePath, ok: false });
+      mergetoolError = formatError(error);
+    } finally {
+      isLaunchingMergetool = false;
+    }
+  }
+  async function runBulkResolve(targets: string[], side: BulkResolveSide) {
+    const repo = $repoStore.currentPath;
+    if (!repo || targets.length === 0 || isBulkResolving || isSaving) return;
+    const sideLabel = side === "Ours" ? "Ours (current)" : "Theirs (incoming)";
+    const countLabel = `${targets.length} file${targets.length === 1 ? "" : "s"}`;
+    const confirmed = await askConfirm({
+      title: `Resolve ${countLabel} as ${sideLabel}?`,
+      message: `This will resolve and stage ${countLabel} using ${sideLabel}. An undo snapshot will be recorded before modifying any files.`,
+      confirmLabel: `Resolve as ${side}`,
+      cancelLabel: "Cancel",
+    });
+    if (!confirmed) return;
+
+    isBulkResolving = true;
+    bulkError = null;
+    bulkNotice = null;
+    try {
+      const result = await bulkResolveConflicts(repo, targets, side);
+      harnessStore.recordVerdict(result.policy, repo);
+      const outcome = result.output;
+      harnessStore.recordAction({
+        repoPath: repo,
+        kind: "resolve",
+        label: `Bulk ${side} (${outcome.resolved.length}/${targets.length})`,
+        ok: outcome.failed.length === 0,
+      });
+      for (const path of outcome.resolved) {
+        conflictSessions.discard(repo, path);
+      }
+      const resolvedSet = new Set(outcome.resolved);
+      selectedBulkPaths = selectedBulkPaths.filter(path => !resolvedSet.has(path));
+      sessionVersion += 1;
+      await repoStore.refresh(repo);
+      if (outcome.resolved.length > 0) {
+        bulkNotice = `Resolved ${outcome.resolved.length} file${outcome.resolved.length === 1 ? "" : "s"} as ${side}. Undo snapshot recorded at ${outcome.op_snapshot_ref}.`;
+      }
+      if (outcome.failed.length > 0) {
+        bulkError = outcome.failed.map(item => `${item.path}: ${item.error}`).join(" · ");
+      }
+    } catch (error) {
+      harnessStore.recordAction({ repoPath: repo, kind: "resolve", label: `Bulk ${side}`, ok: false });
+      bulkError = formatError(error);
+    } finally {
+      isBulkResolving = false;
+    }
   }
   const reviewedRepository = $derived(
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
@@ -812,19 +946,54 @@
       <aside class="file-rail gp-float-card" aria-label="Conflicted files">
         <div class="rail-heading"><span>Files to resolve</span><span>{conflictedFiles.length}</span></div>
         <label class="file-search"><Search size={13} /><input type="search" placeholder="Filter files…" aria-label="Filter conflicted files" bind:value={fileFilter} /></label>
+        <div class="rail-select-bar">
+          <Checkbox
+            label="Select all"
+            checked={allVisibleSelected}
+            indeterminate={selectedBulkCount > 0 && !allVisibleSelected}
+            disabled={isSaving || isBulkResolving || visibleFiles.length === 0}
+            testId="bulk-select-all"
+            onchange={() => toggleSelectAllVisible()}
+          />
+          {#if selectedBulkCount > 0}<span class="rail-selected-count">{selectedBulkCount} selected</span>{/if}
+        </div>
         <nav class="file-list" aria-label="Choose a conflicted file">
           {#each visibleFiles as file (file.path)}
             {@const saved = retained.find(item => item.file === file.path)}
-            <button class="file-row" class:current={selectedFile === file.path} disabled={isSaving}
-              aria-current={selectedFile === file.path ? "true" : undefined} title={file.path}
-              onclick={() => selectedFile = file.path}>
-              <FileCode2 size={15} />
-              <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
-              {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
-            </button>
+            <div class="file-item" class:current={selectedFile === file.path}>
+              <span class="file-check">
+                <Checkbox
+                  ariaLabel={`Select ${file.path} for bulk resolution`}
+                  checked={selectedBulkPaths.includes(file.path)}
+                  disabled={isSaving || isBulkResolving}
+                  onchange={() => toggleBulkPath(file.path)}
+                />
+              </span>
+              <button class="file-row" class:current={selectedFile === file.path} disabled={isSaving || isBulkResolving}
+                aria-current={selectedFile === file.path ? "true" : undefined} title={file.path}
+                onclick={() => selectedFile = file.path}>
+                <FileCode2 size={15} />
+                <span class="file-name"><strong>{file.path.split("/").pop()}</strong><small>{file.path.includes("/") ? file.path.slice(0, file.path.lastIndexOf("/")) : "Repository root"}</small></span>
+                {#if saved}<small>{saved.pending ? "Stage pending" : saved.whole ? "Side chosen" : `${saved.resolved}/${saved.total}`}</small>{:else}<span class="file-dot" aria-label="Unmerged"></span>{/if}
+              </button>
+            </div>
           {/each}
           {#if visibleFiles.length === 0}<p class="rail-empty">No matching files.<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => fileFilter = ""}>Clear filter</button></p>{/if}
         </nav>
+        <div class="rail-bulk-actions" aria-label="Bulk conflict resolution">
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="bulk-selected-ours"
+            disabled={selectedBulkCount === 0 || isSaving || isBulkResolving}
+            onclick={() => void runBulkResolve(selectedBulkPaths, "Ours")}>Resolve selected as Ours</button>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="bulk-selected-theirs"
+            disabled={selectedBulkCount === 0 || isSaving || isBulkResolving}
+            onclick={() => void runBulkResolve(selectedBulkPaths, "Theirs")}>Resolve selected as Theirs</button>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="bulk-remaining-ours"
+            disabled={conflictedFiles.length === 0 || isSaving || isBulkResolving}
+            onclick={() => void runBulkResolve(conflictedFiles.map(file => file.path), "Ours")}>Resolve remaining as Ours</button>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="bulk-remaining-theirs"
+            disabled={conflictedFiles.length === 0 || isSaving || isBulkResolving}
+            onclick={() => void runBulkResolve(conflictedFiles.map(file => file.path), "Theirs")}>Resolve remaining as Theirs</button>
+        </div>
         <p class="rail-note">Drafts survive view changes. {platformChord("⌘S", "Ctrl+S", $hostPlatform.os)} saves; Alt ↑/↓ navigates. Add Shift to skip resolved blocks.</p>
       </aside>
       <main class="editor-main">
@@ -833,6 +1002,12 @@
           <select class="gp-select mobile-file-select" aria-label="Conflicted file" bind:value={selectedFile} disabled={isSaving}>
             {#each conflictedFiles as file (file.path)}<option value={file.path}>{file.path}</option>{/each}
           </select>
+          <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="toolbar-mergetool-btn"
+            disabled={!selectedFile || isSaving || isBulkResolving || isLaunchingMergetool}
+            title={mergetoolTooltip}
+            onclick={() => void openExternalMergetool(selectedFile)}>
+            <ExternalLink size={13} />Open in external merge tool
+          </button>
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
@@ -841,6 +1016,10 @@
           </button>
         </div>
         {#if saveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{saveError}</span></div>{/if}
+        {#if bulkError}<div class="error-notice" role="alert" data-testid="bulk-error"><AlertTriangle size={14} /><span>{bulkError}</span></div>{/if}
+        {#if mergetoolError}<div class="error-notice" role="alert" data-testid="mergetool-error"><AlertTriangle size={14} /><span>{mergetoolError}</span></div>{/if}
+        {#if bulkNotice}<div class="source-notice" role="status" data-testid="bulk-notice"><span>{bulkNotice}</span></div>{/if}
+        {#if mergetoolNotice}<div class="source-notice" role="status" data-testid="mergetool-notice"><span>{mergetoolNotice}</span></div>{/if}
         {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
         {#if draft && !isLoading && !loadError}
           <div class="whole-file-actions">
@@ -852,7 +1031,17 @@
                 <button class="gp-btn" disabled={isSaving || Boolean(stage && stage.size > 16 * 1024 * 1024)} aria-pressed={wholeChoice === side} onclick={() => chooseWhole(side === "Ours" ? "Ours" : "Theirs")}>
                   {side === "Ours" ? "Use current file" : "Use incoming file"}{stage ? ` · ${stage.mode} · ${stage.size.toLocaleString()} bytes` : " · keep deletion"}
                 </button>
-              {/each}</div>
+              {/each}
+                <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" data-testid="fallback-mergetool-btn"
+                  disabled={!selectedFile || isSaving || isBulkResolving || isLaunchingMergetool}
+                  title={mergetoolTooltip}
+                  onclick={() => void openExternalMergetool(selectedFile)}>
+                  <ExternalLink size={13} />Open in external merge tool
+                </button>
+              </div>
+              {#if !mergetoolConfig.configured}
+                <p class="mergetool-hint">No external merge tool configured. Run <code>git config merge.tool &lt;tool&gt;</code> to enable one-click launch.</p>
+              {/if}
               {#if wholeChoice && wholeChoice !== "WorkingTree"}
                 {@const selected = draft.snapshot.stages.find(stage => stage.stage === (wholeChoice === "Ours" ? 2 : 3))}
                 <p role="status">{selected ? `Selected ${wholeChoice === "Ours" ? "current" : "incoming"} Git object ${selected.oid}. This complete side will replace the working file.` : "The selected side deleted this path. Saving will keep the deletion."}</p>
@@ -959,10 +1148,18 @@
   .file-search input { width: 100%; min-width: 0; background: transparent; outline: none; font-size: var(--text-meta); }
   .file-search:focus-within { outline: 2px solid rgb(var(--c-accent)); }
   .file-list { overflow: auto; flex: 1; }
-  .file-row { width: 100%; display: flex; align-items: center; gap: 9px; padding: 11px 9px; border-radius: var(--gp-r-sm); margin-bottom: 4px; text-align: left; color: rgb(var(--c-text-muted)); cursor: pointer; transition: background-color var(--gp-dur-instant) var(--gp-ease-effect); }
+  .rail-select-bar { display: flex; align-items: center; justify-content: space-between; gap: 6px; padding: 0 6px 8px; font-size: var(--text-micro); color: rgb(var(--c-text-muted)); }
+  .rail-selected-count { font-variant-numeric: tabular-nums; color: rgb(var(--c-accent)); }
+  .file-item { display: flex; align-items: center; gap: 4px; margin-bottom: 4px; border-radius: var(--gp-r-sm); }
+  .file-item.current { background: rgb(var(--c-accent) / .12); }
+  .file-check { margin-left: 6px; flex-shrink: 0; display: inline-flex; align-items: center; }
+  .file-row { width: 100%; min-width: 0; flex: 1; display: flex; align-items: center; gap: 9px; padding: 11px 9px; border-radius: var(--gp-r-sm); text-align: left; color: rgb(var(--c-text-muted)); cursor: pointer; transition: background-color var(--gp-dur-instant) var(--gp-ease-effect); }
   .file-row:hover:not(:disabled) { background-color: rgb(var(--c-accent) / .12); }
   .file-row:disabled { opacity: .4; cursor: default; }
-  .file-row.current { color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .12); }
+  .file-row.current { color: rgb(var(--c-accent)); }
+  .rail-bulk-actions { display: flex; flex-direction: column; gap: 4px; padding: 10px 4px 0; }
+  .rail-bulk-actions button { justify-content: flex-start; text-align: left; font-size: var(--text-micro); }
+  .mergetool-hint { font-size: var(--text-micro); color: rgb(var(--c-text-muted)); margin: 6px 0 0; }
   .file-name { min-width: 0; flex: 1; }
   .file-name strong, .file-name small { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
   .file-name strong { font-size: var(--text-xs); color: rgb(var(--c-text)); font-weight: 500; }

@@ -197,15 +197,26 @@ pub async fn cmd_create_tag(
     tag_name: String,
     commit_id: Option<String>,
     message: Option<String>,
+    sign: Option<bool>,
+    signing_key: Option<String>,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
-        let argv = GitWriter::create_tag_argv(&tag_name, commit_id.as_deref(), message.as_deref())?;
+        let sign = sign.unwrap_or(false);
+        let argv = GitWriter::create_tag_argv(
+            &tag_name,
+            commit_id.as_deref(),
+            message.as_deref(),
+            sign,
+            signing_key.as_deref(),
+        )?;
         let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         GitWriter::create_tag(
             &repo_path,
             &tag_name,
             commit_id.as_deref(),
             message.as_deref(),
+            sign,
+            signing_key.as_deref(),
         )?;
         Ok(Guarded { policy, output: () })
     })
@@ -236,14 +247,19 @@ pub async fn cmd_publish_release(
     tag: String,
     message: String,
     allow_secrets: Option<bool>,
+    sign: Option<bool>,
+    signing_key: Option<String>,
 ) -> Result<Guarded<ReleasePublishResult>, IpcError> {
     off_thread(move || {
+        let sign = sign.unwrap_or(false);
         let plan = crate::ops::prepare_release(&repo_path, &tag, &message)?;
         let tag_policy = if plan.create_tag {
             let argv = GitWriter::create_tag_argv(
                 &plan.tag,
                 Some(plan.head.as_str()),
                 Some(plan.message.as_str()),
+                sign,
+                signing_key.as_deref(),
             )?;
             Some(guard(&repo_path, &GitWriter::argv_refs(&argv))?)
         } else {
@@ -258,6 +274,8 @@ pub async fn cmd_publish_release(
                 &plan.tag,
                 Some(plan.head.as_str()),
                 Some(&plan.message),
+                sign,
+                signing_key.as_deref(),
             )?;
         }
         let output = GitWriter::push_tag_with_policy(

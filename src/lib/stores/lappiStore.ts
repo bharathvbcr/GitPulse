@@ -289,8 +289,10 @@ export async function runPrTriage(params: {
 }): Promise<PrTriageReport> {
   const payload: Record<string, unknown> = {
     repoPath: params.repoPath,
+    prNumber: params.prNumber ?? null,
     baseRef: params.baseRef ?? null,
     headRef: params.headRef ?? null,
+    headOid: params.headOid ?? null,
     paths: params.paths ?? null,
   };
   if (params.prNumber != null) {

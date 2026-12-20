@@ -256,6 +256,27 @@ export interface PrPreflightMergeability {
   reason: string | null;
 }
 
+/** Mirrors `PrPreflightCollisionRadar` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightCollisionRadar {
+  state: string;
+  odb_conflicts: number;
+  claim_conflicts: number;
+  semantic_conflicts: number;
+  conflict_paths: string[];
+  truncated: boolean;
+  reason: string | null;
+}
+
+/** Mirrors `PrPreflightDevmapBlast` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightDevmapBlast {
+  available: boolean;
+  changed_files_count: number;
+  total_impacted: number;
+  affected_tests_count: number;
+  truncated: boolean;
+  reason: string | null;
+}
+
 /** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightReport {
   verdict: string;
@@ -268,6 +289,8 @@ export interface PrPreflightReport {
   dirty_files_count: number;
   ci_note: PrPreflightCiNote;
   mergeability: PrPreflightMergeability;
+  collision_radar: PrPreflightCollisionRadar;
+  devmap_blast: PrPreflightDevmapBlast;
   ci_status: string;
   failing_checks: PullRequestCheckRun[];
   pending_checks: PullRequestCheckRun[];

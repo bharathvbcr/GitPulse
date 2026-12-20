@@ -25,13 +25,17 @@ use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
-use crate::engine::git_cli::{git_text, validate_repo};
+use crate::engine::git_cli::{git_text, validate_repo_git_safe};
 use crate::engine::git_reader::GitReader;
+use crate::github::orchestrate::{LEGACY_PR_REF_PREFIX, PR_REF_PREFIX};
+use crate::github::PrAction;
 use crate::ipc_error::CommandError;
 
 use super::client::{self, NotAskedReason, Outcome, UnavailableReason};
-use super::record::{Pending, Store};
+use super::record::{Appended, Pending, PrTriageDecisionInput, PrTriageObservedAction, Store};
 use super::{now_rfc3339, record, request, ASK_DEADLINE};
+
+static PR_TRIAGE_PENDING: Mutex<Pending> = Mutex::new(Pending::new());
 
 /// Maximum changed files included in the triage report and advisor context.
 pub const MAX_REPORT_FILES: usize = 64;
@@ -146,7 +150,7 @@ pub struct PrTriageAdvisor {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrTriageReport {
-    /// Deterministic local risk level: `"unknown"` | `"low"` | `"medium"` | `"high"`.
+    /// Deterministic local risk level: `"low"` | `"medium"` | `"high"` | `"unknown"`.
     pub deterministic_risk: String,
     pub reasons: Vec<String>,
     pub diff: PrTriageDiffScope,
@@ -214,37 +218,67 @@ pub struct PrTriageBatchReport {
     pub generated_at: String,
 }
 
-/// Runs deterministic local PR triage, optionally consults the local Lappi
-/// Unix socket when `ask_on_pr_triage` is enabled, and writes a local
-/// `gitpulse.pr_triage` caller record when `record_caller_data` is enabled and
-/// `LAPPI_COLLECT` is not `0`.
+/// Runs deterministic local PR triage and, if `ask_on_pr_triage` is enabled in
+/// `tool_config`, consults the local Lappi Unix socket within [`ASK_DEADLINE`].
+///
+/// When `record_caller_data` is enabled and `LAPPI_COLLECT` is not `"0"`,
+/// appends a redacted `gitpulse.pr_triage` decision line to the local
+/// held-out caller-record store and remembers the record id for pairing with
+/// a subsequent review or merge action. Recording failures never fail triage.
 pub fn triage_pr(
     repo_path: &str,
     req: &PrTriageRequest<'_>,
 ) -> Result<PrTriageReport, CommandError> {
     let settings = crate::tool_config::lappi_settings();
-    let socket = settings
-        .ask_on_pr_triage
-        .then(client::socket_path)
-        .flatten();
-    let recording = settings.record_caller_data && !record::collect_forced_off();
-    let store = if recording {
-        super::default_store()
-    } else {
-        None
-    };
-    triage_pr_with_recording(
+    let forced_off = record::collect_forced_off();
+    triage_pr_gated(
         repo_path,
         req,
-        settings.ask_on_pr_triage,
-        socket.as_deref(),
+        &settings,
+        forced_off,
+        |ask, recording| {
+            (
+                ask.then(client::socket_path).flatten(),
+                recording.then(super::default_store).flatten(),
+            )
+        },
+        &PR_TRIAGE_PENDING,
         ASK_DEADLINE,
-        store,
-        super::pr_triage_pending(),
     )
 }
 
-/// Testable entry point with explicit advisor toggle, socket path, and deadline.
+/// [`triage_pr`] with settings, `LAPPI_COLLECT=0` override, transport resolver,
+/// and pending map passed in so tests can verify that disabled recording never
+/// opens or looks up the caller-record store.
+pub(super) fn triage_pr_gated<'a>(
+    repo_path: &str,
+    req: &PrTriageRequest<'_>,
+    settings: &crate::tool_config::LappiSettings,
+    collect_forced_off: bool,
+    resolve: impl FnOnce(bool, bool) -> (Option<std::path::PathBuf>, Option<&'a Store>),
+    pending: &Mutex<Pending>,
+    deadline: Duration,
+) -> Result<PrTriageReport, CommandError> {
+    let ask = settings.ask_on_pr_triage;
+    let recording = settings.record_caller_data && !collect_forced_off;
+    let (socket, store) = if ask || recording {
+        resolve(ask, recording)
+    } else {
+        (None, None)
+    };
+    triage_pr_with_store(
+        repo_path,
+        req,
+        ask,
+        socket.as_deref(),
+        deadline,
+        store,
+        pending,
+    )
+}
+
+/// Testable entry point with explicit advisor toggle, socket path, and deadline
+/// (no caller-record store).
 pub fn triage_pr_with_options(
     repo_path: &str,
     req: &PrTriageRequest<'_>,
@@ -252,19 +286,21 @@ pub fn triage_pr_with_options(
     socket: Option<&Path>,
     deadline: Duration,
 ) -> Result<PrTriageReport, CommandError> {
-    triage_pr_with_recording(
+    let pending = Mutex::new(Pending::new());
+    triage_pr_with_store(
         repo_path,
         req,
         ask_advisor,
         socket,
         deadline,
         None,
-        super::pr_triage_pending(),
+        &pending,
     )
 }
 
-/// Full testable entry point with explicit advisor and caller-record store controls.
-pub fn triage_pr_with_recording(
+/// Testable entry point with explicit advisor toggle, socket path, deadline,
+/// optional held-out caller-record store, and pending map.
+pub(super) fn triage_pr_with_store(
     repo_path: &str,
     req: &PrTriageRequest<'_>,
     ask_advisor: bool,
@@ -273,7 +309,7 @@ pub fn triage_pr_with_recording(
     store: Option<&Store>,
     pending: &Mutex<Pending>,
 ) -> Result<PrTriageReport, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let (diff, base_oid, head_oid) = collect_diff_scope(repo_path, &repo, req)?;
     let changed_paths: Vec<String> = diff.files.iter().map(|file| file.path.clone()).collect();
     let collisions = collect_collisions(repo_path, &changed_paths);
@@ -293,69 +329,66 @@ pub fn triage_pr_with_recording(
     let (deterministic_risk, reasons) =
         compute_deterministic_risk(&diff, &collisions, &stack_conflicts, &impact);
 
-    let context_bytes = ask_advisor.then(|| {
-        build_redacted_advisor_context(
+    let record_id = if ask_advisor || store.is_some() {
+        match record::new_record_id() {
+            Ok(id) => Some(id),
+            Err(error) => {
+                log::warn!(target: "lappi", "no pr_triage record id could be drawn: {error}");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
+    let (outcome, latency_ms, advisor) = if !ask_advisor {
+        let outcome = Outcome::NotAsked {
+            reason: NotAskedReason::Disabled,
+        };
+        let advisor = PrTriageAdvisor {
+            enabled: false,
+            status: "disabled".to_string(),
+            reason: Some(NotAskedReason::Disabled.as_str().to_string()),
+            advisory_label: None,
+            stack_conflict_label: None,
+            reviewer_route_label: None,
+            backend: None,
+            latency_ms: None,
+        };
+        (outcome, None, advisor)
+    } else {
+        let context_bytes = build_redacted_advisor_context(
             &deterministic_risk,
             &reasons,
             &diff,
             &collisions,
             &stack_conflicts,
             &impact,
-        )
-    });
-
-    let (advisor, outcome, latency_ms, record_id) = match context_bytes.as_deref() {
-        Some(bytes) => consult_pr_triage_advisor_with_outcome(true, socket, deadline, bytes),
-        None => (
-            PrTriageAdvisor {
-                enabled: false,
-                status: "disabled".to_string(),
-                reason: Some(NotAskedReason::Disabled.as_str().to_string()),
-                advisory_label: None,
-                stack_conflict_label: None,
-                reviewer_route_label: None,
-                backend: None,
-                latency_ms: None,
-            },
-            Outcome::NotAsked {
-                reason: NotAskedReason::Disabled,
-            },
-            None,
-            store.and_then(|_| record::new_record_id().ok()),
-        ),
+        );
+        let (outcome, latency_ms) =
+            ask_pr_triage_outcome(socket, deadline, &context_bytes, record_id.as_deref());
+        let advisor = advisor_from_outcome(&outcome, latency_ms);
+        (outcome, latency_ms, advisor)
     };
 
     let generated_at = now_rfc3339();
     if let (Some(store), Some(id)) = (store, record_id.as_deref()) {
-        let facts = record::PrTriageFacts {
-            diff_source: diff.source.clone(),
-            file_count: diff.file_count,
-            additions: diff.additions,
-            deletions: diff.deletions,
-            diff_truncated: diff.truncated,
-            collision_scan_ok: collisions.scan_ok,
-            overlapping_pr_files: collisions.overlapping_pr_files,
-            worktrees_involved: collisions.worktrees_involved,
-            stack_scanned_prs: stack_conflicts.scanned_prs,
-            stack_conflicting_prs: stack_conflicts.conflicting_prs,
-            stack_overlapping_files: stack_conflicts.overlapping_files,
-            impact_available: impact.available,
-            total_impacted_files: impact.total_impacted_files,
-            total_impacted_edges: impact.total_impacted_edges,
-        };
-        let _ = super::record_pr_triage_decision(
+        record_pr_triage_decision(
             store,
             pending,
             repo_path,
             req.pr_number,
-            &record::PrTriageDecisionInput {
+            &PrTriageDecisionInput {
                 record_id: id,
                 created_at: &generated_at,
-                facts: &facts,
                 deterministic_risk: &deterministic_risk,
                 advisory_label: advisor.advisory_label.as_deref(),
                 stack_conflict_label: advisor.stack_conflict_label.as_deref(),
                 reviewer_route_label: advisor.reviewer_route_label.as_deref(),
+                diff: &diff,
+                collisions: &collisions,
+                stack_conflicts: &stack_conflicts,
+                impact: &impact,
                 outcome: &outcome,
                 latency_ms,
             },
@@ -392,7 +425,7 @@ pub fn triage_pr_batch_with_budget(
     wall_budget: Duration,
     max_impact_queries: usize,
 ) -> Result<PrTriageBatchReport, CommandError> {
-    let repo = validate_repo(repo_path)?;
+    let repo = validate_repo_git_safe(repo_path)?;
     let started = Instant::now();
     let generated_at = now_rfc3339();
 
@@ -519,90 +552,141 @@ pub fn triage_pr_batch_with_budget(
     })
 }
 
-/// Consults the local `qd` Unix socket with `gitpulse.pr_triage` and maps every
-/// [`Outcome`] cleanly into [`PrTriageAdvisor`] without returning errors.
-pub fn consult_pr_triage_advisor(
-    enabled: bool,
-    socket: Option<&Path>,
-    deadline: Duration,
-    context: &[u8],
-) -> PrTriageAdvisor {
-    consult_pr_triage_advisor_with_outcome(enabled, socket, deadline, context).0
+fn pr_pending_key(repo_path: &str, pr_number: u64) -> String {
+    format!("{}#{pr_number}", super::repo_key(repo_path))
 }
 
-fn consult_pr_triage_advisor_with_outcome(
-    enabled: bool,
+fn record_pr_triage_decision(
+    store: &Store,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    pr_number: Option<u64>,
+    input: &PrTriageDecisionInput<'_>,
+) -> Option<Appended> {
+    let line = match record::pr_triage_decision_line(input) {
+        Ok(line) => line,
+        Err(error) => {
+            super::log_failure(store, &error.to_string());
+            return None;
+        }
+    };
+    let appended = super::append(store, input.created_at, &line)?;
+    if appended == Appended::Written {
+        if let Some(number) = pr_number.filter(|&n| n > 0) {
+            pending
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .remember(
+                    &pr_pending_key(repo_path, number),
+                    input.record_id.to_string(),
+                    Instant::now(),
+                );
+        }
+    }
+    Some(appended)
+}
+
+/// Production hook for pull request review/merge outcomes: pairs a completed
+/// `PrAction::Review` or `PrAction::Merge` with its triaged decision record
+/// when caller recording is enabled. Never fails the PR action.
+pub fn record_pr_triage_outcome(repo_path: &str, action: &PrAction) {
+    record_pr_outcome_gated(
+        &crate::tool_config::lappi_settings(),
+        record::collect_forced_off(),
+        super::default_store,
+        &PR_TRIAGE_PENDING,
+        repo_path,
+        action,
+    );
+}
+
+/// [`record_pr_triage_outcome`] with settings, `LAPPI_COLLECT=0` override,
+/// store lookup, and pending map passed in for testing.
+pub(super) fn record_pr_outcome_gated<'a>(
+    settings: &crate::tool_config::LappiSettings,
+    collect_forced_off: bool,
+    open_store: impl FnOnce() -> Option<&'a Store>,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    action: &PrAction,
+) -> Option<Appended> {
+    let store = if settings.record_caller_data && !collect_forced_off {
+        open_store()
+    } else {
+        None
+    };
+    observe_pr_action(store, pending, repo_path, action)
+}
+
+/// Writes the outcome line for a pull request's pending triage decision, if any.
+///
+/// Consumes the pending entry even when recording is off so a later opt-in
+/// cannot pair a future action with a stale triage decision.
+pub(super) fn observe_pr_action(
+    store: Option<&Store>,
+    pending: &Mutex<Pending>,
+    repo_path: &str,
+    action: &PrAction,
+) -> Option<Appended> {
+    let observed = match action {
+        PrAction::Review {
+            number, verdict, ..
+        } => PrTriageObservedAction::Review {
+            pr_number: *number,
+            verdict: *verdict,
+        },
+        PrAction::Merge {
+            number,
+            method,
+            delete_branch,
+            override_preflight,
+            ..
+        } => PrTriageObservedAction::Merge {
+            pr_number: *number,
+            method: *method,
+            delete_branch: *delete_branch,
+            override_preflight: *override_preflight,
+        },
+        PrAction::Create { .. } => return None,
+    };
+    let pr_number = match &observed {
+        PrTriageObservedAction::Review { pr_number, .. }
+        | PrTriageObservedAction::Merge { pr_number, .. } => *pr_number,
+    };
+    let record_id = pending
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .take(&pr_pending_key(repo_path, pr_number), Instant::now())?;
+    let store = store?;
+    let created_at = now_rfc3339();
+    let line = match record::pr_triage_outcome_line(&record_id, &created_at, &observed) {
+        Ok(line) => line,
+        Err(error) => {
+            super::log_failure(store, &error.to_string());
+            return None;
+        }
+    };
+    super::append(store, &created_at, &line)
+}
+
+fn ask_pr_triage_outcome(
     socket: Option<&Path>,
     deadline: Duration,
     context: &[u8],
-) -> (PrTriageAdvisor, Outcome, Option<u64>, Option<String>) {
-    if !enabled {
-        let outcome = Outcome::NotAsked {
-            reason: NotAskedReason::Disabled,
-        };
+    record_id: Option<&str>,
+) -> (Outcome, Option<u64>) {
+    let Some(record_id) = record_id else {
         return (
-            PrTriageAdvisor {
-                enabled: false,
-                status: "disabled".to_string(),
-                reason: Some(NotAskedReason::Disabled.as_str().to_string()),
-                advisory_label: None,
-                stack_conflict_label: None,
-                reviewer_route_label: None,
-                backend: None,
-                latency_ms: None,
+            Outcome::NotAsked {
+                reason: NotAskedReason::NoRecordId,
             },
-            outcome,
-            None,
             None,
         );
-    }
-
-    let record_id = match record::new_record_id() {
-        Ok(id) => id,
-        Err(_) => {
-            let outcome = Outcome::NotAsked {
-                reason: NotAskedReason::NoRecordId,
-            };
-            return (
-                PrTriageAdvisor {
-                    enabled: true,
-                    status: "not_asked".to_string(),
-                    reason: Some(NotAskedReason::NoRecordId.as_str().to_string()),
-                    advisory_label: None,
-                    stack_conflict_label: None,
-                    reviewer_route_label: None,
-                    backend: None,
-                    latency_ms: None,
-                },
-                outcome,
-                None,
-                None,
-            );
-        }
     };
-
-    let line = match request::pr_triage_request(context, &record_id) {
+    let line = match request::pr_triage_request(context, record_id) {
         Ok(line) => line,
-        Err(reason) => {
-            let outcome = Outcome::NotAsked { reason };
-            return (
-                PrTriageAdvisor {
-                    enabled: true,
-                    status: "not_asked".to_string(),
-                    reason: Some(reason.as_str().to_string()),
-                    advisory_label: None,
-                    stack_conflict_label: None,
-                    reviewer_route_label: None,
-                    backend: None,
-                    latency_ms: None,
-                },
-                outcome,
-                None,
-                Some(record_id),
-            );
-        }
+        Err(reason) => return (Outcome::NotAsked { reason }, None),
     };
-
     let started = Instant::now();
     let outcome = match socket {
         Some(path) => client::ask(path, &line, deadline),
@@ -613,9 +697,34 @@ fn consult_pr_triage_advisor_with_outcome(
     let latency_ms = outcome
         .asked()
         .then(|| u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX));
+    (outcome, latency_ms)
+}
 
-    let advisor = advisor_from_outcome(&outcome, latency_ms);
-    (advisor, outcome, latency_ms, Some(record_id))
+/// Consults the local `qd` Unix socket with `gitpulse.pr_triage` and maps every
+/// [`Outcome`] cleanly into [`PrTriageAdvisor`] without returning errors.
+pub fn consult_pr_triage_advisor(
+    enabled: bool,
+    socket: Option<&Path>,
+    deadline: Duration,
+    context: &[u8],
+) -> PrTriageAdvisor {
+    if !enabled {
+        return PrTriageAdvisor {
+            enabled: false,
+            status: "disabled".to_string(),
+            reason: Some(NotAskedReason::Disabled.as_str().to_string()),
+            advisory_label: None,
+            stack_conflict_label: None,
+            reviewer_route_label: None,
+            backend: None,
+            latency_ms: None,
+        };
+    }
+
+    let record_id = record::new_record_id().ok();
+    let (outcome, latency_ms) =
+        ask_pr_triage_outcome(socket, deadline, context, record_id.as_deref());
+    advisor_from_outcome(&outcome, latency_ms)
 }
 
 fn admit_slot(outcome: &Outcome, slot: &str, allowed: &[&str]) -> Option<String> {
@@ -717,17 +826,35 @@ fn normalize_rel_path(path: &str) -> String {
     trimmed.replace('\\', "/")
 }
 
-fn resolve_local_ref(repo: &Path, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return None;
+fn resolve_local_ref(
+    repo: &Path,
+    raw: Option<&str>,
+    head_oid: Option<&str>,
+    pr_number: Option<u64>,
+) -> Option<String> {
+    let mut candidates = Vec::new();
+    if let Some(oid) = head_oid
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with('-'))
+    {
+        candidates.push(oid.to_string());
     }
-    let candidates = [
-        trimmed.to_string(),
-        format!("refs/remotes/origin/{trimmed}"),
-    ];
+    if let Some(number) = pr_number.filter(|&n| n > 0) {
+        candidates.push(format!("{PR_REF_PREFIX}{number}/head"));
+        candidates.push(format!("{LEGACY_PR_REF_PREFIX}{number}"));
+    }
+    if let Some(trimmed) = raw
+        .map(str::trim)
+        .filter(|value| !value.is_empty() && !value.starts_with('-'))
+    {
+        candidates.push(trimmed.to_string());
+        candidates.push(format!("refs/remotes/origin/{trimmed}"));
+    }
     for candidate in candidates {
-        if let Ok(resolved) = git_text(repo, &["rev-parse", "--verify", "--quiet", &candidate]) {
+        // Append `^{commit}` so a raw 40-char SHA only resolves when the commit
+        // object actually exists in the local Git object database.
+        let commit_spec = format!("{candidate}^{{commit}}");
+        if let Ok(resolved) = git_text(repo, &["rev-parse", "--verify", "--quiet", &commit_spec]) {
             let oid = resolved.trim();
             if !oid.is_empty() {
                 return Some(oid.to_string());
@@ -737,48 +864,18 @@ fn resolve_local_ref(repo: &Path, raw: &str) -> Option<String> {
     None
 }
 
-fn resolve_local_commit_oid(repo: &Path, raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.starts_with('-') {
-        return None;
-    }
-    let spec = format!("{trimmed}^{{commit}}");
-    git_text(repo, &["rev-parse", "--verify", "--quiet", &spec])
-        .ok()
-        .map(|s| s.trim().to_string())
-        .filter(|oid| !oid.is_empty())
-}
-
-fn resolve_local_pr_head(
+fn resolve_local_base(
     repo: &Path,
-    pr_number: Option<u64>,
-    head_oid: Option<&str>,
-    head_ref: Option<&str>,
-) -> Option<String> {
-    if let Some(oid) = head_oid.and_then(|raw| resolve_local_commit_oid(repo, raw)) {
-        return Some(oid);
-    }
-    if let Some(number) = pr_number.filter(|&n| n > 0) {
-        let canonical = format!("refs/waylode/pr/{number}/head");
-        if let Some(oid) = resolve_local_ref(repo, &canonical) {
-            return Some(oid);
-        }
-        let legacy = format!("refs/remotes/pr/{number}");
-        if let Some(oid) = resolve_local_ref(repo, &legacy) {
-            return Some(oid);
-        }
-    }
-    head_ref.and_then(|raw| resolve_local_ref(repo, raw))
-}
-
-fn resolve_local_base(repo: &Path, base_ref: Option<&str>, has_pr_hint: bool) -> Option<String> {
+    base_ref: Option<&str>,
+    has_head_target: bool,
+) -> Option<(String, String)> {
     if let Some(base) = base_ref {
-        return resolve_local_ref(repo, base);
+        return resolve_local_ref(repo, Some(base), None, None).map(|oid| (base.to_string(), oid));
     }
-    if has_pr_hint {
+    if has_head_target {
         for candidate in ["refs/remotes/origin/HEAD", "main", "master", "HEAD"] {
-            if let Some(oid) = resolve_local_ref(repo, candidate) {
-                return Some(oid);
+            if let Some(oid) = resolve_local_ref(repo, Some(candidate), None, None) {
+                return Some((candidate.to_string(), oid));
             }
         }
     }
@@ -798,17 +895,21 @@ fn collect_diff_scope(
         .head_ref
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let head_oid_hint = req
+    let head_oid_input = req
         .head_oid
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let has_pr_hint = req.pr_number.is_some_and(|n| n > 0) || head_oid_hint.is_some();
+    let pr_number = req.pr_number.filter(|&n| n > 0);
+    let has_head_target = head_ref.is_some() || head_oid_input.is_some() || pr_number.is_some();
 
-    let resolved_base = resolve_local_base(repo, base_ref, has_pr_hint);
-    let resolved_head = resolve_local_pr_head(repo, req.pr_number, head_oid_hint, head_ref);
+    let resolved_base_pair = resolve_local_base(repo, base_ref, has_head_target);
+    let resolved_base = resolved_base_pair.as_ref().map(|(_, oid)| oid.clone());
+    let resolved_head = resolve_local_ref(repo, head_ref, head_oid_input, pr_number);
 
     // 1. Prefer deterministic local branch/ref comparison when both refs exist locally.
-    if let (Some(base_oid), Some(head_oid)) = (resolved_base.as_deref(), resolved_head.as_deref()) {
+    if let (Some((reported_base, base_oid)), Some(head_oid)) =
+        (resolved_base_pair.as_ref(), resolved_head.as_deref())
+    {
         if let Ok(compare) = GitReader::get_compare_files(repo_path, base_oid, head_oid) {
             let total_count = u32::try_from(compare.files.len()).unwrap_or(u32::MAX);
             let mut total_additions: u32 = 0;
@@ -827,11 +928,15 @@ fn collect_diff_scope(
                     });
                 }
             }
+            let reported_head = head_ref
+                .map(str::to_string)
+                .or_else(|| pr_number.map(|n| format!("{PR_REF_PREFIX}{n}/head")))
+                .or_else(|| head_oid_input.map(str::to_string));
             return Ok((
                 PrTriageDiffScope {
                     source: "branch_diff".to_string(),
-                    base_ref: base_ref.map(str::to_string),
-                    head_ref: head_ref.map(str::to_string),
+                    base_ref: Some(reported_base.clone()),
+                    head_ref: reported_head,
                     file_count: total_count,
                     additions: total_additions,
                     deletions: total_deletions,
@@ -883,7 +988,7 @@ fn collect_diff_scope(
     }
 
     // 3. Fallback to local working-tree changes when triaging the active worktree.
-    if base_ref.is_none() && head_ref.is_none() && !has_pr_hint {
+    if base_ref.is_none() && !has_head_target {
         let status = GitReader::get_status_whole_tree_numstat(repo_path)?;
         let mut by_path: BTreeMap<String, (u32, u32)> = BTreeMap::new();
         for entry in status {
@@ -925,7 +1030,7 @@ fn collect_diff_scope(
                     truncated,
                     files,
                 },
-                resolve_local_ref(repo, "HEAD"),
+                resolve_local_ref(repo, Some("HEAD"), None, None),
                 None,
             ));
         }
@@ -1190,8 +1295,7 @@ fn compute_deterministic_risk(
         return (
             "unknown".to_string(),
             vec![
-                "Local refs and diff paths are unavailable; fetch this pull request or inspect its Files tab to assess risk locally."
-                    .to_string(),
+                "No local ref or diff paths available to inspect; fetch the pull request ref or open the Files tab to compute local risk.".to_string(),
             ],
         );
     }
