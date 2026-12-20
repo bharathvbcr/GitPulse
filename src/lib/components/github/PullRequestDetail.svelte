@@ -38,6 +38,7 @@
   } from "../../github/types";
   import { shortHash } from "../../format";
   import UnifiedPatchView from "../UnifiedPatchView.svelte";
+  import PrOrchestrationPanel from "./PrOrchestrationPanel.svelte";
   import {
     dispatchReviewCommentsToAgent,
     reviewCommentsStore,
@@ -809,6 +810,14 @@
           <div class="text-meta text-textMuted">Analyzing open pull requests…</div>
         {/if}
       </div>
+
+      <PrOrchestrationPanel
+        {repoPath}
+        baseRef={detail.base_ref}
+        {mergeMethod}
+        {deleteBranch}
+        onExecuted={(msg) => onChanged(msg)}
+      />
     {/if}
 
     <div class="flex flex-wrap gap-1.5">

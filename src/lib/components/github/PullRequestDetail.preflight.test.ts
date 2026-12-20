@@ -27,4 +27,20 @@ describe("PullRequestDetail preflight, checks, annotations, and cross-PR orderin
     };
     expect(action.override_preflight).toBe(true);
   });
+
+  it("mounts PrOrchestrationPanel wired to all four PR orchestration IPC commands", () => {
+    expect(source).toContain("PrOrchestrationPanel");
+    const panelSource = readFileSync(
+      new URL("./PrOrchestrationPanel.svelte", import.meta.url),
+      "utf8",
+    );
+    expect(panelSource).toContain('invoke<PrSyncResult>("cmd_github_pr_sync_refs"');
+    expect(panelSource).toContain('invoke<PrClusterResult>("cmd_github_pr_cluster"');
+    expect(panelSource).toContain('invoke<PrDryRunPlan>("cmd_github_pr_plan_dry_run"');
+    expect(panelSource).toContain('invoke<PrExecuteResult>("cmd_github_pr_execute_plan"');
+    expect(panelSource).toContain("Stage-1 Patch-ID");
+    expect(panelSource).toContain("Stage-2 AST Type-1 Exact");
+    expect(panelSource).toContain("Advisory AST Overlaps");
+    expect(panelSource).toContain("Explicit Approval Gate");
+  });
 });

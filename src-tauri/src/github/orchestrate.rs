@@ -11,7 +11,8 @@
 //! locked-in branches, and respect forge rate limits.
 
 use crate::engine::git_cli::{
-    git, git_text, git_text_network, git_with_stdin, validate_repo, without_lazy_fetch,
+    git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
+    without_lazy_fetch,
 };
 use crate::engine::git_writer::is_full_oid;
 use crate::engine::object_quarantine::{
@@ -473,7 +474,11 @@ fn run_gh_mutation(
 
 /// Syncs PR head refs (`refs/pull/<n>/head`) into `refs/waylode/pr/<n>/head`.
 pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
-    let repo = validate_repo(&req.repo_path)?;
+    let repo = if req.offline {
+        validate_repo_git_safe(&req.repo_path)?
+    } else {
+        validate_repo(&req.repo_path)?
+    };
     let remote_name = req
         .remote
         .as_deref()
@@ -548,7 +553,7 @@ pub fn sync_pr_refs(req: &PrSyncRequest) -> Result<PrSyncResult, CommandError> {
 
 /// Lists all locally fetched PR refs with commit metadata, merge-base, and stack detection.
 pub fn list_prs(req: &PrListRequest) -> Result<PrListResult, CommandError> {
-    let repo = validate_repo(&req.repo_path)?;
+    let repo = validate_repo_git_safe(&req.repo_path)?;
     let base_ref = resolve_base_ref(&repo, req.base_ref.as_deref())?;
     let base_sha = rev_parse(&repo, &base_ref)?;
     let local_refs = discover_local_pr_refs(&repo)?;
