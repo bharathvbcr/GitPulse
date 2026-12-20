@@ -121,6 +121,7 @@ impl From<ForgePullRequest> for PullRequestInfo {
             first_review_at: String::new(),
             is_cross_repository: false,
             head_owner: pr.author,
+            head_oid: String::new(),
         }
     }
 }
