@@ -328,7 +328,15 @@ pub fn write_bridge_receipt(
     if let Some(existing) = read_existing_bridge_receipt(config_dir)? {
         return Ok(existing);
     }
+    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
+}
 
+fn write_new_bridge_receipt(
+    config_dir: &Path,
+    app_version: &str,
+    signing_mode: &str,
+    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
+) -> Result<MigrationReceipt, String> {
     let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
     let config_checksums = snapshot_config_checksums(config_dir)?;
     let keychain_services = inventory_keychain_services(probe);
@@ -410,7 +418,7 @@ where
         return Ok(existing);
     }
     let signing_mode = detect_signing();
-    write_bridge_receipt(config_dir, app_version, signing_mode, probe)
+    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
 }
 
 /// Startup entrypoint called from `startup::spawn_post_webview_tasks` in the
@@ -513,5 +521,20 @@ mod tests {
 
         assert!(err.contains("O_NOFOLLOW"));
         assert_eq!(signing_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn run_bridge_handoff_default_does_not_call_detect_signing_mode_before_receipt_check() {
+        let src = include_str!("bridge_migration.rs");
+        let fn_start = src
+            .find("pub fn run_bridge_handoff_default()")
+            .expect("run_bridge_handoff_default in bridge_migration.rs");
+        let fn_body = &src[fn_start..];
+        let fn_end = fn_body.find("\n#[cfg(test)]").unwrap_or(fn_body.len());
+        let body = &fn_body[..fn_end];
+        assert!(
+            !body.contains("let signing_mode = detect_signing_mode();"),
+            "run_bridge_handoff_default must check migration-state.json before invoking detect_signing_mode()"
+        );
     }
 }

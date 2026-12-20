@@ -653,7 +653,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 }
             }
             // Spawn non-window-blocking disk tasks (trust migration, mod load &
-            // watcher, Antigravity plugin sync) off the pre-WebView critical path.
+            // watcher, Antigravity plugin sync, bridge migration handoff) off
+            // the pre-WebView critical path.
             startup::spawn_post_webview_tasks(app.handle());
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`

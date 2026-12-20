@@ -16,6 +16,7 @@ import { writable } from "svelte/store";
 import { runBootSequence } from "../src/lib/boot/bootSequence";
 import type { BootSnapshot } from "../src/lib/boot/bootSnapshot";
 import { markMainReady, resetMainReadyForTest, whenMainReady } from "../src/lib/boot/bootReady";
+import { fetchSpendSummaryWhenReady } from "../src/lib/insights/spendHud";
 import { createRepoStore, type InvokeFn } from "../src/lib/stores/repoStore";
 import { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } from "../src/lib/repos/persist";
 
@@ -127,6 +128,23 @@ function createMockBackend() {
         return { entries: [], truncated: false } as never;
       case "cmd_branch_stats":
         return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false } as never;
+      case "cmd_spend_summary":
+        return {
+          repo_path: repoPath ?? "",
+          period_ym: "2026-12",
+          pricing_source: "bundled",
+          today_cost_usd: 0,
+          today_cost_nano_usd: 0,
+          month_cost_usd: 0,
+          month_cost_nano_usd: 0,
+          total_input_tokens: 0,
+          total_output_tokens: 0,
+          total_cache_read_tokens: 0,
+          total_cache_creation_tokens: 0,
+          sessions: [],
+          breakers: { enabled: false, daily_cap_usd: null, session_cap_usd: null },
+          breaker_status: { armed: false, tripped: false, daily_tripped: false, tripped_sessions: [] },
+        } as never;
       default:
         return null as never;
     }
@@ -149,15 +167,16 @@ function makeRepoStore(invoke: InvokeFn, storage: ReturnType<typeof memoryStorag
   });
 }
 
-async function runBaselinePreReady(): Promise<{ elapsedMs: number; ipcCount: number; hydratedTabs: number; sidecarProbes: number }> {
+async function runBaselinePreReady(): Promise<{ elapsedMs: number; ipcCount: number; hydratedTabs: number; sidecarProbes: number; spendScans: number }> {
   const { callIpc, calls } = createMockBackend();
   const store = makeRepoStore(callIpc, makeWorkspaceStorage());
   const start = performance.now();
 
-  // Baseline: uncoalesced shell IPCs + eager sidecar probes + eager 4-tab restore.
+  // Baseline: uncoalesced shell IPCs + eager sidecar probes + eager spend HUD scan + eager 4-tab restore.
   await Promise.all([
     ...STATIC_SHELL_BASELINE_COMMANDS.map((cmd) => callIpc(cmd)),
     ...EAGER_SIDECAR_BASELINE_COMMANDS.map((cmd) => callIpc(cmd)),
+    callIpc("cmd_spend_summary", { repoPath: FOUR_TABS[0] }),
   ]);
   await runBootSequence(
     {
@@ -186,10 +205,11 @@ async function runBaselinePreReady(): Promise<{ elapsedMs: number; ipcCount: num
   const elapsedMs = performance.now() - start;
   const hydratedTabs = new Set(calls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath)).size;
   const sidecarProbes = calls.filter((c) => (EAGER_SIDECAR_BASELINE_COMMANDS as readonly string[]).includes(c.cmd)).length;
-  return { elapsedMs, ipcCount: calls.length, hydratedTabs, sidecarProbes };
+  const spendScans = calls.filter((c) => c.cmd === "cmd_spend_summary").length;
+  return { elapsedMs, ipcCount: calls.length, hydratedTabs, sidecarProbes, spendScans };
 }
 
-async function runCoalescedPreReady(): Promise<{ elapsedMs: number; ipcCount: number; hydratedTabs: number; sidecarProbes: number }> {
+async function runCoalescedPreReady(): Promise<{ elapsedMs: number; ipcCount: number; hydratedTabs: number; sidecarProbes: number; spendScans: number }> {
   resetMainReadyForTest();
   const { callIpc, calls } = createMockBackend();
   const store = makeRepoStore(callIpc, makeWorkspaceStorage());
@@ -198,6 +218,11 @@ async function runCoalescedPreReady(): Promise<{ elapsedMs: number; ipcCount: nu
     deferredSidecarRan = true;
     void callIpc("cmd_harness_status");
   });
+  const deferredSpend = fetchSpendSummaryWhenReady(
+    FOUR_TABS[0],
+    () => true,
+    (repoPath) => callIpc("cmd_spend_summary", { repoPath }) as Promise<never>,
+  );
 
   const start = performance.now();
   await runBootSequence(
@@ -228,22 +253,28 @@ async function runCoalescedPreReady(): Promise<{ elapsedMs: number; ipcCount: nu
   );
 
   const elapsedMs = performance.now() - start;
+  const preReadyIpcCount = calls.length;
   const hydratedTabs = new Set(calls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath)).size;
   const sidecarProbes = calls.filter((c) => (EAGER_SIDECAR_BASELINE_COMMANDS as readonly string[]).includes(c.cmd)).length;
+  const spendScans = calls.filter((c) => c.cmd === "cmd_spend_summary").length;
   if (deferredSidecarRan) {
     throw new Error("deferred probe ran before cmd_main_ready");
   }
+  if (spendScans !== 0) {
+    throw new Error(`cmd_spend_summary ran ${spendScans} time(s) before cmd_main_ready`);
+  }
   markMainReady();
-  return { elapsedMs, ipcCount: calls.length, hydratedTabs, sidecarProbes };
+  await deferredSpend;
+  return { elapsedMs, ipcCount: preReadyIpcCount, hydratedTabs, sidecarProbes, spendScans };
 }
 
-function summarize(name: string, samples: number[], ipcCount: number, hydratedTabs: number, sidecarProbes: number) {
+function summarize(name: string, samples: number[], ipcCount: number, hydratedTabs: number, sidecarProbes: number, spendScans = 0) {
   const sorted = [...samples].sort((a, b) => a - b);
   const min = sorted[0];
   const p50 = sorted[Math.floor((sorted.length - 1) * 0.5)];
   const max = sorted[sorted.length - 1];
   const spread = max - min;
-  return { name, n: sorted.length, min, p50, max, spread, ipcCount, hydratedTabs, sidecarProbes };
+  return { name, n: sorted.length, min, p50, max, spread, ipcCount, hydratedTabs, sidecarProbes, spendScans };
 }
 
 async function main() {
@@ -254,8 +285,8 @@ async function main() {
   const noiseSamples: number[] = [];
   const baselineSamples: number[] = [];
   const coalescedSamples: number[] = [];
-  let baselineStats = { ipcCount: 0, hydratedTabs: 0, sidecarProbes: 0 };
-  let coalescedStats = { ipcCount: 0, hydratedTabs: 0, sidecarProbes: 0 };
+  let baselineStats = { ipcCount: 0, hydratedTabs: 0, sidecarProbes: 0, spendScans: 0 };
+  let coalescedStats = { ipcCount: 0, hydratedTabs: 0, sidecarProbes: 0, spendScans: 0 };
 
   for (let i = 0; i < warmup; i++) {
     await runBaselinePreReady();
@@ -285,17 +316,17 @@ async function main() {
   }
 
   const rows = [
-    summarize("noise_floor", noiseSamples, 0, 0, 0),
-    summarize("baseline_4tab_pre_ready", baselineSamples, baselineStats.ipcCount, baselineStats.hydratedTabs, baselineStats.sidecarProbes),
-    summarize("coalesced_4tab_pre_ready", coalescedSamples, coalescedStats.ipcCount, coalescedStats.hydratedTabs, coalescedStats.sidecarProbes),
+    summarize("noise_floor", noiseSamples, 0, 0, 0, 0),
+    summarize("baseline_4tab_pre_ready", baselineSamples, baselineStats.ipcCount, baselineStats.hydratedTabs, baselineStats.sidecarProbes, baselineStats.spendScans),
+    summarize("coalesced_4tab_pre_ready", coalescedSamples, coalescedStats.ipcCount, coalescedStats.hydratedTabs, coalescedStats.sidecarProbes, coalescedStats.spendScans),
   ];
 
   console.log(`bench    : bootSequence (${smoke ? "smoke" : "full"}, rounds=${rounds}, warmup=${warmup})`);
-  console.log("row                       n    min(ms)    p50(ms)    max(ms)  spread(ms)  ipcs  hydratedTabs  sidecarProbes");
-  console.log("-".repeat(108));
+  console.log("row                       n    min(ms)    p50(ms)    max(ms)  spread(ms)  ipcs  hydratedTabs  sidecarProbes  spendScans");
+  console.log("-".repeat(120));
   for (const row of rows) {
     console.log(
-      `${row.name.padEnd(25)} ${String(row.n).padStart(2)} ${row.min.toFixed(3).padStart(10)} ${row.p50.toFixed(3).padStart(10)} ${row.max.toFixed(3).padStart(10)} ${row.spread.toFixed(3).padStart(11)} ${String(row.ipcCount).padStart(5)} ${String(row.hydratedTabs).padStart(13)} ${String(row.sidecarProbes).padStart(14)}`,
+      `${row.name.padEnd(25)} ${String(row.n).padStart(2)} ${row.min.toFixed(3).padStart(10)} ${row.p50.toFixed(3).padStart(10)} ${row.max.toFixed(3).padStart(10)} ${row.spread.toFixed(3).padStart(11)} ${String(row.ipcCount).padStart(5)} ${String(row.hydratedTabs).padStart(13)} ${String(row.sidecarProbes).padStart(14)} ${String(row.spendScans).padStart(11)}`,
     );
   }
 
@@ -307,6 +338,9 @@ async function main() {
   }
   if (coalescedStats.sidecarProbes !== 0) {
     throw new Error(`Expected 0 deferred tool probes before cmd_main_ready, got ${coalescedStats.sidecarProbes}`);
+  }
+  if (coalescedStats.spendScans !== 0) {
+    throw new Error(`Expected 0 spend scans before cmd_main_ready, got ${coalescedStats.spendScans}`);
   }
 
   // --- Section 2: Active-tab activation (serial watch-before-hydrate vs parallel Promise.all) ---
