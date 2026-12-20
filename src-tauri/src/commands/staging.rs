@@ -4,7 +4,7 @@
 //! Index and commit commands: staging, selective patches, committing, discarding changes.
 
 use super::*;
-use crate::engine::git_writer::SecretPolicy;
+use crate::engine::git_writer::{CommitSessionContext, SecretPolicy};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -123,6 +123,7 @@ pub async fn cmd_commit(
     amend: bool,
     allow_secrets: Option<bool>,
     no_verify: Option<bool>,
+    session_context: Option<CommitSessionContext>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
@@ -132,12 +133,13 @@ pub async fn cmd_commit(
         let owned = commit_amend_argv(&message, amend, skip_hooks);
         let argv: Vec<&str> = owned.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::commit_with_policy(
+        let output = GitWriter::commit_with_session(
             &repo_path,
             &message,
             amend,
             secret_policy(allow_secrets),
             skip_hooks,
+            session_context.as_ref(),
         )?;
         // After the commit landed, and unable to fail it: a local caller
         // record of the type the user actually committed, when that setting
@@ -160,6 +162,7 @@ pub async fn cmd_quick_commit(
     message: String,
     allow_secrets: Option<bool>,
     no_verify: Option<bool>,
+    session_context: Option<CommitSessionContext>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let skip_hooks = no_verify.unwrap_or(false);
@@ -171,11 +174,12 @@ pub async fn cmd_quick_commit(
         let commit_argv: Vec<&str> = commit_owned.iter().map(String::as_str).collect();
         let commit_policy = guard(&repo_path, &commit_argv)?;
         let policy = strictest_verdict(add_policy, commit_policy);
-        let output = GitWriter::quick_commit_with_policy(
+        let output = GitWriter::quick_commit_with_session(
             &repo_path,
             &message,
             secret_policy(allow_secrets),
             skip_hooks,
+            session_context.as_ref(),
         )?;
         crate::lappi::record_commit_outcome(&repo_path, &message);
         Ok(Guarded { policy, output })

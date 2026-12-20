@@ -72,6 +72,9 @@ pub struct PullRequestInfo {
     /// Login of the head repository's owner; empty when gh did not say.
     #[serde(default)]
     pub head_owner: String,
+    /// Head commit OID as reported by `gh pr list --json headRefOid`; empty when unavailable.
+    #[serde(default)]
+    pub head_oid: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -744,6 +747,8 @@ struct GhPullRequest {
     state: String,
     #[serde(rename = "headRefName")]
     head_ref_name: String,
+    #[serde(rename = "headRefOid", default)]
+    head_ref_oid: String,
     #[serde(rename = "baseRefName")]
     base_ref_name: String,
     url: String,
@@ -1176,7 +1181,7 @@ pub fn list_pull_requests_for_repo(
             "--limit",
             &fetch_limit,
             "--json",
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         Some(&repo),
@@ -1201,7 +1206,7 @@ fn list_pull_requests(
             // Every name here is verified against `gh pr list --json` with no
             // arguments, which prints the valid set. A field gh does not know
             // fails the WHOLE listing, not just that column.
-            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+            "number,title,state,headRefName,headRefOid,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
         ],
         Duration::from_secs(45),
         None,
@@ -1288,6 +1293,7 @@ fn parse_pr_list(
                 .head_repository_owner
                 .map(|o| o.login)
                 .unwrap_or_default(),
+            head_oid: pr.head_ref_oid,
         })
         .collect();
     Ok((prs, truncated))
