@@ -1,6 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+import { existsSync, readFileSync } from "node:fs";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
   disambiguateLabels,
@@ -246,5 +249,43 @@ describe("dot segments", () => {
     expect(normalizeRepoPath("C:\\Users\\me\\repo\\")).toBe("C:/Users/me/repo");
     expect(normalizeRepoPath("  /Users/me/repo  ")).toBe("/Users/me/repo");
     expect(identityKey("/Users/Me/Repo/", { caseInsensitive: true })).toBe("/users/me/repo");
+  });
+});
+
+/**
+ * Every module `file` statically pulls in through relative value imports and
+ * re-exports (`import type` is erased and does not count).
+ */
+function staticClosure(file: string): Set<string> {
+  const seen = new Set<string>();
+  const queue = [file];
+  while (queue.length > 0) {
+    const current = queue.pop()!;
+    if (seen.has(current)) continue;
+    seen.add(current);
+    const text = readFileSync(current, "utf8");
+    for (const match of text.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+"(\.[^"]+)"/gm)) {
+      const base = resolve(dirname(current), match[1]);
+      const target = [base, `${base}.ts`, `${base}/index.ts`].find((candidate) => existsSync(candidate) && candidate.endsWith(".ts"));
+      if (target) queue.push(target);
+    }
+  }
+  return seen;
+}
+
+describe("repository path labels at startup", () => {
+  /**
+   * The repository tab bar labels its tabs on the first frame, so this module
+   * is in the eager bundle. A bundler places modules, not bindings: reaching
+   * the label algorithm through `codeintel/codeMap` put the code-graph canvas
+   * renderer, payload layout and globe projection (about 49 KB of eager JS)
+   * into startup and pushed the bundle over its eager-JS budget.
+   */
+  it("reaches the label algorithm without the code-graph renderer", () => {
+    const closure = [...staticClosure(fileURLToPath(new URL("./paths.ts", import.meta.url)))].map((file) =>
+      file.replaceAll("\\", "/"),
+    );
+    expect(closure.some((file) => file.endsWith("/code-map/src/labelDisambiguation.ts"))).toBe(true);
+    expect(closure.filter((file) => file.endsWith("/codeintel/codeMap.ts") || /\/code-map\/src\/(?!labelDisambiguation\.ts$)/.test(file))).toEqual([]);
   });
 });
