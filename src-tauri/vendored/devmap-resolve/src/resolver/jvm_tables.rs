@@ -21,7 +21,9 @@ use std::collections::HashMap;
 ///
 /// The one way to spell the head of an FQN, so a headerless file's empty
 /// package can never become a leading-dot key.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Package(String);
 
 impl Package {
@@ -61,14 +63,18 @@ const UNNAMED_PACKAGE: &str = "<unnamed>";
 /// One declaration's identity: the file and the container chain plus name,
 /// rebuilt from spans (`Outer.A.Inner`, `Outer.A.Inner.f`). An extension
 /// callable carries its receiver in angle brackets (`<Task>.toItem`).
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct DeclId {
     pub file: Arc<str>,
     pub path: Arc<str>,
 }
 
 /// Who owns a member: a declaration the index holds, or a type outside it.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub enum Owner {
     Decl(DeclId),
     External(String),
@@ -76,7 +82,7 @@ pub enum Owner {
 
 /// Why a row's placement rests on a fact that can be wrong. A ledger note: it
 /// never changes what the row binds to and is never a reason to abstain.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Doubt {
     /// At or after the first parse-error range: the parent chain may be wrong.
     PartialParse,
@@ -87,14 +93,14 @@ pub enum Doubt {
 
 /// How a row's placement was established. [`Placement::Uncertain`] is a ledger
 /// label, never a verdict: read it through [`JvmDecl::ledger_label`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Placement {
     Certain,
     Uncertain(Doubt),
 }
 
 /// A first row and the rest, so the common single-row key allocates no `Vec`.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct RowList {
     first: usize,
     rest: Vec<usize>,
@@ -167,7 +173,7 @@ fn push_row<K: std::hash::Hash + Eq>(map: &mut FxMap<K, RowList>, key: K, row: u
 }
 
 /// What the facts say about a callable's extension receiver.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Receiver {
     /// Not a callable, or a language without extensions: there is none.
     NotExtension,
@@ -178,7 +184,7 @@ pub enum Receiver {
 }
 
 /// A declaration the JVM tables hold.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JvmDecl {
     pub id: DeclId,
     /// The extractor's qualified name, the target of any edge to it. Not an
@@ -275,7 +281,7 @@ fn name_prefix<'a>(symbol: &'a ExtractedSymbol, file_path: &str) -> &'a str {
 
 /// A function or class declared inside a callable: in neither table, but
 /// visible by name from where it is declared to the end of that callable.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct LocalDecl {
     pub name: String,
     /// The extractor's qualified name, the target of an edge to it.

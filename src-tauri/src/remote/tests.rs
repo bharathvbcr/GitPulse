@@ -867,6 +867,28 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
 }
 
 #[test]
+fn default_cloud_relay_url_uses_owned_domain_and_refuses_retired_hosts() {
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://waylode-relay.vbcr.dev");
+
+    let now = now_secs();
+    for unowned in ["wss://relay.gitpulse.dev", "wss://relay.waylode.dev"] {
+        let cfg = RemoteControlConfig {
+            tier: Tier::Pro,
+            remote_control_enabled: true,
+            relay_url: Some(unowned.into()),
+            ..Default::default()
+        };
+        let err = evaluate_relay_gate(&cfg, None, now)
+            .err()
+            .unwrap_or_else(|| panic!("{unowned} must not be accepted as a default relay"));
+        assert!(
+            matches!(err, RelayGateError::InvalidRelayUrl(_)),
+            "{unowned}: expected InvalidRelayUrl, got {err}"
+        );
+    }
+}
+
+#[test]
 fn default_cloud_relay_url_uses_owned_host_and_never_retired_hosts() {
     assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://waylode-relay.vbcr.dev");
     for retired in ["relay.gitpulse.dev", "relay.waylode.dev"] {

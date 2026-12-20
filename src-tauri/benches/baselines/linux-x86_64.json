@@ -955,6 +955,26 @@
         }
       }
     },
+    "git_inprocess_reads": {
+      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": 1.75,
+      "rows": {
+        "active refresh (12 cycles)": {
+          "n": 1,
+          "time_gated": false,
+          "min_ns": 2092304996,
+          "counters": {}
+        },
+        "idle refresh (12 cycles)": {
+          "n": 1,
+          "time_gated": false,
+          "min_ns": 1374708998,
+          "counters": {}
+        }
+      }
+    },
     "graph_diff": {
       "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
       "smoke": true,
@@ -1037,6 +1057,86 @@
             "modified_segments": 1,
             "original_segments": 1
           }
+        }
+      }
+    },
+    "graph_hit_path": {
+      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": 0.54,
+      "rows": {
+        "100k/30k cold new-stale": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 879858310,
+          "counters": {}
+        },
+        "100k/30k cold old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 864839458,
+          "counters": {}
+        },
+        "100k/30k moved new-moved": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 869134594,
+          "counters": {}
+        },
+        "100k/30k moved old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 851719413,
+          "counters": {}
+        },
+        "100k/30k warm new-hit": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 24257208,
+          "counters": {}
+        },
+        "100k/30k warm old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 878255519,
+          "counters": {}
+        },
+        "6k/5k cold new-stale": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 74783088,
+          "counters": {}
+        },
+        "6k/5k cold old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 72675659,
+          "counters": {}
+        },
+        "6k/5k moved new-moved": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 75471000,
+          "counters": {}
+        },
+        "6k/5k moved old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 76874606,
+          "counters": {}
+        },
+        "6k/5k warm new-hit": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 2081320,
+          "counters": {}
+        },
+        "6k/5k warm old": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 15963786,
+          "counters": {}
         }
       }
     },
@@ -1803,6 +1903,36 @@
             "kinds": 3,
             "paths_recorded": 64,
             "truncated": 1
+          }
+        }
+      }
+    },
+    "worktree_create": {
+      "commit": "20ffb14836eba08b2986c86a355992afbdccdcfb",
+      "smoke": true,
+      "cpu_count": 4,
+      "load1": 2.01,
+      "rows": {
+        "clone_ignored_caches (all caches)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 2651029319,
+          "counters": {
+            "caches": 1
+          }
+        },
+        "cp -c -R node_modules (baseline)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 1417466514,
+          "counters": {}
+        },
+        "create e2e (share_cache)": {
+          "n": 3,
+          "time_gated": false,
+          "min_ns": 2979860577,
+          "counters": {
+            "phases_seen": 2
           }
         }
       }

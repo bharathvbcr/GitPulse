@@ -1959,7 +1959,13 @@ mod tests {
         crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
         crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
         std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt", ".waylode/ci.toml"]);
         crate::test_support::git_in(repo, &["commit", "-m", "init"]);
         let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2013,7 +2019,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: Some(false),
+                    verify_in_scratch: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2022,7 +2028,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: Some(false),
+                    verify_in_scratch: None,
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2031,7 +2037,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: Some(false),
+                    verify_in_scratch: None,
                 },
             ],
             false,
@@ -2079,7 +2085,13 @@ mod tests {
         crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
         crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
         std::fs::write(repo.join("base.txt"), "base\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[[step]]\nname = \"ok\"\nprogram = \"cargo\"\nargs = [\"--version\"]\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt", ".waylode/ci.toml"]);
         crate::test_support::git_in(repo, &["commit", "-m", "init"]);
         let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
@@ -2105,7 +2117,7 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: Some(false),
+            verify_in_scratch: None,
         };
 
         // First land succeeds without removing the branch.
@@ -2162,7 +2174,8 @@ mod tests {
     }
 
     #[test]
-    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_refuses_unverified_on_main()
+    {
         let dir = tempfile::tempdir().expect("temp repo");
         let repo = dir.path();
         crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
@@ -2176,13 +2189,14 @@ mod tests {
             .trim()
             .to_string();
 
+        crate::test_support::git_in(repo, &["branch", "scratch/opt-out", &base_oid]);
         crate::test_support::git_in(
             repo,
-            &["checkout", "-q", "-b", "lane/default-verify", &base_oid],
+            &["checkout", "-q", "-b", "lane/unverified", &base_oid],
         );
-        std::fs::write(repo.join("feat.txt"), "feature\n").unwrap();
-        crate::test_support::git_in(repo, &["add", "feat.txt"]);
-        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        std::fs::write(repo.join("u.txt"), "u\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "u.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "lane u"]);
         let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
             .unwrap()
             .trim()
@@ -2191,15 +2205,15 @@ mod tests {
         crate::test_support::trust_repo(repo);
 
         let workbench = crate::workbench::WorkbenchState::default();
-        // Omitting verify_in_scratch (None) must default to true and fail closed
-        // on a repository with no CI manifests.
-        let default_res = worktree_merge_batch_guarded(
+
+        // 1. Omitted verify_in_scratch defaults to true -> fails closed without CI manifests.
+        let omitted_res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
             Some("main"),
             &[WorktreeMergeBatchLane {
                 worktree_path: None,
-                branch: "lane/default-verify".to_string(),
+                branch: "lane/unverified".to_string(),
                 source_oid: Some(source_oid.clone()),
                 squash: Some(true),
                 commit_message: None,
@@ -2209,28 +2223,43 @@ mod tests {
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
-        .expect("batch call returns isolated outcomes");
-        assert_eq!(default_res.outcomes.len(), 1);
-        assert!(
-            !default_res.outcomes[0].ok,
-            "default verify_in_scratch=true must fail closed without CI manifests: {:?}",
-            default_res.outcomes[0]
-        );
-        assert_eq!(
-            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
-                .unwrap()
-                .trim(),
-            base_oid
-        );
+        .expect("batch returns isolated outcome");
+        assert!(!omitted_res.outcomes[0].ok);
+        assert_eq!(omitted_res.before_oid, omitted_res.after_oid);
 
-        // Explicit verify_in_scratch: Some(false) must opt out and land cleanly.
-        let opt_out_res = worktree_merge_batch_guarded(
+        // 2. Explicit verify_in_scratch: Some(false) on protected `main` is refused.
+        let explicit_false_res = worktree_merge_batch_guarded(
             &workbench,
             repo.to_str().unwrap(),
             Some("main"),
             &[WorktreeMergeBatchLane {
                 worktree_path: None,
-                branch: "lane/default-verify".to_string(),
+                branch: "lane/unverified".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("batch returns isolated outcome");
+        assert!(!explicit_false_res.outcomes[0].ok);
+        assert_eq!(
+            explicit_false_res.outcomes[0].error_code.as_deref(),
+            Some("rejected")
+        );
+        assert_eq!(explicit_false_res.before_oid, explicit_false_res.after_oid);
+
+        // 3. Explicit verify_in_scratch: Some(false) on a non-protected branch lands cleanly.
+        let opt_out_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("scratch/opt-out"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/unverified".to_string(),
                 source_oid: Some(source_oid),
                 squash: Some(true),
                 commit_message: None,
@@ -2240,11 +2269,11 @@ mod tests {
             false,
             &|r, argv| crate::harness::guard_command(r, argv),
         )
-        .expect("explicit opt-out lands");
+        .expect("explicit opt-out on non-protected branch lands");
         assert_eq!(opt_out_res.outcomes.len(), 1);
         assert!(
             opt_out_res.outcomes[0].ok,
-            "explicit verify_in_scratch=false must land: {:?}",
+            "explicit verify_in_scratch=false on non-protected branch must land: {:?}",
             opt_out_res.outcomes[0]
         );
     }

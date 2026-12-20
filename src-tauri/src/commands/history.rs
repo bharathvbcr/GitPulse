@@ -3,6 +3,17 @@
 use super::*;
 use crate::ipc_error::CommandError;
 
+/// Lists the linear commits in `onto_commit..HEAD` in oldest-first order for
+/// interactive rebase planning. Read-only and ungated; enforces the same
+/// ceiling and merge-commit refusal as [`cmd_rebase_interactive`].
+#[tauri::command(async)]
+pub async fn cmd_list_rebase_commits(
+    repo_path: String,
+    onto_commit: String,
+) -> Result<Vec<RebaseRangeCommit>, IpcError> {
+    off_thread(move || list_rebase_commits(&repo_path, &onto_commit)).await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_rebase_interactive(
     repo_path: String,
