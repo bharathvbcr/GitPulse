@@ -3387,8 +3387,13 @@ mod tests {
         );
 
         // Verify Windows manvi returns clean toolchain fallback without cryptographic failure.
+        let no_pins = DistManifest {
+            schema_version: 1,
+            expected_schemas: None,
+            sidecars: BTreeMap::new(),
+        };
         let win_manvi = resolve_with_fallback(
-            &[],
+            &no_pins,
             Some((&golden.manvi.manifest, &verifying)),
             ExternalTool::Manvi,
             "x86_64-pc-windows-msvc",

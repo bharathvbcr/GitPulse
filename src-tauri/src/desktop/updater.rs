@@ -1949,12 +1949,11 @@ pub fn stage_verified_payload_with_space_check(
     let safe_name = Path::new(&target.file_name)
         .file_name()
         .and_then(|n| n.to_str())
-        .filter(|n| !n.is_empty() && *n == target.file_name && !n.contains('/') && !n.contains('\\'))
+        .filter(|n| {
+            !n.is_empty() && *n == target.file_name && !n.contains('/') && !n.contains('\\')
+        })
         .ok_or_else(|| {
-            UpdaterError::StagingIo(format!(
-                "invalid staged file name '{}'",
-                target.file_name
-            ))
+            UpdaterError::StagingIo(format!("invalid staged file name '{}'", target.file_name))
         })?;
     let staged_path = staging_dir.join(safe_name);
     write_private_atomic(&staged_path, payload_bytes)?;
@@ -2098,19 +2097,18 @@ pub fn load_swap_journal(staging_dir: &Path) -> Result<Option<SwapJournal>, Upda
 
 fn write_swap_journal(staging_dir: &Path, journal: &SwapJournal) -> Result<(), UpdaterError> {
     let path = staging_dir.join(SWAP_JOURNAL_FILE);
-    let json = serde_json::to_string_pretty(journal)
-        .map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
+    let json =
+        serde_json::to_string_pretty(journal).map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
     write_private_atomic(&path, format!("{json}\n").as_bytes())
 }
 
 fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterError> {
     refuse_if_symlink(src)?;
-    std::fs::create_dir_all(dst).map_err(|e| {
-        UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display()))
-    })?;
-    for entry in std::fs::read_dir(src).map_err(|e| {
-        UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display()))
-    })? {
+    std::fs::create_dir_all(dst)
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display())))?;
+    for entry in std::fs::read_dir(src)
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display())))?
+    {
         let entry = entry.map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
         let entry_path = entry.path();
         let meta = std::fs::symlink_metadata(&entry_path)
@@ -2138,14 +2136,12 @@ fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterE
 
 fn remove_path_if_exists(path: &Path) -> Result<(), UpdaterError> {
     match std::fs::symlink_metadata(path) {
-        Ok(meta) => {
-            if meta.file_type().is_dir() {
-                std::fs::remove_dir_all(path)
-            } else {
-                std::fs::remove_file(path)
-            }
-            .map_err(|e| UpdaterError::SwapIo(format!("failed to remove '{}': {e}", path.display())))
+        Ok(meta) => if meta.file_type().is_dir() {
+            std::fs::remove_dir_all(path)
+        } else {
+            std::fs::remove_file(path)
         }
+        .map_err(|e| UpdaterError::SwapIo(format!("failed to remove '{}': {e}", path.display()))),
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
         Err(err) => Err(UpdaterError::SwapIo(format!(
             "failed to stat '{}': {err}",
@@ -2842,9 +2838,9 @@ fn blake2b_512(input: &[u8]) -> [u8; 64] {
 
     fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
         let mut m = [0u64; 16];
-        for i in 0..16 {
+        for (i, word) in m.iter_mut().enumerate() {
             let o = i * 8;
-            m[i] = u64::from_le_bytes([
+            *word = u64::from_le_bytes([
                 block[o],
                 block[o + 1],
                 block[o + 2],
@@ -2944,7 +2940,7 @@ pub enum PreflightDecision {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DualLayerError {
     Preflight(UpdaterError),
-    NotEligible(PreflightDecision),
+    NotEligible(Box<PreflightDecision>),
     PluginVerificationFailed(String),
 }
 
@@ -3243,7 +3239,7 @@ pub fn verify_dual_layer_update(
             payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
             Ok(target)
         }
-        other => Err(DualLayerError::NotEligible(other)),
+        other => Err(DualLayerError::NotEligible(Box::new(other))),
     }
 }
 
@@ -3315,7 +3311,10 @@ mod tests {
 
         assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::OssStable);
         save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
-        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+        assert_eq!(
+            load_channel_from(&path).unwrap(),
+            ReleaseChannel::LabsStable
+        );
         assert_eq!(
             ReleaseChannel::parse("preview").unwrap(),
             ReleaseChannel::LabsStable
@@ -3330,7 +3329,10 @@ mod tests {
         );
 
         std::fs::write(&path, "{\"channel\":\"preview\"}\n").unwrap();
-        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+        assert_eq!(
+            load_channel_from(&path).unwrap(),
+            ReleaseChannel::LabsStable
+        );
 
         save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
         #[cfg(unix)]
@@ -3357,9 +3359,13 @@ mod tests {
         );
         let json = serde_json::to_string(&manifest).unwrap();
 
-        let ok =
-            validate_manifest_json(&json, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying)
-                .expect("valid signed labs manifest");
+        let ok = validate_manifest_json(
+            &json,
+            "0.2.0-labs.1",
+            ReleaseChannel::LabsStable,
+            &verifying,
+        )
+        .expect("valid signed labs manifest");
         assert!(ok.signature_verified);
         assert_eq!(ok.version, "0.2.0-labs.2");
 
@@ -3371,7 +3377,12 @@ mod tests {
         let mut tampered = manifest.clone();
         tampered.sha256 = "cd".repeat(32);
         assert!(matches!(
-            validate_manifest(&tampered, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying),
+            validate_manifest(
+                &tampered,
+                "0.2.0-labs.1",
+                ReleaseChannel::LabsStable,
+                &verifying
+            ),
             Err(UpdaterError::InvalidSignature(_))
         ));
 
@@ -3382,7 +3393,12 @@ mod tests {
             "http://example.com/waylode.dmg",
         );
         assert!(matches!(
-            validate_manifest(&http_manifest, "0.2.0", ReleaseChannel::OssStable, &verifying),
+            validate_manifest(
+                &http_manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                &verifying
+            ),
             Err(UpdaterError::InsecureUrl(_))
         ));
 
@@ -3465,10 +3481,12 @@ mod tests {
             Err(UpdaterError::ChannelLockedByPolicy { .. })
         ));
 
-        assert!(
-            save_channel_with_policy(&channel_path, ReleaseChannel::OssStable, &pinned_outcome)
-                .is_ok()
-        );
+        assert!(save_channel_with_policy(
+            &channel_path,
+            ReleaseChannel::OssStable,
+            &pinned_outcome
+        )
+        .is_ok());
 
         let (signing, verifying) = test_keypair();
         let github_manifest = signed_manifest(

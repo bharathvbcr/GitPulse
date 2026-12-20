@@ -6001,7 +6001,8 @@ fn submit_batch_with_plan_inner(
     }
     // Enqueue all requests in strict input order first so they coalesce in FIFO
     // order into the same batch window without OS thread scheduling races.
-    let enqueued: Vec<Result<(Arc<Lane>, Arc<QueueEntry>), LandError>> = requests
+    type Enqueued = Result<(Arc<Lane>, Arc<QueueEntry>), LandError>;
+    let enqueued: Vec<Enqueued> = requests
         .into_iter()
         .map(|req| enqueue_entry(registry.clone(), req))
         .collect();

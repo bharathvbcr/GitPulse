@@ -1,6 +1,6 @@
 use super::*;
 use crate::engine::resolve_repo;
-use crate::graph::{MAINLINE_COLOR, MAINLINE_COLUMN};
+use crate::graph::{RefKind, MAINLINE_COLOR, MAINLINE_COLUMN};
 use crate::ipc_error::CommandError;
 use crate::procguard::LockedSpawn;
 

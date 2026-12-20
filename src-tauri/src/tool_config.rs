@@ -5283,7 +5283,10 @@ mod tests {
             set_turn_checkpoints_enabled(false).unwrap();
             let stored = turn_checkpoint_settings();
             assert!(!stored.enabled);
-            assert_eq!(stored.extra.get("retention_days"), Some(&serde_json::json!(7)));
+            assert_eq!(
+                stored.extra.get("retention_days"),
+                Some(&serde_json::json!(7))
+            );
         });
     }
 
