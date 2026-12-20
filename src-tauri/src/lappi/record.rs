@@ -27,7 +27,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
-use super::pr_triage::{PrTriageCollisionSummary, PrTriageDiffScope, PrTriageImpactSummary};
+use super::pr_triage::{
+    PrTriageCollisionSummary, PrTriageDiffScope, PrTriageImpactSummary,
+    PrTriageStackConflictSummary,
+};
 use super::request::{APP, COMMIT_TYPE_TASK, PR_TRIAGE_TASK};
 use crate::ai::commit_brief::{self, CommitDraft};
 use crate::github::{PrMergeMethod, PrReviewVerdict};
@@ -283,6 +286,9 @@ struct PrTriageFacts<'a> {
     repo_overlapping_files: u32,
     worktrees_involved: u32,
     scanned_worktrees: u32,
+    stack_scanned_prs: u32,
+    stack_conflicting_prs: u32,
+    stack_overlapping_files: u32,
     impact_available: bool,
     impact_checked_files: u32,
     impact_skipped_files: u32,
@@ -294,6 +300,8 @@ struct PrTriageFacts<'a> {
 struct PrTriageAppChoice<'a> {
     deterministic_risk: &'a str,
     advisory_label: Option<&'a str>,
+    stack_conflict_label: Option<&'a str>,
+    reviewer_route_label: Option<&'a str>,
 }
 
 #[derive(Serialize)]
@@ -323,8 +331,11 @@ pub struct PrTriageDecisionInput<'a> {
     pub created_at: &'a str,
     pub deterministic_risk: &'a str,
     pub advisory_label: Option<&'a str>,
+    pub stack_conflict_label: Option<&'a str>,
+    pub reviewer_route_label: Option<&'a str>,
     pub diff: &'a PrTriageDiffScope,
     pub collisions: &'a PrTriageCollisionSummary,
+    pub stack_conflicts: &'a PrTriageStackConflictSummary,
     pub impact: &'a PrTriageImpactSummary,
     pub outcome: &'a Outcome,
     pub latency_ms: Option<u64>,
@@ -345,6 +356,9 @@ pub fn pr_triage_decision_line(input: &PrTriageDecisionInput<'_>) -> Result<Vec<
             repo_overlapping_files: input.collisions.repo_overlapping_files,
             worktrees_involved: input.collisions.worktrees_involved,
             scanned_worktrees: input.collisions.scanned_worktrees,
+            stack_scanned_prs: input.stack_conflicts.scanned_prs,
+            stack_conflicting_prs: input.stack_conflicts.conflicting_prs,
+            stack_overlapping_files: input.stack_conflicts.overlapping_files,
             impact_available: input.impact.available,
             impact_checked_files: input.impact.checked_files,
             impact_skipped_files: input.impact.skipped_files,
@@ -354,6 +368,8 @@ pub fn pr_triage_decision_line(input: &PrTriageDecisionInput<'_>) -> Result<Vec<
         app_choice: PrTriageAppChoice {
             deterministic_risk: input.deterministic_risk,
             advisory_label: input.advisory_label,
+            stack_conflict_label: input.stack_conflict_label,
+            reviewer_route_label: input.reviewer_route_label,
         },
         lappi: LappiBlock {
             asked: input.outcome.asked(),

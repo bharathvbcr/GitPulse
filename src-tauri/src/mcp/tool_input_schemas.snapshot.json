@@ -3205,6 +3205,10 @@
         "minLength": 1,
         "type": "string"
       },
+      "batch": {
+        "description": "Run budgeted batch local triage over pr_numbers or all locally fetched PR refs (default false)",
+        "type": "boolean"
+      },
       "head_oid": {
         "description": "Optional head commit OID for exact local commit resolution (at most 64 characters)",
         "maxLength": 64,
@@ -3231,6 +3235,15 @@
         "maximum": 4294967295,
         "minimum": 1,
         "type": "integer"
+      },
+      "pr_numbers": {
+        "description": "Optional list of pull request numbers as decimal strings for budgeted local batch triage (each item at most 32 bytes, UTF-8)",
+        "items": {
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

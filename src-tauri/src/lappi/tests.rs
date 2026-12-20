@@ -1553,6 +1553,287 @@ fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_da
     assert_eq!(report.advisor.reason.as_deref(), Some("socket_not_found"));
 }
 
+const PR_TRIAGE_ANSWER_V2_MULTI: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"high","conformal_set":["high"],"score":0.91,"noul":false,"degraded":false},"stack_conflict":{"value":"blocking","conformal_set":["blocking"],"score":0.84,"noul":false,"degraded":false},"reviewer_route":{"value":"security","conformal_set":["security"],"score":0.79,"noul":false,"degraded":false}}}"#;
+const PR_TRIAGE_ANSWER_V2_PARTIAL: &str = r#"{"status":"ok","schema_version":1,"backend":"qd-metal/qwen3.5-2b-base/tessl","degraded":false,"slots":{"triage_priority":{"value":"medium","conformal_set":["medium"],"score":0.82,"noul":false,"degraded":false},"stack_conflict":{"value":"unknown_slot_val","conformal_set":["unknown_slot_val"],"score":0.5,"noul":false,"degraded":false}}}"#;
+
+#[test]
+fn pr_triage_advisor_reads_multi_slot_v2_and_degrades_on_partial_slots() {
+    let ctx = br#"{"deterministic_risk":"high","file_count":4}"#;
+    let answerer = replying(PR_TRIAGE_ANSWER_V2_MULTI);
+    let answered =
+        super::pr_triage::consult_pr_triage_advisor(true, Some(&answerer.path), DEADLINE, ctx);
+    assert_eq!(answered.status, "answered");
+    assert_eq!(answered.advisory_label.as_deref(), Some("high"));
+    assert_eq!(answered.stack_conflict_label.as_deref(), Some("blocking"));
+    assert_eq!(answered.reviewer_route_label.as_deref(), Some("security"));
+
+    let sent = answerer
+        .requests
+        .recv_timeout(DEADLINE)
+        .expect("v2 request captured");
+    let request: Value = serde_json::from_slice(&sent[..sent.len() - 1]).expect("valid JSON");
+    assert_eq!(
+        request["metadata"]["triage_schema_version"],
+        super::request::PR_TRIAGE_SCHEMA_VERSION
+    );
+    assert_eq!(request["slots"].as_array().map(Vec::len), Some(3));
+
+    // Partial reply with unknown secondary slot value keeps valid primary slot and drops invalid secondary.
+    let partial_agent = replying(PR_TRIAGE_ANSWER_V2_PARTIAL);
+    let partial =
+        super::pr_triage::consult_pr_triage_advisor(true, Some(&partial_agent.path), DEADLINE, ctx);
+    assert_eq!(partial.status, "answered");
+    assert_eq!(partial.advisory_label.as_deref(), Some("medium"));
+    assert_eq!(partial.stack_conflict_label, None);
+    assert_eq!(partial.reviewer_route_label, None);
+}
+
+#[test]
+fn pr_triage_resolves_local_pr_refs_head_oid_stack_conflicts_and_unknown_empty_diff() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    use crate::procguard::LockedSpawn as _;
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .unwrap_or_else(|err| panic!("spawn git {args:?} failed: {err}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+
+    std::fs::write(repo.join("shared.rs"), "pub fn a() -> i32 { 1 }\n").expect("write shared.rs");
+    run(&["add", "shared.rs"]);
+    run(&["commit", "-m", "initial"]);
+
+    // PR #42 on refs/waylode/pr/42/head touching shared.rs
+    run(&["checkout", "-b", "tmp-pr-42"]);
+    std::fs::write(repo.join("shared.rs"), "pub fn a() -> i32 { 42 }\n").expect("write 42");
+    run(&["add", "shared.rs"]);
+    run(&["commit", "-m", "pr 42"]);
+    let oid_42 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/42/head", &oid_42]);
+
+    // PR #43 on refs/remotes/pr/43 also touching shared.rs (stack conflict with #42)
+    run(&["checkout", "main"]);
+    run(&["checkout", "-b", "tmp-pr-43"]);
+    std::fs::write(repo.join("shared.rs"), "pub fn a() -> i32 { 43 }\n").expect("write 43");
+    run(&["add", "shared.rs"]);
+    run(&["commit", "-m", "pr 43"]);
+    let oid_43 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/remotes/pr/43", &oid_43]);
+
+    // Remove the temporary branch names so only PR refs & OIDs exist locally.
+    run(&["checkout", "main"]);
+    run(&["branch", "-D", "tmp-pr-42"]);
+    run(&["branch", "-D", "tmp-pr-43"]);
+    crate::test_support::trust_repo(&repo);
+
+    // 1. Resolves PR #42 via refs/waylode/pr/42/head and detects overlap with PR #43.
+    let report_42 = super::pr_triage::triage_pr_with_options(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(42),
+            head_oid: None,
+            base_ref: Some("main"),
+            head_ref: Some("nonexistent-remote-branch"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("triage PR 42 via local ref");
+    assert_eq!(report_42.diff.source, "branch_diff");
+    assert_eq!(report_42.diff.file_count, 1);
+    assert_eq!(report_42.stack_conflicts.conflicting_prs, 1);
+    assert_eq!(report_42.stack_conflicts.items.len(), 1);
+    assert_eq!(report_42.stack_conflicts.items[0].pr_number, 43);
+    assert_eq!(
+        report_42.stack_conflicts.items[0].paths,
+        vec!["shared.rs".to_string()]
+    );
+    assert_ne!(report_42.deterministic_risk, "low");
+
+    // 2. Resolves PR #43 via head_oid directly.
+    let report_43 = super::pr_triage::triage_pr_with_options(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(43),
+            head_oid: Some(&oid_43),
+            base_ref: Some("main"),
+            head_ref: Some("missing-branch"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("triage PR 43 via head_oid");
+    assert_eq!(report_43.diff.source, "branch_diff");
+    assert_eq!(report_43.diff.file_count, 1);
+
+    // 3. Missing PR ref with no local commit -> empty diff -> deterministic_risk == "unknown" (never "low").
+    let report_missing = super::pr_triage::triage_pr_with_options(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(999),
+            head_oid: None,
+            base_ref: Some("main"),
+            head_ref: Some("does-not-exist-locally"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+    )
+    .expect("triage missing PR degrades cleanly");
+    assert_eq!(report_missing.diff.source, "empty");
+    assert_eq!(report_missing.diff.file_count, 0);
+    assert_eq!(report_missing.deterministic_risk, "unknown");
+
+    // 4. Budgeted batch triage inspects local PRs and marks overflow entries "unknown" + budget_exhausted.
+    let batch = super::pr_triage::triage_pr_batch_with_budget(
+        repo.to_str().expect("utf8"),
+        &[
+            super::pr_triage::PrTriageBatchItemInput {
+                number: 42,
+                base_ref: Some("main".into()),
+                head_ref: Some("missing".into()),
+                head_oid: Some(oid_42.clone()),
+            },
+            super::pr_triage::PrTriageBatchItemInput {
+                number: 43,
+                base_ref: Some("main".into()),
+                head_ref: Some("missing".into()),
+                head_oid: Some(oid_43.clone()),
+            },
+        ],
+        Duration::from_secs(5),
+        4,
+    )
+    .expect("batch triage succeeds");
+    assert_eq!(batch.items.len(), 2);
+    assert!(!batch.budget_exhausted);
+    assert_eq!(batch.triaged_count, 2);
+    assert_eq!(batch.items[0].number, 42);
+    assert_eq!(batch.items[0].stack_conflict_prs, 1);
+    assert_eq!(batch.items[1].number, 43);
+    assert_eq!(batch.items[1].stack_conflict_prs, 1);
+
+    // Zero wall budget exhausts immediately and marks uninspected rows "unknown" with budget_exhausted.
+    let exhausted = super::pr_triage::triage_pr_batch_with_budget(
+        repo.to_str().expect("utf8"),
+        &[super::pr_triage::PrTriageBatchItemInput {
+            number: 42,
+            base_ref: Some("main".into()),
+            head_ref: Some("missing".into()),
+            head_oid: Some(oid_42),
+        }],
+        Duration::ZERO,
+        0,
+    )
+    .expect("budget-exhausted batch degrades cleanly");
+    assert_eq!(exhausted.items.len(), 1);
+    assert!(exhausted.budget_exhausted);
+    assert_eq!(exhausted.items[0].deterministic_risk, "unknown");
+    assert!(exhausted.items[0].budget_exhausted);
+}
+
+#[test]
+fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    use crate::procguard::LockedSpawn as _;
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn x() {}\n").expect("write");
+    run(&["add", "lib.rs"]);
+    run(&["commit", "-m", "init"]);
+    run(&["checkout", "-b", "feat/record"]);
+    std::fs::write(repo.join("lib.rs"), "pub fn x() { let _ = 1; }\n").expect("write");
+    run(&["add", "lib.rs"]);
+    run(&["commit", "-m", "feat"]);
+    crate::test_support::trust_repo(&repo);
+
+    let store_dir = dir.path().join("Lappi/heldout/caller-records/gitpulse");
+    let store = Store::new(store_dir.clone()).expect("held-out store");
+    let pending = Mutex::new(Pending::new());
+
+    let _report = super::pr_triage::triage_pr_with_store(
+        repo.to_str().expect("utf8"),
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(77),
+            head_oid: None,
+            base_ref: Some("main"),
+            head_ref: Some("feat/record"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+        Some(&store),
+        &pending,
+    )
+    .expect("triage with recording");
+
+    let appended = super::pr_triage::observe_pr_action(
+        Some(&store),
+        &pending,
+        repo.to_str().expect("utf8"),
+        &crate::github::PrAction::Review {
+            number: 77,
+            verdict: crate::github::PrReviewVerdict::Approve,
+            body: String::new(),
+        },
+    );
+    assert_eq!(appended, Some(Appended::Written));
+
+    let files: Vec<PathBuf> = std::fs::read_dir(&store_dir)
+        .expect("read store dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    assert_eq!(files.len(), 1, "one daily jsonl file");
+    let content = std::fs::read_to_string(&files[0]).expect("read jsonl");
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl line"))
+        .collect();
+    assert_eq!(lines.len(), 2, "decision + outcome lines");
+    assert_eq!(lines[0]["kind"], "decision");
+    assert_eq!(lines[0]["decision_point"], super::request::PR_TRIAGE_TASK);
+    assert_eq!(lines[0]["admission"], "not_admitted");
+    assert_eq!(lines[1]["kind"], "outcome");
+    assert_eq!(lines[1]["decision_point"], super::request::PR_TRIAGE_TASK);
+    assert_eq!(lines[1]["record_id"], lines[0]["record_id"]);
+    assert_eq!(lines[1]["observed"]["action"], "review");
+    assert_eq!(lines[1]["observed"]["verdict"], "approve");
+}
+
 #[test]
 fn production_lappi_backend_persists_switches_and_reports_socket_availability() {
     use super::backend::{LappiBackend as _, ProductionLappiBackend};
