@@ -15,7 +15,7 @@
 
 use std::cell::{Cell, RefCell};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
 
 use super::StoreQueryEngine;
@@ -132,6 +132,16 @@ fn a_store_with_no_generation_reports_an_empty_corpus_not_an_error() {
 /// A second connection commits and prunes in a loop while `savings` runs.
 /// Not deterministic, so it asserts only what must hold on every schedule:
 /// every call answers, and every answer is one whole generation (1 or 3 files).
+///
+/// The reads go on for at least three seconds and until the churn has
+/// committed and pruned [`MIN_CHURN_ROUNDS`] generations, so on a loaded
+/// host, where the churn thread can take longer than three seconds to open
+/// its connection, the calls still overlap the commits and prunes they are
+/// meant to race (a fixed three-second window could end before the first
+/// one). [`CHURN_DEADLINE`] bounds a churn that never gets there.
+const MIN_CHURN_ROUNDS: u32 = 6;
+const CHURN_DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
+
 #[test]
 fn savings_answers_every_call_while_another_connection_commits_and_prunes() {
     let (dir, db_path, store) = fixture("stress");
@@ -144,8 +154,10 @@ fn savings_answers_every_call_while_another_connection_commits_and_prunes() {
         ],
     );
     let stop = Arc::new(AtomicBool::new(false));
+    let churned = Arc::new(AtomicU32::new(0));
     let churn = {
         let stop = Arc::clone(&stop);
+        let churned = Arc::clone(&churned);
         std::thread::spawn(move || {
             let writer = devmap_store::Store::open(&db_path).unwrap();
             let mut round = 0u32;
@@ -162,15 +174,29 @@ fn savings_answers_every_call_while_another_connection_commits_and_prunes() {
                 };
                 save(&writer, &files);
                 writer.prune_generations_except_latest(1).unwrap();
+                churned.fetch_add(1, Ordering::SeqCst);
             }
             round
         })
     };
     let engine = StoreQueryEngine::new(&store);
     let mut seen = std::collections::BTreeSet::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+    let started = std::time::Instant::now();
+    let min_window = started + std::time::Duration::from_secs(3);
     let mut calls = 0u32;
-    while std::time::Instant::now() < deadline {
+    while std::time::Instant::now() < min_window
+        || churned.load(Ordering::SeqCst) < MIN_CHURN_ROUNDS
+    {
+        if started.elapsed() > CHURN_DEADLINE || churn.is_finished() {
+            stop.store(true, Ordering::Relaxed);
+            let outcome = churn.join();
+            panic!(
+                "the churn committed {} of {MIN_CHURN_ROUNDS} rounds in {:?} ({calls} savings \
+                 calls); churn thread: {outcome:?}",
+                churned.load(Ordering::SeqCst),
+                started.elapsed()
+            );
+        }
         calls += 1;
         match engine.savings(None, 2_000) {
             Ok(report) => {
@@ -186,6 +212,7 @@ fn savings_answers_every_call_while_another_connection_commits_and_prunes() {
     stop.store(true, Ordering::Relaxed);
     let rounds = churn.join().expect("the churn thread");
     assert!(rounds > 0 && calls > 0);
+    assert!(rounds >= MIN_CHURN_ROUNDS, "{rounds} rounds");
     assert!(
         seen.iter().all(|files| *files == 1 || *files == 3),
         "a report mixed two generations: {seen:?}"

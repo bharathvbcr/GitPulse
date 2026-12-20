@@ -2138,3 +2138,69 @@ mod tests {
         assert!(picked.contains(&"src/module_42/handler.rs".to_string()));
     }
 }
+
+#[cfg(all(test, feature = "parse", unix))]
+mod csr_sidecar_tests {
+    use super::*;
+    use devmap_store::{GenerationWriteOpts, Store};
+
+    /// A version 1 sidecar beside the store (left by an earlier release) is
+    /// refused, and the context pack walks a graph built from the store's
+    /// edges instead: one with the hash tables, stamped for the generation.
+    #[test]
+    fn a_version_1_sidecar_is_refused_and_the_graph_comes_from_the_store() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-context-pack-csr-v1-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let tree = dir.join("tree");
+        std::fs::create_dir_all(tree.join("src")).unwrap();
+        std::fs::write(
+            tree.join("src/a.py"),
+            "def alpha():\n    return beta()\n\n\ndef beta():\n    return 1\n",
+        )
+        .unwrap();
+        let (files, _report) = devmap_extract::extract_tree_with_report(&tree).unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&files);
+        let resolution = resolver.resolve_all(&files).unwrap();
+        let analysis = devmap_analyze::analyze(&files, &resolution);
+        let db = dir.join("devmap.sqlite");
+        let store = Store::open(&db).unwrap();
+        let generation = store
+            .save_generation_with_metadata(
+                &files,
+                &resolution,
+                &analysis,
+                GenerationWriteOpts {
+                    repo_root: Some(tree.to_string_lossy().into_owned()),
+                    ..GenerationWriteOpts::default()
+                },
+                "cafebabe1234",
+            )
+            .unwrap();
+        let csr = store.write_latest_csr_sidecar_strict().unwrap().unwrap();
+
+        // The version 1 layout of the same graph.
+        let mut bytes = std::fs::read(&csr).unwrap();
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let end = (word(&bytes, 64) as usize + word(&bytes, 32) as usize * 2 + 7) & !7;
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bytes[72..128].fill(0);
+        bytes.truncate(end);
+        std::fs::write(&csr, &bytes).unwrap();
+        assert!(CsrGraphReader::open_mmap(&csr).is_err());
+
+        let edges = store.generation_edges().unwrap().unwrap();
+        let reader = open_or_build_csr(Some(&db), &edges).unwrap();
+        assert_eq!(reader.generation(), u64::from(generation));
+        assert_eq!(reader.node_count(), edges.symbol_count());
+        let named = (0..reader.node_count() as u32)
+            .filter(|&node| reader.node(node).is_some_and(|r| r.name_hash != 0))
+            .count();
+        assert!(named > 0, "fixture precondition: named nodes");
+        assert_eq!(reader.name_hash_table().len(), named);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
