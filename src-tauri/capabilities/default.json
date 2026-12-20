@@ -266,6 +266,7 @@
     "allow-cmd-keybindings-read",
     "allow-cmd-keybindings-validate",
     "allow-cmd-keybindings-write",
+    "allow-cmd-land-resolved-proposal",
     "allow-cmd-lappi-pr-triage",
     "allow-cmd-lappi-settings",
     "allow-cmd-lappi-settings-save",

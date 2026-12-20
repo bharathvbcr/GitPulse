@@ -791,6 +791,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_preview_conflict,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
+            cmd_land_resolved_proposal,
             cmd_detect_language,
             cmd_get_file_blame,
             cmd_list_repo_files,
