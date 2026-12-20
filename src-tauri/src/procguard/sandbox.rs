@@ -225,6 +225,23 @@ struct LauncherProbeError {
     transient: bool,
 }
 
+/// A launcher probe that could not run, or ran out of time. The gate's
+/// deferral is recognised by the kind it is typed with, not by its words:
+/// the label in that text is the launcher's absolute path, which the
+/// text matcher `is_deferred_under_load` deliberately refuses as a label.
+fn launcher_spawn_failure(
+    launcher: &str,
+    path: &Path,
+    err: &crate::ipc_error::CommandError,
+) -> LauncherProbeError {
+    let message = err.message();
+    LauncherProbeError {
+        transient: err.origin() == Some(crate::ipc_error::IpcErrorKind::DeferredUnderLoad)
+            || crate::engine::process::is_slot_wait_timeout(message),
+        message: format_linux_probe_failure(launcher, path, message),
+    }
+}
+
 /// Runs `path args...` once through the gated seam
 /// ([`crate::engine::process::capture_command_scrubbed`]): a hard timeout, both
 /// pipes drained while the child runs (a launcher that floods stdout cannot
@@ -252,14 +269,7 @@ fn run_bounded_launcher_probe(
         crate::engine::process::PathSource::Explicit,
         &[],
     )
-    .map_err(|e| {
-        let message = e.message();
-        LauncherProbeError {
-            transient: crate::engine::process::is_deferred_under_load(message)
-                || crate::engine::process::is_slot_wait_timeout(message),
-            message: format_linux_probe_failure(launcher, path, message),
-        }
-    })?;
+    .map_err(|e| launcher_spawn_failure(launcher, path, &e))?;
     if out.success {
         return Ok(());
     }
@@ -940,6 +950,29 @@ mod tests {
             Err("refused".into()),
             "a launcher's own failure is its cached verdict"
         );
+    }
+
+    /// The spawn gate's deferral of a probe is labelled with the launcher's
+    /// absolute path, so it must be recognised by its type: matched as text,
+    /// the path label would make it look like the launcher's own verdict.
+    #[test]
+    fn a_gate_deferral_of_a_launcher_probe_is_transient() {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        let deferred = crate::engine::process::deferred_under_load_error(
+            "/usr/bin/bwrap",
+            Duration::from_millis(250),
+            "background work is shed while memory is under pressure",
+        );
+        let err = launcher_spawn_failure("bwrap", bwrap, &deferred);
+        assert!(err.transient, "{}", err.message);
+        assert!(
+            err.message.contains("deferred under load"),
+            "{}",
+            err.message
+        );
+
+        let missing = crate::ipc_error::CommandError::plain("No such file or directory");
+        assert!(!launcher_spawn_failure("bwrap", bwrap, &missing).transient);
     }
 
     #[cfg(unix)]
