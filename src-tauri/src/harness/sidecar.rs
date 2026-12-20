@@ -2167,6 +2167,23 @@ fn handshake_sidecar(
             hello.protocol, PROTOCOL_VERSION
         )));
     }
+    match hello.contract_digest_status(super::protocol::COMPILED_CONTRACT_DIGEST) {
+        super::protocol::ContractDigestStatus::Matched => {}
+        super::protocol::ContractDigestStatus::Missing => {
+            log::warn!(
+                target: "harness",
+                "manvi sidecar did not advertise contract_digest (older build); expected {} — upgrade manvi to enable contract digest verification",
+                super::protocol::COMPILED_CONTRACT_DIGEST
+            );
+        }
+        super::protocol::ContractDigestStatus::Mismatch { expected, actual } => {
+            return Err(HarnessError::Protocol(format!(
+                "manvi sidecar serve contract digest mismatch: sidecar advertised {actual}, \
+                 this Waylode build expects {expected}; upgrade manvi or rebuild Waylode so both \
+                 speak the same contracts/serve.ops.schema.json"
+            )));
+        }
+    }
     // The probe in `claude_credential_for` asked the binary on disk; this asks the
     // process that actually holds the key. Returning drops `sidecar`, which
     // stops the child.

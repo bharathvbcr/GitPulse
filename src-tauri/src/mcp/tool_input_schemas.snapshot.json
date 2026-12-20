@@ -1675,6 +1675,10 @@
   "waylode_change_context": {
     "additionalProperties": false,
     "properties": {
+      "include_blast": {
+        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -1947,7 +1951,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2870,6 +2874,260 @@
       "into_task_id",
       "sources",
       "reason"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_checks": {
+    "additionalProperties": false,
+    "properties": {
+      "include_annotations": {
+        "description": "Fetch Check Run annotations via gh api for failing checks (default false)",
+        "type": "boolean"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_create": {
+    "additionalProperties": false,
+    "properties": {
+      "base": {
+        "description": "Target base branch on GitHub (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "body": {
+        "description": "Pull request description body (at most 65536 characters)",
+        "maxLength": 65536,
+        "type": "string"
+      },
+      "draft": {
+        "description": "Create as a draft pull request (default false)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Pull request title (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "title",
+      "base"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_list": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {
+        "description": "Maximum number of pull requests to return (1..=50, default 30)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "state": {
+        "description": "Pull request state filter (default 'open')",
+        "enum": [
+          "open",
+          "closed",
+          "merged",
+          "all"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_merge": {
+    "additionalProperties": false,
+    "properties": {
+      "delete_branch": {
+        "description": "Delete the head branch after merging (default false)",
+        "type": "boolean"
+      },
+      "head_oid": {
+        "description": "Full 40- or 64-character hex head commit SHA to pin via --match-head-commit (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 40,
+        "type": "string"
+      },
+      "method": {
+        "description": "Merge strategy: 'squash' (default), 'merge', or 'rebase'",
+        "enum": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "override_preflight": {
+        "description": "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number",
+      "head_oid"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_order": {
+    "additionalProperties": false,
+    "properties": {
+      "pr_numbers": {
+        "description": "Optional subset of open pull request numbers as decimal strings to analyze (each item at most 32 bytes, UTF-8)",
+        "items": {
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_preflight": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional target base branch override (defaults to the PR base branch or repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "number": {
+        "description": "Optional open pull request number; omit to preflight the current local branch before creating a PR",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_review": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Review comment body (required for 'comment' and 'request_changes') (at most 65536 characters)",
+        "maxLength": 65536,
+        "type": "string"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "verdict": {
+        "description": "Review verdict: 'approve', 'request_changes', or 'comment'",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number",
+      "verdict"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_view": {
+    "additionalProperties": false,
+    "properties": {
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
     ],
     "type": "object"
   },
@@ -4048,7 +4306,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

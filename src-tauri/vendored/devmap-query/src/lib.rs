@@ -16,7 +16,6 @@ pub mod block_layout;
 pub mod bounded;
 pub mod cancel;
 pub mod cas;
-pub mod change_risk;
 pub mod code_graph;
 pub use crate::engine::context_pack;
 pub mod contract;
@@ -50,6 +49,7 @@ pub mod path_norm;
 pub mod query_match;
 pub(crate) mod query_view;
 pub mod recovery;
+pub mod repo_map;
 pub mod rung;
 pub mod scope;
 pub mod snapshots;
@@ -58,6 +58,7 @@ pub mod stat_memo;
 
 pub mod ask;
 pub mod semantic;
+pub mod semantic_conflict;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
@@ -96,14 +97,6 @@ pub use bounded::{
     bounded_reason, bounded_text, is_agent_unsafe, is_bidi_control, MAX_REASON_COMPONENT_BYTES,
 };
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
-pub use change_risk::{
-    candidate_sidecar_paths, is_change_risk_enabled, load_change_risk_sidecar,
-    load_change_risk_sidecar_from_path, ChangeRiskError, ChangeRiskEvaluation, ChangeRiskFeatures,
-    ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome, TreeNode,
-    CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
-    DEFAULT_MIN_LABELED_FIXES, EXP_CHANGE_RISK_ENV, MAX_NODES_PER_TREE, MAX_SIDECAR_BYTES,
-    MAX_TREE_COUNT, MAX_TREE_DEPTH,
-};
 pub use code_graph::{
     build_code_graph_value, build_graph_core_value, decode_compact, encode_compact,
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
@@ -179,20 +172,32 @@ pub use map_preview::{
 };
 pub use merge_queue::{
     plan_merge_queue, plan_merge_queue_from_targets,
-    plan_merge_queue_from_targets_with_change_risk, CompatibleBatch, ExternalConflictPair,
+    plan_merge_queue_from_targets_with_experiments, CompatibleBatch, ExternalConflictPair,
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
+pub use semantic_conflict::{
+    analyze_pair_semantic_interference, collect_target_semantic_summary,
+    parse_semantic_conflict_mode, semantic_conflict_mode, ExtractedCallSite,
+    PairInterferenceResult, SemanticConflictMode, SemanticInterferenceFinding,
+    SemanticInterferenceKind, SignatureDriftRecord, StateWriteRecord, TargetSemanticSummary,
+    EXP_SEMANTIC_CONFLICT_ENV, MAX_SEMANTIC_FILES_PER_TARGET, MAX_SEMANTIC_FILE_BYTES,
+    MAX_TWO_HOP_EXPANSIONS_PER_PAIR,
+};
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
-    base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
-    legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
+    base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
+    gc_unused_bases, gc_unused_bases_waiting, legacy_base_store_anchor_root,
+    provision_stacked_worktree, provision_stacked_worktree_with_gc, publish_base_snapshot,
     query_semantic_conflicts, refuse_legacy_base_store_ref,
-    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
-    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
-    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesPolicy,
+    GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
+    BACKGROUND_GC_LOCK_WAIT, DEFAULT_AUTO_GC_MAX_REMOVALS, DEFAULT_AUTO_GC_TIME_BUDGET,
+    DEFAULT_BASES_MAX_AGE, DEFAULT_BASES_MAX_BYTES, DEFAULT_GC_MAX_REMOVALS,
+    DEFAULT_GC_TIME_BUDGET, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES,
+    DEFAULT_STAGE_GRACE_WINDOW, STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
@@ -216,6 +221,9 @@ pub use params::{
     DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
     MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
     SYMBOL_KIND_LABELS,
+};
+pub use repo_map::{
+    build_repo_map, RepoMapQuery, RepoMapReport, RepoMapSymbol, DEFAULT_REPO_MAP_BUDGET,
 };
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,

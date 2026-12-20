@@ -295,46 +295,30 @@ pub fn resolve_hunk_touched_symbols<'a>(
 }
 
 /// Scoped CSR digest lookup matching resolved symbols by `(file_path_hash, name_hash)`
-/// (plus leaf callee nodes with `file_path_hash == 0`), reserving `by_file_hash` strictly
-/// for file-wide fallback.
-pub struct CsrDigestLookup {
-    by_file_and_name: HashMap<(u64, u64), Vec<u32>>,
-    by_name_zero_file: HashMap<u64, Vec<u32>>,
-    by_file_hash: HashMap<u64, Vec<u32>>,
+/// (plus leaf callee nodes with `file_path_hash == 0`), reserving the file-only match
+/// strictly for file-wide fallback.
+///
+/// Answers from the reader's sorted hash tables (`CsrGraphReader::nodes_by_file_path_hash`
+/// and `nodes_by_name_hash`), so building one costs nothing and each lookup is a binary
+/// search plus the nodes it returns, where it used to hash every node of the graph into
+/// three maps before the first lookup.
+pub struct CsrDigestLookup<'a> {
+    reader: &'a CsrGraphReader,
 }
 
-impl CsrDigestLookup {
-    pub fn from_reader(reader: &CsrGraphReader) -> Self {
-        let mut by_file_and_name: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
-        let mut by_name_zero_file: HashMap<u64, Vec<u32>> = HashMap::new();
-        let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
-        for idx in 0..reader.node_count() {
-            let node_id = idx as u32;
-            if let Some(rec) = reader.node(node_id) {
-                if rec.file_path_hash != 0 {
-                    by_file_hash
-                        .entry(rec.file_path_hash)
-                        .or_default()
-                        .push(rec.node_id);
-                    if rec.name_hash != 0 {
-                        by_file_and_name
-                            .entry((rec.file_path_hash, rec.name_hash))
-                            .or_default()
-                            .push(rec.node_id);
-                    }
-                } else if rec.name_hash != 0 {
-                    by_name_zero_file
-                        .entry(rec.name_hash)
-                        .or_default()
-                        .push(rec.node_id);
-                }
-            }
-        }
-        Self {
-            by_file_and_name,
-            by_name_zero_file,
-            by_file_hash,
-        }
+impl<'a> CsrDigestLookup<'a> {
+    pub fn from_reader(reader: &'a CsrGraphReader) -> Self {
+        Self { reader }
+    }
+
+    fn name_hash_of(&self, node: u32) -> u64 {
+        self.reader.node(node).map_or(0, |record| record.name_hash)
+    }
+
+    fn file_path_hash_of(&self, node: u32) -> u64 {
+        self.reader
+            .node(node)
+            .map_or(0, |record| record.file_path_hash)
     }
 
     pub fn matching_nodes(&self, file_path: &str, symbol_names: &[String]) -> BTreeSet<u32> {
@@ -345,12 +329,26 @@ impl CsrDigestLookup {
         let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
         for sym in symbol_names {
             let s_hash = IncrementalDigestEngine::hash_bytes(sym.as_bytes());
-            if let Some(list) = self.by_file_and_name.get(&(f_hash, s_hash)) {
-                ids.extend(list.iter().copied());
+            if s_hash == 0 {
+                continue;
             }
-            if let Some(list) = self.by_name_zero_file.get(&s_hash) {
-                ids.extend(list.iter().copied());
+            // Nodes of this file with this name: walk the shorter of the file's
+            // run and the name's run and keep the nodes that carry the other
+            // hash too. Both give the same set; this bounds the cost of a name
+            // in a large file, or of a common name, by the smaller of the two.
+            let by_file = self.reader.nodes_by_file_path_hash(f_hash);
+            let by_name = self.reader.nodes_by_name_hash(s_hash);
+            if by_file.len() <= by_name.len() {
+                ids.extend(by_file.filter(|&node| self.name_hash_of(node) == s_hash));
+            } else if f_hash != 0 {
+                ids.extend(by_name.filter(|&node| self.file_path_hash_of(node) == f_hash));
             }
+            // Leaf callee nodes with no file: the name's run, filtered to no file.
+            ids.extend(
+                self.reader
+                    .nodes_by_name_hash(s_hash)
+                    .filter(|&node| self.file_path_hash_of(node) == 0),
+            );
         }
         ids
     }
@@ -362,9 +360,7 @@ impl CsrDigestLookup {
     ) -> BTreeSet<u32> {
         let mut ids = self.matching_nodes(file_path, symbol_names);
         let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
-        if let Some(list) = self.by_file_hash.get(&f_hash) {
-            ids.extend(list.iter().copied());
-        }
+        ids.extend(self.reader.nodes_by_file_path_hash(f_hash));
         ids
     }
 }
@@ -1111,6 +1107,151 @@ impl WorktreeOverlay {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The previous `CsrDigestLookup`, which hashed every node into three maps,
+    /// kept as the oracle the table-backed lookup must agree with.
+    struct HashMapOracle {
+        by_file_and_name: HashMap<(u64, u64), Vec<u32>>,
+        by_name_zero_file: HashMap<u64, Vec<u32>>,
+        by_file_hash: HashMap<u64, Vec<u32>>,
+    }
+
+    impl HashMapOracle {
+        pub fn from_reader(reader: &CsrGraphReader) -> Self {
+            let mut by_file_and_name: HashMap<(u64, u64), Vec<u32>> = HashMap::new();
+            let mut by_name_zero_file: HashMap<u64, Vec<u32>> = HashMap::new();
+            let mut by_file_hash: HashMap<u64, Vec<u32>> = HashMap::new();
+            for idx in 0..reader.node_count() {
+                let node_id = idx as u32;
+                if let Some(rec) = reader.node(node_id) {
+                    if rec.file_path_hash != 0 {
+                        by_file_hash
+                            .entry(rec.file_path_hash)
+                            .or_default()
+                            .push(rec.node_id);
+                        if rec.name_hash != 0 {
+                            by_file_and_name
+                                .entry((rec.file_path_hash, rec.name_hash))
+                                .or_default()
+                                .push(rec.node_id);
+                        }
+                    } else if rec.name_hash != 0 {
+                        by_name_zero_file
+                            .entry(rec.name_hash)
+                            .or_default()
+                            .push(rec.node_id);
+                    }
+                }
+            }
+            Self {
+                by_file_and_name,
+                by_name_zero_file,
+                by_file_hash,
+            }
+        }
+
+        pub fn matching_nodes(&self, file_path: &str, symbol_names: &[String]) -> BTreeSet<u32> {
+            let mut ids = BTreeSet::new();
+            if symbol_names.is_empty() {
+                return ids;
+            }
+            let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
+            for sym in symbol_names {
+                let s_hash = IncrementalDigestEngine::hash_bytes(sym.as_bytes());
+                if let Some(list) = self.by_file_and_name.get(&(f_hash, s_hash)) {
+                    ids.extend(list.iter().copied());
+                }
+                if let Some(list) = self.by_name_zero_file.get(&s_hash) {
+                    ids.extend(list.iter().copied());
+                }
+            }
+            ids
+        }
+
+        pub fn matching_nodes_file_wide(
+            &self,
+            file_path: &str,
+            symbol_names: &[String],
+        ) -> BTreeSet<u32> {
+            let mut ids = self.matching_nodes(file_path, symbol_names);
+            let f_hash = IncrementalDigestEngine::hash_bytes(file_path.as_bytes());
+            if let Some(list) = self.by_file_hash.get(&f_hash) {
+                ids.extend(list.iter().copied());
+            }
+            ids
+        }
+    }
+
+    /// `CsrDigestLookup` over the sorted hash tables returns exactly what the
+    /// map-building implementation it replaced returned, for every file and
+    /// name in a graph with shared names across files, leaf nodes with no
+    /// file, nodes with no name, a name longer-run than its file and the
+    /// reverse, and names and files the graph does not have.
+    #[test]
+    fn csr_digest_lookup_matches_the_map_building_lookup_it_replaced() {
+        use devmap_store::{CsrGraphWriter, CsrNodeRecord};
+        let files = ["src/a.rs", "src/b.rs", "src/c.rs", ""];
+        let names = ["alpha", "beta", "gamma", "new", "x::alpha", ""];
+        let mut writer = CsrGraphWriter::new(3);
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        for _ in 0..600 {
+            // Skewed so "new" and "src/a.rs" have long runs.
+            let file = files[(next() % 7).min(3) as usize];
+            let name = names[(next() % 9).min(5) as usize];
+            let hash = |s: &str| {
+                if s.is_empty() {
+                    0
+                } else {
+                    IncrementalDigestEngine::hash_bytes(s.as_bytes())
+                }
+            };
+            writer.add_node(CsrNodeRecord {
+                name_hash: hash(name),
+                file_path_hash: hash(file),
+                ..CsrNodeRecord::default()
+            });
+        }
+        let reader = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
+        let oracle = HashMapOracle::from_reader(&reader);
+        let lookup = CsrDigestLookup::from_reader(&reader);
+
+        let query_files = ["src/a.rs", "src/b.rs", "src/c.rs", "", "src/absent.rs"];
+        let query_names: Vec<Vec<String>> = vec![
+            vec![],
+            vec!["alpha".into()],
+            vec!["new".into(), "beta".into()],
+            vec!["gamma".into(), "x::alpha".into(), "absent".into()],
+            vec!["".into()],
+            names.iter().map(|n| n.to_string()).collect(),
+        ];
+        let mut non_empty = 0;
+        for file in query_files {
+            for symbols in &query_names {
+                let want = oracle.matching_nodes(file, symbols);
+                assert_eq!(
+                    lookup.matching_nodes(file, symbols),
+                    want,
+                    "{file:?} {symbols:?}"
+                );
+                non_empty += usize::from(!want.is_empty());
+                assert_eq!(
+                    lookup.matching_nodes_file_wide(file, symbols),
+                    oracle.matching_nodes_file_wide(file, symbols),
+                    "file-wide {file:?} {symbols:?}"
+                );
+            }
+        }
+        assert!(
+            non_empty > 10,
+            "the fixture must exercise matches, got {non_empty}"
+        );
+    }
 
     #[test]
     fn test_roaring_bitmap_sparse_and_dense() {

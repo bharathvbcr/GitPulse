@@ -479,6 +479,10 @@ fn main() {
     let signals = waylode_lib::procguard::install_signal_handlers();
     signals.log_setup();
     waylode_lib::procguard::containment().log_setup();
+    if let Err(err) = waylode_lib::harness::declare_headless_key_owner() {
+        log::error!(target: "wayloded", "failed to claim headless credentials: {err}");
+        waylode_lib::procguard::exit(1);
+    }
     let argv: Vec<String> = std::env::args().skip(1).collect();
     match parse(&argv) {
         Parsed::Help => {

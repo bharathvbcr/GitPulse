@@ -64,7 +64,9 @@ pub const CODE_GRAPH_TOP_LEVEL_KEYS: &[&str] = &[
     "nodes",
     "schema_version",
     "unreachable_files",
+    "unreachable_files_detailed",
     "unwired_candidates",
+    "unwired_candidates_detailed",
 ];
 
 /// `SCHEMA_VERSION` in `src/devcouncil/indexing/graph/schema.py`.
@@ -1096,6 +1098,7 @@ pub fn build_code_graph_value(
     }
 
     let unwired = devmap_analyze::unwired_candidates(extractions, edges);
+    let unwired_detailed = unwired.resolved_candidates();
     provenance.unwired_excluded_coverage_loss = unwired.excluded_coverage_loss;
     provenance.unwired_excluded_import_blind = unwired.excluded_import_blind;
     provenance.unwired_excluded_import_blind_files = unwired.excluded_import_blind_paths;
@@ -1229,10 +1232,12 @@ pub fn build_code_graph_value(
         "dead_clusters_incomplete": analysis.dead_clusters.incomplete_reason(),
         "entry_roots": entry_root_paths(extractions),
         "unwired_candidates": unwired.paths,
+        "unwired_candidates_detailed": unwired_detailed,
         // Computed by the component pass — files whose every declared symbol
         // sits in a cycle nothing outside reaches. Not the entry-root BFS the
         // `unreliable` flag was warning about.
         "unreachable_files": analysis.dead_clusters.unreachable_files.clone(),
+        "unreachable_files_detailed": analysis.dead_clusters.resolved_unreachable_files(),
         "generated_head": freshness.generated_head(),
         // Empty unless the caller computed one. See `StampedFreshness`; the
         // paired `meta.devmap_rust.unavailable` entries below are removed for
@@ -1522,7 +1527,9 @@ fn oversized_code_graph_stub(bytes: u64, limit: u64, freshness: &FreshnessInfo) 
         "nodes": [],
         "schema_version": CODE_GRAPH_SCHEMA_VERSION,
         "unreachable_files": [],
+        "unreachable_files_detailed": [],
         "unwired_candidates": [],
+        "unwired_candidates_detailed": [],
     }))
     .expect("stub serialization cannot fail")
 }
@@ -3591,5 +3598,41 @@ mod tests {
             unwired.is_empty(),
             "excluded files and dynamically reached cycles must never be unwired: {unwired:?}"
         );
+    }
+
+    #[test]
+    fn code_graph_exports_detailed_unwired_and_unreachable_metadata() {
+        let orphan = extract_file("src/orphan.py", "def unused(): return 1\n");
+        let mut analysis = empty_analysis();
+        analysis.dead_clusters.unreachable_files = vec!["src/cycle.py".to_string()];
+        analysis.dead_clusters.unreachable_files_detailed =
+            vec![devmap_analyze::UnreachableFileEntry {
+                path: "src/cycle.py".to_string(),
+                confidence: 0.4,
+                cluster_id: Some(3),
+            }];
+
+        let value = graph(&[orphan], &analysis, &[]);
+        assert_eq!(value["unwired_candidates"], json!(["src/orphan.py"]));
+        let unwired_detailed = value["unwired_candidates_detailed"]
+            .as_array()
+            .expect("unwired_candidates_detailed array");
+        assert_eq!(unwired_detailed.len(), 1);
+        assert_eq!(unwired_detailed[0]["path"], json!("src/orphan.py"));
+        assert!(
+            unwired_detailed[0]["confidence"].as_f64().unwrap_or(0.0) > 0.0,
+            "expected non-zero unwired confidence: {:?}",
+            unwired_detailed[0]
+        );
+        assert_eq!(unwired_detailed[0]["reason"], json!("direct_zero_inbound"));
+
+        assert_eq!(value["unreachable_files"], json!(["src/cycle.py"]));
+        let unreach_detailed = value["unreachable_files_detailed"]
+            .as_array()
+            .expect("unreachable_files_detailed array");
+        assert_eq!(unreach_detailed.len(), 1);
+        assert_eq!(unreach_detailed[0]["path"], json!("src/cycle.py"));
+        assert!((unreach_detailed[0]["confidence"].as_f64().unwrap() - 0.4).abs() < 1e-5);
+        assert_eq!(unreach_detailed[0]["cluster_id"], json!(3));
     }
 }

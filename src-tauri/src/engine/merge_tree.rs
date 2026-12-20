@@ -539,6 +539,26 @@ pub(crate) fn verify_in_scratch_with_free_space(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space_in_slot(repo, candidate, 0, verify, gate, free_space)
+}
+
+/// Checks `candidate` out in a numbered pooled scratch slot (`slot_index`) and
+/// runs `verify` against it.
+///
+/// Slot `0` uses the default `pool.lock` / `worktree` path; speculative train
+/// slots (`slot_index >= 1`) use isolated `pool-slot-<n>.lock` /
+/// `worktree-slot-<n>` directories so trailing speculative batches can verify
+/// concurrently without evicting the front batch's pooled checkout. Still
+/// respects [`LOW_DISK_FLOOR`] and falls back to a detached temp checkout if
+/// the slot is busy or low on disk.
+pub(crate) fn verify_in_scratch_with_free_space_in_slot(
+    repo: &Path,
+    candidate: &str,
+    slot_index: usize,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+) -> Result<ScratchReport, IntegrateFailure> {
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
         return verify_in_detached_temp_dir(
@@ -579,7 +599,11 @@ pub(crate) fn verify_in_scratch_with_free_space(
         }
     }
 
-    let lock_path = pool_root.join("pool.lock");
+    let lock_path = if slot_index == 0 {
+        pool_root.join("pool.lock")
+    } else {
+        pool_root.join(format!("pool-slot-{slot_index}.lock"))
+    };
     let Some(_pool_guard) = try_acquire_pool_lock(&lock_path) else {
         log::warn!(
             "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
@@ -599,7 +623,11 @@ pub(crate) fn verify_in_scratch_with_free_space(
     // ("could not create leading directories ... Invalid argument"): the pool
     // was never set up there and every verify fell back cold. Off Windows the
     // path is unchanged.
-    let pooled = pool_root.join("worktree");
+    let pooled = if slot_index == 0 {
+        pool_root.join("worktree")
+    } else {
+        pool_root.join(format!("worktree-slot-{slot_index}"))
+    };
     let checkout_dir = match pooled.to_str() {
         Some(text) => PathBuf::from(plain_path_text(text)),
         None => pooled,
