@@ -666,6 +666,8 @@ struct SessionEntry {
     isolation_posture: crate::isolation::policy::IsolationPosture,
     container_lane: Option<Arc<ContainerLaneGuard>>,
     os_sandbox_proxy: Option<Arc<ProxyThreadGuard>>,
+    #[cfg(target_os = "linux")]
+    os_sandbox_slirp: Option<Arc<crate::isolation::os_sandbox::Slirp4netnsGuard>>,
     os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
@@ -1115,6 +1117,7 @@ fn scrub_inherited_credential_env(
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
     is_default_shell: bool,
@@ -1124,6 +1127,31 @@ fn prepare_os_sandbox_pty_command(
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
 ) -> Result<CommandBuilder, String> {
+    prepare_os_sandbox_pty_command_with_fds(
+        resolved_program,
+        is_default_shell,
+        args,
+        env,
+        cwd,
+        spec,
+        proxy_url_override,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_os_sandbox_pty_command_with_fds(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
+) -> Result<CommandBuilder, String> {
     let mut inner_args = Vec::new();
     if is_default_shell {
         if let Some(flag) = login_flag(resolved_program) {
@@ -1132,7 +1160,13 @@ fn prepare_os_sandbox_pty_command(
     }
     inner_args.extend(args.unwrap_or_default().iter().cloned());
 
-    let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
+    let wrapped = crate::isolation::os_sandbox::wrap_command_with_fds(
+        resolved_program,
+        &inner_args,
+        spec,
+        info_fd,
+        block_fd,
+    )?;
     let mut cmd = build_pty_command(
         &wrapped.program,
         false,
@@ -5594,9 +5628,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         });
     let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
     let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
+    #[cfg(target_os = "linux")]
+    let mut os_sandbox_slirp: Option<Arc<crate::isolation::os_sandbox::Slirp4netnsGuard>> = None;
+    #[cfg(target_os = "linux")]
+    let mut slirp_pending: Option<(
+        crate::isolation::os_sandbox::BwrapSlirpPipes,
+        crate::isolation::policy::IsolationSpawnSpec,
+    )> = None;
     let mut os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>> = None;
     // Judged from the spec as launched: the OS sandbox branch replaces it once
-    // it knows the proxy it started.
+    // it knows the proxy it started (and on Linux, after slirp4netns is verified).
     let mut effective_isolation = isolation
         .as_ref()
         .map(crate::isolation::policy::IsolationSpawnSpec::effective);
@@ -5662,7 +5703,20 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 os_sandbox_signing_broker = Some(Arc::new(ProxyThreadGuard::new(broker.shutdown)));
             }
             effective_isolation = Some(effective_spec.effective());
-            let mut sandbox_cmd = prepare_os_sandbox_pty_command(
+            #[cfg(target_os = "linux")]
+            let (info_fd, block_fd) =
+                if crate::isolation::os_sandbox::requires_slirp4netns(&effective_spec) {
+                    let pipes = crate::isolation::os_sandbox::BwrapSlirpPipes::new()
+                        .map_err(CommandError::plain)?;
+                    let fds = (Some(pipes.info_write_fd()), Some(pipes.block_read_fd()));
+                    slirp_pending = Some((pipes, effective_spec.clone()));
+                    fds
+                } else {
+                    (None, None)
+                };
+            #[cfg(not(target_os = "linux"))]
+            let (info_fd, block_fd) = (None, None);
+            let mut sandbox_cmd = prepare_os_sandbox_pty_command_with_fds(
                 &resolved,
                 is_default_shell,
                 args.as_deref(),
@@ -5670,6 +5724,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 &start,
                 &effective_spec,
                 proxy_url_override.as_deref(),
+                info_fd,
+                block_fd,
             )
             .map_err(CommandError::plain)?;
             for (k, v) in signing_env {
@@ -6045,10 +6101,42 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // set in two non-atomic `fcntl` calls.
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd))
-                .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
-                .map_err(CommandError::from)
+            crate::procguard::with_inheritance_lock(|| {
+                #[cfg(target_os = "linux")]
+                if let Some((ref pipes, _)) = slirp_pending {
+                    if let Err(err) = pipes.make_child_ends_inheritable() {
+                        return Err(CommandError::plain(err));
+                    }
+                }
+                let res = pair
+                    .slave
+                    .spawn_command(cmd)
+                    .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
+                    .map_err(CommandError::from);
+                #[cfg(target_os = "linux")]
+                if let Some((ref mut pipes, _)) = slirp_pending {
+                    pipes.close_child_ends();
+                }
+                res
+            })
         });
+    #[cfg(target_os = "linux")]
+    let mut child = match spawn_result {
+        Ok(child) => child,
+        Err(reason) => {
+            if let Some(ref lane) = container_lane {
+                lane.stop();
+            }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
+            }
+            if let Some(observer) = &observer {
+                observer.spawn_failed(&session_id, reason.message());
+            }
+            return Err(reason);
+        }
+    };
+    #[cfg(not(target_os = "linux"))]
     let child = match spawn_result {
         Ok(child) => child,
         Err(reason) => {
@@ -6067,6 +6155,38 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(reason);
         }
     };
+    #[cfg(target_os = "linux")]
+    if let Some((pipes, mut pending_spec)) = slirp_pending.take() {
+        let proxy_addr = pending_spec
+            .egress_proxy_addr
+            .as_deref()
+            .unwrap_or_default();
+        match crate::isolation::os_sandbox::attach_slirp4netns(
+            pipes,
+            proxy_addr,
+            crate::isolation::os_sandbox::DEFAULT_SLIRP4NETNS_TIMEOUT,
+        ) {
+            Ok(guard) => {
+                os_sandbox_slirp = Some(Arc::new(guard));
+                pending_spec.slirp4netns_verified = true;
+                effective_isolation = Some(pending_spec.effective());
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(ref proxy) = os_sandbox_proxy {
+                    proxy.stop();
+                }
+                if let Some(ref broker) = os_sandbox_signing_broker {
+                    broker.stop();
+                }
+                if let Some(observer) = &observer {
+                    observer.spawn_failed(&session_id, &err);
+                }
+                return Err(CommandError::plain(err));
+            }
+        }
+    }
     // Read now, while the child cannot have been reaped: what a task run
     // records its start with, here or, through the host's reply, in the app.
     let identity = process_identity(child.process_id());
@@ -6155,6 +6275,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         isolation_posture,
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
+        #[cfg(target_os = "linux")]
+        os_sandbox_slirp: os_sandbox_slirp.clone(),
         os_sandbox_signing_broker: os_sandbox_signing_broker.clone(),
         last_output_ms: last_output_ms.clone(),
     };
@@ -6171,6 +6293,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             }
             if let Some(ref lane) = container_lane {
                 lane.stop();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(ref slirp) = os_sandbox_slirp {
+                slirp.stop();
             }
             if let Some(ref proxy) = os_sandbox_proxy {
                 proxy.stop();
@@ -6776,6 +6902,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(lane) = entry.container_lane {
                             lane.stop();
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(slirp) = entry.os_sandbox_slirp {
+                            slirp.stop();
+                        }
                         if let Some(proxy) = entry.os_sandbox_proxy {
                             proxy.stop();
                         }
@@ -6809,6 +6939,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         if let Some(entry) = removed {
             if let Some(lane) = entry.container_lane {
                 lane.stop();
+            }
+            #[cfg(target_os = "linux")]
+            if let Some(slirp) = entry.os_sandbox_slirp {
+                slirp.stop();
             }
             if let Some(proxy) = entry.os_sandbox_proxy {
                 proxy.stop();
@@ -9589,6 +9723,7 @@ mod tests {
             provider: None,
             egress_proxy_addr: None,
             degraded_reason: None,
+            slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
         }
@@ -15371,6 +15506,7 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
                 degraded_reason: None,
+                slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
             };
@@ -15492,6 +15628,7 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
             degraded_reason: None,
+            slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
         };
@@ -15658,6 +15795,99 @@ mod tests {
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_slirp4netns_guard_terminates_sidecar_without_orphan() {
+        use crate::isolation::os_sandbox::{
+            attach_slirp4netns, wrap_command_with_fds, BwrapSlirpPipes,
+            DEFAULT_SLIRP4NETNS_TIMEOUT, LINUX_BWRAP, LINUX_SLIRP4NETNS,
+        };
+        use crate::isolation::policy::{
+            EgressMode, EgressPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+        };
+
+        if !std::path::Path::new(LINUX_BWRAP).is_file()
+            || !std::path::Path::new(LINUX_SLIRP4NETNS).is_file()
+        {
+            return;
+        }
+
+        let dummy_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = dummy_proxy.local_addr().unwrap().to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeBwrap,
+            runtime: Default::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            limits: Default::default(),
+            repo_root: Some(tmp.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![tmp.path().to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some(proxy_addr.clone()),
+            degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
+        };
+
+        let mut pipes = BwrapSlirpPipes::new().unwrap();
+        let wrapped = wrap_command_with_fds(
+            "/bin/sleep",
+            &["30".to_owned()],
+            &spec,
+            Some(pipes.info_write_fd()),
+            Some(pipes.block_read_fd()),
+        )
+        .unwrap();
+        let mut cmd = std::process::Command::new(&wrapped.program);
+        cmd.args(&wrapped.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut bwrap_child = crate::procguard::with_inheritance_lock(|| {
+            pipes.make_child_ends_inheritable().unwrap();
+            // Already serialized under procguard::with_inheritance_lock.
+            #[allow(clippy::disallowed_methods)]
+            let res = cmd.spawn();
+            pipes.close_child_ends();
+            res
+        })
+        .unwrap();
+
+        let guard = attach_slirp4netns(pipes, &proxy_addr, DEFAULT_SLIRP4NETNS_TIMEOUT).unwrap();
+        let slirp_pid = guard.child_pid();
+
+        // Sidecar must be alive before guard drop.
+        assert_eq!(
+            unsafe { libc::kill(slirp_pid as libc::pid_t, 0) },
+            0,
+            "slirp4netns pid {slirp_pid} should be alive while guard is held"
+        );
+
+        // Dropping the guard must terminate and reap slirp4netns cleanly.
+        drop(guard);
+        let rc = unsafe { libc::kill(slirp_pid as libc::pid_t, 0) };
+        let err = std::io::Error::last_os_error();
+        assert!(
+            rc != 0 && err.raw_os_error() == Some(libc::ESRCH),
+            "slirp4netns pid {slirp_pid} must not remain after guard drop (rc={rc}, err={err})"
+        );
+
+        let _ = bwrap_child.kill();
+        let _ = bwrap_child.wait();
     }
 
     #[test]

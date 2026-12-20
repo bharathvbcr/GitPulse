@@ -11,8 +11,13 @@ import {
   filterTurnCheckpoints,
   formatOmissionSummary,
   formatRelativeTurnTime,
+  getClaimGuardSettings,
+  getTurnCheckpointSettings,
+  isDirtyWorkingTreeRestoreError,
   listTurnCheckpoints,
   restoreTurnCheckpoint,
+  saveClaimGuardSettings,
+  saveTurnCheckpointSettings,
   totalOmittedFiles,
   type Omissions,
   type TurnCheckpointSummary,
@@ -80,6 +85,52 @@ describe("turnCheckpoints IPC wrappers", () => {
         },
       ],
     ]);
+  });
+
+  it("calls turn checkpoint and claim guard settings commands with exact payloads", async () => {
+    invoke.mockClear();
+    await getTurnCheckpointSettings();
+    await saveTurnCheckpointSettings(true);
+    await getClaimGuardSettings();
+    await saveClaimGuardSettings({
+      shared_checkout_guard: "enforce",
+      cross_worktree_claim_guard: "off",
+    });
+
+    expect(invoke.mock.calls).toEqual([
+      ["cmd_turn_checkpoint_settings"],
+      ["cmd_turn_checkpoint_settings_save", { enabled: true }],
+      ["cmd_claim_guard_settings"],
+      [
+        "cmd_claim_guard_settings_save",
+        {
+          settings: {
+            shared_checkout_guard: "enforce",
+            cross_worktree_claim_guard: "off",
+          },
+        },
+      ],
+    ]);
+  });
+
+  it("detects dirty working tree restore refusals accurately", () => {
+    expect(
+      isDirtyWorkingTreeRestoreError(
+        "working tree has uncommitted changes; pass force=true to overwrite them",
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorkingTreeRestoreError(
+        new Error("working tree became dirty before restore; pass force=true to overwrite"),
+      ),
+    ).toBe(true);
+    expect(
+      isDirtyWorkingTreeRestoreError({
+        message: "working tree has uncommitted changes; pass force=true to overwrite them",
+      }),
+    ).toBe(true);
+    expect(isDirtyWorkingTreeRestoreError("checkpoint ref not found")).toBe(false);
+    expect(isDirtyWorkingTreeRestoreError(null)).toBe(false);
   });
 });
 

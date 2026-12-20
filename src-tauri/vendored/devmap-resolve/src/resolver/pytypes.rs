@@ -31,7 +31,7 @@ pub(super) enum MroNode {
 
 /// What one Python import statement binds a local name to. A file's imports
 /// bind a name once only when they agree on one of these.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) enum PythonImportBind {
     /// `import a.b.c`: the package `a` (payload `a`), whatever else is imported
     /// under it. `import a.x` and `import a.y` bind the same package.

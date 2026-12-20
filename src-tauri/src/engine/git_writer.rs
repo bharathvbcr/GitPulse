@@ -1074,6 +1074,13 @@ pub struct RebaseStep {
     pub action: RebaseActionKind,
 }
 
+/// One commit in `onto..HEAD` eligible for interactive rebase planning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseRangeCommit {
+    pub id: String,
+    pub summary: String,
+}
+
 /// Verified session context for an agent-initiated commit.
 ///
 /// Passed to [`GitWriter::commit_with_session`],
@@ -4696,48 +4703,82 @@ fn partial_clone_message(clone_err: &str, leftover: &Path, removal: std::io::Res
     }
 }
 
+/// Reads the linear commit range `onto..head` in oldest-first order, enforcing
+/// the same ceiling ([`MAX_REPLAY_COMMITS`]) and merge-commit refusal for both
+/// rebase planning ([`list_rebase_commits`]) and execution
+/// ([`require_plan_covers_range`]) so the two cannot drift.
+pub(crate) fn read_rebase_range(
+    repo: &std::path::Path,
+    onto: &str,
+    head: &str,
+) -> Result<Vec<RebaseRangeCommit>, CommandError> {
+    let listing = git_text(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            &format!("--max-count={}", MAX_REPLAY_COMMITS + 1),
+            "--format=%H%x00%P%x00%s",
+            &format!("{onto}..{head}"),
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for line in listing.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(3, '\0');
+        let Some(oid) = fields.next() else { continue };
+        let parents = fields.next().unwrap_or("");
+        let summary = fields.next().unwrap_or("");
+        if parents.split_whitespace().nth(1).is_some() {
+            return Err(format!(
+                "Rebase refused: {onto}..HEAD contains the merge commit {oid}, which a replay cannot carry"
+            )
+            .into());
+        }
+        commits.push(RebaseRangeCommit {
+            id: oid.to_string(),
+            summary: summary.to_string(),
+        });
+    }
+    if commits.len() > MAX_REPLAY_COMMITS {
+        return Err(format!(
+            "Rebase refused: {onto}..HEAD holds more than {MAX_REPLAY_COMMITS} commits"
+        )
+        .into());
+    }
+    Ok(commits)
+}
+
+/// Lists the linear commits in `onto_commit..HEAD` in oldest-first order for
+/// interactive rebase planning. Read-only: validates the repository and
+/// revision, rejects merge commits, and enforces [`MAX_REPLAY_COMMITS`].
+pub fn list_rebase_commits(
+    repo_path: &str,
+    onto_commit: &str,
+) -> Result<Vec<RebaseRangeCommit>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid_or_revision(onto_commit)?;
+    let head = git_text(&repo, &["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
+    read_rebase_range(&repo, onto_commit, &head)
+}
+
 /// Refuses a rebase plan that is not a permutation of `onto..head`: every
 /// commit of the range exactly once, nothing else. Steps may be abbreviated
 /// oids or any revision naming a commit; they are resolved before comparing.
-///
-/// The range is read with at most [`MAX_REPLAY_COMMITS`] + 1 entries, the same
-/// ceiling a cherry-pick or revert replay has, and a longer one is refused
-/// rather than truncated. A merge commit in the range is refused too: the replay
-/// is cherry-pick based and cannot carry one, and refusing here leaves the
-/// branch and the working tree untouched.
 fn require_plan_covers_range(
     repo: &std::path::Path,
     onto: &str,
     head: &str,
     steps: &[RebaseStep],
 ) -> Result<(), CommandError> {
-    let listing = git_text(
-        repo,
-        &[
-            "rev-list",
-            "--parents",
-            &format!("--max-count={}", MAX_REPLAY_COMMITS + 1),
-            &format!("{onto}..{head}"),
-        ],
-    )?;
-    let mut range = std::collections::HashSet::new();
-    for line in listing.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(oid) = fields.next() else { continue };
-        if fields.nth(1).is_some() {
-            return Err(format!(
-                "Rebase refused: {onto}..HEAD contains the merge commit {oid}, which a replay cannot carry"
-            )
-            .into());
-        }
-        range.insert(oid.to_string());
-    }
-    if range.len() > MAX_REPLAY_COMMITS {
-        return Err(format!(
-            "Rebase refused: {onto}..HEAD holds more than {MAX_REPLAY_COMMITS} commits"
-        )
-        .into());
-    }
+    let range: std::collections::HashSet<String> = read_rebase_range(repo, onto, head)?
+        .into_iter()
+        .map(|commit| commit.id)
+        .collect();
     if steps.len() != range.len() {
         return Err(format!(
             "Rebase plan covers {} commit(s) but {onto}..HEAD holds {}; refusing a plan that would drop or add commits",
@@ -9660,6 +9701,85 @@ mod tests {
         assert_eq!(head_oid(&dir), tip, "HEAD must not move");
         let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
         assert_eq!(branch.trim(), "feature");
+    }
+
+    #[test]
+    fn list_rebase_commits_returns_linear_ranges_oldest_first() {
+        for count in [0usize, 1, 5, 20] {
+            let (dir, base, expected_oids) = feature_ahead_of_main(count);
+            let listed = list_rebase_commits(dir.path().to_str().unwrap(), "main")
+                .expect("linear range should succeed");
+            assert_eq!(listed.len(), count, "expected {count} commits");
+            let actual_oids: Vec<String> = listed.iter().map(|c| c.id.clone()).collect();
+            assert_eq!(actual_oids, expected_oids, "oldest-first order for {count}");
+            for (i, commit) in listed.iter().enumerate() {
+                assert_eq!(commit.summary, format!("feature {i:02}"));
+            }
+
+            // Shared helper called with explicit OID matches branch-name listing.
+            let head = head_oid(&dir);
+            let direct = read_rebase_range(dir.path(), &base, &head)
+                .expect("read_rebase_range should match");
+            assert_eq!(direct, listed);
+        }
+    }
+
+    #[test]
+    fn list_rebase_commits_refuses_merge_commit_in_range() {
+        let (dir, base, _commits) = feature_ahead_of_main(2);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side", &base]);
+        write_commit(&dir, "side.txt", "s\n", "side work");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "feature"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge side",
+                "side",
+            ],
+        );
+
+        let err = list_rebase_commits(dir.path().to_str().unwrap(), &base)
+            .expect_err("a merge commit in onto..HEAD must be refused");
+        assert!(err.message().contains("merge"), "{}", err.message());
+    }
+
+    #[test]
+    fn list_rebase_commits_refuses_range_exceeding_max_replay_commits() {
+        let (dir, base, _commits) = feature_ahead_of_main(MAX_REPLAY_COMMITS + 1);
+        let err = list_rebase_commits(dir.path().to_str().unwrap(), &base)
+            .expect_err("a range exceeding MAX_REPLAY_COMMITS must be refused");
+        assert!(
+            err.message().contains(&MAX_REPLAY_COMMITS.to_string()),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn list_rebase_commits_rejects_invalid_and_unknown_revisions() {
+        let (dir, _base, _commits) = feature_ahead_of_main(2);
+        let repo = dir.path().to_str().unwrap();
+
+        assert!(
+            list_rebase_commits(repo, "does-not-exist-branch").is_err(),
+            "unknown revision must fail"
+        );
+        assert!(
+            list_rebase_commits(repo, "--all").is_err(),
+            "option-like revision must be rejected by validate_oid_or_revision"
+        );
+        assert!(
+            list_rebase_commits(repo, "main..HEAD").is_err(),
+            "range syntax must be rejected by validate_oid_or_revision"
+        );
     }
 
     #[test]

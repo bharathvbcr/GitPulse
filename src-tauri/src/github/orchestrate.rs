@@ -1,27 +1,35 @@
 //! Local-first pull request orchestration engine shared across MCP, CLI, and Manvi.
 //!
 //! All diff fingerprinting, canonical `git patch-id` clustering, stacked-base
-//! detection, and conflict dry-run simulation execute strictly locally against
-//! fetched Git objects (`refs/waylode/pr/<n>/head` and `refs/remotes/pr/<n>`).
+//! detection, and cumulative conflict dry-run simulation execute strictly locally
+//! against fetched Git objects (`refs/waylode/pr/<n>/head` and `refs/remotes/pr/<n>`)
+//! inside an [`ObjectQuarantine`], writing zero bytes into `.git/objects` or
+//! `.git/refs`.
 //! Remote mutations (`execute_plan`) fail closed unless the caller supplies both
 //! an explicit approval receipt and a verified `plan_hash` matching the current
 //! pinned head SHAs, never pass `--admin`, never force-push PR heads, preserve
 //! locked-in branches, and respect forge rate limits.
 
-use crate::engine::git_cli::{git, git_text, git_text_network, validate_repo};
+use crate::engine::git_cli::{
+    git, git_text, git_text_network, git_with_stdin, validate_repo, without_lazy_fetch,
+};
+use crate::engine::git_writer::is_full_oid;
+use crate::engine::object_quarantine::{
+    refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
+};
 use crate::engine::process::capture_command;
 use crate::github::ast_dedup::{self, AstMatchKind, DiffFingerprint, DEFAULT_TYPE3_THRESHOLD};
 use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRepoRef};
 use crate::ipc_error::CommandError;
-use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
+
+/// Wall-clock budget for a full local dry-run simulation batch.
+const DRY_RUN_BUDGET: Duration = Duration::from_secs(60);
 
 /// Canonical ref namespace for locally fetched PR heads.
 pub const PR_REF_PREFIX: &str = "refs/waylode/pr/";
@@ -70,6 +78,7 @@ pub enum PrPlanActionKind {
     CloseDuplicate,
     SkipConflict,
     SkipEmpty,
+    SkipUnknown,
 }
 
 /// Typed refusal codes returned when an execution cannot proceed safely.
@@ -770,6 +779,15 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
 
 /// Builds a deterministic, hash-pinned dry-run merge and duplicate-closure plan locally.
 pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
+    plan_dry_run_within(req, DRY_RUN_BUDGET)
+}
+
+/// [`plan_dry_run`] with an explicit wall-clock budget so tests can exercise
+/// deadline expiry deterministically without waiting.
+fn plan_dry_run_within(
+    req: &PrPlanRequest,
+    budget: Duration,
+) -> Result<PrDryRunPlan, CommandError> {
     let clustered = cluster_prs(&PrClusterRequest {
         repo_path: req.repo_path.clone(),
         base_ref: req.base_ref.clone(),
@@ -777,6 +795,20 @@ pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
     })?;
     let repo = PathBuf::from(&clustered.repo_path);
     let base_sha = rev_parse(&repo, &clustered.base_ref)?;
+
+    // Refuse partial clones before creating a quarantine or running merge-tree,
+    // because merge-tree reads blobs and git would otherwise fetch missing
+    // objects from the remote.
+    refuse_partial_clone(&repo)?;
+
+    // Single quarantined object directory for the entire dry-run batch: every
+    // tree, blob, and synthetic merge commit lands here and is deleted on drop,
+    // leaving `.git/objects` untouched. Fatal setup errors propagate as `Err`.
+    let quarantine =
+        ObjectQuarantine::new(&repo).map_err(|e| CommandError::plain(e.to_string()))?;
+    let deadline = Instant::now()
+        .checked_add(budget)
+        .unwrap_or_else(Instant::now);
 
     // Map PR number -> (PrRefEntry, patch_id, is_empty_diff, duplicate_of)
     let mut pr_map: BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)> = BTreeMap::new();
@@ -807,17 +839,17 @@ pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
     let mut duplicate_closures = 0usize;
     let mut skipped = 0usize;
 
+    // Cumulative speculative commit tip inside `quarantine`. Starts at `base_sha`
+    // and advances via quarantined `git commit-tree` after every clean merge so
+    // inter-PR conflicts and stacked PRs are evaluated accurately.
+    let mut cumulative_tip = base_sha.clone();
+    let mut speculative_tips: HashMap<u64, String> = HashMap::new();
+    let mut pr_outcomes: HashMap<u64, PrPlanActionKind> = HashMap::new();
+
     for (idx, pr_num) in ordered_nums.into_iter().enumerate() {
         let (entry, patch_id, is_empty_diff, dup_of) = &pr_map[&pr_num];
-        let (has_conflicts, conflict_files) = if *is_empty_diff || dup_of.is_some() {
-            (false, Vec::new())
-        } else {
-            let sim_base = entry
-                .stacked_on
-                .and_then(|p| pr_map.get(&p).map(|(e, _, _, _)| e.head_sha.as_str()))
-                .unwrap_or(base_sha.as_str());
-            simulate_merge_conflicts(&repo, sim_base, &entry.head_sha)
-        };
+        let mut has_conflicts = false;
+        let mut conflict_files = Vec::new();
 
         let (action, reason) = if *is_empty_diff {
             skipped += 1;
@@ -831,26 +863,86 @@ pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
                 PrPlanActionKind::CloseDuplicate,
                 format!("duplicate of #{canonical} (patch-id {patch_id})"),
             )
-        } else if has_conflicts {
+        } else if let Some(blocked) =
+            stacked_parent_block_reason(entry.stacked_on, &pr_map, &pr_outcomes, &speculative_tips)
+        {
             skipped += 1;
-            (
-                PrPlanActionKind::SkipConflict,
-                format!(
-                    "local merge-tree conflict in {} file(s)",
-                    conflict_files.len()
+            match blocked {
+                StackedParentBlock::Conflicted(parent_num) => {
+                    has_conflicts = true;
+                    (
+                        PrPlanActionKind::SkipConflict,
+                        format!("blocked: stacked parent PR #{parent_num} has merge conflicts"),
+                    )
+                }
+                StackedParentBlock::Unknown(parent_num) => (
+                    PrPlanActionKind::SkipUnknown,
+                    format!("blocked: stacked parent PR #{parent_num} could not be verified"),
                 ),
-            )
+            }
         } else {
-            ready_to_merge += 1;
-            (
-                PrPlanActionKind::Merge,
-                if let Some(parent) = entry.stacked_on {
-                    format!("ready (stacked on #{parent})")
-                } else {
-                    "ready for landing".to_string()
-                },
-            )
+            let sim_base = cumulative_tip.as_str();
+            let outcome = without_lazy_fetch(|| {
+                quarantine.merge_tree(&repo, sim_base, &entry.head_sha, deadline)
+            });
+            match outcome {
+                Ok(MergeOutcome::Clean { tree }) => {
+                    match without_lazy_fetch(|| {
+                        create_speculative_commit(
+                            &quarantine,
+                            &repo,
+                            &tree,
+                            sim_base,
+                            &entry.head_sha,
+                            entry.number,
+                            deadline,
+                        )
+                    }) {
+                        Ok(synthetic_oid) => {
+                            speculative_tips.insert(entry.number, synthetic_oid.clone());
+                            cumulative_tip = synthetic_oid;
+                            ready_to_merge += 1;
+                            (
+                                PrPlanActionKind::Merge,
+                                if let Some(parent) = entry.stacked_on {
+                                    format!("ready (stacked on #{parent})")
+                                } else {
+                                    "ready for landing".to_string()
+                                },
+                            )
+                        }
+                        Err(err) => {
+                            skipped += 1;
+                            (
+                                PrPlanActionKind::SkipUnknown,
+                                format!("speculative merge commit failed: {err}"),
+                            )
+                        }
+                    }
+                }
+                Ok(MergeOutcome::Conflicted { paths, .. }) => {
+                    has_conflicts = true;
+                    conflict_files = paths;
+                    skipped += 1;
+                    (
+                        PrPlanActionKind::SkipConflict,
+                        format!(
+                            "local merge-tree conflict in {} file(s)",
+                            conflict_files.len()
+                        ),
+                    )
+                }
+                Err(err) => {
+                    skipped += 1;
+                    (
+                        PrPlanActionKind::SkipUnknown,
+                        format!("merge simulation unavailable: {err}"),
+                    )
+                }
+            }
         };
+
+        pr_outcomes.insert(entry.number, action);
 
         // Never delete a locked-in branch.
         let delete_branch =
@@ -889,6 +981,47 @@ pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
         skipped,
         actions,
     })
+}
+
+enum StackedParentBlock {
+    Conflicted(u64),
+    Unknown(u64),
+}
+
+fn stacked_parent_block_reason(
+    stacked_on: Option<u64>,
+    pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
+    pr_outcomes: &HashMap<u64, PrPlanActionKind>,
+    speculative_tips: &HashMap<u64, String>,
+) -> Option<StackedParentBlock> {
+    let parent_num = stacked_on?;
+    if !pr_map.contains_key(&parent_num) {
+        return None;
+    }
+    if speculative_tips.contains_key(&parent_num) {
+        return None;
+    }
+    match pr_outcomes.get(&parent_num).copied() {
+        Some(PrPlanActionKind::Merge | PrPlanActionKind::SkipEmpty) => None,
+        Some(PrPlanActionKind::CloseDuplicate) => {
+            let canonical = pr_map.get(&parent_num).and_then(|(_, _, _, dup)| *dup)?;
+            if speculative_tips.contains_key(&canonical) {
+                None
+            } else {
+                match pr_outcomes.get(&canonical).copied() {
+                    Some(PrPlanActionKind::SkipConflict) => {
+                        Some(StackedParentBlock::Conflicted(parent_num))
+                    }
+                    Some(PrPlanActionKind::SkipUnknown) => {
+                        Some(StackedParentBlock::Unknown(parent_num))
+                    }
+                    _ => None,
+                }
+            }
+        }
+        Some(PrPlanActionKind::SkipConflict) => Some(StackedParentBlock::Conflicted(parent_num)),
+        Some(PrPlanActionKind::SkipUnknown) | None => Some(StackedParentBlock::Unknown(parent_num)),
+    }
 }
 
 /// Executes an approved PR plan using the default `gh` CLI executor.
@@ -1046,7 +1179,9 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
 
     for action in &plan.actions {
         match action.action {
-            PrPlanActionKind::SkipConflict | PrPlanActionKind::SkipEmpty => {
+            PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipEmpty
+            | PrPlanActionKind::SkipUnknown => {
                 skipped_count += 1;
                 executed.push(PrExecutedAction {
                     pr_number: action.pr_number,
@@ -1160,7 +1295,9 @@ fn refused_result(
 }
 
 /// Discovers local PR refs under `refs/waylode/pr/<n>/head` and `refs/remotes/pr/<n>`.
-fn discover_local_pr_refs(repo: &Path) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
+pub(crate) fn discover_local_pr_refs(
+    repo: &Path,
+) -> Result<BTreeMap<u64, (String, String)>, CommandError> {
     let raw = git_text(
         repo,
         &[
@@ -1344,32 +1481,8 @@ pub fn compute_canonical_patch_id(
         return Ok(("empty".to_string(), true));
     }
 
-    let mut child = Command::new("git")
-        .args(["patch-id", "--stable"])
-        .current_dir(repo)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn_locked()
-        .map_err(|e| CommandError::plain(format!("failed to spawn git patch-id: {e}")))?;
-
-    if let Some(mut stdin) = child.stdin.take() {
-        stdin.write_all(&diff_bytes).map_err(|e| {
-            CommandError::plain(format!("failed to write diff to git patch-id: {e}"))
-        })?;
-    }
-
-    let output = child
-        .wait_with_output()
-        .map_err(|e| CommandError::plain(format!("failed waiting for git patch-id: {e}")))?;
-    if !output.status.success() {
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        return Err(CommandError::plain(format!(
-            "git patch-id --stable failed: {}",
-            stderr.trim()
-        )));
-    }
-    let stdout = String::from_utf8_lossy(&output.stdout);
+    let output = git_with_stdin(repo, &["patch-id", "--stable"], &diff_bytes)?;
+    let stdout = String::from_utf8_lossy(&output);
     let patch_id = stdout
         .split_whitespace()
         .next()
@@ -1383,32 +1496,55 @@ pub fn compute_canonical_patch_id(
     }
 }
 
-/// Runs strictly local `git merge-tree --write-tree --no-messages <base> <head>`
-/// to detect merge conflicts without touching the working tree or index.
-fn simulate_merge_conflicts(repo: &Path, base: &str, head: &str) -> (bool, Vec<String>) {
-    let output = Command::new("git")
-        .args(["merge-tree", "--write-tree", "--no-messages", base, head])
-        .current_dir(repo)
-        .output_locked();
-
-    let Ok(out) = output else {
-        return (false, Vec::new());
-    };
-    if out.status.success() {
-        return (false, Vec::new());
+/// Creates a synthetic merge commit inside `quarantine` from the merged `tree`
+/// with `parent_tip` and `pr_head` as parents so subsequent PRs in the batch
+/// can be simulated cumulatively without writing to `.git/objects`.
+fn create_speculative_commit(
+    quarantine: &ObjectQuarantine,
+    repo: &Path,
+    tree: &str,
+    parent_tip: &str,
+    pr_head: &str,
+    pr_number: u64,
+    deadline: Instant,
+) -> Result<String, QuarantineError> {
+    let message = format!("waylode speculative dry-run merge PR #{pr_number}");
+    let run = quarantine.run(
+        repo,
+        &[
+            "-c",
+            "user.name=Waylode Dry-Run",
+            "-c",
+            "user.email=dry-run@waylode.local",
+            "commit-tree",
+            tree,
+            "-p",
+            parent_tip,
+            "-p",
+            pr_head,
+            "-m",
+            &message,
+        ],
+        deadline,
+    )?;
+    if !run.success {
+        let stderr = String::from_utf8_lossy(&run.stderr);
+        return Err(QuarantineError::Git(
+            format!(
+                "git commit-tree exited {}: {}",
+                run.status_code,
+                stderr.trim()
+            )
+            .into(),
+        ));
     }
-    // Exit status 1 indicates conflicts; parse conflicted file paths from stdout.
-    let stdout = String::from_utf8_lossy(&out.stdout);
-    let mut files = BTreeSet::new();
-    for line in stdout.lines().skip(1) {
-        if let Some((_, path)) = line.split_once('\t') {
-            let trimmed = path.trim();
-            if !trimmed.is_empty() {
-                files.insert(trimmed.to_string());
-            }
-        }
+    let oid = String::from_utf8_lossy(&run.stdout).trim().to_string();
+    if !is_full_oid(&oid) {
+        return Err(QuarantineError::Git(
+            format!("git commit-tree returned invalid commit OID {oid:?}").into(),
+        ));
     }
-    (true, files.into_iter().collect())
+    Ok(oid)
 }
 
 fn topological_pr_order(
@@ -1447,7 +1583,9 @@ fn topological_pr_order(
     out
 }
 
-fn compute_plan_hash(
+/// Computes the deterministic SHA-256 hash pinning a dry-run plan's base,
+/// merge method, and ordered per-PR actions (including `SkipUnknown`).
+pub fn compute_plan_hash(
     base_ref: &str,
     base_sha: &str,
     merge_method: PrMergeMethod,
@@ -1491,8 +1629,32 @@ fn compute_plan_hash(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use std::fs;
+    use std::process::Command;
     use tempfile::TempDir;
+
+    /// Snapshot of every file under `<repo>/.git/objects` so tests can prove
+    /// dry-run simulations add zero loose objects to the live ODB.
+    fn snapshot_object_store(repo: &Path) -> Vec<(String, u64)> {
+        fn walk(dir: &Path, root: &Path, out: &mut Vec<(String, u64)>) {
+            for entry in fs::read_dir(dir).expect("read_dir") {
+                let path = entry.expect("entry").path();
+                if path.is_dir() {
+                    walk(&path, root, out);
+                } else {
+                    let meta = fs::metadata(&path).expect("metadata");
+                    let rel = path.strip_prefix(root).unwrap().display().to_string();
+                    out.push((rel, meta.len()));
+                }
+            }
+        }
+        let objects = repo.join(".git").join("objects");
+        let mut out = Vec::new();
+        walk(&objects, &objects, &mut out);
+        out.sort();
+        out
+    }
 
     fn run_git(repo: &Path, args: &[&str]) -> String {
         let out = Command::new("git")
@@ -2084,5 +2246,199 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
         // Different non-AST config.json MUST prevent Type-1 duplicate merging.
         assert_eq!(res.duplicate_count, 0);
         assert_eq!(res.clusters.len(), 2);
+    }
+
+    #[test]
+    fn cumulative_dry_run_detects_inter_pr_conflict_and_writes_zero_odb_objects() {
+        let dir = init_repo();
+        let _sha1 = create_pr_ref(
+            dir.path(),
+            "main",
+            1,
+            "shared.txt",
+            "change from PR 1\n",
+            "PR 1: edit shared.txt",
+        );
+        let _sha2 = create_pr_ref(
+            dir.path(),
+            "main",
+            2,
+            "shared.txt",
+            "conflicting change from PR 2\n",
+            "PR 2: edit shared.txt",
+        );
+
+        let before = snapshot_object_store(dir.path());
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("plan_dry_run");
+        let after = snapshot_object_store(dir.path());
+
+        assert_eq!(
+            before, after,
+            "dry-run simulation must add zero loose objects to .git/objects"
+        );
+        assert!(plan.ok);
+        assert_eq!(plan.ready_to_merge, 1);
+        assert_eq!(plan.skipped, 1);
+
+        let pr1 = plan.actions.iter().find(|a| a.pr_number == 1).unwrap();
+        assert_eq!(pr1.action, PrPlanActionKind::Merge);
+        assert!(!pr1.has_conflicts);
+
+        let pr2 = plan.actions.iter().find(|a| a.pr_number == 2).unwrap();
+        assert_eq!(pr2.action, PrPlanActionKind::SkipConflict);
+        assert!(pr2.has_conflicts);
+        assert!(
+            pr2.conflict_files.iter().any(|p| p == "shared.txt"),
+            "expected shared.txt in conflict_files, got {:?}",
+            pr2.conflict_files
+        );
+    }
+
+    #[test]
+    fn timeout_marks_affected_pr_skip_unknown_and_pins_hash() {
+        let dir = init_repo();
+        let _sha1 = create_pr_ref(
+            dir.path(),
+            "main",
+            1,
+            "a.txt",
+            "feature a\n",
+            "PR 1: feature a",
+        );
+
+        let unknown_plan = plan_dry_run_within(
+            &PrPlanRequest {
+                repo_path: dir.path().to_string_lossy().to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                delete_branch: false,
+                locked_branches: vec![],
+            },
+            Duration::ZERO,
+        )
+        .expect("plan_dry_run_within");
+
+        assert!(unknown_plan.ok);
+        assert_eq!(unknown_plan.ready_to_merge, 0);
+        assert_eq!(unknown_plan.skipped, 1);
+        assert_eq!(
+            unknown_plan.actions[0].action,
+            PrPlanActionKind::SkipUnknown
+        );
+
+        let clean_plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("clean plan_dry_run");
+        assert_eq!(clean_plan.actions[0].action, PrPlanActionKind::Merge);
+        assert_ne!(unknown_plan.plan_hash, clean_plan.plan_hash);
+    }
+
+    #[test]
+    fn stacked_pr_merges_on_clean_parent_and_blocks_on_conflicted_parent() {
+        let dir = init_repo();
+        let old_main = run_git(dir.path(), &["rev-parse", "main"]);
+
+        fs::write(dir.path().join("README.md"), "updated main\n").unwrap();
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-m", "advance main"]);
+
+        let sha10 = create_pr_ref(
+            dir.path(),
+            &old_main,
+            10,
+            "README.md",
+            "conflicting parent\n",
+            "PR 10 conflicting parent",
+        );
+        let _sha11 = create_pr_ref(
+            dir.path(),
+            &sha10,
+            11,
+            "child_only.txt",
+            "child change\n",
+            "PR 11 stacked on conflicting 10",
+        );
+
+        let sha20 = create_pr_ref(
+            dir.path(),
+            "main",
+            20,
+            "stack.txt",
+            "line 1\n",
+            "PR 20 clean parent",
+        );
+        let _sha21 = create_pr_ref(
+            dir.path(),
+            &sha20,
+            21,
+            "stack.txt",
+            "line 1\nline 2\n",
+            "PR 21 stacked on clean 20",
+        );
+
+        let before = snapshot_object_store(dir.path());
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("plan_dry_run");
+        let after = snapshot_object_store(dir.path());
+
+        assert_eq!(before, after, "dry-run must not mutate .git/objects");
+        assert!(plan.ok);
+
+        let pr10 = plan.actions.iter().find(|a| a.pr_number == 10).unwrap();
+        let pr11 = plan.actions.iter().find(|a| a.pr_number == 11).unwrap();
+        let pr20 = plan.actions.iter().find(|a| a.pr_number == 20).unwrap();
+        let pr21 = plan.actions.iter().find(|a| a.pr_number == 21).unwrap();
+
+        assert_eq!(pr10.action, PrPlanActionKind::SkipConflict);
+        assert_eq!(pr11.stacked_on, Some(10));
+        assert_eq!(pr11.action, PrPlanActionKind::SkipConflict);
+        assert!(pr11.has_conflicts);
+
+        assert_eq!(pr20.action, PrPlanActionKind::Merge);
+        assert_eq!(pr21.stacked_on, Some(20));
+        assert_eq!(pr21.action, PrPlanActionKind::Merge);
+    }
+
+    #[test]
+    fn dry_run_refuses_partial_clone_up_front() {
+        let dir = init_repo();
+        let _sha1 = create_pr_ref(dir.path(), "main", 1, "a.txt", "a\n", "PR 1");
+        run_git(
+            dir.path(),
+            &["config", "remote.origin.url", "file:///nowhere"],
+        );
+        run_git(dir.path(), &["config", "remote.origin.promisor", "true"]);
+
+        let err = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect_err("partial clone must be refused");
+        assert!(
+            err.message().contains("partial clone"),
+            "expected partial clone error, got: {}",
+            err.message()
+        );
     }
 }
