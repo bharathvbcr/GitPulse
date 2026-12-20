@@ -817,19 +817,65 @@ impl Resolver {
         name: &str,
         qualifier: Option<&str>,
     ) -> Result<(String, Resolution), usize> {
-        let Some(hits) = self.symbol_index.get(name) else {
-            return Err(0);
-        };
-        if qualifier.is_none() {
-            let mut same_file = hits.iter().filter(|(path, ..)| path == &ext.file_path);
-            if let (Some((target_f, ..)), None) = (same_file.next(), same_file.next()) {
-                return Ok((
-                    target_f.clone(),
-                    Resolution::SameFile {
-                        target_symbol: name.to_string(),
-                        target_file: target_f.clone(),
-                    },
-                ));
+        let hits = self.symbol_index.get(name).map(Vec::as_slice);
+        if let Some(q) = qualifier {
+            if let Some((target_f, _)) = self
+                .import_bindings
+                .get(&ext.file_path)
+                .and_then(|bindings| bindings.get(q))
+            {
+                if let Some((resolved_file, resolved_sym)) = self.lookup_module_member_from(
+                    family,
+                    &ext.file_path,
+                    super::rust_site_scope::Site::of(0),
+                    target_f,
+                    name,
+                ) {
+                    if family != LangFamily::CStyle
+                        || self.candidate_is_visible_from(
+                            family,
+                            &ext.file_path,
+                            &resolved_file,
+                            &resolved_sym,
+                        )
+                    {
+                        return Ok((
+                            resolved_file.clone(),
+                            Resolution::ImportScoped {
+                                target_symbol: resolved_sym,
+                                target_file: resolved_file,
+                                imported_from: q.to_string(),
+                            },
+                        ));
+                    }
+                }
+            }
+            if family == LangFamily::Python && q.contains('.') {
+                if let Some((resolved_file, resolved_sym)) =
+                    self.python_module_path_member(ext, None, None, q, name)
+                {
+                    return Ok((
+                        resolved_file.clone(),
+                        Resolution::ImportScoped {
+                            target_symbol: resolved_sym,
+                            target_file: resolved_file,
+                            imported_from: q.to_string(),
+                        },
+                    ));
+                }
+            }
+        } else {
+            if let Some(hits) = hits {
+                let mut same_file = hits.iter().filter(|(path, ..)| path == &ext.file_path);
+                if let (Some((target_f, ..)), None) = (same_file.next(), same_file.next()) {
+                    return Ok((
+                        target_f.clone(),
+                        Resolution::SameFile {
+                            target_symbol: name.to_string(),
+                            target_file: target_f.clone(),
+                        },
+                    ));
+                }
             }
             if let Some((target_f, target_symbol)) = self
                 .import_bindings
@@ -855,7 +901,59 @@ impl Resolver {
                     ));
                 }
             }
+            // A Python route whose handler was written through an imported
+            // module (e.g. Django `from . import views; path("x/", views.x)`)
+            // can arrive without a qualifier when synthetic or when the
+            // qualifier could not be read from references. Check unambiguous
+            // members of modules imported by this file before falling through
+            // to the global rung (which abstains cross-file for Python).
+            if family == LangFamily::Python {
+                if let Some(bindings) = self.import_bindings.get(&ext.file_path) {
+                    let mut found: Option<(String, String, String)> = None;
+                    let mut ambiguous = false;
+                    for (local, (target_f, _)) in bindings {
+                        if target_f == &ext.file_path {
+                            continue;
+                        }
+                        if let Some((resolved_file, resolved_sym)) = self.lookup_module_member_from(
+                            family,
+                            &ext.file_path,
+                            super::rust_site_scope::Site::of(0),
+                            target_f,
+                            name,
+                        ) {
+                            match &found {
+                                None => {
+                                    found = Some((resolved_file, resolved_sym, local.clone()));
+                                }
+                                Some((prev_file, prev_sym, _))
+                                    if prev_file == &resolved_file && prev_sym == &resolved_sym => {
+                                }
+                                Some(_) => {
+                                    ambiguous = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if !ambiguous {
+                        if let Some((resolved_file, resolved_sym, imported_from)) = found {
+                            return Ok((
+                                resolved_file.clone(),
+                                Resolution::ImportScoped {
+                                    target_symbol: resolved_sym,
+                                    target_file: resolved_file,
+                                    imported_from,
+                                },
+                            ));
+                        }
+                    }
+                }
+            }
         }
+        let Some(hits) = hits else {
+            return Err(0);
+        };
         let family_hits: Vec<_> = hits
             .iter()
             .filter(|(path, _, candidate_family, identity)| {
@@ -864,6 +962,14 @@ impl Resolver {
                         || Self::go_symbol_visible_from(&ext.file_path, path, name))
                     && (*candidate_family != LangFamily::CStyle
                         || self.candidate_is_visible_from(family, &ext.file_path, path, identity))
+                    && !self.unique_global_is_out_of_scope(
+                        ext,
+                        family,
+                        None,
+                        path,
+                        identity,
+                        qualifier.is_none(),
+                    )
                     && qualifier.is_none_or(|qualifier| {
                         let dir = Self::parent_dir(path);
                         let stem = path

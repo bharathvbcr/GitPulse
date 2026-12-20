@@ -179,6 +179,35 @@ impl LangFamily {
             LangFamily::Generic => "generic",
         }
     }
+
+    /// Every [`LangFamily`] variant in deterministic order.
+    pub const ALL: &'static [LangFamily] = &[
+        LangFamily::Python,
+        LangFamily::JsTs,
+        LangFamily::Go,
+        LangFamily::Rust,
+        LangFamily::CStyle,
+        LangFamily::Java,
+        LangFamily::CSharp,
+        LangFamily::Swift,
+        LangFamily::Kotlin,
+        LangFamily::Ruby,
+        LangFamily::Php,
+        LangFamily::Scala,
+        LangFamily::Lua,
+        LangFamily::R,
+        LangFamily::Dart,
+        LangFamily::Erlang,
+        LangFamily::Nix,
+        LangFamily::Pascal,
+        LangFamily::Shell,
+        LangFamily::Solidity,
+        LangFamily::Sql,
+        LangFamily::Hcl,
+        LangFamily::Protobuf,
+        LangFamily::Powershell,
+        LangFamily::Generic,
+    ];
 }
 
 /// The evidence tier of a [`Resolution`], without its payload.
@@ -1055,7 +1084,7 @@ impl SiteBytes {
 /// gave before globs were expanded at all — but absent from a *complete* walk
 /// and absent from a *truncated* one are different statements, and the caller
 /// must be able to tell them apart. Read with `Resolver::reexport_glob_cutoff`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReexportGlobCutoff {
     /// The most hops the expansion may hold.
     pub limit: usize,

@@ -939,7 +939,9 @@ impl Store {
                     })
                 })
                 .collect();
-            extractions.extend(decoded?);
+            let decoded = decoded?;
+            super::record_extraction_json_decodes(decoded.len());
+            extractions.extend(decoded);
         }
         Ok(Some(extractions))
     }
@@ -988,9 +990,124 @@ impl Store {
             let extraction: Extraction = serde_json::from_str(json.as_ref()).map_err(|error| {
                 refusal(format!("stored extraction for {path} is invalid: {error}"))
             })?;
+            super::record_extraction_json_decodes(1);
             visit(extraction);
         }
         Ok(true)
+    }
+
+    /// Count matching indexed files for the latest generation and stream
+    /// `(file_path, language, engine_json, symbols)` in `ORDER BY p.path` from
+    /// `file_rows`, `paths`, `file_payloads`, and `payload_nodes` without
+    /// decoding `file_payloads.extraction_json`.
+    ///
+    /// When `file_path` is `Some(path)`, filters in SQL with `WHERE p.path = ?1`.
+    /// `engine_json` is only fetched when `language = 'c'`. Streaming stops
+    /// immediately when `visit` returns `ControlFlow::Break(())`.
+    /// Returns the total count of matching indexed files in the latest
+    /// generation (0 if no generation exists).
+    pub fn stream_latest_snapshot_files<F>(
+        &self,
+        file_path: Option<&str>,
+        mut visit: F,
+    ) -> Result<u32>
+    where
+        F: FnMut(super::StoredSnapshotFile) -> std::ops::ControlFlow<()>,
+    {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen_id)) = Self::latest_snapshot(&conn)? else {
+            return Ok(0);
+        };
+
+        let total_i64: i64 = match file_path {
+            Some(path) => snapshot.query_row(
+                "SELECT COUNT(*)
+                   FROM paths p
+                   JOIN file_rows r ON r.file_id = p.id
+                  WHERE p.path = ?1
+                    AND r.valid_from <= ?2
+                    AND (r.valid_to IS NULL OR ?2 < r.valid_to)",
+                params![path, gen_id],
+                |row| row.get(0),
+            )?,
+            None => snapshot.query_row(
+                "SELECT COUNT(*)
+                   FROM file_rows r
+                  WHERE r.valid_from <= ?1
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+                params![gen_id],
+                |row| row.get(0),
+            )?,
+        };
+        let total = u32::try_from(total_i64.max(0)).unwrap_or(u32::MAX);
+        if total == 0 {
+            return Ok(0);
+        }
+
+        let mut files_stmt = match file_path {
+            Some(_) => snapshot.prepare(
+                "SELECT p.path, r.payload_id
+                   FROM paths p
+                   JOIN file_rows r ON r.file_id = p.id
+                  WHERE p.path = ?1
+                    AND r.valid_from <= ?2
+                    AND (r.valid_to IS NULL OR ?2 < r.valid_to)
+                  ORDER BY p.path ASC",
+            )?,
+            None => snapshot.prepare(
+                "SELECT p.path, r.payload_id
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE r.valid_from <= ?1
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                  ORDER BY p.path ASC",
+            )?,
+        };
+        let mut payload_meta_stmt = snapshot.prepare(
+            "SELECT language, CASE WHEN language = 'c' THEN engine_json ELSE NULL END
+               FROM file_payloads
+              WHERE payload_id = ?1",
+        )?;
+        let mut nodes_stmt = snapshot.prepare(
+            "SELECT name, qualified_name, kind, is_exported
+               FROM payload_nodes
+              WHERE payload_id = ?1
+                AND kind != 'File'
+              ORDER BY ord_in_file ASC",
+        )?;
+
+        let mut file_rows = match file_path {
+            Some(path) => files_stmt.query(params![path, gen_id])?,
+            None => files_stmt.query(params![gen_id])?,
+        };
+        while let Some(row) = file_rows.next()? {
+            let path: String = row.get(0)?;
+            let payload_id: i64 = row.get(1)?;
+            let (language, engine_json): (String, Option<String>) =
+                payload_meta_stmt.query_row(params![payload_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
+            let mut node_rows = nodes_stmt.query(params![payload_id])?;
+            let mut symbols = Vec::new();
+            while let Some(nrow) = node_rows.next()? {
+                symbols.push(super::StoredSnapshotSymbol {
+                    name: nrow.get(0)?,
+                    qualified_name: nrow.get(1)?,
+                    kind: nrow.get(2)?,
+                    is_exported: nrow.get::<_, i64>(3)? != 0,
+                });
+            }
+            if visit(super::StoredSnapshotFile {
+                file_path: path,
+                language,
+                engine_json,
+                symbols,
+            })
+            .is_break()
+            {
+                break;
+            }
+        }
+
+        Ok(total)
     }
 
     /// Find symbol definitions in the latest generation whose `name` or
@@ -1986,6 +2103,7 @@ impl Store {
             let mut rows = stmt.query(params![generation])?;
             let mut buckets = std::collections::HashMap::new();
             while let Some(row) = rows.next()? {
+                super::record_scoped_attribution_row_scan();
                 let kind_str: String = row.get(0)?;
                 let Some(scope_kind) =
                     crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
@@ -2028,8 +2146,12 @@ impl Store {
     }
 
     /// Batch-probe specific `(scope_kind, scope_id, callee_name)` buckets at
-    /// `generation`. Returns `Ok(None)` when `generation` is absent, the v43
-    /// table does not exist, or `generation` has no v43 bucket rows at all.
+    /// `generation` directly on the `WITHOUT ROWID` primary key.
+    ///
+    /// Returns `Ok(None)` when `generation` is absent, the v43 table does not
+    /// exist, `generation` has no v43 bucket rows at all, or any probed row
+    /// contains malformed `sites_json` — in all such cases callers fall back
+    /// deterministically to [`Self::unattributed_sites_naming`].
     pub fn scoped_attribution_buckets(
         &self,
         generation: u32,
@@ -2042,14 +2164,69 @@ impl Store {
             >,
         >,
     > {
-        let Some(index) = self.scoped_attribution_index(generation)? else {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
+        if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+            return Ok(None);
+        }
+        let has_rows: bool = snapshot.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM generation_scoped_attribution_buckets
+                  WHERE generation_id = ?1
+             )",
+            params![generation],
+            |row| row.get(0),
+        )?;
+        if !has_rows {
+            return Ok(None);
+        }
+        if keys.is_empty() {
+            return Ok(Some(std::collections::BTreeMap::new()));
+        }
+
+        let mut stmt = snapshot.prepare(
+            "SELECT sites_json, overflow_count
+               FROM generation_scoped_attribution_buckets
+              WHERE generation_id = ?1
+                AND scope_kind = ?2
+                AND scope_id = ?3
+                AND callee_name = ?4",
+        )?;
         let mut out = std::collections::BTreeMap::new();
+        let mut seen = std::collections::HashSet::with_capacity(keys.len());
         for key in keys {
-            if let Some(bucket) = index.get(key.scope_kind, &key.scope_id, &key.callee_name) {
-                out.insert(key.clone(), bucket.clone());
+            if !seen.insert(key) {
+                continue;
             }
+            let Some((sites_json, overflow_count)) = stmt
+                .query_row(
+                    params![
+                        generation,
+                        key.scope_kind.as_str(),
+                        key.scope_id.as_str(),
+                        key.callee_name.as_str()
+                    ],
+                    |row| Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?)),
+                )
+                .optional()?
+            else {
+                continue;
+            };
+            super::record_scoped_attribution_row_scan();
+            let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
+                match serde_json::from_str(&sites_json) {
+                    Ok(parsed) => parsed,
+                    Err(_) => return Ok(None),
+                };
+            out.insert(
+                key.clone(),
+                crate::scoped_attribution::ScopedAttributionBucket {
+                    sites,
+                    overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
+                },
+            );
         }
         Ok(Some(out))
     }

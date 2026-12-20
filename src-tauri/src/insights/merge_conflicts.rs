@@ -15,13 +15,57 @@
 
 use crate::engine::git_cli::git_captured_with_stdin_timeout;
 use crate::engine::git_reader::default_base;
-use crate::engine::object_quarantine::{refuse_partial_clone, MergeCandidate, ObjectQuarantine};
+use crate::engine::object_quarantine::{
+    refuse_partial_clone, MergeCandidate, MergeTreeStream, ObjectQuarantine,
+};
 use crate::engine::validate_repo_git_safe;
 use crate::engine::worktree::{self, WorktreeInfo};
+use crate::lru_map::LruMap;
 use serde::Serialize;
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
+use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+/// Maximum number of `(oid_a, oid_b)` pairwise merge verdicts held in memory.
+const MERGE_VERDICT_CACHE_CAP: usize = 4096;
+
+/// Bounded, thread-safe LRU cache keyed by canonical `(min(oid_a, oid_b), max(oid_a, oid_b))`.
+/// Stores only deterministic `Clean` and `Conflict` outcomes; `Unknown` is never cached.
+static MERGE_VERDICT_CACHE: OnceLock<Mutex<LruMap<(String, String), MergeCandidate>>> =
+    OnceLock::new();
+
+#[cfg(test)]
+static MERGE_TREE_EXECUTIONS: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+fn merge_verdict_cache() -> &'static Mutex<LruMap<(String, String), MergeCandidate>> {
+    MERGE_VERDICT_CACHE.get_or_init(|| Mutex::new(LruMap::new(MERGE_VERDICT_CACHE_CAP)))
+}
+
+fn canonical_pair_key(oid_a: &str, oid_b: &str) -> (String, String) {
+    if oid_a <= oid_b {
+        (oid_a.to_string(), oid_b.to_string())
+    } else {
+        (oid_b.to_string(), oid_a.to_string())
+    }
+}
+
+fn cached_verdict(key: &(String, String)) -> Option<MergeCandidate> {
+    let mut guard = merge_verdict_cache().lock().ok()?;
+    guard.get(key).cloned()
+}
+
+fn store_cached_verdict(key: (String, String), verdict: &MergeCandidate) {
+    if matches!(
+        verdict,
+        MergeCandidate::Clean { .. } | MergeCandidate::Conflict { .. }
+    ) {
+        if let Ok(mut guard) = merge_verdict_cache().lock() {
+            guard.insert(key, verdict.clone());
+        }
+    }
+}
 
 /// Most candidate pairs one call merges by default (configurable via
 /// `fleet_limits.max_merge_pairs`). After the changed-file inverted-index
@@ -135,12 +179,41 @@ pub(crate) fn merge_conflicts_within(
         Ok(repo) => repo,
         Err(error) => return MergeConflicts::failed(error.into_message()),
     };
-    let listing = match worktree::list_worktrees_lite(repo_path) {
+    let mut listing = match worktree::list_worktrees_lite(repo_path) {
         Ok(listing) => listing,
         Err(error) => return MergeConflicts::failed(error.into_message()),
     };
+    listing.extend(discover_pr_ref_lanes(&repo));
     let refs: Vec<&WorktreeInfo> = listing.iter().collect();
     merge_conflicts_from_lanes(&repo, &refs, None, max_pairs, budget)
+}
+
+/// Discovers locally fetched PR refs (`refs/waylode/pr/*/head` and
+/// `refs/remotes/pr/*`) as optional read-only lanes for conflict radar scans.
+fn discover_pr_ref_lanes(repo: &Path) -> Vec<WorktreeInfo> {
+    let Ok(pr_refs) = crate::github::orchestrate::discover_local_pr_refs(repo) else {
+        return Vec::new();
+    };
+    pr_refs
+        .into_iter()
+        .map(|(pr_num, (ref_name, oid))| WorktreeInfo {
+            path: ref_name.clone(),
+            name: format!("pr-{pr_num}"),
+            head: oid,
+            branch: Some(ref_name),
+            is_bare: false,
+            is_detached: false,
+            is_main: false,
+            is_locked: false,
+            is_prunable: false,
+            dirty_files: None,
+            diff_stat: None,
+            main_divergence: None,
+            active_routes: Vec::new(),
+            scan_note: None,
+            status_read: worktree::StatusRead::NotRead,
+        })
+        .collect()
 }
 
 /// Computes pairwise committed merge conflicts across `lanes` inside `repo`
@@ -224,34 +297,38 @@ pub fn merge_conflicts_from_lanes(
 
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
     if !selected.is_empty() {
-        match ObjectQuarantine::open_stream(repo, overall) {
-            Ok(mut stream) => {
-                for (ai, bi) in selected {
-                    let a = valid_lanes[ai];
-                    let b = valid_lanes[bi];
+        let mut stream: Option<Result<MergeTreeStream, String>> = None;
+        for (ai, bi) in selected {
+            let a = valid_lanes[ai];
+            let b = valid_lanes[bi];
+            let key = canonical_pair_key(&a.head, &b.head);
+            if Instant::now() < overall {
+                if let Some(cached) = cached_verdict(&key) {
+                    record_verdict(&mut out, a, b, cached);
+                    continue;
+                }
+            }
+            let stream_res = stream.get_or_insert_with(|| {
+                ObjectQuarantine::open_stream(repo, overall).map_err(|err| err.to_string())
+            });
+            let verdict = match stream_res {
+                Ok(active_stream) => {
                     let pair_deadline = Instant::now()
                         .checked_add(PAIR_BUDGET)
                         .unwrap_or(overall)
                         .min(overall);
-                    let verdict = stream.merge_candidate_until(&a.head, &b.head, pair_deadline);
-                    record_verdict(&mut out, a, b, verdict);
+                    #[cfg(test)]
+                    MERGE_TREE_EXECUTIONS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let computed =
+                        active_stream.merge_candidate_until(&a.head, &b.head, pair_deadline);
+                    store_cached_verdict(key, &computed);
+                    computed
                 }
-            }
-            Err(err) => {
-                let reason = err.to_string();
-                for (ai, bi) in selected {
-                    let a = valid_lanes[ai];
-                    let b = valid_lanes[bi];
-                    record_verdict(
-                        &mut out,
-                        a,
-                        b,
-                        MergeCandidate::Unknown {
-                            reason: reason.clone(),
-                        },
-                    );
-                }
-            }
+                Err(reason) => MergeCandidate::Unknown {
+                    reason: reason.clone(),
+                },
+            };
+            record_verdict(&mut out, a, b, verdict);
         }
     }
     out.pairs_checked = out.items.len() as u32;
@@ -1770,5 +1847,107 @@ mod stream_tests {
         assert_eq!(report.pairs_checked, 0);
         assert!(!report.truncated, "{report:?}");
         assert!(report.ok, "{report:?}");
+    }
+
+    #[test]
+    fn merge_conflicts_within_discovers_pr_refs_and_memoizes_unchanged_pairs() {
+        let main = git_repo();
+        let root = main.path().canonicalize().unwrap();
+        write(&root, "seed.txt", "base\n");
+        git_in(&root, &["add", "seed.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "seed"]);
+        let base_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Advance main on seed.txt so it conflicts with PR 42.
+        write(&root, "seed.txt", "main edit\n");
+        git_in(&root, &["add", "seed.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "main edit"]);
+
+        // Create a fetched PR ref under `refs/waylode/pr/42/head` editing seed.txt from base.
+        git_in(&root, &["checkout", "-q", "--detach", &base_oid]);
+        write(&root, "seed.txt", "pr 42 edit\n");
+        git_in(&root, &["add", "seed.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "pr 42"]);
+        let pr42_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(&root, &["update-ref", "refs/waylode/pr/42/head", &pr42_oid]);
+
+        // Also create a legacy `refs/remotes/pr/43` ref with a disjoint edit.
+        git_in(&root, &["checkout", "-q", "--detach", &base_oid]);
+        write(&root, "pr43.txt", "pr 43 disjoint\n");
+        git_in(&root, &["add", "pr43.txt"]);
+        git_in(&root, &["commit", "-q", "-m", "pr 43"]);
+        let pr43_oid = crate::engine::git_cli::git_text(&root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        git_in(&root, &["update-ref", "refs/remotes/pr/43", &pr43_oid]);
+        git_in(&root, &["checkout", "-q", "main"]);
+
+        let before_runs = MERGE_TREE_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+        let first = merge_conflicts_within(root.to_str().unwrap(), MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        let after_first = MERGE_TREE_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert!(first.ok, "{first:?}");
+        assert_eq!(
+            first.worktrees, 3,
+            "expected main + 2 PR ref lanes, got {first:?}"
+        );
+        assert_eq!(first.conflict, 1, "{first:?}");
+        let pr42_conflict = first
+            .items
+            .iter()
+            .find(|item| {
+                item.a_path == "refs/waylode/pr/42/head" || item.b_path == "refs/waylode/pr/42/head"
+            })
+            .expect("conflict involving refs/waylode/pr/42/head");
+        assert_eq!(
+            pr42_conflict.verdict,
+            MergeCandidate::Conflict {
+                paths: vec!["seed.txt".to_string()],
+                paths_total: 1,
+            }
+        );
+        assert!(
+            after_first > before_runs,
+            "cold call should execute git merge-tree"
+        );
+
+        // Second call with unchanged OIDs must reuse memoized verdicts and skip merge-tree.
+        let second = merge_conflicts_within(root.to_str().unwrap(), MAX_MERGE_PAIRS, TOTAL_BUDGET);
+        let after_second = MERGE_TREE_EXECUTIONS.load(std::sync::atomic::Ordering::Relaxed);
+
+        assert_eq!(first, second);
+        assert_eq!(
+            after_second, after_first,
+            "warm call with unchanged OIDs must skip re-running git merge-tree"
+        );
+    }
+
+    #[test]
+    fn merge_verdict_cache_never_stores_unknown_and_is_order_independent() {
+        let key_ab = canonical_pair_key("aaaa", "bbbb");
+        let key_ba = canonical_pair_key("bbbb", "aaaa");
+        assert_eq!(key_ab, key_ba);
+
+        let unknown_key = canonical_pair_key(
+            "1111111111111111111111111111111111111111",
+            "2222222222222222222222222222222222222222",
+        );
+        store_cached_verdict(
+            unknown_key.clone(),
+            &MergeCandidate::Unknown {
+                reason: "transient spawn limit".to_string(),
+            },
+        );
+        assert!(
+            cached_verdict(&unknown_key).is_none(),
+            "MergeCandidate::Unknown must never be cached"
+        );
     }
 }

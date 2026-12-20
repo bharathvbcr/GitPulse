@@ -126,7 +126,7 @@ pub(super) const NO_MANIFEST: &str = "<no-manifest>";
 
 /// What could rebind a macro name inside one crate. A crate whose files do not
 /// all record their macros is `complete: false`, and no macro of it is silent.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct CrateMacros {
     pub(super) complete: bool,
     /// Every `macro_rules!` name of the crate.
@@ -311,7 +311,7 @@ impl Site {
 }
 
 /// The visibility of an item.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) enum RustVis {
     /// `pub`: visible everywhere.
     Public,
@@ -371,7 +371,7 @@ pub(super) enum RustVisResult {
     Hidden { reason: String },
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustDecl {
     scope: usize,
     pub(super) vis: RustVis,
@@ -384,7 +384,7 @@ impl RustDecl {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct NamedImport {
     scope: usize,
     /// Start byte of the import, the key of its binding in the resolver.
@@ -397,7 +397,7 @@ struct NamedImport {
     cfg_gated: bool,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct GlobImport {
     scope: usize,
     /// Enclosing modules climbed by `use super::*` that stay inside the file;
@@ -409,7 +409,7 @@ struct GlobImport {
     specifier: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct Scope {
     module: bool,
     name: String,
@@ -455,7 +455,7 @@ const RUST_PRELUDE_TRAITS: &[&str] = &[
 ];
 
 /// One `impl` or `trait` block that declares a method (`R-inherent`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustImplRecord {
     pub(super) owner: String,
     pub(super) symbol: String,
@@ -528,7 +528,7 @@ pub(super) struct Lookup {
     pub(super) abstain: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustFileScope {
     known: bool,
     /// Index 0 is the file's own module.
@@ -3178,7 +3178,7 @@ fn mod_file_ref<'a>(resolver: &'a Resolver, file: &str) -> &'a str {
         .map_or("", |(k, _)| k.as_str())
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ModuleInstance {
     pub(super) crate_id: u32,
     pub(super) path: Vec<String>,
@@ -3187,7 +3187,7 @@ pub(super) struct ModuleInstance {
     pub(super) parent_file: Option<String>,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct CrateRootInfo {
     pub(super) root_file: String,
     pub(super) src_dir: String,
@@ -3204,7 +3204,7 @@ struct RawModDecl {
 /// Root-down Rust crate-instance and module-parent graph, built once per
 /// snapshot inside `rust_site_scope`. Replaces both `rust_path_modules` and
 /// `rust_crate_src_root`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustModuleGraph {
     crate_roots: Vec<CrateRootInfo>,
     crate_id_by_root: TrackedMap<String, u32>,
@@ -4293,6 +4293,42 @@ impl Resolver {
         }
     }
 
+    /// Re-apply Rust macro silence facts for a single changed file using the
+    /// already-indexed `rust_site_scope` glob specifiers across the corpus.
+    pub(super) fn apply_rust_macro_facts_for_file(&mut self, ext: &Extraction) {
+        if ext.language != "rust" {
+            return;
+        }
+        let Some(mut scope) = self.rust_site_scope.remove(&ext.file_path) else {
+            return;
+        };
+        let own_globs: Vec<String> = scope.globs.iter().map(|g| g.specifier.clone()).collect();
+        let globs: BTreeMap<&str, Vec<&str>> = self
+            .rust_site_scope
+            .as_untracked()
+            .iter()
+            .map(|(file, fscope)| {
+                (
+                    file.as_str(),
+                    fscope.globs.iter().map(|g| g.specifier.as_str()).collect(),
+                )
+            })
+            .chain(std::iter::once((
+                ext.file_path.as_str(),
+                own_globs.iter().map(|s| s.as_str()).collect(),
+            )))
+            .collect();
+        let pass = MacroPass {
+            globs,
+            memo: RefCell::new(BTreeMap::new()),
+            extern_memo: RefCell::new(BTreeMap::new()),
+        };
+        scope.apply_macros(ext, &|scope, at, pos, path| {
+            self.rust_macro_is_silent(&pass, &ext.file_path, scope, at, pos, path)
+        });
+        self.rust_site_scope.insert(ext.file_path.clone(), scope);
+    }
+
     /// Whether the macro invoked as `path` in scope `at` of `file` is the real
     /// std/log/tracing/anyhow macro and emits nothing the index cannot see.
     /// Nothing may rebind its name or its path root: not a `macro_rules!` or a
@@ -4515,7 +4551,7 @@ impl Resolver {
 }
 
 /// One visibility constraint along a restricted Rust re-export path.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustVisConstraint {
     pub(super) anchor_file: String,
     pub(super) vis: RustVis,
@@ -4524,7 +4560,7 @@ pub(super) struct RustVisConstraint {
 /// Restricted Rust re-export terminal and all visibility constraints along its
 /// chain (`pub(crate) use`, `pub(super) use`, `pub(in path) use`, plus demoted
 /// `pub use` hops over restricted declarations).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustRestrictedHop {
     pub(super) terminal_file: String,
     pub(super) terminal_name: String,
@@ -4532,7 +4568,7 @@ pub(super) struct RustRestrictedHop {
 }
 
 /// One `pub(…) use target::*;` directive recorded for module-path walks.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, serde::Serialize, serde::Deserialize)]
 pub(super) struct RustRestrictedGlobTarget {
     pub(super) target: String,
     pub(super) anchor_file: String,

@@ -94,8 +94,8 @@ pub struct RepoMapReport {
     pub total: u32,
     pub truncated: bool,
     /// Set when some ranked file parsed partially or lost declarations, so the
-    /// map may omit symbols the budget did not hide. Absent on a complete walk.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// map may omit symbols the budget did not hide. `null` on a complete walk.
+    #[serde(default)]
     pub walk_incomplete: Option<String>,
     pub source_freshness: SourceFreshness,
     pub resolution: ResolutionAvailability,
