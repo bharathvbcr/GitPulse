@@ -103,6 +103,14 @@ import { createCommitDraftStore } from "./commitDraftStore";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { FilePatch } from "../diff/patchBuilder";
 import type { ReleasePublishResult } from "../ops/model";
+
+/** Verified session provenance attached to desktop commit commands when present. */
+export interface CommitSessionContext {
+  sessionId: string;
+  actorKind?: string;
+  transcriptPath?: string | null;
+  summary?: string | null;
+}
 import {
   ACTIVATION_FRESH_MS,
   createHydrationController,
@@ -915,13 +923,33 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      sessionContext?: CommitSessionContext | null,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
+        invokeFn("cmd_commit", {
+          repoPath: path,
+          message,
+          amend,
+          allowSecrets,
+          ...(sessionContext ? { sessionContext } : {}),
+        }),
       ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
+    quickCommit: async (
+      message: string,
+      allowSecrets: boolean = false,
+      sessionContext?: CommitSessionContext | null,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", {
+          repoPath: path,
+          message,
+          allowSecrets,
+          ...(sessionContext ? { sessionContext } : {}),
+        }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>

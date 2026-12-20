@@ -2854,6 +2854,70 @@ describe("repoStore diff selection", () => {
     expect(outcome.error).toContain("conflict");
     expect(get(store).error).toContain("conflict");
   });
+
+  it("commit and quickCommit forward optional sessionContext when provided", async () => {
+    const payloads: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        payloads.push({ cmd: "cmd_commit", args });
+        return undefined as never;
+      },
+      cmd_quick_commit: async (_cmd, args) => {
+        payloads.push({ cmd: "cmd_quick_commit", args });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/provenance");
+
+    const sessionContext = {
+      sessionId: "desktop-session-42",
+      actorKind: "human",
+      transcriptPath: "/tmp/transcript.jsonl",
+      summary: "desktop staged commit",
+    };
+    await store.commit("feat: with session", false, false, sessionContext);
+    await store.commit("feat: without session", false, false);
+    await store.quickCommit("feat: quick with session", false, sessionContext);
+    await store.quickCommit("feat: quick without session", false);
+
+    expect(payloads[0]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/provenance",
+        message: "feat: with session",
+        amend: false,
+        allowSecrets: false,
+        sessionContext,
+      },
+    });
+    expect(payloads[1]).toEqual({
+      cmd: "cmd_commit",
+      args: {
+        repoPath: "/r/provenance",
+        message: "feat: without session",
+        amend: false,
+        allowSecrets: false,
+      },
+    });
+    expect(payloads[2]).toEqual({
+      cmd: "cmd_quick_commit",
+      args: {
+        repoPath: "/r/provenance",
+        message: "feat: quick with session",
+        allowSecrets: false,
+        sessionContext,
+      },
+    });
+    expect(payloads[3]).toEqual({
+      cmd: "cmd_quick_commit",
+      args: {
+        repoPath: "/r/provenance",
+        message: "feat: quick without session",
+        allowSecrets: false,
+      },
+    });
+  });
 });
 
 describe("repoStore snapshot hydration ordering", () => {

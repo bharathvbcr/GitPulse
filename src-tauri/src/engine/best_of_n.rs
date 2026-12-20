@@ -12,7 +12,9 @@
 
 use crate::ci_local::{run_ci_local_for, CiLocalReport};
 use crate::engine::git_cli::{git_captured, git_text, resolve_git_common_dir, validate_repo};
-use crate::engine::git_writer::validate_ref_name;
+use crate::engine::git_writer::{
+    record_commit_session_note, validate_ref_name, CommitSessionContext,
+};
 use crate::engine::worktree::{
     add_worktree_extended, merge_and_teardown_worktree, remove_worktree, MergeTeardownResult,
 };
@@ -1050,6 +1052,52 @@ impl BestOfNCoordinator {
             gate,
         )
         .map_err(|err| CommandError::plain(format!("Failed to promote '{winner_id}': {err:?}")))?;
+
+        let promoted_sha = merge
+            .after_oid
+            .clone()
+            .or_else(|| merge.candidate_oid.clone())
+            .or_else(|| {
+                git_text(
+                    Path::new(&race.repo_path),
+                    &["rev-parse", &format!("refs/heads/{target}")],
+                )
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+            });
+        if let Some(sha) = promoted_sha.as_deref() {
+            let actor_kind = {
+                let provider = winner.provider.trim();
+                if provider.is_empty() {
+                    "agent".to_string()
+                } else {
+                    provider.to_string()
+                }
+            };
+            let summary = match winner
+                .model
+                .as_deref()
+                .map(str::trim)
+                .filter(|m| !m.is_empty())
+            {
+                Some(model) => format!(
+                    "Best-of-N winner {} ({}/{}) from {}",
+                    winner.id, actor_kind, model, winner.branch
+                ),
+                None => format!(
+                    "Best-of-N winner {} ({}) from {}",
+                    winner.id, actor_kind, winner.branch
+                ),
+            };
+            let winner_session = CommitSessionContext {
+                session_id: format!("best-of-n:{}:{}", race.id, winner.id),
+                actor_kind,
+                transcript_path: None,
+                summary: Some(summary),
+            };
+            record_commit_session_note(Path::new(&race.repo_path), sha, Some(&winner_session))?;
+        }
 
         let mut retired = Vec::new();
         for loser in &race.candidates {
