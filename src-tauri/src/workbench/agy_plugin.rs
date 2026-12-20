@@ -1169,11 +1169,12 @@ mod tests {
         let hooks_json: Value =
             serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("hooks.json")).unwrap())
                 .unwrap();
-        // No pre-tool gate: Antigravity IDE 2.32.1 denied every call such a
-        // hook answered without `"decision":"allow"`, `{}` included.
+        let pre_tool_cmd = hooks_json["waylode"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
         assert!(
-            hooks_json["waylode"].get("PreToolUse").is_none(),
-            "Antigravity must get no PreToolUse hook: {hooks_json}"
+            pre_tool_cmd.contains("--host=agy collision-guard"),
+            "Antigravity must register PreToolUse collision-guard: {hooks_json}"
         );
         let quote_end = if cfg!(windows) { "\"" } else { "'" };
         // The hook commands name the wrapper by its absolute path, spelled
@@ -1398,12 +1399,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_plugin_hooks_define_expected_lifecycle_without_pre_tool_use() {
+    fn antigravity_plugin_hooks_define_expected_lifecycle_with_pre_tool_use_collision_guard() {
         let embedded: Value = serde_json::from_str(HOOKS_JSON).unwrap();
         let root = embedded["waylode"].as_object().expect("waylode object");
         assert!(
-            !root.contains_key("PreToolUse"),
-            "Antigravity hooks.json must not register PreToolUse"
+            root.contains_key("PreToolUse"),
+            "Antigravity hooks.json must register PreToolUse collision-guard"
         );
         let mut commands = Vec::new();
         for (event, entries) in root {
@@ -1436,6 +1437,10 @@ mod tests {
                 (
                     "PreInvocation".into(),
                     "waylode-hook --host=agy peer-inbox".into()
+                ),
+                (
+                    "PreToolUse".into(),
+                    "waylode-hook --host=agy collision-guard".into()
                 ),
                 (
                     "SessionStart".into(),
@@ -1632,7 +1637,13 @@ mod tests {
             Path::new(r"C:\Users\dev\.gemini\config\plugins\waylode\bin\waylode-hook.cmd");
         let rewritten = rewrite_agy_hooks_for(HOOKS_JSON, wrapper_hook, true).unwrap();
         let parsed: Value = serde_json::from_str(&rewritten).unwrap();
-        assert!(parsed["waylode"].get("PreToolUse").is_none());
+        let pre_tool_cmd = parsed["waylode"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            pre_tool_cmd.contains(r#"waylode-hook.cmd" --host=agy collision-guard"#),
+            "{pre_tool_cmd}"
+        );
         let session_cmd = parsed["waylode"]["SessionStart"][0]["command"]
             .as_str()
             .unwrap();
