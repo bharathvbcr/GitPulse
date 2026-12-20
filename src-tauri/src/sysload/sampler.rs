@@ -29,7 +29,7 @@ use super::trace::{self, PreviousBoot, TraceFeed, TraceRecord};
 use super::{Clock, Platform, SensorReport, SensorState, CADENCE_MS};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -149,7 +149,73 @@ pub fn active_agent_work_present(dir: &Path) -> bool {
     false
 }
 
-fn active_workbench_runs_present(db_path: &Path) -> bool {
+struct CachedWorkbenchRunsConn {
+    path: PathBuf,
+    file_id: Option<crate::workbench::store_probe::FileId>,
+    conn: rusqlite::Connection,
+}
+
+static WORKBENCH_RUNS_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn workbench_runs_cache() -> &'static Mutex<Option<CachedWorkbenchRunsConn>> {
+    static CACHE: OnceLock<Mutex<Option<CachedWorkbenchRunsConn>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+fn open_workbench_runs_conn(db_path: &Path) -> Option<CachedWorkbenchRunsConn> {
+    let flags =
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let file_id = crate::workbench::store_probe::FileId::at(db_path);
+    let conn = rusqlite::Connection::open_with_flags(db_path, flags).ok()?;
+    let _ = conn.busy_timeout(Duration::from_millis(50));
+    WORKBENCH_RUNS_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
+    Some(CachedWorkbenchRunsConn {
+        path: db_path.to_path_buf(),
+        file_id,
+        conn,
+    })
+}
+
+fn query_active_workbench_runs(conn: &rusqlite::Connection, now_s: i64) -> rusqlite::Result<bool> {
+    conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
+        rusqlite::params![now_s],
+        |row| row.get::<_, bool>(0),
+    )
+}
+
+/// Drops the cached read-only `workbench.sqlite` connection used by Keep-Awake
+/// sampling during idle hibernation passes so it holds no descriptors or page
+/// cache while idle.
+pub(crate) fn trim_idle_workbench_runs_cache() -> usize {
+    let Ok(mut guard) = workbench_runs_cache().try_lock() else {
+        return 0;
+    };
+    if guard.take().is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+/// Benchmark-only counter of fresh SQLite opens performed by
+/// `active_workbench_runs_present`.
+#[doc(hidden)]
+pub fn bench_workbench_runs_open_count() -> u64 {
+    WORKBENCH_RUNS_OPEN_COUNT.load(Ordering::Relaxed)
+}
+
+/// Benchmark-only wrapper invoking the cached `active_workbench_runs_present`
+/// path directly.
+#[doc(hidden)]
+pub fn bench_active_workbench_runs_cached(db_path: &Path) -> bool {
+    active_workbench_runs_present(db_path)
+}
+
+/// Benchmark-only baseline wrapper reopening a fresh read-only connection on
+/// every call (pre-fix behaviour).
+#[doc(hidden)]
+pub fn bench_active_workbench_runs_uncached(db_path: &Path) -> bool {
     if !db_path.is_file() {
         return false;
     }
@@ -162,12 +228,71 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
     let now_s = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0i64, |d| d.as_secs() as i64);
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM work_runs WHERE state IN ('starting','running','unresolved') OR (state='prepared' AND expires_at>?1))",
-        rusqlite::params![now_s],
-        |row| row.get::<_, bool>(0),
-    )
-    .unwrap_or(false)
+    query_active_workbench_runs(&conn, now_s).unwrap_or(false)
+}
+
+/// Benchmark-only wrapper to clear the cached sampler connection.
+#[doc(hidden)]
+pub fn bench_trim_idle_workbench_runs_cache() -> usize {
+    trim_idle_workbench_runs_cache()
+}
+
+fn active_workbench_runs_present(db_path: &Path) -> bool {
+    let mut guard = workbench_runs_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    if !db_path.is_file() {
+        if guard.as_ref().is_some_and(|c| c.path == db_path) {
+            *guard = None;
+        }
+        return false;
+    }
+
+    let current_file_id = crate::workbench::store_probe::FileId::at(db_path);
+    let need_reopen = match guard.as_ref() {
+        Some(cached) => {
+            if cached.path != db_path {
+                true
+            } else {
+                match (cached.file_id, current_file_id) {
+                    (Some(old), Some(now)) => old.replaced_by(&now),
+                    (Some(_), None) => true,
+                    _ => false,
+                }
+            }
+        }
+        None => true,
+    };
+
+    if need_reopen {
+        *guard = open_workbench_runs_conn(db_path);
+    }
+
+    let now_s = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0i64, |d| d.as_secs() as i64);
+
+    if let Some(cached) = guard.as_ref() {
+        match query_active_workbench_runs(&cached.conn, now_s) {
+            Ok(active) => return active,
+            Err(_) => {
+                // Evict and reopen once in case the file was replaced or schema changed.
+                *guard = None;
+            }
+        }
+    }
+
+    let reopened = open_workbench_runs_conn(db_path);
+    let Some(fresh) = reopened else {
+        return false;
+    };
+    match query_active_workbench_runs(&fresh.conn, now_s) {
+        Ok(active) => {
+            *guard = Some(fresh);
+            active
+        }
+        Err(_) => false,
+    }
 }
 
 fn active_agent_terminals_present(dir: &Path) -> bool {
@@ -2900,5 +3025,98 @@ mod tests {
         );
         sampler.stop();
         assert_eq!(live.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn active_workbench_runs_present_caches_connection_reopens_on_change_and_matches_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let db1 = dir.path().join("wb-1.sqlite");
+        let db2 = dir.path().join("wb-2.sqlite");
+
+        let init_db = |path: &Path, active: bool| {
+            let conn = rusqlite::Connection::open(path).unwrap();
+            conn.execute_batch(
+                "PRAGMA journal_mode = WAL;
+                 CREATE TABLE work_runs (id TEXT PRIMARY KEY, state TEXT NOT NULL, expires_at INTEGER NOT NULL);",
+            )
+            .unwrap();
+            if active {
+                conn.execute(
+                    "INSERT INTO work_runs (id, state, expires_at) VALUES ('r1', 'running', 0)",
+                    [],
+                )
+                .unwrap();
+            }
+        };
+
+        init_db(&db1, false);
+        init_db(&db2, true);
+        let _ = trim_idle_workbench_runs_cache();
+
+        let opens_before = bench_workbench_runs_open_count();
+        for _ in 0..100 {
+            assert!(!active_workbench_runs_present(&db1));
+        }
+        let opens_delta = bench_workbench_runs_open_count() - opens_before;
+        assert_eq!(
+            opens_delta, 1,
+            "100 Keep-Awake ticks on the same workbench.sqlite must open SQLite once, got {opens_delta}"
+        );
+        assert_eq!(
+            active_workbench_runs_present(&db1),
+            bench_active_workbench_runs_uncached(&db1)
+        );
+
+        // Inserting a running row is visible immediately on the cached connection (no open).
+        {
+            let writer = rusqlite::Connection::open(&db1).unwrap();
+            writer
+                .execute(
+                    "INSERT INTO work_runs (id, state, expires_at) VALUES ('r-live', 'running', 0)",
+                    [],
+                )
+                .unwrap();
+        }
+        let opens_before_live = bench_workbench_runs_open_count();
+        assert!(active_workbench_runs_present(&db1));
+        assert_eq!(bench_workbench_runs_open_count(), opens_before_live);
+        assert_eq!(
+            active_workbench_runs_present(&db1),
+            bench_active_workbench_runs_uncached(&db1)
+        );
+
+        // Replacing the file on disk (new inode on Unix) triggers automatic reopen.
+        #[cfg(unix)]
+        {
+            let replacement = dir.path().join("wb-1-replacement.sqlite");
+            init_db(&replacement, false);
+            // Clear stale WAL/SHM sidecars from the replaced DB so SQLite reads
+            // the replacement DB cleanly after atomic rename.
+            let _ = std::fs::remove_file(dir.path().join("wb-1.sqlite-wal"));
+            let _ = std::fs::remove_file(dir.path().join("wb-1.sqlite-shm"));
+            std::fs::rename(&replacement, &db1).unwrap();
+            let opens_before_replace = bench_workbench_runs_open_count();
+            assert!(!active_workbench_runs_present(&db1));
+            assert_eq!(
+                bench_workbench_runs_open_count() - opens_before_replace,
+                1,
+                "replacing workbench.sqlite must invalidate and reopen cached connection"
+            );
+        }
+
+        // Switching database path reopens automatically and returns the new DB's state.
+        let opens_before_switch = bench_workbench_runs_open_count();
+        assert!(active_workbench_runs_present(&db2));
+        assert_eq!(bench_workbench_runs_open_count() - opens_before_switch, 1);
+
+        // Idle trim drops the cached handle so the next tick reopens cleanly.
+        assert_eq!(trim_idle_workbench_runs_cache(), 1);
+        assert_eq!(trim_idle_workbench_runs_cache(), 0);
+        let opens_before_after_trim = bench_workbench_runs_open_count();
+        assert!(active_workbench_runs_present(&db2));
+        assert_eq!(
+            bench_workbench_runs_open_count() - opens_before_after_trim,
+            1
+        );
     }
 }
