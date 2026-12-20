@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cli;
+use waylode_lib::cli;
 
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running

@@ -75,8 +75,9 @@ fn write_tree(root: &Path, dirs: usize, per_dir: usize, label: &str) {
     }
 }
 
-/// The fixture: tracked tree, a store built by the `devmap` CLI, ignored caches.
-fn build_fixture(root: &Path) -> Repo {
+/// The fixture: tracked tree, an optional store built by the `devmap` CLI,
+/// ignored caches. Returns `(repo, has_devmap)`.
+fn build_fixture(root: &Path) -> (Repo, bool) {
     let repo = build_repo(root, &SPEC);
     let main = &repo.main;
     let exclude = main.join(".git/info/exclude");
@@ -111,22 +112,28 @@ fn build_fixture(root: &Path) -> Repo {
     write_tree(&target.join("deps"), 30, TARGET_FILES / 30, "tg");
 
     let devmap = std::env::var("GITPULSE_DEVMAP_BIN").unwrap_or_else(|_| "devmap".to_string());
-    let built = std::process::Command::new(&devmap)
+    let has_devmap = match std::process::Command::new(&devmap)
         .args(["build", "--manifest"])
         .current_dir(main)
         .output_locked()
-        .unwrap_or_else(|e| panic!("cannot run `{devmap} build --manifest`: {e}"));
-    assert!(
-        built.status.success(),
-        "`{devmap} build --manifest` failed ({}): {}",
-        built.status,
-        String::from_utf8_lossy(&built.stderr)
-    );
-    assert!(
-        devmap_query::paths::store_path(main).is_file(),
-        "devmap build left no store, so the create would skip seeding"
-    );
-    repo
+    {
+        Ok(built) => {
+            assert!(
+                built.status.success(),
+                "`{devmap} build --manifest` failed ({}): {}",
+                built.status,
+                String::from_utf8_lossy(&built.stderr)
+            );
+            assert!(
+                devmap_query::paths::store_path(main).is_file(),
+                "devmap build left no store, so the create would skip seeding"
+            );
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => panic!("cannot run `{devmap} build --manifest`: {e}"),
+    };
+    (repo, has_devmap)
 }
 
 /// Phases watched in the new worktree, in the order they are reported.
@@ -208,7 +215,7 @@ fn main() {
     // `GITPULSE_BENCH_REPO=<path>` times the same call on a real checkout (its
     // own store, node_modules and target); the default is the synthetic fixture.
     let real = std::env::var_os("GITPULSE_BENCH_REPO").map(PathBuf::from);
-    let (repo, shape) = match &real {
+    let (repo, shape, has_devmap) = match &real {
         Some(path) => {
             let repo = Repo {
                 main: path.clone(),
@@ -238,17 +245,27 @@ fn main() {
                     nested_target,
                     has_cas,
                 },
+                true,
             )
         }
         None => {
             let root = temp.path().join("fixture");
-            let repo = build_fixture(&root);
-            report.note(format!(
-                "fixture: {} tracked files + {RUST_FILES} rust files, ignored node_modules of {NODE_FILES} small files, \
-                 nested sub/Cargo.toml with an ignored sub/target of {TARGET_FILES} files; DevMap store built by the devmap CLI; \
-                 hermetic HOME, production spawn rate lifted",
-                SPEC.files
-            ));
+            let (repo, has_devmap) = build_fixture(&root);
+            if has_devmap {
+                report.note(format!(
+                    "fixture: {} tracked files + {RUST_FILES} rust files, ignored node_modules of {NODE_FILES} small files, \
+                     nested sub/Cargo.toml with an ignored sub/target of {TARGET_FILES} files; DevMap store built by the devmap CLI; \
+                     hermetic HOME, production spawn rate lifted",
+                    SPEC.files
+                ));
+            } else {
+                report.note(format!(
+                    "fixture: {} tracked files + {RUST_FILES} rust files, ignored node_modules of {NODE_FILES} small files, \
+                     nested sub/Cargo.toml with an ignored sub/target of {TARGET_FILES} files; devmap CLI not found on PATH, \
+                     running without DevMap store seeding or overlay sync; hermetic HOME, production spawn rate lifted",
+                    SPEC.files
+                ));
+            }
             let has_cas = repo.main.join(".devcouncil/codeintel/cas").is_dir();
             let last_tracked = git(&repo.main, &["ls-files"])
                 .lines()
@@ -262,6 +279,7 @@ fn main() {
                     nested_target: "sub/target".to_string(),
                     has_cas,
                 },
+                has_devmap,
             )
         }
     };
@@ -293,6 +311,11 @@ fn main() {
             std::thread::spawn(move || poll(lane, shape, stop, timeline))
         };
         let started = Instant::now();
+        let devmap_mode = if has_devmap {
+            DevmapMode::Copy
+        } else {
+            DevmapMode::None
+        };
         let created = add_worktree_with_devmap(
             repo.path(),
             text(&lane),
@@ -301,24 +324,39 @@ fn main() {
             false,
             Some(&selection),
             true,
-            DevmapMode::Copy,
+            devmap_mode,
         )
         .expect("add_worktree_with_devmap");
         let elapsed = started.elapsed();
         stop.store(true, Ordering::Release);
         poller.join().expect("poller");
-        // A degraded create is not timed as if it were whole.
-        assert_eq!(created.cache_error, None, "cache clone degraded");
+        // A degraded create is not timed as if it were whole. On non-macOS
+        // filesystems without reflink/CoW (e.g. Linux ext4/overlayfs), build
+        // directories like `sub/target` are intentionally skipped rather than
+        // byte-copied.
+        #[cfg(target_os = "macos")]
+        {
+            assert_eq!(created.cache_error, None, "cache clone degraded");
+        }
+        #[cfg(not(target_os = "macos"))]
+        if let Some(err) = &created.cache_error {
+            assert!(
+                err.contains("this filesystem could not clone it"),
+                "unexpected cache clone error: {err}"
+            );
+        }
         assert!(created.low_disk.is_none(), "cache clone skipped for disk");
         assert!(
             lane.join("node_modules").is_dir(),
             "node_modules was not cloned"
         );
-        assert!(
-            lane.join(&shape.nested_target).is_dir(),
-            "nested {} was not cloned, and the result did not say so",
-            shape.nested_target
-        );
+        if created.cache_error.is_none() {
+            assert!(
+                lane.join(&shape.nested_target).is_dir(),
+                "nested {} was not cloned, and the result did not say so",
+                shape.nested_target
+            );
+        }
         let seen = timeline.lock().expect("timeline lock");
         let mut sample = Sample::default()
             .counter("phases_seen", seen.seen.len() as u64)
@@ -344,14 +382,21 @@ fn main() {
         let dst = lanes.join(next("cp"));
         std::fs::create_dir_all(&dst).expect("mkdir cp dst");
         let started = Instant::now();
-        let status = std::process::Command::new("/bin/cp")
-            .args(["-c", "-R"])
+        let mut cmd = std::process::Command::new("/bin/cp");
+        #[cfg(target_os = "macos")]
+        cmd.args(["-c", "-R"]);
+        #[cfg(not(target_os = "macos"))]
+        cmd.args(["--reflink=auto", "-R"]);
+        let status = cmd
             .arg(repo.main.join("node_modules"))
             .arg(dst.join("node_modules"))
             .status_locked()
             .expect("spawn cp");
         let elapsed = started.elapsed();
+        #[cfg(target_os = "macos")]
         assert!(status.success(), "cp -c -R failed");
+        #[cfg(not(target_os = "macos"))]
+        assert!(status.success(), "cp --reflink=auto -R failed");
         std::fs::remove_dir_all(&dst).expect("remove cp dst");
         Sample::default().elapsed(elapsed)
     };
@@ -364,7 +409,15 @@ fn main() {
         let started = Instant::now();
         let report = clone_ignored_caches(&repo.main, &lane, &selection).expect("clone caches");
         let elapsed = started.elapsed();
+        #[cfg(target_os = "macos")]
         assert!(report.error().is_none(), "cache clone failed");
+        #[cfg(not(target_os = "macos"))]
+        if let Some(err) = report.error() {
+            assert!(
+                err.contains("this filesystem could not clone it"),
+                "unexpected cache clone error: {err}"
+            );
+        }
         let copied = report.copied.len() as u64;
         remove_lane(&repo, &lane, &branch);
         Sample::default().counter("caches", copied).elapsed(elapsed)
@@ -392,12 +445,14 @@ fn main() {
         Sample::default().elapsed(elapsed)
     };
 
-    let cases = vec![
+    let mut cases: Vec<Case<'_>> = vec![
         Case::new("create e2e (share_cache)", create_e2e).ungated(),
         Case::new("cp -c -R node_modules (baseline)", cp_baseline).ungated(),
         Case::new("clone_ignored_caches (all caches)", cache_only).ungated(),
-        Case::new("overlay sync (provisioned worktree)", overlay_only).ungated(),
     ];
+    if has_devmap {
+        cases.push(Case::new("overlay sync (provisioned worktree)", overlay_only).ungated());
+    }
     let rows = interleave(cases, report.opts.samples(5), report.opts.warmup(1));
     report.extend(rows);
     report.finish();

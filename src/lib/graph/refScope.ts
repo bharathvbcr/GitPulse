@@ -13,6 +13,44 @@ export function isRefScope(value: unknown): value is RefScope {
   return value === "named" || value === "all";
 }
 
+/**
+ * Bounded ref-scope preset for `RefScope::Named`.
+ * - `"auto"`: uncapped up to 50 active refs, capped at 32 when > 50.
+ * - `32` / `64`: explicit cap on active local + remote refs (+ pinned refs).
+ * - `"unlimited"`: disables the ref cap (passes `maxRefs: 0` to Rust).
+ */
+export type GraphRefCap = "auto" | 32 | 64 | "unlimited";
+
+export function isGraphRefCap(value: unknown): value is GraphRefCap {
+  return value === "auto" || value === 32 || value === 64 || value === "unlimited";
+}
+
+/** Maps a UI ref-cap preset to the Rust `max_refs: Option<usize>` IPC argument. */
+export function refCapToArg(cap: GraphRefCap): number | null {
+  if (cap === "auto") return null;
+  if (cap === "unlimited") return 0;
+  return cap;
+}
+
+/**
+ * Virtualized linear-run collapsing toggle.
+ * - `"auto"`: collapses unlabelled linear chains when raw rows reach 5,000.
+ * - `"on"`: always collapses eligible unlabelled linear chains.
+ * - `"off"`: disables linear-run collapsing.
+ */
+export type LinearRunCollapseMode = "auto" | "on" | "off";
+
+export function isLinearRunCollapseMode(value: unknown): value is LinearRunCollapseMode {
+  return value === "auto" || value === "on" || value === "off";
+}
+
+/** Maps a UI collapse mode to the Rust `collapse_linear_runs: Option<bool>` IPC argument. */
+export function linearRunCollapseToArg(mode: LinearRunCollapseMode): boolean | null {
+  if (mode === "on") return true;
+  if (mode === "off") return false;
+  return null;
+}
+
 /** Longest ref label a row chip draws before it is elided. */
 export const REF_LABEL_MAX = 32;
 

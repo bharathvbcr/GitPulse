@@ -241,6 +241,104 @@ pub fn count_sql_statements<T>(f: impl FnOnce() -> T) -> (T, usize) {
     (output, executed)
 }
 
+/// Counts of heavy store reads performed on the current thread inside
+/// [`count_query_reads`].
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryReadCounts {
+    pub extraction_json_decodes: usize,
+    pub scoped_attribution_rows_scanned: usize,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static QUERY_READ_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTRACTION_JSON_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCOPED_ATTR_ROWS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_extraction_json_decodes(n: usize) {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            EXTRACTION_JSON_DECODES.with(|count| count.set(count.get().saturating_add(n)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_extraction_json_decodes(_n: usize) {}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_scoped_attribution_row_scan() {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(count.get().saturating_add(1)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_scoped_attribution_row_scan() {}
+
+/// Runs `f` and returns `(output, QueryReadCounts)` counting decoded
+/// `extraction_json` blobs and scanned `generation_scoped_attribution_buckets`
+/// rows on the current thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn count_query_reads<T>(f: impl FnOnce() -> T) -> (T, QueryReadCounts) {
+    struct ResetGuard {
+        prev_active: bool,
+        prev_extractions: usize,
+        prev_scoped_rows: usize,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            QUERY_READ_COUNTING.with(|active| active.set(self.prev_active));
+            EXTRACTION_JSON_DECODES.with(|count| count.set(self.prev_extractions));
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(self.prev_scoped_rows));
+        }
+    }
+    let prev_active = QUERY_READ_COUNTING.with(|active| active.replace(true));
+    let prev_extractions = EXTRACTION_JSON_DECODES.with(|count| count.replace(0));
+    let prev_scoped_rows = SCOPED_ATTR_ROWS_SCANNED.with(|count| count.replace(0));
+    let _guard = ResetGuard {
+        prev_active,
+        prev_extractions,
+        prev_scoped_rows,
+    };
+    let output = f();
+    let counts = QueryReadCounts {
+        extraction_json_decodes: EXTRACTION_JSON_DECODES.with(|count| count.get()),
+        scoped_attribution_rows_scanned: SCOPED_ATTR_ROWS_SCANNED.with(|count| count.get()),
+    };
+    (output, counts)
+}
+
+/// Lightweight symbol metadata streamed from `payload_nodes` for budgeted
+/// semantic snapshots without decoding `file_payloads.extraction_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
+/// One file's metadata and symbols streamed from `file_rows`, `paths`,
+/// `file_payloads`, and `payload_nodes` in `ORDER BY p.path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotFile {
+    pub file_path: String,
+    pub language: String,
+    /// Populated only when `language == "c"` so callers avoid decoding
+    /// `engine_json` for other languages.
+    pub engine_json: Option<String>,
+    pub symbols: Vec<StoredSnapshotSymbol>,
+}
+
 /// What a reader is told about a damaged full-text index, and what to do.
 ///
 /// Two causes produce the same symptom, and the remedy differs, so both are
@@ -987,6 +1085,14 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    /// Diagnostics from the most recent `save_generation_*` call recording
+    /// which incremental persistence fast paths were taken.
+    last_persist_stats: Mutex<Option<PersistFastPathStats>>,
+    /// One-shot hint set by incremental builders (e.g. `devmap build`) when
+    /// the resolution reuse cache guarantees that unaffected files' edges and
+    /// unresolved calls are unchanged from the prior generation. Consumed and
+    /// reset by the next `save_generation_*` call.
+    trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2399,6 +2505,36 @@ pub struct GenerationWriteOpts {
     /// Any `generation_id` set on the snapshot before the transaction is ignored;
     /// the store always stamps the committed `gen_id`.
     pub architecture: Option<crate::architecture::StoredArchitecture>,
+    /// Optional precomputed graph intelligence (god nodes, circular imports,
+    /// and per-file coupling) supplied by a warm daemon's incremental analysis
+    /// pass. When `None`, `save_generation_tx` computes it from scratch.
+    pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
+}
+
+/// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
+/// recording which incremental persistence fast paths were taken vs. fallen
+/// back to a full rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistFastPathStats {
+    /// Edge and unresolved digests were computed only for affected/deleted files.
+    pub scoped_digests: bool,
+    /// `generation_edge_snapshots` was updated by patching the prior snapshot
+    /// (header-only or `patch_files`) instead of rebuilding `GenerationEdgesBuilder`.
+    pub edge_snapshot_patched: bool,
+    /// `generation_summary_snapshots` and `generation_scoped_attribution_buckets`
+    /// were carried forward from the prior generation.
+    pub summary_snapshot_carried: bool,
+    /// `generation_dead_symbols` rows were carried forward from the prior generation.
+    pub dead_symbols_carried: bool,
+    /// `generation_layers`, `generation_subsystems`, `generation_file_subsystems`,
+    /// and `generation_subsystem_edges` were carried forward from the prior generation.
+    pub architecture_carried: bool,
+    /// `generation_god_nodes`, `generation_import_cycles`, `generation_file_coupling`,
+    /// and `generation_intel_meta` were carried forward from the prior generation.
+    pub intel_carried: bool,
+    /// `generation_packages`, `generation_package_members`, and
+    /// `generation_package_deps` were carried forward from the prior generation.
+    pub packages_carried: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

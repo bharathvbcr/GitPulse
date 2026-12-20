@@ -23,10 +23,19 @@
 
 export const GRAPH_FETCH_DEBOUNCE_MS = 200;
 
-import { isRefScope, type RefScope } from "./refScope";
+import {
+  isGraphRefCap,
+  isLinearRunCollapseMode,
+  isRefScope,
+  type GraphRefCap,
+  type LinearRunCollapseMode,
+  type RefScope,
+} from "./refScope";
 
 /** The scope a request without one asks for. */
 const DEFAULT_REF_SCOPE: RefScope = "named";
+const DEFAULT_REF_CAP: GraphRefCap = "auto";
+const DEFAULT_COLLAPSE_MODE: LinearRunCollapseMode = "auto";
 
 /** Unit separator for composite keys — invisible, untypeable, stable. */
 const KEY_SEP = "\u241f";
@@ -42,6 +51,10 @@ export interface GraphFetchRequest {
    * (and every existing test) keeps the named default.
    */
   refScope?: RefScope;
+  /** Bounded ref-scope preset (`auto`, `32`, `64`, `unlimited`). */
+  refCap?: GraphRefCap;
+  /** Virtualized linear-run collapsing mode (`auto`, `on`, `off`). */
+  collapseLinearRuns?: LinearRunCollapseMode;
 }
 
 export interface ScheduledLoad {
@@ -49,6 +62,8 @@ export interface ScheduledLoad {
   query: string;
   revision: string | null;
   refScope: RefScope;
+  refCap?: GraphRefCap;
+  collapseLinearRuns?: LinearRunCollapseMode;
 }
 
 export type SetTimeoutFn = (fn: () => void, ms: number) => unknown;
@@ -86,7 +101,15 @@ export function normalizeGraphQuery(query: string): string {
  */
 export function graphRequestKey(req: GraphFetchRequest): string {
   const scope = isRefScope(req.refScope) ? req.refScope : DEFAULT_REF_SCOPE;
-  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scope}`;
+  const refCap = isGraphRefCap(req.refCap) ? req.refCap : DEFAULT_REF_CAP;
+  const collapse = isLinearRunCollapseMode(req.collapseLinearRuns)
+    ? req.collapseLinearRuns
+    : DEFAULT_COLLAPSE_MODE;
+  const scopePart =
+    refCap === DEFAULT_REF_CAP && collapse === DEFAULT_COLLAPSE_MODE
+      ? scope
+      : `${scope}:${refCap}:${collapse}`;
+  const base = `${req.path ?? ""}${KEY_SEP}${req.revision ?? ""}${KEY_SEP}${scopePart}`;
   const query = normalizeGraphQuery(req.query);
   return query ? `${base}${KEY_SEP}${query}` : base;
 }
@@ -157,6 +180,16 @@ export function createGraphFetchScheduler(
         // Normalized here, once, so a scope that never reached the key can
         // never reach the load either.
         refScope: isRefScope(req.refScope) ? req.refScope : DEFAULT_REF_SCOPE,
+        ...(req.refCap !== undefined
+          ? { refCap: isGraphRefCap(req.refCap) ? req.refCap : DEFAULT_REF_CAP }
+          : {}),
+        ...(req.collapseLinearRuns !== undefined
+          ? {
+              collapseLinearRuns: isLinearRunCollapseMode(req.collapseLinearRuns)
+                ? req.collapseLinearRuns
+                : DEFAULT_COLLAPSE_MODE,
+            }
+          : {}),
       };
       handle = setTimeoutFn(fire, debounceMs);
     },
