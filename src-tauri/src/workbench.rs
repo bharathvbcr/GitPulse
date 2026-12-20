@@ -566,6 +566,10 @@ impl WorkbenchState {
         self.check_open()?;
         if guard.is_none() {
             let path = self.profile_path()?;
+            if let Err(err) = dc_store::workbench::restore_downgrade_snapshot_if_newer(&path) {
+                log::error!(target: "workbench", "downgrade snapshot restore failed: {err}");
+                return Err(WorkbenchError::new("backup_restore_failed", err));
+            }
             let store = Store::open(&path)
                 .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
             // The desktop app owns the profile: it alone moves the schema
