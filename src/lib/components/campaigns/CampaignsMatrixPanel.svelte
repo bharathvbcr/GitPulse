@@ -3,13 +3,31 @@
 
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Award, Copy, Download, GitBranch, Play, Plus, RefreshCw, Scale, ShieldCheck, Trophy, Workflow } from "@lucide/svelte";
   import {
+    Award,
+    Copy,
+    Download,
+    FileDiff,
+    GitBranch,
+    Play,
+    Plus,
+    RefreshCw,
+    Scale,
+    ShieldCheck,
+    Trophy,
+    Workflow,
+    X,
+    XCircle,
+  } from "@lucide/svelte";
+  import {
+    cancelBestOfNRace,
     compareBestOfNRace,
     computeCampaignDagLayers,
     createCampaign,
     exportCampaignReplayBundle,
     formatDurationMs,
+    getBestOfNCandidateCompareDiff,
+    getBestOfNCandidateCompareFiles,
     listBestOfNRaces,
     listCampaigns,
     promoteBestOfNWinner,
@@ -23,6 +41,8 @@
     type ComparisonRow,
     type ReplayBundleExport,
   } from "../../campaigns/client";
+  import type { CompareFiles } from "../../diff/compareTypes";
+  import type { DiffPayload } from "../../repos/storeTypes";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
@@ -35,6 +55,17 @@
   let matrices = $state<Record<string, ComparisonMatrix>>({});
   let verifyingKey = $state<string | null>(null);
   let comparingRaceId = $state<string | null>(null);
+  let cancellingRaceId = $state<string | null>(null);
+  let inspectedRaceId = $state<string | null>(null);
+  let inspectedCandidateId = $state<string | null>(null);
+  let inspectedCandidateLabel = $state<string>("");
+  let inspectedBranch = $state<string>("");
+  let inspectedBaseOid = $state<string>("");
+  let inspectedFiles = $state<CompareFiles | null>(null);
+  let inspectedSelectedFile = $state<string | null>(null);
+  let inspectedDiff = $state<DiffPayload | null>(null);
+  let diffLoading = $state(false);
+  let diffError = $state<string | null>(null);
   let loading = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
@@ -70,7 +101,9 @@
       campaigns = nextCampaigns;
       races = nextRaces;
       if (nextRaces.length > 0) {
-        const settled = await Promise.allSettled(nextRaces.map((r) => compareBestOfNRace(r.id)));
+        const settled = await Promise.allSettled(
+          nextRaces.map((r) => compareBestOfNRace(repo, r.id)),
+        );
         const nextMatrices: Record<string, ComparisonMatrix> = { ...matrices };
         for (const result of settled) {
           if (result.status === "fulfilled") {
@@ -195,10 +228,12 @@
   }
 
   async function handleCompareRace(raceId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
     comparingRaceId = raceId;
     error = null;
     try {
-      const matrix = await compareBestOfNRace(raceId);
+      const matrix = await compareBestOfNRace(repo, raceId);
       matrices = { ...matrices, [raceId]: matrix };
       applyMatrixToRaces(matrix);
       notice = `Refreshed comparison matrix for "${matrix.title}".`;
@@ -210,11 +245,13 @@
   }
 
   async function handleVerifyCandidate(raceId: string, candidateId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
     verifyingKey = `${raceId}:${candidateId}`;
     error = null;
     notice = null;
     try {
-      const matrix = await verifyBestOfNCandidate(raceId, candidateId);
+      const matrix = await verifyBestOfNCandidate(repo, raceId, candidateId);
       matrices = { ...matrices, [raceId]: matrix };
       applyMatrixToRaces(matrix);
       const row = matrix.rows.find((r) => r.candidate_id === candidateId);
@@ -226,6 +263,96 @@
     } finally {
       verifyingKey = null;
     }
+  }
+
+  async function handleCancelRace(raceId: string) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    cancellingRaceId = raceId;
+    error = null;
+    notice = null;
+    try {
+      const updated = await cancelBestOfNRace(repo, raceId);
+      races = races.map((r) => (r.id === updated.id ? updated : r));
+      if (inspectedRaceId === raceId) {
+        closeDiffInspector();
+      }
+      notice = `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
+    } catch (err) {
+      error = formatError(err);
+    } finally {
+      cancellingRaceId = null;
+    }
+  }
+
+  function closeDiffInspector() {
+    inspectedRaceId = null;
+    inspectedCandidateId = null;
+    inspectedCandidateLabel = "";
+    inspectedBranch = "";
+    inspectedBaseOid = "";
+    inspectedFiles = null;
+    inspectedSelectedFile = null;
+    inspectedDiff = null;
+    diffError = null;
+  }
+
+  async function handleInspectCandidateDiff(race: BestOfNRaceView, row: ComparisonRow) {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    if (inspectedRaceId === race.id && inspectedCandidateId === row.candidate_id) {
+      closeDiffInspector();
+      return;
+    }
+    inspectedRaceId = race.id;
+    inspectedCandidateId = row.candidate_id;
+    inspectedCandidateLabel = row.label;
+    inspectedBranch = row.branch;
+    inspectedBaseOid = race.base_oid;
+    inspectedSelectedFile = null;
+    inspectedFiles = null;
+    inspectedDiff = null;
+    diffError = null;
+    diffLoading = true;
+    try {
+      const [files, diff] = await Promise.all([
+        getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch),
+        getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch),
+      ]);
+      inspectedFiles = files;
+      inspectedDiff = diff;
+    } catch (err) {
+      diffError = formatError(err);
+    } finally {
+      diffLoading = false;
+    }
+  }
+
+  async function handleSelectDiffFile(filePath: string | null) {
+    const repo = $currentRepoPath;
+    if (!repo || !inspectedBaseOid || !inspectedBranch) return;
+    inspectedSelectedFile = filePath;
+    diffLoading = true;
+    diffError = null;
+    try {
+      inspectedDiff = await getBestOfNCandidateCompareDiff(
+        repo,
+        inspectedBaseOid,
+        inspectedBranch,
+        filePath ?? undefined,
+      );
+    } catch (err) {
+      diffError = formatError(err);
+    } finally {
+      diffLoading = false;
+    }
+  }
+
+  function diffLineClass(line: string): string {
+    if (line.startsWith("+") && !line.startsWith("+++")) return "text-ok";
+    if (line.startsWith("-") && !line.startsWith("---")) return "text-danger";
+    if (line.startsWith("@@")) return "text-accent";
+    return "text-textMuted";
   }
 
   function displayRows(race: BestOfNRaceView): ComparisonRow[] {
@@ -261,7 +388,7 @@
     try {
       const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
       races = races.map((r) => (r.id === updated.id ? updated : r));
-      const refreshed = await compareBestOfNRace(raceId).catch(() => null);
+      const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
       if (refreshed) {
         matrices = { ...matrices, [raceId]: refreshed };
       }
@@ -494,6 +621,20 @@
                   <Scale size={11} />
                   <span>{comparingRaceId === race.id ? "Comparing…" : "Compare Matrix"}</span>
                 </button>
+                {#if race.status !== "promoted" && race.status !== "cancelled"}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-variant="danger"
+                    data-size="sm"
+                    disabled={busy || cancellingRaceId === race.id}
+                    onclick={() => void handleCancelRace(race.id)}
+                    data-testid="cancel-race-btn"
+                  >
+                    <XCircle size={11} />
+                    <span>{cancellingRaceId === race.id ? "Cancelling…" : "Cancel Race"}</span>
+                  </button>
+                {/if}
               </div>
             </div>
             {#if matrix?.tie_break_rule}
@@ -572,6 +713,21 @@
                               type="button"
                               class="gp-btn"
                               data-size="sm"
+                              disabled={busy}
+                              onclick={() => void handleInspectCandidateDiff(race, c)}
+                              data-testid="inspect-candidate-diff-btn"
+                            >
+                              <FileDiff size={11} />
+                              <span>
+                                {inspectedRaceId === race.id && inspectedCandidateId === c.candidate_id
+                                  ? "Hide Diff"
+                                  : "Inspect Diff"}
+                              </span>
+                            </button>
+                            <button
+                              type="button"
+                              class="gp-btn"
+                              data-size="sm"
                               disabled={busy || verifyingKey !== null}
                               onclick={() => void handleVerifyCandidate(race.id, c.candidate_id)}
                               data-testid="verify-candidate-btn"
@@ -602,6 +758,79 @@
                 </tbody>
               </table>
             </div>
+            {#if inspectedRaceId === race.id}
+              <div class="gp-card p-3 bg-surface flex flex-col gap-2" data-testid="candidate-diff-drawer">
+                <div class="flex items-center justify-between gap-2 flex-wrap">
+                  <div class="text-xs font-medium text-textPrimary flex items-center gap-1.5 flex-wrap">
+                    <FileDiff size={12} class="text-accent" />
+                    <span>Patch diff: {inspectedCandidateLabel}</span>
+                    <code class="text-micro font-mono text-textMuted">
+                      {inspectedBaseOid.slice(0, 8)}..{inspectedBranch}
+                    </code>
+                  </div>
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    onclick={closeDiffInspector}
+                    aria-label="Close diff drawer"
+                  >
+                    <X size={11} />
+                    <span>Close</span>
+                  </button>
+                </div>
+
+                {#if diffError}
+                  <div class="gp-notice text-micro" data-tone="danger" role="alert">{diffError}</div>
+                {:else if diffLoading && !inspectedFiles}
+                  <p class="text-micro text-textMuted">Loading changed files and unified diff…</p>
+                {:else}
+                  <div class="grid grid-cols-1 md:grid-cols-3 gap-2">
+                    <div class="flex flex-col gap-1 border border-edge rounded p-2 bg-background/60 max-h-64 overflow-y-auto" data-testid="candidate-diff-file-list">
+                      <button
+                        type="button"
+                        class="gp-btn justify-start text-left"
+                        data-size="sm"
+                        data-variant={inspectedSelectedFile === null ? "primary" : undefined}
+                        onclick={() => void handleSelectDiffFile(null)}
+                      >
+                        All files ({inspectedFiles?.files.length ?? 0})
+                      </button>
+                      {#if inspectedFiles && inspectedFiles.files.length > 0}
+                        {#each inspectedFiles.files as file (file.path)}
+                          <button
+                            type="button"
+                            class="gp-btn justify-between text-left font-mono text-micro"
+                            data-size="sm"
+                            data-variant={inspectedSelectedFile === file.path ? "primary" : undefined}
+                            onclick={() => void handleSelectDiffFile(file.path)}
+                          >
+                            <span class="truncate">{file.path}</span>
+                            <span class="shrink-0 text-textMuted">{file.status}</span>
+                          </button>
+                        {/each}
+                      {:else}
+                        <p class="text-micro text-textMuted px-1 py-1">No committed file changes yet.</p>
+                      {/if}
+                    </div>
+                    <div class="md:col-span-2 border border-edge rounded p-2 bg-background/60 max-h-64 overflow-auto" data-testid="candidate-diff-patch">
+                      {#if diffLoading}
+                        <p class="text-micro text-textMuted">Loading patch…</p>
+                      {:else if inspectedDiff?.text}
+                        {#if inspectedDiff.truncated}
+                          <div class="gp-notice text-micro mb-1.5" data-tone="warn">
+                            Diff truncated{inspectedDiff.truncation_reason ? `: ${inspectedDiff.truncation_reason}` : "."}
+                          </div>
+                        {/if}
+                        <pre class="text-micro font-mono leading-relaxed whitespace-pre-wrap break-all">{#each inspectedDiff.text.split("\n") as line, lineIdx (`${lineIdx}`)}<span class={`block ${diffLineClass(line)}`}>{line}</span>{/each}</pre>
+                      {:else}
+                        <p class="text-micro text-textMuted">No patch hunks between base commit and candidate branch.</p>
+                      {/if}
+                    </div>
+                  </div>
+                {/if}
+              </div>
+            {/if}
           </div>
         {/each}
       </div>

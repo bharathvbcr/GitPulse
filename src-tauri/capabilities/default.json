@@ -520,6 +520,8 @@
     "allow-cmd-best-of-n-promote",
     "allow-cmd-best-of-n-verify",
     "allow-cmd-best-of-n-compare",
+    "allow-cmd-best-of-n-cancel",
+    "allow-cmd-best-of-n-record-run",
     "allow-cmd-campaign-list",
     "allow-cmd-campaign-create",
     "allow-cmd-campaign-export-replay",
