@@ -42,6 +42,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -355,7 +356,6 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -1125,6 +1125,13 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_download_and_stage,
+            cmd_updater_readiness,
+            cmd_updater_apply,
+            cmd_updater_rollback,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,
