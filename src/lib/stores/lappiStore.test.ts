@@ -238,18 +238,25 @@ describe("Local PR triage IPC helper", () => {
   it("invokes cmd_lappi_pr_triage_batch and caches entries keyed by (repoPath, prNumber, headOid)", async () => {
     clearPrTriageCache();
     const batchResponse = {
-      entries: [
+      items: [
         {
           number: 10,
           head_oid: "abc123",
           deterministic_risk: "high",
           diff_source: "branch_diff",
           file_count: 3,
+          additions: 10,
+          deletions: 4,
           overlapping_pr_files: 1,
-          stack_conflict_prs: [11],
+          stack_conflict_prs: 1,
+          stack_conflict_files: 2,
+          impact_available: true,
           total_impacted_files: 2,
+          total_impacted_edges: 5,
           reasons: ["Worktree collision"],
           budget_exhausted: false,
+          advisor_status: "disabled",
+          advisory_label: null,
         },
         {
           number: 11,
@@ -257,15 +264,23 @@ describe("Local PR triage IPC helper", () => {
           deterministic_risk: "unknown",
           diff_source: "empty",
           file_count: 0,
+          additions: 0,
+          deletions: 0,
           overlapping_pr_files: 0,
-          stack_conflict_prs: [],
+          stack_conflict_prs: 0,
+          stack_conflict_files: 0,
+          impact_available: false,
           total_impacted_files: 0,
+          total_impacted_edges: 0,
           reasons: ["Batch triage budget reached before inspecting this PR."],
           budget_exhausted: true,
+          advisor_status: "skipped",
+          advisory_label: null,
         },
       ],
-      inspected_count: 1,
+      triaged_count: 1,
       budget_exhausted: true,
+      truncated: false,
       elapsed_ms: 12,
       generated_at: "2026-12-20T00:00:00Z",
     };
@@ -282,12 +297,12 @@ describe("Local PR triage IPC helper", () => {
     });
     expect(report).toEqual(batchResponse);
 
-    cachePrTriageBatch("/tmp/repo", report.entries);
+    cachePrTriageBatch("/tmp/repo", report.items);
     const cache = get(prTriageCache);
     const k10 = prTriageCacheKey("/tmp/repo", 10, "abc123");
     const k11 = prTriageCacheKey("/tmp/repo", 11, "def456");
     expect(cache[k10]?.deterministic_risk).toBe("high");
-    expect(cache[k10]?.stack_conflict_prs).toEqual([11]);
+    expect(cache[k10]?.stack_conflict_prs).toBe(1);
     expect(cache[k11]?.deterministic_risk).toBe("unknown");
     expect(cache[k11]?.budget_exhausted).toBe(true);
 
@@ -315,7 +330,13 @@ describe("Local PR triage IPC helper", () => {
         truncated: false,
         items: [],
       },
-      stack_conflicts: [],
+      stack_conflicts: {
+        scanned_prs: 0,
+        conflicting_prs: 0,
+        overlapping_files: 0,
+        truncated: false,
+        items: [],
+      },
       impact: {
         available: false,
         reason: null,

@@ -727,6 +727,7 @@ pub fn consult_pr_triage_advisor(
     advisor_from_outcome(&outcome, latency_ms)
 }
 
+/// The chosen value for `slot`, admitted only when it is one of `allowed`.
 fn admit_slot(outcome: &Outcome, slot: &str, allowed: &[&str]) -> Option<String> {
     outcome
         .chosen(slot)
@@ -864,24 +865,9 @@ fn resolve_local_ref(
     None
 }
 
-fn resolve_local_base(
-    repo: &Path,
-    base_ref: Option<&str>,
-    has_head_target: bool,
-) -> Option<(String, String)> {
-    if let Some(base) = base_ref {
-        return resolve_local_ref(repo, Some(base), None, None).map(|oid| (base.to_string(), oid));
-    }
-    if has_head_target {
-        for candidate in ["refs/remotes/origin/HEAD", "main", "master", "HEAD"] {
-            if let Some(oid) = resolve_local_ref(repo, Some(candidate), None, None) {
-                return Some((candidate.to_string(), oid));
-            }
-        }
-    }
-    None
-}
-
+/// Local diff scope for `req`, plus the resolved base and head commit OIDs
+/// (when they exist locally) so callers can compare peer PR refs against the
+/// same base.
 fn collect_diff_scope(
     repo_path: &str,
     repo: &Path,
@@ -902,50 +888,56 @@ fn collect_diff_scope(
     let pr_number = req.pr_number.filter(|&n| n > 0);
     let has_head_target = head_ref.is_some() || head_oid_input.is_some() || pr_number.is_some();
 
-    let resolved_base_pair = resolve_local_base(repo, base_ref, has_head_target);
-    let resolved_base = resolved_base_pair.as_ref().map(|(_, oid)| oid.clone());
-    let resolved_head = resolve_local_ref(repo, head_ref, head_oid_input, pr_number);
-
     // 1. Prefer deterministic local branch/ref comparison when both refs exist locally.
-    if let (Some((reported_base, base_oid)), Some(head_oid)) =
-        (resolved_base_pair.as_ref(), resolved_head.as_deref())
-    {
-        if let Ok(compare) = GitReader::get_compare_files(repo_path, base_oid, head_oid) {
-            let total_count = u32::try_from(compare.files.len()).unwrap_or(u32::MAX);
-            let mut total_additions: u32 = 0;
-            let mut total_deletions: u32 = 0;
-            let mut files = Vec::new();
-            for entry in &compare.files {
-                let additions = u32::try_from(entry.additions).unwrap_or(u32::MAX);
-                let deletions = u32::try_from(entry.deletions).unwrap_or(u32::MAX);
-                total_additions = total_additions.saturating_add(additions);
-                total_deletions = total_deletions.saturating_add(deletions);
-                if files.len() < MAX_REPORT_FILES {
-                    files.push(PrTriageDiffFile {
-                        path: normalize_rel_path(&entry.path),
-                        additions,
-                        deletions,
-                    });
+    let effective_base = base_ref.or_else(|| has_head_target.then_some("HEAD"));
+    let resolved_base =
+        effective_base.and_then(|base| resolve_local_ref(repo, Some(base), None, None));
+    let resolved_head = has_head_target
+        .then(|| resolve_local_ref(repo, head_ref, head_oid_input, pr_number))
+        .flatten();
+    if let Some(base) = effective_base.filter(|_| has_head_target) {
+        if let (Some(base_oid), Some(resolved_head_oid)) =
+            (resolved_base.as_deref(), resolved_head.as_deref())
+        {
+            if let Ok(compare) =
+                GitReader::get_compare_files(repo_path, base_oid, resolved_head_oid)
+            {
+                let total_count = u32::try_from(compare.files.len()).unwrap_or(u32::MAX);
+                let mut total_additions: u32 = 0;
+                let mut total_deletions: u32 = 0;
+                let mut files = Vec::new();
+                for entry in &compare.files {
+                    let additions = u32::try_from(entry.additions).unwrap_or(u32::MAX);
+                    let deletions = u32::try_from(entry.deletions).unwrap_or(u32::MAX);
+                    total_additions = total_additions.saturating_add(additions);
+                    total_deletions = total_deletions.saturating_add(deletions);
+                    if files.len() < MAX_REPORT_FILES {
+                        files.push(PrTriageDiffFile {
+                            path: normalize_rel_path(&entry.path),
+                            additions,
+                            deletions,
+                        });
+                    }
                 }
+                let reported_head = head_ref
+                    .map(str::to_string)
+                    .or_else(|| pr_number.map(|n| format!("{PR_REF_PREFIX}{n}/head")))
+                    .or_else(|| head_oid_input.map(str::to_string));
+                return Ok((
+                    PrTriageDiffScope {
+                        source: "branch_diff".to_string(),
+                        base_ref: Some(base.to_string()),
+                        head_ref: reported_head,
+                        file_count: total_count,
+                        additions: total_additions,
+                        deletions: total_deletions,
+                        truncated: compare.truncated || compare.files.len() > MAX_REPORT_FILES,
+                        files,
+                    },
+                    resolved_base,
+                    resolved_head,
+                ));
             }
-            let reported_head = head_ref
-                .map(str::to_string)
-                .or_else(|| pr_number.map(|n| format!("{PR_REF_PREFIX}{n}/head")))
-                .or_else(|| head_oid_input.map(str::to_string));
-            return Ok((
-                PrTriageDiffScope {
-                    source: "branch_diff".to_string(),
-                    base_ref: Some(reported_base.clone()),
-                    head_ref: reported_head,
-                    file_count: total_count,
-                    additions: total_additions,
-                    deletions: total_deletions,
-                    truncated: compare.truncated || compare.files.len() > MAX_REPORT_FILES,
-                    files,
-                },
-                resolved_base,
-                resolved_head,
-            ));
         }
     }
 
@@ -1095,7 +1087,7 @@ fn filter_collisions(
 
     PrTriageCollisionSummary {
         scan_ok: risk.ok,
-        scan_error: (!risk.error.is_empty()).then_some(risk.error.clone()),
+        scan_error: (!risk.error.is_empty()).then(|| risk.error.clone()),
         overlapping_pr_files,
         repo_overlapping_files: risk.overlapping_files,
         worktrees_involved: risk.worktrees_involved,
@@ -1129,6 +1121,9 @@ fn local_diff_paths(
     paths
 }
 
+/// Overlap between this PR's changed paths and every other locally fetched PR
+/// ref (`refs/waylode/pr/<n>/head`, `refs/remotes/pr/<n>`), each diffed against
+/// the same base. Scans at most [`MAX_STACK_SCAN_PRS`] peers.
 fn collect_stack_conflicts(
     repo: &Path,
     changed_paths: &[String],

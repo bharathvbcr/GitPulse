@@ -19,6 +19,7 @@
     cachePrTriageReport,
     extractPatchPaths,
     runPrTriage,
+    triageRiskTone,
     type PrTriageReport,
   } from "../../stores/lappiStore";
   import Skeleton from "../Skeleton.svelte";
@@ -444,10 +445,8 @@
   }
 
   function triageTone(risk: string): string {
-    if (risk === "high") return "danger";
-    if (risk === "medium") return "warn";
     if (risk === "unknown") return "neutral";
-    return "ok";
+    return triageRiskTone(risk);
   }
 
   const reviewScopeKey = $derived(`pr:${repoPath}:${number}:${detail?.head_oid ?? ""}`);

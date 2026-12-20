@@ -287,21 +287,15 @@ export async function runPrTriage(params: {
   headOid?: string | null;
   paths?: string[] | null;
 }): Promise<PrTriageReport> {
-  const payload: Record<string, unknown> = {
+  const headOid = params.headOid?.trim();
+  return invoke<PrTriageReport>("cmd_lappi_pr_triage", {
     repoPath: params.repoPath,
     prNumber: params.prNumber ?? null,
     baseRef: params.baseRef ?? null,
     headRef: params.headRef ?? null,
-    headOid: params.headOid ?? null,
+    headOid: headOid ? headOid : null,
     paths: params.paths ?? null,
-  };
-  if (params.prNumber != null) {
-    payload.prNumber = params.prNumber;
-  }
-  if (params.headOid != null && params.headOid.trim() !== "") {
-    payload.headOid = params.headOid.trim();
-  }
-  return invoke<PrTriageReport>("cmd_lappi_pr_triage", payload);
+  });
 }
 
 /** Runs budgeted local-first batch PR triage over open PRs (zero network calls). */

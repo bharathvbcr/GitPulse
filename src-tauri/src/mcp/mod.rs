@@ -2727,11 +2727,6 @@ tool_args! {
             1,
             u32::MAX as u64,
         ),
-        pr_numbers: Option<Vec<String>> = Spec::bytes_array(
-            "Optional list of pull request numbers as decimal strings for budgeted local batch triage",
-            crate::lappi::pr_triage::MAX_BATCH_PRS,
-            32,
-        ),
         base_ref: Option<String> = path_spec(
             "Optional base branch or ref name for local diff scope",
         ),
@@ -2747,6 +2742,11 @@ tool_args! {
             "Optional list of changed relative file paths when pull request refs are not fetched locally",
             crate::lappi::pr_triage::MAX_REPORT_FILES,
             1024,
+        ),
+        pr_numbers: Option<Vec<String>> = Spec::bytes_array(
+            "Optional list of pull request numbers as decimal strings for budgeted local batch triage",
+            crate::lappi::pr_triage::MAX_BATCH_PRS,
+            32,
         ),
         batch: Option<bool> = Spec::flag(
             "Run budgeted batch local triage over pr_numbers or all locally fetched PR refs (default false)",
@@ -5729,7 +5729,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_pr_triage",
             "Run local-first pull request risk triage (single or batch)",
-            "Compute deterministic local pull request or branch risk from local Git diff scope (resolving head_oid, refs/waylode/pr/<n>/head, refs/remotes/pr/<n>, local branches, or caller-provided paths), sibling worktree collisions, local cross-PR ref overlap, DevMap blast radius, and optional local Lappi advisor status with zero network calls. Supports single-PR/branch triage or budgeted batch triage. Read-only.",
+            "Compute deterministic local pull request risk from local Git diff scope (resolving head_oid, refs/waylode/pr/<n>/head, refs/remotes/pr/<n>, local branches, or caller-provided paths), sibling worktree collisions, local cross-PR ref overlap, DevMap blast radius, and optional local Lappi advisor status with zero network calls. Single mode triages one pull request or branch; batch mode (batch=true or pr_numbers) runs budgeted triage over the listed or all locally fetched PR refs. Read-only.",
             PrTriageArgs::properties(),
             &PrTriageArgs::required(),
             json!({
@@ -8220,7 +8220,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         }
                         inputs
                     } else {
-                        let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
+                        let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
                             .map_err(CommandError::into_message)?;
                         let local_refs = crate::github::orchestrate::discover_local_pr_refs(&repo)
                             .unwrap_or_default();

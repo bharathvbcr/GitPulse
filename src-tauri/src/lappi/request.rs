@@ -124,15 +124,26 @@ pub fn commit_type_request(diff: &[u8], record_id: &str) -> Result<Vec<u8>, NotA
     )
 }
 
-/// Legacy single-slot request line for `gitpulse.pr_triage` (`triage_priority` only).
+/// Legacy single-slot request line for `gitpulse.pr_triage` (`triage_priority`
+/// only), tagged `metadata.triage_schema_version = 1`.
 pub fn pr_triage_v1_request(context: &[u8], record_id: &str) -> Result<Vec<u8>, NotAskedReason> {
-    build_choice_request(
+    let slots = [ChoiceSlot {
+        name: PR_TRIAGE_SLOT,
+        kind: "choice",
+        options: PR_TRIAGE_PRIORITIES,
+    }];
+    let mut metadata = serde_json::Map::new();
+    metadata.insert(
+        "triage_schema_version".to_string(),
+        serde_json::Value::from(1_u64),
+    );
+    build_multi_choice_request(
         PR_TRIAGE_TASK,
         PR_TRIAGE_QUESTION,
-        PR_TRIAGE_SLOT,
-        PR_TRIAGE_PRIORITIES,
+        &slots,
         context,
         record_id,
+        metadata,
     )
 }
 
@@ -277,9 +288,8 @@ mod tests {
     fn pr_triage_request_encodes_v2_stack_aware_multi_slot_schema() {
         let raw = pr_triage_request(b"{\"file_count\":2}", "abcdef0123456789abcdef0123456789")
             .expect("small request");
-        assert_eq!(raw.last(), Some(&b'\n'));
-        let value: serde_json::Value =
-            serde_json::from_slice(&raw[..raw.len() - 1]).expect("valid JSON");
+        assert!(!raw.contains(&b'\n'), "a request is one line");
+        let value: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["task"], PR_TRIAGE_TASK);
         assert_eq!(
@@ -306,8 +316,8 @@ mod tests {
     fn pr_triage_v1_request_keeps_single_slot_wire_shape() {
         let raw = pr_triage_v1_request(b"{\"file_count\":1}", "abcdef0123456789abcdef0123456789")
             .expect("small request");
-        let value: serde_json::Value =
-            serde_json::from_slice(&raw[..raw.len() - 1]).expect("valid JSON");
+        assert!(!raw.contains(&b'\n'), "a request is one line");
+        let value: serde_json::Value = serde_json::from_slice(&raw).expect("valid JSON");
         assert_eq!(value["schema_version"], 1);
         assert_eq!(value["task"], PR_TRIAGE_TASK);
         assert_eq!(value["metadata"]["triage_schema_version"], 1);

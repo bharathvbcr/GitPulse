@@ -1779,8 +1779,8 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
     run(&["commit", "-m", "feat"]);
     crate::test_support::trust_repo(&repo);
 
-    let store_dir = dir.path().join("caller-records");
-    let store = Store::at(store_dir.clone());
+    let store_dir = dir.path().join("Lappi/heldout/caller-records/gitpulse");
+    let store = Store::new(store_dir.clone()).expect("held-out store");
     let pending = Mutex::new(Pending::new());
 
     let _report = super::pr_triage::triage_pr_with_store(
