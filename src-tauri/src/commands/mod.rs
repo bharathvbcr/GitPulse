@@ -34,9 +34,7 @@ use crate::github::{
     DependabotReport, GitHubContext, IssueBody,
 };
 use crate::graph::{
-    coarsen_history, mainline_chain_ids, simplify_history_reporting, CoarsenMode, CoarsenOptions,
-    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, RefScope, VisualCommitRow,
-    DEFAULT_COARSEN_THRESHOLD,
+    CoarsenMode, CoarsenOptions, RawCommitNode, RefDecoration, RefScope, DEFAULT_COARSEN_THRESHOLD,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;

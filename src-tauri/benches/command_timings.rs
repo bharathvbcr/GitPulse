@@ -470,11 +470,8 @@ fn hook_edit_input(repo: &Repo, rel: &str) -> HookInput {
 }
 
 fn assert_uncontended_decision(out: &hooks::HookOutput) {
-    assert!(
-        !out.is_silent(),
-        "expected incomplete-scan notice on 18-worktree fixture: {:?}",
-        out.render()
-    );
+    // MAX_COLLISION_SCANS is 64, so the 18-worktree fixture completes a full
+    // scan and returns a clean silent pass (no incomplete-scan notice).
     let decision = out
         .hook_specific_output
         .as_ref()
