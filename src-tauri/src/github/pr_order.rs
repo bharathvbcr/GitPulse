@@ -787,27 +787,27 @@ fn devmap_mtime_signature(repo: &Path) -> String {
     let cg_path = code_graph_path(repo);
     let cg_sig = std::fs::metadata(&cg_path)
         .ok()
-        .and_then(|m| {
+        .map(|m| {
             let mtime = m
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            Some(format!("{}:{}", mtime, m.len()))
+            format!("{}:{}", mtime, m.len())
         })
         .unwrap_or_else(|| "missing".to_string());
     let rm_path = repo.join(".devcouncil/repo_map.json");
     let rm_sig = std::fs::metadata(&rm_path)
         .ok()
-        .and_then(|m| {
+        .map(|m| {
             let mtime = m
                 .modified()
                 .ok()
                 .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
                 .map(|d| d.as_nanos())
                 .unwrap_or(0);
-            Some(format!("{}:{}", mtime, m.len()))
+            format!("{}:{}", mtime, m.len())
         })
         .unwrap_or_else(|| "missing".to_string());
     format!("cg={cg_sig}|rm={rm_sig}")
@@ -882,6 +882,7 @@ fn changed_files_for_pr_with_base(
 /// Core ordering pipeline operating on already-resolved candidates. Separated
 /// from `gh` listing/fetching so unit tests can exercise conflict detection,
 /// DevMap edges, cycles, and truncation directly on local git repositories.
+#[cfg(test)]
 pub(crate) fn compute_pr_order_report(
     repo: &Path,
     candidates: Vec<OrderCandidate>,
