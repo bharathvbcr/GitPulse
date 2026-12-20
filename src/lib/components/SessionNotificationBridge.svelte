@@ -30,6 +30,8 @@
   import { standingAttention } from "../stores/sessionAlertsStore";
   import { LAYERS } from "../ui/layers";
   import Logo from "./Logo.svelte";
+  import { whenMainReady } from "../boot/bootReady";
+  import { deferUntilMainReadyIdle } from "../boot/postReady";
 
   let { initialMissed = null }: { initialMissed?: string | null } = $props();
 
@@ -87,28 +89,52 @@
 
   onMount(() => {
     if (!isTauri()) return;
-    // Once per page. After a reload the host still runs what the previous
-    // page started; without this they would be invisible and uncounted.
-    // A failed listing is not an empty one: it is tried again (bounded) before the dock gives up on restoring.
-    void retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) })).then(
-      (count) => {
-        if (count) say(`${count === 1 ? "A terminal session is" : `${count} terminal sessions are`} still running from before the window reloaded. Find ${count === 1 ? "it" : "them"} under Sessions in the dock.`, 10000);
-      },
-      (error: unknown) => say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000),
-    );
+    let disposed = false;
     const listeners = createListenerTracker();
-    void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
-      .then((unlisten) => listeners.track(unlisten))
-      .catch(() => {
-        missed = "Session notification clicks cannot be delivered. Open the terminal directly.";
-      });
-    // What each agent last asked for, for a task's Agents pane — and, once
-    // listening, what stood while this page was not (start-up, a reload).
-    void bindAttention(listen, sessionActivity, standingAttention, (error: unknown) =>
-      say(`Agents that asked for you before the window loaded cannot be shown: ${describeError(error, "session-notifications")}`, 15000))
-      .then((unlisten) => listeners.track(unlisten))
-      .catch((error: unknown) => say(`Agents asking for you cannot be shown in their task: ${describeError(error, "session-notifications")}`, 15000));
+    void whenMainReady().then(() => {
+      if (disposed) return;
+      void listen<string>("gitpulse-session-notification-open", (event) => void open(event.payload))
+        .then((unlisten) => listeners.track(unlisten))
+        .catch(() => {
+          if (!disposed) {
+            missed = "Session notification clicks cannot be delivered. Open the terminal directly.";
+          }
+        });
+    });
+    const cancelIdle = deferUntilMainReadyIdle(() => {
+      if (disposed) return;
+      // Once per page. After a reload the host still runs what the previous
+      // page started; without this they would be invisible and uncounted.
+      // A failed listing is not an empty one: it is tried again (bounded) before the dock gives up on restoring.
+      void retryListing(() => adoptDetachedSessions({ familyOf: (path) => repoStore.familyOf(path) })).then(
+        (count) => {
+          if (!disposed && count) {
+            say(`${count === 1 ? "A terminal session is" : `${count} terminal sessions are`} still running from before the window reloaded. Find ${count === 1 ? "it" : "them"} under Sessions in the dock.`, 10000);
+          }
+        },
+        (error: unknown) => {
+          if (!disposed) {
+            say(`Terminal sessions left running before the window reloaded couldn't be listed: ${describeError(error, "session-notifications")}`, 15000);
+          }
+        },
+      );
+      // What each agent last asked for, for a task's Agents pane — and, once
+      // listening, what stood while this page was not (start-up, a reload).
+      void bindAttention(listen, sessionActivity, standingAttention, (error: unknown) => {
+        if (!disposed) {
+          say(`Agents that asked for you before the window loaded cannot be shown: ${describeError(error, "session-notifications")}`, 15000);
+        }
+      })
+        .then((unlisten) => listeners.track(unlisten))
+        .catch((error: unknown) => {
+          if (!disposed) {
+            say(`Agents asking for you cannot be shown in their task: ${describeError(error, "session-notifications")}`, 15000);
+          }
+        });
+    });
     return () => {
+      disposed = true;
+      cancelIdle();
       if (timer) clearTimeout(timer);
       listeners.dispose();
     };

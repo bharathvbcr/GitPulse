@@ -234,6 +234,9 @@ export function buildStartupReport(data) {
   const noiseFloorNs = Math.abs(nullA.min_ns - nullB.min_ns);
   const cold = summarizeNs(data.coldNs);
   const warm = summarizeNs(data.warmNs);
+  const minDeltaNs = cold.min_ns - warm.min_ns;
+  const warmSpeedupPct =
+    cold.min_ns > 0 ? Math.round(((cold.min_ns - warm.min_ns) / cold.min_ns) * 1000) / 10 : 0;
   const arch = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : process.arch;
   const plat = process.platform === "darwin" ? "macos" : process.platform;
   const load = os.loadavg();
@@ -253,6 +256,8 @@ export function buildStartupReport(data) {
       interleaved_ab: true,
       mode: data.mode,
       noise_floor_ns: noiseFloorNs,
+      min_delta_ns: minDeltaNs,
+      warm_speedup_pct: warmSpeedupPct,
       binary: path.basename(data.binary),
     },
     host: {
@@ -260,7 +265,7 @@ export function buildStartupReport(data) {
       end: { load: { status: "value", value: os.loadavg() } },
     },
     notes: [
-      `startup_time (${data.mode}): interleaved cold (fresh isolated profile) vs warm (reused profile) cycles; null A/A noise_floor_ns=${noiseFloorNs}`,
+      `startup_time (${data.mode}): interleaved cold (fresh isolated profile) vs warm (reused profile) cycles; min_delta_ns=${minDeltaNs} (${warmSpeedupPct}%), null A/A noise_floor_ns=${noiseFloorNs}`,
     ],
     rows: {
       "startup cold": {
@@ -281,6 +286,8 @@ export function buildStartupReport(data) {
         metrics: {
           spread_ns: warm.spread_ns,
           noise_floor_ns: noiseFloorNs,
+          min_delta_ns: minDeltaNs,
+          warm_speedup_pct: warmSpeedupPct,
           ab_interleaved: 1,
         },
         metric_ranges: {},

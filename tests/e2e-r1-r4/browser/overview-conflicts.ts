@@ -135,6 +135,15 @@ mockIPCWithEvents((cmd, args) => {
       return fx.conflictDocs[filePath] ?? makeRepoFixtures("conflicted", REPO).conflictDocs["src/conflict.ts"];
     },
     cmd_preview_conflict: () => "export const mode = 'ours';",
+    cmd_get_mergetool_config: () => ({ configured: true, tool: "opendiff" }),
+    cmd_launch_mergetool: () => ({
+      policy: { decision: "allow", rule: "default", reasons: [], command: "git mergetool" },
+      output: "opendiff",
+    }),
+    cmd_bulk_resolve_conflicts: () => ({
+      policy: { decision: "allow", rule: "default", reasons: [], command: "git checkout" },
+      output: { op_snapshot_ref: "refs/gitpulse/ops/1", resolved: [], failed: [] },
+    }),
     cmd_get_file_diff: () => ({
       text: "diff --git a/src/app.css b/src/app.css\n",
       truncated: false,

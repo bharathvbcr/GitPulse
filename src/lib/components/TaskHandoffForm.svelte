@@ -167,6 +167,31 @@
   let preflightError = $state("");
   let overrideConflicts = $state(false);
   let preflightTicket = 0;
+  let loadedPlannedSymbols = $state<string[]>([]);
+  let loadedAppendedSymbols = $state<string[]>([]);
+  let symbolScopeInput = $state("");
+  let symbolScopeTouched = $state(false);
+  let symbolScopeTaskKey = "";
+  let checkedSymbols = $state<string[]>([]);
+
+  function parseSymbolList(raw: string): string[] {
+    const out: string[] = [];
+    for (const part of raw.split(/[\n,]+/)) {
+      const trimmed = part.trim();
+      if (trimmed && !out.includes(trimmed)) out.push(trimmed);
+    }
+    return out;
+  }
+
+  const conflictingSymbols = $derived.by(() => {
+    const out: string[] = [];
+    for (const hit of preflightVerdict?.claim_hits ?? []) {
+      for (const sym of hit.overlapping_symbols) {
+        if (!out.includes(sym)) out.push(sym);
+      }
+    }
+    return out;
+  });
   const gate = $derived(handoffGate({
     checkout,
     settings,
@@ -223,12 +248,25 @@
     const path = normalizeCheckout(checkout);
     const currentTaskId = taskId;
     const isolate = useWorktree;
+    const isTouched = symbolScopeTouched;
+    const editedSymbols = isTouched ? symbolScopeInput : "";
     const ticket = ++preflightTicket;
+    const key = `${path}::${currentTaskId}`;
+    if (key !== symbolScopeTaskKey) {
+      symbolScopeTaskKey = key;
+      untrack(() => {
+        symbolScopeTouched = false;
+        loadedPlannedSymbols = [];
+        loadedAppendedSymbols = [];
+        symbolScopeInput = "";
+      });
+    }
     overrideConflicts = false;
     preflightError = "";
     if (!path) {
       preflightStatus = "idle";
       preflightVerdict = null;
+      checkedSymbols = [];
       return;
     }
     preflightStatus = "checking";
@@ -236,20 +274,36 @@
       void (async () => {
         try {
           let candidateFiles: string[] = [];
+          let scopeSymbols: string[] = [];
           try {
             const scopes = await loadTaskScopes(invoke, path, [currentTaskId]);
             const found = scopes[currentTaskId];
-            if (found) candidateFiles = [...found.planned_files, ...found.agent_appended_files];
+            if (found) {
+              candidateFiles = [...found.planned_files, ...found.agent_appended_files];
+              const planned = found.planned_symbols ?? [];
+              const appended = found.agent_appended_symbols ?? [];
+              scopeSymbols = [...new Set([...planned, ...appended])];
+              if (!disposed && ticket === preflightTicket) {
+                loadedPlannedSymbols = planned;
+                loadedAppendedSymbols = appended;
+                if (!isTouched && !symbolScopeTouched) {
+                  symbolScopeInput = scopeSymbols.join(", ");
+                }
+              }
+            }
           } catch {
             // Task scope metadata is optional; preflight still checks checkout and branch state.
           }
+          const candidateSymbols = isTouched ? parseSymbolList(editedSymbols) : scopeSymbols;
           const verdict = await bounded(getLaunchPreflight({
             repoPath: path,
             checkoutPath: path,
             candidateFiles,
+            candidateSymbols,
             isolateWorktree: isolate,
           }));
           if (!disposed && ticket === preflightTicket) {
+            checkedSymbols = candidateSymbols;
             preflightVerdict = verdict;
             preflightStatus = "ready";
             preflightError = "";
@@ -636,6 +690,31 @@
     </label>
   {/if}
 
+  <label>Target symbols (optional)
+    <input
+      class="gp-field"
+      value={symbolScopeInput}
+      disabled={locked}
+      placeholder="e.g. auth::verify_token, session::refresh"
+      aria-label="Target symbols"
+      data-testid="handoff-symbol-scope"
+      oninput={(e) => {
+        symbolScopeInput = e.currentTarget.value;
+        symbolScopeTouched = true;
+      }}
+    />
+  </label>
+  {#if loadedPlannedSymbols.length || loadedAppendedSymbols.length}
+    <p class="meta" data-testid="handoff-loaded-symbols">
+      Loaded from task scope: {loadedPlannedSymbols.length} planned{loadedAppendedSymbols.length ? `, ${loadedAppendedSymbols.length} agent-appended` : ""}.
+    </p>
+  {/if}
+  {#if checkedSymbols.length}
+    <p class="meta" data-testid="handoff-checked-symbols">
+      Symbols checked by preflight: {checkedSymbols.slice(0, 6).join(", ")}{checkedSymbols.length > 6 ? ` (+${checkedSymbols.length - 6} more)` : ""}
+    </p>
+  {/if}
+
   {#if preflightVerdict?.blocked}
     <div class="preflight-box" role="status" data-testid="handoff-preflight-conflicts">
       <p class="warn">{preflightVerdict.summary}</p>
@@ -646,6 +725,9 @@
       {/if}
       {#if preflightVerdict.offending_paths.length}
         <p class="meta">Affected files: {preflightVerdict.offending_paths.slice(0, 6).join(", ")}{preflightVerdict.offending_paths.length > 6 ? ` (+${preflightVerdict.offending_paths.length - 6} more)` : ""}</p>
+      {/if}
+      {#if conflictingSymbols.length}
+        <p class="meta" data-testid="handoff-preflight-symbol-conflicts">Conflicting symbols: {conflictingSymbols.slice(0, 6).join(", ")}{conflictingSymbols.length > 6 ? ` (+${conflictingSymbols.length - 6} more)` : ""}</p>
       {/if}
       {#if preflightVerdict.holding_lanes.length}
         <p class="meta">Held by: {preflightVerdict.holding_lanes.slice(0, 4).join(", ")}</p>

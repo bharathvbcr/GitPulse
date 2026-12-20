@@ -232,6 +232,7 @@ describe("strict preflight blocks and explicit override in wave planning", () =>
       [],
       undefined,
       preflights,
+      undefined,
       true,
     );
     expect(plan.chosen.map((c) => c.id)).toEqual(["a"]);

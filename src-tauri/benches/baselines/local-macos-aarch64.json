@@ -453,6 +453,46 @@
         }
       }
     },
+    "commit_graph_history": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 36.2,
+      "rows": {
+        "window 100k graph-off old: 20 git log --skip walks (read only)": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 7890000000,
+          "counters": {
+            "rows": 100001
+          }
+        },
+        "window 100k graph-off shipped: one cold walk (read and parse)": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 534000000,
+          "counters": {
+            "rows": 100001
+          }
+        },
+        "window 100k graph-on old: 20 git log --skip walks (read only)": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 1350000000,
+          "counters": {
+            "rows": 100001
+          }
+        },
+        "window 100k graph-on shipped: one cold walk (read and parse)": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 606000000,
+          "counters": {
+            "rows": 100001
+          }
+        }
+      }
+    },
     "graph_diff": {
       "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
       "smoke": false,
@@ -571,6 +611,84 @@
             "git_processes": 0,
             "nodes": 21,
             "parented": 19
+          }
+        }
+      }
+    },
+    "graph_window": {
+      "commit": "43f54d7fe82964f23ce45ac8e63e8cbf0770b240",
+      "smoke": false,
+      "cpu_count": 18,
+      "load1": 16.2,
+      "rows": {
+        "assemble 5k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 2150000,
+          "counters": {
+            "connections": 5415,
+            "rows": 5000
+          }
+        },
+        "assemble 30k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 15230000,
+          "counters": {
+            "connections": 32499,
+            "rows": 30000
+          }
+        },
+        "assemble 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 57940000,
+          "counters": {
+            "connections": 108332,
+            "rows": 100000
+          }
+        },
+        "serialize 5k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 1340000,
+          "counters": {
+            "payload_bytes": 2614229,
+            "rows": 5000
+          }
+        },
+        "serialize 30k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 8510000,
+          "counters": {
+            "payload_bytes": 15711050,
+            "rows": 30000
+          }
+        },
+        "serialize 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 28200000,
+          "counters": {
+            "payload_bytes": 52395766,
+            "rows": 100000
+          }
+        },
+        "decode 100k": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 137450000,
+          "counters": {
+            "payload_bytes": 52395766
+          }
+        },
+        "unchanged payload serialize": {
+          "n": 7,
+          "time_gated": true,
+          "min_ns": 4210,
+          "counters": {
+            "payload_bytes": 233
           }
         }
       }
@@ -819,43 +937,31 @@
           }
         },
         "transcript_pass 100k lines": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 4390312292,
           "counters": {
             "recorded": 100000,
             "transcripts": 1
-          },
-          "max_ns": 8096865166,
-          "metrics": {},
-          "min_ns": 4390312292,
-          "n": 15,
-          "p50_ns": 4867414166,
-          "p95_ns": 6151513041,
-          "time_gated": true
+          }
         },
         "transcript_pass 10k cwds": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 440687167,
           "counters": {
             "recorded": 10000,
             "transcripts": 1
-          },
-          "max_ns": 952406709,
-          "metrics": {},
-          "min_ns": 440687167,
-          "n": 15,
-          "p50_ns": 472977667,
-          "p95_ns": 858354833,
-          "time_gated": true
+          }
         },
         "transcript_pass 10k departed cwds": {
+          "n": 15,
+          "time_gated": true,
+          "min_ns": 473147833,
           "counters": {
             "recorded": 10000,
             "transcripts": 1
-          },
-          "max_ns": 1104766875,
-          "metrics": {},
-          "min_ns": 473147833,
-          "n": 15,
-          "p50_ns": 497403375,
-          "p95_ns": 761925542,
-          "time_gated": true
+          }
         }
       }
     },

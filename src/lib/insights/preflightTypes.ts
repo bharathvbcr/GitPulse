@@ -84,3 +84,48 @@ export interface LaunchPreflightParams {
   isolateWorktree?: boolean;
   promptText?: string;
 }
+
+export interface WaveBatchCandidate {
+  id: string;
+  title: string;
+  rank: number;
+  files: string[];
+  symbols: string[];
+}
+
+export interface WaveBatchConflictEdge {
+  from_id: string;
+  to_id: string;
+  kind: string;
+  detail: string;
+}
+
+export interface WaveBatchDeferred {
+  id: string;
+  title: string;
+  blocked_by_id: string;
+  blocked_by_title: string;
+  kind: string;
+  reason: string;
+}
+
+export interface WaveBatchWave {
+  wave_index: number;
+  candidate_ids: string[];
+}
+
+export interface WaveBatchPlanResult {
+  chosen_ids: string[];
+  waves: WaveBatchWave[];
+  deferred: WaveBatchDeferred[];
+  edges: WaveBatchConflictEdge[];
+  csr_graph_available: boolean;
+  degraded: boolean;
+  degraded_notice: string | null;
+}
+
+export interface WaveBatchPlanParams {
+  repoPath: string;
+  maxBatchSize: number;
+  candidates: WaveBatchCandidate[];
+}

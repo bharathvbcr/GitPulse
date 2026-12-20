@@ -147,6 +147,160 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
     await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Clone failed");
   });
 
+  it("cloneSource refreshes status, config, and ladder/preflight for the active wizard tool on success", async () => {
+    const clonedStatus = {
+      devmap: {
+        tool: "devmap",
+        installed: false,
+        path: null,
+        lookup: "missing",
+        version: null,
+        reason: null,
+        source_checkout: "/tmp/DevCouncil",
+        install_ready: true,
+        install_block: null,
+        install_command: "cargo install --path /tmp/DevCouncil/devmap",
+      },
+      manvi: {
+        tool: "manvi",
+        installed: false,
+        path: null,
+        lookup: "missing",
+        version: null,
+        reason: null,
+        source_checkout: null,
+        install_ready: false,
+        install_block: "no local checkout",
+        install_command: "go install",
+      },
+    };
+    const clonedConfig = {
+      config: {
+        version: 1,
+        devmap: { source_root: "/tmp/DevCouncil" },
+        manvi: {},
+        onboarding: { skipped_tools: [], dismissed: false },
+      },
+      path: "/tmp/tools.json",
+      stale: [],
+    };
+    const clonedLadder = {
+      tool: "devmap",
+      selected: "local_checkout",
+      rungs: [
+        { rung: "already_on_path", available: false, block: "missing", command: null, cost: "nothing" },
+        { rung: "prebuilt_release", available: false, block: "unavailable", command: null, cost: "seconds" },
+        { rung: "local_checkout", available: true, block: null, command: "cargo install --path /tmp/DevCouncil", cost: "1m" },
+      ],
+    };
+    const clonedPreflight = { tool: "devmap", ok: true, requirements: [], estimate: "1m" };
+
+    openSetupWizard("devmap", "source");
+    await flush();
+    vi.mocked(invoke).mockReset();
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_onboarding_clone_source") {
+        return { tool: "devmap", ok: true, path: "/tmp/DevCouncil", reason: null };
+      }
+      if (cmd === "cmd_tool_capability_refresh") return undefined;
+      if (cmd === "cmd_external_tools_status") return clonedStatus;
+      if (cmd === "cmd_tool_config_get") return clonedConfig;
+      if (cmd === "cmd_tool_ladder") return clonedLadder;
+      if (cmd === "cmd_tool_preflight") return clonedPreflight;
+      return {};
+    });
+
+    await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Cloned to /tmp/DevCouncil");
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_capability_refresh");
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status");
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_get");
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_ladder", { tool: "devmap" });
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_preflight", { tool: "devmap" });
+    expect(get(onboardingStore.status)?.devmap.source_checkout).toBe("/tmp/DevCouncil");
+    expect(get(onboardingStore.status)?.devmap.install_ready).toBe(true);
+    expect(get(onboardingStore.config)?.config.devmap.source_root).toBe("/tmp/DevCouncil");
+    expect(bestInstallRung(get(onboardingStore.ladder))).toBe("local_checkout");
+    expect(get(onboardingStore.preflight)).toEqual(clonedPreflight);
+  });
+
+  it("cloneSource does not refresh status, config, or ladder when clone fails or rejects", async () => {
+    openSetupWizard("devmap", "source");
+    await flush();
+    vi.mocked(invoke).mockReset();
+
+    vi.mocked(invoke).mockResolvedValue({ tool: "devmap", ok: false, path: null, reason: "permission denied" });
+    await expect(cloneSource("devmap", "/tmp")).resolves.toBe("permission denied");
+    expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toEqual(["cmd_onboarding_clone_source"]);
+
+    vi.mocked(invoke).mockReset();
+    vi.mocked(invoke).mockRejectedValue(new Error("network down"));
+    await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Clone failed: network down");
+    expect(vi.mocked(invoke).mock.calls.map(([cmd]) => cmd)).toEqual(["cmd_onboarding_clone_source"]);
+  });
+
+  it("cloneSource skips ladder refresh if the user switched wizard tools while cloning", async () => {
+    openSetupWizard("devmap", "source");
+    await flush();
+    vi.mocked(invoke).mockReset();
+
+    let releaseClone!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation((cmd: string) => {
+      if (cmd === "cmd_onboarding_clone_source") {
+        return new Promise((resolve) => {
+          releaseClone = resolve;
+        }) as never;
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return Promise.resolve({ tool: "manvi", selected: null, rungs: [] }) as never;
+      }
+      if (cmd === "cmd_tool_preflight") {
+        return Promise.resolve({ tool: "manvi", ok: true, requirements: [], estimate: "s" }) as never;
+      }
+      if (cmd === "cmd_external_tools_status") {
+        return Promise.resolve({ devmap: { tool: "devmap", installed: false }, manvi: { tool: "manvi", installed: false } }) as never;
+      }
+      if (cmd === "cmd_tool_config_get") {
+        return Promise.resolve({
+          config: { version: 1, devmap: { source_root: "/tmp/DevCouncil" }, manvi: {}, onboarding: { skipped_tools: [], dismissed: false } },
+          path: "/tmp/tools.json",
+          stale: [],
+        }) as never;
+      }
+      return Promise.resolve(undefined) as never;
+    });
+
+    const pending = cloneSource("devmap", "/tmp");
+    setWizardTool("manvi");
+    await flush();
+    const ladderCallsBeforeRelease = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_ladder").length;
+
+    releaseClone({ tool: "devmap", ok: true, path: "/tmp/DevCouncil", reason: null });
+    await expect(pending).resolves.toBe("Cloned to /tmp/DevCouncil");
+
+    const ladderCallsAfterRelease = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_tool_ladder");
+    expect(ladderCallsAfterRelease).toHaveLength(ladderCallsBeforeRelease);
+    expect(ladderCallsAfterRelease.every(([, args]) => (args as { tool?: string })?.tool === "manvi")).toBe(true);
+    expect(invoke).toHaveBeenCalledWith("cmd_external_tools_status");
+    expect(invoke).toHaveBeenCalledWith("cmd_tool_config_get");
+  });
+
+  it("cloneSource still returns the cloned path when post-clone refresh calls fail", async () => {
+    openSetupWizard("devmap", "source");
+    await flush();
+    vi.mocked(invoke).mockReset();
+
+    vi.mocked(invoke).mockImplementation(async (cmd: string) => {
+      if (cmd === "cmd_onboarding_clone_source") {
+        return { tool: "devmap", ok: true, path: "/tmp/DevCouncil", reason: null };
+      }
+      throw new Error("refresh failed");
+    });
+
+    await expect(cloneSource("devmap", "/tmp")).resolves.toBe("Cloned to /tmp/DevCouncil");
+    expect(get(onboardingStore.loadError)).toContain("refresh failed");
+  });
+
   it("the last step only claims completion for a passing verify of this tool", () => {
     const report = (tool: "devmap" | "manvi", ok: boolean) => ({ tool, ok, binary: null, detail: "" }) as never;
     expect(setupOutcome(null, "devmap")).toBe("skipped");

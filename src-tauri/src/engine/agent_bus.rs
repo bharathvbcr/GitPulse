@@ -938,6 +938,71 @@ pub struct LaunchPreflightVerdict {
     pub scan_errors: Vec<RadarScanError>,
 }
 
+/// Maximum number of ranked candidates evaluated by the conflict-graph wave
+/// batch planner (matches `waveLaunch.ts`'s top-20 candidate slice).
+pub const MAX_WAVE_PLANNER_CANDIDATES: usize = 20;
+
+/// One queued candidate task submitted to [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchCandidate {
+    pub id: String,
+    pub title: String,
+    pub rank: usize,
+    #[serde(default)]
+    pub files: Vec<String>,
+    #[serde(default)]
+    pub symbols: Vec<String>,
+}
+
+/// Input parameters for [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchPlanRequest {
+    pub repo_path: String,
+    pub max_batch_size: usize,
+    #[serde(default)]
+    pub candidates: Vec<WaveBatchCandidate>,
+}
+
+/// One conflict edge between two queued candidates in the wave conflict graph.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchConflictEdge {
+    pub from_id: String,
+    pub to_id: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+/// A queued candidate deferred from wave 1 because it conflicts with a chosen
+/// wave-1 task.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchDeferred {
+    pub id: String,
+    pub title: String,
+    pub blocked_by_id: String,
+    pub blocked_by_title: String,
+    pub kind: String,
+    pub reason: String,
+}
+
+/// One conflict-free wave in the ordered batch partition.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchWave {
+    pub wave_index: usize,
+    pub candidate_ids: Vec<String>,
+}
+
+/// Deterministic conflict-graph schedule returned by [`plan_wave_batch`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaveBatchPlanResult {
+    pub chosen_ids: Vec<String>,
+    pub waves: Vec<WaveBatchWave>,
+    pub deferred: Vec<WaveBatchDeferred>,
+    pub edges: Vec<WaveBatchConflictEdge>,
+    pub csr_graph_available: bool,
+    pub degraded: bool,
+    pub degraded_notice: Option<String>,
+}
+
 /// Per-worktree dirty-node scan results, tallied so a failed scan is never counted as done.
 #[derive(Default)]
 struct OverlayScan {
@@ -7118,6 +7183,83 @@ fn compute_semantic_conflicts(
     conflicts
 }
 
+/// Study 009 double-gated multi-hop semantic collision prediction extending
+/// [`compute_semantic_conflicts`] with bounded k-hop CSR blast-radius intersection,
+/// colliding symbol names, edge paths, and optional DevMap MCP AST checks.
+#[cfg(feature = "research-semantic-collision")]
+pub fn compute_semantic_conflicts_multihop(
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::compute_multihop_semantic_conflicts(
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 009 double-gated multi-hop preflight check extending `preflight_lane_change`
+/// with bounded k-hop CSR blast-radius intersection and colliding symbol metadata.
+#[cfg(feature = "research-semantic-collision")]
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_lane_change_multihop(
+    checkout_ref: &str,
+    cand_branch: Option<&str>,
+    cand_bits: &RoaringBitmap,
+    overlays: &[(String, Option<String>, RoaringBitmap)],
+    csr: &devmap_store::CsrGraphReader,
+    symbol_table: &crate::engine::research_semantic_collision::CsrSymbolTable,
+    config: &crate::engine::research_semantic_collision::MultiHopConfig,
+    repo_opt: Option<&Path>,
+) -> Result<
+    Vec<crate::engine::research_semantic_collision::MultiHopSemanticConflict>,
+    crate::engine::research_semantic_collision::SemanticCollisionError,
+> {
+    crate::engine::research_semantic_collision::preflight_multihop_lane_change(
+        checkout_ref,
+        cand_branch,
+        cand_bits,
+        overlays,
+        csr,
+        symbol_table,
+        config,
+        repo_opt,
+    )
+}
+
+/// Study 010 double-gated complexity-adaptive provider-class fan-out extending
+/// [`resolve_provider_class`] with deterministic local-metric target capping.
+#[cfg(feature = "research-task-routing")]
+pub fn resolve_provider_class_adaptive(
+    peers: &[ReconciledPeer],
+    target: &str,
+    from_peer: &str,
+    metrics: &crate::engine::research_task_routing::RepoComplexityMetrics,
+) -> Result<
+    (
+        Vec<ReconciledPeer>,
+        crate::engine::research_task_routing::BusFanoutRecommendation,
+    ),
+    crate::engine::research_task_routing::TaskRoutingError,
+> {
+    let mut matched = resolve_provider_class(peers, target, from_peer).map_err(|e| {
+        crate::engine::research_task_routing::TaskRoutingError::OperationFailed(format!("{e:?}"))
+    })?;
+    matched.sort_by(|a, b| a.record.peer_id.cmp(&b.record.peer_id));
+    let rec =
+        crate::engine::research_task_routing::recommend_agent_bus_fanout(metrics, matched.len())?;
+    matched.truncate(rec.max_targets);
+    Ok((matched, rec))
+}
+
 fn merge_file_claims_into_radar_holders(
     repo: &Path,
     lanes: &[AgentLaneClaim],
@@ -7299,6 +7441,206 @@ fn radar_odb_conflicts(
     (conflicts, mc.truncated, errors)
 }
 
+/// Resolves user-supplied peer Git refs (such as fetched `refs/waylode/pr/<n>/head`
+/// refs in CI) into read-only synthetic `WorktreeInfo` lanes for ODB merge-tree
+/// comparison against local worktrees.
+fn resolve_peer_ref_lanes(
+    anchor_path: &Path,
+    peer_refs: &[String],
+    scan_errors: &mut Vec<RadarScanError>,
+) -> Vec<WorktreeInfo> {
+    let mut seen = HashSet::new();
+    let mut lanes = Vec::new();
+    for raw in peer_refs {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || !seen.insert(trimmed.to_string()) {
+            continue;
+        }
+        let valid = !trimmed.starts_with('-')
+            && !trimmed.contains('\0')
+            && !trimmed.chars().any(|c| c.is_control())
+            && (crate::engine::git_writer::is_full_oid(trimmed)
+                || crate::engine::git_writer::validate_ref_name(trimmed).is_ok());
+        if !valid {
+            scan_errors.push(RadarScanError {
+                worktree: trimmed.to_string(),
+                error: format!("invalid peer ref name: {trimmed:?}"),
+            });
+            continue;
+        }
+        let spec = format!("{trimmed}^{{commit}}");
+        match crate::engine::git_cli::git_text(anchor_path, &["rev-parse", "--verify", &spec]) {
+            Ok(out) => {
+                let oid = out.trim();
+                if crate::engine::git_writer::is_full_oid(oid) {
+                    lanes.push(WorktreeInfo {
+                        path: format!("peer-ref:{trimmed}"),
+                        name: trimmed.to_string(),
+                        head: oid.to_string(),
+                        branch: Some(trimmed.to_string()),
+                        is_bare: false,
+                        is_detached: false,
+                        is_main: false,
+                        is_locked: false,
+                        is_prunable: false,
+                        dirty_files: None,
+                        diff_stat: None,
+                        main_divergence: None,
+                        active_routes: Vec::new(),
+                        scan_note: None,
+                        status_read: crate::engine::worktree::StatusRead::NotRead,
+                    });
+                } else {
+                    scan_errors.push(RadarScanError {
+                        worktree: trimmed.to_string(),
+                        error: format!("peer ref {trimmed:?} did not resolve to a commit OID"),
+                    });
+                }
+            }
+            Err(err) => {
+                scan_errors.push(RadarScanError {
+                    worktree: trimmed.to_string(),
+                    error: format!(
+                        "failed to resolve peer ref {trimmed:?}: {}",
+                        err.into_message()
+                    ),
+                });
+            }
+        }
+    }
+    lanes
+}
+
+/// Runs Layer 3 ODB merge conflict checks across local worktrees and optional
+/// supplied peer Git refs via quarantined `git merge-tree --write-tree`.
+///
+/// Local worktrees are compared pairwise via `radar_odb_conflicts`. When
+/// `peer_lanes` is non-empty, each local worktree is also compared against each
+/// peer lane (even when only one local checkout exists, such as a CI runner),
+/// without comparing peer lanes against each other.
+fn radar_odb_conflicts_with_peer_refs(
+    anchor_path: &Path,
+    non_bare: &[&WorktreeInfo],
+    peer_lanes: &[WorktreeInfo],
+    active_paths: &HashSet<String>,
+    max_pairs: usize,
+    odb_budget: Duration,
+) -> (Vec<OdbPairConflict>, bool, Vec<RadarScanError>) {
+    let started = Instant::now();
+    let deadline = started.checked_add(odb_budget).unwrap_or(started);
+
+    let (mut conflicts, mut truncated, mut errors) =
+        radar_odb_conflicts(anchor_path, non_bare, active_paths, max_pairs, odb_budget);
+
+    if peer_lanes.is_empty() || non_bare.is_empty() {
+        return (conflicts, truncated, errors);
+    }
+
+    let remaining_budget = deadline.saturating_duration_since(Instant::now());
+    if remaining_budget.is_zero() {
+        errors.push(RadarScanError {
+            worktree: anchor_path.to_string_lossy().into_owned(),
+            error: "ODB peer-ref merge layer skipped: 25s radar budget exhausted".to_string(),
+        });
+        return (conflicts, true, errors);
+    }
+
+    if let Err(reason) = crate::engine::object_quarantine::refuse_partial_clone(anchor_path) {
+        errors.push(RadarScanError {
+            worktree: anchor_path.to_string_lossy().into_owned(),
+            error: format!(
+                "ODB peer-ref merge layer skipped: {}",
+                reason.into_message()
+            ),
+        });
+        return (conflicts, truncated, errors);
+    }
+
+    // Prioritize the main/anchor worktree first so CI single-checkout and primary
+    // worktree pairs always consume budget before secondary worktrees.
+    let mut ordered_local: Vec<&WorktreeInfo> = non_bare.to_vec();
+    ordered_local.sort_by_key(|w| (!w.is_main, w.path.as_str()));
+
+    let mut stream: Option<Result<crate::engine::object_quarantine::MergeTreeStream, String>> =
+        None;
+    let mut pairs_checked = 0usize;
+    let pair_budget_cap = Duration::from_secs(5);
+
+    'outer: for local in ordered_local {
+        if !crate::engine::git_writer::is_full_oid(&local.head) {
+            continue;
+        }
+        for peer in peer_lanes {
+            if !crate::engine::git_writer::is_full_oid(&peer.head) || local.head == peer.head {
+                continue;
+            }
+            if pairs_checked >= max_pairs {
+                truncated = true;
+                break 'outer;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                truncated = true;
+                errors.push(RadarScanError {
+                    worktree: anchor_path.to_string_lossy().into_owned(),
+                    error: "ODB peer-ref merge layer truncated: 25s radar budget exhausted"
+                        .to_string(),
+                });
+                break 'outer;
+            }
+            pairs_checked += 1;
+            let stream_res = stream.get_or_insert_with(|| {
+                crate::engine::object_quarantine::ObjectQuarantine::open_stream(
+                    anchor_path,
+                    deadline,
+                )
+                .map_err(|err| err.to_string())
+            });
+            let verdict = match stream_res {
+                Ok(active_stream) => {
+                    let pair_deadline = now
+                        .checked_add(pair_budget_cap)
+                        .unwrap_or(deadline)
+                        .min(deadline);
+                    active_stream.merge_candidate_until(&local.head, &peer.head, pair_deadline)
+                }
+                Err(reason) => MergeCandidate::Unknown {
+                    reason: reason.clone(),
+                },
+            };
+            match verdict {
+                MergeCandidate::Clean { .. } => {}
+                MergeCandidate::Conflict { paths, paths_total } => {
+                    conflicts.push(OdbPairConflict {
+                        worktree_a: local.path.clone(),
+                        branch_a: local.branch.clone(),
+                        worktree_b: peer.path.clone(),
+                        branch_b: peer.branch.clone(),
+                        state: "conflict".to_string(),
+                        paths,
+                        paths_total,
+                        reason: None,
+                    });
+                }
+                MergeCandidate::Unknown { reason } => {
+                    conflicts.push(OdbPairConflict {
+                        worktree_a: local.path.clone(),
+                        branch_a: local.branch.clone(),
+                        worktree_b: peer.path.clone(),
+                        branch_b: peer.branch.clone(),
+                        state: "unknown".to_string(),
+                        paths: Vec::new(),
+                        paths_total: 0,
+                        reason: Some(reason),
+                    });
+                }
+            }
+        }
+    }
+
+    (conflicts, truncated, errors)
+}
+
 struct RadarScanInternal {
     report: ParallelAgentRadarReport,
     anchor_path: PathBuf,
@@ -7309,7 +7651,10 @@ struct RadarScanInternal {
     deadline: Instant,
 }
 
-fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanInternal, CommandError> {
+fn scan_parallel_agent_radar_internal(
+    repo_path: &str,
+    peer_refs: &[String],
+) -> Result<RadarScanInternal, CommandError> {
     let radar_started = Instant::now();
     let radar_deadline = radar_started + RADAR_TOTAL_BUDGET;
     let overlay_deadline = radar_started + RADAR_OVERLAY_BUDGET;
@@ -7371,10 +7716,12 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
             active_paths.insert(wt.clone());
         }
     }
+    let peer_lanes = resolve_peer_ref_lanes(&anchor_path, peer_refs, &mut scan_errors);
     let odb_budget = RADAR_ODB_BUDGET.min(radar_deadline.saturating_duration_since(Instant::now()));
-    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts(
+    let (odb_merge_conflicts, odb_truncated, odb_errors) = radar_odb_conflicts_with_peer_refs(
         &anchor_path,
         &non_bare,
+        &peer_lanes,
         &active_paths,
         crate::tool_config::fleet_limits().max_odb_radar_pairs,
         odb_budget,
@@ -7406,55 +7753,321 @@ fn scan_parallel_agent_radar_internal(repo_path: &str) -> Result<RadarScanIntern
     })
 }
 
-/// Study 008 opt-in deterministic watchdog telemetry & read-only bus status.
+/// Study 008 consolidated opt-in deterministic watchdog telemetry, legacy-safe
+/// `watchdog.json` persistence, read-only bus status, and deduplicated advisory
+/// emission.
 ///
-/// Compiled only behind `--features research-drift-watchdog` and refused at
-/// runtime unless `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1` is set. All state lives
-/// under `<git-common-dir>/gitpulse/lanes/watchdog.json` with zero working-tree
-/// or Git-ref mutations and zero proactive collision push.
-#[cfg(feature = "research-drift-watchdog")]
+/// Compiled only behind `--features research-watchdog` and refused at runtime
+/// unless `WAYLODE_RESEARCH_WATCHDOG=1` is set. All state lives under
+/// `<git-common-dir>/gitpulse/lanes/watchdog.json` using canonical schema v2
+/// (`BTreeMap<String, LaneWatchdogTelemetry>` + `emitted_fingerprints`), written
+/// atomically with `0600` permissions under `.bus.lock` with zero working-tree
+/// or Git-ref mutations.
+#[cfg(feature = "research-watchdog")]
 pub mod watchdog {
     use super::*;
-    use crate::engine::research_drift_watchdog::{
-        evaluate_lanes_sweep, oscillation::append_bounded_sample, require_runtime_flag,
-        FileHashSample, LaneWatchdogInput, WatchdogConfig, WatchdogError, WatchdogSweepReport,
-        DEFAULT_HASH_WINDOW_SIZE,
+    use crate::engine::research_watchdog::{
+        append_bounded_sample, evaluate_lanes_sweep, normalize_rel_path, require_runtime_flag,
+        FileHashSample, LaneWatchdogInput, LaneWatchdogTelemetry, WatchdogConfig, WatchdogError,
+        WatchdogFinding, WatchdogSweepReport, DEFAULT_HASH_WINDOW_SIZE,
+        MAX_TRACKED_FILES_PER_SUBJECT,
     };
+    use std::collections::BTreeMap;
 
-    const WATCHDOG_FILE: &str = "watchdog.json";
+    pub const WATCHDOG_FILE: &str = "watchdog.json";
+    pub const WATCHDOG_SCHEMA_VERSION: u32 = 2;
+    const MAX_WATCHDOG_FILE_BYTES: u64 = 4 * 1024 * 1024;
     const MAX_WATCHDOG_LANES: usize = 256;
-    const MAX_TOUCHED_FILES_PER_LANE: usize = 128;
+    const MAX_EMITTED_FINGERPRINTS: usize = 512;
 
-    #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
-    pub struct WatchdogLaneRecord {
-        pub agent_id: String,
-        #[serde(default, skip_serializing_if = "Option::is_none")]
-        pub branch: Option<String>,
-        pub last_heartbeat_ms: u64,
+    /// Canonical schema-versioned `watchdog.json` store (schema v2).
+    #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+    pub struct WatchdogStore {
+        pub schema_version: u32,
         #[serde(default)]
-        pub consecutive_retries: u32,
+        pub lanes: BTreeMap<String, LaneWatchdogTelemetry>,
         #[serde(default)]
-        pub file_hash_history: Vec<FileHashSample>,
-        #[serde(default)]
-        pub touched_files: Vec<String>,
-        #[serde(default)]
-        pub lease_scopes: Vec<String>,
+        pub emitted_fingerprints: BTreeMap<String, u64>,
     }
 
-    #[derive(Debug, Clone, Serialize, Deserialize)]
-    struct WatchdogState {
-        #[serde(default = "default_bus_schema_version")]
-        version: u32,
-        lanes: Vec<WatchdogLaneRecord>,
-    }
-
-    impl Default for WatchdogState {
+    impl Default for WatchdogStore {
         fn default() -> Self {
             Self {
-                version: AGENT_BUS_SCHEMA_VERSION,
-                lanes: Vec::new(),
+                schema_version: WATCHDOG_SCHEMA_VERSION,
+                lanes: BTreeMap::new(),
+                emitted_fingerprints: BTreeMap::new(),
             }
         }
+    }
+
+    impl WatchdogStore {
+        fn clamp_bounds(&mut self) {
+            self.schema_version = WATCHDOG_SCHEMA_VERSION;
+            while self.lanes.len() > MAX_WATCHDOG_LANES {
+                if let Some(oldest_key) = self
+                    .lanes
+                    .iter()
+                    .min_by_key(|(_, tel)| tel.last_heartbeat_ms)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.lanes.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+            while self.emitted_fingerprints.len() > MAX_EMITTED_FINGERPRINTS {
+                if let Some(oldest_key) = self
+                    .emitted_fingerprints
+                    .iter()
+                    .min_by_key(|(_, ts)| *ts)
+                    .map(|(k, _)| k.clone())
+                {
+                    self.emitted_fingerprints.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Parses canonical v2 `watchdog.json` bytes or migrates legacy PR #2099
+    /// (array `lanes`) and PR #2093 (map `lanes` with raw string hash histories)
+    /// formats without failing deserialization.
+    pub fn load_store_from_bytes(bytes: &[u8]) -> WatchdogStore {
+        if bytes.iter().all(|b| b.is_ascii_whitespace()) {
+            return WatchdogStore::default();
+        }
+        let Ok(value) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+            return WatchdogStore::default();
+        };
+        let Some(obj) = value.as_object() else {
+            return WatchdogStore::default();
+        };
+
+        // Fast path: canonical schema v2.
+        if obj.get("schema_version").and_then(|v| v.as_u64())
+            == Some(u64::from(WATCHDOG_SCHEMA_VERSION))
+        {
+            if let Ok(mut store) = serde_json::from_value::<WatchdogStore>(value.clone()) {
+                store.clamp_bounds();
+                return store;
+            }
+        }
+
+        let mut store = WatchdogStore::default();
+
+        // Preserve any legacy `emitted_fingerprints` map (PR #2093).
+        if let Some(fps) = obj.get("emitted_fingerprints").and_then(|v| v.as_object()) {
+            for (k, v) in fps {
+                if let Some(ts) = v.as_u64() {
+                    store.emitted_fingerprints.insert(k.clone(), ts);
+                }
+            }
+        }
+
+        match obj.get("lanes") {
+            // Legacy PR #2099 array format: `lanes: [{ agent_id, branch, last_heartbeat_ms, ... }]`.
+            Some(serde_json::Value::Array(items)) => {
+                for item in items {
+                    let Some(rec) = item.as_object() else {
+                        continue;
+                    };
+                    let Some(agent_id) = rec
+                        .get("agent_id")
+                        .and_then(|v| v.as_str())
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    else {
+                        continue;
+                    };
+                    let mut tel = LaneWatchdogTelemetry::new(
+                        rec.get("last_heartbeat_ms")
+                            .and_then(|v| v.as_u64())
+                            .unwrap_or(0),
+                    );
+                    tel.branch = rec
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    tel.consecutive_retries = rec
+                        .get("consecutive_retries")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(touched) = rec.get("touched_files").and_then(|v| v.as_array()) {
+                        for f in touched.iter().filter_map(|v| v.as_str()) {
+                            let norm =
+                                normalize_rel_path(f).unwrap_or_else(|_| f.trim().to_string());
+                            if !norm.is_empty()
+                                && tel.touched_files.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                            {
+                                tel.touched_files.insert(norm);
+                            }
+                        }
+                    }
+                    if let Some(leases) = rec.get("lease_scopes").and_then(|v| v.as_array()) {
+                        tel.lease_scopes = leases
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(samples) = rec.get("file_hash_history").and_then(|v| v.as_array()) {
+                        for sample_val in samples {
+                            if let Ok(sample) =
+                                serde_json::from_value::<FileHashSample>(sample_val.clone())
+                            {
+                                let key = normalize_rel_path(&sample.path)
+                                    .unwrap_or_else(|_| sample.path.trim().to_string());
+                                if key.is_empty() || sample.sha256.trim().is_empty() {
+                                    continue;
+                                }
+                                if tel.file_hash_history.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                                    || tel.file_hash_history.contains_key(&key)
+                                {
+                                    let entry =
+                                        tel.file_hash_history.entry(key.clone()).or_default();
+                                    append_bounded_sample(
+                                        entry,
+                                        FileHashSample {
+                                            path: key,
+                                            sha256: sample.sha256,
+                                            observed_at_ms: sample.observed_at_ms,
+                                        },
+                                        DEFAULT_HASH_WINDOW_SIZE,
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    store.lanes.insert(agent_id.to_string(), tel);
+                }
+            }
+            // Legacy PR #2093 map format: `lanes: { "<agent_id>": { last_heartbeat_ms, file_hash_history: { path: [hash, ...] }, ... } }`.
+            Some(serde_json::Value::Object(map)) => {
+                for (agent_id, item) in map {
+                    let Some(rec) = item.as_object() else {
+                        continue;
+                    };
+                    let hb = rec
+                        .get("last_heartbeat_ms")
+                        .and_then(|v| v.as_u64())
+                        .unwrap_or(0);
+                    let mut tel = LaneWatchdogTelemetry::new(hb);
+                    tel.branch = rec
+                        .get("branch")
+                        .and_then(|v| v.as_str())
+                        .map(str::to_string);
+                    tel.consecutive_retries = rec
+                        .get("consecutive_retries")
+                        .and_then(|v| v.as_u64())
+                        .and_then(|v| u32::try_from(v).ok())
+                        .unwrap_or(0);
+                    if let Some(touched) = rec.get("touched_files").and_then(|v| v.as_array()) {
+                        for f in touched.iter().filter_map(|v| v.as_str()) {
+                            let norm =
+                                normalize_rel_path(f).unwrap_or_else(|_| f.trim().to_string());
+                            if !norm.is_empty()
+                                && tel.touched_files.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                            {
+                                tel.touched_files.insert(norm);
+                            }
+                        }
+                    }
+                    if let Some(leases) = rec.get("lease_scopes").and_then(|v| v.as_array()) {
+                        tel.lease_scopes = leases
+                            .iter()
+                            .filter_map(|v| v.as_str().map(str::to_string))
+                            .collect();
+                    }
+                    if let Some(hist_map) = rec.get("file_hash_history").and_then(|v| v.as_object())
+                    {
+                        for (raw_path, hashes_val) in hist_map {
+                            let Some(arr) = hashes_val.as_array() else {
+                                continue;
+                            };
+                            let key = normalize_rel_path(raw_path)
+                                .unwrap_or_else(|_| raw_path.trim().to_string());
+                            if key.is_empty() {
+                                continue;
+                            }
+                            if tel.file_hash_history.len() >= MAX_TRACKED_FILES_PER_SUBJECT
+                                && !tel.file_hash_history.contains_key(&key)
+                            {
+                                continue;
+                            }
+                            let entry = tel.file_hash_history.entry(key.clone()).or_default();
+                            for h in arr {
+                                if let Some(hash_str) = h.as_str() {
+                                    if !hash_str.trim().is_empty() {
+                                        append_bounded_sample(
+                                            entry,
+                                            FileHashSample {
+                                                path: key.clone(),
+                                                sha256: hash_str.trim().to_string(),
+                                                observed_at_ms: hb,
+                                            },
+                                            DEFAULT_HASH_WINDOW_SIZE,
+                                        );
+                                    }
+                                } else if let Ok(sample) =
+                                    serde_json::from_value::<FileHashSample>(h.clone())
+                                {
+                                    if !sample.sha256.trim().is_empty() {
+                                        append_bounded_sample(
+                                            entry,
+                                            FileHashSample {
+                                                path: key.clone(),
+                                                sha256: sample.sha256,
+                                                observed_at_ms: sample.observed_at_ms,
+                                            },
+                                            DEFAULT_HASH_WINDOW_SIZE,
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    store.lanes.insert(agent_id.clone(), tel);
+                }
+            }
+            _ => {}
+        }
+
+        store.clamp_bounds();
+        store
+    }
+
+    fn read_store_bounded(path: &Path) -> Result<WatchdogStore, CommandError> {
+        let meta = match fs::metadata(path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(WatchdogStore::default());
+            }
+            Err(err) => {
+                return Err(CommandError::from(format!(
+                    "stat {}: {err}",
+                    path.display()
+                )));
+            }
+        };
+        if meta.len() > MAX_WATCHDOG_FILE_BYTES {
+            return Err(CommandError::from(format!(
+                "{} exceeds {} byte limit",
+                path.display(),
+                MAX_WATCHDOG_FILE_BYTES
+            )));
+        }
+        let bytes = fs::read(path)
+            .map_err(|e| CommandError::from(format!("read {}: {e}", path.display())))?;
+        Ok(load_store_from_bytes(&bytes))
+    }
+
+    fn write_store_atomic(path: &Path, store: &mut WatchdogStore) -> Result<(), CommandError> {
+        store.clamp_bounds();
+        let bytes = serde_json::to_vec_pretty(store)
+            .map_err(|e| CommandError::from(format!("serialize watchdog state: {e}")))?;
+        write_durable_atomic_0600(path, &bytes)
+            .map_err(|e| CommandError::from(format!("write {}: {e}", path.display())))
     }
 
     /// Incremental telemetry observation recorded for a lane in `watchdog.json`.
@@ -7470,11 +8083,11 @@ pub mod watchdog {
     }
 
     /// Records bounded watchdog telemetry for a lane under
-    /// `<git-common-dir>/gitpulse/lanes/watchdog.json`.
-    pub fn record_watchdog_observation(
+    /// `<git-common-dir>/gitpulse/lanes/watchdog.json` (canonical schema v2).
+    pub fn record_observation(
         repo_path: &str,
         obs: WatchdogObservation,
-    ) -> Result<WatchdogLaneRecord, WatchdogError> {
+    ) -> Result<LaneWatchdogTelemetry, WatchdogError> {
         require_runtime_flag()?;
         let agent = sanitize_token("agent_id", &obs.agent_id, 128)
             .map_err(|e| WatchdogError::Storage(e.into_message()))?;
@@ -7485,79 +8098,145 @@ pub mod watchdog {
 
         with_bus_lock(&lanes_dir, true, || {
             let path = lanes_dir.join(WATCHDOG_FILE);
-            let mut state: WatchdogState = read_json_bounded(&path, 4 * 1024 * 1024)?;
+            let mut store = read_store_bounded(&path)?;
             let now = obs.heartbeat_ms.unwrap_or_else(now_epoch_ms);
 
-            let record =
-                if let Some(existing) = state.lanes.iter_mut().find(|l| l.agent_id == agent) {
-                    if let Some(branch) = obs.branch {
-                        existing.branch = Some(branch);
-                    }
-                    if let Some(hb) = obs.heartbeat_ms {
-                        existing.last_heartbeat_ms = hb;
-                    }
-                    if let Some(retries) = obs.consecutive_retries {
-                        existing.consecutive_retries = retries;
-                    }
-                    for sample in obs.file_hash_samples {
-                        append_bounded_sample(
-                            &mut existing.file_hash_history,
-                            sample,
-                            DEFAULT_HASH_WINDOW_SIZE,
-                        );
-                    }
-                    if !obs.touched_files.is_empty() {
-                        let mut merged: BTreeSet<String> =
-                            existing.touched_files.iter().cloned().collect();
-                        for f in obs.touched_files {
-                            merged.insert(f);
-                        }
-                        existing.touched_files = merged
-                            .into_iter()
-                            .take(MAX_TOUCHED_FILES_PER_LANE)
-                            .collect();
-                    }
-                    if let Some(leases) = obs.lease_scopes {
-                        existing.lease_scopes = leases;
-                    }
-                    existing.clone()
-                } else {
-                    let mut history = Vec::new();
-                    for sample in obs.file_hash_samples {
-                        append_bounded_sample(&mut history, sample, DEFAULT_HASH_WINDOW_SIZE);
-                    }
-                    let mut touched: Vec<String> = obs
-                        .touched_files
-                        .into_iter()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .take(MAX_TOUCHED_FILES_PER_LANE)
-                        .collect();
-                    touched.sort();
-                    let rec = WatchdogLaneRecord {
-                        agent_id: agent.clone(),
-                        branch: obs.branch,
-                        last_heartbeat_ms: now,
-                        consecutive_retries: obs.consecutive_retries.unwrap_or(0),
-                        file_hash_history: history,
-                        touched_files: touched,
-                        lease_scopes: obs.lease_scopes.unwrap_or_default(),
-                    };
-                    if state.lanes.len() >= MAX_WATCHDOG_LANES {
-                        state.lanes.sort_by_key(|l| l.last_heartbeat_ms);
-                        let overflow = state.lanes.len() + 1 - MAX_WATCHDOG_LANES;
-                        state.lanes.drain(0..overflow);
-                    }
-                    state.lanes.push(rec.clone());
-                    rec
-                };
+            let entry = store
+                .lanes
+                .entry(agent)
+                .or_insert_with(|| LaneWatchdogTelemetry::new(now));
+            if let Some(branch) = obs.branch {
+                entry.branch = Some(branch);
+            }
+            if let Some(hb) = obs.heartbeat_ms {
+                entry.last_heartbeat_ms = hb;
+            }
+            if let Some(retries) = obs.consecutive_retries {
+                entry.consecutive_retries = retries;
+            }
+            for sample in obs.file_hash_samples {
+                let key = normalize_rel_path(&sample.path)
+                    .unwrap_or_else(|_| sample.path.trim().to_string());
+                if key.is_empty() || sample.sha256.trim().is_empty() {
+                    continue;
+                }
+                if entry.touched_files.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                    || entry.touched_files.contains(&key)
+                {
+                    entry.touched_files.insert(key.clone());
+                }
+                if entry.file_hash_history.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                    || entry.file_hash_history.contains_key(&key)
+                {
+                    let hist = entry.file_hash_history.entry(key.clone()).or_default();
+                    append_bounded_sample(
+                        hist,
+                        FileHashSample {
+                            path: key,
+                            sha256: sample.sha256,
+                            observed_at_ms: sample.observed_at_ms,
+                        },
+                        DEFAULT_HASH_WINDOW_SIZE,
+                    );
+                }
+            }
+            for f in obs.touched_files {
+                let key = normalize_rel_path(&f).unwrap_or_else(|_| f.trim().to_string());
+                if !key.is_empty()
+                    && (entry.touched_files.len() < MAX_TRACKED_FILES_PER_SUBJECT
+                        || entry.touched_files.contains(&key))
+                {
+                    entry.touched_files.insert(key);
+                }
+            }
+            if let Some(leases) = obs.lease_scopes {
+                entry.lease_scopes = leases;
+            }
+            let cloned = entry.clone();
+            write_store_atomic(&path, &mut store)?;
+            Ok(cloned)
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))
+    }
 
-            state.lanes.sort_by(|a, b| a.agent_id.cmp(&b.agent_id));
-            let bytes = serde_json::to_vec_pretty(&state)
-                .map_err(|e| CommandError::from(format!("serialize watchdog state: {e}")))?;
-            write_durable_atomic_0600(&path, &bytes)
-                .map_err(|e| CommandError::from(format!("write {}: {e}", path.display())))?;
-            Ok(record)
+    /// Records a heartbeat for `agent_id` in canonical `watchdog.json`.
+    pub fn record_heartbeat(
+        repo_path: &str,
+        agent_id: &str,
+        now_ms: u64,
+    ) -> Result<(), WatchdogError> {
+        require_runtime_flag()?;
+        let clean_agent = sanitize_token("agent_id", agent_id, 128)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        fs::create_dir_all(&lanes_dir)
+            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
+        with_bus_lock(&lanes_dir, true, || {
+            let path = lanes_dir.join(WATCHDOG_FILE);
+            let mut store = read_store_bounded(&path)?;
+            store
+                .lanes
+                .entry(clean_agent)
+                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
+                .record_heartbeat(now_ms);
+            write_store_atomic(&path, &mut store)
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))
+    }
+
+    /// Records a retry outcome (`failed = true` increments consecutive retries; `false` resets).
+    pub fn record_retry(
+        repo_path: &str,
+        agent_id: &str,
+        failed: bool,
+        now_ms: u64,
+    ) -> Result<(), WatchdogError> {
+        require_runtime_flag()?;
+        let clean_agent = sanitize_token("agent_id", agent_id, 128)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        fs::create_dir_all(&lanes_dir)
+            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
+        with_bus_lock(&lanes_dir, true, || {
+            let path = lanes_dir.join(WATCHDOG_FILE);
+            let mut store = read_store_bounded(&path)?;
+            store
+                .lanes
+                .entry(clean_agent)
+                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
+                .record_retry(failed, now_ms);
+            write_store_atomic(&path, &mut store)
+        })
+        .map_err(|e| WatchdogError::Storage(e.into_message()))
+    }
+
+    /// Records a file edit and its content hash for oscillation and scope-drift detection.
+    pub fn record_file_edit(
+        repo_path: &str,
+        agent_id: &str,
+        file_path: &str,
+        content_hash: &str,
+        now_ms: u64,
+        window: usize,
+    ) -> Result<(), WatchdogError> {
+        require_runtime_flag()?;
+        let clean_agent = sanitize_token("agent_id", agent_id, 128)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        fs::create_dir_all(&lanes_dir)
+            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
+        with_bus_lock(&lanes_dir, true, || {
+            let path = lanes_dir.join(WATCHDOG_FILE);
+            let mut store = read_store_bounded(&path)?;
+            store
+                .lanes
+                .entry(clean_agent)
+                .or_insert_with(|| LaneWatchdogTelemetry::new(now_ms))
+                .record_file_edit(file_path, content_hash, now_ms, window);
+            write_store_atomic(&path, &mut store)
         })
         .map_err(|e| WatchdogError::Storage(e.into_message()))
     }
@@ -7565,9 +8244,9 @@ pub mod watchdog {
     /// Strictly read-only bus status sweep over `claims.json`, `peers.json`, and
     /// `watchdog.json` under `<git-common-dir>/gitpulse/lanes/`.
     ///
-    /// Performs zero working-tree mutations, zero Git-ref mutations, and zero
-    /// proactive collision radar pushes.
-    pub fn read_watchdog_bus_status(
+    /// Performs zero writes to `watchdog.json`, zero working-tree mutations, and
+    /// zero Git-ref mutations.
+    pub fn read_status(
         repo_path: &str,
         now_ms: u64,
         config: &WatchdogConfig,
@@ -7577,14 +8256,13 @@ pub mod watchdog {
         let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
             .map_err(|e| WatchdogError::Storage(e.into_message()))?;
 
-        let (claims, peers, telemetry) = with_bus_lock(&lanes_dir, false, || {
+        let (claims, peers, store) = with_bus_lock(&lanes_dir, false, || {
             let claims: ClaimsState =
                 read_json_bounded(&lanes_dir.join(CLAIMS_FILE), 4 * 1024 * 1024)?;
             let peers: PeersState =
                 read_json_bounded(&lanes_dir.join(PEERS_FILE), 4 * 1024 * 1024)?;
-            let watchdog: WatchdogState =
-                read_json_bounded(&lanes_dir.join(WATCHDOG_FILE), 4 * 1024 * 1024)?;
-            Ok((claims.lanes, peers.peers, watchdog.lanes))
+            let watchdog = read_store_bounded(&lanes_dir.join(WATCHDOG_FILE))?;
+            Ok((claims.lanes, peers.peers, watchdog))
         })
         .map_err(|e| WatchdogError::Storage(e.into_message()))?;
 
@@ -7593,63 +8271,163 @@ pub mod watchdog {
             peer_heartbeat_by_id.insert(p.peer_id.as_str(), p.updated_at_ms);
         }
 
-        let mut telemetry_by_id: HashMap<&str, &WatchdogLaneRecord> = HashMap::new();
-        for rec in &telemetry {
-            telemetry_by_id.insert(rec.agent_id.as_str(), rec);
-        }
-
         let mut seen_ids: BTreeSet<String> = BTreeSet::new();
-        let mut inputs: Vec<LaneWatchdogInput> = Vec::with_capacity(claims.len() + telemetry.len());
+        let mut inputs: Vec<LaneWatchdogInput> =
+            Vec::with_capacity(claims.len() + store.lanes.len());
 
         for lane in &claims {
             seen_ids.insert(lane.agent_id.clone());
-            let tel = telemetry_by_id.get(lane.agent_id.as_str()).copied();
             let peer_hb = peer_heartbeat_by_id
                 .get(lane.agent_id.as_str())
                 .copied()
                 .unwrap_or(0);
-            let tel_hb = tel.map_or(0, |t| t.last_heartbeat_ms);
-            // If explicit watchdog telemetry recorded a heartbeat, prefer it (so tests and
-            // heartbeats reflect actual progress); otherwise fall back to max(claim, peer).
-            let last_heartbeat_ms = if tel.is_some() {
-                tel_hb
+            let telemetry = store
+                .lanes
+                .get(&lane.agent_id)
+                .cloned()
+                .unwrap_or_else(|| LaneWatchdogTelemetry::new(lane.updated_at_ms.max(peer_hb)));
+            let mut sparse_cone =
+                Vec::with_capacity(lane.sparse_cone.len() + lane.claimed_files.len());
+            if !lane.sparse_cone.is_empty() {
+                sparse_cone.extend(lane.sparse_cone.iter().cloned());
             } else {
-                lane.updated_at_ms.max(peer_hb)
-            };
-            let sparse_cone = if !lane.sparse_cone.is_empty() {
-                lane.sparse_cone.clone()
-            } else {
-                lane.claimed_files.clone()
-            };
+                sparse_cone.extend(lane.claimed_files.iter().cloned());
+            }
+            let lease_scopes = telemetry.lease_scopes.clone();
             inputs.push(LaneWatchdogInput {
                 subject_id: lane.agent_id.clone(),
                 branch: Some(lane.branch.clone()),
-                last_heartbeat_ms,
-                consecutive_retries: tel.map_or(0, |t| t.consecutive_retries),
-                file_hash_history: tel.map_or_else(Vec::new, |t| t.file_hash_history.clone()),
-                touched_files: tel.map_or_else(Vec::new, |t| t.touched_files.clone()),
+                telemetry,
                 sparse_cone,
-                lease_scopes: tel.map_or_else(Vec::new, |t| t.lease_scopes.clone()),
+                lease_scopes,
             });
         }
 
-        for rec in &telemetry {
-            if seen_ids.contains(&rec.agent_id) {
+        for (agent_id, telemetry) in store.lanes {
+            if seen_ids.contains(&agent_id) {
                 continue;
             }
+            let lease_scopes = telemetry.lease_scopes.clone();
+            let branch = telemetry.branch.clone();
             inputs.push(LaneWatchdogInput {
-                subject_id: rec.agent_id.clone(),
-                branch: rec.branch.clone(),
-                last_heartbeat_ms: rec.last_heartbeat_ms,
-                consecutive_retries: rec.consecutive_retries,
-                file_hash_history: rec.file_hash_history.clone(),
-                touched_files: rec.touched_files.clone(),
+                subject_id: agent_id,
+                branch,
+                telemetry,
                 sparse_cone: Vec::new(),
-                lease_scopes: rec.lease_scopes.clone(),
+                lease_scopes,
             });
         }
 
         evaluate_lanes_sweep(&inputs, now_ms, config)
+    }
+
+    /// Emits deduplicated watchdog advisories to `agent_bus` + `agent_mailbox` +
+    /// `AgentDeliver`, persisting deduplication fingerprints atomically in
+    /// canonical `watchdog.json` with `0600` permissions under `.bus.lock`.
+    pub fn emit_advisories(
+        repo_path: &str,
+        findings: &[WatchdogFinding],
+        mailbox_override: Option<&Path>,
+    ) -> Result<usize, WatchdogError> {
+        require_runtime_flag()?;
+        if findings.is_empty() {
+            return Ok(0);
+        }
+        let (repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        crate::repository_trust::require(&repo)
+            .map_err(|e| WatchdogError::OperationFailed(e.into_message()))?;
+        fs::create_dir_all(&lanes_dir)
+            .map_err(|e| WatchdogError::Storage(format!("create lanes dir: {e}")))?;
+        let lanes = list_live_lanes(repo_path).unwrap_or_default();
+        let peers = list_stored_peers(repo_path).unwrap_or_default();
+
+        let path = lanes_dir.join(WATCHDOG_FILE);
+        let mut store = with_bus_lock(&lanes_dir, false, || read_store_bounded(&path))
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+
+        let mut emitted = 0usize;
+        for finding in findings {
+            let dedup_key = format!(
+                "{}:{}:{}",
+                finding.subject_id,
+                finding.kind.as_str(),
+                finding.fingerprint
+            );
+            if store.emitted_fingerprints.contains_key(&dedup_key) {
+                continue;
+            }
+            let msg_id = format!("wdog-{}", finding.fingerprint);
+            let thread_key = format!("watchdog:{}", finding.subject_id);
+            let body = format!(
+                "[waylode-watchdog] {} ({:?}): {} [evidence: {}]",
+                finding.kind.as_str(),
+                finding.severity,
+                finding.detail,
+                finding.evidence.join(", ")
+            );
+            let bus_msg = post_peer_message(
+                repo_path,
+                MessageOrigin::Agent,
+                "waylode:watchdog",
+                Some(&finding.subject_id),
+                Some(&thread_key),
+                "watchdog_advisory",
+                &body,
+                finding.branch.as_deref(),
+                Some(&msg_id),
+                1,
+                DEFAULT_MAX_HOPS,
+            )
+            .map_err(|e| WatchdogError::OperationFailed(e.into_message()))?;
+            let session_id = lanes
+                .iter()
+                .find(|l| l.agent_id == finding.subject_id)
+                .and_then(|l| l.session_id.clone())
+                .or_else(|| {
+                    peers
+                        .iter()
+                        .find(|p| p.peer_id == finding.subject_id)
+                        .and_then(|p| p.provider_session_id.clone())
+                });
+            let provenance = crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
+                msg_id: bus_msg.msg_id.clone().unwrap_or_else(|| msg_id.clone()),
+                from_peer: "waylode:watchdog".to_string(),
+                provider: "waylode".to_string(),
+                branch: finding.branch.clone().unwrap_or_default(),
+                thread_key,
+                hop: bus_msg.hop.unwrap_or(1),
+                max_hops: bus_msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
+                truncated_in_bus: false,
+                repo_root: repo.to_string_lossy().into_owned(),
+            };
+            let _ = crate::mcp::a2a::deliver_agent_or_mailbox_fallback(
+                &repo.to_string_lossy(),
+                &finding.subject_id,
+                &msg_id,
+                session_id.as_deref(),
+                &body,
+                provenance,
+                mailbox_override,
+            );
+            store
+                .emitted_fingerprints
+                .insert(dedup_key, finding.detected_at_ms);
+            emitted += 1;
+        }
+
+        if emitted > 0 {
+            with_bus_lock(&lanes_dir, true, || {
+                let mut latest = read_store_bounded(&path)?;
+                for (k, v) in store.emitted_fingerprints {
+                    latest.emitted_fingerprints.insert(k, v);
+                }
+                write_store_atomic(&path, &mut latest)
+            })
+            .map_err(|e| WatchdogError::Storage(e.into_message()))?;
+        }
+
+        Ok(emitted)
     }
 }
 
@@ -7661,7 +8439,17 @@ pub mod watchdog {
 pub fn scan_parallel_agent_radar(
     repo_path: &str,
 ) -> Result<ParallelAgentRadarReport, CommandError> {
-    Ok(scan_parallel_agent_radar_internal(repo_path)?.report)
+    scan_parallel_agent_radar_with_peer_refs(repo_path, &[])
+}
+
+/// Runs the 3-layer parallel agent collision radar across all worktrees,
+/// registered lanes, and additional read-only peer Git refs (for example,
+/// fetched peer pull request head refs on a single-checkout CI runner).
+pub fn scan_parallel_agent_radar_with_peer_refs(
+    repo_path: &str,
+    peer_refs: &[String],
+) -> Result<ParallelAgentRadarReport, CommandError> {
+    Ok(scan_parallel_agent_radar_internal(repo_path, peer_refs)?.report)
 }
 
 fn normalize_preflight_rel_path(raw: &str) -> Option<String> {
@@ -7774,7 +8562,7 @@ pub fn evaluate_launch_preflight(
         overlays,
         csr_opt,
         deadline,
-    } = scan_parallel_agent_radar_internal(&req.repo_path)?;
+    } = scan_parallel_agent_radar_internal(&req.repo_path, &[])?;
 
     let non_bare: Vec<&WorktreeInfo> = worktrees.iter().filter(|w| !w.is_bare).collect();
     let candidate_files: Vec<String> = {
@@ -8347,6 +9135,28 @@ fn build_preflight_summary(
         let preview: Vec<&str> = holding_lanes.iter().take(3).map(String::as_str).collect();
         summary.push_str(&format!(" Held by: {}.", preview.join(", ")));
     }
+    let overlapping_symbols: Vec<&str> = {
+        let mut set = BTreeSet::new();
+        for hit in claim_hits {
+            for sym in &hit.overlapping_symbols {
+                set.insert(sym.as_str());
+            }
+        }
+        set.into_iter().collect()
+    };
+    if !overlapping_symbols.is_empty() {
+        let preview: Vec<&str> = overlapping_symbols.iter().take(3).copied().collect();
+        let extra = overlapping_symbols.len().saturating_sub(preview.len());
+        summary.push_str(&format!(
+            " Symbols: {}{}.",
+            preview.join(", "),
+            if extra > 0 {
+                format!(" (+{extra} more)")
+            } else {
+                String::new()
+            }
+        ));
+    }
     summary
 }
 
@@ -8361,262 +9171,474 @@ pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
     )
 }
 
-#[cfg(feature = "research-push-watchdog")]
-const WATCHDOG_STATE_FILE: &str = "watchdog.json";
+/// Deterministic conflict-graph batch planner for Wave Launch.
+///
+/// Builds a conflict graph over up to [`MAX_WAVE_PLANNER_CANDIDATES`] queued
+/// candidates using:
+/// 1. Fail-closed unknown-scope conflicts (a candidate with no valid file or
+///    symbol scope conflicts with every other candidate so it runs alone).
+/// 2. Normalized repo-relative file path overlap (`paths_overlap`).
+/// 3. Shared symbol overlap (`planned_symbols` + `agent_appended_symbols`).
+/// 4. Local DevMap CSR node overlap and 1-hop caller/callee edges via
+///    [`map_candidate_scope_to_csr_nodes`], with directed CSR edges providing
+///    topological ordering hints.
+///
+/// When no `.devmap` store or CSR sidecar exists, falls back cleanly to file
+/// and symbol overlap edges and emits a degraded coverage notice.
+pub fn plan_wave_batch(req: &WaveBatchPlanRequest) -> Result<WaveBatchPlanResult, CommandError> {
+    let anchor_path = crate::ledger::bindings::repository_address(&req.repo_path)
+        .map(|addr| PathBuf::from(addr.anchor))
+        .unwrap_or_else(|_| Path::new(&req.repo_path).to_path_buf());
+    let csr_reader = crate::codeintel::open_local_indexed_store(&anchor_path)
+        .ok()
+        .and_then(|store| store.open_latest_csr_sidecar().ok().flatten());
 
-#[cfg(feature = "research-push-watchdog")]
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-struct LaneWatchdogStore {
-    #[serde(default = "default_bus_schema_version")]
-    version: u32,
-    lanes: std::collections::BTreeMap<
-        String,
-        crate::engine::research_push_watchdog::LaneWatchdogTelemetry,
-    >,
-    emitted_fingerprints: std::collections::BTreeMap<String, u64>,
-}
-
-#[cfg(feature = "research-push-watchdog")]
-fn require_push_watchdog_flag() -> Result<(), CommandError> {
-    crate::engine::research_push_watchdog::require_runtime_flag()
-        .map_err(|e| CommandError::from(e.to_string()))
-}
-
-#[cfg(feature = "research-push-watchdog")]
-fn write_watchdog_store_atomic(path: &Path, store: &LaneWatchdogStore) -> Result<(), CommandError> {
-    let bytes = serde_json::to_vec_pretty(store)
-        .map_err(|e| CommandError::from(format!("serialize watchdog state: {e}")))?;
-    let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
-    fs::write(&tmp, &bytes)
-        .map_err(|e| CommandError::from(format!("write watchdog state: {e}")))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    let mut normalized_candidates = prepare_wave_candidates(&req.candidates);
+    let csr_graph_available = csr_reader.is_some();
+    let mut csr_nodes: Vec<RoaringBitmap> = vec![RoaringBitmap::new(); normalized_candidates.len()];
+    if csr_reader.is_some() {
+        for (idx, cand) in normalized_candidates.iter().enumerate() {
+            if cand.unknown_scope {
+                continue;
+            }
+            if let Some(bits) =
+                map_candidate_scope_to_csr_nodes(&anchor_path, &cand.files, &cand.symbols)
+            {
+                csr_nodes[idx] = bits;
+            }
+        }
     }
-    fs::rename(&tmp, path)
-        .map_err(|e| CommandError::from(format!("rename watchdog state: {e}")))?;
-    Ok(())
+
+    let result = plan_wave_batch_core(
+        &mut normalized_candidates,
+        req.max_batch_size,
+        csr_graph_available,
+        &csr_nodes,
+        |node_id| {
+            csr_reader
+                .as_ref()
+                .map(|csr| csr.outgoing_edges(node_id).to_vec())
+                .unwrap_or_default()
+        },
+    );
+    Ok(result)
 }
 
-/// Records a watchdog heartbeat for `agent_id` under `<git-common-dir>/gitpulse/lanes/watchdog.json`.
-#[cfg(feature = "research-push-watchdog")]
-pub fn record_lane_watchdog_heartbeat(
-    repo_path: &str,
-    agent_id: &str,
-    now_ms: u64,
-) -> Result<(), CommandError> {
-    require_push_watchdog_flag()?;
-    let clean_agent = sanitize_token("agent_id", agent_id, 128)?;
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    fs::create_dir_all(&lanes_dir)
-        .map_err(|e| CommandError::from(format!("create lanes dir: {e}")))?;
-    with_bus_lock(&lanes_dir, true, || {
-        let path = lanes_dir.join(WATCHDOG_STATE_FILE);
-        let mut store: LaneWatchdogStore = read_json_bounded(&path, 2 * 1024 * 1024)?;
-        store.version = AGENT_BUS_SCHEMA_VERSION;
-        store
-            .lanes
-            .entry(clean_agent)
-            .or_insert_with(|| {
-                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
-            })
-            .record_heartbeat(now_ms);
-        write_watchdog_store_atomic(&path, &store)
-    })
+#[derive(Debug, Clone)]
+struct PreparedWaveCandidate {
+    id: String,
+    title: String,
+    rank: usize,
+    files: Vec<String>,
+    symbols: Vec<String>,
+    unknown_scope: bool,
 }
 
-/// Records a retry outcome (`failed = true` increments consecutive retries; `false` resets).
-#[cfg(feature = "research-push-watchdog")]
-pub fn record_lane_watchdog_retry(
-    repo_path: &str,
-    agent_id: &str,
-    failed: bool,
-    now_ms: u64,
-) -> Result<(), CommandError> {
-    require_push_watchdog_flag()?;
-    let clean_agent = sanitize_token("agent_id", agent_id, 128)?;
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    fs::create_dir_all(&lanes_dir)
-        .map_err(|e| CommandError::from(format!("create lanes dir: {e}")))?;
-    with_bus_lock(&lanes_dir, true, || {
-        let path = lanes_dir.join(WATCHDOG_STATE_FILE);
-        let mut store: LaneWatchdogStore = read_json_bounded(&path, 2 * 1024 * 1024)?;
-        store.version = AGENT_BUS_SCHEMA_VERSION;
-        store
-            .lanes
-            .entry(clean_agent)
-            .or_insert_with(|| {
-                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
-            })
-            .record_retry(failed, now_ms);
-        write_watchdog_store_atomic(&path, &store)
-    })
+fn prepare_wave_candidates(raw: &[WaveBatchCandidate]) -> Vec<PreparedWaveCandidate> {
+    let mut seen = BTreeSet::new();
+    let mut indexed: Vec<(usize, &WaveBatchCandidate)> = Vec::new();
+    for (pos, cand) in raw.iter().enumerate() {
+        if seen.insert(cand.id.as_str()) {
+            indexed.push((pos, cand));
+        }
+    }
+    indexed.sort_by(|(pos_a, a), (pos_b, b)| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| pos_a.cmp(pos_b))
+            .then_with(|| a.id.cmp(&b.id))
+    });
+    indexed.truncate(MAX_WAVE_PLANNER_CANDIDATES);
+
+    indexed
+        .into_iter()
+        .map(|(_, cand)| {
+            let mut has_invalid_file = false;
+            let mut file_set = BTreeSet::new();
+            for raw_file in &cand.files {
+                match normalize_preflight_rel_path(raw_file) {
+                    Some(norm) => {
+                        file_set.insert(norm);
+                    }
+                    None => {
+                        has_invalid_file = true;
+                    }
+                }
+            }
+            let mut sym_set = BTreeSet::new();
+            for raw_sym in &cand.symbols {
+                let trimmed = raw_sym.trim();
+                if !trimmed.is_empty() {
+                    sym_set.insert(trimmed.to_string());
+                }
+            }
+            let files: Vec<String> = file_set.into_iter().collect();
+            let symbols: Vec<String> = sym_set.into_iter().collect();
+            let unknown_scope = has_invalid_file || (files.is_empty() && symbols.is_empty());
+            PreparedWaveCandidate {
+                id: cand.id.clone(),
+                title: cand.title.clone(),
+                rank: cand.rank,
+                files,
+                symbols,
+                unknown_scope,
+            }
+        })
+        .collect()
 }
 
-/// Records a file edit and its content hash for oscillation and scope-drift detection.
-#[cfg(feature = "research-push-watchdog")]
-pub fn record_lane_watchdog_file_edit(
-    repo_path: &str,
-    agent_id: &str,
-    file_path: &str,
-    content_hash: &str,
-    now_ms: u64,
-    window: usize,
-) -> Result<(), CommandError> {
-    require_push_watchdog_flag()?;
-    let clean_agent = sanitize_token("agent_id", agent_id, 128)?;
-    let (_repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    fs::create_dir_all(&lanes_dir)
-        .map_err(|e| CommandError::from(format!("create lanes dir: {e}")))?;
-    with_bus_lock(&lanes_dir, true, || {
-        let path = lanes_dir.join(WATCHDOG_STATE_FILE);
-        let mut store: LaneWatchdogStore = read_json_bounded(&path, 2 * 1024 * 1024)?;
-        store.version = AGENT_BUS_SCHEMA_VERSION;
-        store
-            .lanes
-            .entry(clean_agent)
-            .or_insert_with(|| {
-                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
-            })
-            .record_file_edit(file_path, content_hash, now_ms, window);
-        write_watchdog_store_atomic(&path, &store)
-    })
-}
+fn plan_wave_batch_core<F>(
+    candidates: &mut [PreparedWaveCandidate],
+    max_batch_size: usize,
+    csr_graph_available: bool,
+    csr_nodes: &[RoaringBitmap],
+    outgoing_edges: F,
+) -> WaveBatchPlanResult
+where
+    F: Fn(u32) -> Vec<u32>,
+{
+    let n = candidates.len();
+    let degraded = !csr_graph_available;
+    let degraded_notice = if degraded {
+        Some(
+            "DevMap CSR graph unavailable (.devmap store missing); scheduled using file-overlap and symbol-overlap edges only."
+                .to_string(),
+        )
+    } else {
+        None
+    };
 
-/// Evaluates all live lanes in `repo_path` against deterministic watchdog thresholds
-/// (stale heartbeats, retry loops, edit oscillations, and edits outside `claimed_files`
-/// / `sparse_cone`). Never mutates working trees or Git refs.
-#[cfg(feature = "research-push-watchdog")]
-pub fn evaluate_lane_watchdog(
-    repo_path: &str,
-    now_ms: u64,
-    config: &crate::engine::research_push_watchdog::WatchdogConfig,
-) -> Result<Vec<crate::engine::research_push_watchdog::WatchdogFinding>, CommandError> {
-    require_push_watchdog_flag()?;
-    let lanes = list_live_lanes(repo_path)?;
-    let (_repo, lanes_dir) = lanes_dir_for_repo_git_safe(repo_path)?;
-    let store: LaneWatchdogStore = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&lanes_dir.join(WATCHDOG_STATE_FILE), 2 * 1024 * 1024)
-    })?;
+    if n == 0 || max_batch_size == 0 {
+        return WaveBatchPlanResult {
+            chosen_ids: Vec::new(),
+            waves: Vec::new(),
+            deferred: Vec::new(),
+            edges: Vec::new(),
+            csr_graph_available,
+            degraded,
+            degraded_notice,
+        };
+    }
 
-    let mut all_findings = Vec::new();
-    for lane in &lanes {
-        let telemetry = store.lanes.get(&lane.agent_id).cloned().unwrap_or_else(|| {
-            crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(lane.updated_at_ms)
+    let mut conflict_mask: Vec<u32> = vec![0; n];
+    // prereq_mask[caller] has bit `callee` set when CSR has a directed 1-hop
+    // edge caller -> callee (and not vice versa), hinting callee should run first.
+    let mut prereq_mask: Vec<u32> = vec![0; n];
+    let mut edges: Vec<WaveBatchConflictEdge> = Vec::new();
+    // Map (i, j) -> (kind, detail) for deterministic deferred reason lookup.
+    let mut pair_reason: std::collections::BTreeMap<(usize, usize), (String, String)> =
+        std::collections::BTreeMap::new();
+
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let mut found: Option<(&'static str, String)> = None;
+
+            if candidates[i].unknown_scope || candidates[j].unknown_scope {
+                found = Some((
+                    "unknown_scope",
+                    "unknown scope cannot run in parallel".to_string(),
+                ));
+            } else if let Some(path) =
+                first_overlapping_path(&candidates[i].files, &candidates[j].files)
+            {
+                found = Some(("file_overlap", path));
+            } else if let Some(sym) =
+                first_overlapping_symbol(&candidates[i].symbols, &candidates[j].symbols)
+            {
+                found = Some(("symbol_overlap", sym));
+            } else if csr_graph_available && !csr_nodes[i].is_empty() && !csr_nodes[j].is_empty() {
+                let i_nodes = csr_nodes[i].to_vec();
+                let j_nodes = csr_nodes[j].to_vec();
+                let direct = i_nodes
+                    .iter()
+                    .filter(|&&u| csr_nodes[j].contains(u))
+                    .count();
+                if direct > 0 {
+                    found = Some((
+                        "csr_direct",
+                        format!(
+                            "{direct} shared DevMap CSR symbol node{}",
+                            if direct == 1 { "" } else { "s" }
+                        ),
+                    ));
+                } else {
+                    let mut i_calls_j = 0usize;
+                    for &u in &i_nodes {
+                        for target in outgoing_edges(u) {
+                            if target != u && csr_nodes[j].contains(target) {
+                                i_calls_j += 1;
+                            }
+                        }
+                    }
+                    let mut j_calls_i = 0usize;
+                    for &v in &j_nodes {
+                        for target in outgoing_edges(v) {
+                            if target != v && csr_nodes[i].contains(target) {
+                                j_calls_i += 1;
+                            }
+                        }
+                    }
+                    let total_1hop = i_calls_j + j_calls_i;
+                    if total_1hop > 0 {
+                        if i_calls_j > 0 && j_calls_i == 0 {
+                            prereq_mask[i] |= 1u32 << j;
+                        } else if j_calls_i > 0 && i_calls_j == 0 {
+                            prereq_mask[j] |= 1u32 << i;
+                        }
+                        found = Some((
+                            "csr_1hop",
+                            format!(
+                                "{total_1hop} 1-hop DevMap CSR caller/callee link{}",
+                                if total_1hop == 1 { "" } else { "s" }
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            if let Some((kind, detail)) = found {
+                conflict_mask[i] |= 1u32 << j;
+                conflict_mask[j] |= 1u32 << i;
+                edges.push(WaveBatchConflictEdge {
+                    from_id: candidates[i].id.clone(),
+                    to_id: candidates[j].id.clone(),
+                    kind: kind.to_string(),
+                    detail: detail.clone(),
+                });
+                pair_reason.insert((i, j), (kind.to_string(), detail));
+            }
+        }
+    }
+
+    // Partition all candidates into ordered conflict-free waves using exact
+    // priority-weighted independent set selection (N <= 20).
+    let mut remaining_mask: u32 = if n == 32 { u32::MAX } else { (1u32 << n) - 1 };
+    let mut waves: Vec<WaveBatchWave> = Vec::new();
+    let mut wave_index = 1usize;
+
+    while remaining_mask != 0 {
+        // Compute per-node weights for this wave:
+        // - Packing weight (100_000) maximizes safe parallel throughput per wave.
+        // - Rank priority weight ((n - i) * 1_000) keeps higher-ranked candidates first.
+        // - Topological hint (+250) prefers candidates with no remaining CSR
+        //   prerequisites that unblock other remaining candidates (breaks equal-rank
+        //   ties in favor of callees without overriding strict rank priority).
+        let mut weights = vec![0u64; n];
+        for i in 0..n {
+            if (remaining_mask & (1u32 << i)) == 0 {
+                continue;
+            }
+            let base = 100_000u64 + ((n - i) as u64) * 1_000;
+            let has_unmet_prereq = (prereq_mask[i] & remaining_mask) != 0;
+            let unblocks_other = (0..n).any(|other| {
+                other != i
+                    && (remaining_mask & (1u32 << other)) != 0
+                    && (prereq_mask[other] & (1u32 << i)) != 0
+            });
+            let topo_bonus = if !has_unmet_prereq && unblocks_other {
+                250u64
+            } else {
+                0u64
+            };
+            weights[i] = base + topo_bonus;
+        }
+
+        let best_mask = select_best_independent_set(
+            n,
+            remaining_mask,
+            max_batch_size,
+            &conflict_mask,
+            &weights,
+        );
+        let mut wave_indices: Vec<usize> =
+            (0..n).filter(|&i| (best_mask & (1u32 << i)) != 0).collect();
+        wave_indices.sort_unstable();
+
+        waves.push(WaveBatchWave {
+            wave_index,
+            candidate_ids: wave_indices
+                .iter()
+                .map(|&i| candidates[i].id.clone())
+                .collect(),
         });
-        let mut allowed_scopes =
-            Vec::with_capacity(lane.claimed_files.len() + lane.sparse_cone.len());
-        allowed_scopes.extend(lane.claimed_files.iter().cloned());
-        allowed_scopes.extend(lane.sparse_cone.iter().cloned());
-        let findings = crate::engine::research_push_watchdog::evaluate_telemetry(
-            &lane.agent_id,
-            &telemetry,
-            &allowed_scopes,
-            now_ms,
-            config,
-        );
-        all_findings.extend(findings);
+        remaining_mask &= !best_mask;
+        wave_index += 1;
     }
-    Ok(all_findings)
-}
 
-/// Emits deduplicated watchdog advisories to `agent_bus` + `agent_mailbox` + `AgentDeliver`.
-#[cfg(feature = "research-push-watchdog")]
-pub fn emit_watchdog_advisories(
-    repo_path: &str,
-    findings: &[crate::engine::research_push_watchdog::WatchdogFinding],
-    mailbox_override: Option<&Path>,
-) -> Result<usize, CommandError> {
-    require_push_watchdog_flag()?;
-    if findings.is_empty() {
-        return Ok(0);
-    }
-    let (repo, lanes_dir) = lanes_dir_for_repo(repo_path)?;
-    fs::create_dir_all(&lanes_dir)
-        .map_err(|e| CommandError::from(format!("create lanes dir: {e}")))?;
-    let lanes = list_live_lanes(repo_path).unwrap_or_default();
-    let peers = list_stored_peers(repo_path).unwrap_or_default();
+    let chosen_ids = waves
+        .first()
+        .map(|w| w.candidate_ids.clone())
+        .unwrap_or_default();
+    let chosen_indices: Vec<usize> = (0..n)
+        .filter(|&i| chosen_ids.iter().any(|id| id == &candidates[i].id))
+        .collect();
 
-    let mut emitted = 0usize;
-    let path = lanes_dir.join(WATCHDOG_STATE_FILE);
-    let mut store: LaneWatchdogStore = with_bus_lock(&lanes_dir, false, || {
-        read_json_bounded(&path, 2 * 1024 * 1024)
-    })?;
-
-    for finding in findings {
-        let dedup_key = format!(
-            "{}:{}:{}",
-            finding.subject_id,
-            finding.kind.as_str(),
-            finding.fingerprint
-        );
-        if store.emitted_fingerprints.contains_key(&dedup_key) {
+    let mut deferred = Vec::new();
+    for i in 0..n {
+        if chosen_indices.contains(&i) {
             continue;
         }
-        let msg_id = format!("wdog-{}", finding.fingerprint);
-        let thread_key = format!("watchdog:{}", finding.subject_id);
-        let body = format!(
-            "[waylode-watchdog] {} ({:?}): {} [evidence: {}]",
-            finding.kind.as_str(),
-            finding.severity,
-            finding.detail,
-            finding.evidence.join(", ")
-        );
-        let bus_msg = post_peer_message(
-            repo_path,
-            MessageOrigin::Agent,
-            "waylode:watchdog",
-            Some(&finding.subject_id),
-            Some(&thread_key),
-            "watchdog_advisory",
-            &body,
-            None,
-            Some(&msg_id),
-            1,
-            DEFAULT_MAX_HOPS,
-        )?;
-        let session_id = lanes
+        // Find the highest-ranked chosen wave-1 candidate that conflicts with i.
+        if let Some(&blocker) = chosen_indices
             .iter()
-            .find(|l| l.agent_id == finding.subject_id)
-            .and_then(|l| l.session_id.clone())
-            .or_else(|| {
-                peers
-                    .iter()
-                    .find(|p| p.peer_id == finding.subject_id)
-                    .and_then(|p| p.provider_session_id.clone())
+            .find(|&&c| (conflict_mask[i] & (1u32 << c)) != 0)
+        {
+            let key = if i < blocker {
+                (i, blocker)
+            } else {
+                (blocker, i)
+            };
+            let (kind, detail) = pair_reason
+                .get(&key)
+                .cloned()
+                .unwrap_or_else(|| ("conflict".to_string(), String::new()));
+            let blocker_title = &candidates[blocker].title;
+            let reason = match kind.as_str() {
+                "unknown_scope" => {
+                    format!("its scope is unknown next to \"{blocker_title}\"")
+                }
+                "file_overlap" => {
+                    format!("its files overlap \"{blocker_title}\" on {detail}")
+                }
+                "symbol_overlap" => {
+                    format!("its symbol scope overlaps \"{blocker_title}\" on {detail}")
+                }
+                "csr_direct" => {
+                    format!("shares DevMap CSR symbol graph with \"{blocker_title}\" ({detail})")
+                }
+                "csr_1hop" => {
+                    format!("1-hop DevMap CSR dependency with \"{blocker_title}\" ({detail})")
+                }
+                _ => format!("conflicts with \"{blocker_title}\""),
+            };
+            deferred.push(WaveBatchDeferred {
+                id: candidates[i].id.clone(),
+                title: candidates[i].title.clone(),
+                blocked_by_id: candidates[blocker].id.clone(),
+                blocked_by_title: blocker_title.clone(),
+                kind,
+                reason,
             });
-        let provenance = crate::agent_mailbox::EnvelopeProvenance::PeerAgent {
-            msg_id: bus_msg.msg_id.clone().unwrap_or_else(|| msg_id.clone()),
-            from_peer: "waylode:watchdog".to_string(),
-            provider: "waylode".to_string(),
-            branch: String::new(),
-            thread_key,
-            hop: bus_msg.hop.unwrap_or(1),
-            max_hops: bus_msg.max_hops.unwrap_or(DEFAULT_MAX_HOPS),
-            truncated_in_bus: false,
-            repo_root: repo.to_string_lossy().into_owned(),
-        };
-        let _ = crate::mcp::a2a::deliver_agent_or_mailbox_fallback(
-            &repo.to_string_lossy(),
-            &finding.subject_id,
-            &msg_id,
-            session_id.as_deref(),
-            &body,
-            provenance,
-            mailbox_override,
-        );
-        store
-            .emitted_fingerprints
-            .insert(dedup_key, finding.detected_at_ms);
-        emitted += 1;
+        }
     }
 
-    with_bus_lock(&lanes_dir, true, || {
-        store.version = AGENT_BUS_SCHEMA_VERSION;
-        write_watchdog_store_atomic(&path, &store)
-    })?;
-    Ok(emitted)
+    WaveBatchPlanResult {
+        chosen_ids,
+        waves,
+        deferred,
+        edges,
+        csr_graph_available,
+        degraded,
+        degraded_notice,
+    }
+}
+
+fn first_overlapping_path(a: &[String], b: &[String]) -> Option<String> {
+    for x in a {
+        for y in b {
+            if paths_overlap(x, y) {
+                return Some(if x.len() >= y.len() {
+                    x.clone()
+                } else {
+                    y.clone()
+                });
+            }
+        }
+    }
+    None
+}
+
+fn first_overlapping_symbol(a: &[String], b: &[String]) -> Option<String> {
+    let b_set: BTreeSet<&str> = b.iter().map(String::as_str).collect();
+    a.iter().find(|s| b_set.contains(s.as_str())).cloned()
+}
+
+/// Exact branch-and-bound maximum priority-weighted independent set of size
+/// `<= max_size` over `eligible_mask` (`n <= 20`). Ties break deterministically
+/// in favor of the lexicographically smaller rank index sequence.
+fn select_best_independent_set(
+    n: usize,
+    eligible_mask: u32,
+    max_size: usize,
+    conflict_mask: &[u32],
+    weights: &[u64],
+) -> u32 {
+    struct Search<'a> {
+        n: usize,
+        max_size: usize,
+        conflict_mask: &'a [u32],
+        weights: &'a [u64],
+        best_score: u64,
+        best_mask: u32,
+    }
+
+    impl Search<'_> {
+        fn better_tie(&self, cand_mask: u32, best_mask: u32) -> bool {
+            // Compare lowest differing bit index: smaller index = higher rank.
+            let diff = cand_mask ^ best_mask;
+            if diff == 0 {
+                return false;
+            }
+            let lowest = diff.trailing_zeros();
+            (cand_mask & (1u32 << lowest)) != 0
+        }
+
+        fn dfs(&mut self, current_mask: u32, current_score: u64, current_len: usize, avail: u32) {
+            if current_score > self.best_score
+                || (current_score == self.best_score
+                    && current_mask != 0
+                    && (self.best_mask == 0 || self.better_tie(current_mask, self.best_mask)))
+            {
+                self.best_score = current_score;
+                self.best_mask = current_mask;
+            }
+            let slots_left = self.max_size.saturating_sub(current_len);
+            if slots_left == 0 || avail == 0 {
+                return;
+            }
+            // Upper bound: sum of top `slots_left` weights in `avail`.
+            let mut avail_weights: Vec<u64> = Vec::with_capacity(avail.count_ones() as usize);
+            let mut tmp = avail;
+            while tmp != 0 {
+                let idx = tmp.trailing_zeros() as usize;
+                avail_weights.push(self.weights[idx]);
+                tmp &= tmp - 1;
+            }
+            avail_weights.sort_unstable_by(|a, b| b.cmp(a));
+            let optimistic: u64 = avail_weights.into_iter().take(slots_left).sum();
+            if current_score + optimistic < self.best_score {
+                return;
+            }
+
+            let idx = avail.trailing_zeros() as usize;
+            let bit = 1u32 << idx;
+            let rest = avail & !bit;
+
+            // Branch 1: include idx (and prune all neighbors conflicting with idx).
+            let next_avail = rest & !self.conflict_mask[idx];
+            self.dfs(
+                current_mask | bit,
+                current_score + self.weights[idx],
+                current_len + 1,
+                next_avail,
+            );
+
+            // Branch 2: exclude idx.
+            self.dfs(current_mask, current_score, current_len, rest);
+        }
+    }
+
+    let mut search = Search {
+        n,
+        max_size,
+        conflict_mask,
+        weights,
+        best_score: 0,
+        best_mask: 0,
+    };
+    let _ = search.n;
+    search.dfs(0, 0, 0, eligible_mask);
+    search.best_mask
 }
 
 #[cfg(test)]
@@ -14025,6 +15047,138 @@ mod tests {
             "must name dirty holding lane: {dirty_unscoped:?}"
         );
         assert_eq!(dirty_unscoped.scope_source, PreflightScopeSource::Empty);
+    }
+
+    #[test]
+    fn plan_wave_batch_defers_rank2_on_1hop_csr_conflict_and_packs_independent_tasks() {
+        let raw = vec![
+            WaveBatchCandidate {
+                id: "T1".into(),
+                title: "Rank 1".into(),
+                rank: 1,
+                files: vec!["src/a.rs".into()],
+                symbols: vec!["a::fn1".into()],
+            },
+            WaveBatchCandidate {
+                id: "T2".into(),
+                title: "Rank 2".into(),
+                rank: 2,
+                files: vec!["src/b.rs".into()],
+                symbols: vec!["b::fn2".into()],
+            },
+            WaveBatchCandidate {
+                id: "T3".into(),
+                title: "Rank 3".into(),
+                rank: 3,
+                files: vec!["src/c.rs".into()],
+                symbols: vec!["c::fn3".into()],
+            },
+            WaveBatchCandidate {
+                id: "T4".into(),
+                title: "Rank 4".into(),
+                rank: 4,
+                files: vec!["src/d.rs".into()],
+                symbols: vec!["d::fn4".into()],
+            },
+            WaveBatchCandidate {
+                id: "T5".into(),
+                title: "Rank 5".into(),
+                rank: 5,
+                files: vec!["src/e.rs".into()],
+                symbols: vec!["e::fn5".into()],
+            },
+        ];
+        let mut prepared = prepare_wave_candidates(&raw);
+        let mut nodes = vec![RoaringBitmap::new(); 5];
+        nodes[0].insert(10); // T1
+        nodes[1].insert(20); // T2
+        nodes[2].insert(30); // T3
+        nodes[3].insert(40); // T4
+        nodes[4].insert(50); // T5
+
+        // 1-hop CSR edge between T1 (node 10) and T2 (node 20).
+        let plan = plan_wave_batch_core(&mut prepared, 3, true, &nodes, |nid| {
+            if nid == 10 {
+                vec![20]
+            } else {
+                Vec::new()
+            }
+        });
+
+        assert!(plan.csr_graph_available);
+        assert!(!plan.degraded);
+        assert!(plan.degraded_notice.is_none());
+        assert_eq!(plan.chosen_ids, vec!["T1", "T3", "T4"]);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(plan.waves[0].candidate_ids, vec!["T1", "T3", "T4"]);
+        assert_eq!(plan.waves[1].candidate_ids, vec!["T2", "T5"]);
+        assert_eq!(plan.deferred.len(), 1);
+        assert_eq!(plan.deferred[0].id, "T2");
+        assert_eq!(plan.deferred[0].blocked_by_id, "T1");
+        assert_eq!(plan.deferred[0].kind, "csr_1hop");
+        assert!(plan.deferred[0].reason.contains("1-hop DevMap CSR"));
+    }
+
+    #[test]
+    fn plan_wave_batch_falls_back_cleanly_without_devmap_and_enforces_symbol_and_file_edges() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+
+        let req = WaveBatchPlanRequest {
+            repo_path: repo.to_string(),
+            max_batch_size: 3,
+            candidates: vec![
+                WaveBatchCandidate {
+                    id: "A".into(),
+                    title: "Task A".into(),
+                    rank: 1,
+                    files: vec!["src/shared.rs".into()],
+                    symbols: vec!["shared::parse".into()],
+                },
+                WaveBatchCandidate {
+                    id: "B".into(),
+                    title: "Task B".into(),
+                    rank: 2,
+                    files: vec!["src/other.rs".into()],
+                    symbols: vec!["shared::parse".into()],
+                },
+                WaveBatchCandidate {
+                    id: "C".into(),
+                    title: "Task C".into(),
+                    rank: 3,
+                    files: vec!["src/c.rs".into()],
+                    symbols: vec!["c::run".into()],
+                },
+                WaveBatchCandidate {
+                    id: "D".into(),
+                    title: "Task D".into(),
+                    rank: 4,
+                    files: vec![],
+                    symbols: vec![],
+                },
+            ],
+        };
+
+        let plan1 = plan_wave_batch(&req).expect("plan 1");
+        let plan2 = plan_wave_batch(&req).expect("plan 2");
+        assert_eq!(plan1, plan2, "planner must be deterministic");
+        assert!(!plan1.csr_graph_available);
+        assert!(plan1.degraded);
+        assert!(plan1.degraded_notice.is_some());
+        // Wave 1 takes A and C (size 2); B conflicts on symbol shared::parse, D has unknown scope.
+        assert_eq!(plan1.chosen_ids, vec!["A", "C"]);
+        assert!(plan1.deferred.iter().any(|d| d.id == "B"
+            && d.kind == "symbol_overlap"
+            && d.reason.contains("shared::parse")));
+        assert!(plan1
+            .deferred
+            .iter()
+            .any(|d| d.id == "D" && d.kind == "unknown_scope"));
+        // D (unknown scope) must sit in its own wave alone.
+        assert!(plan1
+            .waves
+            .iter()
+            .any(|w| w.candidate_ids == vec!["D".to_string()]));
     }
 
     #[test]

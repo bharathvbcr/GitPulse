@@ -34,6 +34,7 @@
  */
 
 import { MergeTeardownFailure } from "../branches/mergeTeardown";
+import type { WaveBatchCandidate, WaveBatchPlanResult } from "../insights/preflightTypes";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
 import type { PreflightScopeSource } from "../insights/preflightTypes";
@@ -139,6 +140,8 @@ export interface WaveDeps {
   suggest(signal: AbortSignal): Promise<Suggestion>;
   /** Declared file scopes by task id. A task absent from the map, or with no files, has an unknown scope. */
   scopes(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, readonly string[]>>;
+  /** Declared symbol scopes (`planned_symbols` + `agent_appended_symbols`) by task id. */
+  symbolScopes?(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, readonly string[]>>;
   /** Prepares and launches one managed run in its own worktree. Throws on refusal (admission, load, spend cap). */
   launch(taskId: string, ids: { runId: string; requestId: string }, signal: AbortSignal): Promise<RunRead>;
   /** The run, or null when the store has no such run. */
@@ -174,7 +177,13 @@ export interface WaveDeps {
    * Per-candidate 3-layer preflight conflict verdicts (dirty worktree paths,
    * active claims, 1-hop semantic dependencies, and ODB merge conflicts).
    */
-  preflight?(candidates: readonly { id: string; title?: string; files: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
+  preflight?(candidates: readonly { id: string; title?: string; files: readonly string[]; symbols?: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
+  /**
+   * Rust conflict-graph batch scheduler (file overlap, symbol overlap, and
+   * 1-hop DevMap CSR links). When provided, replaces greedy flat-file batch
+   * partitioning for eligible candidates.
+   */
+  planBatchGraph?(candidates: readonly WaveBatchCandidate[], maxBatchSize: number, signal: AbortSignal): Promise<WaveBatchPlanResult>;
   /** DAG dependency readiness by task id (`items.readiness`). Fail-closed when provided. */
   readiness?(ids: readonly string[], signal: AbortSignal): Promise<ReadonlyMap<string, ReadinessCheck>>;
   now(): number;
@@ -268,6 +277,7 @@ export function planBatch(
   held: readonly Held[] = [],
   readiness?: ReadonlyMap<string, ReadinessCheck>,
   preflight?: ReadonlyMap<string, CandidatePreflight>,
+  graphPlan?: WaveBatchPlanResult,
   overridePreflight = false,
 ): BatchPlan {
   const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
@@ -276,9 +286,11 @@ export function planBatch(
     const keys = (scopes.get(id) ?? []).map((p) => scopeKey(p, options));
     return keys.includes(null) ? [] : (keys as string[]);
   };
+  const eligible: Candidate[] = [];
+  const seen = new Set<string>();
   for (const candidate of candidates) {
-    if (chosen.length >= n) break;
-    if (excluded.has(candidate.id) || chosen.some((c) => c.id === candidate.id)) continue;
+    if (excluded.has(candidate.id) || seen.has(candidate.id)) continue;
+    seen.add(candidate.id);
     if (readiness) {
       const check = readiness.get(candidate.id);
       if (!check || !check.ok) {
@@ -307,6 +319,48 @@ export function planBatch(
       skipped.push({ id: candidate.id, title: candidate.title, reason });
       continue;
     }
+    eligible.push(candidate);
+  }
+
+  if (graphPlan) {
+    const byId = new Map(eligible.map((c) => [c.id, c]));
+    for (const id of graphPlan.chosen_ids) {
+      if (chosen.length >= n) break;
+      const candidate = byId.get(id);
+      if (!candidate) continue;
+      // Preserve fail-closed unknown-scope guard even when consuming a Rust schedule.
+      const mine = known(candidate.id);
+      const unknownClash = chosen.find((other) => mine.length === 0 || known(other.id).length === 0);
+      if (unknownClash) {
+        skipped.push({
+          id: candidate.id,
+          title: candidate.title,
+          reason: `its file scope is unknown next to "${unknownClash.title}"`,
+        });
+        continue;
+      }
+      const verdict = preflight?.get(candidate.id);
+      if (verdict?.blocked && overridePreflight) {
+        notices.push({ id: candidate.id, title: candidate.title, reason: `preflight overridden (${verdict.reason || "conflict"})` });
+      } else if (verdict?.degraded) {
+        notices.push({ id: candidate.id, title: candidate.title, reason: verdict.degraded });
+      }
+      chosen.push(candidate);
+    }
+    for (const def of graphPlan.deferred) {
+      if (!byId.has(def.id) || chosen.some((c) => c.id === def.id)) continue;
+      skipped.push({ id: def.id, title: def.title, reason: def.reason });
+    }
+    if (graphPlan.degraded && graphPlan.degraded_notice) {
+      notices.push({ id: "conflict-graph", title: "Conflict graph", reason: graphPlan.degraded_notice });
+    }
+    return { chosen, skipped, notices };
+  }
+
+  for (const candidate of eligible) {
+    if (chosen.length >= n) break;
+    const mine = known(candidate.id);
+    const verdict = preflight?.get(candidate.id);
     const clash = chosen.find((other) => {
       const theirs = known(other.id);
       return mine.length === 0 || theirs.length === 0 || scopesOverlap(mine, theirs, options);
@@ -452,12 +506,58 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
     if (open.length === 0) { await save({ state: "done", note: "No further task is ready to start." }); return false; }
     const openIds = open.map((c) => c.id);
     const scopes = await deps.scopes(openIds, abort.signal);
+    const symbolScopes = deps.symbolScopes ? await deps.symbolScopes(openIds, abort.signal) : undefined;
     const readiness = deps.readiness ? await deps.readiness(openIds, abort.signal) : undefined;
     const claimed = deps.heldPaths ? await deps.heldPaths(abort.signal) : { held: [] };
     const preflight = deps.preflight
-      ? await deps.preflight(open.map((c) => ({ id: c.id, title: c.title, files: scopes.get(c.id) ?? [] })), abort.signal)
+      ? await deps.preflight(
+          open.map((c) => ({
+            id: c.id,
+            title: c.title,
+            files: scopes.get(c.id) ?? [],
+            symbols: symbolScopes?.get(c.id) ?? [],
+          })),
+          abort.signal,
+        )
       : undefined;
-    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, record.overridePreflight === true);
+    let graphPlan: WaveBatchPlanResult | undefined;
+    let graphFallbackNotice: string | undefined;
+    if (deps.planBatchGraph) {
+      const opts = hostOptions();
+      const graphCandidates: WaveBatchCandidate[] = [];
+      for (let i = 0; i < open.length; i += 1) {
+        const candidate = open[i];
+        if (excluded.has(candidate.id)) continue;
+        if (readiness) {
+          const check = readiness.get(candidate.id);
+          if (!check || !check.ok || !check.readiness.ready) continue;
+        }
+        const rawFiles = scopes.get(candidate.id) ?? [];
+        const keys = rawFiles.map((p) => scopeKey(p, opts));
+        const mine = keys.includes(null) ? [] : (keys as string[]);
+        if (claimed.held.some((row) => scopesOverlap(mine, [row.path], opts))) continue;
+        if (preflight?.get(candidate.id)?.blocked && record.overridePreflight !== true) continue;
+        graphCandidates.push({
+          id: candidate.id,
+          title: candidate.title,
+          rank: i + 1,
+          files: [...rawFiles],
+          symbols: [...(symbolScopes?.get(candidate.id) ?? [])],
+        });
+      }
+      if (graphCandidates.length > 0) {
+        try {
+          graphPlan = await deps.planBatchGraph(graphCandidates, record.n, abort.signal);
+        } catch (cause) {
+          if (abort.signal.aborted) throw cause;
+          graphFallbackNotice = `Conflict-graph scheduler unavailable (${message(cause)}); fell back to local file-overlap planning.`;
+        }
+      }
+    }
+    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, graphPlan, record.overridePreflight === true);
+    if (graphFallbackNotice) {
+      plan.notices.push({ id: "conflict-graph", title: "Conflict graph", reason: graphFallbackNotice });
+    }
     const members = plan.chosen.map((c) => member(c, deps));
     const base = caveat + (plan.skipped.length ? `Held back from this batch: ${plan.skipped.map((s) => `${s.title} (${s.reason})`).join("; ")}.` : "");
     const extras = [

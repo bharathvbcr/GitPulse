@@ -87,8 +87,8 @@ export function loadBaselines(baselinesDir = DEFAULT_BASELINES_DIR) {
  */
 export function renderCommitGraphSummary(baselines) {
   const lines = [
-    "| Host class | Commit | Bench | Row | min-of-N | Counters |",
-    "| --- | --- | --- | --- | ---: | --- |",
+    "| Host class | Mode | Commit | Bench | Row | min-of-N | Counters |",
+    "| --- | --- | --- | --- | --- | ---: | --- |",
   ];
 
   const wanted = [
@@ -101,15 +101,19 @@ export function renderCommitGraphSummary(baselines) {
   ];
 
   for (const { data } of baselines) {
+    if (data.counter_only) continue;
     for (const [bench, rowName] of wanted) {
       const benchEntry = data.benches?.[bench];
       const row = benchEntry?.rows?.[rowName];
       if (!row) continue;
+      const mode = benchEntry.smoke
+        ? `smoke (N=${row.n ?? 3})`
+        : `full (N=${row.n ?? "?"})`;
       const counters = Object.entries(row.counters ?? {})
         .map(([k, v]) => `${k}=${v}`)
         .join(", ");
       lines.push(
-        `| \`${data.runner_class}\` | \`${shortSha(benchEntry.commit)}\` | \`${bench}\` | \`${rowName}\` | ${fmtNs(row.min_ns)} | ${counters || "—"} |`,
+        `| \`${data.runner_class}\` | ${mode} | \`${shortSha(benchEntry.commit)}\` | \`${bench}\` | \`${rowName}\` | ${fmtNs(row.min_ns)} | ${counters || "—"} |`,
       );
     }
   }
@@ -140,7 +144,8 @@ export function renderCommittedBaselinesTable(baselines) {
     const commits = [...new Set(benchEntries.map(([, b]) => shortSha(/** @type {any} */ (b).commit)))];
     const anySmoke = benchEntries.some(([, b]) => Boolean(/** @type {any} */ (b).smoke));
     const allSmoke = benchEntries.every(([, b]) => Boolean(/** @type {any} */ (b).smoke));
-    const smokeLabel = allSmoke ? "smoke (N=3)" : anySmoke ? "mixed" : "full";
+    const baseLabel = allSmoke ? "smoke (N=3)" : anySmoke ? "mixed" : "full";
+    const smokeLabel = data.counter_only ? `${baseLabel}, counter-only` : baseLabel;
     lines.push(
       `| \`${data.runner_class}\` | \`${data.os}/${data.arch}\` | ${benchEntries.length} | ${totalRows} | ${commits.slice(0, 4).map((c) => `\`${c}\``).join(", ")}${commits.length > 4 ? ", …" : ""} | ${smokeLabel} |`,
     );

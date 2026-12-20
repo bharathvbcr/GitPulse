@@ -9,7 +9,7 @@
 
 import { get } from "svelte/store";
 import { withDeadline } from "../async/deadline";
-import { getCollisionRisk, getLaunchPreflight } from "../insights/client";
+import { getCollisionRisk, getLaunchPreflight, planWaveBatch } from "../insights/client";
 import type { CollisionRisk } from "../insights/types";
 import { invoke } from "../ipc/invoke";
 import { checkTasksReadiness } from "./readiness";
@@ -18,6 +18,7 @@ import { identityKey, isCaseInsensitiveFs } from "../repos/paths";
 import { interfaceStore } from "../stores/interfaceStore";
 import { repoStore } from "../stores/repoStore";
 import { loadTaskScopes } from "../tasks/scopes";
+import type { TaskScope } from "../tasks/types";
 import type { WorktreeInfo } from "../branches/types";
 import {
   MAX_SUGGESTIONS, WorkbenchError, getRepository, getTask, getTaskRun, listTasks, newID, prepareTaskRun, putTask, request, suggestTasks, taskWrite, type SuggestParams, type TaskRun,
@@ -135,6 +136,7 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
 
 export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number, overridePreflight = false): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
+  let cachedScopes: Record<string, TaskScope> = Object.create(null);
   return {
     pollMs: 2_500,
     verifyLimit: HOST_VERIFY_LIMIT,
@@ -145,7 +147,19 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
     suggest: async (signal) => readSuggestion(await bounded(suggestTasks(suggestParams(repositoryId, maxPriority)), undefined, undefined, signal)),
     scopes: async (ids, signal) => {
       const found = await stoppable(loadTaskScopes(invoke, checkout, ids), signal);
+      cachedScopes = found;
       return new Map(Object.values(found).map((scope) => [scope.id, [...scope.planned_files, ...scope.agent_appended_files]]));
+    },
+    symbolScopes: async (ids, signal) => {
+      const missing = ids.filter((id) => !(id in cachedScopes));
+      const found = missing.length === 0 ? cachedScopes : await stoppable(loadTaskScopes(invoke, checkout, ids), signal);
+      cachedScopes = found;
+      return new Map(
+        Object.values(found).map((scope) => [
+          scope.id,
+          [...(scope.planned_symbols ?? []), ...(scope.agent_appended_symbols ?? [])],
+        ]),
+      );
     },
     heldPaths: async (signal) => {
       try {
@@ -165,6 +179,7 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
             repoPath: checkout,
             checkoutPath: checkout,
             candidateFiles: [...candidate.files],
+            candidateSymbols: [...(candidate.symbols ?? [])],
             isolateWorktree: true,
             ...(candidate.files.length === 0 && candidate.title ? { promptText: candidate.title } : {}),
           }), signal);
@@ -185,6 +200,22 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
         }
       }
       return results;
+    },
+    planBatchGraph: async (candidates, maxBatchSize, signal) => {
+      return stoppable(
+        planWaveBatch({
+          repoPath: checkout,
+          maxBatchSize,
+          candidates: candidates.map((c) => ({
+            id: c.id,
+            title: c.title,
+            rank: c.rank,
+            files: [...c.files],
+            symbols: [...c.symbols],
+          })),
+        }),
+        signal,
+      );
     },
     readiness: async (ids, signal) => {
       try {

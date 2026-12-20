@@ -29,17 +29,22 @@ function count(value: unknown): void {
 function nullableText(value: unknown): void { if (value != null) text(value); }
 function flag(value: unknown): void { if (typeof value !== "boolean") throw new Error("invalid flag"); }
 
+/** Validate a list of worktree entries returned by worktree listing or work snapshot. */
+export function validateWorktreeList(value: unknown): void {
+  list(value, entry => {
+    const w = fields(entry, ["path", "name"]);
+    if (!w.path) throw new Error("empty worktree path");
+    nullableText(w.branch);
+    flag(w.is_bare);
+  });
+}
+
 /** Throws only into the loader's per-source error channel. Never repairs data into a pass. */
 export function validateWorkResponse(command: string, value: unknown): void {
   try {
     switch (command) {
       case "cmd_list_worktrees":
-        list(value, entry => {
-          const w = fields(entry, ["path", "name"]);
-          if (!w.path) throw new Error("empty worktree path");
-          nullableText(w.branch);
-          flag(w.is_bare);
-        });
+        validateWorktreeList(value);
         break;
       case "cmd_ledger_tail":
         list(value, entry => {
@@ -123,6 +128,79 @@ export function validateWorkResponse(command: string, value: unknown): void {
             count(claim.ts_ms);
           });
         }
+        break;
+      }
+      case "cmd_work_snapshot": {
+        const snap = record(value);
+        const facet = (name: string): Record<string, unknown> => {
+          const entry = record(snap[name]);
+          flag(entry.ok);
+          nullableText(entry.error);
+          return entry;
+        };
+
+        const tasks = facet("tasks");
+        if (tasks.value != null) validateWorkResponse("cmd_task_view", tasks.value);
+
+        const worktrees = facet("worktrees");
+        if (worktrees.value != null) validateWorktreeList(worktrees.value);
+
+        const operations = facet("operations");
+        if (operations.value != null) {
+          const ops = record(operations.value);
+          const byPath = record(ops.by_path);
+          for (const [wtPath, op] of Object.entries(byPath)) {
+            text(wtPath);
+            validateWorkResponse("cmd_repo_operation", op);
+          }
+          count(ops.failed);
+          nullableText(ops.first_error);
+          count(ops.total_candidates);
+          count(ops.probed);
+          flag(ops.truncated);
+        }
+
+        const bindings = facet("bindings");
+        if (bindings.value != null) {
+          const binds = record(bindings.value);
+          const byPath = record(binds.by_path);
+          for (const [wtPath, taskId] of Object.entries(byPath)) {
+            text(wtPath);
+            text(taskId);
+          }
+          count(binds.failed);
+          nullableText(binds.first_error);
+          count(binds.total_worktrees);
+          count(binds.looked_up);
+          flag(binds.truncated);
+        }
+
+        const scopes = facet("scopes");
+        if (scopes.value != null) {
+          const sc = record(scopes.value);
+          validateWorkResponse("cmd_task_scopes", sc.items);
+          count(sc.total_task_ids);
+          count(sc.requested);
+          flag(sc.truncated);
+        }
+
+        const ledger = facet("ledger");
+        if (ledger.value != null) validateWorkResponse("cmd_ledger_tail", ledger.value);
+
+        const grants = facet("grants");
+        if (grants.value != null) validateWorkResponse("cmd_grants_view", grants.value);
+
+        const truncation = record(snap.truncation);
+        flag(truncation.operations_truncated);
+        count(truncation.operations_probed);
+        count(truncation.operations_total);
+        flag(truncation.bindings_truncated);
+        count(truncation.bindings_looked_up);
+        count(truncation.bindings_total);
+        flag(truncation.titles_truncated);
+        count(truncation.titles_loaded);
+        count(truncation.titles_total);
+        count(truncation.ledger_limit);
         break;
       }
     }

@@ -34,6 +34,7 @@ pub const MAX_SCOPE_BYTES: usize = 256 * 1024;
 
 const FIELDS: &[&str] = &[
     "planned_files",
+    "planned_symbols",
     "forbidden_changes",
     "allowed_commands",
     "expected_tests",
@@ -42,6 +43,7 @@ const FIELDS: &[&str] = &[
     "difficulty",
 ];
 const LISTS: &[&str] = &[
+    "planned_symbols",
     "forbidden_changes",
     "allowed_commands",
     "expected_tests",

@@ -398,11 +398,12 @@ fn check_launch_preflight(
         .and_then(|task| task["item"]["description"].as_str())
         .unwrap_or_default()
         .to_owned();
-    let declared = super::intake::declared_paths(repo_root, &input.task_id, &description);
+    let declared_files = super::intake::declared_paths(repo_root, &input.task_id, &description);
+    let declared_symbols = super::intake::declared_symbols(repo_root, &input.task_id);
     let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
         repo_root,
-        &declared,
-        &[],
+        &declared_files,
+        &declared_symbols,
         &[&title, &description],
     );
     let req = crate::engine::agent_bus::LaunchPreflightRequest {

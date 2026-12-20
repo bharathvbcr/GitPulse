@@ -333,12 +333,12 @@ pub(super) fn rebase_planned_commands(
             // Fixup keeps it too, discarding the folded commit's own.
             crate::engine::git_writer::RebaseActionKind::Squash
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
-                planned.push(commit_amend_argv("", true));
+                planned.push(commit_amend_argv("", true, false));
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                 let message = reworded_message(&original, new_msg);
-                planned.push(commit_amend_argv(&message, true));
+                planned.push(commit_amend_argv(&message, true, false));
             }
             _ => {}
         }
