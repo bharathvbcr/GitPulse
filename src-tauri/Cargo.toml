@@ -729,6 +729,11 @@ required-features = ["gui"]
 name = "hook_gate_app"
 required-features = ["gui"]
 
+# Calls waylode_lib::commands::cmd_commit, which the headless build omits.
+[[test]]
+name = "session_provenance_wiring"
+required-features = ["gui"]
+
 [[test]]
 name = "hook_gate_bench"
 required-features = ["gui"]

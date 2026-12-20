@@ -8238,6 +8238,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         }
                         inputs
                     } else {
+                        // Discovery walks every local PR ref, so it keeps the
+                        // approved-repository admission rather than the inert
+                        // one single mode uses.
                         let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
                             .map_err(CommandError::into_message)?;
                         let local_refs = crate::github::orchestrate::discover_local_pr_refs(&repo)
@@ -10482,20 +10485,66 @@ mod tests {
             .iter()
             .map(|t| t["name"].as_str().unwrap().to_string())
             .collect();
-        let mut dispatched: std::collections::BTreeSet<String> = source
-            .lines()
-            .filter_map(|line| {
-                let t = line.trim();
-                let rest = t.strip_prefix('"')?;
-                let (name, tail) = rest.split_once('"')?;
-                if !tail.trim_start().starts_with("=>")
-                    || !(name.starts_with("waylode_") || name.starts_with("devmap_"))
+        // An arm behind `#[cfg(feature = ..)]` is an opt-in tool: the catalog
+        // never lists it, and `tools()` appends its own definition only when the
+        // feature is built and its runtime flag is set. It is checked against
+        // that definition below, not against the catalog.
+        let mut dispatched = std::collections::BTreeSet::new();
+        let mut feature_gated = std::collections::BTreeSet::new();
+        // Names that a feature-gated `fn ..() -> Value { tool("name", ..`
+        // definition declares, read from source so the pairing holds in every
+        // build, not only the one that compiles the feature in.
+        let mut gated_definitions = std::collections::BTreeSet::new();
+        let mut recent: [&str; 3] = ["", "", ""];
+        let mut previous = "";
+        for line in source.lines() {
+            let t = line.trim();
+            if recent[2] == "tool(" && recent[0].starts_with("#[cfg(feature =") {
+                if let Some(name) = t
+                    .strip_prefix('"')
+                    .and_then(|rest| rest.strip_suffix("\","))
                 {
-                    return None;
+                    gated_definitions.insert(name.to_string());
                 }
-                Some(name.to_string())
-            })
-            .collect();
+            }
+            let arm = t.strip_prefix('"').and_then(|rest| {
+                let (name, tail) = rest.split_once('"')?;
+                (tail.trim_start().starts_with("=>")
+                    && (name.starts_with("waylode_") || name.starts_with("devmap_")))
+                .then(|| name.to_string())
+            });
+            if let Some(name) = arm {
+                if previous.starts_with("#[cfg(feature =") {
+                    feature_gated.insert(name);
+                } else {
+                    dispatched.insert(name);
+                }
+            }
+            if !t.is_empty() {
+                previous = t;
+                recent = [recent[1], recent[2], t];
+            }
+        }
+        assert_eq!(
+            feature_gated, gated_definitions,
+            "every feature-gated dispatch arm needs a feature-gated tool definition of the same name, and the reverse"
+        );
+        #[allow(unused_mut)]
+        let mut opt_in_definitions = std::collections::BTreeSet::new();
+        #[cfg(feature = "research-watchdog")]
+        opt_in_definitions.insert(
+            watchdog_status_tool_definition()["name"]
+                .as_str()
+                .unwrap()
+                .to_string(),
+        );
+        if cfg!(feature = "research-watchdog") {
+            assert_eq!(feature_gated, opt_in_definitions);
+        }
+        assert!(
+            feature_gated.is_disjoint(&advertised),
+            "an opt-in tool is in the always-on catalog: {feature_gated:?}"
+        );
         // DevMap-parity tools share one prefix arm; count them as dispatched.
         if source.contains("name if name.starts_with(\"devmap_\")") {
             for name in devmap_parity::TOOL_NAMES {
@@ -20132,6 +20181,40 @@ mod deferral_retry_tests {
         assert_eq!(with_paths["diff"]["source"], "pr_paths", "{with_paths}");
         assert_eq!(with_paths["diff"]["file_count"], 1, "{with_paths}");
         assert_eq!(with_paths["deterministic_risk"], "low", "{with_paths}");
+    }
+
+    /// Single mode reads an unapproved inert repository; batch discovery walks
+    /// every local PR ref and still demands a person's approval. Once the
+    /// repository names a program, both modes refuse it.
+    #[test]
+    fn waylode_pr_triage_batch_discovery_requires_approval() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        // Not `git_in(.., ["init", ..])`, which approves the fixture: this one
+        // must stay unapproved, so only its inertness can admit it.
+        crate::test_support::git_in(dir.path(), &["--no-pager", "init", "-q", "-b", "main"]);
+        let repo_path = dir.path().to_str().unwrap();
+        let single = json!({ "repo_path": repo_path, "paths": ["src/main.rs"] });
+        let batch = json!({ "repo_path": repo_path, "batch": true });
+
+        let read = handle_tool_call("waylode_pr_triage", &single)
+            .expect("single mode reads an inert repository");
+        assert_eq!(read["mode"], "single", "{read}");
+        let refused = handle_tool_call("waylode_pr_triage", &batch)
+            .expect_err("batch discovery refuses an unapproved repository");
+        assert!(
+            refused.contains("REPOSITORY_TRUST_REQUIRED"),
+            "batch: {refused}"
+        );
+
+        crate::test_support::name_a_program(dir.path());
+        for (mode, args) in [("single", &single), ("batch", &batch)] {
+            let refused = handle_tool_call("waylode_pr_triage", args)
+                .expect_err("an unapproved repository that names a program is refused");
+            assert!(
+                refused.contains("REPOSITORY_TRUST_REQUIRED"),
+                "{mode}: {refused}"
+            );
+        }
     }
 }
 

@@ -78,10 +78,8 @@ pub async fn cmd_launch_mergetool(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         crate::engine::process::mark_user_action(&repo_path);
-        let policy = guard(
-            &repo_path,
-            &["git", "mergetool", "--no-prompt", "--", &file_path],
-        )?;
+        let argv = GitWriter::launch_mergetool_argv(&file_path);
+        let policy = guard(&repo_path, &GitWriter::argv_refs(&argv))?;
         let output = GitWriter::launch_mergetool(&repo_path, &file_path)?;
         Ok(Guarded { policy, output })
     })

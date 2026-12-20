@@ -403,9 +403,12 @@
   // `signature_check` is `undefined` while that runs and `null` if it failed.
   const tagSignatures = repoStore.tagSignatures;
   const verifyingTags = repoStore.verifyingTags;
+  // The field store notifies only when the tag list is replaced, so this walk
+  // does not re-run on every unrelated repoStore publish.
+  const repoTags = repoStore.tags;
   let commitTags = $derived(
     currentCommitId
-      ? $repoStore.tags.filter((t) => t.commit_id === currentCommitId)
+      ? $repoTags.filter((t) => t.commit_id === currentCommitId)
       : [],
   );
 </script>

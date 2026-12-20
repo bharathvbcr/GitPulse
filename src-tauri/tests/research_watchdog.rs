@@ -592,9 +592,12 @@ fn wayloded_once_runs_opt_in_watchdog_only_when_env_flag_is_set() {
     .expect("claim daemon-b");
 
     let wayloded_bin = env!("CARGO_BIN_EXE_wayloded");
+    // The daemon logs; keep it out of the user's real log directory.
+    let log_dir = tmp.path().join("logs");
 
     // 1. With WAYLODE_RESEARCH_WATCHDOG unset: completely inactive, no "watchdog" key in NDJSON.
     let out_off = Command::new(wayloded_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args(["--once", repo_str])
         .env_remove(ENV_FLAG)
         .env_remove(PUSH_DISABLE_ENV_FLAG)
@@ -625,6 +628,7 @@ fn wayloded_once_runs_opt_in_watchdog_only_when_env_flag_is_set() {
 
     // 2. With WAYLODE_RESEARCH_WATCHDOG=1: NDJSON includes "watchdog" summary and pushes advisories.
     let out_on = Command::new(wayloded_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args(["--once", repo_str])
         .env(ENV_FLAG, "1")
         .env_remove(PUSH_DISABLE_ENV_FLAG)
@@ -685,6 +689,8 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
     // Run waylode-mcp CLI one-shot for waylode_worktree_claim (two overlapping peers)
     // and waylode_watchdog_status.
     let mcp_bin = env!("CARGO_BIN_EXE_waylode-mcp");
+    // The server logs; keep it out of the user's real log directory.
+    let log_dir = tmp.path().join("logs");
 
     let claim_a = serde_json::json!({
         "repo_path": repo_str,
@@ -695,6 +701,7 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
     .to_string();
     // Claim A with WAYLODE_RESEARCH_WATCHDOG unset: must NOT create push_watchdog_state.json
     let out_a = Command::new(mcp_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args([
             "call",
             "waylode_worktree_claim",
@@ -727,6 +734,7 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
     })
     .to_string();
     let out_b = Command::new(mcp_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args([
             "call",
             "waylode_worktree_claim",
@@ -755,6 +763,7 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
     // Call waylode_watchdog_status read-only via waylode-mcp
     let status_args = serde_json::json!({ "repo_path": repo_str }).to_string();
     let out_status = Command::new(mcp_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args(["call", "waylode_watchdog_status", "--json", &status_args])
         .env(ENV_FLAG, "1")
         .output_locked()
@@ -776,6 +785,7 @@ fn waylode_mcp_gates_watchdog_tool_and_claim_push_on_env_flag() {
     // Pull-only waylode_worktree_radar remains available and unaffected
     let radar_args = serde_json::json!({ "repo_path": repo_str }).to_string();
     let out_radar = Command::new(mcp_bin)
+        .env(waylode_lib::logging::LOG_DIR_ENV, &log_dir)
         .args(["call", "waylode_worktree_radar", "--json", &radar_args])
         .env_remove(ENV_FLAG)
         .output_locked()

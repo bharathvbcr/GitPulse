@@ -433,6 +433,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
     expect(found.has("cmd_verify_tag_signature")).toBe(true);
+    expect(found.has("cmd_get_mergetool_config")).toBe(true);
+    expect(found.has("cmd_launch_mergetool")).toBe(true);
+    expect(found.has("cmd_bulk_resolve_conflicts")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     expect(found.has("cmd_claim_guard_settings")).toBe(true);

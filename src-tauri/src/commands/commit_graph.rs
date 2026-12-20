@@ -1470,10 +1470,9 @@ pub(super) fn stack_hierarchy(
 mod pushdown_tests {
     use super::*;
     use crate::procguard::LockedSpawn;
-    use std::process::Command;
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::test_support::pinned_git_command()
             .current_dir(dir)
             .args(args)
             .output_locked()
@@ -1512,6 +1511,8 @@ mod pushdown_tests {
                 ],
             );
         }
+        // `commit_graph_page_full` admits only a repository a person approved.
+        crate::test_support::trust_repo(dir.path());
 
         let repo_path = dir
             .path()
