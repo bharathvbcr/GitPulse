@@ -59,6 +59,7 @@ export const PRIMARY_REQUIRED_OSS_LICENSE_FILES = Object.freeze([
   "LICENSE-MIT",
   "LICENSE-APACHE",
 ]);
+export const DC_STORE_DIR_REL = path.join("src-tauri", "vendored", "dc-store");
 export const DC_STORE_CARGO_REL = path.join("src-tauri", "vendored", "dc-store", "Cargo.toml");
 export const DC_STORE_WORKBENCH_REL = path.join(
   "src-tauri",
@@ -68,6 +69,7 @@ export const DC_STORE_WORKBENCH_REL = path.join(
   "workbench",
   "mod.rs",
 );
+export const VENDOR_MANIFEST_REL = path.join("src-tauri", "vendored", "VENDOR.json");
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -1139,8 +1141,136 @@ export function readDcStoreInfo(repoRoot) {
 }
 
 /**
- * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances.
- * Schema 17 shipped as `0.2.5`; schema 19+ must be at least `0.2.6`.
+ * Deterministically compares two POSIX relative paths by UTF-16 code units so
+ * sorting is identical across platforms and locales.
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function compareCodepoint(a, b) {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
+/**
+ * Computes a deterministic sorted SHA-256 tree digest of `src-tauri/vendored/dc-store`.
+ * Hashes raw file bytes (matching `scripts/vendor-crates.mjs`) with POSIX-normalized
+ * relative paths sorted by codepoint.
+ * @param {string} repoRoot
+ * @returns {{ present: false, fileHashes: Map<string, string>, treeDigest: null } | { present: true, fileHashes: Map<string, string>, treeDigest: string }}
+ */
+export function computeDcStoreTreeDigest(repoRoot) {
+  const dcStoreDir = path.join(repoRoot, DC_STORE_DIR_REL);
+  if (!existsSync(dcStoreDir)) {
+    return { present: false, fileHashes: new Map(), treeDigest: null };
+  }
+  /** @type {string[]} */
+  const relPaths = [];
+  /**
+   * @param {string} dir
+   * @param {string} prefix
+   */
+  const walk = (dir, prefix) => {
+    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) =>
+      compareCodepoint(a.name, b.name),
+    );
+    for (const entry of entries) {
+      if (entry.name.startsWith(".")) continue;
+      const full = path.join(dir, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(full, rel);
+      } else if (entry.isFile()) {
+        relPaths.push(rel);
+      }
+    }
+  };
+  walk(dcStoreDir, "");
+  relPaths.sort(compareCodepoint);
+
+  /** @type {Map<string, string>} */
+  const fileHashes = new Map();
+  /** @type {string[]} */
+  const digestLines = [];
+  for (const rel of relPaths) {
+    const hash = sha256Hex(readFileSync(path.join(dcStoreDir, rel)));
+    fileHashes.set(rel, hash);
+    digestLines.push(`${hash}  ${rel}\n`);
+  }
+  const treeDigest = sha256Hex(Buffer.from(digestLines.join(""), "utf8"));
+  return { present: true, fileHashes, treeDigest };
+}
+
+/**
+ * Verifies on-disk `dc-store` file hashes against `src-tauri/vendored/VENDOR.json` when present.
+ * @param {string} repoRoot
+ * @param {Map<string, string>} fileHashes
+ * @returns {{ checked: boolean, verdict: Verdict, detail: string, diverged: string[] }}
+ */
+function verifyDcStoreAgainstVendorManifest(repoRoot, fileHashes) {
+  const vendorPath = path.join(repoRoot, VENDOR_MANIFEST_REL);
+  if (!existsSync(vendorPath)) {
+    return { checked: false, verdict: "absent", detail: "VENDOR.json not present", diverged: [] };
+  }
+  let vendor;
+  try {
+    vendor = JSON.parse(readFileSync(vendorPath, "utf8"));
+  } catch (err) {
+    return {
+      checked: true,
+      verdict: "unverifiable",
+      detail: `invalid ${VENDOR_MANIFEST_REL}: ${err instanceof Error ? err.message : String(err)}`,
+      diverged: [],
+    };
+  }
+  const crateEntry = Array.isArray(vendor?.crates)
+    ? vendor.crates.find((c) => c && typeof c === "object" && c.name === "dc-store")
+    : null;
+  if (!crateEntry || !crateEntry.files || typeof crateEntry.files !== "object") {
+    return {
+      checked: true,
+      verdict: "unverifiable",
+      detail: `${VENDOR_MANIFEST_REL} missing dc-store files map`,
+      diverged: [],
+    };
+  }
+
+  /** @type {string[]} */
+  const diverged = [];
+  const recordedKeys = Object.keys(crateEntry.files).sort(compareCodepoint);
+  for (const rel of recordedKeys) {
+    const expected = crateEntry.files[rel];
+    const actual = fileHashes.get(rel);
+    if (actual === undefined) {
+      diverged.push(`${rel} (missing)`);
+    } else if (actual !== expected) {
+      diverged.push(rel);
+    }
+  }
+  for (const rel of [...fileHashes.keys()].sort(compareCodepoint)) {
+    if (!Object.prototype.hasOwnProperty.call(crateEntry.files, rel)) {
+      diverged.push(`${rel} (unrecorded)`);
+    }
+  }
+  if (diverged.length > 0) {
+    return {
+      checked: true,
+      verdict: "stale",
+      detail: `dc-store files diverge from VENDOR.json (${diverged.length}): ${diverged.join(", ")}`,
+      diverged,
+    };
+  }
+  return {
+    checked: true,
+    verdict: "match",
+    detail: `${fileHashes.size} files match VENDOR.json`,
+    diverged: [],
+  };
+}
+
+/**
+ * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances
+ * and matches the SHA-256 checksums recorded in `src-tauri/vendored/VENDOR.json`.
+ * Schema 17 shipped as `0.2.5`; schema 19+ requires `>= 0.2.6`; schema 20+ requires `>= 0.2.7`.
  * @param {string} repoRoot
  * @returns {Row}
  */
@@ -1157,6 +1287,13 @@ export function checkLocalDcStoreSchemaVersion(repoRoot) {
       detail: `could not read dc-store version (${info.version ?? "missing"}) or WORKBENCH_SCHEMA (${info.workbenchSchema ?? "missing"})`,
     };
   }
+  if (info.workbenchSchema >= 20 && compareSemver(info.version, "0.2.7") < 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.7 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
+    };
+  }
   if (info.workbenchSchema >= 19 && compareSemver(info.version, "0.2.6") < 0) {
     return {
       reader,
@@ -1164,16 +1301,26 @@ export function checkLocalDcStoreSchemaVersion(repoRoot) {
       detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.6 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
     };
   }
+  const tree = computeDcStoreTreeDigest(repoRoot);
+  const manifestCheck = verifyDcStoreAgainstVendorManifest(repoRoot, tree.fileHashes);
+  if (manifestCheck.checked && manifestCheck.verdict !== "match") {
+    return {
+      reader,
+      verdict: manifestCheck.verdict,
+      detail: manifestCheck.detail,
+    };
+  }
+  const manifestSuffix = manifestCheck.checked ? `, ${manifestCheck.detail}` : "";
   return {
     reader,
     verdict: "match",
-    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}`,
+    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}${manifestSuffix}`,
   };
 }
 
 /**
- * Verifies OSS and Labs agree on vendored `dc-store` `WORKBENCH_SCHEMA` and crate version,
- * preventing unversioned schema drift across editions.
+ * Verifies OSS and Labs agree on vendored `dc-store` `WORKBENCH_SCHEMA`, crate version,
+ * and full sorted SHA-256 tree digest, preventing unversioned schema or file drift across editions.
  * @param {string} repoRoot
  * @param {string | null} siblingRoot
  * @param {{ requireSibling?: boolean }} [opts]
@@ -1228,10 +1375,42 @@ export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
       detail: `dc-store Cargo.toml version mismatch for WORKBENCH_SCHEMA=${ours.workbenchSchema}: ${ours.version} vs ${theirs.version}`,
     };
   }
+  const ourTree = computeDcStoreTreeDigest(repoRoot);
+  const theirTree = computeDcStoreTreeDigest(siblingRoot);
+  if (!ourTree.present || !theirTree.present) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "vendored dc-store directory missing in one checkout",
+    };
+  }
+  if (ourTree.treeDigest !== theirTree.treeDigest) {
+    const allKeys = [...new Set([...ourTree.fileHashes.keys(), ...theirTree.fileHashes.keys()])].sort(
+      compareCodepoint,
+    );
+    /** @type {string[]} */
+    const differing = [];
+    for (const rel of allKeys) {
+      const a = ourTree.fileHashes.get(rel);
+      const b = theirTree.fileHashes.get(rel);
+      if (a === undefined) {
+        differing.push(`${rel} (only in sibling)`);
+      } else if (b === undefined) {
+        differing.push(`${rel} (only in local)`);
+      } else if (a !== b) {
+        differing.push(rel);
+      }
+    }
+    return {
+      reader,
+      verdict: "stale",
+      detail: `dc-store content-hash mismatch for WORKBENCH_SCHEMA=${ours.workbenchSchema} v${ours.version} (${ourTree.treeDigest.slice(0, 12)} vs ${theirTree.treeDigest.slice(0, 12)}); differing files (${differing.length}): ${differing.join(", ")}`,
+    };
+  }
   return {
     reader,
     verdict: "match",
-    detail: `WORKBENCH_SCHEMA=${ours.workbenchSchema}, dc-store v${ours.version} matches sibling`,
+    detail: `WORKBENCH_SCHEMA=${ours.workbenchSchema}, dc-store v${ours.version} matches sibling (tree ${ourTree.treeDigest.slice(0, 12)}, ${ourTree.fileHashes.size} files)`,
   };
 }
 

@@ -58,7 +58,12 @@ pub use tasks::{ReadyMode, ReadyTask};
 /// moved anyway: a host that verifies `llm_review` against a dcstore that
 /// cannot record or list reviews must be refused at the health check, not fail
 /// later on an "unknown command" that reads like a store outage.
-pub const SCHEMA_VERSION: u32 = 11;
+///
+/// 12 added `planned_symbols_json` to `task_scope_appends` and symbol-scope
+/// fields (`planned_symbols`, `agent_appended_symbols`) on tasks so older hosts
+/// fail closed instead of dropping symbol scopes or rejecting updates with
+/// `invalid_scope`.
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The ceiling on one task's agent-appended scope.
 ///
@@ -1990,7 +1995,7 @@ mod tests {
 
     #[test]
     fn test_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
     }
 
     const REVIEW: &str = r#"{"schema":1,"reviewers":[]}"#;

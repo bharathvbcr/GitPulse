@@ -505,5 +505,83 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const verMismatch = checkSiblingDcStoreParity(oss, labs);
     expect(verMismatch.verdict).toBe("stale");
     expect(verMismatch.detail).toContain("version mismatch");
+
+    // WORKBENCH_SCHEMA=20 requires dc-store >= 0.2.7.
+    seed(oss, "0.2.6", 20);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("stale");
+    seed(oss, "0.2.7", 20);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("match");
+  });
+
+  it("detects unversioned dc-store file content drift when versions and WORKBENCH_SCHEMA match", () => {
+    const oss = makeTempDir("dcstore-hash-oss-");
+    const labs = makeTempDir("dcstore-hash-labs-");
+    const seedTree = (root: string, schemaSql: string) => {
+      writeFile(root, "src-tauri/vendored/dc-store/Cargo.toml", `[package]\nname = "dc-store"\nversion = "0.2.7"\n`);
+      writeFile(root, "src-tauri/vendored/dc-store/src/workbench/mod.rs", "pub const WORKBENCH_SCHEMA: i64 = 20;\n");
+      writeFile(root, "src-tauri/vendored/dc-store/src/schema.rs", schemaSql);
+    };
+
+    seedTree(oss, "const SCHEMA: &str = \"planned_symbols_json\";\n");
+    seedTree(labs, "const SCHEMA: &str = \"planned_symbols_json\";\n");
+    const matching = checkSiblingDcStoreParity(oss, labs);
+    expect(matching.verdict).toBe("match");
+    expect(matching.detail).toContain("3 files");
+
+    // Modify one file in labs without changing Cargo.toml version or WORKBENCH_SCHEMA.
+    seedTree(labs, "const SCHEMA: &str = \"omitted\";\n");
+    const contentDrift = checkSiblingDcStoreParity(oss, labs);
+    expect(contentDrift.verdict).toBe("stale");
+    expect(contentDrift.detail).toContain("content-hash mismatch");
+    expect(contentDrift.detail).toContain("src/schema.rs");
+
+    // Adding an extra file only in one edition is also caught.
+    seedTree(labs, "const SCHEMA: &str = \"planned_symbols_json\";\n");
+    writeFile(labs, "src-tauri/vendored/dc-store/src/extra.rs", "pub fn extra() {}\n");
+    const extraDrift = checkSiblingDcStoreParity(oss, labs);
+    expect(extraDrift.verdict).toBe("stale");
+    expect(extraDrift.detail).toContain("src/extra.rs (only in sibling)");
+  });
+
+  it("verifies local dc-store files against VENDOR.json checksums", () => {
+    const repo = makeTempDir("dcstore-vendor-");
+    const cargo = `[package]\nname = "dc-store"\nversion = "0.2.7"\n`;
+    const modRs = "pub const WORKBENCH_SCHEMA: i64 = 20;\n";
+    const scopeRs = "const FIELDS: &[&str] = &[\"planned_symbols\"];\n";
+    writeFile(repo, "src-tauri/vendored/dc-store/Cargo.toml", cargo);
+    writeFile(repo, "src-tauri/vendored/dc-store/src/workbench/mod.rs", modRs);
+    writeFile(repo, "src-tauri/vendored/dc-store/src/workbench/scope.rs", scopeRs);
+
+    const hash = (s: string) => createHash("sha256").update(s, "utf8").digest("hex");
+    const writeManifest = (files: Record<string, string>) => {
+      writeFile(
+        repo,
+        "src-tauri/vendored/VENDOR.json",
+        JSON.stringify({ crates: [{ name: "dc-store", files }] }, null, 2),
+      );
+    };
+
+    const recorded = {
+      "Cargo.toml": hash(cargo),
+      "src/workbench/mod.rs": hash(modRs),
+      "src/workbench/scope.rs": hash(scopeRs),
+    };
+    writeManifest(recorded);
+    const clean = checkLocalDcStoreSchemaVersion(repo);
+    expect(clean.verdict).toBe("match");
+    expect(clean.detail).toContain("3 files match VENDOR.json");
+
+    // Editing a file on disk without updating VENDOR.json fails closed.
+    writeFile(repo, "src-tauri/vendored/dc-store/src/workbench/scope.rs", "const FIELDS: &[&str] = &[];\n");
+    const edited = checkLocalDcStoreSchemaVersion(repo);
+    expect(edited.verdict).toBe("stale");
+    expect(edited.detail).toContain("src/workbench/scope.rs");
+
+    // Restoring file and adding an unrecorded file also fails closed.
+    writeFile(repo, "src-tauri/vendored/dc-store/src/workbench/scope.rs", scopeRs);
+    writeFile(repo, "src-tauri/vendored/dc-store/src/unrecorded.rs", "// stray\n");
+    const stray = checkLocalDcStoreSchemaVersion(repo);
+    expect(stray.verdict).toBe("stale");
+    expect(stray.detail).toContain("src/unrecorded.rs (unrecorded)");
   });
 });

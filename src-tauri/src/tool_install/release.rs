@@ -3484,7 +3484,7 @@ mod tests {
         let devmap_json = include_str!("fixtures/devmap-golden-manifest-v1.json");
         let devmap_manifest: SignedReleaseManifest =
             serde_json::from_str(devmap_json).expect("valid devmap golden manifest JSON");
-        assert_eq!(devmap_manifest.workbench_schema, Some(19));
+        assert_eq!(devmap_manifest.workbench_schema, Some(20));
         verify_sidecar_manifest_signature(&devmap_manifest, &GOLDEN_TEST_VERIFYING_KEY)
             .expect("Node.js-signed devmap manifest must verify in Rust");
         verify_schema_parity(ExternalTool::Devmap, &devmap_manifest)
@@ -3508,7 +3508,7 @@ mod tests {
         let manvi_json = include_str!("fixtures/manvi-golden-manifest-v1.json");
         let manvi_manifest: SignedReleaseManifest =
             serde_json::from_str(manvi_json).expect("valid manvi golden manifest JSON");
-        assert_eq!(manvi_manifest.workbench_schema, Some(19));
+        assert_eq!(manvi_manifest.workbench_schema, Some(20));
         verify_sidecar_manifest_signature(&manvi_manifest, &GOLDEN_TEST_VERIFYING_KEY)
             .expect("Node.js-signed manvi manifest must verify in Rust");
         verify_schema_parity(ExternalTool::Manvi, &manvi_manifest)
