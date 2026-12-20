@@ -493,6 +493,25 @@ impl CampaignDagSupervisor {
         ready
     }
 
+    /// Study 010 double-gated blast-radius-aware scheduler extending
+    /// [`Self::ready_nodes`] to partition pending nodes into non-overlapping
+    /// predicted DevMap blast-radius cohorts so disjoint cohorts launch first
+    /// and conflicting `Author` nodes serialize cleanly.
+    #[cfg(feature = "research-task-routing")]
+    pub fn ready_nodes_blast_radius_aware(
+        &self,
+        csr_opt: Option<&devmap_store::CsrGraphReader>,
+        store_opt: Option<&devmap_store::Store>,
+        config: &crate::engine::research_task_routing::BlastRadiusRoutingConfig,
+    ) -> Result<
+        crate::engine::research_task_routing::BlastRadiusSchedulePlan,
+        crate::engine::research_task_routing::TaskRoutingError,
+    > {
+        crate::engine::research_task_routing::partition_ready_nodes_by_blast_radius(
+            &self.dag, csr_opt, store_opt, config,
+        )
+    }
+
     /// Transitions a ready `Pending` node to `Running`, acquiring any declared
     /// write leases on [`CampaignController`] atomically.
     pub fn start_node(

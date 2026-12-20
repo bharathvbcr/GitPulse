@@ -72,9 +72,86 @@
         }
       }
     },
+    "task_code_defect_class": {
+      "type": "object",
+      "description": "Task-specific contract for code.defect_class (mirrors tasks.schema.json).",
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "const": "code.defect_class" },
+        "question": {
+          "type": "string",
+          "const": "What kind of change is this diff, and which lines does it touch?"
+        },
+        "route": { "type": "string", "const": "generic" },
+        "slots": {
+          "type": "array",
+          "minItems": 2,
+          "maxItems": 2,
+          "prefixItems": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "type", "options"],
+              "properties": {
+                "name": { "type": "string", "const": "defect_class" },
+                "type": { "type": "string", "const": "choice" },
+                "options": {
+                  "type": "array",
+                  "const": ["stub", "logic", "cosmetic", "clean"]
+                }
+              }
+            },
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "type"],
+              "properties": {
+                "name": { "type": "string", "const": "defect_span" },
+                "type": { "type": "string", "const": "span" }
+              }
+            }
+          ],
+          "items": false
+        }
+      }
+    },
+    "task_pr_triage_v1": {
+      "type": "object",
+      "description": "Task-specific contract for pr.triage.v1 (mirrors tasks.schema.json).",
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "const": "pr.triage.v1" },
+        "question": {
+          "type": "string",
+          "const": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?"
+        },
+        "route": { "type": "string", "const": "generic" },
+        "slots": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 1,
+          "prefixItems": [
+            {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["name", "type", "options"],
+              "properties": {
+                "name": { "type": "string", "const": "triage_decision" },
+                "type": { "type": "string", "const": "choice" },
+                "options": {
+                  "type": "array",
+                  "const": ["pass", "escalate"]
+                }
+              }
+            }
+          ],
+          "items": false
+        }
+      }
+    },
     "request": {
       "type": "object",
-      "description": "Single NDJSON request line sent over the Lappi Unix socket (capped at 1,572,864 bytes).",
+      "description": "Single NDJSON request line sent over the Lappi Unix socket (capped at 1,572,864 bytes). Known tasks (code.defect_class, pr.triage.v1) are discriminated and validated against their canonical contracts.",
       "additionalProperties": false,
       "required": [
         "schema_version",
@@ -101,7 +178,23 @@
         "route": { "type": "string", "minLength": 1 },
         "example_id": { "type": "string", "minLength": 1 },
         "metadata": { "type": "object" }
-      }
+      },
+      "allOf": [
+        {
+          "if": {
+            "properties": { "task": { "const": "code.defect_class" } },
+            "required": ["task"]
+          },
+          "then": { "$ref": "#/$defs/task_code_defect_class" }
+        },
+        {
+          "if": {
+            "properties": { "task": { "const": "pr.triage.v1" } },
+            "required": ["task"]
+          },
+          "then": { "$ref": "#/$defs/task_pr_triage_v1" }
+        }
+      ]
     },
     "span_value": {
       "type": "object",

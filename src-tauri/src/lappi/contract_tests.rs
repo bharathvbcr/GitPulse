@@ -21,6 +21,7 @@ use super::record::{
 };
 
 const WIRE_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.wire.schema.json");
+const TASKS_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.tasks.schema.json");
 const RECORD_SCHEMA_JSON: &str = include_str!("../../../contracts/lappi.caller-record.schema.json");
 const GOLDEN_JSON: &str = include_str!("../../../contracts/lappi.golden.v1.json");
 
@@ -108,6 +109,72 @@ struct CapErrorVectors {
 }
 
 #[derive(Deserialize)]
+struct TasksSchema {
+    #[serde(rename = "x-lappi-tasks")]
+    tasks: TaskRegistry,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+struct TaskSlotSpec {
+    name: String,
+    #[serde(rename = "type")]
+    slot_type: String,
+    #[serde(default)]
+    options: Option<Vec<String>>,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+struct TaskContract {
+    schema_version: u64,
+    task: String,
+    question: String,
+    route: String,
+    slots: Vec<TaskSlotSpec>,
+    #[serde(default)]
+    clean_option: Option<String>,
+    #[serde(default)]
+    pass_option: Option<String>,
+    #[serde(default)]
+    escalate_option: Option<String>,
+}
+
+#[derive(Deserialize, PartialEq, Debug)]
+struct TaskRegistry {
+    registry_version: u64,
+    tasks: std::collections::BTreeMap<String, TaskContract>,
+}
+
+#[derive(Deserialize)]
+struct PrTriageRequestVector {
+    name: String,
+    context_utf8: String,
+    expected_request: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct PrTriageReplyVector {
+    name: String,
+    raw_reply: String,
+    expected_outcome: String,
+    expected_decision: String,
+    expected_pass: bool,
+    expected_escalate: bool,
+}
+
+#[derive(Deserialize)]
+struct PrTriageCallerRecordVector {
+    name: String,
+    record: serde_json::Value,
+}
+
+#[derive(Deserialize)]
+struct PrTriageVectors {
+    request_vectors: Vec<PrTriageRequestVector>,
+    reply_vectors: Vec<PrTriageReplyVector>,
+    caller_record_vectors: Vec<PrTriageCallerRecordVector>,
+}
+
+#[derive(Deserialize)]
 struct GoldenBundle {
     schema_version: u64,
     wire_constants: WireConstants,
@@ -115,6 +182,8 @@ struct GoldenBundle {
     reply_vectors: Vec<ReplyVector>,
     not_asked_vectors: Vec<NotAskedVector>,
     cap_error_vectors: CapErrorVectors,
+    task_registry: TaskRegistry,
+    pr_triage_vectors: PrTriageVectors,
 }
 
 #[test]
@@ -368,5 +437,102 @@ fn rust_lappi_store_matches_canonical_golden_cap_and_held_out_vectors() {
             store.append("2026-10-06", &store_line).expect("append"),
             Appended::Dropped("store_over_cap")
         );
+    }
+}
+
+#[test]
+fn rust_lappi_unified_task_registry_and_pr_triage_vectors_match() {
+    let tasks_schema: TasksSchema =
+        serde_json::from_str(TASKS_SCHEMA_JSON).expect("valid tasks schema");
+    let golden: GoldenBundle = serde_json::from_str(GOLDEN_JSON).expect("valid golden bundle");
+
+    assert_eq!(tasks_schema.tasks.registry_version, 1);
+    assert_eq!(tasks_schema.tasks, golden.task_registry);
+
+    let defect_task = tasks_schema
+        .tasks
+        .tasks
+        .get("code.defect_class")
+        .expect("code.defect_class in task registry");
+    assert_eq!(defect_task.schema_version, SCHEMA_VERSION);
+    assert_eq!(defect_task.clean_option.as_deref(), Some("clean"));
+
+    let triage_task = tasks_schema
+        .tasks
+        .tasks
+        .get("pr.triage.v1")
+        .expect("pr.triage.v1 in task registry");
+    assert_eq!(triage_task.schema_version, SCHEMA_VERSION);
+    assert_eq!(triage_task.pass_option.as_deref(), Some("pass"));
+    assert_eq!(triage_task.escalate_option.as_deref(), Some("escalate"));
+    assert_eq!(triage_task.slots.len(), 1);
+    assert_eq!(triage_task.slots[0].name, "triage_decision");
+
+    assert!(!golden.pr_triage_vectors.request_vectors.is_empty());
+    for vec in &golden.pr_triage_vectors.request_vectors {
+        assert_eq!(
+            vec.expected_request["task"].as_str(),
+            Some("pr.triage.v1"),
+            "request vector {} task mismatch",
+            vec.name
+        );
+        assert_eq!(
+            vec.expected_request["context_len"].as_u64(),
+            Some(vec.context_utf8.len() as u64),
+            "request vector {} context_len mismatch",
+            vec.name
+        );
+        assert_eq!(
+            vec.expected_request["question"].as_str(),
+            Some(triage_task.question.as_str()),
+            "request vector {} question mismatch",
+            vec.name
+        );
+    }
+
+    assert!(!golden.pr_triage_vectors.reply_vectors.is_empty());
+    for vec in &golden.pr_triage_vectors.reply_vectors {
+        let outcome = client::parse_reply(vec.raw_reply.as_bytes());
+        assert_eq!(
+            outcome.reading(),
+            vec.expected_outcome,
+            "pr.triage reply vector {}: reading mismatch",
+            vec.name
+        );
+        let is_pass = matches!(outcome, Outcome::ModelAnswered { .. })
+            && outcome.chosen("triage_decision") == Some("pass");
+        assert_eq!(
+            is_pass, vec.expected_pass,
+            "pr.triage reply vector {}: pass mismatch",
+            vec.name
+        );
+        assert_eq!(
+            !is_pass, vec.expected_escalate,
+            "pr.triage reply vector {}: escalate mismatch",
+            vec.name
+        );
+        let decision = if is_pass { "pass" } else { "escalate" };
+        assert_eq!(
+            decision, vec.expected_decision,
+            "pr.triage reply vector {}: decision mismatch",
+            vec.name
+        );
+    }
+
+    assert!(!golden.pr_triage_vectors.caller_record_vectors.is_empty());
+    #[cfg(unix)]
+    if !record::collect_forced_off() {
+        let rec_dir = tempfile::tempdir().expect("tempdir");
+        let rec_store = Store::new(rec_dir.path().join("heldout/caller-records/gitpulse"))
+            .expect("heldout store");
+        for vec in &golden.pr_triage_vectors.caller_record_vectors {
+            let line = serde_json::to_vec(&vec.record).expect("serialize caller record");
+            assert_eq!(
+                rec_store.append("2026-10-06", &line).expect("append"),
+                Appended::Written,
+                "caller record vector {} was not written",
+                vec.name
+            );
+        }
     }
 }
