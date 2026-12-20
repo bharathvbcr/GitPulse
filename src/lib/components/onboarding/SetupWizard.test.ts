@@ -131,7 +131,9 @@ describe("SetupWizard three-rung ladder copy", () => {
 
   it("directs users to the Source step when a local checkout is missing while keeping toolchain guidance", () => {
     expect(source).toContain("!tool.source_checkout");
-    expect(source).toContain("tool.install_block");
+    // The typed field decides; the block's wording is display text, and
+    // reading it for a phrase is what error-classifier-contract forbids.
+    expect(source).not.toMatch(/\.test\(tool\.install_block/);
     expect(source).toContain("Clone a local checkout in the Source step first, or copy a shell command in the Install step.");
     expect(source).toContain(
       "Clone a local checkout in the Source step and install Rust/Cargo or Go in Check prerequisites, or copy a shell command in the Install step.",

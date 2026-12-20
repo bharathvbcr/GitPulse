@@ -440,6 +440,9 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     expect(found.has("cmd_github_pr_cluster")).toBe(true);
     expect(found.has("cmd_github_pr_plan_dry_run")).toBe(true);
     expect(found.has("cmd_github_pr_execute_plan")).toBe(true);
+    expect(found.has("cmd_get_mergetool_config")).toBe(true);
+    expect(found.has("cmd_launch_mergetool")).toBe(true);
+    expect(found.has("cmd_bulk_resolve_conflicts")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     expect(found.has("cmd_claim_guard_settings")).toBe(true);

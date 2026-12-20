@@ -6168,6 +6168,25 @@ fn escape_posix_ere(input: &str) -> String {
     out
 }
 
+/// The date bound for a history `since:` filter. Plain `--since` ends the walk
+/// at the first commit whose committer date is older than the bound, so one
+/// commit with a skewed clock hides every in-window commit behind it;
+/// `--since-as-filter` (git 2.37) drops old commits and keeps walking. Below
+/// 2.37 there is no filtering bound, and a walk that silently stops early
+/// would present a cut history as the whole match, so the filter is refused
+/// with the reason rather than approximated.
+fn history_since_arg(since: &str, since_as_filter: bool) -> Result<String, CommandError> {
+    if since_as_filter {
+        Ok(format!("--since-as-filter={since}"))
+    } else {
+        Err(
+            "The since: filter needs git 2.37 or newer (--since-as-filter); \
+             update git or remove since: from the filter"
+                .into(),
+        )
+    }
+}
+
 /// The `git log` argv for `count` rows after `skip`.
 fn history_log_args(
     skip: usize,
@@ -6205,7 +6224,10 @@ fn history_log_args(
     if let Some(since) = walk_filter.since {
         validate_log_filter_value("since", since)?;
         if !since.is_empty() {
-            args.push(format!("--since={since}"));
+            args.push(history_since_arg(
+                since,
+                crate::engine::git_cli::git_supports(crate::engine::git_cli::SINCE_AS_FILTER),
+            )?);
         }
     }
     if let Some(until) = walk_filter.until {
@@ -21261,6 +21283,56 @@ mod relocated_cli_cycle_tests {
         .unwrap();
         assert_eq!(g_rows.len(), 1);
         assert_eq!(g_rows[0].summary, "add compute_42 in beta");
+    }
+
+    /// A `since:` history filter keeps every in-window commit even when an
+    /// older-dated commit sits between them and the tip. Plain `--since`
+    /// stopped at the 200-day-old commit and lost `d40` behind it.
+    #[test]
+    fn history_since_filter_walks_past_an_inverted_committer_date() {
+        let anchor = 1_800_000_000i64;
+        let dir = tempfile::TempDir::new().unwrap();
+        git_in(dir.path(), &["init", "-b", "main"]);
+        // Oldest first; the second commit's date is older than the window.
+        for (message, age) in [
+            ("d40", 40 * 86_400),
+            ("inverted", 200 * 86_400),
+            ("d30", 30 * 86_400),
+            ("d3", 3 * 86_400),
+            ("today", 100),
+        ] {
+            commit_at(dir.path(), message, anchor - age, "one@example.com");
+        }
+        let repo = dir.path().canonicalize().unwrap();
+        let since = (anchor - 90 * 86_400).to_string();
+        let filter = HistoryWalkFilter {
+            since: Some(&since),
+            ..HistoryWalkFilter::default()
+        };
+        let rows = GitReader::read_commit_history_paged_with_refs(
+            repo.to_str().unwrap(),
+            0,
+            50,
+            None,
+            &filter,
+            RefScope::Named,
+            None,
+        )
+        .unwrap();
+        let summaries: Vec<&str> = rows.iter().map(|row| row.summary.as_str()).collect();
+        assert_eq!(summaries, ["today", "d3", "d30", "d40"]);
+    }
+
+    /// Below git 2.37 the filter is refused by name, never approximated with a
+    /// bound that cuts the walk short.
+    #[test]
+    fn history_since_arg_filters_or_refuses_by_git_capability() {
+        assert_eq!(
+            history_since_arg("2026-01-01", true).unwrap(),
+            "--since-as-filter=2026-01-01"
+        );
+        let err = history_since_arg("2026-01-01", false).unwrap_err();
+        assert!(err.message().contains("git 2.37"), "{}", err.message());
     }
 
     #[test]

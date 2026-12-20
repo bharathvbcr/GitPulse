@@ -271,7 +271,8 @@ fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
             .expect("configured mergetool launch should succeed");
     assert_eq!(res.output, "noop");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        started.elapsed()
+            < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(5)),
         "launch should return non-blocking"
     );
 }
