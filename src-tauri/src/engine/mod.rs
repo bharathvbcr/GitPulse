@@ -80,8 +80,8 @@ pub use git_cli::{
 pub use git_reader::{
     AuthorOwnership, BlameLine, BranchInfo, BranchStatsReport, BranchStatsUpdate,
     CodeAgeDistribution, CommitDetails, CommitFileChange, DoraReport, FileStatus, GitReader,
-    KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn, PulseFileChurn,
-    PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
+    HistoryWalkFilter, KnowledgeReport, OrphanedFile, PulseCommitSummary, PulseExtensionChurn,
+    PulseFileChurn, PulseReport, ReflogEntry, RepoLanguageStat, TagInfo, TagList,
 };
 pub use git_writer::{
     CommitSessionContext, GitWriter, OpRefEntry, OpSnapshotList, OpSnapshotSummary,
