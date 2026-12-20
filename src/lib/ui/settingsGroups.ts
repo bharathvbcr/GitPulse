@@ -100,6 +100,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
     section: "agents",
+    label: "Agent safety and checkpoints",
+    settings: ["turn-checkpoints", "claim-guards"],
+  },
+  {
+    section: "agents",
     label: "Sessions and limits",
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
   },

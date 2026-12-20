@@ -89,6 +89,18 @@ export const SETTINGS_CATALOG: readonly SettingEntry[] = [
     label: "Agent launch defaults",
     keywords: "agent default permission mode terminal launch claude codex grok antigravity skip permissions bypass sandbox plan ask accept edits preapproved auto review dangerously authority yolo",
   },
+  {
+    id: "turn-checkpoints",
+    section: "agents",
+    label: "Capture agent turn checkpoints",
+    keywords: "turn checkpoints snapshot snapshots restore rollback undo refs gitpulse turns history agent safety macos",
+  },
+  {
+    id: "claim-guards",
+    section: "agents",
+    label: "Claim guards (shared & cross-worktree)",
+    keywords: "claim guard collision guard shared worktree cross worktree concurrent edits stomp off ask enforce safety",
+  },
   { id: "agent-live-runs", section: "agents", label: "Agents running at once", keywords: "concurrent parallel simultaneous many multiple agents sessions tasks attempts at once limit capacity managed manvi worktree" },
   { id: "terminal-sessions", section: "agents", label: "Terminal sessions open at once", keywords: "terminal sessions shells tabs pty open at once concurrent parallel many limit capacity maximum console agent tabs task terminals" },
   { id: "keep-terminals", section: "agents", label: "Keep managed agent runs running when Waylode quits", keywords: "terminal host ptyd keep running survive quit crash restart detach reattach background sessions agents persist outlive managed manvi codex claude runs adopt" },
