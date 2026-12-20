@@ -95,10 +95,13 @@ pub(crate) fn configured_combined_cap() -> usize {
     parse_combined_cap(std::env::var(COMBINED_WATCH_CAP_ENV).ok().as_deref())
 }
 
-/// Maximum number of scan watches permitted alongside `active_tabs` under
+/// Maximum number of multiplexed scan-watch native stream groups permitted
+/// alongside `active_tab_streams` active multiplexed tab stream groups under
 /// `combined_cap`, bounded by [`SCAN_WATCH_CAP`].
-pub(crate) fn effective_cap(active_tabs: usize, combined_cap: usize) -> usize {
-    combined_cap.saturating_sub(active_tabs).min(SCAN_WATCH_CAP)
+pub(crate) fn effective_cap(active_tab_streams: usize, combined_cap: usize) -> usize {
+    combined_cap
+        .saturating_sub(active_tab_streams)
+        .min(SCAN_WATCH_CAP)
 }
 
 /// Returns `true` when `state` is the background scan-watch table rather than
@@ -123,7 +126,7 @@ pub(crate) fn notify_tab_watch_change() {
 pub fn install(tabs: &WatcherState) {
     super::vouch::install(tabs);
     let (tx, rx) = sync_channel::<ScanMsg>(QUEUE);
-    let mux = WorktreeWatchMultiplexer::new();
+    let mux = tabs.multiplexer();
     let scan = ScanWatches {
         mux: Arc::clone(&mux),
         tabs: tabs.clone(),
@@ -171,10 +174,10 @@ pub(crate) fn want(dir: &Path) {
 
 impl ScanWatches {
     fn step(&self, asked: Option<String>, now: Instant) {
-        let watched: HashSet<String> = self.mux.watched_roots().into_iter().collect();
-        let active_tabs = self.tabs.watched_roots().len();
+        let watched: HashSet<String> = self.mux.scan_watched_roots().into_iter().collect();
+        let active_tab_streams = self.tabs.stream_count();
         let combined_cap = configured_combined_cap();
-        let stream_cap = effective_cap(active_tabs, combined_cap);
+        let stream_cap = effective_cap(active_tab_streams, combined_cap);
         let wanted = self
             .wanted
             .lock()
@@ -189,7 +192,7 @@ impl ScanWatches {
             |key| {
                 stream_cap > 0
                     && (self.mux.has_group_for(Path::new(key))
-                        || self.mux.group_count() < stream_cap)
+                        || self.mux.group_count() < combined_cap.min(SCAN_WATCH_CAP))
             },
             now,
         );
@@ -645,5 +648,85 @@ mod tests {
             .degraded
             .as_ref()
             .is_some_and(|deg| deg.kind == WatchDegradationKind::InotifyWatchLimit)));
+    }
+
+    #[test]
+    fn thirty_two_active_tabs_and_fifty_sibling_worktrees_keep_scan_watches_vouched_below_cap() {
+        use super::super::vouch::{self, test_seam::install_test_multiplexer};
+        use crate::test_support::git_in;
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let mut worktrees = Vec::with_capacity(50);
+        for i in 0..50 {
+            let wt = parent.join(format!("wt-{i:02}"));
+            std::fs::create_dir_all(wt.join("src")).unwrap();
+            git_in(&wt, &["init", "-q", "-b", "main"]);
+            worktrees.push(wt);
+        }
+
+        let tabs = WatcherState::default();
+        let mux = tabs.multiplexer();
+        let _guard = install_test_multiplexer(&mux);
+
+        // Open 32 active tab watches across sibling worktrees.
+        for wt in &worktrees[..32] {
+            crate::watcher::start_watch_observed(
+                &tabs,
+                wt.to_string_lossy().into_owned(),
+                |_| {},
+                |_| {},
+            )
+            .expect("start tab watch");
+        }
+        assert_eq!(tabs.watched_roots().len(), 32);
+        assert_eq!(
+            tabs.stream_count(),
+            1,
+            "32 sibling tab watches must share 1 multiplexed stream group"
+        );
+        assert_eq!(
+            effective_cap(tabs.stream_count(), DEFAULT_COMBINED_WATCH_CAP),
+            DEFAULT_COMBINED_WATCH_CAP - 1,
+            "stream-group budgeting leaves 31 streams of headroom instead of 0"
+        );
+
+        let (tx, _rx) = sync_channel::<ScanMsg>(QUEUE);
+        let scan = ScanWatches {
+            mux: Arc::clone(&mux),
+            tabs: tabs.clone(),
+            wanted: Mutex::new(HashMap::new()),
+            requests: tx,
+        };
+
+        // Request scan watches for all 50 sibling worktrees.
+        let now = Instant::now();
+        for wt in &worktrees {
+            let key = wt.to_string_lossy().into_owned();
+            scan.wanted.lock().unwrap().insert(key.clone(), now);
+            scan.step(Some(key), now);
+        }
+
+        assert!(
+            mux.group_count() < DEFAULT_COMBINED_WATCH_CAP,
+            "multiplexed stream count ({}) must stay strictly below combined cap ({})",
+            mux.group_count(),
+            DEFAULT_COMBINED_WATCH_CAP
+        );
+        assert_eq!(mux.group_count(), 1);
+        assert_eq!(
+            mux.scan_watched_roots().len(),
+            18,
+            "all 18 non-tab sibling worktrees must remain actively scan-watched"
+        );
+
+        for wt in &worktrees[32..] {
+            let voucher = vouch::voucher_for(wt)
+                .unwrap_or_else(|| panic!("scan watch must remain vouched for {}", wt.display()));
+            let epoch = voucher.cover(now).expect("covered");
+            assert!(voucher.vouches(epoch, now, now));
+        }
+
+        crate::watcher::unwatch_all(&tabs).expect("unwatch all tabs");
     }
 }
