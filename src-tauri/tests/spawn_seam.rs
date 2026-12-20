@@ -82,6 +82,15 @@ const ALLOWED: &[(&str, &str)] = &[
          deliberately not registered with procguard's quit sweep",
     ),
     (
+        "src/isolation/egress_bridge.rs",
+        "`waylode-ptyd egress-bridge`: runs inside Linux `bwrap --unshare-net \
+         --unshare-pid --die-with-parent` as the direct passthrough wrapper for \
+         the sandboxed interactive terminal command. It inherits the PTY stdio, \
+         exports sandbox-local loopback `HTTP_PROXY`/`HTTPS_PROXY`/`ALL_PROXY`, \
+         waits for the child, and returns its exit code; `--die-with-parent` \
+         tears down the entire sandbox PID namespace if the host exits",
+    ),
+    (
         "src/procguard/mod.rs",
         "the Windows arm of the tree kill (`taskkill /T /F`), which moved here \
          from `git_cli::kill_process_tree` when process-group teardown became \
@@ -606,6 +615,15 @@ const OUTSIDE_THE_SEAM: &[(&str, &str, usize, Outside, &str)] = &[
         Outside::Detached,
         "Unix only (`setsid` in `pre_exec`): the terminal host, waylode-ptyd, is started once and \
          meant to outlive this app with the terminals it holds, so it is kept out of procguard",
+    ),
+    (
+        "src/isolation/egress_bridge.rs",
+        ".spawn_locked(",
+        1,
+        Outside::Passthrough,
+        "Linux `bwrap --unshare-net --unshare-pid --die-with-parent` in-sandbox egress bridge: \
+         spawns the wrapped terminal command with inherited PTY stdio, waits for it, and exits \
+         with its status; `--die-with-parent` reaps the sandbox PID namespace on parent death",
     ),
     (
         "src/harness/hosted.rs",

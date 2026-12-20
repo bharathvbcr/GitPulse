@@ -887,6 +887,7 @@ pub(crate) fn build_container_spawn_spec(
         lane_id: None,
         provider: norm_provider,
         egress_proxy_addr: None,
+        egress_proxy_bridge_socket: None,
         degraded_reason: None,
         slirp4netns_verified: false,
         scoped_git_signing: policy.scoped_git_signing,

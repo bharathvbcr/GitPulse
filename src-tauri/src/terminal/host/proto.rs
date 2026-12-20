@@ -789,6 +789,7 @@ mod tests {
                 lane_id: Some("lane-1".into()),
                 provider: Some("grok".into()),
                 egress_proxy_addr: Some("127.0.0.1:4444".into()),
+                egress_proxy_bridge_socket: Some("/tmp/wl-ep-1/egress.sock".into()),
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,

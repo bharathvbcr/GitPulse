@@ -401,6 +401,10 @@ pub struct IsolationSpawnSpec {
     pub provider: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub egress_proxy_addr: Option<String>,
+    /// Host path to the per-session `0700`-protected Unix domain socket bound by
+    /// the host egress proxy and bind-mounted into Linux `bwrap --unshare-net`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub egress_proxy_bridge_socket: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
     /// True only after Linux `slirp4netns` isolation has been configured and verified
@@ -420,10 +424,21 @@ pub struct IsolationSpawnSpec {
 /// domains: the proxy filters only programs that choose to use it, so the
 /// allowlist holds only where something blocks every other connection.
 const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container's oci default bridge network lets a program connect directly, around the egress proxy.";
-const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox requires configured and verified slirp4netns isolation so a program cannot connect directly around the egress proxy.";
+const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox requires either an egress proxy bridge socket or configured and verified slirp4netns isolation so a program cannot connect directly around the egress proxy.";
 const EGRESS_OPEN_BWRAP_NO_PROXY_PORT: &str = "Network allowlist not enforced: the Linux sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_NO_PROXY_PORT: &str = "Network allowlist not enforced: the macOS sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_UNCONFINED: &str = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
+
+/// Returns the validated absolute path for a Linux `bwrap` egress proxy bridge
+/// socket, or `None` when empty, relative, or containing a NUL byte.
+pub fn valid_bridge_socket_path(socket_path: &str) -> Option<&Path> {
+    let trimmed = socket_path.trim();
+    if trimmed.is_empty() || trimmed.contains('\0') {
+        return None;
+    }
+    let path = Path::new(trimmed);
+    path.is_absolute().then_some(path)
+}
 
 /// The port of an egress proxy address (`127.0.0.1:4555`, `http://host:4555/`),
 /// or `None` when it names none. One owner: the Seatbelt profile confines
@@ -445,6 +460,7 @@ impl IsolationSpawnSpec {
     /// injects credentials. Both sandbox branches of the spawn ask here.
     pub fn starts_egress_proxy(&self) -> bool {
         self.egress_proxy_addr.is_none()
+            && self.egress_proxy_bridge_socket.is_none()
             && (self.egress.mode == EgressMode::Allowlist
                 || !self.egress.credential_bindings.is_empty())
     }
@@ -461,17 +477,21 @@ impl IsolationSpawnSpec {
                 .is_none()
                 .then_some(EGRESS_OPEN_NO_PROXY_PORT),
             SandboxOwner::WaylodeBwrap => {
-                if !self.slirp4netns_verified {
-                    Some(EGRESS_OPEN_BWRAP)
-                } else if self
-                    .egress_proxy_addr
+                if self
+                    .egress_proxy_bridge_socket
                     .as_deref()
-                    .and_then(proxy_port)
-                    .is_none()
+                    .and_then(valid_bridge_socket_path)
+                    .is_some()
                 {
-                    Some(EGRESS_OPEN_BWRAP_NO_PROXY_PORT)
-                } else {
                     None
+                } else if self.slirp4netns_verified {
+                    self.egress_proxy_addr
+                        .as_deref()
+                        .and_then(proxy_port)
+                        .is_none()
+                        .then_some(EGRESS_OPEN_BWRAP_NO_PROXY_PORT)
+                } else {
+                    Some(EGRESS_OPEN_BWRAP)
                 }
             }
             _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
@@ -1375,6 +1395,7 @@ mod tests {
             lane_id: Some("lane-1".into()),
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
@@ -1415,6 +1436,7 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
@@ -1546,6 +1568,39 @@ mod tests {
             reason.contains("Network allowlist not enforced: "),
             "{reason}"
         );
+    }
+
+    #[test]
+    fn bwrap_allowlist_reports_enforced_only_with_valid_bridge_socket() {
+        let mut spec = egress_spec(
+            SandboxOwner::WaylodeBwrap,
+            IsolationPosture::Contained,
+            EgressMode::Allowlist,
+            None,
+        );
+        // Without a bridge socket, WaylodeBwrap degrades to Open with a reason.
+        let eff_missing = spec.effective();
+        assert_eq!(eff_missing.egress_mode, EgressMode::Open);
+        assert!(eff_missing
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .starts_with("Network allowlist not enforced: "));
+
+        // Relative or empty bridge socket paths are also rejected.
+        for bad in ["", "   ", "relative/egress.sock"] {
+            spec.egress_proxy_bridge_socket = Some(bad.into());
+            let eff_bad = spec.effective();
+            assert_eq!(eff_bad.egress_mode, EgressMode::Open, "{bad:?}");
+            assert!(eff_bad.degraded_reason.is_some(), "{bad:?}");
+        }
+
+        // Valid absolute bridge socket path reports enforced Allowlist with no degradation.
+        spec.egress_proxy_bridge_socket = Some("/tmp/wl-ep-1/egress.sock".into());
+        let eff_ok = spec.effective();
+        assert_eq!(eff_ok.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff_ok.degraded_reason, None);
+        assert!(!spec.starts_egress_proxy());
     }
 
     #[test]

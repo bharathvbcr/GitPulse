@@ -10,6 +10,7 @@ pub mod backend;
 pub mod devcontainer;
 pub mod docker_api;
 pub mod effective;
+pub mod egress_bridge;
 pub mod egress_proxy;
 pub mod git_boundary;
 pub mod git_signing_broker;
@@ -31,6 +32,8 @@ pub use egress_proxy::{
     sanitized_child_env, start_egress_proxy, start_egress_proxy_with_audit, EgressAuditEntry,
     EgressAuditLog, EgressDecision, EgressProxyHandle, ProxySecretStore,
 };
+#[cfg(unix)]
+pub use egress_proxy::{start_egress_proxy_unix_with_audit, EgressProxyUnixHandle};
 pub use git_boundary::{
     default_container_lane_root, fetch_lane_back_to_host, prepare_isolated_shallow_clone,
     read_host_git_identity, resign_and_push_lane_on_host, validate_container_mounts,

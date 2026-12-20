@@ -677,21 +677,40 @@ struct SessionEntry {
     last_output_ms: Arc<AtomicU64>,
 }
 
-struct ProxyThreadGuard(Mutex<Option<std::sync::mpsc::Sender<()>>>);
+struct ProxyGuardState {
+    shutdown: std::sync::mpsc::Sender<()>,
+    #[cfg_attr(not(unix), allow(dead_code))]
+    cleanup_dir: Option<std::path::PathBuf>,
+}
+
+struct ProxyThreadGuard(Mutex<Option<ProxyGuardState>>);
 
 impl ProxyThreadGuard {
     fn new(tx: std::sync::mpsc::Sender<()>) -> Self {
-        Self(Mutex::new(Some(tx)))
+        Self::new_with_cleanup(tx, None)
+    }
+
+    fn new_with_cleanup(
+        tx: std::sync::mpsc::Sender<()>,
+        cleanup_dir: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self(Mutex::new(Some(ProxyGuardState {
+            shutdown: tx,
+            cleanup_dir,
+        })))
     }
 
     fn stop(&self) {
-        if let Some(tx) = self
+        if let Some(state) = self
             .0
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
         {
-            let _ = tx.send(());
+            let _ = state.shutdown.send(());
+            if let Some(dir) = state.cleanup_dir {
+                let _ = std::fs::remove_dir_all(&dir);
+            }
         }
     }
 }
@@ -1053,6 +1072,76 @@ fn spawn_egress_proxy_thread(
     })
 }
 
+#[cfg(target_os = "linux")]
+struct EgressProxyUnixThread {
+    socket_path: std::path::PathBuf,
+    socket_dir: std::path::PathBuf,
+    shutdown: std::sync::mpsc::Sender<()>,
+}
+
+#[cfg(target_os = "linux")]
+fn spawn_egress_proxy_unix_thread(
+    policy: crate::isolation::policy::EgressPolicy,
+    secrets: crate::isolation::egress_proxy::ProxySecretStore,
+    auth_token: String,
+) -> Result<EgressProxyUnixThread, String> {
+    let (ready_tx, ready_rx) =
+        std::sync::mpsc::channel::<Result<(std::path::PathBuf, std::path::PathBuf), String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    crate::supervisor::spawn_one_of_many(
+        "isolation-egress-proxy-unix",
+        "isolation egress proxy (unix)",
+        move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ = ready_tx.send(Err(format!("failed to build proxy runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let audit = crate::isolation::effective::global_egress_audit_log().clone();
+                match crate::isolation::egress_proxy::start_egress_proxy_unix_with_audit(
+                    policy,
+                    secrets,
+                    audit,
+                    Some(auth_token),
+                )
+                .await
+                {
+                    Ok((handle, server)) => {
+                        let paths = (handle.socket_path.clone(), handle.socket_dir.clone());
+                        let _ = ready_tx.send(Ok(paths));
+                        let stop = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        });
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        },
+    )
+    .map_err(|e| format!("failed to spawn unix egress proxy thread: {e}"))?;
+    let (socket_path, socket_dir) = ready_rx
+        .recv()
+        .map_err(|_| "unix egress proxy thread exited before reporting socket path".to_owned())??;
+    Ok(EgressProxyUnixThread {
+        socket_path,
+        socket_dir,
+        shutdown: stop_tx,
+    })
+}
+
 fn resolve_container_image(
     audit: &crate::isolation::devcontainer::DevcontainerAudit,
     is_default_shell: bool,
@@ -1129,6 +1218,7 @@ fn prepare_os_sandbox_pty_command(
     cwd: &std::path::Path,
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
+    proxy_bridge_token: Option<&str>,
 ) -> Result<CommandBuilder, String> {
     prepare_os_sandbox_pty_command_with_fds(
         resolved_program,
@@ -1138,6 +1228,7 @@ fn prepare_os_sandbox_pty_command(
         cwd,
         spec,
         proxy_url_override,
+        proxy_bridge_token,
         None,
         None,
     )
@@ -1152,6 +1243,7 @@ fn prepare_os_sandbox_pty_command_with_fds(
     cwd: &std::path::Path,
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
+    proxy_bridge_token: Option<&str>,
     info_fd: Option<i32>,
     block_fd: Option<i32>,
 ) -> Result<CommandBuilder, String> {
@@ -1193,24 +1285,45 @@ fn prepare_os_sandbox_pty_command_with_fds(
     for (key, value) in &wrapped.env {
         cmd.env(key, value);
     }
-    let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
-        if spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist {
-            spec.egress_proxy_addr.as_deref().map(|addr| {
-                if addr.starts_with("http://") || addr.starts_with("https://") {
-                    addr.to_owned()
-                } else {
-                    format!("http://{addr}")
-                }
-            })
-        } else {
-            None
+    let uses_unix_bridge = spec.owner == crate::isolation::policy::SandboxOwner::WaylodeBwrap
+        && spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+        && spec.egress_proxy_bridge_socket.is_some();
+    if uses_unix_bridge {
+        // Placeholders for proxy-injected credentials still apply; HTTP_PROXY
+        // itself is exported by `waylode-ptyd egress-bridge` inside the private
+        // netns once its local loopback port is bound.
+        for binding in &spec.egress.credential_bindings {
+            cmd.env(
+                &binding.env_var,
+                format!("waylode-proxy-placeholder:{}", binding.env_var),
+            );
         }
-    });
-    if let Some(proxy_url) = effective_proxy_url {
-        for (key, value) in
-            crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, &proxy_url)
-        {
-            cmd.env(key, value);
+        if let Some(token) = proxy_bridge_token {
+            cmd.env(
+                crate::isolation::egress_bridge::EGRESS_BRIDGE_TOKEN_ENV,
+                token,
+            );
+        }
+    } else {
+        let effective_proxy_url = proxy_url_override.map(str::to_owned).or_else(|| {
+            if spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist {
+                spec.egress_proxy_addr.as_deref().map(|addr| {
+                    if addr.starts_with("http://") || addr.starts_with("https://") {
+                        addr.to_owned()
+                    } else {
+                        format!("http://{addr}")
+                    }
+                })
+            } else {
+                None
+            }
+        });
+        if let Some(proxy_url) = effective_proxy_url {
+            for (key, value) in
+                crate::isolation::egress_proxy::sanitized_child_env(&[], &spec.egress, &proxy_url)
+            {
+                cmd.env(key, value);
+            }
         }
     }
     Ok(cmd)
@@ -5650,19 +5763,46 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             // provider-owned sandboxes (`codex`, `claude`, `agy`) never double-sandbox.
             let mut effective_spec = spec.clone();
             let mut proxy_url_override: Option<String> = None;
+            let mut proxy_bridge_token: Option<String> = None;
             if effective_spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&effective_spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()?;
-                let proxy = spawn_egress_proxy_thread(
-                    effective_spec.egress.clone(),
-                    secrets,
-                    proxy_auth_token.clone(),
-                )
-                .map_err(CommandError::plain)?;
-                proxy_url_override =
-                    Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
-                effective_spec.egress_proxy_addr = Some(proxy.addr);
-                os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                #[cfg(target_os = "linux")]
+                let started_unix_bridge = if effective_spec.owner
+                    == crate::isolation::policy::SandboxOwner::WaylodeBwrap
+                    && effective_spec.egress.mode == crate::isolation::policy::EgressMode::Allowlist
+                {
+                    let proxy = spawn_egress_proxy_unix_thread(
+                        effective_spec.egress.clone(),
+                        secrets.clone(),
+                        proxy_auth_token.clone(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    effective_spec.egress_proxy_bridge_socket =
+                        Some(proxy.socket_path.to_string_lossy().into_owned());
+                    proxy_bridge_token = Some(proxy_auth_token.clone());
+                    os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new_with_cleanup(
+                        proxy.shutdown,
+                        Some(proxy.socket_dir),
+                    )));
+                    true
+                } else {
+                    false
+                };
+                #[cfg(not(target_os = "linux"))]
+                let started_unix_bridge = false;
+                if !started_unix_bridge {
+                    let proxy = spawn_egress_proxy_thread(
+                        effective_spec.egress.clone(),
+                        secrets,
+                        proxy_auth_token.clone(),
+                    )
+                    .map_err(CommandError::plain)?;
+                    proxy_url_override =
+                        Some(format!("http://waylode:{proxy_auth_token}@{}", proxy.addr));
+                    effective_spec.egress_proxy_addr = Some(proxy.addr);
+                    os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
+                }
             }
             let mut signing_env: Vec<(String, String)> = Vec::new();
             if effective_spec.scoped_git_signing {
@@ -5727,6 +5867,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 &start,
                 &effective_spec,
                 proxy_url_override.as_deref(),
+                proxy_bridge_token.as_deref(),
                 info_fd,
                 block_fd,
             )
@@ -9725,6 +9866,7 @@ mod tests {
             lane_id: None,
             provider: None,
             egress_proxy_addr: None,
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
@@ -15508,6 +15650,7 @@ mod tests {
                 lane_id: None,
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
+                egress_proxy_bridge_socket: None,
                 degraded_reason: None,
                 slirp4netns_verified: false,
                 scoped_git_signing: false,
@@ -15524,6 +15667,7 @@ mod tests {
                 dir.path(),
                 &spec,
                 proxy_override,
+                None,
             )
             .unwrap();
 
@@ -15561,6 +15705,7 @@ mod tests {
                     Some(&caller_env),
                     dir.path(),
                     &spec,
+                    None,
                     None,
                 )
                 .unwrap();
@@ -15630,6 +15775,7 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
@@ -15642,6 +15788,7 @@ mod tests {
             Some(&caller_env),
             dir.path(),
             &spec,
+            None,
             None,
         )
         .unwrap();
@@ -15736,6 +15883,31 @@ mod tests {
             super::resolve_container_image(&admitted_audit, false, Some("claude"), "claude")
                 .unwrap(),
             "ghcr.io/org/agent-box:1.0"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn proxy_thread_guard_cleans_up_bridge_socket_dir_on_drop() {
+        let parent = tempfile::tempdir().unwrap();
+        let sock_dir = parent.path().join("wl-ep-test");
+        std::fs::create_dir_all(&sock_dir).unwrap();
+        let sock_path = sock_dir.join("egress.sock");
+        let _listener = std::os::unix::net::UnixListener::bind(&sock_path).unwrap();
+        assert!(sock_path.exists());
+
+        let (tx, rx) = std::sync::mpsc::channel::<()>();
+        let guard = super::ProxyThreadGuard::new_with_cleanup(tx, Some(sock_dir.clone()));
+        drop(guard);
+
+        assert!(
+            rx.try_recv().is_ok(),
+            "shutdown signal must be sent on drop"
+        );
+        assert!(!sock_path.exists(), "socket file must be removed on drop");
+        assert!(
+            !sock_dir.exists(),
+            "socket directory must be removed on drop"
         );
     }
 
@@ -15840,6 +16012,7 @@ mod tests {
             lane_id: None,
             provider: Some("grok".into()),
             egress_proxy_addr: Some(proxy_addr.clone()),
+            egress_proxy_bridge_socket: None,
             degraded_reason: None,
             slirp4netns_verified: false,
             scoped_git_signing: false,
