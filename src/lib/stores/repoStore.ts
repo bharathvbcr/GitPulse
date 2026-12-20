@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
+import type { CommitSignatureCheck } from "../pulse/types";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
@@ -167,6 +168,11 @@ export type {
 };
 export type { BranchInfo, TagInfo, ViewTab };
 export type { OperationAction, OperationState, RepoOperation };
+export interface TagSignOptions {
+  sign?: boolean;
+  signingKey?: string;
+}
+
 export type { StashAction, StashEntry, RemoteChange, SubmoduleChange };
 export type { WatchState };
 export type { BulkRunReport, WorkspaceWip };
@@ -273,6 +279,10 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
   }
 
   const contentRevisions = writable<Record<string, string>>({});
+  /** On-demand tag signature verdicts keyed by repo path -> tag name. */
+  const tagSignaturesByRepo = writable<Record<string, Record<string, CommitSignatureCheck | null>>>({});
+  /** In-flight tag signature checks keyed by repo path -> tag name. */
+  const verifyingTagsByRepo = writable<Record<string, Record<string, boolean>>>({});
   let openEpoch = 0;
   let syncingFilter = false;
 
@@ -915,13 +925,28 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       ),
     // `allowSecrets` is the person's "Commit anyway" after the secret scan
     // refused this commit (`secret_scan_blocked`); nothing else passes it.
-    commit: async (message: string, amend: boolean = false, allowSecrets: boolean = false) =>
+    commit: async (
+      message: string,
+      amend: boolean = false,
+      allowSecrets: boolean = false,
+      noVerify: boolean = false,
+    ) => {
+      const label = message.trim()
+        ? message.split("\n")[0].slice(0, 80)
+        : amend
+          ? "amend (--no-edit)"
+          : "";
+      return runMutating("commit", label, (path) =>
+        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets, noVerify }),
+      );
+    },
+    quickCommit: async (
+      message: string,
+      allowSecrets: boolean = false,
+      noVerify: boolean = false,
+    ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets }),
-      ),
-    quickCommit: async (message: string, allowSecrets: boolean = false) =>
-      runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets }),
+        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets, noVerify }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>
@@ -1038,26 +1063,89 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       commitId?: string,
       message?: string,
       target?: MutationTarget | null,
-    ) =>
-      runMutating(
+      signOptions?: TagSignOptions,
+    ) => {
+      const sign = signOptions?.sign === true;
+      const signingKey = signOptions?.signingKey?.trim() || undefined;
+      return runMutating(
         "tag",
         tagName,
-        (path) =>
-          invokeFn("cmd_create_tag", {
+        (path) => {
+          tagSignaturesByRepo.update((byRepo) => {
+            if (!byRepo[path] || !(tagName in byRepo[path])) return byRepo;
+            const next = { ...byRepo[path] };
+            delete next[tagName];
+            return { ...byRepo, [path]: next };
+          });
+          return invokeFn("cmd_create_tag", {
             repoPath: path,
             tagName,
             commitId: commitId ?? null,
             message: message ?? null,
-          }),
+            ...(sign ? { sign: true } : {}),
+            ...(signingKey ? { signingKey } : {}),
+          });
+        },
         { target },
-      ),
+      );
+    },
     deleteTag: async (tagName: string, target?: MutationTarget | null) =>
       runMutating(
         "tag-delete",
         tagName,
-        (path) => invokeFn("cmd_delete_tag", { repoPath: path, tagName }),
+        (path) => {
+          tagSignaturesByRepo.update((byRepo) => {
+            if (!byRepo[path] || !(tagName in byRepo[path])) return byRepo;
+            const next = { ...byRepo[path] };
+            delete next[tagName];
+            return { ...byRepo, [path]: next };
+          });
+          return invokeFn("cmd_delete_tag", { repoPath: path, tagName });
+        },
         { target },
       ),
+    tagSignatures: derived(
+      [field((state) => state.currentPath), tagSignaturesByRepo],
+      ([$path, $byRepo]): Record<string, CommitSignatureCheck | null> =>
+        $path ? ($byRepo[$path] ?? {}) : {},
+    ),
+    verifyingTags: derived(
+      [field((state) => state.currentPath), verifyingTagsByRepo],
+      ([$path, $byRepo]): Record<string, boolean> =>
+        $path ? ($byRepo[$path] ?? {}) : {},
+    ),
+    verifyTagSignature: async (tagName: string): Promise<CommitSignatureCheck | null> => {
+      const session = activeSession();
+      if (!session) return null;
+      const path = session.path;
+      verifyingTagsByRepo.update((byRepo) => ({
+        ...byRepo,
+        [path]: { ...(byRepo[path] ?? {}), [tagName]: true },
+      }));
+      try {
+        const check = await invokeFn<CommitSignatureCheck>("cmd_verify_tag_signature", {
+          repoPath: path,
+          tagName,
+        });
+        tagSignaturesByRepo.update((byRepo) => ({
+          ...byRepo,
+          [path]: { ...(byRepo[path] ?? {}), [tagName]: check },
+        }));
+        return check;
+      } catch {
+        tagSignaturesByRepo.update((byRepo) => ({
+          ...byRepo,
+          [path]: { ...(byRepo[path] ?? {}), [tagName]: null },
+        }));
+        return null;
+      } finally {
+        verifyingTagsByRepo.update((byRepo) => {
+          const repoMap = { ...(byRepo[path] ?? {}) };
+          delete repoMap[tagName];
+          return { ...byRepo, [path]: repoMap };
+        });
+      }
+    },
     createFile: async (filePath: string, target?: MutationTarget | null) =>
       runMutating(
         "create",
@@ -1445,15 +1533,25 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
     },
     // `allowSecrets` only from the release pane's "Publish anyway" button,
     // under a `secret_scan_blocked` refusal of this tag's push.
-    publishRelease: async (tag: string, message: string, allowSecrets: boolean = false) =>
-      runMutating<ReleasePublishResult>("release-publish", tag, (path) =>
+    publishRelease: async (
+      tag: string,
+      message: string,
+      allowSecrets: boolean = false,
+      signOptions?: TagSignOptions,
+    ) => {
+      const sign = signOptions?.sign === true;
+      const signingKey = signOptions?.signingKey?.trim() || undefined;
+      return runMutating<ReleasePublishResult>("release-publish", tag, (path) =>
         invokeFn("cmd_publish_release", {
           repoPath: path,
           tag,
           message,
           ...(allowSecrets ? { allowSecrets } : {}),
+          ...(sign ? { sign: true } : {}),
+          ...(signingKey ? { signingKey } : {}),
         }),
-      ),
+      );
+    },
     stashSave: async (
       message?: string,
       stashOptions?: StashSaveOptions,

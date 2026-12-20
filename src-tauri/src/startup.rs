@@ -147,6 +147,8 @@ pub(crate) fn spawn_post_webview_tasks(app: &tauri::AppHandle) {
     }
 
     // 4. Bridge migration receipt handoff (~/.config/waylode/migration-state.json).
+    // Runs off the setup thread so cold/warm startup never blocks the event loop
+    // on codesign, keychain probes, SHA-256 config hashing, or fsync.
     if let Err(error) = crate::supervisor::spawn_once(
         "bridge-handoff",
         "bridge migration handoff",
@@ -244,6 +246,7 @@ mod tests {
 
         assert!(window_built.load(Ordering::SeqCst));
         assert_eq!(pre, PreWebViewCounters::default());
+        assert_eq!(pre.bridge_handoff_sync, 0);
         assert_eq!(observed_at_window_build, PreWebViewCounters::default());
         assert_eq!(observed_at_window_build.bridge_handoff_sync, 0);
 
@@ -352,7 +355,7 @@ mod tests {
         );
         assert!(
             !lib_rs.contains("bridge_migration::run_bridge_handoff_default"),
-            "lib.rs must not run bridge_migration::run_bridge_handoff_default synchronously in .setup()"
+            "bridge_migration::run_bridge_handoff_default must run in startup::spawn_post_webview_tasks, not synchronously in lib.rs setup"
         );
     }
 }

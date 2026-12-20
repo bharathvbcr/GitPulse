@@ -15,6 +15,8 @@
   import { maviStore } from "../mavi/store.svelte";
   import type { MaviSummary } from "../mavi/types";
   import { isTauri } from "../platform";
+  import { isMainReady } from "../boot/bootReady";
+  import { deferUntilMainReadyIdle } from "../boot/postReady";
 
   let {
     variant = "statusbar",
@@ -46,15 +48,24 @@
   $effect(() => {
     const repo = repoPath;
     if (!repo) {
-      fetchSeq += 1;
+      ++fetchSeq;
       summary = null;
       return;
     }
-    untrack(() => {
+    if (isMainReady()) {
+      untrack(() => {
+        void refreshSpend(repo);
+      });
+      return () => {
+        ++fetchSeq;
+      };
+    }
+    const cancelIdle = deferUntilMainReadyIdle(() => {
       void refreshSpend(repo);
     });
     return () => {
-      fetchSeq += 1;
+      ++fetchSeq;
+      cancelIdle();
     };
   });
 

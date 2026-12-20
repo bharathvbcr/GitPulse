@@ -129,6 +129,7 @@ pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
+pub mod work_snapshot;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
@@ -665,6 +666,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
+            // Bridge migration receipt handoff (`~/.config/waylode/migration-state.json`)
+            // runs off the setup thread inside `startup::spawn_post_webview_tasks`.
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
@@ -747,6 +750,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_commit_files,
             cmd_get_commit_details,
             cmd_verify_commit_signature,
+            cmd_verify_tag_signature,
             cmd_get_head_id,
             cmd_get_file_content,
             cmd_get_file_blob,
@@ -774,6 +778,9 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_save_conflict,
             cmd_save_export,
             cmd_preview_conflict,
+            cmd_get_mergetool_config,
+            cmd_launch_mergetool,
+            cmd_bulk_resolve_conflicts,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
             cmd_land_resolved_proposal,
@@ -1019,6 +1026,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_bind_worktree_task,
             cmd_unbind_worktree_task,
             cmd_worktree_task,
+            cmd_work_snapshot,
             cmd_catch_up,
             cmd_grants_view,
             cmd_provenance_freshness,
@@ -1092,6 +1100,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lappi_settings,
             cmd_lappi_settings_save,
             cmd_lappi_pr_triage,
+            cmd_lappi_pr_triage_batch,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,

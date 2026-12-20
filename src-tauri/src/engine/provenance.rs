@@ -3433,6 +3433,7 @@ mod batch_tests {
                         &format!("feat: branch {i:03}"),
                         false,
                         SecretPolicy::Enforce,
+                        false,
                         Some(&session),
                     )
                     .expect("commit_with_session");
@@ -3442,6 +3443,7 @@ mod batch_tests {
                         repo.as_str(),
                         &format!("feat: quick branch {i:03}"),
                         SecretPolicy::Enforce,
+                        false,
                         Some(&session),
                     )
                     .expect("quick_commit_with_session");

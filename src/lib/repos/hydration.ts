@@ -400,6 +400,10 @@ export function createHydrationController(deps: HydrationDeps) {
     deps.applyToSession(id, generation, { commonDir, name, isBare });
   }
 
+  function isFullyHydrated(id: string): boolean {
+    return sessionBook.fullHydrated.has(id);
+  }
+
   function snapshotIsFresh(id: string, generation: number): boolean {
     const session = deps.sessionById(id);
     const landedAt = sessionBook.hydratedAt.get(id);
@@ -407,6 +411,7 @@ export function createHydrationController(deps: HydrationDeps) {
       !!session &&
       session.generation === generation &&
       session.hasHydrated &&
+      sessionBook.fullHydrated.has(id) &&
       !session.error &&
       !session.trustRequired &&
       !needsFullPoll(session.watch) &&
@@ -559,7 +564,12 @@ export function createHydrationController(deps: HydrationDeps) {
       // `statsPending` again and clears it only when it has drained.
       const live = deps.sessionById(id);
       if (live && live.generation !== generation) {
-        if (live.hasHydrated && !live.error && !live.trustRequired) {
+        if (
+          live.hasHydrated &&
+          sessionBook.fullHydrated.has(id) &&
+          !live.error &&
+          !live.trustRequired
+        ) {
           void fetchBranchStats(id, live.path, live.generation);
         } else if (live.statsPending) {
           // Nothing will drain it (the tab shows its error or trust prompt):
@@ -675,6 +685,7 @@ export function createHydrationController(deps: HydrationDeps) {
             });
           }
           if (facet === "all") {
+            sessionBook.fullHydrated.add(id);
             sessionBook.hydratedAt.set(id, now());
             deps.onContentRevision(path, `${generation}:${run}`);
           }
@@ -720,6 +731,7 @@ export function createHydrationController(deps: HydrationDeps) {
     resolvedFields,
     withCarriedChurn,
     learnFamily,
+    isFullyHydrated,
     snapshotIsFresh,
     fetchBranchStats,
     hydrateFacet,

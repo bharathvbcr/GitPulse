@@ -268,7 +268,7 @@ async function runCoalescedPreReady(): Promise<{ elapsedMs: number; ipcCount: nu
   return { elapsedMs, ipcCount: preReadyIpcCount, hydratedTabs, sidecarProbes, spendScans };
 }
 
-function summarize(name: string, samples: number[], ipcCount: number, hydratedTabs: number, sidecarProbes: number, spendScans: number) {
+function summarize(name: string, samples: number[], ipcCount: number, hydratedTabs: number, sidecarProbes: number, spendScans = 0) {
   const sorted = [...samples].sort((a, b) => a - b);
   const min = sorted[0];
   const p50 = sorted[Math.floor((sorted.length - 1) * 0.5)];
@@ -341,6 +341,149 @@ async function main() {
   }
   if (coalescedStats.spendScans !== 0) {
     throw new Error(`Expected 0 spend scans before cmd_main_ready, got ${coalescedStats.spendScans}`);
+  }
+
+  // --- Section 2: Active-tab activation (serial watch-before-hydrate vs parallel Promise.all) ---
+  const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+  const simLatencyMs = smoke ? 1 : 2;
+  const runSerialActivate = async () => {
+    const t0 = performance.now();
+    await sleep(simLatencyMs); // cmd_note_tab_activated
+    await sleep(simLatencyMs); // cmd_watch_repo
+    await sleep(simLatencyMs); // hydration.hydrate
+    return performance.now() - t0;
+  };
+  const runParallelActivate = async () => {
+    const { callIpc } = createMockBackend();
+    const delayedIpc: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_note_tab_activated" || cmd === "cmd_watch_repo" || cmd === "cmd_get_status") {
+        await sleep(simLatencyMs);
+      }
+      return callIpc(cmd, args);
+    };
+    const store = makeRepoStore(delayedIpc, makeWorkspaceStorage());
+    await store.restoreWorkspace({ deferBackground: true });
+    let targetId = "";
+    const unsub = store.subscribe((state) => {
+      targetId = state.openTabs.find((tab) => tab.path === FOUR_TABS[1])?.id ?? "";
+    });
+    unsub();
+    const t0 = performance.now();
+    await store.activateTab(targetId);
+    return performance.now() - t0;
+  };
+
+  const actNoise: number[] = [];
+  const serialActSamples: number[] = [];
+  const parallelActSamples: number[] = [];
+  for (let r = 0; r < rounds; r++) {
+    const t0 = performance.now();
+    actNoise.push(performance.now() - t0);
+    if (r % 2 === 0) {
+      serialActSamples.push(await runSerialActivate());
+      parallelActSamples.push(await runParallelActivate());
+    } else {
+      parallelActSamples.push(await runParallelActivate());
+      serialActSamples.push(await runSerialActivate());
+    }
+  }
+
+  // --- Section 3: 24-background-tab full vs badge-only ("status") hydration ---
+  const TWENTY_FIVE_TABS = Array.from({ length: 25 }, (_, i) => `/workspace/bg-repo-${i}`);
+  const make25Storage = () => {
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: TWENTY_FIVE_TABS[0],
+      tabs: TWENTY_FIVE_TABS.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      recents: TWENTY_FIVE_TABS,
+      lastClosed: [],
+    });
+    return storage;
+  };
+
+  const runBgFullBaseline = async () => {
+    const { callIpc, calls } = createMockBackend();
+    const t0 = performance.now();
+    // Baseline simulated: 24 background tabs each run watch + 5 full snapshot IPCs + branch stats (7 IPCs/tab = 168).
+    await Promise.all(
+      TWENTY_FIVE_TABS.slice(1).map(async (repoPath) => {
+        await callIpc("cmd_watch_repo", { repoPath });
+        await Promise.all([
+          callIpc("cmd_get_status", { repoPath }),
+          callIpc("cmd_list_branches", { repoPath }),
+          callIpc("cmd_list_tags", { repoPath }),
+          callIpc("cmd_repo_operation", { repoPath }),
+          callIpc("cmd_stash_list", { repoPath }),
+        ]);
+        await callIpc("cmd_branch_stats", { repoPath });
+      }),
+    );
+    return { elapsedMs: performance.now() - t0, ipcCount: calls.length };
+  };
+
+  const runBgBadgeOnly = async () => {
+    const { callIpc, calls } = createMockBackend();
+    const store = makeRepoStore(callIpc, make25Storage());
+    await store.restoreWorkspace({ deferBackground: true });
+    calls.length = 0;
+    const t0 = performance.now();
+    await store.hydrateBackgroundTabs();
+    const elapsedMs = performance.now() - t0;
+    const bgCalls = calls.filter((c) => c.repoPath && c.repoPath !== TWENTY_FIVE_TABS[0]);
+    return { elapsedMs, ipcCount: bgCalls.length };
+  };
+
+  const bgFullSamples: number[] = [];
+  const bgBadgeSamples: number[] = [];
+  let bgFullIpcs = 0;
+  let bgBadgeIpcs = 0;
+  for (let r = 0; r < rounds; r++) {
+    if (r % 2 === 0) {
+      const f = await runBgFullBaseline();
+      bgFullSamples.push(f.elapsedMs);
+      bgFullIpcs = f.ipcCount;
+      const b = await runBgBadgeOnly();
+      bgBadgeSamples.push(b.elapsedMs);
+      bgBadgeIpcs = b.ipcCount;
+    } else {
+      const b = await runBgBadgeOnly();
+      bgBadgeSamples.push(b.elapsedMs);
+      bgBadgeIpcs = b.ipcCount;
+      const f = await runBgFullBaseline();
+      bgFullSamples.push(f.elapsedMs);
+      bgFullIpcs = f.ipcCount;
+    }
+  }
+
+  const extraRows = [
+    summarize("activate_noise_floor", actNoise, 0, 0, 0),
+    summarize("activate_serial_baseline", serialActSamples, 3, 1, 0),
+    summarize("activate_parallel_fixed", parallelActSamples, 3, 1, 0),
+    summarize("bg_24tab_full_baseline", bgFullSamples, bgFullIpcs, 24, 0),
+    summarize("bg_24tab_badge_only", bgBadgeSamples, bgBadgeIpcs, 24, 0),
+  ];
+
+  console.log("");
+  console.log("row                       n    min(ms)    p50(ms)    max(ms)  spread(ms)  ipcs  hydratedTabs  sidecarProbes");
+  console.log("-".repeat(108));
+  for (const row of extraRows) {
+    console.log(
+      `${row.name.padEnd(25)} ${String(row.n).padStart(2)} ${row.min.toFixed(3).padStart(10)} ${row.p50.toFixed(3).padStart(10)} ${row.max.toFixed(3).padStart(10)} ${row.spread.toFixed(3).padStart(11)} ${String(row.ipcCount).padStart(5)} ${String(row.hydratedTabs).padStart(13)} ${String(row.sidecarProbes).padStart(14)}`,
+    );
+  }
+
+  if (bgFullIpcs < 140) {
+    throw new Error(`Expected baseline 24-tab full hydration >= 140 IPCs, got ${bgFullIpcs}`);
+  }
+  if (bgBadgeIpcs > 48) {
+    throw new Error(`Expected badge-only 24-tab hydration <= 48 IPCs, got ${bgBadgeIpcs}`);
   }
   process.exit(0);
 }

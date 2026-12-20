@@ -692,37 +692,44 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(h.hydrateCalls).toContain("/repo/bg-2");
   });
 
-  it("starts hydration.hydrate concurrently with noteTabActivated and acquireWatch in activateTab", async () => {
-    let releaseNote!: () => void;
-    let releaseWatch!: () => void;
-    const events: string[] = [];
+  it("runs noteTabActivated, acquireWatch, and hydration.hydrate concurrently in activateTab", async () => {
     const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }]);
-    const firstId = h.getInternal().workspace.tabs[0].id;
     const secondId = h.getInternal().workspace.tabs[1].id;
-    // Active tab starts as secondId (/repo/b); switch to firstId (/repo/a).
+    const firstId = h.getInternal().workspace.tabs[0].id;
+    // Start with /repo/b active (openTab activates each opened tab), then switch to /repo/a.
     expect(h.getInternal().workspace.activeId).toBe(secondId);
 
-    // Build a harness with controllable noteTabActivated / acquireWatch / hydrate.
-    let internal = h.getInternal();
-    const noteTabActivated = vi.fn(async () => {
-      events.push("note:start");
-      await new Promise<void>((resolve) => {
-        releaseNote = resolve;
-      });
-      events.push("note:end");
-    });
-    const acquireWatch = vi.fn(async () => {
-      events.push("watch:start");
-      await new Promise<void>((resolve) => {
-        releaseWatch = resolve;
-      });
-      events.push("watch:end");
-    });
-    const hydrate = vi.fn(async (_id: string, _path: string, generation: number) => {
-      events.push(`hydrate:start:gen${generation}`);
+    let resolveNote!: () => void;
+    let resolveWatch!: () => void;
+    let hydrateStarted = false;
+    const order: string[] = [];
+
+    const noteTabActivated = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          order.push("note:start");
+          resolveNote = () => {
+            order.push("note:end");
+            resolve();
+          };
+        }),
+    );
+    const acquireWatch = vi.fn(
+      () =>
+        new Promise<void>((resolve) => {
+          order.push("watch:start");
+          resolveWatch = () => {
+            order.push("watch:end");
+            resolve();
+          };
+        }),
+    );
+    const hydrate = vi.fn(async () => {
+      hydrateStarted = true;
+      order.push("hydrate:start");
     });
 
-    const actions = createTabActions({
+    const parallelActions = createTabActions({
       invoke: (async () => null) as never,
       storage: null,
       options: OPTIONS,
@@ -751,29 +758,30 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
         snapshotIsFresh: vi.fn(() => false),
         hydrate,
       },
-      statusPoller: { ensure: vi.fn(), stop: vi.fn(), rearm: vi.fn(), resetDuration: vi.fn() },
-      getInternal: () => internal,
-      setWorkspaceError: (workspaceError) => {
-        internal = { ...internal, workspaceError };
+      statusPoller: {
+        ensure: vi.fn(),
+        stop: vi.fn(),
+        rearm: vi.fn(),
+        resetDuration: vi.fn(),
       },
-      setSessions: (sessions) => {
-        internal = { ...internal, sessions };
-      },
+      getInternal: h.getInternal,
+      setWorkspaceError: () => {},
+      setSessions: () => {},
       replaceWorkspace: (workspace) => {
-        internal = { ...internal, workspace };
+        h.getInternal().workspace = workspace;
       },
       putSession: (session) => {
-        internal = { ...internal, sessions: { ...internal.sessions, [session.id]: session } };
+        h.getInternal().sessions[session.id] = session;
       },
       activeSession: () => {
-        const id = internal.workspace.activeId;
-        return id ? internal.sessions[id] : undefined;
+        const activeId = h.getInternal().workspace.activeId;
+        return activeId ? h.getInternal().sessions[activeId] : undefined;
       },
       applyToSession: (id, generation, patchOrFn) => {
-        const live = internal.sessions[id];
+        const live = h.getInternal().sessions[id];
         if (!live || live.generation !== generation) return false;
         const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
-        internal = { ...internal, sessions: { ...internal.sessions, [id]: { ...live, ...patch } } };
+        h.getInternal().sessions[id] = { ...live, ...patch };
         return true;
       },
       bumped: (session: RepoSession) => ({
@@ -796,21 +804,191 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
       forgetRepository: vi.fn(),
     });
 
-    const pending = actions.activateTab(firstId);
-    // Let microtasks run without resolving noteTabActivated or acquireWatch.
-    await Promise.resolve();
+    const pending = parallelActions.activateTab(firstId);
+    // Flush microtasks without resolving noteTabActivated or acquireWatch.
     await Promise.resolve();
 
-    expect(noteTabActivated).toHaveBeenCalledTimes(1);
     expect(acquireWatch).toHaveBeenCalledTimes(1);
-    // Fails before fix: serial await blocks hydrate until noteTabActivated & acquireWatch resolve.
-    expect(hydrate).toHaveBeenCalledTimes(1);
-    expect(events).toContain("note:start");
-    expect(events).toContain("watch:start");
-    expect(events.some((e) => e.startsWith("hydrate:start:gen"))).toBe(true);
+    expect(noteTabActivated).toHaveBeenCalledTimes(1);
+    expect(hydrateStarted).toBe(true);
+    expect(order).toEqual(["watch:start", "note:start", "hydrate:start"]);
 
-    releaseNote();
-    releaseWatch();
+    resolveNote();
+    resolveWatch();
     await pending;
+  });
+
+  it("hydrates 24 background tabs with badge-only status IPCs (<= 48) and fetches full data on activation", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+    const { WATCH_POOL_SIZE } = await import("./watchPool");
+
+    const paths = Array.from({ length: WATCH_POOL_SIZE + 1 }, (_, i) => `/workspace/repo-${i}`);
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: paths[0],
+      tabs: paths.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      recents: paths,
+      lastClosed: [],
+    });
+
+    const ipcLog: Array<{ cmd: string; repoPath: string }> = [];
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      ipcLog.push({ cmd, repoPath });
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path: repoPath, name: repoPath.split("/").pop() ?? "repo", is_bare: false, common_dir: `${repoPath}/.git` };
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          return [
+            {
+              path: "dirty.ts",
+              status_code: "M ",
+              is_staged: false,
+              is_conflicted: false,
+              additions: 1,
+              deletions: 0,
+            },
+          ];
+        case "cmd_list_branches":
+          return [{ name: "main", is_head: true, is_remote: false, tip_commit_id: "abc123" }];
+        case "cmd_list_tags":
+          return { tags: [{ name: "v1.0.0", commit_id: "abc123" }], truncated: false };
+        case "cmd_repo_operation":
+          return null;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+        default:
+          return null;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    await store.restoreWorkspace({ deferBackground: true });
+    ipcLog.length = 0;
+
+    await store.hydrateBackgroundTabs();
+
+    // Exclude any secondary metadata IPCs for the active tab (paths[0]).
+    const bgCalls = ipcLog.filter((entry) => entry.repoPath !== paths[0]);
+    const bgCommands = new Set(bgCalls.map((entry) => entry.cmd));
+    expect(bgCommands).toEqual(new Set(["cmd_watch_repo", "cmd_get_status"]));
+    expect(bgCalls.length).toBeLessThanOrEqual(48);
+    expect(bgCalls.filter((e) => e.cmd === "cmd_list_branches")).toHaveLength(0);
+    expect(bgCalls.filter((e) => e.cmd === "cmd_list_tags")).toHaveLength(0);
+    expect(bgCalls.filter((e) => e.cmd === "cmd_stash_list")).toHaveLength(0);
+    expect(bgCalls.filter((e) => e.cmd === "cmd_repo_operation")).toHaveLength(0);
+    expect(bgCalls.filter((e) => e.cmd === "cmd_branch_stats")).toHaveLength(0);
+
+    // Background tab displays its dirty-file badge immediately from status hydration.
+    const bgTab = get(store).openTabs.find((tab) => tab.path === paths[1])!;
+    expect(bgTab.countsKnown).toBe(true);
+    expect(bgTab.changedCount).toBe(1);
+
+    // Switching to that background tab triggers full hydration (branches + metadata).
+    ipcLog.length = 0;
+    await store.activateTab(bgTab.id);
+    const activeCmds = new Set(
+      ipcLog.filter((entry) => entry.repoPath === paths[1]).map((entry) => entry.cmd),
+    );
+    expect(activeCmds.has("cmd_list_branches")).toBe(true);
+    expect(activeCmds.has("cmd_list_tags")).toBe(true);
+    expect(activeCmds.has("cmd_stash_list")).toBe(true);
+    expect(activeCmds.has("cmd_repo_operation")).toBe(true);
+    expect(get(store).branches).toHaveLength(1);
+    expect(get(store).tags).toHaveLength(1);
+  });
+
+  it("preserves repository_trust_required error handling during parallel activateTab", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: "/workspace/trusted",
+      tabs: [
+        { path: "/workspace/trusted", pinned: false, viewTab: "work", terminalOpen: false, searchQuery: "", selectedBranch: null },
+        { path: "/workspace/untrusted", pinned: false, viewTab: "work", terminalOpen: false, searchQuery: "", selectedBranch: null },
+      ],
+      recents: [],
+      lastClosed: [],
+    });
+
+    const trustError = () => ({ kind: "repository_trust_required", message: "Repository requires approval" });
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = String(args?.repoPath ?? "");
+      if (repoPath === "/workspace/untrusted" && cmd !== "cmd_resolve_repo") {
+        throw trustError();
+      }
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return { path: repoPath, name: repoPath.split("/").pop() ?? "repo", is_bare: false, common_dir: `${repoPath}/.git` };
+        case "cmd_watch_repo":
+          return repoPath;
+        case "cmd_get_status":
+          return [];
+        case "cmd_list_branches":
+          return [];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_repo_operation":
+          return null;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+        default:
+          return null;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    await store.restoreWorkspace({ deferBackground: true });
+    const untrustedTab = get(store).openTabs.find((t) => t.path === "/workspace/untrusted")!;
+    await store.activateTab(untrustedTab.id);
+
+    const state = get(store);
+    const active = state.openTabs.find((t) => t.id === untrustedTab.id)!;
+    expect(active.trustRequired).toBe(true);
+    expect(state.trustRequired).toBe(true);
   });
 });
