@@ -247,6 +247,7 @@ describe("a family learned after the first open", () => {
       ),
     );
     await store.restoreWorkspace();
+    await store.hydrateBackgroundTabs();
     expect(atFirstRead).not.toBeNull();
     expect(atFirstRead!.paths).toEqual([wt("a"), OTHER, MAIN]);
     expect(atFirstRead!.families[0]).toBeTruthy();

@@ -20,8 +20,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::PathBuf;
 
-/// Maximum concurrency cap accepted for a Campaign DAG.
-pub const MAX_CAMPAIGN_CONCURRENCY: usize = 64;
+/// Default maximum concurrency cap accepted for a Campaign DAG (configurable via `fleet_limits.max_campaign_concurrency`).
+pub const MAX_CAMPAIGN_CONCURRENCY: usize = 128;
 
 /// Execution role of a node in a Campaign DAG.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -182,10 +182,8 @@ impl std::fmt::Display for CampaignDagError {
                 )
             }
             Self::InvalidConcurrency(max) => {
-                write!(
-                    f,
-                    "invalid max_concurrency {max} (expected 1..={MAX_CAMPAIGN_CONCURRENCY})"
-                )
+                let cap = crate::tool_config::fleet_limits().max_campaign_concurrency;
+                write!(f, "invalid max_concurrency {max} (expected 1..={cap})")
             }
             Self::UnknownNode(id) => write!(f, "unknown campaign node: {id}"),
             Self::NodeNotReady { node_id, reason } => {
@@ -234,7 +232,8 @@ impl CampaignDag {
         if !validate_identifier(&self.id) {
             return Err(CampaignDagError::InvalidCampaignId(self.id.clone()));
         }
-        if self.max_concurrency == 0 || self.max_concurrency > MAX_CAMPAIGN_CONCURRENCY {
+        let max_concurrency = crate::tool_config::fleet_limits().max_campaign_concurrency;
+        if self.max_concurrency == 0 || self.max_concurrency > max_concurrency {
             return Err(CampaignDagError::InvalidConcurrency(self.max_concurrency));
         }
         validate_revision_oid(&self.base_oid)?;
@@ -418,6 +417,14 @@ pub struct CampaignDagSupervisor {
     pub controller: CampaignController,
     pub integrator_lane: String,
     pub landed: bool,
+    #[cfg(feature = "research-push-watchdog")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watchdog_telemetry:
+        BTreeMap<String, crate::engine::research_push_watchdog::LaneWatchdogTelemetry>,
+    #[cfg(feature = "research-push-watchdog")]
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub watchdog_paused_nodes:
+        BTreeMap<String, Vec<crate::engine::research_push_watchdog::WatchdogFinding>>,
 }
 
 impl CampaignDagSupervisor {
@@ -442,6 +449,10 @@ impl CampaignDagSupervisor {
             controller,
             integrator_lane,
             landed: false,
+            #[cfg(feature = "research-push-watchdog")]
+            watchdog_telemetry: BTreeMap::new(),
+            #[cfg(feature = "research-push-watchdog")]
+            watchdog_paused_nodes: BTreeMap::new(),
         })
     }
 
@@ -552,6 +563,13 @@ impl CampaignDagSupervisor {
         node_mut.status = NodeStatus::Running;
         node_mut.started_at_ms = Some(now_ms);
         self.dag.updated_at_ms = now_ms;
+        #[cfg(feature = "research-push-watchdog")]
+        {
+            self.watchdog_telemetry.insert(
+                node_id.to_string(),
+                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms),
+            );
+        }
 
         let entry = self.controller.post_bulletin(
             node_id,
@@ -750,6 +768,294 @@ impl CampaignDagSupervisor {
             bulletin_len: self.controller.bulletin().entries().len(),
         }
     }
+
+    /// Cancels a `Pending` or `Running` node (e.g., after coordinator intervention
+    /// on a watchdog alert), releasing its write leases, blocking transitive
+    /// dependents, and recording a `node_cancelled` bulletin entry.
+    pub fn cancel_node(
+        &mut self,
+        node_id: &str,
+        reason: Option<String>,
+        now_ms: u64,
+    ) -> Result<BulletinEntry, CampaignDagError> {
+        let idx = self
+            .dag
+            .nodes
+            .iter()
+            .position(|n| n.id == node_id)
+            .ok_or_else(|| CampaignDagError::UnknownNode(node_id.to_string()))?;
+
+        let status = self.dag.nodes[idx].status;
+        if !matches!(status, NodeStatus::Pending | NodeStatus::Running) {
+            return Err(CampaignDagError::InvalidTransition {
+                node_id: node_id.to_string(),
+                from: status,
+                expected: NodeStatus::Running,
+            });
+        }
+
+        let _ = self.controller.release_lane_leases(node_id);
+        let msg = reason.unwrap_or_else(|| "cancelled by coordinator".to_string());
+        {
+            let node_mut = &mut self.dag.nodes[idx];
+            node_mut.status = NodeStatus::Cancelled;
+            node_mut.error = Some(msg.clone());
+            node_mut.finished_at_ms = Some(now_ms);
+        }
+        self.propagate_blocked(node_id);
+        self.dag.updated_at_ms = now_ms;
+        let entry = self
+            .controller
+            .post_bulletin(node_id, "node_cancelled", &msg)?;
+        Ok(entry)
+    }
+
+    /// Runs the Study 008 deterministic watchdog across all `Running` nodes in
+    /// this campaign DAG and posts structured `watchdog_alert` entries onto the
+    /// hash-chained campaign bulletin for coordinator inspection or intervention.
+    ///
+    /// Double-gated behind `--features research-drift-watchdog` and
+    /// `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1`.
+    #[cfg(feature = "research-drift-watchdog")]
+    pub fn sweep_watchdog(
+        &mut self,
+        observations: &[NodeWatchdogObservation],
+        now_ms: u64,
+        config: &crate::engine::research_drift_watchdog::WatchdogConfig,
+    ) -> Result<CampaignWatchdogSweep, crate::engine::research_drift_watchdog::WatchdogError> {
+        use crate::engine::research_drift_watchdog::{
+            evaluate_lanes_sweep, require_runtime_flag, LaneWatchdogInput, WatchdogError,
+        };
+        require_runtime_flag()?;
+        config.validate()?;
+
+        let obs_by_node: BTreeMap<&str, &NodeWatchdogObservation> = observations
+            .iter()
+            .map(|o| (o.node_id.as_str(), o))
+            .collect();
+
+        let mut inputs = Vec::new();
+        for node in &self.dag.nodes {
+            if node.status != NodeStatus::Running {
+                continue;
+            }
+            let obs = obs_by_node.get(node.id.as_str()).copied();
+            let last_heartbeat_ms = obs
+                .and_then(|o| o.last_heartbeat_ms)
+                .or(node.started_at_ms)
+                .unwrap_or(0);
+            inputs.push(LaneWatchdogInput {
+                subject_id: node.id.clone(),
+                branch: obs.and_then(|o| o.branch.clone()),
+                last_heartbeat_ms,
+                consecutive_retries: obs.map_or(0, |o| o.consecutive_retries),
+                file_hash_history: obs.map_or_else(Vec::new, |o| o.file_hash_history.clone()),
+                touched_files: obs.map_or_else(Vec::new, |o| o.touched_files.clone()),
+                sparse_cone: obs.map_or_else(Vec::new, |o| o.sparse_cone.clone()),
+                lease_scopes: node.lease_scopes.clone(),
+            });
+        }
+
+        let report = evaluate_lanes_sweep(&inputs, now_ms, config)?;
+        let mut bulletin_entries = Vec::with_capacity(report.alerts.len());
+        for alert in &report.alerts {
+            let payload = serde_json::to_string(alert)
+                .map_err(|e| WatchdogError::Campaign(format!("serialize watchdog alert: {e}")))?;
+            let entry = self
+                .controller
+                .post_bulletin(&alert.subject_id, "watchdog_alert", &payload)
+                .map_err(|e| WatchdogError::Campaign(format!("{e:?}")))?;
+            bulletin_entries.push(entry);
+        }
+        if !bulletin_entries.is_empty() {
+            self.dag.updated_at_ms = now_ms;
+        }
+        Ok(CampaignWatchdogSweep {
+            report,
+            bulletin_entries,
+        })
+    }
+
+    /// Records a heartbeat for a running DAG node (Study 008 deterministic watchdog).
+    #[cfg(feature = "research-push-watchdog")]
+    pub fn record_node_heartbeat(
+        &mut self,
+        node_id: &str,
+        now_ms: u64,
+    ) -> Result<(), CampaignDagError> {
+        crate::engine::research_push_watchdog::require_runtime_flag()
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        if !self.dag.nodes.iter().any(|n| n.id == node_id) {
+            return Err(CampaignDagError::UnknownNode(node_id.to_string()));
+        }
+        self.watchdog_telemetry
+            .entry(node_id.to_string())
+            .or_insert_with(|| {
+                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
+            })
+            .record_heartbeat(now_ms);
+        Ok(())
+    }
+
+    /// Records a retry attempt for a DAG node (`failed = true` increments consecutive retries).
+    #[cfg(feature = "research-push-watchdog")]
+    pub fn record_node_retry(
+        &mut self,
+        node_id: &str,
+        failed: bool,
+        now_ms: u64,
+    ) -> Result<(), CampaignDagError> {
+        crate::engine::research_push_watchdog::require_runtime_flag()
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        if !self.dag.nodes.iter().any(|n| n.id == node_id) {
+            return Err(CampaignDagError::UnknownNode(node_id.to_string()));
+        }
+        self.watchdog_telemetry
+            .entry(node_id.to_string())
+            .or_insert_with(|| {
+                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
+            })
+            .record_retry(failed, now_ms);
+        Ok(())
+    }
+
+    /// Records a file edit and content hash for a DAG node (oscillation & scope-drift tracking).
+    #[cfg(feature = "research-push-watchdog")]
+    pub fn record_node_file_edit(
+        &mut self,
+        node_id: &str,
+        file_path: &str,
+        content_hash: &str,
+        now_ms: u64,
+        window: usize,
+    ) -> Result<(), CampaignDagError> {
+        crate::engine::research_push_watchdog::require_runtime_flag()
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+        if !self.dag.nodes.iter().any(|n| n.id == node_id) {
+            return Err(CampaignDagError::UnknownNode(node_id.to_string()));
+        }
+        self.watchdog_telemetry
+            .entry(node_id.to_string())
+            .or_insert_with(|| {
+                crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(now_ms)
+            })
+            .record_file_edit(file_path, content_hash, now_ms, window);
+        Ok(())
+    }
+
+    /// Evaluates all `Running` DAG nodes against deterministic watchdog thresholds
+    /// (stale heartbeat, retry loop, edit oscillation, and out-of-`lease_scopes` drift).
+    ///
+    /// Emits structured `"watchdog_finding"` bulletin entries on `self.controller`. When
+    /// `config.pause_on_trip` is enabled, pauses tripped nodes by releasing their write
+    /// leases and recording a `"watchdog_node_paused"` bulletin entry without mutating
+    /// any working tree or Git ref.
+    #[cfg(feature = "research-push-watchdog")]
+    pub fn evaluate_watchdog(
+        &mut self,
+        now_ms: u64,
+        config: &crate::engine::research_push_watchdog::WatchdogConfig,
+    ) -> Result<Vec<crate::engine::research_push_watchdog::WatchdogFinding>, CampaignDagError> {
+        crate::engine::research_push_watchdog::require_runtime_flag()
+            .map_err(|e| CampaignDagError::Io(e.to_string()))?;
+
+        let mut all_findings = Vec::new();
+        let mut to_pause: Vec<(usize, String, Vec<crate::engine::research_push_watchdog::WatchdogFinding>)> =
+            Vec::new();
+
+        for (idx, node) in self.dag.nodes.iter().enumerate() {
+            if node.status != NodeStatus::Running {
+                continue;
+            }
+            let telemetry = self
+                .watchdog_telemetry
+                .get(&node.id)
+                .cloned()
+                .unwrap_or_else(|| {
+                    crate::engine::research_push_watchdog::LaneWatchdogTelemetry::new(
+                        node.started_at_ms.unwrap_or(now_ms),
+                    )
+                });
+            let findings = crate::engine::research_push_watchdog::evaluate_telemetry(
+                &node.id,
+                &telemetry,
+                &node.lease_scopes,
+                now_ms,
+                config,
+            );
+            if !findings.is_empty() {
+                for f in &findings {
+                    let _ = self.controller.post_bulletin(
+                        &node.id,
+                        "watchdog_finding",
+                        &format!(
+                            "kind={} severity={:?} fp={} detail={}",
+                            f.kind.as_str(),
+                            f.severity,
+                            f.fingerprint,
+                            f.detail
+                        ),
+                    );
+                }
+                if config.pause_on_trip {
+                    to_pause.push((idx, node.id.clone(), findings.clone()));
+                }
+                all_findings.extend(findings);
+            }
+        }
+
+        for (idx, node_id, findings) in to_pause {
+            let _ = self.controller.release_lane_leases(&node_id);
+            let summary: Vec<&str> = findings.iter().map(|f| f.kind.as_str()).collect();
+            let reason = format!("watchdog paused node: {}", summary.join(", "));
+            {
+                let node_mut = &mut self.dag.nodes[idx];
+                node_mut.status = NodeStatus::Blocked;
+                node_mut.error = Some(reason.clone());
+            }
+            self.dag.updated_at_ms = now_ms;
+            self.watchdog_paused_nodes.insert(node_id.clone(), findings);
+            let _ = self
+                .controller
+                .post_bulletin(&node_id, "watchdog_node_paused", &reason);
+        }
+
+        Ok(all_findings)
+    }
+
+    /// Returns `true` if `node_id` was paused by the deterministic watchdog.
+    #[cfg(feature = "research-push-watchdog")]
+    pub fn is_node_watchdog_paused(&self, node_id: &str) -> bool {
+        self.watchdog_paused_nodes.contains_key(node_id)
+    }
+}
+
+/// Per-node runtime observation supplied to [`CampaignDagSupervisor::sweep_watchdog`].
+#[cfg(feature = "research-drift-watchdog")]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeWatchdogObservation {
+    pub node_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub branch: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_heartbeat_ms: Option<u64>,
+    #[serde(default)]
+    pub consecutive_retries: u32,
+    #[serde(default)]
+    pub file_hash_history: Vec<crate::engine::research_drift_watchdog::FileHashSample>,
+    #[serde(default)]
+    pub touched_files: Vec<String>,
+    #[serde(default)]
+    pub sparse_cone: Vec<String>,
+}
+
+/// Result of a [`CampaignDagSupervisor::sweep_watchdog`] pass, pairing the
+/// read-only sweep report with the hash-chained campaign bulletin entries posted.
+#[cfg(feature = "research-drift-watchdog")]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CampaignWatchdogSweep {
+    pub report: crate::engine::research_drift_watchdog::WatchdogSweepReport,
+    pub bulletin_entries: Vec<BulletinEntry>,
 }
 
 /// Resolves `<git-common-dir>/gitpulse/campaigns/<dag_id>.json` safely.
@@ -837,4 +1143,46 @@ pub fn list_supervisors(repo_path: &str) -> Result<Vec<CampaignDagSummary>, Camp
         .into_iter()
         .map(|sup| sup.summary())
         .collect())
+}
+
+#[cfg(test)]
+mod capacity_tests {
+    use super::*;
+
+    #[test]
+    fn campaign_dag_accepts_100_max_concurrency_and_enforces_128_cap() {
+        assert_eq!(MAX_CAMPAIGN_CONCURRENCY, 128);
+        let nodes: Vec<CampaignNode> = (0..100)
+            .map(|i| {
+                CampaignNode::new(
+                    format!("node-{i:03}"),
+                    format!("task-{i:03}"),
+                    Vec::new(),
+                    "claude",
+                    NodeRole::Author,
+                )
+            })
+            .collect();
+        let dag = CampaignDag {
+            id: "fleet-100".to_string(),
+            title: "100-branch fleet".to_string(),
+            repo_path: "/tmp/repo".to_string(),
+            base_oid: "a".repeat(40),
+            max_concurrency: 100,
+            nodes,
+            created_at_ms: 1,
+            updated_at_ms: 1,
+        };
+        let order = dag
+            .validate()
+            .expect("100-branch campaign DAG must pass validation");
+        assert_eq!(order.len(), 100);
+
+        let mut over_cap = dag.clone();
+        over_cap.max_concurrency = MAX_CAMPAIGN_CONCURRENCY + 1;
+        assert_eq!(
+            over_cap.validate().unwrap_err(),
+            CampaignDagError::InvalidConcurrency(MAX_CAMPAIGN_CONCURRENCY + 1)
+        );
+    }
 }

@@ -40,10 +40,17 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::{interleave, Case, Report, Sample};
+use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{assemble_commit_graph, CommitGraphPayload, GraphNotes};
-use waylode_lib::graph::RawCommitNode;
+use waylode_lib::graph::{
+    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, decode_graph_binary, encode_commit_graph_payload, CoarsenMode,
+    CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint, RawCommitNode,
+    SessionKey, SolvedGraphSession, VisualCommitRow, DEFAULT_VIEWPORT_SLICE_ROWS,
+};
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
 
@@ -90,16 +97,66 @@ fn history(count: usize) -> Vec<RawCommitNode> {
     commits
 }
 
-fn assemble(commits: &[RawCommitNode]) -> CommitGraphPayload {
-    assemble_commit_graph(
-        commits.to_vec(),
-        commits.len(),
+fn assemble_owned(commits: Vec<RawCommitNode>, mode: CoarsenMode) -> CommitGraphPayload {
+    let max_commits = commits.len();
+    let head_id = commits.first().map(|c| c.id.clone());
+    let options = CoarsenOptions {
+        mode,
+        ..CoarsenOptions::default()
+    };
+    assemble_commit_graph_with_coarsening(
+        commits,
+        max_commits,
         &CommitFilter::default(),
         Vec::new(),
         Some("main"),
-        commits.first().map(|c| c.id.clone()),
+        head_id,
         GraphNotes::default(),
+        &options,
     )
+}
+
+fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload {
+    assemble_owned(commits.to_vec(), mode)
+}
+
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> u64 {
+    let mut crossings = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            crossings += rows[check_row]
+                .active_lanes
+                .iter()
+                .filter(|&&col| col > lo && col < hi)
+                .count() as u64;
+        }
+    }
+    crossings
+}
+
+fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> u64 {
+    let prior: HashMap<&str, (u32, u32)> = before
+        .iter()
+        .map(|r| (r.id.as_str(), (r.lane, r.color_index)))
+        .collect();
+    after
+        .iter()
+        .filter(|r| {
+            prior
+                .get(r.id.as_str())
+                .is_some_and(|&(col, color)| col != r.lane || color != r.color_index)
+        })
+        .count() as u64
 }
 
 fn main() {
@@ -110,11 +167,82 @@ fn main() {
         .iter()
         .map(|(label, count)| (*label, history(*count)))
         .collect();
-    let payloads: Vec<CommitGraphPayload> = fixtures.iter().map(|(_, c)| assemble(c)).collect();
-    let encoded: Vec<Vec<u8>> = payloads
+    let payloads: Vec<CommitGraphPayload> = fixtures
         .iter()
-        .map(|p| serde_json::to_vec(p).expect("serialize payload"))
+        .map(|(_, c)| assemble(c, CoarsenMode::Off))
         .collect();
+    let incremented: Vec<(Vec<RawCommitNode>, HashMap<String, LaneHint>)> = fixtures
+        .iter()
+        .zip(&payloads)
+        .map(|((_, commits), payload)| {
+            let mut next_commits = Vec::with_capacity(commits.len());
+            let new_tip = node(
+                commits.len() + 1,
+                commits
+                    .first()
+                    .map(|c| vec![c.id.clone()])
+                    .unwrap_or_default(),
+            );
+            next_commits.push(new_tip);
+            next_commits.extend(
+                commits
+                    .iter()
+                    .take(commits.len().saturating_sub(1))
+                    .cloned(),
+            );
+            let hints: HashMap<String, LaneHint> = payload
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        LaneHint {
+                            column: r.lane,
+                            color: r.color_index,
+                        },
+                    )
+                })
+                .collect();
+            (next_commits, hints)
+        })
+        .collect();
+    let encoded: Vec<Vec<u8>> = payloads.iter().map(encode_commit_graph_payload).collect();
+    // Sanity-check full wire parity once before timing.
+    let decoded_check = decode_commit_graph_payload(&encoded[0]).expect("decode parity");
+    assert_eq!(decoded_check.rows.len(), payloads[0].rows.len());
+
+    let sessions: Vec<SolvedGraphSession> = payloads
+        .iter()
+        .enumerate()
+        .map(|(idx, p)| {
+            SolvedGraphSession::new(
+                format!("gh-bench-{idx}"),
+                SessionKey {
+                    repo_path: "/bench/repo".to_string(),
+                    view_key: idx as u64,
+                    graph_token: None,
+                },
+                p.rows.clone(),
+            )
+        })
+        .collect();
+    let slices: Vec<CommitGraphSlice> = sessions
+        .iter()
+        .map(|s| s.slice(s.rows.len() / 2, DEFAULT_VIEWPORT_SLICE_ROWS))
+        .collect();
+    let slice_encoded: Vec<Vec<u8>> = slices
+        .iter()
+        .map(|s| serde_json::to_vec(s).expect("serialize viewport slice"))
+        .collect();
+    let coarsened_100k_commits = &fixtures[2].1;
+    let coarsened_100k_payload = assemble(coarsened_100k_commits, CoarsenMode::Auto);
+    let coarsened_100k_bytes = encode_commit_graph_payload(&coarsened_100k_payload);
+    let decoded_coarsened_check =
+        decode_commit_graph_payload(&coarsened_100k_bytes).expect("decode coarsened parity");
+    assert_eq!(
+        decoded_coarsened_check.rows.len(),
+        coarsened_100k_payload.rows.len()
+    );
     let unchanged = CommitGraphPayload {
         rows: Vec::new(),
         head_id: fixtures[0].1.first().map(|c| c.id.clone()),
@@ -127,35 +255,121 @@ fn main() {
         graph_token: Some("0123456789abcdef".to_string()),
         unchanged: true,
         window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
     };
 
     let mut cases: Vec<Case> = Vec::new();
     for (index, (label, commits)) in fixtures.iter().enumerate() {
         let payload = &payloads[index];
+        let (next_commits, lane_hints) = &incremented[index];
         let bytes = &encoded[index];
+        let session = &sessions[index];
+        let slice_bytes = &slice_encoded[index];
+        let mid_start = session.rows.len() / 2;
         cases.push(Case::new(format!("assemble {label}"), move || {
-            let payload = assemble(commits);
+            let owned = commits.to_vec();
+            let started = Instant::now();
+            let payload = assemble_owned(owned, CoarsenMode::Off);
+            let elapsed = started.elapsed();
             let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&payload.rows);
             std::hint::black_box(&payload);
             Sample::default()
+                .elapsed(elapsed)
                 .counter("rows", payload.rows.len() as u64)
                 .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+        }));
+        cases.push(Case::new(format!("solve_with_hints {label}"), move || {
+            let uncoarsened = CoarsenOptions {
+                mode: CoarsenMode::Off,
+                ..CoarsenOptions::default()
+            };
+            let solved = assemble_commit_graph_with_options(
+                next_commits.clone(),
+                next_commits.len(),
+                &CommitFilter::default(),
+                Vec::new(),
+                Some("main"),
+                next_commits.first().map(|c| c.id.clone()),
+                GraphNotes::default(),
+                lane_hints,
+                &uncoarsened,
+            );
+            let connections: usize = solved.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&solved.rows);
+            let nodes_moved = count_moved_nodes(&payload.rows, &solved.rows);
+            std::hint::black_box(&solved);
+            Sample::default()
+                .counter("rows", solved.rows.len() as u64)
+                .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+                .counter("nodes_moved", nodes_moved)
         }));
         cases.push(Case::new(format!("serialize {label}"), move || {
-            let out = serde_json::to_vec(payload).expect("serialize");
+            let out = encode_commit_graph_payload(payload);
             std::hint::black_box(&out);
             Sample::default()
                 .counter("rows", payload.rows.len() as u64)
                 .counter("payload_bytes", out.len() as u64)
         }));
         cases.push(Case::new(format!("decode {label}"), move || {
-            let value: serde_json::Value = serde_json::from_slice(bytes).expect("decode");
-            std::hint::black_box(&value);
+            let decoded = decode_graph_binary(bytes).expect("decode");
+            std::hint::black_box(&decoded);
             Sample::default().counter("payload_bytes", bytes.len() as u64)
         }));
+        cases.push(Case::new(
+            format!("viewport_slice serialize {label} (250 rows)"),
+            move || {
+                let slice = session.slice(mid_start, DEFAULT_VIEWPORT_SLICE_ROWS);
+                let out = serde_json::to_vec(&slice).expect("serialize slice");
+                std::hint::black_box(&out);
+                Sample::default()
+                    .counter("rows", slice.rows.len() as u64)
+                    .counter("crossing_edges", slice.crossing_edges.len() as u64)
+                    .counter("payload_bytes", out.len() as u64)
+            },
+        ));
+        cases.push(Case::new(
+            format!("viewport_slice decode {label} (250 rows)"),
+            move || {
+                let value: serde_json::Value =
+                    serde_json::from_slice(slice_bytes).expect("decode slice");
+                std::hint::black_box(&value);
+                Sample::default()
+                    .counter("rows", DEFAULT_VIEWPORT_SLICE_ROWS as u64)
+                    .counter("payload_bytes", slice_bytes.len() as u64)
+            },
+        ));
     }
+    cases.push(Case::new("assemble 100k coarsened", || {
+        let owned = coarsened_100k_commits.to_vec();
+        let started = Instant::now();
+        let payload = assemble_owned(owned, CoarsenMode::Auto);
+        let elapsed = started.elapsed();
+        let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&payload);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", payload.rows.len() as u64)
+            .counter("connections", connections as u64)
+    }));
+    cases.push(Case::new("serialize 100k coarsened", || {
+        let out = encode_commit_graph_payload(&coarsened_100k_payload);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", coarsened_100k_payload.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+    }));
+    cases.push(Case::new("decode 100k coarsened", || {
+        let decoded = decode_graph_binary(&coarsened_100k_bytes).expect("decode");
+        std::hint::black_box(&decoded);
+        Sample::default().counter("payload_bytes", coarsened_100k_bytes.len() as u64)
+    }));
     cases.push(Case::new("unchanged payload serialize", || {
-        let out = serde_json::to_vec(&unchanged).expect("serialize");
+        let out = encode_commit_graph_payload(&unchanged);
         std::hint::black_box(&out);
         Sample::default().counter("payload_bytes", out.len() as u64)
     }));

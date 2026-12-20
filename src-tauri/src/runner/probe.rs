@@ -18,7 +18,8 @@ use super::types::{CheckStatus, ProbeCheck, RunnerProbe};
 use super::wire::{
     PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
     PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
-    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, RUNNER_DIR,
+    PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, PROBE_WAYLODE_PTYD_CONNECT,
+    PROBE_WAYLODE_PTYD_PATH, PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -225,32 +226,77 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     };
     checks.push(git_check);
 
+    // waylode-ptyd connect: when present and supporting `connect`, it serves as
+    // the remote terminal transport so tmux becomes optional.
+    let ptyd_path = facts.get(PROBE_WAYLODE_PTYD_PATH);
+    let ptyd_connect = facts.get(PROBE_WAYLODE_PTYD_CONNECT);
+    let has_ptyd_connect = ptyd_path.is_some_and(|p| !p.is_empty()) && ptyd_connect == Some("yes");
+    checks.push(match (ptyd_path, ptyd_connect) {
+        (None, _) => not_reported("waylode_ptyd", false, "waylode-ptyd"),
+        (Some(""), _) => check(
+            "waylode_ptyd",
+            false,
+            CheckStatus::NotRun,
+            "waylode-ptyd was not found on the runner's login PATH; tmux is required.",
+        ),
+        (Some(_), Some("yes")) => {
+            let detail = match facts
+                .get(PROBE_WAYLODE_PTYD_VERSION)
+                .filter(|v| !v.is_empty())
+            {
+                Some(version) => format!("waylode-ptyd ({}) supports `connect`.", clip(version)),
+                None => "waylode-ptyd supports `connect`.".to_string(),
+            };
+            check("waylode_ptyd", false, CheckStatus::Pass, detail)
+        }
+        (Some(_), Some("no")) => check(
+            "waylode_ptyd",
+            false,
+            CheckStatus::Fail,
+            "waylode-ptyd was found but does not support `waylode-ptyd connect`.",
+        ),
+        (Some(_), _) => not_reported(
+            "waylode_ptyd",
+            false,
+            "whether waylode-ptyd supports `connect`",
+        ),
+    });
+
+    let tmux_required = !has_ptyd_connect;
     checks.push(match (facts.get("tmux_path"), facts.get("tmux_version")) {
-        (None, _) => not_reported("tmux", true, "tmux"),
+        (None, _) => not_reported("tmux", tmux_required, "tmux"),
         (Some(""), _) => check(
             "tmux",
-            true,
-            CheckStatus::Fail,
-            "tmux was not found on the runner's login PATH.",
+            tmux_required,
+            if tmux_required {
+                CheckStatus::Fail
+            } else {
+                CheckStatus::NotRun
+            },
+            if tmux_required {
+                "tmux was not found on the runner's login PATH."
+            } else {
+                "tmux was not found, but waylode-ptyd connect is available."
+            },
         ),
-        (Some(_), None) => not_reported("tmux", true, "tmux's version"),
+        (Some(_), None) => not_reported("tmux", tmux_required, "tmux's version"),
         (Some(_), Some(version)) => match version_of(version) {
             None => check(
                 "tmux",
-                true,
+                tmux_required,
                 CheckStatus::NotRun,
                 format!("tmux's version could not be read from '{}'.", clip(version)),
             ),
             Some(found) if found < MIN_TMUX => check(
                 "tmux",
-                true,
+                tmux_required,
                 CheckStatus::Fail,
                 format!(
                     "tmux {}.{} is older than {}.{}.",
                     found.0, found.1, MIN_TMUX.0, MIN_TMUX.1
                 ),
             ),
-            Some(_) => check("tmux", true, CheckStatus::Pass, clip(version)),
+            Some(_) => check("tmux", tmux_required, CheckStatus::Pass, clip(version)),
         },
     });
 
@@ -633,11 +679,25 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         Some(value) if is_remote_text(value) => value.to_string(),
         other => return Err(format!("login_path is '{}'", clip(other.unwrap_or("")))),
     };
+    let has_ptyd_connect = facts
+        .get(PROBE_WAYLODE_PTYD_PATH)
+        .is_some_and(|p| !p.is_empty())
+        && facts.get(PROBE_WAYLODE_PTYD_CONNECT) == Some("yes");
+    let waylode_ptyd = if has_ptyd_connect {
+        optional(PROBE_WAYLODE_PTYD_PATH)?
+    } else {
+        None
+    };
+    let tmux = match facts.get("tmux_path") {
+        None | Some("") if waylode_ptyd.is_some() => String::new(),
+        _ => path("tmux_path")?,
+    };
     let tools = Tools {
         git: path("git_path")?,
         git_receive_pack: path("git_receive_pack")?,
         git_upload_pack: path("git_upload_pack")?,
-        tmux: path("tmux_path")?,
+        tmux,
+        waylode_ptyd,
         claude: optional("claude_path")?,
         codex: optional("codex_path")?,
         login_path,
@@ -1234,5 +1294,48 @@ mod tests {
             "the whole script is read before it runs"
         );
         assert!(SCRIPT.contains("exec </dev/null"));
+    }
+
+    #[test]
+    fn waylode_ptyd_connect_makes_tmux_optional() {
+        let mut pairs = without(&without(&good(), "tmux_path"), "tmux_version");
+        pairs.push(("tmux_path", ""));
+        pairs.push((PROBE_WAYLODE_PTYD_PATH, "/usr/local/bin/waylode-ptyd"));
+        pairs.push((PROBE_WAYLODE_PTYD_VERSION, "waylode-ptyd 0.1.0"));
+        pairs.push((PROBE_WAYLODE_PTYD_CONNECT, "yes"));
+
+        let e = eval(&pairs);
+        assert!(e.probe.ready, "{:?}", e.probe.checks);
+        assert_eq!(status(&e, "waylode_ptyd"), CheckStatus::Pass);
+        let tmux = e.probe.checks.iter().find(|c| c.id == "tmux").unwrap();
+        assert!(
+            !tmux.required,
+            "tmux must be optional when waylode-ptyd connect is present"
+        );
+        let tools = e
+            .tools
+            .expect("ready runner without tmux still records tools");
+        assert_eq!(tools.tmux, "");
+        assert_eq!(
+            tools.waylode_ptyd.as_deref(),
+            Some("/usr/local/bin/waylode-ptyd")
+        );
+    }
+
+    #[test]
+    fn waylode_ptyd_without_connect_keeps_tmux_required() {
+        let mut pairs = without(&without(&good(), "tmux_path"), "tmux_version");
+        pairs.push(("tmux_path", ""));
+        pairs.push((PROBE_WAYLODE_PTYD_PATH, "/usr/local/bin/waylode-ptyd"));
+        pairs.push((PROBE_WAYLODE_PTYD_VERSION, "waylode-ptyd 0.1.0"));
+        pairs.push((PROBE_WAYLODE_PTYD_CONNECT, "no"));
+
+        let e = eval(&pairs);
+        assert!(
+            !e.probe.ready,
+            "without connect support, tmux must stay required"
+        );
+        assert_eq!(status(&e, "waylode_ptyd"), CheckStatus::Fail);
+        assert!(e.tools.is_none());
     }
 }

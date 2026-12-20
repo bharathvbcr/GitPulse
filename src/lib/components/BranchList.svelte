@@ -77,9 +77,11 @@
     GitBranch,
     GitCompare,
     GitMerge,
+    Loader2,
     MoreHorizontal,
     Pencil,
     Plus,
+    RefreshCw,
     Search,
     Sparkles,
     Star,
@@ -99,6 +101,8 @@
   let query = $state("");
   let debouncedQuery = $state("");
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
+  const statusViewState = repoStore.repoStatusViewState;
+  const isLoadingStore = repoStore.isLoading;
 
   // Row heights follow the density store AND the row-layout preference, so
   // window math, row styles, and app.css's content-visibility hint can never
@@ -824,6 +828,7 @@
       scroll: true,
       resize: true,
     },
+    menuKeyboard: true,
     onDismiss: (reason: DismissReason) => closeCreateMenu({ restoreFocus: reason === "escape" }),
   });
 
@@ -1473,7 +1478,44 @@
     class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
   >
     {#if allRows.length === 0}
-      <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      {#if $statusViewState === "loading"}
+        <EmptyState
+          compact
+          icon={Loader2}
+          title="Loading branches…"
+          hint="Reading local and remote branches."
+        />
+      {:else if $statusViewState === "error"}
+        <EmptyState
+          compact
+          icon={AlertTriangle}
+          title="Branches unavailable"
+          hint={$repoStore.error ?? "The branch list couldn't be read."}
+          action={{
+            label: "Try again",
+            icon: RefreshCw,
+            busy: $isLoadingStore,
+            disabled: $isLoadingStore,
+            onClick: () => void repoStore.refresh(),
+          }}
+        />
+      {:else if $statusViewState === "stale"}
+        <EmptyState
+          compact
+          icon={AlertTriangle}
+          title="Status stale"
+          hint="Repository status stopped answering, so this list may be out of date."
+          action={{
+            label: "Refresh",
+            icon: RefreshCw,
+            busy: $isLoadingStore,
+            disabled: $isLoadingStore,
+            onClick: () => void repoStore.refresh(),
+          }}
+        />
+      {:else}
+        <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />
+      {/if}
     {:else}
       <!-- Total Virtual Spacer -->
       <div style="height: {totalHeight}px; position: relative; width: 100%;">
@@ -1560,6 +1602,7 @@
     class="fixed min-w-44 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden"
     style="z-index: {LAYERS.MENU};"
     role="menu"
+    aria-label="Branch actions"
     aria-orientation="vertical"
     tabindex="-1"
     onclick={(e) => e.stopPropagation()}

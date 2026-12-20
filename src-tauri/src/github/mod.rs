@@ -1,14 +1,19 @@
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
-    capture_command, classify_tool_probe, run_command_in, CapturedOutput, RunError, ToolProbe,
+    capture_command, capture_command_with_stdin, classify_tool_probe, run_command_in,
+    CapturedOutput, RunError, ToolProbe,
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
+pub mod ast_dedup;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;
+pub mod orchestrate;
 pub mod outcome;
+pub mod pr_order;
+pub mod pr_preflight;
 pub mod pr_worktree;
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
@@ -1128,6 +1133,43 @@ fn validate_outbox_idempotency_key(key: &str) -> Result<(), String> {
 /// Display cap for the open-PR list. One extra row is fetched so a capped
 /// result is flagged instead of silently looking complete.
 const PR_DISPLAY_LIMIT: usize = 50;
+
+/// Lists pull requests for `repo_path` with a caller-supplied state (`open`,
+/// `closed`, `merged`, `all`) and display cap.
+pub fn list_pull_requests_for_repo(
+    repo_path: &str,
+    state: &str,
+    limit: usize,
+) -> Result<(Vec<PullRequestInfo>, bool), CommandError> {
+    let valid_state = match state {
+        "open" | "closed" | "merged" | "all" => state,
+        _ => return Err("state must be one of: open, closed, merged, all".into()),
+    };
+    let clamped = limit.clamp(1, PR_DISPLAY_LIMIT);
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let fetch_limit = (clamped + 1).to_string();
+    let stdout = run_gh(
+        &remote,
+        &[
+            "pr",
+            "list",
+            "--state",
+            valid_state,
+            "--limit",
+            &fetch_limit,
+            "--json",
+            "number,title,state,headRefName,baseRefName,url,isDraft,statusCheckRollup,createdAt,updatedAt,reviewDecision,reviews,isCrossRepository,headRepositoryOwner",
+        ],
+        Duration::from_secs(45),
+        Some(&repo),
+    )?;
+    parse_pr_list(&stdout, clamped).map_err(CommandError::from)
+}
 
 fn list_pull_requests(
     remote: &GitHubRepoRef,
@@ -2795,6 +2837,277 @@ pub fn execute_outbox_update_issue(
     }
 }
 
+/// One structured check entry from `gh pr view --json statusCheckRollup`.
+///
+/// Preserves both modern GitHub Actions `CheckRun` entries (`name`, `status`,
+/// `conclusion`, `detailsUrl`, `workflowName`) and legacy `StatusContext`
+/// entries (`context`, `state`, `targetUrl`) so the UI and MCP can inspect
+/// individual checks without losing granularity to the aggregate `ci_status`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PullRequestCheckRun {
+    pub name: String,
+    /// Lifecycle status (`COMPLETED`, `IN_PROGRESS`, `QUEUED`, `PENDING`, `UNKNOWN`, …).
+    pub status: String,
+    /// Terminal verdict (`SUCCESS`, `FAILURE`, `NEUTRAL`, `SKIPPED`, `TIMED_OUT`,
+    /// `CANCELLED`, `ACTION_REQUIRED`, `STARTUP_FAILURE`, `STALE`, or empty while running).
+    pub conclusion: String,
+    /// Numeric GitHub Check Run ID when present in `databaseId` or `detailsUrl`,
+    /// used for on-demand annotation fetches via `gh api`.
+    pub check_run_id: Option<u64>,
+    pub details_url: String,
+    pub workflow_name: String,
+    /// Normalized bucket: `pass`, `fail`, `pending`, `skipping`, or `unknown`.
+    pub bucket: String,
+}
+
+/// One diagnostic annotation returned by GitHub's Check Runs annotations API.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunAnnotation {
+    pub path: String,
+    pub start_line: u64,
+    pub end_line: u64,
+    pub annotation_level: String,
+    pub title: String,
+    pub message: String,
+}
+
+/// Bounded report for on-demand Check Run annotations (`gh api .../check-runs/{id}/annotations`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CheckRunAnnotationsReport {
+    pub available: bool,
+    pub check_run_id: u64,
+    pub annotations: Vec<CheckRunAnnotation>,
+    pub truncated: bool,
+    pub error: Option<String>,
+}
+
+/// Maximum number of annotations returned for one Check Run.
+const MAX_CHECK_RUN_ANNOTATIONS: usize = 50;
+
+/// Extracts a numeric GitHub Check Run ID from a `detailsUrl` such as
+/// `https://github.com/owner/repo/actions/runs/111/job/222` or
+/// `https://github.com/owner/repo/runs/222`.
+pub(crate) fn extract_check_run_id_from_url(url: &str) -> Option<u64> {
+    let trimmed = url.split(['?', '#']).next().unwrap_or(url);
+    let segments: Vec<&str> = trimmed.split('/').collect();
+    // Prefer `/job/<id>` over `/runs/<id>` because Actions URLs carry both
+    // the workflow run ID and the check run (job) ID.
+    for marker in ["job", "runs"] {
+        for window in segments.windows(2) {
+            if window[0] == marker {
+                if let Ok(id) = window[1].parse::<u64>() {
+                    if id > 0 {
+                        return Some(id);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn classify_check_bucket(status: &str, conclusion: &str) -> String {
+    let effective = if !conclusion.is_empty() {
+        conclusion
+    } else {
+        status
+    };
+    if effective.is_empty() {
+        "unknown".into()
+    } else if check_state_is_failure(effective) {
+        "fail".into()
+    } else if check_state_is_pending(effective) {
+        "pending".into()
+    } else if matches!(effective, "SKIPPED" | "NEUTRAL") {
+        "skipping".into()
+    } else if matches!(effective, "SUCCESS" | "COMPLETED") {
+        "pass".into()
+    } else {
+        "unknown".into()
+    }
+}
+
+/// Parses every entry from `statusCheckRollup` into structured [`PullRequestCheckRun`] rows.
+pub(crate) fn parse_check_runs(value: &Option<Value>) -> Vec<PullRequestCheckRun> {
+    let Some(v) = value else {
+        return Vec::new();
+    };
+    let items: Vec<&Value> = match v {
+        Value::Array(arr) => arr.iter().collect(),
+        Value::Null => return Vec::new(),
+        other => vec![other],
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for entry in items {
+        let name = entry
+            .get("name")
+            .or_else(|| entry.get("context"))
+            .and_then(Value::as_str)
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let raw_status = entry
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let raw_conclusion = entry
+            .get("conclusion")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+        let raw_state = entry
+            .get("state")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_ascii_uppercase();
+
+        // StatusContext entries only carry `state` (`SUCCESS`, `FAILURE`, `PENDING`, `ERROR`).
+        let (status, conclusion) = if raw_status.is_empty() && raw_conclusion.is_empty() {
+            if check_state_is_pending(&raw_state) {
+                (raw_state.clone(), String::new())
+            } else if !raw_state.is_empty() {
+                ("COMPLETED".to_string(), raw_state.clone())
+            } else {
+                ("UNKNOWN".to_string(), String::new())
+            }
+        } else {
+            (
+                if raw_status.is_empty() {
+                    "COMPLETED".to_string()
+                } else {
+                    raw_status
+                },
+                raw_conclusion,
+            )
+        };
+
+        let details_url = entry
+            .get("detailsUrl")
+            .or_else(|| entry.get("targetUrl"))
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        let workflow_name = entry
+            .get("workflowName")
+            .and_then(Value::as_str)
+            .map(sanitize_gh_title)
+            .unwrap_or_default();
+        let check_run_id = entry
+            .get("databaseId")
+            .and_then(Value::as_u64)
+            .filter(|id| *id > 0)
+            .or_else(|| extract_check_run_id_from_url(&details_url));
+        let bucket = classify_check_bucket(&status, &conclusion);
+
+        out.push(PullRequestCheckRun {
+            name: if name.is_empty() {
+                "Unnamed check".to_string()
+            } else {
+                name
+            },
+            status,
+            conclusion,
+            check_run_id,
+            details_url,
+            workflow_name,
+            bucket,
+        });
+    }
+    out
+}
+
+#[derive(Debug, Deserialize)]
+struct GhCheckRunAnnotation {
+    #[serde(default)]
+    path: String,
+    #[serde(default)]
+    start_line: u64,
+    #[serde(default)]
+    end_line: u64,
+    #[serde(default)]
+    annotation_level: String,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    message: Option<String>,
+}
+
+pub(crate) fn parse_check_run_annotations(
+    check_run_id: u64,
+    stdout: &[u8],
+) -> Result<CheckRunAnnotationsReport, String> {
+    let raw: Vec<GhCheckRunAnnotation> = serde_json::from_slice(stdout)
+        .map_err(|e| format!("could not parse check-run annotations: {e}"))?;
+    let truncated = raw.len() > MAX_CHECK_RUN_ANNOTATIONS;
+    let annotations = raw
+        .into_iter()
+        .take(MAX_CHECK_RUN_ANNOTATIONS)
+        .map(|a| CheckRunAnnotation {
+            path: a.path,
+            start_line: a.start_line,
+            end_line: a.end_line,
+            annotation_level: a.annotation_level,
+            title: sanitize_gh_title(a.title.as_deref().unwrap_or("")),
+            message: bounded_error(sanitize_gh_body(a.message.as_deref().unwrap_or(""))),
+        })
+        .collect();
+    Ok(CheckRunAnnotationsReport {
+        available: true,
+        check_run_id,
+        annotations,
+        truncated,
+        error: None,
+    })
+}
+
+/// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
+///
+/// Always returns an explicit `available: false` report with a bounded error
+/// message when `gh` is missing, the repository has no GitHub remote, or the
+/// API call fails — never silently reporting zero annotations on failure.
+pub fn fetch_check_run_annotations(
+    repo_path: &str,
+    check_run_id: u64,
+) -> CheckRunAnnotationsReport {
+    let unavailable = |error: String| CheckRunAnnotationsReport {
+        available: false,
+        check_run_id,
+        annotations: Vec::new(),
+        truncated: false,
+        error: Some(bounded_error(error)),
+    };
+    if check_run_id == 0 {
+        return unavailable("Invalid check run ID".to_string());
+    }
+    if let Err(err) = validate_repo(repo_path) {
+        return unavailable(err.into_message());
+    }
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return unavailable(reason);
+    }
+    let remote = match discover_github_remote(repo_path) {
+        Ok(Some(r)) => r,
+        Ok(None) => return unavailable("No GitHub remote configured".to_string()),
+        Err(err) => return unavailable(err.into_message()),
+    };
+    let per_page = MAX_CHECK_RUN_ANNOTATIONS + 1;
+    let endpoint = format!(
+        "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}",
+        remote.owner, remote.name
+    );
+    let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
+        Ok(out) => out,
+        Err(err) => return unavailable(err.into_message()),
+    };
+    if !output.success {
+        return unavailable(gh_api_error_message(&output));
+    }
+    match parse_check_run_annotations(check_run_id, &output.stdout) {
+        Ok(report) => report,
+        Err(err) => unavailable(err),
+    }
+}
+
 /// One pull request in detail, from `gh pr view`: what a reader needs before
 /// reviewing or merging it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2823,6 +3136,9 @@ pub struct PullRequestDetail {
     pub merge_state: String,
     pub review_decision: String,
     pub ci_status: String,
+    /// Individual Check Runs and Status Contexts from `statusCheckRollup`.
+    #[serde(default)]
+    pub checks: Vec<PullRequestCheckRun>,
 }
 
 /// How much of a pull request's description the detail view carries.
@@ -2907,6 +3223,7 @@ fn parse_pr_view(stdout: &[u8]) -> Result<PullRequestDetail, String> {
         merge_state: pr.merge_state_status,
         review_decision: pr.review_decision.unwrap_or_default(),
         ci_status: summarize_checks(&pr.status_check_rollup),
+        checks: parse_check_runs(&pr.status_check_rollup),
     })
 }
 
@@ -2929,6 +3246,320 @@ pub fn view_pull_request(repo_path: &str, number: u64) -> Result<PullRequestDeta
         Some(&repo),
     )?;
     parse_pr_view(&stdout).map_err(CommandError::from)
+}
+
+/// Default check-run name / commit-status context published by Waylode's
+/// local-first collision radar PR gate.
+pub const DEFAULT_RADAR_CHECK_NAME: &str = "waylode/collision-radar";
+
+/// GitHub API endpoint target for publishing a local-first collision radar
+/// result to a pull request commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RadarCheckTarget {
+    /// GitHub Check Runs API (`POST /repos/{owner}/{repo}/check-runs`).
+    /// Requires `checks: write` on `GITHUB_TOKEN` or a GitHub App token.
+    CheckRun,
+    /// GitHub Commit Statuses API (`POST /repos/{owner}/{repo}/statuses/{sha}`).
+    /// Requires `statuses: write` on `GITHUB_TOKEN` or `repo:status` on a local `gh` token.
+    CommitStatus,
+}
+
+/// Configuration for publishing a `ParallelAgentRadarReport` to GitHub.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarCheckOptions {
+    /// Check run name or commit status context (defaults to `waylode/collision-radar`).
+    pub name: String,
+    /// When true, an incomplete radar scan (`truncated` or `scan_errors`)
+    /// publishes a failing conclusion/state instead of neutral/error.
+    pub fail_on_incomplete: bool,
+    /// Optional details/target URL attached to the check run or commit status.
+    pub details_url: Option<String>,
+}
+
+impl Default for RadarCheckOptions {
+    fn default() -> Self {
+        Self {
+            name: DEFAULT_RADAR_CHECK_NAME.to_string(),
+            fail_on_incomplete: false,
+            details_url: None,
+        }
+    }
+}
+
+/// Fully assembled `gh api` request for publishing a collision radar PR check.
+/// Built purely so unit tests verify the exact endpoint, argv, and JSON body
+/// without making live network calls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RadarCheckRequest {
+    pub endpoint: String,
+    pub argv: Vec<String>,
+    pub payload: Value,
+}
+
+fn is_valid_commit_sha(sha: &str) -> bool {
+    (7..=40).contains(&sha.len()) && sha.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let keep = max_chars.saturating_sub(1);
+    let mut out: String = text.chars().take(keep).collect();
+    out.push('…');
+    out
+}
+
+/// Builds the `gh api` endpoint, argv, and JSON body to publish a
+/// [`crate::engine::agent_bus::ParallelAgentRadarReport`] as either a GitHub
+/// Check Run or Commit Status.
+pub fn build_radar_check_request(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<RadarCheckRequest, CommandError> {
+    let sha = head_sha.trim();
+    if !is_valid_commit_sha(sha) {
+        return Err(format!("invalid commit SHA for PR check: {head_sha:?}").into());
+    }
+    let name = if options.name.trim().is_empty() {
+        DEFAULT_RADAR_CHECK_NAME
+    } else {
+        options.name.trim()
+    };
+
+    let claim_count = report.claim_conflicts.len();
+    let semantic_count = report.semantic_conflicts.len();
+    let odb_confirmed = report
+        .odb_merge_conflicts
+        .iter()
+        .filter(|c| c.state == "conflict")
+        .count();
+    let odb_unknown = report
+        .odb_merge_conflicts
+        .len()
+        .saturating_sub(odb_confirmed);
+    let total_conflicts = claim_count + semantic_count + odb_confirmed;
+    let incomplete = report.truncated || !report.scan_errors.is_empty() || odb_unknown > 0;
+
+    let (title, summary) = if total_conflicts > 0 {
+        (
+            format!("Collision radar detected {total_conflicts} conflict(s)"),
+            format!(
+                "Active parallel-agent collisions found: {odb_confirmed} ODB merge, \
+                 {claim_count} claim, {semantic_count} semantic across {} scanned worktree(s).",
+                report.worktrees_scanned
+            ),
+        )
+    } else if incomplete {
+        (
+            "Collision radar scan was incomplete".to_string(),
+            format!(
+                "No conflicts found in scanned worktrees, but scan was incomplete \
+                 (truncated={}, scan_errors={}, unknown_odb={odb_unknown}).",
+                report.truncated,
+                report.scan_errors.len()
+            ),
+        )
+    } else {
+        (
+            "Collision radar clean".to_string(),
+            format!(
+                "No claim, semantic, or ODB merge collisions across {} scanned worktree(s).",
+                report.worktrees_scanned
+            ),
+        )
+    };
+
+    let mut details_lines = Vec::new();
+    for conflict in &report.odb_merge_conflicts {
+        let a = conflict
+            .branch_a
+            .as_deref()
+            .unwrap_or(conflict.worktree_a.as_str());
+        let b = conflict
+            .branch_b
+            .as_deref()
+            .unwrap_or(conflict.worktree_b.as_str());
+        if conflict.state == "conflict" {
+            details_lines.push(format!(
+                "- **ODB conflict**: `{a}` <-> `{b}` ({})",
+                conflict.paths.join(", ")
+            ));
+        } else {
+            details_lines.push(format!(
+                "- **ODB unknown**: `{a}` <-> `{b}` ({})",
+                conflict.reason.as_deref().unwrap_or("unknown")
+            ));
+        }
+    }
+    for conflict in &report.claim_conflicts {
+        details_lines.push(format!(
+            "- **Claim conflict**: `{}` ({}) <-> `{}` ({}) [files: {}; symbols: {}]",
+            conflict.agent_a,
+            conflict.branch_a,
+            conflict.agent_b,
+            conflict.branch_b,
+            conflict.overlapping_files.join(", "),
+            conflict.overlapping_symbols.join(", ")
+        ));
+    }
+    for conflict in &report.semantic_conflicts {
+        let a = conflict
+            .branch_a
+            .as_deref()
+            .unwrap_or(conflict.worktree_a.as_str());
+        let b = conflict
+            .branch_b
+            .as_deref()
+            .unwrap_or(conflict.worktree_b.as_str());
+        details_lines.push(format!(
+            "- **Semantic conflict** (`{}`): `{a}` <-> `{b}` ({} direct, {} 1-hop)",
+            conflict.relation,
+            conflict.direct_dirty_node_overlap,
+            conflict.caller_callee_linked_nodes
+        ));
+    }
+    for err in &report.scan_errors {
+        details_lines.push(format!(
+            "- **Scan error** (`{}`): {}",
+            err.worktree, err.error
+        ));
+    }
+
+    let (endpoint, payload) = match target {
+        RadarCheckTarget::CheckRun => {
+            let conclusion = if total_conflicts > 0 {
+                "failure"
+            } else if incomplete {
+                if options.fail_on_incomplete {
+                    "failure"
+                } else {
+                    "neutral"
+                }
+            } else {
+                "success"
+            };
+            let mut body = serde_json::json!({
+                "name": name,
+                "head_sha": sha,
+                "status": "completed",
+                "conclusion": conclusion,
+                "output": {
+                    "title": title,
+                    "summary": summary,
+                    "text": details_lines.join("\n"),
+                }
+            });
+            if let Some(url) = options
+                .details_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+            {
+                body["details_url"] = Value::String(url.trim().to_string());
+            }
+            (
+                format!("repos/{}/{}/check-runs", remote.owner, remote.name),
+                body,
+            )
+        }
+        RadarCheckTarget::CommitStatus => {
+            let state = if total_conflicts > 0 {
+                "failure"
+            } else if incomplete {
+                if options.fail_on_incomplete {
+                    "failure"
+                } else {
+                    "error"
+                }
+            } else {
+                "success"
+            };
+            // GitHub Commit Status description has a 140-character limit.
+            let description = truncate_chars(&summary, 140);
+            let mut body = serde_json::json!({
+                "context": name,
+                "state": state,
+                "description": description,
+            });
+            if let Some(url) = options
+                .details_url
+                .as_deref()
+                .filter(|u| !u.trim().is_empty())
+            {
+                body["target_url"] = Value::String(url.trim().to_string());
+            }
+            (
+                format!("repos/{}/{}/statuses/{sha}", remote.owner, remote.name),
+                body,
+            )
+        }
+    };
+
+    let mut argv = vec![
+        "api".to_string(),
+        "--method".to_string(),
+        "POST".to_string(),
+        "-H".to_string(),
+        "Accept: application/vnd.github+json".to_string(),
+        "-H".to_string(),
+        "X-GitHub-Api-Version: 2022-11-28".to_string(),
+        endpoint.clone(),
+        "--input".to_string(),
+        "-".to_string(),
+    ];
+    argv.extend(api_host_flags(remote));
+
+    Ok(RadarCheckRequest {
+        endpoint,
+        argv,
+        payload,
+    })
+}
+
+/// Publishes a local-first collision radar result to a GitHub pull request
+/// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
+/// Waylode server.
+pub fn publish_radar_pr_check(
+    repo_path: &str,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let remote = discover_github_remote(repo_path)?
+        .ok_or_else(|| "No GitHub remote configured".to_string())?;
+    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
+    let stdin_bytes = serde_json::to_vec(&request.payload)
+        .map_err(|e| format!("could not serialize radar PR check payload: {e}"))?;
+    let refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
+    let out = capture_command_with_stdin(
+        "gh",
+        &refs,
+        Some(&repo),
+        Duration::from_secs(30),
+        &[],
+        &stdin_bytes,
+    )?;
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        return Err(format!(
+            "gh api {} failed (exit {:?}): {detail}",
+            request.endpoint, out.status_code
+        )
+        .into());
+    }
+    serde_json::from_slice(&out.stdout)
+        .map_err(|e| format!("could not parse gh api {} response: {e}", request.endpoint).into())
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -3039,6 +3670,10 @@ pub enum PrAction {
         method: PrMergeMethod,
         delete_branch: bool,
         head_oid: String,
+        /// Explicit caller override to bypass a blocked local preflight
+        /// (conflict or stale head). Defaults to `false` (fail closed).
+        #[serde(default)]
+        override_preflight: bool,
     },
 }
 
@@ -3115,6 +3750,7 @@ pub fn pr_action_argv(
             method,
             delete_branch,
             head_oid,
+            override_preflight: _,
         } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
@@ -4222,6 +4858,7 @@ mod tests {
             method: PrMergeMethod::Squash,
             delete_branch: true,
             head_oid: oid.clone(),
+            override_preflight: false,
         };
         assert_eq!(
             pr_action_argv(&acme(), &merge, None).unwrap(),
@@ -4277,6 +4914,7 @@ mod tests {
                 method: PrMergeMethod::Merge,
                 delete_branch: false,
                 head_oid: head_oid.to_string(),
+                override_preflight: false,
             };
             assert!(
                 pr_action_argv(&acme(), &merge, None).is_err(),
@@ -6430,5 +7068,272 @@ mod non_ascii_tail_tests {
         assert_eq!(capped.total_bytes, huge.len());
         assert!(capped.patch.len() <= MAX_PR_DIFF_BYTES);
         assert!(capped.patch.ends_with('é'));
+    }
+
+    #[test]
+    fn parse_pr_view_extracts_structured_checks_and_check_run_ids() {
+        let json = serde_json::json!({
+            "number": 42,
+            "title": "Add PR preflight",
+            "body": "Body",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/acme/repo/pull/42",
+            "headRefName": "feat/preflight",
+            "baseRefName": "main",
+            "headRefOid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "reviewDecision": "APPROVED",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "cargo-test",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/repo/actions/runs/999/job/123456789",
+                    "workflowName": "CI",
+                    "startedAt": "2026-06-01T10:00:00Z",
+                    "completedAt": "2026-06-01T10:02:00Z"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "vercel/preview",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://vercel.example/deploy/1",
+                    "description": "Preview ready"
+                }
+            ]
+        });
+        let detail = parse_pr_view(json.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.ci_status, "failure");
+        assert_eq!(detail.checks.len(), 2);
+
+        assert_eq!(detail.checks[0].kind, "check_run");
+        assert_eq!(detail.checks[0].name, "cargo-test");
+        assert_eq!(detail.checks[0].status, "completed");
+        assert_eq!(detail.checks[0].conclusion.as_deref(), Some("failure"));
+        assert_eq!(detail.checks[0].check_run_id, Some(123456789));
+        assert_eq!(detail.checks[0].workflow_name.as_deref(), Some("CI"));
+
+        assert_eq!(detail.checks[1].kind, "status_context");
+        assert_eq!(detail.checks[1].name, "vercel/preview");
+        assert_eq!(detail.checks[1].conclusion.as_deref(), Some("success"));
+        assert_eq!(detail.checks[1].check_run_id, None);
+        assert_eq!(detail.checks[1].summary.as_deref(), Some("Preview ready"));
+
+        assert_eq!(
+            extract_check_run_id_from_url(
+                "https://github.com/acme/repo/runs/987654321?check_suite_focus=true"
+            ),
+            Some(987654321)
+        );
+        assert_eq!(
+            extract_check_run_id_from_url(
+                "https://github.com/acme/repo/actions/runs/111/job/222333"
+            ),
+            Some(222333)
+        );
+        assert_eq!(
+            extract_check_run_id_from_url("https://example.com/status"),
+            None
+        );
+    }
+
+    #[test]
+    fn parse_check_run_annotations_maps_and_bounds_entries() {
+        let json = serde_json::json!([
+            {
+                "path": "src/main.rs",
+                "start_line": 12,
+                "end_line": 14,
+                "annotation_level": "failure",
+                "title": "clippy::unwrap_used",
+                "message": "used unwrap() on Result"
+            },
+            {
+                "path": "src/lib.rs",
+                "start_line": 5,
+                "end_line": 5,
+                "annotation_level": "warning",
+                "title": null,
+                "message": "unused import"
+            }
+        ]);
+        let (anns, truncated) = parse_check_run_annotations(json.to_string().as_bytes()).unwrap();
+        assert!(!truncated);
+        assert_eq!(anns.len(), 2);
+        assert_eq!(anns[0].path, "src/main.rs");
+        assert_eq!(anns[0].start_line, 12);
+        assert_eq!(anns[0].end_line, 14);
+        assert_eq!(anns[0].annotation_level, "failure");
+        assert_eq!(anns[0].title.as_deref(), Some("clippy::unwrap_used"));
+        assert_eq!(anns[1].title, None);
+    }
+
+    #[test]
+    fn build_radar_check_request_formats_clean_colliding_and_incomplete_payloads() {
+        use crate::engine::agent_bus::{
+            ClaimConflict, OdbPairConflict, ParallelAgentRadarReport, RadarScanError,
+            SemanticLaneConflict,
+        };
+
+        let remote = GitHubRepoRef {
+            host: "github.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let sha = "0123456789abcdef0123456789abcdef01234567";
+        let base_report = ParallelAgentRadarReport {
+            worktrees_scanned: 3,
+            worktrees_unscanned: 0,
+            lanes_registered: 2,
+            csr_graph_available: true,
+            csr_generation: Some(4),
+            claim_conflicts: Vec::new(),
+            semantic_conflicts: Vec::new(),
+            odb_merge_conflicts: Vec::new(),
+            truncated: false,
+            scan_errors: Vec::new(),
+        };
+        let opts = RadarCheckOptions::default();
+
+        // 1. Clean report -> Check Run `success` & Commit Status `success`.
+        let clean_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &base_report,
+            RadarCheckTarget::CheckRun,
+            &opts,
+        )
+        .expect("clean check run");
+        assert_eq!(clean_cr.endpoint, "repos/acme/repo/check-runs");
+        assert!(clean_cr.argv.contains(&"--method".to_string()));
+        assert!(clean_cr.argv.contains(&"POST".to_string()));
+        assert!(clean_cr.argv.contains(&"--input".to_string()));
+        assert_eq!(clean_cr.payload["name"], "waylode/collision-radar");
+        assert_eq!(clean_cr.payload["head_sha"], sha);
+        assert_eq!(clean_cr.payload["status"], "completed");
+        assert_eq!(clean_cr.payload["conclusion"], "success");
+
+        let clean_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &base_report,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("clean commit status");
+        assert_eq!(clean_cs.endpoint, format!("repos/acme/repo/statuses/{sha}"));
+        assert_eq!(clean_cs.payload["context"], "waylode/collision-radar");
+        assert_eq!(clean_cs.payload["state"], "success");
+        assert!(clean_cs.payload["description"].as_str().unwrap().len() <= 140);
+
+        // 2. Colliding report -> `failure` with ODB, claim, and semantic details.
+        let mut colliding = base_report.clone();
+        colliding.odb_merge_conflicts.push(OdbPairConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            state: "conflict".into(),
+            paths: vec!["src/main.rs".into()],
+            paths_total: 1,
+            reason: None,
+        });
+        colliding.claim_conflicts.push(ClaimConflict {
+            agent_a: "alice".into(),
+            branch_a: "feat/a".into(),
+            agent_b: "bob".into(),
+            branch_b: "feat/b".into(),
+            overlapping_files: vec!["src/main.rs".into()],
+            overlapping_symbols: vec!["run".into()],
+        });
+        colliding.semantic_conflicts.push(SemanticLaneConflict {
+            worktree_a: "/tmp/a".into(),
+            branch_a: Some("feat/a".into()),
+            worktree_b: "/tmp/b".into(),
+            branch_b: Some("feat/b".into()),
+            relation: "caller_callee_1hop".into(),
+            direct_dirty_node_overlap: 1,
+            caller_callee_linked_nodes: 2,
+        });
+
+        let fail_cr =
+            build_radar_check_request(&remote, sha, &colliding, RadarCheckTarget::CheckRun, &opts)
+                .expect("colliding check run");
+        assert_eq!(fail_cr.payload["conclusion"], "failure");
+        let text = fail_cr.payload["output"]["text"].as_str().unwrap();
+        assert!(text.contains("src/main.rs"), "{text}");
+        assert!(text.contains("alice"), "{text}");
+        assert!(text.contains("caller_callee_1hop"), "{text}");
+
+        let fail_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &colliding,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("colliding commit status");
+        assert_eq!(fail_cs.payload["state"], "failure");
+
+        // 3. Incomplete report -> `neutral` / `error` by default, `failure` when fail_on_incomplete=true.
+        let mut incomplete = base_report;
+        incomplete.truncated = true;
+        incomplete.scan_errors.push(RadarScanError {
+            worktree: "/tmp/c".into(),
+            error: "scan budget exhausted".into(),
+        });
+
+        let inc_cr =
+            build_radar_check_request(&remote, sha, &incomplete, RadarCheckTarget::CheckRun, &opts)
+                .expect("incomplete check run");
+        assert_eq!(inc_cr.payload["conclusion"], "neutral");
+
+        let inc_cs = build_radar_check_request(
+            &remote,
+            sha,
+            &incomplete,
+            RadarCheckTarget::CommitStatus,
+            &opts,
+        )
+        .expect("incomplete commit status");
+        assert_eq!(inc_cs.payload["state"], "error");
+
+        let strict_opts = RadarCheckOptions {
+            fail_on_incomplete: true,
+            ..RadarCheckOptions::default()
+        };
+        let strict_cr = build_radar_check_request(
+            &remote,
+            sha,
+            &incomplete,
+            RadarCheckTarget::CheckRun,
+            &strict_opts,
+        )
+        .expect("strict incomplete check run");
+        assert_eq!(strict_cr.payload["conclusion"], "failure");
+
+        // 4. Enterprise host pins --hostname and invalid SHA is rejected.
+        let ghe = GitHubRepoRef {
+            host: "git.example.com".to_string(),
+            owner: "acme".to_string(),
+            name: "repo".to_string(),
+        };
+        let ghe_req =
+            build_radar_check_request(&ghe, sha, &colliding, RadarCheckTarget::CheckRun, &opts)
+                .expect("ghe check run");
+        assert!(ghe_req.argv.contains(&"--hostname".to_string()));
+        assert!(ghe_req.argv.contains(&"git.example.com".to_string()));
+
+        assert!(build_radar_check_request(
+            &remote,
+            "not-a-sha!",
+            &colliding,
+            RadarCheckTarget::CheckRun,
+            &opts
+        )
+        .is_err());
     }
 }

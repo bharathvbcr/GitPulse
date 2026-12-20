@@ -382,7 +382,7 @@
               <div class="flex items-center gap-2 py-5 text-textMuted"><CheckCircle2 size={15} class="text-ok" /> This repository has no tags.</div>
             {:else}
               {#if tagPlan.retained_count > 0}
-                <p class="mb-1 text-textSecondary">Holding work {tagPlan.compared_to ?? "the base"} does not have — kept, not deletable.</p>
+                <p class="mb-1 text-textMuted">Holding work {tagPlan.compared_to ?? "the base"} does not have — kept, not deletable.</p>
                 <div class="max-h-40 space-y-1 overflow-auto">
                   {#each tagPlan.retained as tag, i (`${tag.name}#${i}`)}
                     <div class="flex items-center gap-2 rounded-lg px-2 py-1.5">
@@ -396,7 +396,7 @@
                   <div class="mt-1 text-warn">Showing {tagPlan.retained.length} of {tagPlan.retained_count} tags holding work.</div>
                 {/if}
               {/if}
-              <p class="mt-3 mb-1 text-textSecondary">Every commit already in {tagPlan.compared_to ?? "the base"} — safe to delete.</p>
+              <p class="mt-3 mb-1 text-textMuted">Every commit already in {tagPlan.compared_to ?? "the base"} — safe to delete.</p>
               <div class="max-h-40 space-y-1 overflow-auto">
                 {#each tagPlan.candidates as tag, i (`${tag.name}#${i}`)}
                   <div class="gp-row">

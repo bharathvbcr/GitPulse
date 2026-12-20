@@ -29,6 +29,12 @@ export const loadLanguageSegment: MountLoader = () => import("./LanguageSegment.
 export const loadSlotHost: MountLoader = () => import("./mods/SlotHost.svelte");
 export const loadWorkspacePresetPicker: MountLoader = () =>
   import("./onboarding/WorkspacePresetPicker.svelte");
+export const loadRepoPanel: MountLoader = () => import("./RepoPanel.svelte");
+export const loadBranchList: MountLoader = () => import("./BranchList.svelte");
+export const loadWorktreesPanel: MountLoader = () => import("./WorktreesPanel.svelte");
+export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte");
+export const loadRepoTabBarMenus: MountLoader = () => import("./RepoTabBarMenus.svelte");
+export const loadRepoGroupPicker: MountLoader = () => import("./RepoGroupPicker.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

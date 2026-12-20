@@ -510,6 +510,12 @@ pub struct WorktreeMergeBatchOutcome {
     pub error: Option<String>,
     pub conflict_paths: Vec<String>,
     pub held_reason: Option<crate::engine::merge_tree::HeldReason>,
+    /// 0-based `CompatibleBatch` index assigned by the DevMap merge-queue planner, if applied.
+    #[serde(default)]
+    pub plan_batch_index: Option<usize>,
+    /// Reason merge-queue planning degraded to FIFO ordering for this lane, if any.
+    #[serde(default)]
+    pub plan_degraded_reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -518,6 +524,12 @@ pub struct WorktreeMergeBatchResult {
     pub before_oid: Option<String>,
     pub after_oid: Option<String>,
     pub policy: crate::harness::PolicyVerdict,
+    /// `true` when the DevMap merge-queue planner ordered this batch.
+    #[serde(default)]
+    pub plan_applied: bool,
+    /// Reason merge-queue planning degraded to FIFO ordering for this batch, if any.
+    #[serde(default)]
+    pub plan_degraded_reason: Option<String>,
     pub outcomes: Vec<WorktreeMergeBatchOutcome>,
 }
 
@@ -585,6 +597,8 @@ fn failed_batch_outcome(
         error: Some(message),
         conflict_paths,
         held_reason,
+        plan_batch_index: None,
+        plan_degraded_reason: None,
     }
 }
 
@@ -747,17 +761,26 @@ pub(crate) fn worktree_merge_batch_guarded(
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
 
+    let mut plan_applied = false;
+    let mut plan_degraded_reason: Option<String> = None;
+
     if !requests.is_empty() {
         let queue_outcomes =
-            crate::engine::land_queue::global_land_queue().submit_batch_static(requests);
-        for (idx, res) in queued_indices.into_iter().zip(queue_outcomes) {
+            crate::engine::land_queue::global_land_queue().submit_batch_with_plan_static(requests);
+        for (idx, (res, plan_meta)) in queued_indices.into_iter().zip(queue_outcomes) {
+            if plan_meta.plan_applied {
+                plan_applied = true;
+            }
+            if plan_degraded_reason.is_none() {
+                plan_degraded_reason = plan_meta.degraded_reason.clone();
+            }
             let lane = &lanes[idx];
-            outcomes[idx] = Some(match res {
+            let mut outcome = match res {
                 Ok(landed) if landed.reverted_by.is_some() => failed_batch_outcome(
                     lane,
                     before_oid.as_deref(),
@@ -871,6 +894,8 @@ pub(crate) fn worktree_merge_batch_guarded(
                         error: None,
                         conflict_paths: Vec::new(),
                         held_reason: None,
+                        plan_batch_index: None,
+                        plan_degraded_reason: None,
                     }
                 }
                 Err(err) => {
@@ -885,7 +910,10 @@ pub(crate) fn worktree_merge_batch_guarded(
                         held_reason,
                     )
                 }
-            });
+            };
+            outcome.plan_batch_index = plan_meta.batch_index;
+            outcome.plan_degraded_reason = plan_meta.degraded_reason;
+            outcomes[idx] = Some(outcome);
         }
     }
 
@@ -917,6 +945,8 @@ pub(crate) fn worktree_merge_batch_guarded(
         before_oid,
         after_oid,
         policy: fold.finish().unwrap_or_else(no_git_verdict),
+        plan_applied,
+        plan_degraded_reason,
         outcomes: final_outcomes,
     })
 }
@@ -1983,7 +2013,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -1992,7 +2022,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
                 WorktreeMergeBatchLane {
                     worktree_path: None,
@@ -2001,7 +2031,7 @@ mod tests {
                     squash: Some(true),
                     commit_message: None,
                     hot_files: None,
-                    verify_in_scratch: None,
+                    verify_in_scratch: Some(false),
                 },
             ],
             false,
@@ -2075,7 +2105,7 @@ mod tests {
             squash: Some(true),
             commit_message: None,
             hot_files: None,
-            verify_in_scratch: None,
+            verify_in_scratch: Some(false),
         };
 
         // First land succeeds without removing the branch.
@@ -2128,6 +2158,94 @@ mod tests {
             )
             .is_ok(),
             "branch lane/reverted must still exist"
+        );
+    }
+
+    #[test]
+    fn worktree_merge_batch_guarded_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/default-verify", &base_oid],
+        );
+        std::fs::write(repo.join("feat.txt"), "feature\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "feat.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "add feat"]);
+        let source_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let workbench = crate::workbench::WorkbenchState::default();
+        // Omitting verify_in_scratch (None) must default to true and fail closed
+        // on a repository with no CI manifests.
+        let default_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/default-verify".to_string(),
+                source_oid: Some(source_oid.clone()),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: None,
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("batch call returns isolated outcomes");
+        assert_eq!(default_res.outcomes.len(), 1);
+        assert!(
+            !default_res.outcomes[0].ok,
+            "default verify_in_scratch=true must fail closed without CI manifests: {:?}",
+            default_res.outcomes[0]
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // Explicit verify_in_scratch: Some(false) must opt out and land cleanly.
+        let opt_out_res = worktree_merge_batch_guarded(
+            &workbench,
+            repo.to_str().unwrap(),
+            Some("main"),
+            &[WorktreeMergeBatchLane {
+                worktree_path: None,
+                branch: "lane/default-verify".to_string(),
+                source_oid: Some(source_oid),
+                squash: Some(true),
+                commit_message: None,
+                hot_files: None,
+                verify_in_scratch: Some(false),
+            }],
+            false,
+            &|r, argv| crate::harness::guard_command(r, argv),
+        )
+        .expect("explicit opt-out lands");
+        assert_eq!(opt_out_res.outcomes.len(), 1);
+        assert!(
+            opt_out_res.outcomes[0].ok,
+            "explicit verify_in_scratch=false must land: {:?}",
+            opt_out_res.outcomes[0]
         );
     }
 }

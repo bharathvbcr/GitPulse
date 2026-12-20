@@ -14,10 +14,14 @@
 pub mod actions;
 #[path = "desktop/awake/mod.rs"]
 pub mod awake;
+#[path = "desktop/bridge_migration.rs"]
+pub mod bridge_migration;
 #[path = "desktop/identity_migration.rs"]
 pub mod identity_migration;
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[path = "desktop/instance.rs"]
 pub mod instance;
 #[path = "desktop/launch_agent.rs"]
 pub mod launch_agent;
+#[path = "desktop/updater.rs"]
+pub mod updater;

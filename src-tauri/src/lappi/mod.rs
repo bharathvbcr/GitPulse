@@ -18,7 +18,9 @@
 //!   No release trains `gitpulse.commit_type` yet, so in practice every request
 //!   today is refused `task_not_trained` and the draft is unchanged.
 
+pub mod backend;
 pub mod client;
+pub mod pr_triage;
 pub mod record;
 pub mod request;
 
@@ -363,27 +365,35 @@ fn now_rfc3339() -> String {
     crate::ledger::ids::iso8601_utc(crate::ledger::ids::now_millis())
 }
 
-/// The settings panel's view: both switches, and what recording has done.
+/// The settings panel's view: Lappi switches, local socket availability, and
+/// what recording has done.
 #[derive(Debug, Clone, Serialize)]
 pub struct LappiView {
     pub settings: crate::tool_config::LappiSettings,
     /// `LAPPI_COLLECT=0` is set, so recording is off whatever the switch says.
     pub collect_forced_off: bool,
     pub socket: Option<String>,
+    /// True when the configured local Unix socket path currently exists on disk.
+    pub socket_available: bool,
     /// `None` until recording has been on in this process, or with no `$HOME`.
     pub store: Option<StoreStatus>,
     pub transport_supported: bool,
 }
 
 pub fn view() -> LappiView {
+    let socket_path = client::socket_path();
+    let socket_available = cfg!(unix) && socket_path.as_ref().is_some_and(|path| path.exists());
     LappiView {
         settings: crate::tool_config::lappi_settings(),
         collect_forced_off: record::collect_forced_off(),
-        socket: client::socket_path().map(|path| path.display().to_string()),
+        socket: socket_path.map(|path| path.display().to_string()),
+        socket_available,
         store: STORE.get().and_then(Option::as_ref).map(Store::status),
         transport_supported: cfg!(unix),
     }
 }
 
+#[cfg(test)]
+mod contract_tests;
 #[cfg(all(test, unix))]
 mod tests;

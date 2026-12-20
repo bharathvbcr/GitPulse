@@ -160,6 +160,20 @@ local_default_base() {
   fi
 }
 
+# Whether installed git supports `git worktree add --relative-paths` (>= 2.48).
+git_supports_relative_paths() {
+  ver=$(git --version 2>/dev/null) || return 1
+  case $ver in
+    'git version '*) ;;
+    *) return 1 ;;
+  esac
+  nums=${ver#'git version '}
+  major=$(printf '%s' "$nums" | awk -F'[^0-9]+' '{print $1}')
+  minor=$(printf '%s' "$nums" | awk -F'[^0-9]+' '{print $2}')
+  [ -n "$major" ] && [ -n "$minor" ] || return 1
+  [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 48 ]; }
+}
+
 create() {
   name=$(field name)
   case $name in
@@ -192,10 +206,16 @@ create() {
     exit 1
   fi
   base=$(local_default_base "$root")
+  rel_flag=
+  if git_supports_relative_paths; then
+    rel_flag=--relative-paths
+  fi
   if [ -n "$base" ]; then
-    git -C "$root" worktree add -b "worktree-$name" "$target" "$base" >&2
+    # shellcheck disable=SC2086
+    git -C "$root" worktree add $rel_flag -b "worktree-$name" "$target" "$base" >&2
   else
-    git -C "$root" worktree add -b "worktree-$name" "$target" >&2
+    # shellcheck disable=SC2086
+    git -C "$root" worktree add $rel_flag -b "worktree-$name" "$target" >&2
   fi || { say "git failed: git worktree add did not create $target"; exit 1; }
   if [ ! -f "$target/.git" ]; then
     say "git reported success but $target is not a ready worktree"

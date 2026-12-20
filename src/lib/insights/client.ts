@@ -1,4 +1,5 @@
 import { invoke } from "../ipc/invoke";
+import type { LaunchPreflightParams, LaunchPreflightVerdict } from "./preflightTypes";
 import type { CollisionRisk, InsightsSnapshot, McpInfo } from "./types";
 
 export function getInsightsSnapshot(repoPath: string): Promise<InsightsSnapshot> {
@@ -7,6 +8,17 @@ export function getInsightsSnapshot(repoPath: string): Promise<InsightsSnapshot>
 
 export function getCollisionRisk(repoPath: string): Promise<CollisionRisk> {
   return invoke<CollisionRisk>("cmd_collision_risk", { repoPath });
+}
+
+export function getLaunchPreflight(params: LaunchPreflightParams): Promise<LaunchPreflightVerdict> {
+  return invoke<LaunchPreflightVerdict>("cmd_launch_preflight", {
+    repoPath: params.repoPath,
+    checkoutPath: params.checkoutPath ?? null,
+    targetBranch: params.targetBranch ?? null,
+    candidateFiles: params.candidateFiles ?? null,
+    candidateSymbols: params.candidateSymbols ?? null,
+    isolateWorktree: params.isolateWorktree ?? false,
+  });
 }
 
 export function getMcpInfo(): Promise<McpInfo> {

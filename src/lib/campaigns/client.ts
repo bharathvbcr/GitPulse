@@ -96,6 +96,34 @@ export interface BestOfNRaceView {
   candidates: BestOfNCandidateResult[];
 }
 
+export interface ComparisonRow {
+  rank: number;
+  candidate_id: string;
+  label: string;
+  provider: string;
+  model: string | null;
+  branch: string;
+  status: CandidateStatus;
+  ci_passed: boolean | null;
+  ci_summary: string;
+  files_changed: number;
+  insertions: number;
+  deletions: number;
+  duration_ms: number;
+  cost_usd: number;
+  score: number;
+  rationale: string;
+}
+
+export interface ComparisonMatrix {
+  race_id: string;
+  title: string;
+  prompt: string;
+  recommended_winner_id: string | null;
+  tie_break_rule: string;
+  rows: ComparisonRow[];
+}
+
 export function listCampaigns(repoPath: string): Promise<CampaignDagView[]> {
   return invoke<CampaignDagView[]>("cmd_campaign_list", { repoPath });
 }
@@ -153,6 +181,22 @@ export function promoteBestOfNWinner(
     repoPath,
     raceId,
     candidateId,
+  });
+}
+
+export function verifyBestOfNCandidate(
+  raceId: string,
+  candidateId: string,
+): Promise<ComparisonMatrix> {
+  return invoke<ComparisonMatrix>("cmd_best_of_n_verify", {
+    raceId,
+    candidateId,
+  });
+}
+
+export function compareBestOfNRace(raceId: string): Promise<ComparisonMatrix> {
+  return invoke<ComparisonMatrix>("cmd_best_of_n_compare", {
+    raceId,
   });
 }
 
