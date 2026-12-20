@@ -151,16 +151,37 @@ describe("Local PR triage IPC helper", () => {
     await expect(
       runPrTriage({
         repoPath: "/tmp/demo",
+        prNumber: 42,
         baseRef: "main",
         headRef: "feat/demo",
+        headOid: "0123456789abcdef",
         paths: ["src/app.ts"],
       }),
     ).resolves.toEqual(fakeReport);
     expect(invokeMock).toHaveBeenCalledWith("cmd_lappi_pr_triage", {
       repoPath: "/tmp/demo",
+      prNumber: 42,
       baseRef: "main",
       headRef: "feat/demo",
+      headOid: "0123456789abcdef",
       paths: ["src/app.ts"],
+    });
+  });
+
+  it("defaults optional prNumber and headOid to null when omitted", async () => {
+    invokeMock.mockResolvedValue({ deterministic_risk: "unknown" });
+    await runPrTriage({
+      repoPath: "/tmp/demo",
+      baseRef: "main",
+      headRef: "feat/unfetched",
+    });
+    expect(invokeMock).toHaveBeenCalledWith("cmd_lappi_pr_triage", {
+      repoPath: "/tmp/demo",
+      prNumber: null,
+      baseRef: "main",
+      headRef: "feat/unfetched",
+      headOid: null,
+      paths: null,
     });
   });
 

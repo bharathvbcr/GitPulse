@@ -27,8 +27,10 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
-use super::request::{APP, COMMIT_TYPE_TASK};
+use super::pr_triage::{PrTriageCollisionSummary, PrTriageDiffScope, PrTriageImpactSummary};
+use super::request::{APP, COMMIT_TYPE_TASK, PR_TRIAGE_TASK};
 use crate::ai::commit_brief::{self, CommitDraft};
+use crate::github::{PrMergeMethod, PrReviewVerdict};
 
 pub const RECORD: &str = "lappi.caller_record";
 pub const RECORD_VERSION: u64 = 1;
@@ -36,8 +38,10 @@ pub const RECORD_VERSION: u64 = 1;
 pub const ADMISSION_NOT_ADMITTED: &str = "not_admitted";
 /// The redactor every string passes, named in each line's `redaction.policy`.
 pub const REDACTION_POLICY: &str = "gitpulse.ledger.redact";
-/// The decision point, which for GitPulse is also the task it asks.
+/// Default decision point for commit-type classification (`gitpulse.commit_type`).
 pub const DECISION_POINT: &str = COMMIT_TYPE_TASK;
+/// Decision point for local pull request triage (`gitpulse.pr_triage`).
+pub const PR_TRIAGE_DECISION_POINT: &str = PR_TRIAGE_TASK;
 /// The store, relative to `$HOME`; mirrors `STORE_RELATIVE_TO_HOME` in
 /// Lappi-decision `crates/qd-runtime/src/caller_record.rs`. The `heldout`
 /// segment is load-bearing: it is what makes `qd-train` refuse the store.
@@ -251,7 +255,186 @@ pub fn decision_line(input: &DecisionInput<'_>) -> Result<Vec<u8>, BuildError> {
             latency_ms: input.outcome.asked().then_some(input.latency_ms).flatten(),
         },
     };
-    finish("decision", input.record_id, input.created_at, body)
+    finish(
+        DECISION_POINT,
+        "decision",
+        input.record_id,
+        input.created_at,
+        body,
+    )
+}
+
+#[derive(Serialize)]
+struct PrTriageDecisionBody<'a> {
+    facts: PrTriageFacts<'a>,
+    app_choice: PrTriageAppChoice<'a>,
+    lappi: LappiBlock<'a>,
+}
+
+#[derive(Serialize)]
+struct PrTriageFacts<'a> {
+    diff_source: &'a str,
+    file_count: u32,
+    additions: u32,
+    deletions: u32,
+    diff_truncated: bool,
+    collision_scan_ok: bool,
+    overlapping_pr_files: u32,
+    repo_overlapping_files: u32,
+    worktrees_involved: u32,
+    scanned_worktrees: u32,
+    impact_available: bool,
+    impact_checked_files: u32,
+    impact_skipped_files: u32,
+    impact_total_edges: u32,
+    impact_total_files: u32,
+}
+
+#[derive(Serialize)]
+struct PrTriageAppChoice<'a> {
+    deterministic_risk: &'a str,
+    advisory_label: Option<&'a str>,
+}
+
+#[derive(Serialize)]
+struct PrTriageOutcomeBody<'a> {
+    observed: PrTriageObserved<'a>,
+}
+
+#[derive(Serialize)]
+struct PrTriageObserved<'a> {
+    action: &'static str,
+    verdict: Option<&'static str>,
+    merge_method: Option<&'static str>,
+    delete_branch: Option<bool>,
+    override_preflight: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    detail: Option<&'a str>,
+}
+
+/// Structural inputs for one `gitpulse.pr_triage` caller decision record.
+///
+/// Only counts, booleans, and enum labels are serialized — never raw patch
+/// bodies, file contents, or review text.
+pub struct PrTriageDecisionInput<'a> {
+    pub record_id: &'a str,
+    pub created_at: &'a str,
+    pub deterministic_risk: &'a str,
+    pub advisory_label: Option<&'a str>,
+    pub diff: &'a PrTriageDiffScope,
+    pub collisions: &'a PrTriageCollisionSummary,
+    pub impact: &'a PrTriageImpactSummary,
+    pub outcome: &'a Outcome,
+    pub latency_ms: Option<u64>,
+}
+
+/// The `gitpulse.pr_triage` decision line, newline excluded.
+pub fn pr_triage_decision_line(input: &PrTriageDecisionInput<'_>) -> Result<Vec<u8>, BuildError> {
+    let answer = input.outcome.answer();
+    let body = PrTriageDecisionBody {
+        facts: PrTriageFacts {
+            diff_source: &input.diff.source,
+            file_count: input.diff.file_count,
+            additions: input.diff.additions,
+            deletions: input.diff.deletions,
+            diff_truncated: input.diff.truncated,
+            collision_scan_ok: input.collisions.scan_ok,
+            overlapping_pr_files: input.collisions.overlapping_pr_files,
+            repo_overlapping_files: input.collisions.repo_overlapping_files,
+            worktrees_involved: input.collisions.worktrees_involved,
+            scanned_worktrees: input.collisions.scanned_worktrees,
+            impact_available: input.impact.available,
+            impact_checked_files: input.impact.checked_files,
+            impact_skipped_files: input.impact.skipped_files,
+            impact_total_edges: input.impact.total_impacted_edges,
+            impact_total_files: input.impact.total_impacted_files,
+        },
+        app_choice: PrTriageAppChoice {
+            deterministic_risk: input.deterministic_risk,
+            advisory_label: input.advisory_label,
+        },
+        lappi: LappiBlock {
+            asked: input.outcome.asked(),
+            task: input.outcome.asked().then_some(PR_TRIAGE_TASK),
+            reading: input.outcome.reading(),
+            kind: input.outcome.kind(),
+            backend: answer.map(|(backend, _)| backend),
+            slots: answer.map(|(_, slots)| slots),
+            latency_ms: input.outcome.asked().then_some(input.latency_ms).flatten(),
+        },
+    };
+    finish(
+        PR_TRIAGE_DECISION_POINT,
+        "decision",
+        input.record_id,
+        input.created_at,
+        body,
+    )
+}
+
+/// Structural outcome of a triaged pull request after a review or merge action.
+pub enum PrTriageObservedAction {
+    Review {
+        pr_number: u64,
+        verdict: PrReviewVerdict,
+    },
+    Merge {
+        pr_number: u64,
+        method: PrMergeMethod,
+        delete_branch: bool,
+        override_preflight: bool,
+    },
+}
+
+/// The `gitpulse.pr_triage` outcome line for a pull request review or merge,
+/// newline excluded. Omits review body text and all raw patch content.
+pub fn pr_triage_outcome_line(
+    record_id: &str,
+    created_at: &str,
+    action: &PrTriageObservedAction,
+) -> Result<Vec<u8>, BuildError> {
+    let observed = match action {
+        PrTriageObservedAction::Review { pr_number, verdict } => PrTriageObserved {
+            action: "review",
+            verdict: Some(match verdict {
+                PrReviewVerdict::Approve => "approve",
+                PrReviewVerdict::RequestChanges => "request_changes",
+                PrReviewVerdict::Comment => "comment",
+            }),
+            merge_method: None,
+            delete_branch: None,
+            override_preflight: None,
+            pr_number: Some(*pr_number),
+            detail: None,
+        },
+        PrTriageObservedAction::Merge {
+            pr_number,
+            method,
+            delete_branch,
+            override_preflight,
+        } => PrTriageObserved {
+            action: "merge",
+            verdict: None,
+            merge_method: Some(match method {
+                PrMergeMethod::Merge => "merge",
+                PrMergeMethod::Squash => "squash",
+                PrMergeMethod::Rebase => "rebase",
+            }),
+            delete_branch: Some(*delete_branch),
+            override_preflight: Some(*override_preflight),
+            pr_number: Some(*pr_number),
+            detail: None,
+        },
+    };
+    finish(
+        PR_TRIAGE_DECISION_POINT,
+        "outcome",
+        record_id,
+        created_at,
+        PrTriageOutcomeBody { observed },
+    )
 }
 
 /// The outcome line for a commit whose final message is `message`.
@@ -287,7 +470,13 @@ pub fn outcome_line(
             conventional: false,
         },
     };
-    finish("outcome", record_id, created_at, OutcomeBody { observed })
+    finish(
+        DECISION_POINT,
+        "outcome",
+        record_id,
+        created_at,
+        OutcomeBody { observed },
+    )
 }
 
 /// A `BREAKING CHANGE:` / `BREAKING-CHANGE:` footer, per Conventional Commits.
@@ -299,6 +488,7 @@ fn has_breaking_footer(message: &str) -> bool {
 }
 
 fn finish<B: Serialize>(
+    decision_point: &'static str,
     kind: &'static str,
     record_id: &str,
     created_at: &str,
@@ -311,7 +501,7 @@ fn finish<B: Serialize>(
         record_id,
         app: APP,
         app_version: env!("CARGO_PKG_VERSION"),
-        decision_point: DECISION_POINT,
+        decision_point,
         created_at,
         admission: ADMISSION_NOT_ADMITTED,
         body,
