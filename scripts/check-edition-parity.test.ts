@@ -111,7 +111,7 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(row.detail).toContain("public-boundary-denylist.json");
   });
 
-  it("enforces Tier::as_str parity in Primary core remote/config.rs", () => {
+  it("enforces local-only Tier::Free in Primary and full Tier::as_str parity in Labs", () => {
     const repo = makeTempDir("primary-tier-");
     writeFile(
       repo,
@@ -142,9 +142,31 @@ describe("check-edition-parity (GitPulse Primary)", () => {
       `,
     );
 
-    const row = checkRelayCapabilityParity(repo);
-    expect(row.verdict).toBe("stale");
-    expect(row.detail).toContain("pro");
+    const primaryRow = checkRelayCapabilityParity(repo, "primary");
+    expect(primaryRow.verdict).toBe("match");
+
+    const labsRow = checkRelayCapabilityParity(repo, "labs");
+    expect(labsRow.verdict).toBe("stale");
+    expect(labsRow.detail).toContain("pro");
+
+    writeFile(
+      repo,
+      "src-tauri/src/remote/config.rs",
+      `
+      pub enum Tier { Free, Pro }
+      impl Tier {
+        pub fn as_str(self) -> &'static str {
+          match self {
+            Tier::Free => "free",
+            Tier::Pro => "pro",
+          }
+        }
+      }
+      `,
+    );
+    const leakedPrimary = checkRelayCapabilityParity(repo, "primary");
+    expect(leakedPrimary.verdict).toBe("stale");
+    expect(leakedPrimary.detail).toContain("pro");
   });
 
   it("fails closed under --mode labs --require-sibling when sibling checkout is missing", () => {
@@ -206,6 +228,46 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(rustLintStart).toBeGreaterThan(frontendStart);
     const frontendJob = ci.slice(frontendStart, rustLintStart);
     expect(frontendJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("wires check:edition-parity -- --mode primary into GitPulse release.yml tests job", () => {
+    const release = readFileSync(fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)), "utf8");
+    const testsStart = release.indexOf("\n  tests:\n");
+    expect(testsStart).toBeGreaterThan(-1);
+    const nextJob = release.indexOf("\n  build-", testsStart);
+    const testsJob = nextJob > testsStart ? release.slice(testsStart, nextJob) : release.slice(testsStart);
+    expect(testsJob).toContain("run: bun run check:edition-parity -- --mode primary");
+  });
+
+  it("rejects any file placed under labs/ using the repository denylist and omits nonexistent labs.rs", () => {
+    const denylistPath = fileURLToPath(new URL("../contracts/public-boundary-denylist.json", import.meta.url));
+    const doc = JSON.parse(readFileSync(denylistPath, "utf8"));
+    expect(doc.denied_paths).toContain("labs");
+    expect(doc.denied_paths).not.toContain("src-tauri/src/commands/labs.rs");
+
+    const repo = makeTempDir("primary-labs-prefix-");
+    writeFile(repo, "contracts/public-boundary-denylist.json", JSON.stringify(doc));
+    writeFile(repo, "labs/src/lib/secret.ts", "export const secret = true;\n");
+    const row = checkPublicBoundaryDenylist(repo);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("labs");
+  });
+
+  it("excludes labs/ from shared Svelte parity and flags Labs-only Svelte files left under src/", () => {
+    const labsRepo = makeTempDir("labs-svelte-");
+    const primaryRepo = makeTempDir("primary-svelte-");
+    writeFile(labsRepo, "contracts/svelte-parity-allowlist.json", JSON.stringify({ allowlist: {} }));
+    writeFile(labsRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(primaryRepo, "src/App.svelte", "<main>shared</main>\n");
+    writeFile(labsRepo, "labs/src/lib/components/LabsOnly.svelte", "<div>labs</div>\n");
+
+    expect(checkSharedSvelteParity(labsRepo, primaryRepo).verdict).toBe("match");
+
+    writeFile(labsRepo, "src/lib/components/LeakedLabs.svelte", "<div>leaked</div>\n");
+    const leaked = checkSharedSvelteParity(labsRepo, primaryRepo);
+    expect(leaked.verdict).toBe("stale");
+    expect(leaked.detail).toContain("Labs-only Svelte files outside labs/");
+    expect(leaked.detail).toContain("src/lib/components/LeakedLabs.svelte");
   });
 
   it("detects unversioned dc-store schema drift and version mismatches across editions", () => {

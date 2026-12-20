@@ -11,13 +11,10 @@ pub use waylode_core_lib::{
     SettingsSectionDescriptor, SettingsSurfaceDescriptor, SettingsSurfaceHook,
 };
 
-/// Maps Primary's `remote::config::Tier` onto `waylode_core_lib::EditionTier`.
+/// Maps Primary's local-only `remote::config::Tier` onto `waylode_core_lib::EditionTier`.
 pub const fn edition_tier_from_remote(tier: Tier) -> EditionTier {
     match tier {
         Tier::Free => EditionTier::Free,
-        Tier::Pro => EditionTier::Pro,
-        Tier::Team => EditionTier::Team,
-        Tier::Enterprise => EditionTier::Enterprise,
     }
 }
 
@@ -44,11 +41,5 @@ mod tests {
     #[test]
     fn maps_all_remote_tiers_to_core_edition_tiers() {
         assert_eq!(edition_tier_from_remote(Tier::Free), EditionTier::Free);
-        assert_eq!(edition_tier_from_remote(Tier::Pro), EditionTier::Pro);
-        assert_eq!(edition_tier_from_remote(Tier::Team), EditionTier::Team);
-        assert_eq!(
-            edition_tier_from_remote(Tier::Enterprise),
-            EditionTier::Enterprise
-        );
     }
 }

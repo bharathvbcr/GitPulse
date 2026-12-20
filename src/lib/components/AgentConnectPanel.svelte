@@ -24,6 +24,7 @@
     connectConfirmText,
     connectSummary,
     getAgentConnectPlan,
+    type ConnectOptions,
     type ConnectPlan,
     type ConnectResult,
   } from "../tools/agentConnect";
@@ -38,6 +39,11 @@
   let copyNote = $state<string | null>(null);
   let commandsNote = $state<{ id: string; text: string } | null>(null);
   let loaded = $state(false);
+  let includePlugins = $state(false);
+
+  function connectOptions(): ConnectOptions {
+    return { include_plugins: includePlugins };
+  }
 
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -48,7 +54,7 @@
     if (loading) return;
     loading = true;
     try {
-      plan = await getAgentConnectPlan();
+      plan = await getAgentConnectPlan(connectOptions());
       error = null;
     } catch (cause) {
       plan = null;
@@ -70,7 +76,7 @@
     if (!ok) return;
     applying = true;
     try {
-      const outcome = await applyAgentConnect();
+      const outcome = await applyAgentConnect(connectOptions());
       results = outcome.results;
       plan = outcome.plan;
       error = null;
@@ -83,8 +89,7 @@
 
   async function copyPrompt() {
     if (!plan) return;
-    const windows = typeof navigator !== "undefined" && /Win/i.test(navigator.platform);
-    copyNote = (await copyText(buildSetupPrompt(plan, windows)))
+    copyNote = (await copyText(buildSetupPrompt(plan)))
       ? "Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity."
       : "Couldn't copy. Try again.";
   }
@@ -119,6 +124,17 @@
     binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
     agent's own command or config. Previewed first; nothing is written until you confirm.
   </p>
+
+  <label class="flex items-center gap-2 text-micro text-textPrimary select-none cursor-pointer">
+    <input
+      type="checkbox"
+      data-testid="include-plugins-toggle"
+      bind:checked={includePlugins}
+      disabled={loading || applying}
+      onchange={() => void refresh()}
+    />
+    <span>Include offline plugin bundles (Claude Code, Cursor, Antigravity, Codex)</span>
+  </label>
 
   {#if error}
     <div class="gp-notice" data-tone="danger" role="alert">{error}</div>

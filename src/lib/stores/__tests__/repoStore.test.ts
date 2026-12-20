@@ -2770,6 +2770,30 @@ describe("repoStore diff selection", () => {
     expect(get(store.mutationActivity)).toEqual({});
   });
 
+  it("listRebaseCommits invokes cmd_list_rebase_commits for the active repository without mutating activity", async () => {
+    const calls: Array<{ repoPath: unknown; ontoCommit: unknown }> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_rebase_commits: async (_cmd, args) => {
+          calls.push({ repoPath: args?.repoPath, ontoCommit: args?.ontoCommit });
+          return [
+            { id: "1".repeat(40), summary: "first" },
+            { id: "2".repeat(40), summary: "second" },
+          ] as never;
+        },
+      }),
+    );
+    expect(await store.listRebaseCommits("main")).toEqual([]);
+    await store.openRepo("/r/rebase");
+    const commits = await store.listRebaseCommits("main");
+    expect(commits).toEqual([
+      { id: "1".repeat(40), summary: "first" },
+      { id: "2".repeat(40), summary: "second" },
+    ]);
+    expect(calls).toEqual([{ repoPath: "/r/rebase", ontoCommit: "main" }]);
+    expect(get(store.mutationActivity)).toEqual({});
+  });
+
   it("interactive rebase uses the same policy outcome and activity owner", async () => {
     const result = deferred<unknown>();
     const { store } = makeStore(makeInvoke({ cmd_rebase_interactive: async () => { await result.promise; throw new Error("Rebase blocked"); } }));

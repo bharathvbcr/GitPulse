@@ -21,6 +21,8 @@
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
+  import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
+  import ClaimGuardSettings from "./ClaimGuardSettings.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
@@ -1857,6 +1859,15 @@
                       active={isOpen && activeSection === "agents"}
                       repoPath={$repoStore.currentPath}
                     />
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards"])}>
+                  <h3 class="gp-label">Agent safety and checkpoints</h3>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="claim-guards" hidden={!shown("claim-guards")}>
+                    <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>

@@ -216,6 +216,8 @@ fn env<'a>(
         allow_missing_path: false,
         agents_filter: None,
         claude_profiles: Vec::new(),
+        include_plugins: false,
+        plugin_operation: None,
     }
 }
 

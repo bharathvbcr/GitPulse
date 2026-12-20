@@ -5,6 +5,19 @@
  * IPC helpers and pure formatters for `refs/gitpulse/turns/` checkpoint browsing.
  */
 import { invoke } from "../ipc/invoke";
+import type { SharedCheckoutGuardMode } from "../tools/externalTools";
+
+/** Mirrors `TurnCheckpointSettingsView` in src-tauri/src/commands/app.rs. */
+export interface TurnCheckpointSettings {
+  enabled: boolean;
+  supported: boolean;
+}
+
+/** Mirrors `ClaimGuardSettingsView` in src-tauri/src/commands/app.rs. */
+export interface ClaimGuardSettings {
+  shared_checkout_guard: SharedCheckoutGuardMode;
+  cross_worktree_claim_guard: SharedCheckoutGuardMode;
+}
 
 /** Mirrors `Omissions` in src-tauri/src/engine/turn_checkpoint.rs: what a checkpoint left out. */
 export interface Omissions {
@@ -96,6 +109,47 @@ export async function restoreTurnCheckpoint(
     checkpointRef,
     force: options.force ?? false,
   });
+}
+
+export async function getTurnCheckpointSettings(): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings");
+}
+
+export async function saveTurnCheckpointSettings(
+  enabled: boolean,
+): Promise<TurnCheckpointSettings> {
+  return invoke<TurnCheckpointSettings>("cmd_turn_checkpoint_settings_save", { enabled });
+}
+
+export async function getClaimGuardSettings(): Promise<ClaimGuardSettings> {
+  return invoke<ClaimGuardSettings>("cmd_claim_guard_settings");
+}
+
+export async function saveClaimGuardSettings(
+  settings: ClaimGuardSettings,
+): Promise<ClaimGuardSettings> {
+  return invoke<ClaimGuardSettings>("cmd_claim_guard_settings_save", { settings });
+}
+
+/**
+ * Returns true when `cmd_restore_turn_checkpoint` refused because the working
+ * tree has uncommitted changes and requires an explicit `force: true` retry.
+ */
+export function isDirtyWorkingTreeRestoreError(err: unknown): boolean {
+  const message =
+    typeof err === "string"
+      ? err
+      : err && typeof err === "object" && "message" in err && typeof (err as { message?: unknown }).message === "string"
+        ? (err as { message: string }).message
+        : err instanceof Error
+          ? err.message
+          : String(err ?? "");
+  const lower = message.toLowerCase();
+  return (
+    lower.includes("force=true") ||
+    lower.includes("uncommitted changes") ||
+    lower.includes("became dirty before restore")
+  );
 }
 
 export function totalOmittedFiles(omissions: Omissions): number {

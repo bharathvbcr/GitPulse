@@ -96,4 +96,10 @@ describe("CommandPalette", () => {
     expect(source).toContain("data-palette-notice");
     expect(source).toContain("data-palette-badge");
   });
+
+  it("accepts an initialQuery prop and forwards it when openSignal increments", () => {
+    expect(source).toContain('initialQuery = ""');
+    expect(source).toContain("consumePaletteOpenSignal(openSignal, servedSignal, initialQuery)");
+    expect(source).toContain("untrack(() => requestOpen(next.initialQuery))");
+  });
 });

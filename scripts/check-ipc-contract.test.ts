@@ -423,8 +423,13 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 474 with single-file historical restore: cmd_restore_file_from_commit.
     // 481 on main;
     // 483 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
+    // 501 with turn checkpoint and claim guard settings commands.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(483);
+    expect(found.size).toBe(501);
+    expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
+    expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
+    expect(found.has("cmd_claim_guard_settings")).toBe(true);
+    expect(found.has("cmd_claim_guard_settings_save")).toBe(true);
     expect(found.has("cmd_lappi_settings")).toBe(true);
     expect(found.has("cmd_lappi_settings_save")).toBe(true);
     expect(found.has("cmd_lappi_pr_triage")).toBe(true);

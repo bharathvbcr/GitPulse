@@ -1,9 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import type { VisualCommitRow } from "../canvas/GraphRenderer";
-
 export type PlannerAction = "Pick" | "Squash" | "Fixup" | "Drop" | "Reword";
+
+export interface RebaseRangeCommit {
+  id: string;
+  summary: string;
+}
 
 export interface RebaseStep {
   commit_id: string;
@@ -17,13 +20,11 @@ export interface PlannerItem {
 }
 
 /**
- * Seeds the interactive rebase plan from the loaded history: newest first in
- * the graph, oldest first in the plan, capped at the modal's window.
+ * Seeds the interactive rebase plan from the exact `onto..HEAD` range returned
+ * by the backend: already ordered oldest-first, with no artificial row cap.
  */
-export function seedRebasePlan(commits: VisualCommitRow[], window = 12): PlannerItem[] {
-  const newestFirst = commits.slice(0, window);
-  const oldestFirst = [...newestFirst].reverse();
-  return oldestFirst.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
+export function seedRebasePlan(commits: readonly RebaseRangeCommit[]): PlannerItem[] {
+  return commits.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
 }
 
 /**

@@ -18,10 +18,10 @@
 //!   3. Waylode never mutates Codex's trust store.
 
 use crate::procguard::{self, Registration};
-use crate::remote::pty_gate::sha256_hex;
 use crate::supervisor;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::collections::{HashMap, VecDeque};
 use std::io::BufRead;
 use std::path::PathBuf;
@@ -32,8 +32,12 @@ use std::time::Duration;
 use tokio::io::AsyncWriteExt;
 use tokio::process::ChildStdin;
 use tokio::sync::{mpsc, oneshot};
-use waylode_protocol::canonical::canonical_json_string;
+use waylode_protocol::canonical::{canonical_json_string, hex_encode};
 use waylode_protocol::wire::ApprovalDecisionKind;
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex_encode(&Sha256::digest(bytes))
+}
 
 /// Forbidden parameter keys that remote callers must NEVER supply or relax.
 const FORBIDDEN_REMOTE_POLICY_KEYS: &[&str] = &[

@@ -138,18 +138,16 @@ rayon = "1.12"
 # `tokio` dependency), so declaring it adds no package: `rt-multi-thread` is
 # the runtime builder, `sync` the semaphore that bounds background commands.
 tokio = { version = "=1.53.3", features = ["rt-multi-thread", "sync", "time", "net", "io-util", "process", "macros", "signal"] }
-# Relay TLS is rustls with the `ring` provider and the OS root store (spec 004 T-26):
-# `rustls-tls-native-roots` is the tokio-tungstenite 0.30 feature that reads the OS trust
-# store; `rustls` and `rustls-native-certs` are direct so `remote::tunnel::relay_tls_client_config`
+# Outbound TLS uses rustls with the `ring` provider and the OS root store (spec 004 T-26):
+# `rustls` and `rustls-native-certs` are direct so `crate::tls::client_config`
 # can pin the provider explicitly instead of relying on a process-default install.
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-native-roots"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-native-certs = "0.8"
 futures-util = "0.3"
 http = "1"
 url = "2"
-# rustls with no bundled provider: forge_http_request hands it the relay's ring-based config
-# (spec 004 T-26: no native-tls / OpenSSL in the graph).
+# rustls with no bundled provider: forge_http_request hands it the shared ring-based config
+# from `crate::tls::client_config` (spec 004 T-26: no native-tls / OpenSSL in the graph).
 reqwest = { version = "0.13.4", default-features = false, features = ["rustls-no-provider"] }
 ed25519-dalek = { version = "3", default-features = false, features = ["fast", "zeroize"] }
 zeroize = "1"

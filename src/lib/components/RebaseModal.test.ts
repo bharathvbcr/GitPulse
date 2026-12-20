@@ -45,6 +45,40 @@ describe("RebaseModal scroll edge", () => {
   it("fades the plan list's clipped edge and pads its scroll by the fade band", () => {
     expect(source).toContain('import { scrollEdgeFade } from "../ui/scrollEdgeFade";');
     expect(source).toMatch(/<div class="[^"]*overflow-y-auto[^"]*scroll-py-8[^"]*" data-dialog-body use:scrollEdgeFade>/);
-    expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>\s*\{#each items as commit\}/);
+    expect(source).toMatch(/overflow-y-auto scroll-py-8" data-dialog-body use:scrollEdgeFade>[\s\S]*?\{#each items as commit\}/);
+  });
+});
+
+describe("RebaseModal range loading and modal states", () => {
+  it("loads onto..HEAD from repoStore.listRebaseCommits and does not read graphStore", () => {
+    expect(source).toContain("repoStore.listRebaseCommits");
+    expect(source).not.toContain("graphStore");
+    expect(source).not.toContain("planSignature");
+  });
+
+  it("wires the Onto input to a branch datalist from $repoStore.branches with debounced reload and dirty-plan guard", () => {
+    expect(source).toContain('id="rebase-onto"');
+    expect(source).toContain('list="rebase-onto-branches"');
+    expect(source).toContain('<datalist id="rebase-onto-branches">');
+    expect(source).toContain("$repoStore.branches");
+    expect(source).toContain("oninput={handleOntoInput}");
+    expect(source).toContain("setTimeout(");
+    expect(source).toContain('data-testid="rebase-dirty-confirm"');
+    expect(source).toContain("reqId !== loadRequestId");
+  });
+
+  it("renders explicit loading, empty-range, range-error, and alert execution-error states", () => {
+    expect(source).toContain('data-testid="rebase-loading-state"');
+    expect(source).toContain('data-testid="rebase-range-error"');
+    expect(source).toContain('data-testid="rebase-empty-state"');
+    expect(source).toMatch(/\{#if errorMsg\}\s*<div role="alert" class="gp-notice" data-tone="danger">/);
+  });
+
+  it("renders an empty-state explanation when opened with zero commits loaded", () => {
+    const { body } = render(RebaseModal, { props: { isOpen: true } });
+    expect(body).toContain('id="rebase-onto"');
+    expect(body).toContain('id="rebase-onto-branches"');
+    expect(body).toContain('data-testid="rebase-empty-state"');
+    expect(body).toContain("No commits in");
   });
 });

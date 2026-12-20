@@ -297,6 +297,7 @@ export function supplementNames(version) {
   const checksums = `Waylode_${version}_SHA256SUMS.txt`;
   const spdx = `Waylode_${version}_sbom.spdx.json`;
   const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
+  const suiteLock = "suite-lock.json";
   return {
     checksums,
     checksumsBundle: `${checksums}.sigstore.json`,
@@ -304,6 +305,8 @@ export function supplementNames(version) {
     spdxBundle: `${spdx}.sigstore.json`,
     cargo,
     cargoBundle: `${cargo}.sigstore.json`,
+    suiteLock,
+    suiteLockBundle: `${suiteLock}.sigstore.json`,
   };
 }
 

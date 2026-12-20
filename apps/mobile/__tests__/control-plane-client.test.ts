@@ -579,14 +579,15 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
 
-  it("ControlPlaneContext defaults relayWsBaseUrl to the project-owned relay origin", async () => {
+  it("ControlPlaneContext does not hardcode a default hosted relay origin", async () => {
     const fs = await import("node:fs");
     const path = await import("node:path");
     const src = fs.readFileSync(
       path.resolve(__dirname, "../src/state/ControlPlaneContext.tsx"),
       "utf8",
     );
-    expect(src).toContain('DEFAULT_RELAY_WS_BASE_URL = "wss://waylode-relay.vbcr.dev/v1/tunnel/ws"');
     expect(src).not.toContain("relay.gitpulse.dev");
+    expect(src).not.toContain("waylode-relay.vbcr.dev");
+    expect(src).not.toContain("DEFAULT_RELAY_WS_BASE_URL");
   });
 });

@@ -142,6 +142,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:release
 
+      - name: Suite Lockfile Compatibility Gate
+        if: ${{ !cancelled() }}
+        run: bun run check:suite-lock
+
       - name: Brand Assets Parity Check
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
