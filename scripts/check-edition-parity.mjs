@@ -68,6 +68,10 @@ export const DC_STORE_WORKBENCH_REL = path.join(
   "workbench",
   "mod.rs",
 );
+export const INSTALLER_SCRIPTS_REL = Object.freeze([
+  path.join("distribution", "install.sh"),
+  path.join("distribution", "install.ps1"),
+]);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -1236,6 +1240,68 @@ export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
 }
 
 /**
+ * Verifies that headless suite installers (`distribution/install.sh` and
+ * `distribution/install.ps1`) are byte-for-byte identical between `repoRoot`
+ * and `siblingRoot`.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingInstallerParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling distribution/install.{sh,ps1}";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const differing = [];
+  for (const rel of INSTALLER_SCRIPTS_REL) {
+    const posixRel = rel.split(path.sep).join("/");
+    const ours = path.join(repoRoot, rel);
+    const theirs = path.join(siblingRoot, rel);
+    if (!existsSync(ours) || !existsSync(theirs)) {
+      missing.push(posixRel);
+      continue;
+    }
+    const ourBytes = readFileSync(ours);
+    const theirBytes = readFileSync(theirs);
+    if (!ourBytes.equals(theirBytes)) {
+      differing.push(
+        `${posixRel} (${sha256Hex(ourBytes).slice(0, 12)} vs ${sha256Hex(theirBytes).slice(0, 12)})`,
+      );
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `installer script missing in one checkout: ${missing.join(", ")}`,
+    };
+  }
+  if (differing.length > 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `differs from sibling: ${differing.join("; ")}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${INSTALLER_SCRIPTS_REL.length} installer scripts identical to sibling`,
+  };
+}
+
+/**
  * Resolves the sibling checkout (`GitPulse-labs` <-> `GitPulse`), or `null` if absent.
  * @param {string} repoRoot
  * @param {string | undefined} explicitSibling
@@ -1307,6 +1373,7 @@ export function collect(opts = {}) {
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
       rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -1320,6 +1387,7 @@ export function collect(opts = {}) {
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
     checkLabsDenylistCoverage(repoRoot, siblingRoot, { requireSibling }),
     checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };

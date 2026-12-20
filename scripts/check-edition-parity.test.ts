@@ -18,6 +18,7 @@ import {
   checkSharedSvelteParity,
   checkSiblingContractParity,
   checkSiblingDcStoreParity,
+  checkSiblingInstallerParity,
   collect,
   computeLabsOnlyPaths,
   parseArgs,
@@ -505,5 +506,23 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const verMismatch = checkSiblingDcStoreParity(oss, labs);
     expect(verMismatch.verdict).toBe("stale");
     expect(verMismatch.detail).toContain("version mismatch");
+  });
+
+  it("verifies sibling distribution/install.{sh,ps1} parity and fails closed on drift or missing sibling", () => {
+    const oss = makeTempDir("installer-oss-");
+    const labs = makeTempDir("installer-labs-");
+    writeFile(oss, "distribution/install.sh", "#!/bin/sh\necho ok\n");
+    writeFile(oss, "distribution/install.ps1", "Write-Host ok\r\n");
+    writeFile(labs, "distribution/install.sh", "#!/bin/sh\necho ok\n");
+    writeFile(labs, "distribution/install.ps1", "Write-Host ok\r\n");
+
+    expect(checkSiblingInstallerParity(labs, oss, { requireSibling: true }).verdict).toBe("match");
+    expect(checkSiblingInstallerParity(labs, null).verdict).toBe("absent");
+    expect(checkSiblingInstallerParity(labs, null, { requireSibling: true }).verdict).toBe("unverifiable");
+
+    writeFile(labs, "distribution/install.sh", "#!/bin/sh\necho drifted\n");
+    const drift = checkSiblingInstallerParity(labs, oss, { requireSibling: true });
+    expect(drift.verdict).toBe("stale");
+    expect(drift.detail).toContain("distribution/install.sh");
   });
 });
