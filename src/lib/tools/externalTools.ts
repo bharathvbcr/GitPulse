@@ -127,6 +127,11 @@ export interface VerifyReport {
   expected_code_graph_schema?: number;
   manvi_protocol?: number;
   manvi_posture?: string;
+  contract_package_version?: string;
+  expected_contract_package_version?: string;
+  contract_manifest_digest?: string;
+  expected_contract_manifest_digest?: string;
+  contract_compatibility_warning?: string;
 }
 
 /** Rate-limited progress event from `tool-install-progress`. */

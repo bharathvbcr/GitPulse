@@ -192,6 +192,17 @@ pub fn derive_generation_architecture(
         sub_files.entry(sub_id).or_default().push(ext);
     }
 
+    // Materialize intermediate ancestor directories so every non-root `parent_id`
+    // references an existing subsystem row in `generation_subsystems`.
+    let leaf_ids: Vec<String> = sub_files.keys().cloned().collect();
+    for leaf_id in leaf_ids {
+        let mut cursor = parent_subsystem_of(&leaf_id);
+        while let Some(parent_id) = cursor {
+            sub_files.entry(parent_id.clone()).or_default();
+            cursor = parent_subsystem_of(&parent_id);
+        }
+    }
+
     // Best community cohesion per subsystem from analysis.communities (without
     // relying on analysis_json at query time).
     let mut sub_cohesion: BTreeMap<String, (f32, usize)> = BTreeMap::new();
@@ -327,6 +338,206 @@ pub fn derive_generation_architecture(
         subsystems,
         files,
         edges,
+    }
+}
+
+/// Incrementally update a cached [`StoredArchitecture`] for `affected_files ∪ deleted_files`
+/// when community cohesion has not shifted across the workspace.
+///
+/// Falls back to [`derive_generation_architecture`] whenever `communities_changed`
+/// is `true`, a file was added or deleted across many subsystems, or cross-subsystem
+/// edges changed in a way that requires full recomputation. When incremental,
+/// produces results identical to [`derive_generation_architecture`].
+#[allow(clippy::too_many_arguments)]
+pub fn derive_generation_architecture_incremental(
+    generation_id: u32,
+    prev_arch: &StoredArchitecture,
+    prev_extractions: &[Extraction],
+    new_extractions: &[Extraction],
+    prev_resolution: &ResolutionResult,
+    new_resolution: &ResolutionResult,
+    analysis: &AnalysisSummary,
+    affected_files: &BTreeSet<String>,
+    deleted_files: &BTreeSet<String>,
+    communities_changed: bool,
+) -> StoredArchitecture {
+    if communities_changed
+        || !deleted_files.is_empty()
+        || prev_extractions.len() != new_extractions.len()
+        || affected_files.len() > (new_extractions.len() / 4).max(32)
+    {
+        return derive_generation_architecture(
+            generation_id,
+            new_extractions,
+            new_resolution,
+            analysis,
+        );
+    }
+
+    if affected_files.is_empty() {
+        let mut out = prev_arch.clone();
+        out.generation_id = generation_id;
+        return out;
+    }
+
+    let affected_subs: BTreeSet<String> = affected_files
+        .iter()
+        .map(|p| subsystem_id_for_path(p))
+        .collect();
+
+    // Check if any cross-subsystem edge incident to affected_files changed.
+    let mut prev_cross_edges: Vec<(&str, &str)> = prev_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            affected_files.contains(&e.source_file) || affected_files.contains(&e.target_file)
+        })
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
+        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .collect();
+    prev_cross_edges.sort_unstable();
+    let mut new_cross_edges: Vec<(&str, &str)> = new_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            affected_files.contains(&e.source_file) || affected_files.contains(&e.target_file)
+        })
+        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
+        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .collect();
+    new_cross_edges.sort_unstable();
+
+    if prev_cross_edges != new_cross_edges {
+        // Cross-subsystem handoff edges changed; derive cleanly so sample_edges
+        // and edge_count match full derivation byte-for-byte.
+        return derive_generation_architecture(
+            generation_id,
+            new_extractions,
+            new_resolution,
+            analysis,
+        );
+    }
+
+    // Group only extractions belonging to affected subsystems.
+    let mut sub_files: BTreeMap<String, Vec<&Extraction>> = BTreeMap::new();
+    for ext in new_extractions {
+        let sub_id = subsystem_id_for_path(&ext.file_path);
+        if affected_subs.contains(&sub_id) {
+            sub_files.entry(sub_id).or_default().push(ext);
+        }
+    }
+
+    // Preserve previous cohesion_score per affected subsystem (since communities_changed == false).
+    let prev_cohesion: BTreeMap<&str, f32> = prev_arch
+        .subsystems
+        .iter()
+        .map(|s| (s.subsystem_id.as_str(), s.cohesion_score))
+        .collect();
+
+    let mut updated_subsystems: BTreeMap<String, StoredSubsystem> = prev_arch
+        .subsystems
+        .iter()
+        .cloned()
+        .map(|s| (s.subsystem_id.clone(), s))
+        .collect();
+    let mut updated_files_by_path: BTreeMap<String, StoredFileSubsystem> = BTreeMap::new();
+
+    for (sub_id, exts) in &sub_files {
+        let mut paths: Vec<&str> = exts.iter().map(|e| e.file_path.as_str()).collect();
+        paths.sort_unstable();
+        let (layer_name, _rank) = infer_layer(sub_id, &paths);
+        let parent_id = parent_subsystem_of(sub_id);
+        let depth = subsystem_depth(sub_id);
+        let mut entry_points: Vec<String> = exts
+            .iter()
+            .filter(|e| is_entry_point_extraction(e))
+            .map(|e| e.file_path.clone())
+            .collect();
+        entry_points.sort();
+        entry_points.dedup();
+        let symbol_count: u32 = exts
+            .iter()
+            .map(|e| e.symbols.len() as u32)
+            .fold(0u32, u32::saturating_add);
+        let file_count = exts.len() as u32;
+        let cohesion_score = prev_cohesion.get(sub_id.as_str()).copied().unwrap_or(0.0);
+        let summary =
+            build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
+
+        for ext in exts {
+            updated_files_by_path.insert(
+                ext.file_path.clone(),
+                StoredFileSubsystem {
+                    file_path: ext.file_path.clone(),
+                    subsystem_id: sub_id.clone(),
+                    layer_name: layer_name.to_string(),
+                    is_entry_point: is_entry_point_extraction(ext),
+                },
+            );
+        }
+
+        updated_subsystems.insert(
+            sub_id.clone(),
+            StoredSubsystem {
+                subsystem_id: sub_id.clone(),
+                name: sub_id.clone(),
+                layer_name: layer_name.to_string(),
+                parent_id,
+                depth,
+                summary,
+                cohesion_score,
+                file_count,
+                symbol_count,
+                entry_points,
+            },
+        );
+    }
+
+    let subsystems: Vec<StoredSubsystem> = updated_subsystems.into_values().collect();
+
+    let mut layer_acc: BTreeMap<String, (i32, u32, u32)> = BTreeMap::new();
+    for sub in &subsystems {
+        let rank = layer_rank(&sub.layer_name);
+        let entry = layer_acc
+            .entry(sub.layer_name.clone())
+            .or_insert((rank, 0, 0));
+        entry.1 = entry.1.saturating_add(1);
+        entry.2 = entry.2.saturating_add(sub.file_count);
+    }
+    let mut layers: Vec<StoredLayer> = layer_acc
+        .into_iter()
+        .map(
+            |(layer_name, (rank, subsystem_count, file_count))| StoredLayer {
+                layer_name,
+                rank,
+                subsystem_count,
+                file_count,
+            },
+        )
+        .collect();
+    layers.sort_by(|a, b| {
+        a.rank
+            .cmp(&b.rank)
+            .then_with(|| a.layer_name.cmp(&b.layer_name))
+    });
+
+    let mut files = prev_arch.files.clone();
+    for file in &mut files {
+        if let Some(replacement) = updated_files_by_path.remove(&file.file_path) {
+            *file = replacement;
+        }
+    }
+    if !updated_files_by_path.is_empty() {
+        files.extend(updated_files_by_path.into_values());
+        files.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+    }
+
+    StoredArchitecture {
+        generation_id,
+        layers,
+        subsystems,
+        files,
+        edges: prev_arch.edges.clone(),
     }
 }
 
@@ -760,5 +971,91 @@ mod tests {
         assert_eq!(arch_after.generation_id, gen2);
         assert_eq!(arch_after.files.len(), 1);
         assert_eq!(arch_after.files[0].file_path, "api/handler.ts");
+    }
+
+    #[test]
+    fn derive_generation_architecture_materializes_intermediate_ancestors_with_zero_dangling_parents(
+    ) {
+        let extractions = vec![
+            extract_file(
+                "rust/devmap-store/src/db/write.rs",
+                "pub fn save_row() -> i32 { 1 }\n",
+            ),
+            extract_file(
+                "rust/devmap-query/src/engine/run.rs",
+                "pub fn run_query() -> i32 { 2 }\n",
+            ),
+            extract_file("README.md", "# root doc\n"),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).expect("resolve");
+        let analysis = analyze(&extractions, &resolution);
+
+        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
+        let sub_ids: std::collections::BTreeSet<&str> = arch
+            .subsystems
+            .iter()
+            .map(|s| s.subsystem_id.as_str())
+            .collect();
+
+        // Every non-root parent_id must reference an existing materialized subsystem.
+        for sub in &arch.subsystems {
+            if let Some(ref parent) = sub.parent_id {
+                assert!(
+                    sub_ids.contains(parent.as_str()),
+                    "dangling parent_id `{parent}` for subsystem `{}` (known: {sub_ids:?})",
+                    sub.subsystem_id
+                );
+            }
+        }
+
+        // Intermediate ancestors must exist with 0 direct files (no double-counting).
+        for expected in [
+            ".",
+            "rust",
+            "rust/devmap-store",
+            "rust/devmap-store/src",
+            "rust/devmap-store/src/db",
+            "rust/devmap-query",
+            "rust/devmap-query/src",
+            "rust/devmap-query/src/engine",
+        ] {
+            assert!(
+                sub_ids.contains(expected),
+                "expected materialized subsystem `{expected}`, got {sub_ids:?}"
+            );
+        }
+
+        let total_direct_files: u32 = arch.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(
+            total_direct_files,
+            extractions.len() as u32,
+            "materialized ancestors must not double-count direct files"
+        );
+
+        // Persisting to SQLite must also preserve zero dangling parent_ids.
+        let store = Store::open_in_memory().expect("open in-memory store");
+        store
+            .save_generation(&extractions, &resolution, &analysis)
+            .expect("save generation");
+        let persisted = store
+            .latest_architecture()
+            .expect("read arch")
+            .expect("some arch");
+        let persisted_ids: std::collections::BTreeSet<&str> = persisted
+            .subsystems
+            .iter()
+            .map(|s| s.subsystem_id.as_str())
+            .collect();
+        for sub in &persisted.subsystems {
+            if let Some(ref parent) = sub.parent_id {
+                assert!(
+                    persisted_ids.contains(parent.as_str()),
+                    "persisted dangling parent_id `{parent}` for `{}`",
+                    sub.subsystem_id
+                );
+            }
+        }
     }
 }

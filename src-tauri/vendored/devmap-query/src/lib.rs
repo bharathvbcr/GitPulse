@@ -186,7 +186,9 @@ pub use semantic_conflict::{
     EXP_SEMANTIC_CONFLICT_ENV, MAX_SEMANTIC_FILES_PER_TARGET, MAX_SEMANTIC_FILE_BYTES,
     MAX_TWO_HOP_EXPANSIONS_PER_PAIR,
 };
-pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
+pub use snapshots::{
+    semantic_snapshot_for_file, semantic_snapshots, semantic_snapshots_from_store, SemanticSnapshot,
+};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
     gc_unused_bases, gc_unused_bases_waiting, legacy_base_store_anchor_root,

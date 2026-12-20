@@ -6,7 +6,11 @@ import OperationBanner from "./OperationBanner.svelte";
 import SessionAlertSettings from "./SessionAlertSettings.svelte";
 import ToastContainer from "./ToastContainer.svelte";
 import { buildFileRail } from "../diff/fileRail";
-import { buildResolvedProposalTree, loadConflictProposal } from "../diff/conflictSession";
+import {
+  buildResolvedProposalTree,
+  landResolvedProposal,
+  loadConflictProposal,
+} from "../diff/conflictSession";
 import { notificationRoutingStore } from "../notifications/routing";
 import { toastStore } from "../stores/toastStore";
 import type { OperationState } from "../repos/operation";
@@ -164,21 +168,26 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
   });
 
-  it("wires ConflictEditor pure-ODB proposal inspection & resolved tree builder using $currentRepoPath", async () => {
+  it("wires ConflictEditor pure-ODB proposal inspection, tree builder, and Verify & Land using $currentRepoPath", async () => {
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
+    expect(source).toContain("landResolvedProposal");
     expect(source).toContain("nonStandardRefInventory");
     expect(source).toContain('data-testid="odb-proposal-panel"');
+    expect(source).toContain('data-testid="proposal-target-branch"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');
+    expect(source).toContain('data-testid="proposal-verify-land-btn"');
+    expect(source).toContain('data-testid="proposal-landed-outcome"');
+    expect(source).toContain('data-testid="proposal-error"');
 
     // Guard against passing serialized `reviewedRepository` instead of raw `$currentRepoPath`.
     const proposalSection = source.slice(
       source.indexOf("async function refreshProposalRefs"),
-      source.indexOf("async function buildProposalTree") + 700,
+      source.indexOf("async function verifyAndLandProposal") + 900,
     );
     expect(proposalSection).not.toContain("const repo = reviewedRepository;");
-    expect(proposalSection.match(/const repo = \$currentRepoPath;/g)?.length).toBe(3);
+    expect(proposalSection.match(/const repo = \$currentRepoPath;/g)?.length).toBe(4);
 
     const invokeMock = vi.fn();
     vi.stubGlobal("window", {
@@ -187,7 +196,12 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
       },
     });
     try {
-      invokeMock.mockResolvedValueOnce({ repo_path: "/real/repo", proposal_ref: "refs/gitpulse/proposals/p1", files: [] });
+      invokeMock.mockResolvedValueOnce({
+        repo_path: "/real/repo",
+        proposal_ref: "refs/gitpulse/proposals/p1",
+        target_branch: "main",
+        files: [],
+      });
       await loadConflictProposal("/real/repo", "refs/gitpulse/proposals/p1");
       expect(invokeMock).toHaveBeenCalledWith(
         "cmd_load_conflict_proposal",
@@ -214,6 +228,51 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
             expected_proposal_commit_oid: "deadbeef",
             target_tip_oid: "cafebabe",
             resolutions: [{ file_path: "a.ts", revision: null, choice: "AcceptProposal" }],
+          },
+        },
+        undefined,
+      );
+
+      invokeMock.mockResolvedValueOnce({
+        proposal_ref: "refs/gitpulse/proposals/p1",
+        target_branch: "main",
+        source_commit_oid: "deadbeef",
+        tree_oid: "abc123",
+        verified_tree_oid: "abc123",
+        landed_oid: "fedcba98",
+        green_ref_advanced: true,
+        green_ref_note: null,
+        checkout_advanced: false,
+        checkout_note: null,
+        proposal_dropped: true,
+        proposes: true,
+      });
+      const landed = await landResolvedProposal("/real/repo", {
+        proposal_ref: "refs/gitpulse/proposals/p1",
+        target_branch: "main",
+        expected_proposal_commit_oid: "deadbeef",
+        expected_target_tip_oid: "cafebabe",
+        tree_oid: "abc123",
+        resolutions: [{ file_path: "a.ts", revision: null, choice: "AcceptProposal" }],
+        resolver: "test-model",
+        requested_by: "tester",
+        commit_message: null,
+      });
+      expect(landed.landed_oid).toBe("fedcba98");
+      expect(invokeMock).toHaveBeenCalledWith(
+        "cmd_land_resolved_proposal",
+        {
+          repoPath: "/real/repo",
+          request: {
+            proposal_ref: "refs/gitpulse/proposals/p1",
+            target_branch: "main",
+            expected_proposal_commit_oid: "deadbeef",
+            expected_target_tip_oid: "cafebabe",
+            tree_oid: "abc123",
+            resolutions: [{ file_path: "a.ts", revision: null, choice: "AcceptProposal" }],
+            resolver: "test-model",
+            requested_by: "tester",
+            commit_message: null,
           },
         },
         undefined,

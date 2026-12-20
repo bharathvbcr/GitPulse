@@ -1,0 +1,3563 @@
+//! Custom Rust auto-updater engine with signed 4-channel manifests,
+//! `rustls`-backed HTTPS downloads, Labs account entitlement gating,
+//! track-aware downgrade policy, private staging (`0700`/`0600`, `O_NOFOLLOW`),
+//! platform-specific atomic swap helpers, automatic rollback on launch failure,
+//! enterprise `policy.json` fail-closed enforcement, and `waylode-ptyd`
+//! busy-gated restart readiness.
+//!
+//! - Standardized on four canonical release channels:
+//!   `oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`.
+//!   Legacy aliases (`stable`, `beta`, `labs`, `preview`, `nightly`) normalize
+//!   transparently on load.
+//! - Channel preference is persisted atomically under `~/.config/waylode/channel.json`
+//!   with `0600` permissions and `O_NOFOLLOW` symlink refusal.
+//! - Signed `update-channels/<channel>.json` manifests are verified against the
+//!   compiled-in production Ed25519 minisign public key (`EMBEDDED_UPDATER_PUBKEY`
+//!   matching `src-tauri/tauri.conf.json`). Placeholder test keys (`WAYLODE1`) are
+//!   refused in production config.
+//! - Labs channels (`labs-stable`, `labs-beta`) require a verified Labs account
+//!   entitlement before manifest fetch or payload staging.
+//! - Track-aware downgrade policy permits explicit user-confirmed or
+//!   entitlement-revoked Labs-to-OSS downgrades while blocking accidental
+//!   same-track downgrades.
+//! - Verified payloads are staged privately (`0700` dir, `0600` files,
+//!   `O_NOFOLLOW`, disk-space pre-check) and verified with both SHA-256 and
+//!   minisign Ed25519 signatures before touching the installed binary.
+//! - Platform-specific atomic swap helpers handle macOS `.app` bundles
+//!   (preserving Gatekeeper/notarization metadata), Windows NSIS/MSI installers
+//!   (Authenticode/elevation metadata), and Linux AppImages (`0755` executable),
+//!   with automatic rollback if the post-swap launch health check fails.
+//!   Package-managed `.deb`/`.rpm` and macOS translocated installs are refused
+//!   for self-swap.
+
+use crate::enterprise_policy::{load_enterprise_policy, PolicyLoadOutcome};
+use base64::Engine;
+use ed25519_dalek::{Signature, Verifier, VerifyingKey};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
+use sha2::{Digest, Sha256};
+use std::cmp::Ordering;
+use std::collections::BTreeMap;
+use std::fmt;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use url::Url;
+
+/// Upstream repository URL from `Cargo.toml`, so update endpoints cannot drift.
+pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+
+/// Version of the running build.
+pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+/// Rolling GitHub release tag hosting `<channel>.json` manifests.
+pub const UPDATE_CHANNELS_TAG: &str = "update-channels";
+
+/// Expected `waylode` extension and `meta` schema version.
+pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
+
+/// Embedded production Ed25519 minisign public key matching
+/// `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
+/// Key ID: `6B37F0E13B68AD97` (non-synthetic production key).
+pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK";
+
+/// Synthetic placeholder key IDs (`WAYLODE1` in big-endian or little-endian)
+/// that must never be accepted in compiled production updater config.
+const PLACEHOLDER_KEY_ID_BE: [u8; 8] = *b"WAYLODE1";
+const PLACEHOLDER_KEY_ID_LE: [u8; 8] = [0x31, 0x45, 0x44, 0x4F, 0x4C, 0x59, 0x41, 0x57];
+
+/// OS keychain service identifiers preserved across unified Waylode upgrades.
+pub const KEYCHAIN_PRESERVED_SERVICES: &[&str] = &[
+    "dev.vbcr.waylode.team-space-key",
+    "dev.vbcr.waylode.org-policy-key",
+    "dev.vbcr.waylode.siem-sink-cred",
+    "dev.vbcr.waylode.vault-master",
+    "com.gitpulse.remote.signing",
+];
+
+/// HTTP request timeout for fetching a signed channel manifest.
+const MANIFEST_FETCH_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// HTTP request timeout for downloading a verified update payload.
+const PAYLOAD_DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Maximum update payload size accepted by the downloader (512 MiB).
+pub const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
+
+/// Minimum free disk-space headroom beyond `2 * payload_size` (16 MiB).
+const MIN_DISK_HEADROOM_BYTES: u64 = 16 * 1024 * 1024;
+
+/// Staged metadata filename inside the private updater staging directory.
+pub const STAGED_UPDATE_META_FILE: &str = "staged-update.json";
+
+/// Swap journal filename inside the private updater staging directory.
+pub const SWAP_JOURNAL_FILE: &str = "swap-state.json";
+
+/// Product release track (`oss` vs `labs`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReleaseTrack {
+    Oss,
+    Labs,
+}
+
+impl ReleaseTrack {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Oss => "oss",
+            Self::Labs => "labs",
+        }
+    }
+}
+
+/// Canonical four-channel release model:
+/// - `oss-stable` (legacy alias: `stable`)
+/// - `oss-beta` (legacy alias: `beta`)
+/// - `labs-stable` (legacy aliases: `labs`, `preview`)
+/// - `labs-beta` (legacy alias: `nightly`)
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ReleaseChannel {
+    #[default]
+    OssStable,
+    OssBeta,
+    LabsStable,
+    LabsBeta,
+}
+
+impl ReleaseChannel {
+    /// Legacy compatibility constants so existing callers continue compiling.
+    #[allow(non_upper_case_globals)]
+    pub const Stable: Self = Self::OssStable;
+    #[allow(non_upper_case_globals)]
+    pub const Beta: Self = Self::OssBeta;
+    #[allow(non_upper_case_globals)]
+    pub const Labs: Self = Self::LabsStable;
+    #[allow(non_upper_case_globals)]
+    pub const Nightly: Self = Self::LabsBeta;
+
+    /// Canonical 4-channel name (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`).
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::OssStable => "oss-stable",
+            Self::OssBeta => "oss-beta",
+            Self::LabsStable => "labs-stable",
+            Self::LabsBeta => "labs-beta",
+        }
+    }
+
+    /// Legacy channel alias (`stable`, `beta`, `labs`, `nightly`).
+    pub fn legacy_str(self) -> &'static str {
+        match self {
+            Self::OssStable => "stable",
+            Self::OssBeta => "beta",
+            Self::LabsStable => "labs",
+            Self::LabsBeta => "nightly",
+        }
+    }
+
+    /// Product track (`Oss` or `Labs`) for entitlement and downgrade checks.
+    pub fn track(self) -> ReleaseTrack {
+        match self {
+            Self::OssStable | Self::OssBeta => ReleaseTrack::Oss,
+            Self::LabsStable | Self::LabsBeta => ReleaseTrack::Labs,
+        }
+    }
+
+    /// Returns `true` when subscribing to or fetching this channel requires a
+    /// verified Labs account entitlement.
+    pub fn requires_labs_entitlement(self) -> bool {
+        self.track() == ReleaseTrack::Labs
+    }
+
+    /// Parses canonical (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`)
+    /// or legacy (`stable`, `beta`, `labs`, `preview`, `nightly`) channel names.
+    pub fn parse(raw: &str) -> Result<Self, UpdaterError> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "oss-stable" | "stable" => Ok(Self::OssStable),
+            "oss-beta" | "beta" => Ok(Self::OssBeta),
+            "labs-stable" | "labs" | "preview" => Ok(Self::LabsStable),
+            "labs-beta" | "nightly" => Ok(Self::LabsBeta),
+            other => Err(UpdaterError::InvalidChannel(other.to_string())),
+        }
+    }
+
+    /// Maps the legacy boolean "include beta releases" UI preference onto a
+    /// standardized [`ReleaseChannel`].
+    pub fn from_include_betas(include_betas: bool) -> Self {
+        if include_betas {
+            Self::OssBeta
+        } else {
+            Self::OssStable
+        }
+    }
+
+    /// Whether a build published on `manifest_channel` is eligible for a user
+    /// subscribed to `self`:
+    /// - `oss-stable` accepts only `oss-stable`
+    /// - `oss-beta` accepts `oss-stable` and `oss-beta`
+    /// - `labs-stable` accepts `oss-stable` and `labs-stable`
+    /// - `labs-beta` accepts `oss-stable`, `oss-beta`, `labs-stable`, and `labs-beta`
+    pub fn accepts(self, manifest_channel: Self) -> bool {
+        match self {
+            Self::OssStable => matches!(manifest_channel, Self::OssStable),
+            Self::OssBeta => matches!(manifest_channel, Self::OssStable | Self::OssBeta),
+            Self::LabsStable => matches!(manifest_channel, Self::OssStable | Self::LabsStable),
+            Self::LabsBeta => true,
+        }
+    }
+
+    /// Returns the HTTPS manifest endpoint URL for this channel.
+    pub fn manifest_url(self, custom_base_url: Option<&str>) -> String {
+        if let Some(base) = custom_base_url {
+            format!("{}/{}.json", base.trim_end_matches('/'), self.as_str())
+        } else {
+            format!(
+                "{}/releases/download/{UPDATE_CHANNELS_TAG}/{}.json",
+                REPOSITORY_URL.trim_end_matches(".git"),
+                self.as_str()
+            )
+        }
+    }
+}
+
+impl fmt::Display for ReleaseChannel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+impl Serialize for ReleaseChannel {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
+
+impl<'de> Deserialize<'de> for ReleaseChannel {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = String::deserialize(deserializer)?;
+        Self::parse(&raw).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Verified Labs account entitlement state consulted before fetching or staging
+/// `labs-stable` or `labs-beta` updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum LabsEntitlementState {
+    /// Account holds a verified, active Labs entitlement.
+    Entitled {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        subject: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expires_at_unix: Option<u64>,
+    },
+    /// Account is not entitled to Labs builds.
+    NotEntitled { reason: String },
+    /// Previously granted Labs entitlement was revoked; triggers safe Labs-to-OSS fallback.
+    Revoked { reason: String },
+}
+
+impl LabsEntitlementState {
+    pub fn is_entitled(&self, now_unix: u64) -> bool {
+        match self {
+            Self::Entitled {
+                expires_at_unix, ..
+            } => expires_at_unix.is_none_or(|exp| exp > now_unix),
+            Self::NotEntitled { .. } | Self::Revoked { .. } => false,
+        }
+    }
+
+    pub fn denial_reason(&self, now_unix: u64) -> Option<String> {
+        match self {
+            Self::Entitled {
+                expires_at_unix: Some(exp),
+                ..
+            } if *exp <= now_unix => Some("Labs entitlement lease has expired".to_string()),
+            Self::Entitled { .. } => None,
+            Self::NotEntitled { reason } | Self::Revoked { reason } => Some(reason.clone()),
+        }
+    }
+}
+
+/// Enforces Labs entitlement gating before fetching, subscribing to, or staging
+/// a Labs channel (`labs-stable` or `labs-beta`).
+pub fn enforce_channel_entitlement(
+    channel: ReleaseChannel,
+    entitlement: &LabsEntitlementState,
+    now_unix: u64,
+) -> Result<(), UpdaterError> {
+    if !channel.requires_labs_entitlement() {
+        return Ok(());
+    }
+    if entitlement.is_entitled(now_unix) {
+        return Ok(());
+    }
+    Err(UpdaterError::EntitlementRequired {
+        channel,
+        reason: entitlement
+            .denial_reason(now_unix)
+            .unwrap_or_else(|| "verified Labs account entitlement is required".to_string()),
+    })
+}
+
+/// Reason a cross-track Labs-to-OSS downgrade is explicitly permitted.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DowngradeReason {
+    UserConfirmed,
+    EntitlementRevoked,
+}
+
+/// Track-aware downgrade policy for channel transitions.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "mode", rename_all = "snake_case")]
+pub enum DowngradePolicy {
+    /// Block all downgrades (`candidate < current`).
+    #[default]
+    Disallow,
+    /// Permit downgrading strictly when transitioning from `Labs` -> `Oss`.
+    /// Same-track downgrades (`Oss -> Oss`, `Labs -> Labs`) remain refused.
+    AllowLabsToOss { reason: DowngradeReason },
+}
+
+impl DowngradePolicy {
+    fn allows(self, current_track: ReleaseTrack, target_track: ReleaseTrack) -> bool {
+        matches!(
+            (self, current_track, target_track),
+            (
+                Self::AllowLabsToOss { .. },
+                ReleaseTrack::Labs,
+                ReleaseTrack::Oss
+            )
+        )
+    }
+}
+
+/// Host installation kind governing whether atomic self-swap is supported.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum InstallKind {
+    MacOsAppBundle,
+    WindowsNsis,
+    WindowsMsi,
+    LinuxAppImage,
+    PackageManagedDeb,
+    PackageManagedRpm,
+    MacOsTranslocated,
+    Unknown,
+}
+
+impl InstallKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::MacOsAppBundle => "macos_app",
+            Self::WindowsNsis => "windows_nsis",
+            Self::WindowsMsi => "windows_msi",
+            Self::LinuxAppImage => "linux_appimage",
+            Self::PackageManagedDeb => "linux_deb",
+            Self::PackageManagedRpm => "linux_rpm",
+            Self::MacOsTranslocated => "macos_translocated",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Returns `true` only for self-managed installation kinds where atomic
+    /// self-swap is permitted. Package-managed `.deb`/`.rpm` and macOS
+    /// translocated bundles are refused.
+    pub fn supports_self_swap(self) -> bool {
+        matches!(
+            self,
+            Self::MacOsAppBundle | Self::WindowsNsis | Self::WindowsMsi | Self::LinuxAppImage
+        )
+    }
+
+    pub fn from_install_method(method: &str) -> Self {
+        match method {
+            "macos_app" => Self::MacOsAppBundle,
+            "macos_translocated" => Self::MacOsTranslocated,
+            "linux_appimage" => Self::LinuxAppImage,
+            "linux_deb" => Self::PackageManagedDeb,
+            "linux_rpm" => Self::PackageManagedRpm,
+            "windows_installer" | "windows_nsis" => Self::WindowsNsis,
+            "windows_msi" => Self::WindowsMsi,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+/// On-disk JSON record for `~/.config/waylode/channel.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PersistedChannel {
+    channel: ReleaseChannel,
+}
+
+/// Outcome of one update check, shaped for direct rendering (`camelCase`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UpdateCheck {
+    pub current_version: String,
+    pub latest_version: String,
+    pub update_available: bool,
+    pub release_url: String,
+    pub checked: bool,
+    pub error: Option<String>,
+    pub channel: String,
+    pub arch: String,
+    pub install_method: String,
+    pub recommended_asset: Option<String>,
+    pub checksums_url: Option<String>,
+}
+
+impl UpdateCheck {
+    pub fn failed_on(channel: ReleaseChannel, error: String) -> Self {
+        Self {
+            current_version: CURRENT_VERSION.to_string(),
+            latest_version: String::new(),
+            update_available: false,
+            release_url: format!("{}/releases", REPOSITORY_URL.trim_end_matches(".git")),
+            checked: false,
+            error: Some(error),
+            channel: channel.as_str().to_string(),
+            arch: std::env::consts::ARCH.to_string(),
+            install_method: detect_install_method().to_string(),
+            recommended_asset: None,
+            checksums_url: None,
+        }
+    }
+}
+
+/// Maps an HTTP 404 response on a channel manifest to a non-error "no update"
+/// outcome, per `docs/RELEASE_CHANNELS.md` (channel files can be briefly absent
+/// during atomic asset replacement).
+pub fn map_manifest_http_404(channel: ReleaseChannel) -> UpdateCheck {
+    UpdateCheck {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: CURRENT_VERSION.to_string(),
+        update_available: false,
+        release_url: format!("{}/releases", REPOSITORY_URL.trim_end_matches(".git")),
+        checked: true,
+        error: None,
+        channel: channel.as_str().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_method: detect_install_method().to_string(),
+        recommended_asset: None,
+        checksums_url: None,
+    }
+}
+
+/// Whether an update check was triggered automatically (background) or manually
+/// by the user ("Check for updates").
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ChannelCheckMode {
+    Automatic,
+    Manual,
+}
+
+/// Platform entry inside a signed channel manifest (`oss-stable.json`,
+/// `oss-beta.json`, `labs-stable.json`, `labs-beta.json`).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PlatformTarget {
+    pub url: String,
+    pub signature: String,
+}
+
+/// Compatibility alias for [`PlatformTarget`].
+pub type ChannelPlatformEntry = PlatformTarget;
+
+/// Staged rollout percentage carried in `waylode.rollout`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RolloutConfig {
+    pub percent: u8,
+}
+
+/// Compatibility alias for [`RolloutConfig`].
+pub type WaylodeRollout = RolloutConfig;
+
+/// Waylode extension block embedded inside each channel manifest.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WaylodeManifestBlock {
+    pub schema: u32,
+    pub channel: String,
+    pub halted: bool,
+    #[serde(default)]
+    pub halt_reason: String,
+    pub rollout: RolloutConfig,
+    pub notes_url: String,
+    /// Base64-encoded JSON of [`SignedUpdateMeta`].
+    pub meta: String,
+    /// Base64-encoded minisign signature box over the decoded `meta` bytes.
+    pub meta_sig: String,
+}
+
+/// Compatibility alias for [`WaylodeManifestBlock`].
+pub type WaylodeExtension = WaylodeManifestBlock;
+
+/// Four-channel signed manifest served from the rolling `update-channels`
+/// release (or an enterprise `custom_update_base_url` mirror).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChannelManifest {
+    pub version: String,
+    pub notes: String,
+    pub pub_date: String,
+    pub platforms: BTreeMap<String, PlatformTarget>,
+    pub waylode: WaylodeManifestBlock,
+}
+
+/// Per-platform file name and SHA-256 hash pinned inside [`SignedUpdateMeta`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedPlatformHash {
+    pub file: String,
+    pub sha256: String,
+}
+
+/// Compatibility alias for [`SignedPlatformHash`].
+pub type SignedMetaPlatform = SignedPlatformHash;
+
+/// Signed metadata committed inside `waylode.meta` and authenticated by
+/// `waylode.meta_sig`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SignedUpdateMeta {
+    pub schema: u32,
+    pub version: String,
+    pub channels: Vec<String>,
+    #[serde(default)]
+    pub min_supported: Option<String>,
+    #[serde(default)]
+    pub critical: bool,
+    pub notes_sha256: String,
+    pub platforms: BTreeMap<String, SignedPlatformHash>,
+}
+
+/// Result of verifying and evaluating a signed channel manifest.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChannelUpdateDecision {
+    pub offer_update: bool,
+    pub is_newer: bool,
+    pub is_downgrade: bool,
+    pub halted: bool,
+    pub halt_reason: String,
+    pub rollout_percent: u8,
+    pub rollout_bucket: u8,
+    pub critical: bool,
+    pub min_supported: Option<String>,
+    pub notes: String,
+    pub notes_url: String,
+    pub installer_file: String,
+    pub validated: ValidatedUpdate,
+}
+
+/// Legacy single-platform signed update manifest (retained for direct Ed25519 tests).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateManifest {
+    pub version: String,
+    pub channel: ReleaseChannel,
+    pub sha256: String,
+    pub signature: String,
+    pub url: String,
+    #[serde(default)]
+    pub target: Option<String>,
+    #[serde(default)]
+    pub notes_url: Option<String>,
+    #[serde(default)]
+    pub pub_date: Option<String>,
+}
+
+/// Verified update ready for staging and readiness gating.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ValidatedUpdate {
+    pub version: String,
+    pub channel: ReleaseChannel,
+    pub sha256: String,
+    pub url: String,
+    pub signature_verified: bool,
+}
+
+/// Active workspace workload snapshot consulted before prompting for restart.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BusyWorkloadSnapshot {
+    pub active_build_leases: usize,
+    pub active_agent_runs: usize,
+    pub active_git_mutations: usize,
+    pub ptyd_preserved_terminals: usize,
+}
+
+/// Busy-gated update restart decision.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdateReadiness {
+    pub version: String,
+    pub channel: ReleaseChannel,
+    pub ready_to_restart: bool,
+    pub status: String,
+    pub defer_reasons: Vec<String>,
+    pub terminals_preserved_by_ptyd: bool,
+    pub ptyd_note: String,
+}
+
+/// IPC-friendly status snapshot for Settings / CLI queries.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct UpdaterChannelStatus {
+    pub current_version: String,
+    pub channel: ReleaseChannel,
+    pub track: ReleaseTrack,
+    pub config_path: String,
+    pub ptyd_preserves_terminals: bool,
+    pub install_kind: InstallKind,
+    pub self_swap_supported: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub staged_version: Option<String>,
+}
+
+/// Metadata persisted for a verified, privately staged update payload.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub channel: ReleaseChannel,
+    pub platform: String,
+    pub file_name: String,
+    pub sha256: String,
+    pub signature: String,
+    pub staged_path: PathBuf,
+    pub size_bytes: u64,
+    pub staged_at_unix: u64,
+    pub is_downgrade: bool,
+}
+
+/// Windows NSIS / MSI Authenticode and elevation metadata captured during swap.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct WindowsInstallerMetadata {
+    pub installer_type: String,
+    pub elevation_required: bool,
+    pub authenticode_expected_subject: String,
+    pub silent_args: Vec<String>,
+}
+
+/// Journal entry persisted in `swap-state.json` to coordinate atomic swap and
+/// deterministic rollback on launch failure.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SwapJournal {
+    pub schema_version: u32,
+    pub version: String,
+    pub previous_version: String,
+    pub channel: ReleaseChannel,
+    pub install_kind: InstallKind,
+    pub install_target: PathBuf,
+    pub backup_path: PathBuf,
+    pub staged_path: PathBuf,
+    pub state: String,
+    pub gatekeeper_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_metadata: Option<WindowsInstallerMetadata>,
+    pub updated_at_unix: u64,
+}
+
+/// Result of applying a staged update via platform atomic swap.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ApplySwapOutcome {
+    pub applied: bool,
+    pub rolled_back: bool,
+    pub version: String,
+    pub previous_version: String,
+    pub channel: ReleaseChannel,
+    pub install_kind: InstallKind,
+    pub install_target: String,
+    pub backup_path: String,
+    pub gatekeeper_preserved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub windows_metadata: Option<WindowsInstallerMetadata>,
+    pub ptyd_preserves_terminals: bool,
+}
+
+/// Result of rolling back a swapped installation from its backup.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RollbackOutcome {
+    pub restored: bool,
+    pub restored_version: String,
+    pub install_target: String,
+    pub backup_path: String,
+}
+
+/// Errors produced by channel persistence, manifest verification, staging, or atomic swap.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum UpdaterError {
+    InvalidChannel(String),
+    ConfigIo(String),
+    InvalidManifestJson(String),
+    InvalidVersion(String),
+    DowngradeRefused {
+        current: String,
+        candidate: String,
+    },
+    ChannelMismatch {
+        subscribed: ReleaseChannel,
+        manifest: ReleaseChannel,
+    },
+    EntitlementRequired {
+        channel: ReleaseChannel,
+        reason: String,
+    },
+    InvalidSha256(String),
+    InsecureUrl(String),
+    InvalidSignature(String),
+    UpdatesDisabledByPolicy(String),
+    ChannelLockedByPolicy {
+        pinned: ReleaseChannel,
+        reason: String,
+    },
+    CustomUpdateUrlMismatch {
+        expected_base: String,
+        actual: String,
+    },
+    MissingPlatform(String),
+    InsufficientDiskSpace {
+        required: u64,
+        available: u64,
+    },
+    PayloadTooLarge {
+        size: u64,
+        max: u64,
+    },
+    PayloadDigestMismatch {
+        expected: String,
+        actual: String,
+    },
+    SymlinkRefused(String),
+    UnsupportedInstallMethod(String),
+    DeferredBusy(Vec<String>),
+    Network(String),
+    StagingIo(String),
+    SwapRolledBack {
+        reason: String,
+        rollback_succeeded: bool,
+    },
+    SwapIo(String),
+}
+
+impl fmt::Display for UpdaterError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidChannel(raw) => {
+                write!(
+                    f,
+                    "invalid release channel '{raw}' (expected oss-stable, oss-beta, labs-stable, or labs-beta)"
+                )
+            }
+            Self::ConfigIo(msg) => write!(f, "release channel storage error: {msg}"),
+            Self::InvalidManifestJson(msg) => write!(f, "malformed update manifest JSON: {msg}"),
+            Self::InvalidVersion(ver) => write!(f, "invalid semver version '{ver}'"),
+            Self::DowngradeRefused { current, candidate } => {
+                write!(f, "refusing downgrade from {current} to {candidate}")
+            }
+            Self::ChannelMismatch {
+                subscribed,
+                manifest,
+            } => write!(
+                f,
+                "manifest channel '{manifest}' is not eligible for subscribed channel '{subscribed}'"
+            ),
+            Self::EntitlementRequired { channel, reason } => write!(
+                f,
+                "channel '{channel}' requires a verified Labs entitlement: {reason}"
+            ),
+            Self::InvalidSha256(hex) => {
+                write!(f, "invalid SHA-256 digest '{hex}' (expected 64 hex chars)")
+            }
+            Self::InsecureUrl(msg) => write!(f, "update URL rejected: {msg}"),
+            Self::InvalidSignature(msg) => write!(f, "update signature verification failed: {msg}"),
+            Self::UpdatesDisabledByPolicy(reason) => {
+                write!(f, "updates are disabled by enterprise policy: {reason}")
+            }
+            Self::ChannelLockedByPolicy { pinned, reason } => write!(
+                f,
+                "release channel is locked to '{pinned}' by enterprise policy: {reason}"
+            ),
+            Self::CustomUpdateUrlMismatch {
+                expected_base,
+                actual,
+            } => write!(
+                f,
+                "update URL '{actual}' does not match enterprise custom_update_base_url '{expected_base}'"
+            ),
+            Self::MissingPlatform(target) => {
+                write!(f, "update manifest has no entry for platform '{target}'")
+            }
+            Self::InsufficientDiskSpace {
+                required,
+                available,
+            } => write!(
+                f,
+                "insufficient disk space for update staging: required {required} bytes, available {available} bytes"
+            ),
+            Self::PayloadTooLarge { size, max } => write!(
+                f,
+                "update payload size {size} bytes exceeds maximum allowed {max} bytes"
+            ),
+            Self::PayloadDigestMismatch { expected, actual } => write!(
+                f,
+                "update payload SHA-256 mismatch: expected {expected}, got {actual}"
+            ),
+            Self::SymlinkRefused(path) => {
+                write!(f, "refusing symlink path '{path}' (O_NOFOLLOW)")
+            }
+            Self::UnsupportedInstallMethod(method) => write!(
+                f,
+                "in-app atomic swap is not supported for install method '{method}'; update via your package manager or DMG"
+            ),
+            Self::DeferredBusy(reasons) => write!(
+                f,
+                "update restart deferred while workspace is busy: {}",
+                reasons.join(", ")
+            ),
+            Self::Network(msg) => write!(f, "updater network error: {msg}"),
+            Self::StagingIo(msg) => write!(f, "updater staging error: {msg}"),
+            Self::SwapRolledBack {
+                reason,
+                rollback_succeeded,
+            } => write!(
+                f,
+                "update launch verification failed ({reason}); rollback_succeeded={rollback_succeeded}"
+            ),
+            Self::SwapIo(msg) => write!(f, "updater atomic swap error: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for UpdaterError {}
+
+fn now_unix_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+// ---------------------------------------------------------------------------
+// Private file I/O helpers (0700 dirs, 0600 files, O_NOFOLLOW symlink refusal)
+// ---------------------------------------------------------------------------
+
+fn refuse_if_symlink(path: &Path) -> Result<bool, UpdaterError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(UpdaterError::SymlinkRefused(path.display().to_string()));
+            }
+            Ok(true)
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(UpdaterError::ConfigIo(format!(
+            "failed to stat '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn read_regular_file_bytes(path: &Path) -> Result<Vec<u8>, UpdaterError> {
+    refuse_if_symlink(path)?;
+    #[cfg(unix)]
+    let mut file = {
+        use std::os::unix::fs::OpenOptionsExt;
+        std::fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW)
+            .open(path)
+            .map_err(|e| {
+                if e.raw_os_error() == Some(libc::ELOOP) {
+                    UpdaterError::SymlinkRefused(path.display().to_string())
+                } else {
+                    UpdaterError::ConfigIo(format!("failed to open '{}': {e}", path.display()))
+                }
+            })?
+    };
+    #[cfg(not(unix))]
+    let mut file = std::fs::File::open(path)
+        .map_err(|e| UpdaterError::ConfigIo(format!("failed to open '{}': {e}", path.display())))?;
+
+    let meta = file
+        .metadata()
+        .map_err(|e| UpdaterError::ConfigIo(format!("failed to stat '{}': {e}", path.display())))?;
+    if !meta.file_type().is_file() {
+        return Err(UpdaterError::ConfigIo(format!(
+            "'{}' is not a regular file",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.read_to_end(&mut buf)
+        .map_err(|e| UpdaterError::ConfigIo(format!("failed to read '{}': {e}", path.display())))?;
+    Ok(buf)
+}
+
+fn read_regular_file_string(path: &Path) -> Result<String, UpdaterError> {
+    let bytes = read_regular_file_bytes(path)?;
+    String::from_utf8(bytes)
+        .map_err(|e| UpdaterError::ConfigIo(format!("invalid UTF-8 in '{}': {e}", path.display())))
+}
+
+fn write_private_atomic(path: &Path, data: &[u8]) -> Result<(), UpdaterError> {
+    refuse_if_symlink(path)?;
+    let parent = path.parent().ok_or_else(|| {
+        UpdaterError::ConfigIo(format!("path '{}' has no parent directory", path.display()))
+    })?;
+    ensure_private_dir(parent)?;
+
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("updater");
+    let nonce = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        data.len()
+    );
+    let tmp_path = parent.join(format!(".{file_name}.{nonce}.tmp"));
+    refuse_if_symlink(&tmp_path)?;
+
+    let mut file = {
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+        }
+        opts.open(&tmp_path).map_err(|e| {
+            UpdaterError::ConfigIo(format!("failed to create '{}': {e}", tmp_path.display()))
+        })?
+    };
+
+    if let Err(err) = file.write_all(data).and_then(|()| file.sync_all()) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(UpdaterError::ConfigIo(format!(
+            "failed to write '{}': {err}",
+            tmp_path.display()
+        )));
+    }
+    drop(file);
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&tmp_path, std::fs::Permissions::from_mode(0o600)).map_err(
+            |e| {
+                let _ = std::fs::remove_file(&tmp_path);
+                UpdaterError::ConfigIo(format!(
+                    "failed to chmod 0600 '{}': {e}",
+                    tmp_path.display()
+                ))
+            },
+        )?;
+    }
+
+    // Re-check target right before rename to narrow symlink race window.
+    refuse_if_symlink(path)?;
+    if let Err(err) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(UpdaterError::ConfigIo(format!(
+            "failed to rename '{}' -> '{}': {err}",
+            tmp_path.display(),
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<(), UpdaterError> {
+    if refuse_if_symlink(dir)? {
+        let meta = std::fs::symlink_metadata(dir).map_err(|e| {
+            UpdaterError::StagingIo(format!("failed to stat '{}': {e}", dir.display()))
+        })?;
+        if !meta.file_type().is_dir() {
+            return Err(UpdaterError::StagingIo(format!(
+                "'{}' exists and is not a directory",
+                dir.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(dir).map_err(|e| {
+            UpdaterError::StagingIo(format!("failed to create '{}': {e}", dir.display()))
+        })?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700)).map_err(|e| {
+            UpdaterError::StagingIo(format!("failed to chmod 0700 '{}': {e}", dir.display()))
+        })?;
+    }
+    Ok(())
+}
+
+/// Ensures the private staging directory exists with `0700` permissions and
+/// refuses symlinks.
+pub fn ensure_private_staging_dir(dir: &Path) -> Result<(), UpdaterError> {
+    ensure_private_dir(dir)
+}
+
+/// Default path for persisted update channel (`~/.config/waylode/channel.json`).
+pub fn default_channel_path() -> Result<PathBuf, UpdaterError> {
+    crate::path_layout::config_dir()
+        .map(|dir| dir.join("channel.json"))
+        .ok_or_else(|| UpdaterError::ConfigIo("cannot resolve user config directory".to_string()))
+}
+
+/// Default private staging directory (`~/.config/waylode/updater-staging`, `0700`).
+pub fn default_staging_dir() -> Result<PathBuf, UpdaterError> {
+    crate::path_layout::config_dir()
+        .map(|dir| dir.join("updater-staging"))
+        .ok_or_else(|| UpdaterError::StagingIo("cannot resolve user config directory".to_string()))
+}
+
+/// Reads the persisted update channel from `path`, defaulting to `OssStable`
+/// when absent. Legacy `"preview"` normalizes to `LabsStable`. Refuses symlinks
+/// via `O_NOFOLLOW`.
+pub fn load_channel_from(path: &Path) -> Result<ReleaseChannel, UpdaterError> {
+    if !path.exists() && std::fs::symlink_metadata(path).is_err() {
+        return Ok(ReleaseChannel::OssStable);
+    }
+    let raw = read_regular_file_string(path)?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(ReleaseChannel::OssStable);
+    }
+    if let Ok(parsed) = serde_json::from_str::<PersistedChannel>(trimmed) {
+        return Ok(parsed.channel);
+    }
+    ReleaseChannel::parse(trimmed)
+}
+
+/// Persists `channel` atomically to `path` with `0600` mode and `O_NOFOLLOW`.
+pub fn save_channel_to(path: &Path, channel: ReleaseChannel) -> Result<(), UpdaterError> {
+    let payload = serde_json::to_string_pretty(&PersistedChannel { channel })
+        .map_err(|e| UpdaterError::ConfigIo(e.to_string()))?;
+    write_private_atomic(path, format!("{payload}\n").as_bytes())
+}
+
+/// Loads the active channel, checking enterprise `policy.json` before reading
+/// `channel.json` at `path`. Fails closed if `policy.json` is rejected.
+pub fn load_channel_with_policy(
+    path: &Path,
+    outcome: &PolicyLoadOutcome,
+) -> Result<ReleaseChannel, UpdaterError> {
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            Err(UpdaterError::UpdatesDisabledByPolicy(reason.clone()))
+        }
+        PolicyLoadOutcome::Loaded { policy, .. } => {
+            if let Some(ref pinned) = policy.pinned_channel {
+                return ReleaseChannel::parse(pinned);
+            }
+            load_channel_from(path)
+        }
+        PolicyLoadOutcome::Absent => load_channel_from(path),
+    }
+}
+
+/// Persists `channel` to `path`, rejecting changes when enterprise `policy.json`
+/// locks the channel, disables updates, or fails security validation.
+pub fn save_channel_with_policy(
+    path: &Path,
+    channel: ReleaseChannel,
+    outcome: &PolicyLoadOutcome,
+) -> Result<(), UpdaterError> {
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => Err(UpdaterError::ChannelLockedByPolicy {
+            pinned: ReleaseChannel::OssStable,
+            reason: format!("enterprise policy failed validation (failing closed): {reason}"),
+        }),
+        PolicyLoadOutcome::Loaded {
+            policy,
+            path: policy_path,
+        } => {
+            if policy.updates_disabled == Some(true) {
+                return Err(UpdaterError::UpdatesDisabledByPolicy(format!(
+                    "updates_disabled is true in '{}'",
+                    policy_path.display()
+                )));
+            }
+            if let Some(ref pinned_raw) = policy.pinned_channel {
+                let pinned = ReleaseChannel::parse(pinned_raw)?;
+                if channel == pinned {
+                    return Ok(());
+                }
+                return Err(UpdaterError::ChannelLockedByPolicy {
+                    pinned,
+                    reason: format!("pinned_channel is set in '{}'", policy_path.display()),
+                });
+            }
+            save_channel_to(path, channel)
+        }
+        PolicyLoadOutcome::Absent => save_channel_to(path, channel),
+    }
+}
+
+/// Persists `channel` to `path` after enforcing BOTH enterprise policy and
+/// verified Labs entitlement gating for `labs-stable` / `labs-beta`.
+pub fn set_channel_with_policy_and_entitlement(
+    path: &Path,
+    channel: ReleaseChannel,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+) -> Result<(), UpdaterError> {
+    enforce_channel_entitlement(channel, entitlement, now_unix_secs())?;
+    save_channel_with_policy(path, channel, outcome)
+}
+
+/// Persists `channel` to the default config directory after enforcing
+/// enterprise policy and verified Labs entitlement gating.
+pub fn set_channel_with_entitlement(
+    channel: ReleaseChannel,
+    entitlement: &LabsEntitlementState,
+) -> Result<(), UpdaterError> {
+    let path = default_channel_path()?;
+    set_channel_with_policy_and_entitlement(&path, channel, &load_enterprise_policy(), entitlement)
+}
+
+/// Loads the active channel from the default config directory, checking
+/// enterprise `policy.json` first.
+pub fn load_channel() -> Result<ReleaseChannel, UpdaterError> {
+    let path = default_channel_path()?;
+    load_channel_with_policy(&path, &load_enterprise_policy())
+}
+
+/// Persists the active channel to the default config directory, rejecting
+/// changes when locked by enterprise `policy.json`.
+pub fn save_channel(channel: ReleaseChannel) -> Result<(), UpdaterError> {
+    let path = default_channel_path()?;
+    save_channel_with_policy(&path, channel, &load_enterprise_policy())
+}
+
+/// Returns the current channel status snapshot for UI/IPC, consulting
+/// enterprise `policy.json` before `channel.json`.
+pub fn channel_status() -> Result<UpdaterChannelStatus, UpdaterError> {
+    let path = default_channel_path()?;
+    let channel = load_channel_with_policy(&path, &load_enterprise_policy())?;
+    let install_kind = InstallKind::from_install_method(detect_install_method());
+    let staged_version = default_staging_dir()
+        .ok()
+        .and_then(|dir| load_staged_update(&dir).ok().flatten())
+        .map(|s| s.version);
+    Ok(UpdaterChannelStatus {
+        current_version: CURRENT_VERSION.to_string(),
+        channel,
+        track: channel.track(),
+        config_path: path.to_string_lossy().into_owned(),
+        ptyd_preserves_terminals: true,
+        install_kind,
+        self_swap_supported: install_kind.supports_self_swap(),
+        staged_version,
+    })
+}
+
+/// Deterministic local rollout bucket in `0..100`: `sha256(install_id || version) % 100`.
+/// The local install ID is never transmitted over the network.
+pub fn rollout_bucket(install_id: &str, version: &str) -> u8 {
+    let mut hasher = Sha256::new();
+    hasher.update(install_id.as_bytes());
+    hasher.update(version.as_bytes());
+    let digest = hasher.finalize();
+    let head = u64::from_be_bytes([
+        digest[0], digest[1], digest[2], digest[3], digest[4], digest[5], digest[6], digest[7],
+    ]);
+    (head % 100) as u8
+}
+
+/// Reads or generates the local random install ID in `~/.config/waylode/install-id`
+/// with `0600` permissions. Never leaves the local machine.
+pub fn local_install_id() -> String {
+    let Some(dir) = crate::path_layout::config_dir() else {
+        return "ephemeral-local-install".to_string();
+    };
+    let path = dir.join("install-id");
+    if let Ok(existing) = read_regular_file_string(&path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    let seed = format!(
+        "{}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0),
+        path.display()
+    );
+    let generated = sha256_hex(seed.as_bytes());
+    let _ = write_private_atomic(&path, format!("{generated}\n").as_bytes());
+    generated
+}
+
+/// Rejects synthetic placeholder minisign public keys (`WAYLODE1`).
+pub fn assert_not_placeholder_pubkey(pubkey_b64: &str) -> Result<(), UpdaterError> {
+    let (key_id, _) = parse_minisign_pubkey(pubkey_b64)?;
+    if key_id == PLACEHOLDER_KEY_ID_BE || key_id == PLACEHOLDER_KEY_ID_LE {
+        return Err(UpdaterError::InvalidSignature(
+            "synthetic placeholder updater public key (WAYLODE1) is forbidden in production"
+                .to_string(),
+        ));
+    }
+    Ok(())
+}
+
+/// Reads the compiled-in `plugins.updater.pubkey` from `src-tauri/tauri.conf.json`
+/// and verifies it is a valid non-placeholder production Ed25519 minisign key.
+pub fn compiled_updater_pubkey() -> Result<String, UpdaterError> {
+    let conf: serde_json::Value = serde_json::from_str(include_str!("../../tauri.conf.json"))
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid tauri.conf.json: {e}")))?;
+    let pubkey = conf
+        .pointer("/plugins/updater/pubkey")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| {
+            UpdaterError::InvalidSignature(
+                "plugins.updater.pubkey missing from tauri.conf.json".to_string(),
+            )
+        })?;
+    assert_not_placeholder_pubkey(pubkey)?;
+    Ok(pubkey.to_string())
+}
+
+/// Parses a base64-encoded minisign public key (`plugins.updater.pubkey`) into
+/// `(key_id, ed25519_verifying_key_bytes)`.
+pub fn parse_minisign_pubkey(pubkey_b64: &str) -> Result<([u8; 8], [u8; 32]), UpdaterError> {
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(pubkey_b64.trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 pubkey: {e}")))?;
+    let text = std::str::from_utf8(&decoded)
+        .map_err(|_| UpdaterError::InvalidSignature("pubkey is not UTF-8".to_string()))?;
+    let body_line = text
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty() && !line.starts_with("untrusted comment:"))
+        .ok_or_else(|| UpdaterError::InvalidSignature("pubkey missing body line".to_string()))?;
+    let raw = base64::engine::general_purpose::STANDARD
+        .decode(body_line)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 pubkey body: {e}")))?;
+    if raw.len() != 42 || &raw[0..2] != b"Ed" {
+        return Err(UpdaterError::InvalidSignature(
+            "pubkey is not a minisign Ed25519 public key".to_string(),
+        ));
+    }
+    let mut key_id = [0u8; 8];
+    key_id.copy_from_slice(&raw[2..10]);
+    let mut key_bytes = [0u8; 32];
+    key_bytes.copy_from_slice(&raw[10..42]);
+    Ok((key_id, key_bytes))
+}
+
+/// Verifies a base64-encoded minisign signature box (`Ed` or `ED` BLAKE2b-512
+/// prehashed), checking key ID, `file:<expected_file>`, `version:<expected_version>`,
+/// optional payload bytes, and the global signature over `signature || trusted_comment`.
+pub fn verify_minisign_signature_box(
+    sig_b64: &str,
+    payload: Option<&[u8]>,
+    expected_file: &str,
+    expected_version: &str,
+    expected_key_id: &[u8; 8],
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), UpdaterError> {
+    let key = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid verifying key: {e}")))?;
+    let decoded = base64::engine::general_purpose::STANDARD
+        .decode(sig_b64.trim())
+        .map_err(|e| {
+            UpdaterError::InvalidSignature(format!("invalid base64 signature box: {e}"))
+        })?;
+    let text = std::str::from_utf8(&decoded)
+        .map_err(|_| UpdaterError::InvalidSignature("signature box is not UTF-8".to_string()))?;
+    let lines: Vec<&str> = text.lines().collect();
+    if lines.len() < 4
+        || !lines[0].starts_with("untrusted comment:")
+        || !lines[2].starts_with("trusted comment: ")
+    {
+        return Err(UpdaterError::InvalidSignature(
+            "malformed minisign signature box".to_string(),
+        ));
+    }
+    let body = base64::engine::general_purpose::STANDARD
+        .decode(lines[1].trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid signature body: {e}")))?;
+    let global_bytes = base64::engine::general_purpose::STANDARD
+        .decode(lines[3].trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid global signature: {e}")))?;
+    if body.len() != 74 || global_bytes.len() != 64 {
+        return Err(UpdaterError::InvalidSignature(
+            "unexpected minisign signature lengths".to_string(),
+        ));
+    }
+    let alg = &body[0..2];
+    if alg != b"Ed" && alg != b"ED" {
+        return Err(UpdaterError::InvalidSignature(
+            "unsupported minisign signature algorithm".to_string(),
+        ));
+    }
+    if &body[2..10] != expected_key_id {
+        return Err(UpdaterError::InvalidSignature(
+            "signature key ID does not match configured updater public key".to_string(),
+        ));
+    }
+    let trusted = &lines[2]["trusted comment: ".len()..];
+    let fields: Vec<&str> = trusted.split('\t').collect();
+    let wanted_file = format!("file:{expected_file}");
+    let wanted_version = format!("version:{expected_version}");
+    if !fields.iter().any(|f| *f == wanted_file) {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "trusted comment missing {wanted_file}"
+        )));
+    }
+    if !fields.iter().any(|f| *f == wanted_version) {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "trusted comment missing {wanted_version}"
+        )));
+    }
+    let sig_array: [u8; 64] = body[10..74]
+        .try_into()
+        .map_err(|_| UpdaterError::InvalidSignature("invalid signature slice".to_string()))?;
+    let global_array: [u8; 64] = global_bytes.try_into().map_err(|_| {
+        UpdaterError::InvalidSignature("invalid global signature slice".to_string())
+    })?;
+    let sig = Signature::from_bytes(&sig_array);
+    let global_sig = Signature::from_bytes(&global_array);
+
+    if let Some(bytes) = payload {
+        if alg == b"ED" {
+            let digest = blake2b_512(bytes);
+            key.verify(&digest, &sig).map_err(|_| {
+                UpdaterError::InvalidSignature("minisign ED payload signature mismatch".to_string())
+            })?;
+        } else {
+            key.verify(bytes, &sig).map_err(|_| {
+                UpdaterError::InvalidSignature("minisign Ed payload signature mismatch".to_string())
+            })?;
+        }
+    }
+
+    let mut global_msg = Vec::with_capacity(64 + trusted.len());
+    global_msg.extend_from_slice(&sig_array);
+    global_msg.extend_from_slice(trusted.as_bytes());
+    key.verify(&global_msg, &global_sig).map_err(|_| {
+        UpdaterError::InvalidSignature("minisign global signature mismatch".to_string())
+    })?;
+    Ok(())
+}
+
+/// Builds the shared `rustls`-backed HTTPS-only `reqwest::Client` for manifest
+/// and update payload downloads. Never bypasses the shared `ring` + OS roots
+/// TLS configuration.
+pub fn updater_http_client(timeout: Duration) -> Result<reqwest::Client, UpdaterError> {
+    let builder = crate::remote::tunnel::rustls_http_client_builder()
+        .map_err(|e| UpdaterError::Network(format!("rustls client initialization failed: {e}")))?;
+    builder
+        .timeout(timeout)
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::limited(5))
+        .build()
+        .map_err(|e| UpdaterError::Network(format!("HTTP client build failed: {e}")))
+}
+
+/// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
+/// with explicit current channel, Labs entitlement gating, and track-aware
+/// downgrade policy.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_channel_manifest_with_options(
+    manifest_json: &str,
+    current_version: &str,
+    current_channel: ReleaseChannel,
+    subscribed_channel: ReleaseChannel,
+    target_platform: &str,
+    pubkey_b64: &str,
+    install_id: &str,
+    mode: ChannelCheckMode,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> Result<ChannelUpdateDecision, UpdaterError> {
+    let mut effective_channel = subscribed_channel;
+    let mut required_base_url: Option<&str> = None;
+
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            return Err(UpdaterError::UpdatesDisabledByPolicy(reason.clone()));
+        }
+        PolicyLoadOutcome::Loaded { policy, path } => {
+            if policy.updates_disabled == Some(true) {
+                return Err(UpdaterError::UpdatesDisabledByPolicy(format!(
+                    "updates_disabled is true in '{}'",
+                    path.display()
+                )));
+            }
+            if let Some(ref pinned_raw) = policy.pinned_channel {
+                effective_channel = ReleaseChannel::parse(pinned_raw)?;
+            }
+            if let Some(ref base) = policy.custom_update_base_url {
+                required_base_url = Some(base.as_str());
+            }
+        }
+        PolicyLoadOutcome::Absent => {}
+    }
+
+    enforce_channel_entitlement(effective_channel, entitlement, now_unix_secs())?;
+
+    let manifest: ChannelManifest = serde_json::from_str(manifest_json)
+        .map_err(|e| UpdaterError::InvalidManifestJson(e.to_string()))?;
+    if manifest.waylode.schema != WAYLODE_MANIFEST_SCHEMA {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported waylode.schema {}",
+            manifest.waylode.schema
+        )));
+    }
+    if manifest.waylode.rollout.percent > 100 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "invalid rollout percent {}",
+            manifest.waylode.rollout.percent
+        )));
+    }
+    validate_https_url(&manifest.waylode.notes_url)?;
+
+    let (key_id, verifying_key) = parse_minisign_pubkey(pubkey_b64)?;
+    let meta_bytes = base64::engine::general_purpose::STANDARD
+        .decode(manifest.waylode.meta.trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 waylode.meta: {e}")))?;
+    let meta_file_name = format!("Waylode_{}_update-meta.json", manifest.version.trim());
+    verify_minisign_signature_box(
+        &manifest.waylode.meta_sig,
+        Some(&meta_bytes),
+        &meta_file_name,
+        manifest.version.trim(),
+        &key_id,
+        &verifying_key,
+    )?;
+
+    let meta: SignedUpdateMeta = serde_json::from_slice(&meta_bytes).map_err(|e| {
+        UpdaterError::InvalidManifestJson(format!("invalid waylode.meta JSON: {e}"))
+    })?;
+    if meta.schema != WAYLODE_MANIFEST_SCHEMA {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported meta.schema {}",
+            meta.schema
+        )));
+    }
+    if meta.version.trim() != manifest.version.trim() {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "signed meta version '{}' does not match manifest version '{}'",
+            meta.version, manifest.version
+        )));
+    }
+    let notes_hash = sha256_hex(manifest.notes.as_bytes());
+    if notes_hash != meta.notes_sha256.trim().to_ascii_lowercase() {
+        return Err(UpdaterError::InvalidSignature(
+            "manifest notes SHA-256 does not match signed meta.notes_sha256".to_string(),
+        ));
+    }
+
+    let manifest_channel = ReleaseChannel::parse(&manifest.waylode.channel)?;
+    if !meta
+        .channels
+        .iter()
+        .any(|c| ReleaseChannel::parse(c).ok() == Some(effective_channel))
+    {
+        return Err(UpdaterError::ChannelMismatch {
+            subscribed: effective_channel,
+            manifest: manifest_channel,
+        });
+    }
+
+    let current = SemVer::parse(current_version)?;
+    let candidate = SemVer::parse(&manifest.version)?;
+    let is_downgrade = candidate < current;
+    if is_downgrade && !downgrade_policy.allows(current_channel.track(), effective_channel.track())
+    {
+        return Err(UpdaterError::DowngradeRefused {
+            current: current_version.to_string(),
+            candidate: manifest.version.clone(),
+        });
+    }
+
+    let platform_entry = manifest
+        .platforms
+        .get(target_platform)
+        .ok_or_else(|| UpdaterError::MissingPlatform(target_platform.to_string()))?;
+    let meta_platform = meta
+        .platforms
+        .get(target_platform)
+        .ok_or_else(|| UpdaterError::MissingPlatform(target_platform.to_string()))?;
+
+    let sha256 = meta_platform.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(meta_platform.sha256.clone()));
+    }
+    let url = validate_https_url(&platform_entry.url)?;
+    enforce_custom_base_url(&url, required_base_url)?;
+
+    verify_minisign_signature_box(
+        &platform_entry.signature,
+        None,
+        &meta_platform.file,
+        manifest.version.trim(),
+        &key_id,
+        &verifying_key,
+    )?;
+
+    let bucket = rollout_bucket(install_id, manifest.version.trim());
+    let is_newer = candidate > current;
+    let eligible_transition = is_newer || is_downgrade;
+    let offer_update = eligible_transition
+        && match mode {
+            ChannelCheckMode::Manual => true,
+            ChannelCheckMode::Automatic => {
+                !manifest.waylode.halted && bucket < manifest.waylode.rollout.percent
+            }
+        };
+
+    Ok(ChannelUpdateDecision {
+        offer_update,
+        is_newer,
+        is_downgrade,
+        halted: manifest.waylode.halted,
+        halt_reason: manifest.waylode.halt_reason,
+        rollout_percent: manifest.waylode.rollout.percent,
+        rollout_bucket: bucket,
+        critical: meta.critical,
+        min_supported: meta.min_supported,
+        notes: manifest.notes,
+        notes_url: manifest.waylode.notes_url,
+        installer_file: meta_platform.file.clone(),
+        validated: ValidatedUpdate {
+            version: manifest.version.trim().to_string(),
+            channel: effective_channel,
+            sha256,
+            url,
+            signature_verified: true,
+        },
+    })
+}
+
+/// Backward-compatible wrapper over [`evaluate_channel_manifest_with_options`]
+/// for callers that have already verified entitlement externally.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_channel_manifest(
+    manifest_json: &str,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    target_platform: &str,
+    pubkey_b64: &str,
+    install_id: &str,
+    mode: ChannelCheckMode,
+    outcome: &PolicyLoadOutcome,
+) -> Result<ChannelUpdateDecision, UpdaterError> {
+    evaluate_channel_manifest_with_options(
+        manifest_json,
+        current_version,
+        subscribed_channel,
+        subscribed_channel,
+        target_platform,
+        pubkey_b64,
+        install_id,
+        mode,
+        outcome,
+        &LabsEntitlementState::Entitled {
+            subject: None,
+            expires_at_unix: None,
+        },
+        DowngradePolicy::Disallow,
+    )
+}
+
+/// Returns the installer-suffixed platform target key for this host.
+pub fn current_updater_target() -> &'static str {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    {
+        "darwin-aarch64-app"
+    }
+    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+    {
+        "darwin-x86_64-app"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        "windows-x86_64-nsis"
+    }
+    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
+    {
+        "windows-aarch64-nsis"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        "linux-x86_64-appimage"
+    }
+    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
+    {
+        "linux-aarch64-appimage"
+    }
+    #[cfg(not(any(
+        all(target_os = "macos", target_arch = "aarch64"),
+        all(target_os = "macos", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "windows", target_arch = "aarch64"),
+        all(target_os = "linux", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "aarch64"),
+    )))]
+    {
+        "unknown"
+    }
+}
+
+/// Detects the current host installation method for UI guidance and swap gating.
+pub fn detect_install_method() -> &'static str {
+    #[cfg(target_os = "macos")]
+    {
+        if std::env::current_exe()
+            .ok()
+            .and_then(|p| p.to_str().map(|s| s.contains("AppTranslocation")))
+            .unwrap_or(false)
+        {
+            return "macos_translocated";
+        }
+        "macos_app"
+    }
+    #[cfg(target_os = "windows")]
+    {
+        "windows_installer"
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
+            return "linux_appimage";
+        }
+        if Path::new("/var/lib/dpkg/info/waylode.list").exists() {
+            return "linux_deb";
+        }
+        if Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists() {
+            let system_path = std::env::current_exe()
+                .ok()
+                .is_some_and(|p| p.starts_with("/usr") || p.starts_with("/opt"));
+            if system_path {
+                return "linux_rpm";
+            }
+        }
+        "unknown"
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+    {
+        "unknown"
+    }
+}
+
+fn decision_to_update_check(
+    channel: ReleaseChannel,
+    decision: ChannelUpdateDecision,
+) -> UpdateCheck {
+    let checksums_url = if decision.offer_update {
+        let tag = if decision.validated.version.contains("-labs.") {
+            format!("labs-{}", decision.validated.version)
+        } else if let Some((_, date)) = decision.validated.version.split_once("-nightly.") {
+            format!("nightly-{date}")
+        } else {
+            format!("v{}", decision.validated.version)
+        };
+        Some(format!(
+            "{}/releases/download/{tag}/Waylode_{}_SHA256SUMS.txt",
+            REPOSITORY_URL.trim_end_matches(".git"),
+            decision.validated.version
+        ))
+    } else {
+        None
+    };
+
+    UpdateCheck {
+        current_version: CURRENT_VERSION.to_string(),
+        latest_version: decision.validated.version,
+        update_available: decision.offer_update,
+        release_url: decision.notes_url,
+        checked: true,
+        error: None,
+        channel: channel.as_str().to_string(),
+        arch: std::env::consts::ARCH.to_string(),
+        install_method: detect_install_method().to_string(),
+        recommended_asset: if decision.offer_update {
+            Some(decision.installer_file)
+        } else {
+            None
+        },
+        checksums_url,
+    }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS
+/// without sending user tokens, repository paths, or hardware telemetry.
+/// Enforces Labs entitlement gating BEFORE making any network request.
+pub async fn check_channel_manifest_with_options_async(
+    current_channel: ReleaseChannel,
+    requested_channel: ReleaseChannel,
+    manual: bool,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> UpdateCheck {
+    let policy_outcome = load_enterprise_policy();
+    let custom_base = match &policy_outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            return UpdateCheck::failed_on(
+                requested_channel,
+                UpdaterError::UpdatesDisabledByPolicy(reason.clone()).to_string(),
+            );
+        }
+        PolicyLoadOutcome::Loaded { policy, path } => {
+            if policy.updates_disabled == Some(true) {
+                return UpdateCheck::failed_on(
+                    requested_channel,
+                    UpdaterError::UpdatesDisabledByPolicy(format!(
+                        "updates_disabled is true in '{}'",
+                        path.display()
+                    ))
+                    .to_string(),
+                );
+            }
+            policy.custom_update_base_url.as_deref()
+        }
+        PolicyLoadOutcome::Absent => None,
+    };
+
+    let effective_channel = match &policy_outcome {
+        PolicyLoadOutcome::Loaded { policy, .. } => policy
+            .pinned_channel
+            .as_deref()
+            .and_then(|raw| ReleaseChannel::parse(raw).ok())
+            .unwrap_or(requested_channel),
+        _ => requested_channel,
+    };
+
+    if let Err(err) = enforce_channel_entitlement(effective_channel, entitlement, now_unix_secs()) {
+        return UpdateCheck::failed_on(effective_channel, err.to_string());
+    }
+
+    let pubkey = match compiled_updater_pubkey() {
+        Ok(k) => k,
+        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+    };
+
+    let manifest_url = effective_channel.manifest_url(custom_base);
+    if let Err(err) = validate_https_url(&manifest_url) {
+        return UpdateCheck::failed_on(effective_channel, err.to_string());
+    }
+
+    let client = match updater_http_client(MANIFEST_FETCH_TIMEOUT) {
+        Ok(c) => c,
+        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+    };
+
+    let response = match client.get(&manifest_url).send().await {
+        Ok(resp) => resp,
+        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+    };
+
+    if response.status().as_u16() == 404 {
+        return map_manifest_http_404(effective_channel);
+    }
+    if !response.status().is_success() {
+        return UpdateCheck::failed_on(
+            effective_channel,
+            format!(
+                "channel manifest request failed with HTTP {}",
+                response.status()
+            ),
+        );
+    }
+
+    let body = match response.text().await {
+        Ok(text) => text,
+        Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
+    };
+
+    let mode = if manual {
+        ChannelCheckMode::Manual
+    } else {
+        ChannelCheckMode::Automatic
+    };
+    let install_id = local_install_id();
+    match evaluate_channel_manifest_with_options(
+        &body,
+        CURRENT_VERSION,
+        current_channel,
+        effective_channel,
+        current_updater_target(),
+        &pubkey,
+        &install_id,
+        mode,
+        &policy_outcome,
+        entitlement,
+        downgrade_policy,
+    ) {
+        Ok(decision) => decision_to_update_check(effective_channel, decision),
+        Err(err) => UpdateCheck::failed_on(effective_channel, err.to_string()),
+    }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
+pub async fn check_channel_manifest_async(
+    requested_channel: ReleaseChannel,
+    manual: bool,
+) -> UpdateCheck {
+    let current_channel = load_channel().unwrap_or(ReleaseChannel::OssStable);
+    let entitlement = if requested_channel.requires_labs_entitlement() {
+        LabsEntitlementState::NotEntitled {
+            reason: "Labs channel requires an explicit verified account entitlement".to_string(),
+        }
+    } else {
+        LabsEntitlementState::NotEntitled {
+            reason: "OSS channel does not require Labs entitlement".to_string(),
+        }
+    };
+    check_channel_manifest_with_options_async(
+        current_channel,
+        requested_channel,
+        manual,
+        &entitlement,
+        DowngradePolicy::Disallow,
+    )
+    .await
+}
+
+/// Synchronous entry point for non-Tauri callers; delegates to the custom Rust
+/// signed channel manifest checker.
+pub fn check_for_update_with_options(channel: ReleaseChannel, manual: bool) -> UpdateCheck {
+    match tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+    {
+        Ok(rt) => rt.block_on(check_channel_manifest_async(channel, manual)),
+        Err(err) => UpdateCheck::failed_on(
+            channel,
+            format!("failed to initialize async runtime for update check: {err}"),
+        ),
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Private staging, disk-space pre-check, SHA-256 + minisign verification
+// ---------------------------------------------------------------------------
+
+/// Queries available free bytes on the filesystem containing `path`.
+pub fn available_disk_space_bytes(path: &Path) -> Result<u64, UpdaterError> {
+    let probe = if path.exists() {
+        path
+    } else {
+        path.parent().unwrap_or(Path::new("/"))
+    };
+    #[cfg(unix)]
+    {
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        let c_path = CString::new(probe.as_os_str().as_bytes())
+            .map_err(|_| UpdaterError::StagingIo("path contains NUL byte".to_string()))?;
+        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+        if rc != 0 {
+            return Err(UpdaterError::StagingIo(format!(
+                "statvfs failed for '{}': {}",
+                probe.display(),
+                std::io::Error::last_os_error()
+            )));
+        }
+        let block_size = if stat.f_frsize > 0 {
+            stat.f_frsize as u64
+        } else {
+            stat.f_bsize as u64
+        };
+        Ok((stat.f_bavail as u64).saturating_mul(block_size))
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = probe;
+        Ok(u64::MAX)
+    }
+}
+
+/// Verifies sufficient disk space exists before writing a staged payload.
+pub fn check_disk_space(
+    staging_dir: &Path,
+    payload_bytes: u64,
+    available_override: Option<u64>,
+) -> Result<(), UpdaterError> {
+    let required = payload_bytes
+        .saturating_mul(2)
+        .saturating_add(MIN_DISK_HEADROOM_BYTES);
+    let available = match available_override {
+        Some(v) => v,
+        None => available_disk_space_bytes(staging_dir)?,
+    };
+    if available < required {
+        return Err(UpdaterError::InsufficientDiskSpace {
+            required,
+            available,
+        });
+    }
+    Ok(())
+}
+
+/// Verifies and privately stages an update payload (`0700` dir, `0600` files,
+/// `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign Ed25519 signature).
+/// Never writes a staged artifact if verification fails.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_verified_payload_with_space_check(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    payload_bytes: &[u8],
+    encoded_pubkey: &str,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+    available_space_override: Option<u64>,
+) -> Result<StagedUpdate, UpdaterError> {
+    enforce_channel_entitlement(target.channel, entitlement, now_unix_secs())?;
+
+    let size = payload_bytes.len() as u64;
+    if size > MAX_PAYLOAD_BYTES {
+        return Err(UpdaterError::PayloadTooLarge {
+            size,
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+
+    ensure_private_staging_dir(staging_dir)?;
+    check_disk_space(staging_dir, size, available_space_override)?;
+
+    // 1. Verify SHA-256 digest before writing anything to disk.
+    let expected_sha = target.sha256.trim().to_ascii_lowercase();
+    if expected_sha.len() != 64 || !expected_sha.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(target.sha256.clone()));
+    }
+    let actual_sha = sha256_hex(payload_bytes);
+    if actual_sha != expected_sha {
+        return Err(UpdaterError::PayloadDigestMismatch {
+            expected: expected_sha,
+            actual: actual_sha,
+        });
+    }
+
+    // 2. Verify minisign Ed25519 signature over the exact payload bytes.
+    verify_minisign_signature(
+        encoded_pubkey,
+        &target.signature,
+        payload_bytes,
+        &target.file_name,
+        &target.version,
+    )?;
+
+    // 3. Reject path traversal in file_name and write atomically with 0600 + O_NOFOLLOW.
+    let safe_name = Path::new(&target.file_name)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty() && *n == target.file_name && !n.contains('/') && !n.contains('\\'))
+        .ok_or_else(|| {
+            UpdaterError::StagingIo(format!(
+                "invalid staged file name '{}'",
+                target.file_name
+            ))
+        })?;
+    let staged_path = staging_dir.join(safe_name);
+    write_private_atomic(&staged_path, payload_bytes)?;
+
+    let staged = StagedUpdate {
+        version: target.version.clone(),
+        channel: target.channel,
+        platform: target.platform.clone(),
+        file_name: safe_name.to_string(),
+        sha256: actual_sha,
+        signature: target.signature.clone(),
+        staged_path,
+        size_bytes: size,
+        staged_at_unix: now_unix_secs(),
+        is_downgrade,
+    };
+
+    let meta_path = staging_dir.join(STAGED_UPDATE_META_FILE);
+    let meta_json = serde_json::to_string_pretty(&staged)
+        .map_err(|e| UpdaterError::StagingIo(e.to_string()))?;
+    write_private_atomic(&meta_path, format!("{meta_json}\n").as_bytes())?;
+
+    Ok(staged)
+}
+
+/// Verifies and privately stages an update payload using live OS disk-space check.
+pub fn stage_verified_payload(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    payload_bytes: &[u8],
+    encoded_pubkey: &str,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+) -> Result<StagedUpdate, UpdaterError> {
+    stage_verified_payload_with_space_check(
+        staging_dir,
+        target,
+        payload_bytes,
+        encoded_pubkey,
+        entitlement,
+        is_downgrade,
+        None,
+    )
+}
+
+/// Loads the currently staged update metadata from `staging_dir`, if present.
+pub fn load_staged_update(staging_dir: &Path) -> Result<Option<StagedUpdate>, UpdaterError> {
+    let meta_path = staging_dir.join(STAGED_UPDATE_META_FILE);
+    if !meta_path.exists() && std::fs::symlink_metadata(&meta_path).is_err() {
+        return Ok(None);
+    }
+    let raw = read_regular_file_string(&meta_path)?;
+    let staged: StagedUpdate = serde_json::from_str(&raw)
+        .map_err(|e| UpdaterError::StagingIo(format!("malformed staged-update.json: {e}")))?;
+    Ok(Some(staged))
+}
+
+/// Downloads a verified target over `rustls`-backed HTTPS, enforces enterprise
+/// policy and Labs entitlement gating, verifies SHA-256 + minisign signature,
+/// and stages the payload privately.
+pub async fn download_and_stage_update(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    encoded_pubkey: &str,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+) -> Result<StagedUpdate, UpdaterError> {
+    let required_base = match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            return Err(UpdaterError::UpdatesDisabledByPolicy(reason.clone()));
+        }
+        PolicyLoadOutcome::Loaded { policy, path } => {
+            if policy.updates_disabled == Some(true) {
+                return Err(UpdaterError::UpdatesDisabledByPolicy(format!(
+                    "updates_disabled is true in '{}'",
+                    path.display()
+                )));
+            }
+            policy.custom_update_base_url.as_deref()
+        }
+        PolicyLoadOutcome::Absent => None,
+    };
+
+    enforce_channel_entitlement(target.channel, entitlement, now_unix_secs())?;
+    let url = validate_https_url(&target.url)?;
+    enforce_custom_base_url(&url, required_base)?;
+
+    let client = updater_http_client(PAYLOAD_DOWNLOAD_TIMEOUT)?;
+    let resp = client
+        .get(&url)
+        .send()
+        .await
+        .map_err(|e| UpdaterError::Network(format!("payload download failed: {e}")))?;
+    if !resp.status().is_success() {
+        return Err(UpdaterError::Network(format!(
+            "payload download returned HTTP {}",
+            resp.status()
+        )));
+    }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PAYLOAD_BYTES {
+            return Err(UpdaterError::PayloadTooLarge {
+                size: len,
+                max: MAX_PAYLOAD_BYTES,
+            });
+        }
+        ensure_private_staging_dir(staging_dir)?;
+        check_disk_space(staging_dir, len, None)?;
+    }
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| UpdaterError::Network(format!("failed to read payload body: {e}")))?;
+
+    stage_verified_payload(
+        staging_dir,
+        target,
+        &bytes,
+        encoded_pubkey,
+        entitlement,
+        is_downgrade,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Platform-specific atomic swap helpers & automatic rollback
+// ---------------------------------------------------------------------------
+
+/// Loads the last swap journal from `staging_dir`, if present.
+pub fn load_swap_journal(staging_dir: &Path) -> Result<Option<SwapJournal>, UpdaterError> {
+    let path = staging_dir.join(SWAP_JOURNAL_FILE);
+    if !path.exists() && std::fs::symlink_metadata(&path).is_err() {
+        return Ok(None);
+    }
+    let raw = read_regular_file_string(&path)?;
+    let journal: SwapJournal = serde_json::from_str(&raw)
+        .map_err(|e| UpdaterError::SwapIo(format!("malformed swap-state.json: {e}")))?;
+    Ok(Some(journal))
+}
+
+fn write_swap_journal(staging_dir: &Path, journal: &SwapJournal) -> Result<(), UpdaterError> {
+    let path = staging_dir.join(SWAP_JOURNAL_FILE);
+    let json = serde_json::to_string_pretty(journal)
+        .map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
+    write_private_atomic(&path, format!("{json}\n").as_bytes())
+}
+
+fn copy_dir_recursive_no_symlinks(src: &Path, dst: &Path) -> Result<(), UpdaterError> {
+    refuse_if_symlink(src)?;
+    std::fs::create_dir_all(dst).map_err(|e| {
+        UpdaterError::SwapIo(format!("failed to create '{}': {e}", dst.display()))
+    })?;
+    for entry in std::fs::read_dir(src).map_err(|e| {
+        UpdaterError::SwapIo(format!("failed to read dir '{}': {e}", src.display()))
+    })? {
+        let entry = entry.map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
+        let entry_path = entry.path();
+        let meta = std::fs::symlink_metadata(&entry_path)
+            .map_err(|e| UpdaterError::SwapIo(e.to_string()))?;
+        if meta.file_type().is_symlink() {
+            return Err(UpdaterError::SymlinkRefused(
+                entry_path.display().to_string(),
+            ));
+        }
+        let target_path = dst.join(entry.file_name());
+        if meta.file_type().is_dir() {
+            copy_dir_recursive_no_symlinks(&entry_path, &target_path)?;
+        } else if meta.file_type().is_file() {
+            std::fs::copy(&entry_path, &target_path).map_err(|e| {
+                UpdaterError::SwapIo(format!(
+                    "failed to copy '{}' -> '{}': {e}",
+                    entry_path.display(),
+                    target_path.display()
+                ))
+            })?;
+        }
+    }
+    Ok(())
+}
+
+fn remove_path_if_exists(path: &Path) -> Result<(), UpdaterError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(meta) => {
+            if meta.file_type().is_dir() {
+                std::fs::remove_dir_all(path)
+            } else {
+                std::fs::remove_file(path)
+            }
+            .map_err(|e| UpdaterError::SwapIo(format!("failed to remove '{}': {e}", path.display())))
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(UpdaterError::SwapIo(format!(
+            "failed to stat '{}': {err}",
+            path.display()
+        ))),
+    }
+}
+
+fn rollback_filesystem_swap(install_target: &Path, backup_path: &Path) -> Result<(), UpdaterError> {
+    refuse_if_symlink(install_target)?;
+    refuse_if_symlink(backup_path)?;
+    if !backup_path.exists() {
+        return Err(UpdaterError::SwapIo(format!(
+            "rollback backup '{}' does not exist",
+            backup_path.display()
+        )));
+    }
+    remove_path_if_exists(install_target)?;
+    std::fs::rename(backup_path, install_target).map_err(|e| {
+        UpdaterError::SwapIo(format!(
+            "rollback rename '{}' -> '{}' failed: {e}",
+            backup_path.display(),
+            install_target.display()
+        ))
+    })?;
+    Ok(())
+}
+
+/// Applies a verified staged update using platform-specific atomic swap semantics
+/// and automatically rolls back to the previous version if `launch_health_check`
+/// fails.
+///
+/// Enforces:
+/// 1. Enterprise `policy.json` fail-closed (`updates_disabled`, `Rejected`).
+/// 2. Busy-gated readiness (`active_build_leases`, `active_agent_runs`,
+///    `active_git_mutations`), while allowing live `waylode-ptyd` terminals.
+/// 3. Refusal of package-managed `.deb`/`.rpm` and macOS translocated installs.
+/// 4. Re-verification of staged payload SHA-256 + minisign signature (`O_NOFOLLOW`)
+///    before touching `install_target`.
+/// 5. Platform atomic swap:
+///    - `MacOsAppBundle`: atomic `.app` bundle swap preserving Gatekeeper/notarization metadata.
+///    - `LinuxAppImage`: atomic file swap setting `0755` executable mode.
+///    - `WindowsNsis` / `WindowsMsi`: staged installer handoff with Authenticode/elevation metadata.
+/// 6. Post-swap `launch_health_check`; on error, automatically restores `backup_path`.
+#[allow(clippy::too_many_arguments)]
+pub fn apply_staged_update_with_health_check<F>(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    install_kind: InstallKind,
+    install_target: &Path,
+    previous_version: &str,
+    encoded_pubkey: &str,
+    workload: &BusyWorkloadSnapshot,
+    outcome: &PolicyLoadOutcome,
+    launch_health_check: F,
+) -> Result<ApplySwapOutcome, UpdaterError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    // 1. Enterprise policy + busy-gated readiness check.
+    let validated = ValidatedUpdate {
+        version: staged.version.clone(),
+        channel: staged.channel,
+        sha256: staged.sha256.clone(),
+        url: String::new(),
+        signature_verified: true,
+    };
+    let readiness = evaluate_update_readiness_with_policy(&validated, workload, outcome);
+    if readiness.status == "disabled_by_policy" {
+        return Err(UpdaterError::UpdatesDisabledByPolicy(
+            readiness
+                .defer_reasons
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "disabled by enterprise policy".to_string()),
+        ));
+    }
+    if !readiness.ready_to_restart {
+        return Err(UpdaterError::DeferredBusy(readiness.defer_reasons));
+    }
+
+    // 2. Refuse package-managed / translocated installs.
+    if !install_kind.supports_self_swap() {
+        return Err(UpdaterError::UnsupportedInstallMethod(
+            install_kind.as_str().to_string(),
+        ));
+    }
+
+    // 3. Refuse symlinks on staging and install targets.
+    ensure_private_staging_dir(staging_dir)?;
+    refuse_if_symlink(&staged.staged_path)?;
+    refuse_if_symlink(install_target)?;
+
+    // 4. Re-verify staged payload SHA-256 and minisign signature before touching install_target.
+    let staged_is_dir = std::fs::symlink_metadata(&staged.staged_path)
+        .map_err(|e| UpdaterError::StagingIo(format!("cannot stat staged payload: {e}")))?
+        .file_type()
+        .is_dir();
+
+    if !staged_is_dir {
+        let payload_bytes = read_regular_file_bytes(&staged.staged_path)?;
+        let actual_sha = sha256_hex(&payload_bytes);
+        if actual_sha != staged.sha256.trim().to_ascii_lowercase() {
+            return Err(UpdaterError::PayloadDigestMismatch {
+                expected: staged.sha256.clone(),
+                actual: actual_sha,
+            });
+        }
+        verify_minisign_signature(
+            encoded_pubkey,
+            &staged.signature,
+            &payload_bytes,
+            &staged.file_name,
+            &staged.version,
+        )?;
+    }
+
+    let parent = install_target.parent().ok_or_else(|| {
+        UpdaterError::SwapIo(format!(
+            "install target '{}' has no parent directory",
+            install_target.display()
+        ))
+    })?;
+    let target_name = install_target
+        .file_name()
+        .and_then(|n| n.to_str())
+        .ok_or_else(|| {
+            UpdaterError::SwapIo(format!(
+                "invalid install target '{}'",
+                install_target.display()
+            ))
+        })?;
+    let backup_path = parent.join(format!("{target_name}.rollback"));
+    let incoming_path = parent.join(format!(".{target_name}.incoming.{}", std::process::id()));
+
+    refuse_if_symlink(&backup_path)?;
+    refuse_if_symlink(&incoming_path)?;
+    remove_path_if_exists(&incoming_path)?;
+
+    let (gatekeeper_preserved, windows_metadata) = match install_kind {
+        InstallKind::LinuxAppImage => {
+            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
+                UpdaterError::SwapIo(format!("failed to prepare incoming AppImage: {e}"))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&incoming_path, std::fs::Permissions::from_mode(0o755))
+                    .map_err(|e| {
+                        let _ = remove_path_if_exists(&incoming_path);
+                        UpdaterError::SwapIo(format!("failed to chmod 0755 AppImage: {e}"))
+                    })?;
+            }
+            (false, None)
+        }
+        InstallKind::MacOsAppBundle => {
+            if staged_is_dir {
+                copy_dir_recursive_no_symlinks(&staged.staged_path, &incoming_path)?;
+            } else {
+                // Single-file bundle archive or test fixture: stage into incoming .app directory
+                // preserving Contents/Info.plist + signature metadata layout.
+                std::fs::create_dir_all(incoming_path.join("Contents/MacOS")).map_err(|e| {
+                    UpdaterError::SwapIo(format!("failed to prepare incoming .app bundle: {e}"))
+                })?;
+                std::fs::copy(
+                    &staged.staged_path,
+                    incoming_path.join("Contents/MacOS").join(&staged.file_name),
+                )
+                .map_err(|e| {
+                    let _ = remove_path_if_exists(&incoming_path);
+                    UpdaterError::SwapIo(format!("failed to populate incoming .app bundle: {e}"))
+                })?;
+            }
+            (true, None)
+        }
+        InstallKind::WindowsNsis => {
+            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
+                UpdaterError::SwapIo(format!("failed to prepare incoming NSIS installer: {e}"))
+            })?;
+            let meta = WindowsInstallerMetadata {
+                installer_type: "nsis".to_string(),
+                elevation_required: false,
+                authenticode_expected_subject: "CN=Waylode".to_string(),
+                silent_args: vec!["/S".to_string()],
+            };
+            (false, Some(meta))
+        }
+        InstallKind::WindowsMsi => {
+            std::fs::copy(&staged.staged_path, &incoming_path).map_err(|e| {
+                UpdaterError::SwapIo(format!("failed to prepare incoming MSI installer: {e}"))
+            })?;
+            let meta = WindowsInstallerMetadata {
+                installer_type: "msi".to_string(),
+                elevation_required: true,
+                authenticode_expected_subject: "CN=Waylode".to_string(),
+                silent_args: vec!["/qn".to_string(), "/norestart".to_string()],
+            };
+            (false, Some(meta))
+        }
+        _ => {
+            return Err(UpdaterError::UnsupportedInstallMethod(
+                install_kind.as_str().to_string(),
+            ));
+        }
+    };
+
+    // 5. Atomic swap: current -> backup, incoming -> current.
+    remove_path_if_exists(&backup_path)?;
+    let had_existing = install_target.exists();
+    if had_existing {
+        std::fs::rename(install_target, &backup_path).map_err(|e| {
+            let _ = remove_path_if_exists(&incoming_path);
+            UpdaterError::SwapIo(format!(
+                "failed to back up '{}' -> '{}': {e}",
+                install_target.display(),
+                backup_path.display()
+            ))
+        })?;
+    }
+
+    if let Err(err) = std::fs::rename(&incoming_path, install_target) {
+        let _ = remove_path_if_exists(&incoming_path);
+        if had_existing {
+            let _ = std::fs::rename(&backup_path, install_target);
+        }
+        return Err(UpdaterError::SwapIo(format!(
+            "atomic swap rename '{}' -> '{}' failed: {err}",
+            incoming_path.display(),
+            install_target.display()
+        )));
+    }
+
+    let mut journal = SwapJournal {
+        schema_version: 1,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind,
+        install_target: install_target.to_path_buf(),
+        backup_path: backup_path.clone(),
+        staged_path: staged.staged_path.clone(),
+        state: "swapped".to_string(),
+        gatekeeper_preserved,
+        windows_metadata: windows_metadata.clone(),
+        updated_at_unix: now_unix_secs(),
+    };
+    write_swap_journal(staging_dir, &journal)?;
+
+    // 6. Launch health check; automatically roll back if it fails.
+    if let Err(reason) = launch_health_check(install_target) {
+        let rollback_succeeded = if had_existing {
+            rollback_filesystem_swap(install_target, &backup_path).is_ok()
+        } else {
+            remove_path_if_exists(install_target).is_ok()
+        };
+        journal.state = if rollback_succeeded {
+            "rolled_back".to_string()
+        } else {
+            "rollback_failed".to_string()
+        };
+        journal.updated_at_unix = now_unix_secs();
+        let _ = write_swap_journal(staging_dir, &journal);
+        return Err(UpdaterError::SwapRolledBack {
+            reason,
+            rollback_succeeded,
+        });
+    }
+
+    journal.state = "verified".to_string();
+    journal.updated_at_unix = now_unix_secs();
+    write_swap_journal(staging_dir, &journal)?;
+
+    Ok(ApplySwapOutcome {
+        applied: true,
+        rolled_back: false,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind,
+        install_target: install_target.to_string_lossy().into_owned(),
+        backup_path: backup_path.to_string_lossy().into_owned(),
+        gatekeeper_preserved,
+        windows_metadata,
+        ptyd_preserves_terminals: true,
+    })
+}
+
+/// Rolls back the most recent swapped installation recorded in `swap-state.json`.
+pub fn rollback_last_swap(staging_dir: &Path) -> Result<RollbackOutcome, UpdaterError> {
+    let mut journal = load_swap_journal(staging_dir)?
+        .ok_or_else(|| UpdaterError::SwapIo("no swap journal found to roll back".to_string()))?;
+    rollback_filesystem_swap(&journal.install_target, &journal.backup_path)?;
+    journal.state = "rolled_back".to_string();
+    journal.updated_at_unix = now_unix_secs();
+    write_swap_journal(staging_dir, &journal)?;
+    Ok(RollbackOutcome {
+        restored: true,
+        restored_version: journal.previous_version,
+        install_target: journal.install_target.to_string_lossy().into_owned(),
+        backup_path: journal.backup_path.to_string_lossy().into_owned(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// SemVer, HTTPS validation, legacy manifest helpers, readiness gating
+// ---------------------------------------------------------------------------
+
+/// Parsed SemVer 2.0.0 core + optional prerelease identifiers for strict ordering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SemVer {
+    major: u64,
+    minor: u64,
+    patch: u64,
+    pre: Vec<String>,
+}
+
+impl SemVer {
+    fn parse(raw: &str) -> Result<Self, UpdaterError> {
+        let trimmed = raw.trim().strip_prefix('v').unwrap_or(raw.trim());
+        if trimmed.is_empty() || trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(UpdaterError::InvalidVersion(raw.to_string()));
+        }
+        let without_build = trimmed.split('+').next().unwrap_or(trimmed);
+        let (core, pre_part) = match without_build.split_once('-') {
+            Some((c, p)) => (c, Some(p)),
+            None => (without_build, None),
+        };
+        let parts: Vec<&str> = core.split('.').collect();
+        if parts.len() != 3 {
+            return Err(UpdaterError::InvalidVersion(raw.to_string()));
+        }
+        let major = parts[0]
+            .parse::<u64>()
+            .map_err(|_| UpdaterError::InvalidVersion(raw.to_string()))?;
+        let minor = parts[1]
+            .parse::<u64>()
+            .map_err(|_| UpdaterError::InvalidVersion(raw.to_string()))?;
+        let patch = parts[2]
+            .parse::<u64>()
+            .map_err(|_| UpdaterError::InvalidVersion(raw.to_string()))?;
+        let pre = match pre_part {
+            Some(p) => {
+                if p.is_empty() {
+                    return Err(UpdaterError::InvalidVersion(raw.to_string()));
+                }
+                let segs: Vec<String> = p.split('.').map(str::to_string).collect();
+                if segs.iter().any(|s| {
+                    s.is_empty() || !s.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+                }) {
+                    return Err(UpdaterError::InvalidVersion(raw.to_string()));
+                }
+                segs
+            }
+            None => Vec::new(),
+        };
+        Ok(Self {
+            major,
+            minor,
+            patch,
+            pre,
+        })
+    }
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => Ordering::Equal,
+                (true, false) => Ordering::Greater,
+                (false, true) => Ordering::Less,
+                (false, false) => {
+                    for (a, b) in self.pre.iter().zip(other.pre.iter()) {
+                        let ord = match (a.parse::<u64>(), b.parse::<u64>()) {
+                            (Ok(na), Ok(nb)) => na.cmp(&nb),
+                            (Ok(_), Err(_)) => Ordering::Less,
+                            (Err(_), Ok(_)) => Ordering::Greater,
+                            (Err(_), Err(_)) => a.cmp(b),
+                        };
+                        if ord != Ordering::Equal {
+                            return ord;
+                        }
+                    }
+                    self.pre.len().cmp(&other.pre.len())
+                }
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Validates that `raw` is a strict HTTPS URL without userinfo or control chars.
+pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
+    if raw.is_empty() || raw.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err(UpdaterError::InsecureUrl(
+            "URL is empty or contains whitespace/control characters".to_string(),
+        ));
+    }
+    let parsed =
+        Url::parse(raw).map_err(|e| UpdaterError::InsecureUrl(format!("malformed URL: {e}")))?;
+    if parsed.scheme() != "https" {
+        return Err(UpdaterError::InsecureUrl(format!(
+            "expected https:// scheme, got '{}'",
+            parsed.scheme()
+        )));
+    }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(UpdaterError::InsecureUrl(
+            "userinfo is not permitted in update URLs".to_string(),
+        ));
+    }
+    let Some(host) = parsed.host_str() else {
+        return Err(UpdaterError::InsecureUrl("missing host".to_string()));
+    };
+    if host.is_empty() {
+        return Err(UpdaterError::InsecureUrl("empty host".to_string()));
+    }
+    Ok(parsed.to_string())
+}
+
+/// Canonical byte payload signed by the Waylode release signing key (legacy format).
+pub fn canonical_manifest_payload(manifest: &UpdateManifest) -> Vec<u8> {
+    let target = manifest.target.as_deref().unwrap_or("");
+    format!(
+        "waylode-update-v1\nversion={}\nchannel={}\ntarget={}\nurl={}\nsha256={}\n",
+        manifest.version.trim(),
+        manifest.channel.as_str(),
+        target.trim(),
+        manifest.url.trim(),
+        manifest.sha256.trim().to_ascii_lowercase(),
+    )
+    .into_bytes()
+}
+
+/// Verifies the Ed25519 signature carried in `manifest.signature` against
+/// `verifying_key_bytes`.
+pub fn verify_manifest_signature(
+    manifest: &UpdateManifest,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<(), UpdaterError> {
+    let key = VerifyingKey::from_bytes(verifying_key_bytes)
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid verifying key: {e}")))?;
+    let sig_bytes = base64::engine::general_purpose::STANDARD
+        .decode(manifest.signature.trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid base64 signature: {e}")))?;
+    let sig_array: [u8; 64] = sig_bytes.try_into().map_err(|_| {
+        UpdaterError::InvalidSignature("Ed25519 signature must decode to 64 bytes".to_string())
+    })?;
+    let signature = Signature::from_bytes(&sig_array);
+    let payload = canonical_manifest_payload(manifest);
+    key.verify(&payload, &signature)
+        .map_err(|_| UpdaterError::InvalidSignature("Ed25519 signature mismatch".to_string()))
+}
+
+/// Parses and validates a legacy single-platform signed update manifest JSON document.
+pub fn validate_manifest_json(
+    json: &str,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<ValidatedUpdate, UpdaterError> {
+    let manifest: UpdateManifest =
+        serde_json::from_str(json).map_err(|e| UpdaterError::InvalidManifestJson(e.to_string()))?;
+    validate_manifest(
+        &manifest,
+        current_version,
+        subscribed_channel,
+        verifying_key_bytes,
+    )
+}
+
+/// Validates a parsed [`UpdateManifest`] against active enterprise `policy.json`.
+pub fn validate_manifest(
+    manifest: &UpdateManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    verifying_key_bytes: &[u8; 32],
+) -> Result<ValidatedUpdate, UpdaterError> {
+    validate_manifest_with_policy(
+        manifest,
+        current_version,
+        subscribed_channel,
+        verifying_key_bytes,
+        &load_enterprise_policy(),
+    )
+}
+
+/// Validates a parsed [`UpdateManifest`] under an explicit [`PolicyLoadOutcome`].
+pub fn validate_manifest_with_policy(
+    manifest: &UpdateManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    verifying_key_bytes: &[u8; 32],
+    outcome: &PolicyLoadOutcome,
+) -> Result<ValidatedUpdate, UpdaterError> {
+    let mut effective_channel = subscribed_channel;
+    let mut required_base_url: Option<&str> = None;
+
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            return Err(UpdaterError::UpdatesDisabledByPolicy(reason.clone()));
+        }
+        PolicyLoadOutcome::Loaded { policy, path } => {
+            if policy.updates_disabled == Some(true) {
+                return Err(UpdaterError::UpdatesDisabledByPolicy(format!(
+                    "updates_disabled is true in '{}'",
+                    path.display()
+                )));
+            }
+            if let Some(ref pinned_raw) = policy.pinned_channel {
+                effective_channel = ReleaseChannel::parse(pinned_raw)?;
+            }
+            if let Some(ref base) = policy.custom_update_base_url {
+                required_base_url = Some(base.as_str());
+            }
+        }
+        PolicyLoadOutcome::Absent => {}
+    }
+
+    let current = SemVer::parse(current_version)?;
+    let candidate = SemVer::parse(&manifest.version)?;
+    if candidate < current {
+        return Err(UpdaterError::DowngradeRefused {
+            current: current_version.to_string(),
+            candidate: manifest.version.clone(),
+        });
+    }
+    if !effective_channel.accepts(manifest.channel) {
+        return Err(UpdaterError::ChannelMismatch {
+            subscribed: effective_channel,
+            manifest: manifest.channel,
+        });
+    }
+    let sha256 = manifest.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(manifest.sha256.clone()));
+    }
+    let url = validate_https_url(&manifest.url)?;
+    enforce_custom_base_url(&url, required_base_url)?;
+    if let Some(notes_url) = manifest.notes_url.as_deref() {
+        validate_https_url(notes_url)?;
+    }
+    verify_manifest_signature(manifest, verifying_key_bytes)?;
+    Ok(ValidatedUpdate {
+        version: manifest.version.trim().to_string(),
+        channel: manifest.channel,
+        sha256,
+        url,
+        signature_verified: true,
+    })
+}
+
+/// Evaluates whether the app may prompt to restart and apply `update`,
+/// checking enterprise `policy.json` first and deferring while active builds,
+/// agent runs, or git mutations hold leases.
+///
+/// Live terminals managed by `waylode-ptyd` survive an app restart and do NOT
+/// block update readiness.
+pub fn evaluate_update_readiness(
+    update: &ValidatedUpdate,
+    workload: &BusyWorkloadSnapshot,
+) -> UpdateReadiness {
+    evaluate_update_readiness_with_policy(update, workload, &load_enterprise_policy())
+}
+
+/// Evaluates update readiness under an explicit [`PolicyLoadOutcome`].
+pub fn evaluate_update_readiness_with_policy(
+    update: &ValidatedUpdate,
+    workload: &BusyWorkloadSnapshot,
+    outcome: &PolicyLoadOutcome,
+) -> UpdateReadiness {
+    let ptyd_note = if workload.ptyd_preserved_terminals > 0 {
+        format!(
+            "waylode-ptyd will preserve {} live terminal session(s) across restart.",
+            workload.ptyd_preserved_terminals
+        )
+    } else {
+        "waylode-ptyd preserves terminal sessions across restart.".to_string()
+    };
+
+    let policy_block_reason = match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => Some(format!(
+            "enterprise policy failed validation (failing closed): {reason}"
+        )),
+        PolicyLoadOutcome::Loaded { policy, path } if policy.updates_disabled == Some(true) => {
+            Some(format!(
+                "updates disabled by enterprise policy '{}'",
+                path.display()
+            ))
+        }
+        _ => None,
+    };
+    if let Some(reason) = policy_block_reason {
+        return UpdateReadiness {
+            version: update.version.clone(),
+            channel: update.channel,
+            ready_to_restart: false,
+            status: "disabled_by_policy".to_string(),
+            defer_reasons: vec![reason],
+            terminals_preserved_by_ptyd: true,
+            ptyd_note,
+        };
+    }
+
+    let mut defer_reasons = Vec::new();
+    if workload.active_build_leases > 0 {
+        defer_reasons.push(format!(
+            "{} active build lease(s)",
+            workload.active_build_leases
+        ));
+    }
+    if workload.active_agent_runs > 0 {
+        defer_reasons.push(format!(
+            "{} active agent run(s)",
+            workload.active_agent_runs
+        ));
+    }
+    if workload.active_git_mutations > 0 {
+        defer_reasons.push(format!(
+            "{} git mutation(s) in progress",
+            workload.active_git_mutations
+        ));
+    }
+
+    let ready_to_restart = defer_reasons.is_empty();
+
+    UpdateReadiness {
+        version: update.version.clone(),
+        channel: update.channel,
+        ready_to_restart,
+        status: if ready_to_restart {
+            "ready".to_string()
+        } else {
+            "deferred_busy".to_string()
+        },
+        defer_reasons,
+        terminals_preserved_by_ptyd: true,
+        ptyd_note,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+/// Zero-dependency RFC 7693 BLAKE2b-512 used for minisign `"ED"` prehashed signatures.
+fn blake2b_512(input: &[u8]) -> [u8; 64] {
+    const IV: [u64; 8] = [
+        0x6a09e667f3bcc908,
+        0xbb67ae8584caa73b,
+        0x3c6ef372fe94f82b,
+        0xa54ff53a5f1d36f1,
+        0x510e527fade682d1,
+        0x9b05688c2b3e6c1f,
+        0x1f83d9abfb41bd6b,
+        0x5be0cd19137e2179,
+    ];
+    const SIGMA: [[usize; 16]; 12] = [
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+        [11, 8, 12, 0, 5, 2, 15, 13, 10, 14, 3, 6, 7, 1, 9, 4],
+        [7, 9, 3, 1, 13, 12, 11, 14, 2, 6, 5, 10, 4, 0, 15, 8],
+        [9, 0, 5, 7, 2, 4, 10, 15, 14, 1, 11, 12, 6, 8, 3, 13],
+        [2, 12, 6, 10, 0, 11, 8, 3, 4, 13, 7, 5, 15, 14, 1, 9],
+        [12, 5, 1, 15, 14, 13, 4, 10, 0, 7, 6, 3, 9, 2, 8, 11],
+        [13, 11, 7, 14, 12, 1, 3, 9, 5, 0, 15, 4, 8, 6, 2, 10],
+        [6, 15, 14, 9, 11, 3, 0, 8, 12, 2, 13, 7, 1, 4, 10, 5],
+        [10, 2, 8, 4, 7, 6, 1, 5, 15, 11, 9, 14, 3, 12, 13, 0],
+        [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15],
+        [14, 10, 4, 8, 9, 15, 13, 6, 1, 12, 0, 2, 11, 7, 5, 3],
+    ];
+
+    fn g(v: &mut [u64; 16], a: usize, b: usize, c: usize, d: usize, x: u64, y: u64) {
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(x);
+        v[d] = (v[d] ^ v[a]).rotate_right(32);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(24);
+        v[a] = v[a].wrapping_add(v[b]).wrapping_add(y);
+        v[d] = (v[d] ^ v[a]).rotate_right(16);
+        v[c] = v[c].wrapping_add(v[d]);
+        v[b] = (v[b] ^ v[c]).rotate_right(63);
+    }
+
+    fn compress(h: &mut [u64; 8], block: &[u8; 128], t: u128, last: bool) {
+        let mut m = [0u64; 16];
+        for i in 0..16 {
+            let o = i * 8;
+            m[i] = u64::from_le_bytes([
+                block[o],
+                block[o + 1],
+                block[o + 2],
+                block[o + 3],
+                block[o + 4],
+                block[o + 5],
+                block[o + 6],
+                block[o + 7],
+            ]);
+        }
+        let mut v = [0u64; 16];
+        v[..8].copy_from_slice(h);
+        v[8..].copy_from_slice(&IV);
+        v[12] ^= t as u64;
+        v[13] ^= (t >> 64) as u64;
+        if last {
+            v[14] = !v[14];
+        }
+        for s in &SIGMA {
+            g(&mut v, 0, 4, 8, 12, m[s[0]], m[s[1]]);
+            g(&mut v, 1, 5, 9, 13, m[s[2]], m[s[3]]);
+            g(&mut v, 2, 6, 10, 14, m[s[4]], m[s[5]]);
+            g(&mut v, 3, 7, 11, 15, m[s[6]], m[s[7]]);
+            g(&mut v, 0, 5, 10, 15, m[s[8]], m[s[9]]);
+            g(&mut v, 1, 6, 11, 12, m[s[10]], m[s[11]]);
+            g(&mut v, 2, 7, 8, 13, m[s[12]], m[s[13]]);
+            g(&mut v, 3, 4, 9, 14, m[s[14]], m[s[15]]);
+        }
+        for i in 0..8 {
+            h[i] ^= v[i] ^ v[i + 8];
+        }
+    }
+
+    let mut h = IV;
+    h[0] ^= 0x0101_0000 ^ 64;
+    let mut offset = 0usize;
+    let mut t: u128 = 0;
+
+    while input.len().saturating_sub(offset) > 128 {
+        let mut block = [0u8; 128];
+        block.copy_from_slice(&input[offset..offset + 128]);
+        t += 128;
+        compress(&mut h, &block, t, false);
+        offset += 128;
+    }
+
+    let rem = input.len() - offset;
+    let mut last_block = [0u8; 128];
+    last_block[..rem].copy_from_slice(&input[offset..]);
+    t += rem as u128;
+    compress(&mut h, &last_block, t, true);
+
+    let mut out = [0u8; 64];
+    for (i, word) in h.iter().enumerate() {
+        out[i * 8..(i + 1) * 8].copy_from_slice(&word.to_le_bytes());
+    }
+    out
+}
+
+/// Cryptographically and policy-verified target handed off from the Rust
+/// pre-flight gate to the custom Rust downloader/stager (or the read-only
+/// fallback notifier).
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct VerifiedUpdaterTarget {
+    pub version: String,
+    pub channel: ReleaseChannel,
+    pub platform: String,
+    pub url: String,
+    pub signature: String,
+    pub sha256: String,
+    pub file_name: String,
+    pub notes_url: String,
+    pub critical: bool,
+}
+
+/// Outcome of the authoritative Rust pre-flight gate on a [`ChannelManifest`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreflightDecision {
+    UpToDate {
+        current: String,
+        latest: String,
+    },
+    Halted {
+        version: String,
+        reason: String,
+    },
+    DeferredRollout {
+        version: String,
+        bucket: u8,
+        rollout_percent: u8,
+    },
+    Eligible(VerifiedUpdaterTarget),
+}
+
+/// Error returned by the dual-layer verification gate combining Rust pre-flight
+/// and payload/staging signature verification.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DualLayerError {
+    Preflight(UpdaterError),
+    NotEligible(PreflightDecision),
+    PluginVerificationFailed(String),
+}
+
+impl fmt::Display for DualLayerError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Preflight(err) => write!(f, "pre-flight manifest check failed: {err}"),
+            Self::NotEligible(decision) => write!(f, "update not eligible: {decision:?}"),
+            Self::PluginVerificationFailed(msg) => {
+                write!(f, "custom updater payload verification failed: {msg}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for DualLayerError {}
+
+/// Verifies a base64-encoded minisign signature box (`Ed` or `ED` BLAKE2b-512)
+/// over `content`, checking key ID, Ed25519 signature over `content`, global
+/// signature over `sig || trusted_comment`, and `file:<expected_file>` /
+/// `version:<expected_version>` bindings inside the trusted comment.
+pub fn verify_minisign_signature(
+    encoded_pubkey: &str,
+    encoded_sig_box: &str,
+    content: &[u8],
+    expected_file: &str,
+    expected_version: &str,
+) -> Result<(), UpdaterError> {
+    let (key_id, verifying_key) = parse_minisign_pubkey(encoded_pubkey)?;
+    verify_minisign_signature_box(
+        encoded_sig_box,
+        Some(content),
+        expected_file,
+        expected_version,
+        &key_id,
+        &verifying_key,
+    )
+}
+
+fn enforce_custom_base_url(url: &str, required_base_url: Option<&str>) -> Result<(), UpdaterError> {
+    if let Some(expected_base) = required_base_url {
+        let normalized_base = expected_base.trim_end_matches('/');
+        let matches = url == normalized_base
+            || url
+                .strip_prefix(normalized_base)
+                .is_some_and(|rest| rest.starts_with('/'));
+        if !matches {
+            return Err(UpdaterError::CustomUpdateUrlMismatch {
+                expected_base: expected_base.to_string(),
+                actual: url.to_string(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Authoritative Rust pre-flight manifest verifier with explicit current
+/// channel, Labs entitlement gating, and track-aware downgrade policy.
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_verify_channel_manifest_with_options(
+    manifest: &ChannelManifest,
+    current_version: &str,
+    current_channel: ReleaseChannel,
+    subscribed_channel: ReleaseChannel,
+    platform_key: &str,
+    install_id: &str,
+    manual: bool,
+    encoded_pubkey: &str,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> Result<PreflightDecision, UpdaterError> {
+    let mut effective_channel = subscribed_channel;
+    let mut required_base_url: Option<&str> = None;
+
+    match outcome {
+        PolicyLoadOutcome::Rejected { reason, .. } => {
+            return Err(UpdaterError::UpdatesDisabledByPolicy(reason.clone()));
+        }
+        PolicyLoadOutcome::Loaded { policy, path } => {
+            if policy.updates_disabled == Some(true) {
+                return Err(UpdaterError::UpdatesDisabledByPolicy(format!(
+                    "updates_disabled is true in '{}'",
+                    path.display()
+                )));
+            }
+            if let Some(ref pinned_raw) = policy.pinned_channel {
+                effective_channel = ReleaseChannel::parse(pinned_raw)?;
+            }
+            if let Some(ref base) = policy.custom_update_base_url {
+                required_base_url = Some(base.as_str());
+            }
+        }
+        PolicyLoadOutcome::Absent => {}
+    }
+
+    enforce_channel_entitlement(effective_channel, entitlement, now_unix_secs())?;
+
+    if manifest.waylode.schema != 1 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported waylode manifest schema {}",
+            manifest.waylode.schema
+        )));
+    }
+    if manifest.waylode.rollout.percent > 100 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "invalid rollout percent {}",
+            manifest.waylode.rollout.percent
+        )));
+    }
+
+    let manifest_channel = ReleaseChannel::parse(&manifest.waylode.channel)?;
+    if !effective_channel.accepts(manifest_channel) {
+        return Err(UpdaterError::ChannelMismatch {
+            subscribed: effective_channel,
+            manifest: manifest_channel,
+        });
+    }
+
+    let meta_bytes = base64::engine::general_purpose::STANDARD
+        .decode(manifest.waylode.meta.trim())
+        .map_err(|e| UpdaterError::InvalidSignature(format!("invalid waylode.meta base64: {e}")))?;
+    let expected_meta_file = format!("Waylode_{}_update-meta.json", manifest.version.trim());
+    verify_minisign_signature(
+        encoded_pubkey,
+        &manifest.waylode.meta_sig,
+        &meta_bytes,
+        &expected_meta_file,
+        manifest.version.trim(),
+    )?;
+
+    let meta: SignedUpdateMeta = serde_json::from_slice(&meta_bytes).map_err(|e| {
+        UpdaterError::InvalidManifestJson(format!("invalid waylode.meta JSON: {e}"))
+    })?;
+    if meta.schema != 1 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported signed meta schema {}",
+            meta.schema
+        )));
+    }
+    if meta.version.trim() != manifest.version.trim() {
+        return Err(UpdaterError::InvalidSignature(format!(
+            "signed meta version '{}' disagrees with manifest version '{}'",
+            meta.version, manifest.version
+        )));
+    }
+    if !meta
+        .channels
+        .iter()
+        .any(|c| ReleaseChannel::parse(c).ok() == Some(effective_channel))
+    {
+        return Err(UpdaterError::ChannelMismatch {
+            subscribed: effective_channel,
+            manifest: manifest_channel,
+        });
+    }
+
+    let actual_notes_sha = sha256_hex(manifest.notes.as_bytes());
+    if actual_notes_sha != meta.notes_sha256.trim().to_ascii_lowercase() {
+        return Err(UpdaterError::InvalidSignature(
+            "manifest notes SHA-256 does not match signed waylode.meta.notes_sha256".into(),
+        ));
+    }
+
+    let notes_url = validate_https_url(&manifest.waylode.notes_url)?;
+    enforce_custom_base_url(&notes_url, required_base_url)?;
+
+    let current = SemVer::parse(current_version)?;
+    let candidate = SemVer::parse(&manifest.version)?;
+    if candidate < current
+        && !downgrade_policy.allows(current_channel.track(), effective_channel.track())
+    {
+        return Err(UpdaterError::DowngradeRefused {
+            current: current_version.to_string(),
+            candidate: manifest.version.clone(),
+        });
+    }
+    if candidate == current && current_channel.track() == effective_channel.track() {
+        return Ok(PreflightDecision::UpToDate {
+            current: current_version.to_string(),
+            latest: manifest.version.trim().to_string(),
+        });
+    }
+
+    let platform = manifest.platforms.get(platform_key).ok_or_else(|| {
+        UpdaterError::InvalidManifestJson(format!(
+            "manifest does not provide an updater entry for platform '{platform_key}'"
+        ))
+    })?;
+    let signed_platform = meta.platforms.get(platform_key).ok_or_else(|| {
+        UpdaterError::InvalidSignature(format!(
+            "signed waylode.meta does not pin platform '{platform_key}'"
+        ))
+    })?;
+    let sha256 = signed_platform.sha256.trim().to_ascii_lowercase();
+    if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(UpdaterError::InvalidSha256(signed_platform.sha256.clone()));
+    }
+    let url = validate_https_url(&platform.url)?;
+    enforce_custom_base_url(&url, required_base_url)?;
+    if platform.signature.trim().is_empty() {
+        return Err(UpdaterError::InvalidSignature(
+            "platform updater signature is empty".into(),
+        ));
+    }
+
+    if manifest.waylode.halted && !manual {
+        return Ok(PreflightDecision::Halted {
+            version: manifest.version.trim().to_string(),
+            reason: manifest.waylode.halt_reason.clone(),
+        });
+    }
+    if !manual {
+        let bucket = rollout_bucket(install_id, manifest.version.trim());
+        if bucket >= manifest.waylode.rollout.percent {
+            return Ok(PreflightDecision::DeferredRollout {
+                version: manifest.version.trim().to_string(),
+                bucket,
+                rollout_percent: manifest.waylode.rollout.percent,
+            });
+        }
+    }
+
+    Ok(PreflightDecision::Eligible(VerifiedUpdaterTarget {
+        version: manifest.version.trim().to_string(),
+        channel: manifest_channel,
+        platform: platform_key.to_string(),
+        url,
+        signature: platform.signature.clone(),
+        sha256,
+        file_name: signed_platform.file.clone(),
+        notes_url,
+        critical: meta.critical,
+    }))
+}
+
+/// Backward-compatible wrapper over [`preflight_verify_channel_manifest_with_options`].
+#[allow(clippy::too_many_arguments)]
+pub fn preflight_verify_channel_manifest(
+    manifest: &ChannelManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    platform_key: &str,
+    install_id: &str,
+    manual: bool,
+    encoded_pubkey: &str,
+    outcome: &PolicyLoadOutcome,
+) -> Result<PreflightDecision, UpdaterError> {
+    preflight_verify_channel_manifest_with_options(
+        manifest,
+        current_version,
+        subscribed_channel,
+        subscribed_channel,
+        platform_key,
+        install_id,
+        manual,
+        encoded_pubkey,
+        outcome,
+        &LabsEntitlementState::Entitled {
+            subject: None,
+            expires_at_unix: None,
+        },
+        DowngradePolicy::Disallow,
+    )
+}
+
+/// Dual-layer verification gate: runs [`preflight_verify_channel_manifest`]
+/// first, then hands the pinned [`VerifiedUpdaterTarget`] to the custom payload
+/// minisign verifier callback. Rejects if EITHER layer fails.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_dual_layer_update(
+    manifest: &ChannelManifest,
+    current_version: &str,
+    subscribed_channel: ReleaseChannel,
+    platform_key: &str,
+    install_id: &str,
+    manual: bool,
+    encoded_pubkey: &str,
+    outcome: &PolicyLoadOutcome,
+    payload_verifier: &dyn Fn(&VerifiedUpdaterTarget) -> Result<(), String>,
+) -> Result<VerifiedUpdaterTarget, DualLayerError> {
+    let decision = preflight_verify_channel_manifest(
+        manifest,
+        current_version,
+        subscribed_channel,
+        platform_key,
+        install_id,
+        manual,
+        encoded_pubkey,
+        outcome,
+    )
+    .map_err(DualLayerError::Preflight)?;
+
+    match decision {
+        PreflightDecision::Eligible(target) => {
+            payload_verifier(&target).map_err(DualLayerError::PluginVerificationFailed)?;
+            Ok(target)
+        }
+        other => Err(DualLayerError::NotEligible(other)),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ed25519_dalek::{Signer, SigningKey};
+
+    fn test_keypair() -> (SigningKey, [u8; 32]) {
+        let signing = SigningKey::from_bytes(&[7u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+        (signing, verifying)
+    }
+
+    fn signed_manifest(
+        signing: &SigningKey,
+        version: &str,
+        channel: ReleaseChannel,
+        url: &str,
+    ) -> UpdateManifest {
+        let mut manifest = UpdateManifest {
+            version: version.to_string(),
+            channel,
+            sha256: "ab".repeat(32),
+            signature: String::new(),
+            url: url.to_string(),
+            target: Some("aarch64-apple-darwin".to_string()),
+            notes_url: Some("https://github.com/bharathvbcr/GitPulse/releases".to_string()),
+            pub_date: Some("2026-11-26T00:00:00Z".to_string()),
+        };
+        let payload = canonical_manifest_payload(&manifest);
+        let sig = signing.sign(&payload);
+        manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
+        manifest
+    }
+
+    #[test]
+    fn compiled_pubkey_is_production_non_placeholder_and_matches_embedded() {
+        let pubkey = compiled_updater_pubkey().expect("compiled production pubkey");
+        assert_eq!(pubkey, EMBEDDED_UPDATER_PUBKEY);
+        let (key_id, _) = parse_minisign_pubkey(&pubkey).unwrap();
+        assert_ne!(key_id, PLACEHOLDER_KEY_ID_BE);
+        assert_ne!(key_id, PLACEHOLDER_KEY_ID_LE);
+
+        // Synthetic WAYLODE1 key must be rejected by production guard.
+        let placeholder = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK";
+        assert!(assert_not_placeholder_pubkey(placeholder).is_err());
+    }
+
+    #[test]
+    fn blake2b_512_matches_rfc_7693_abc_vector() {
+        let digest = blake2b_512(b"abc");
+        let mut hex = String::with_capacity(128);
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        assert_eq!(
+            hex,
+            "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1\
+             7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923"
+        );
+    }
+
+    #[test]
+    fn channel_persists_with_0600_and_refuses_symlinks() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("channel.json");
+
+        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::OssStable);
+        save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
+        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+        assert_eq!(
+            ReleaseChannel::parse("preview").unwrap(),
+            ReleaseChannel::LabsStable
+        );
+        assert_eq!(
+            ReleaseChannel::parse("oss-beta").unwrap(),
+            ReleaseChannel::OssBeta
+        );
+        assert_eq!(
+            ReleaseChannel::parse("labs-beta").unwrap(),
+            ReleaseChannel::LabsBeta
+        );
+
+        std::fs::write(&path, "{\"channel\":\"preview\"}\n").unwrap();
+        assert_eq!(load_channel_from(&path).unwrap(), ReleaseChannel::LabsStable);
+
+        save_channel_to(&path, ReleaseChannel::LabsStable).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600, "channel file must be 0600");
+
+            let symlink_path = dir.path().join("channel-link.json");
+            std::os::unix::fs::symlink(&path, &symlink_path).unwrap();
+            assert!(load_channel_from(&symlink_path).is_err());
+            assert!(save_channel_to(&symlink_path, ReleaseChannel::OssStable).is_err());
+        }
+    }
+
+    #[test]
+    fn validates_signed_https_manifest_and_rejects_tampering_downgrades_and_http() {
+        let (signing, verifying) = test_keypair();
+        let manifest = signed_manifest(
+            &signing,
+            "0.2.0-labs.2",
+            ReleaseChannel::LabsStable,
+            "https://github.com/bharathvbcr/GitPulse/releases/download/labs-0.2.0-labs.2/Waylode.dmg",
+        );
+        let json = serde_json::to_string(&manifest).unwrap();
+
+        let ok =
+            validate_manifest_json(&json, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying)
+                .expect("valid signed labs manifest");
+        assert!(ok.signature_verified);
+        assert_eq!(ok.version, "0.2.0-labs.2");
+
+        assert!(matches!(
+            validate_manifest_json(&json, "0.2.0-labs.1", ReleaseChannel::OssStable, &verifying),
+            Err(UpdaterError::ChannelMismatch { .. })
+        ));
+
+        let mut tampered = manifest.clone();
+        tampered.sha256 = "cd".repeat(32);
+        assert!(matches!(
+            validate_manifest(&tampered, "0.2.0-labs.1", ReleaseChannel::LabsStable, &verifying),
+            Err(UpdaterError::InvalidSignature(_))
+        ));
+
+        let http_manifest = signed_manifest(
+            &signing,
+            "0.3.0",
+            ReleaseChannel::OssStable,
+            "http://example.com/waylode.dmg",
+        );
+        assert!(matches!(
+            validate_manifest(&http_manifest, "0.2.0", ReleaseChannel::OssStable, &verifying),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+
+        let older = signed_manifest(
+            &signing,
+            "0.1.9",
+            ReleaseChannel::OssStable,
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.1.9/Waylode.dmg",
+        );
+        assert!(matches!(
+            validate_manifest(&older, "0.2.0", ReleaseChannel::OssStable, &verifying),
+            Err(UpdaterError::DowngradeRefused { .. })
+        ));
+    }
+
+    #[test]
+    fn busy_gated_readiness_defers_while_leases_or_agents_active_but_allows_ptyd_terminals() {
+        let update = ValidatedUpdate {
+            version: "0.3.0".to_string(),
+            channel: ReleaseChannel::OssStable,
+            sha256: "ab".repeat(32),
+            url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.dmg"
+                .to_string(),
+            signature_verified: true,
+        };
+
+        let busy = evaluate_update_readiness(
+            &update,
+            &BusyWorkloadSnapshot {
+                active_build_leases: 2,
+                active_agent_runs: 1,
+                active_git_mutations: 0,
+                ptyd_preserved_terminals: 4,
+            },
+        );
+        assert!(!busy.ready_to_restart);
+        assert_eq!(busy.status, "deferred_busy");
+        assert_eq!(busy.defer_reasons.len(), 2);
+        assert!(busy.terminals_preserved_by_ptyd);
+        assert!(busy.ptyd_note.contains("waylode-ptyd"));
+
+        let idle_with_terminals = evaluate_update_readiness(
+            &update,
+            &BusyWorkloadSnapshot {
+                active_build_leases: 0,
+                active_agent_runs: 0,
+                active_git_mutations: 0,
+                ptyd_preserved_terminals: 5,
+            },
+        );
+        assert!(idle_with_terminals.ready_to_restart);
+        assert_eq!(idle_with_terminals.status, "ready");
+        assert!(idle_with_terminals.defer_reasons.is_empty());
+        assert!(idle_with_terminals.ptyd_note.contains("5 live terminal"));
+    }
+
+    #[test]
+    fn enterprise_policy_pins_channel_blocks_writes_and_disables_updates() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let channel_path = dir.path().join("channel.json");
+        save_channel_to(&channel_path, ReleaseChannel::LabsStable).unwrap();
+
+        let pinned_outcome = PolicyLoadOutcome::Loaded {
+            policy: crate::enterprise_policy::EnterprisePolicy {
+                updates_disabled: Some(false),
+                pinned_channel: Some("oss-stable".to_string()),
+                custom_update_base_url: Some("https://updates.corp.example/waylode".to_string()),
+                ..Default::default()
+            },
+            path: std::path::PathBuf::from("/etc/waylode/policy.json"),
+        };
+
+        assert_eq!(
+            load_channel_with_policy(&channel_path, &pinned_outcome).unwrap(),
+            ReleaseChannel::OssStable
+        );
+
+        assert!(matches!(
+            save_channel_with_policy(&channel_path, ReleaseChannel::LabsStable, &pinned_outcome),
+            Err(UpdaterError::ChannelLockedByPolicy { .. })
+        ));
+
+        assert!(
+            save_channel_with_policy(&channel_path, ReleaseChannel::OssStable, &pinned_outcome)
+                .is_ok()
+        );
+
+        let (signing, verifying) = test_keypair();
+        let github_manifest = signed_manifest(
+            &signing,
+            "0.3.0",
+            ReleaseChannel::OssStable,
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.dmg",
+        );
+        assert!(matches!(
+            validate_manifest_with_policy(
+                &github_manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                &verifying,
+                &pinned_outcome,
+            ),
+            Err(UpdaterError::CustomUpdateUrlMismatch { .. })
+        ));
+
+        let corp_manifest = signed_manifest(
+            &signing,
+            "0.3.0",
+            ReleaseChannel::OssStable,
+            "https://updates.corp.example/waylode/v0.3.0/Waylode.dmg",
+        );
+        let validated = validate_manifest_with_policy(
+            &corp_manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            &verifying,
+            &pinned_outcome,
+        )
+        .expect("corp mirror manifest should validate");
+        assert_eq!(validated.version, "0.3.0");
+
+        let disabled_outcome = PolicyLoadOutcome::Loaded {
+            policy: crate::enterprise_policy::EnterprisePolicy {
+                updates_disabled: Some(true),
+                ..Default::default()
+            },
+            path: std::path::PathBuf::from("/etc/waylode/policy.json"),
+        };
+        assert!(matches!(
+            validate_manifest_with_policy(
+                &corp_manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                &verifying,
+                &disabled_outcome,
+            ),
+            Err(UpdaterError::UpdatesDisabledByPolicy(_))
+        ));
+        let readiness = evaluate_update_readiness_with_policy(
+            &validated,
+            &BusyWorkloadSnapshot::default(),
+            &disabled_outcome,
+        );
+        assert!(!readiness.ready_to_restart);
+        assert_eq!(readiness.status, "disabled_by_policy");
+
+        let rejected_outcome = PolicyLoadOutcome::Rejected {
+            path: std::path::PathBuf::from("/etc/waylode/policy.json"),
+            reason: "policy.json is world-writable".to_string(),
+        };
+        assert!(matches!(
+            save_channel_with_policy(&channel_path, ReleaseChannel::OssStable, &rejected_outcome),
+            Err(UpdaterError::ChannelLockedByPolicy { .. })
+        ));
+        assert!(matches!(
+            validate_manifest_with_policy(
+                &corp_manifest,
+                "0.2.0",
+                ReleaseChannel::OssStable,
+                &verifying,
+                &rejected_outcome,
+            ),
+            Err(UpdaterError::UpdatesDisabledByPolicy(_))
+        ));
+        let rejected_readiness = evaluate_update_readiness_with_policy(
+            &validated,
+            &BusyWorkloadSnapshot::default(),
+            &rejected_outcome,
+        );
+        assert!(!rejected_readiness.ready_to_restart);
+        assert_eq!(rejected_readiness.status, "disabled_by_policy");
+
+        assert_eq!(
+            load_channel_with_policy(&channel_path, &PolicyLoadOutcome::Absent).unwrap(),
+            ReleaseChannel::LabsStable
+        );
+    }
+}

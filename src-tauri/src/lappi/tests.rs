@@ -942,6 +942,7 @@ fn switches(ask: bool, record: bool) -> crate::tool_config::LappiSettings {
         ask_on_ambiguous_commit_type: ask,
         ask_on_pr_triage: false,
         record_caller_data: record,
+        ..Default::default()
     }
 }
 
@@ -1387,6 +1388,7 @@ fn both_switches_default_off_and_a_malformed_block_stays_off() {
         ask_on_ambiguous_commit_type: true,
         ask_on_pr_triage: false,
         record_caller_data: false,
+        ..Default::default()
     })
     .expect("save");
     crate::tool_config::invalidate_cache();
@@ -1573,6 +1575,7 @@ fn production_lappi_backend_persists_switches_and_reports_socket_availability() 
         ask_on_ambiguous_commit_type: true,
         ask_on_pr_triage: true,
         record_caller_data: false,
+        ..Default::default()
     };
     let saved = backend.save(next.clone()).expect("save settings");
     assert_eq!(saved.settings, next);
