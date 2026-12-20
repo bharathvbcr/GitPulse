@@ -398,7 +398,7 @@ impl Session {
         target: MaviTarget,
         mode: String,
         model: Option<String>,
-        config: crate::codex_app_server::CodexLaunchConfig,
+        config: crate::remote::codex_app_server::CodexLaunchConfig,
         emit: Emit,
         resumed: Option<String>,
     ) -> Result<Arc<Session>, String> {
@@ -3153,8 +3153,10 @@ mod live_resume {
 #[cfg(all(test, unix))]
 mod codex_session_tests {
     use super::*;
-    use crate::codex_app_server::{CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode};
     use crate::procguard::LockedSpawn;
+    use crate::remote::codex_app_server::{
+        CodexApprovalPolicy, CodexLaunchConfig, CodexSandboxMode,
+    };
     use std::os::unix::fs::PermissionsExt;
 
     type Seen = Arc<Mutex<Vec<(&'static str, Value)>>>;

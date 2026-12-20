@@ -24,7 +24,6 @@ pub mod campaigns;
 pub mod ci_local;
 pub mod cli;
 pub mod codeintel;
-pub mod codex_app_server;
 #[cfg(feature = "gui")]
 pub mod commands;
 pub mod core_extension;
@@ -96,8 +95,6 @@ pub mod workspace_pack;
 #[cfg(all(test, unix))]
 mod private_group_live_tests;
 pub mod procguard;
-pub mod ptyd_handoff;
-#[cfg(feature = "remote-relay")]
 pub mod remote;
 pub mod repository_trust;
 pub(crate) mod rt;

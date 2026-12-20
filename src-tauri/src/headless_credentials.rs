@@ -13,18 +13,12 @@
 //! - Sealed files are opened with `O_NOFOLLOW`, rejecting symlinks, non-regular
 //!   files, and any group/world/execute/special permission bits.
 //! - Relay trust anchor files additionally enforce the same-UID agent
-//!   invariant (`remote/revocations.rs`): they must be read-only (`0400`) and
+//!   invariant: they must be read-only (`0400`) and
 //!   either root-owned (`uid == 0`) or on a read-only mount (`ST_RDONLY`, e.g.
 //!   systemd `LoadCredential`). Same-UID agent-writable files (`0600` or
 //!   writable-fs `0400`) are rejected fail-closed.
 //! - Error messages never echo raw secret payloads.
 
-#[cfg(feature = "remote-relay")]
-use crate::remote::config::KeychainStatus;
-#[cfg(feature = "remote-relay")]
-use crate::remote::revocations::{
-    HOST_ED25519_SEED_ACCOUNT, HOST_NOISE_X25519_ACCOUNT, IDENTITY_PUB_ACCOUNT,
-};
 use crate::secitem::GenericPasswords;
 use base64::Engine;
 use std::collections::HashMap;
@@ -378,22 +372,7 @@ fn decode_anchor_bytes_or_text(bytes: &[u8], account: &str) -> Result<Zeroizing<
     decode_anchor_material_32(text, account)
 }
 
-/// Returns true if any headless trust anchor source (claimed FD containing a
-/// trust anchor, `WAYLODE_TRUST_ANCHOR_FILE`, or `WAYLODE_TRUST_ANCHOR_DIR`)
-/// is configured.
-#[cfg(feature = "remote-relay")]
-pub fn is_trust_anchor_configured() -> bool {
-    if get_fd_secret(IDENTITY_PUB_ACCOUNT).is_some()
-        || get_fd_secret(HOST_ED25519_SEED_ACCOUNT).is_some()
-        || get_fd_secret(HOST_NOISE_X25519_ACCOUNT).is_some()
-    {
-        return true;
-    }
-    non_empty_env_path(TRUST_ANCHOR_FILE_ENV).is_some()
-        || non_empty_env_path(TRUST_ANCHOR_DIR_ENV).is_some()
-}
-
-/// Reads a single 32-byte relay trust anchor (`account`) from the claimed FD,
+/// Reads a single 32-byte trust anchor (`account`) from the claimed FD,
 /// `WAYLODE_TRUST_ANCHOR_FILE`, or `WAYLODE_TRUST_ANCHOR_DIR`.
 pub fn read_trust_anchor_32(account: &str) -> Result<Zeroizing<[u8; 32]>, String> {
     if let Some(secret) = get_fd_secret(account) {
@@ -422,30 +401,6 @@ pub fn read_trust_anchor_32(account: &str) -> Result<Zeroizing<[u8; 32]>, String
     Err(format!(
         "OS Secret Service trust anchor is not provisioned on this platform. {TRUST_ANCHOR_REMEDIATION_HINT}"
     ))
-}
-
-/// Non-blocking probe for headless trust anchor readiness on non-macOS Unix.
-#[cfg(feature = "remote-relay")]
-pub fn probe_trust_anchor_status(access_group: &str) -> KeychainStatus {
-    if !is_trust_anchor_configured() {
-        return KeychainStatus::Unavailable {
-            reason: format!(
-                "OS Secret Service trust anchor is not provisioned on this platform. {TRUST_ANCHOR_REMEDIATION_HINT}"
-            ),
-        };
-    }
-    for account in [
-        IDENTITY_PUB_ACCOUNT,
-        HOST_ED25519_SEED_ACCOUNT,
-        HOST_NOISE_X25519_ACCOUNT,
-    ] {
-        if let Err(err) = read_trust_anchor_32(account) {
-            return KeychainStatus::Unavailable { reason: err };
-        }
-    }
-    KeychainStatus::Unlocked {
-        access_group: access_group.to_string(),
-    }
 }
 
 fn read_user_credential_map(
@@ -744,26 +699,13 @@ mod tests {
         let read_fd = fds[0];
         let write_fd = fds[1];
 
-        let payload = {
-            #[cfg(feature = "remote-relay")]
-            {
-                let anchor_hex = "11".repeat(32);
-                format!(
-                    r#"{{"{}":"{}","{}":"{}","{}":"{}","ANTHROPIC_API_KEY":"sk-ant-fd-test-key-0123456789","github:octocat":"tok-fake-forge-value-12345"}}"#,
-                    IDENTITY_PUB_ACCOUNT,
-                    anchor_hex,
-                    HOST_ED25519_SEED_ACCOUNT,
-                    "22".repeat(32),
-                    HOST_NOISE_X25519_ACCOUNT,
-                    "33".repeat(32),
-                )
-            }
-            #[cfg(not(feature = "remote-relay"))]
-            {
-                r#"{"ANTHROPIC_API_KEY":"sk-ant-fd-test-key-0123456789","github:octocat":"tok-fake-forge-value-12345"}"#
-                    .to_string()
-            }
-        };
+        let anchor_hex = "11".repeat(32);
+        let payload = format!(
+            r#"{{"identity-pub":"{}","host-ed25519-seed":"{}","host-noise-x25519":"{}","ANTHROPIC_API_KEY":"sk-ant-fd-test-key-0123456789","github:octocat":"tok-fake-forge-value-12345"}}"#,
+            anchor_hex,
+            "22".repeat(32),
+            "33".repeat(32),
+        );
         {
             let mut writer = unsafe { std::fs::File::from_raw_fd(write_fd) };
             writer.write_all(payload.as_bytes()).unwrap();
@@ -781,25 +723,15 @@ mod tests {
         assert_eq!(rc, -1, "credential FD must be closed after claim");
 
         // Verify trust anchors, Claude key, and forge token are readable.
-        #[cfg(feature = "remote-relay")]
-        {
-            assert_eq!(
-                *read_trust_anchor_32(IDENTITY_PUB_ACCOUNT).unwrap(),
-                [0x11; 32]
-            );
-            assert_eq!(
-                *read_trust_anchor_32(HOST_ED25519_SEED_ACCOUNT).unwrap(),
-                [0x22; 32]
-            );
-            assert_eq!(
-                *read_trust_anchor_32(HOST_NOISE_X25519_ACCOUNT).unwrap(),
-                [0x33; 32]
-            );
-            assert!(matches!(
-                probe_trust_anchor_status("test-group"),
-                KeychainStatus::Unlocked { .. }
-            ));
-        }
+        assert_eq!(*read_trust_anchor_32("identity-pub").unwrap(), [0x11; 32]);
+        assert_eq!(
+            *read_trust_anchor_32("host-ed25519-seed").unwrap(),
+            [0x22; 32]
+        );
+        assert_eq!(
+            *read_trust_anchor_32("host-noise-x25519").unwrap(),
+            [0x33; 32]
+        );
         assert_eq!(
             read_forge_token("github", "octocat")
                 .unwrap()

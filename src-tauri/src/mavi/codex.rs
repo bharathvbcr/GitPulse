@@ -9,7 +9,7 @@ use crate::acp::protocol::{
     AcpPermissionDecision, ContentBlock, SessionUpdate, SessionUpdateNotification, StopReason,
 };
 use crate::acp::{AcpClient, AcpEvent, AcpLaunchConfig};
-use crate::codex_app_server::{
+use crate::remote::codex_app_server::{
     CodexAppServerClient, CodexApprovalPolicy, CodexApprovalRequest, CodexLaunchConfig,
     CodexNotification, CodexSandboxMode,
 };

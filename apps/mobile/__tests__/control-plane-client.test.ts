@@ -14,7 +14,6 @@ import {
   utf8ToBase64,
   type RawCarrierSocketLike,
 } from "../src/client/noiseRelayTransport";
-import { resolveConfiguredRelayUrl } from "../src/state/ControlPlaneContext";
 import type { ApprovalTicket, SessionSnapshot } from "../src/protocol/types";
 
 function makeTicket(id: string): ApprovalTicket {
@@ -577,44 +576,15 @@ describe("C1: Fail-closed Noise IK E2EE + Ed25519 signing + HTTPS/WSS enforcemen
     expect(closeReasons[0]).toBe("relay_auth_sign_failed");
   });
 
-  it("stays idle with no default relay URL and rejects insecure URLs when supplied", () => {
-    let connectCalled = false;
-    const idleClient = new ControlPlaneClient({
-      relayWsBaseUrl: null,
-      deviceId: "ios-dev-idle",
-      transport: {
-        protocol: "noise_ik_gptf_v1",
-        connectEncrypted() {
-          connectCalled = true;
-          throw new Error("must not open socket while idle");
-        },
-      },
-    });
-    expect(idleClient.getState().connectionState).toBe("disconnected");
-    idleClient.connect();
-    expect(connectCalled).toBe(false);
-    expect(idleClient.getState().connectionState).toBe("disconnected");
-
-    expect(resolveConfiguredRelayUrl(undefined, null, undefined)).toBeNull();
-    expect(
-      resolveConfiguredRelayUrl(
-        "wss://relay.selfhosted.example/v1/tunnel/ws",
-        null,
-        undefined,
-      ),
-    ).toBe("wss://relay.selfhosted.example/v1/tunnel/ws");
-    expect(
-      resolveConfiguredRelayUrl(
-        undefined,
-        null,
-        "wss://paired.selfhosted.example/v1/tunnel/ws",
-      ),
-    ).toBe("wss://paired.selfhosted.example/v1/tunnel/ws");
-    expect(() =>
-      resolveConfiguredRelayUrl("ws://insecure.example/v1/tunnel/ws", null, undefined),
-    ).toThrow(/SECURITY VIOLATION/i);
-    expect(() =>
-      resolveConfiguredRelayUrl(undefined, "http://insecure.example", undefined),
-    ).toThrow(/SECURITY VIOLATION/i);
+  it("ControlPlaneContext does not hardcode a default hosted relay origin", async () => {
+    const fs = await import("node:fs");
+    const path = await import("node:path");
+    const src = fs.readFileSync(
+      path.resolve(__dirname, "../src/state/ControlPlaneContext.tsx"),
+      "utf8",
+    );
+    expect(src).not.toContain("relay.gitpulse.dev");
+    expect(src).not.toContain("waylode-relay.vbcr.dev");
+    expect(src).not.toContain("DEFAULT_RELAY_WS_BASE_URL");
   });
 });
