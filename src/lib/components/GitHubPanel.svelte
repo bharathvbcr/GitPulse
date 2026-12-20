@@ -97,11 +97,23 @@
     filterReleases,
     PR_FACET_LABELS,
     PR_FACETS,
+    PR_SORT_LABELS,
+    PR_SORT_ORDERS,
     prFacetCounts,
     relativeAge,
     runsOnBranch,
+    sortPullRequestsByRisk,
     type PrFacet,
+    type PrSortOrder,
   } from "../github/remoteFilter";
+  import {
+    cachePrTriageBatch,
+    prTriageCache,
+    prTriageCacheKey,
+    runPrTriageBatch,
+    triageRiskTone,
+    type PrTriageBatchEntry,
+  } from "../stores/lappiStore";
   import { formatError } from "../ui/formatError";
   import { describeFailure } from "../ui/copy/describeFailure";
   import { reportPanelError } from "../diagnostics/report";
@@ -223,6 +235,8 @@
      number and the rows under it cannot disagree. */
   let prFacet = $state<PrFacet>("all");
   let prQuery = $state("");
+  let prSort = $state<PrSortOrder>("default");
+  let prTriageBatchGuard: AsyncGuard | null = null;
   let issueQuery = $state("");
   /**
    * Latest release only, by default. The backend fetches up to fifty and the
@@ -245,8 +259,65 @@
   /** Collapses the CI:local report without discarding it. */
   let ciReportOpen = $state(true);
 
+  function cachedTriageFor(
+    repoPath: string | null | undefined,
+    pr: { number: number; head_oid?: string },
+  ): PrTriageBatchEntry | undefined {
+    if (!repoPath) return undefined;
+    return $prTriageCache[prTriageCacheKey(repoPath, pr.number, pr.head_oid)];
+  }
+
+  $effect(() => {
+    const repoPath = $repoStore.currentPath;
+    const prs = ctx?.pull_requests ?? [];
+    if (!repoPath || prs.length === 0) {
+      prTriageBatchGuard?.cancel();
+      return;
+    }
+    const cacheSnapshot = $prTriageCache;
+    const missing = prs.filter(
+      (pr) => !cacheSnapshot[prTriageCacheKey(repoPath, pr.number, pr.head_oid)],
+    );
+    if (missing.length === 0) return;
+
+    prTriageBatchGuard?.cancel();
+    const guard = createAsyncGuard();
+    prTriageBatchGuard = guard;
+    const requestedHeadOids = new Map<number, string>();
+    const payload = missing.map((pr) => {
+      const oid = pr.head_oid ?? "";
+      requestedHeadOids.set(pr.number, oid);
+      return {
+        number: pr.number,
+        base_ref: pr.base_ref,
+        head_ref: pr.head_ref,
+        head_oid: pr.head_oid || null,
+      };
+    });
+    void runPrTriageBatch(repoPath, payload)
+      .then((report) => {
+        if (guard.isLive() && report?.items?.length) {
+          cachePrTriageBatch(repoPath, report.items, requestedHeadOids);
+        }
+      })
+      .catch(() => {
+        // Local batch triage is advisory; leave uncached rows as unknown without disrupting the panel.
+      });
+    return () => {
+      guard.cancel();
+    };
+  });
+
   const prCounts = $derived(prFacetCounts(ctx?.pull_requests ?? []));
-  const visiblePrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const filteredPrs = $derived(filterPullRequests(ctx?.pull_requests ?? [], prFacet, prQuery));
+  const visiblePrs = $derived(
+    prSort === "risk"
+      ? sortPullRequestsByRisk(
+          filteredPrs,
+          (pr) => cachedTriageFor($repoStore.currentPath, pr)?.deterministic_risk,
+        )
+      : filteredPrs,
+  );
   const visibleIssues = $derived(filterIssues(ctx?.issues ?? [], issueQuery));
 
   // Shared backend-cached cross-PR merge order & conflict report.
@@ -1313,6 +1384,20 @@
                   </button>
                 {/each}
               </div>
+              <div class="gp-segmented" role="group" aria-label="Sort pull requests" data-testid="pr-sort-control">
+                {#each PR_SORT_ORDERS as candidate (candidate)}
+                  <button
+                    type="button"
+                    aria-pressed={prSort === candidate}
+                    data-active={prSort === candidate ? "true" : "false"}
+                    onclick={() => (prSort = candidate)}
+                    class="gp-seg-btn"
+                    data-testid={`pr-sort-${candidate}`}
+                  >
+                    <span>{PR_SORT_LABELS[candidate]}</span>
+                  </button>
+                {/each}
+              </div>
               <label class="relative flex-1 min-w-44">
                 <Search size={12} class="absolute left-2.5 top-1/2 -translate-y-1/2 text-textMuted pointer-events-none" />
                 <input
@@ -1344,12 +1429,32 @@
               <div class="space-y-2">
                 {#each visiblePrs as pr (pr.number)}
                   {@const orderEntry = orderByPr.get(pr.number) ?? null}
+                  {@const rowTriage = cachedTriageFor($repoStore.currentPath, pr)}
+                  {@const rowRisk = rowTriage?.deterministic_risk ?? "unknown"}
                   <div class="gp-card p-3.5 transition-colors hover:border-accent/35">
                   <div class="flex items-start justify-between gap-3">
                     <div class="min-w-0">
                       <div class="flex items-center gap-2 text-textPrimary font-medium flex-wrap">
                         <GitPullRequest size={14} class="text-accent shrink-0" />
                         <span class="truncate">#{pr.number} {pr.title}</span>
+                        <span
+                          class="gp-chip"
+                          data-tone={triageRiskTone(rowRisk)}
+                          data-testid="pr-row-risk"
+                          title={rowTriage?.reasons?.join(" ") || "Local diff unavailable; open PR details to inspect."}
+                        >
+                          {rowRisk} risk
+                        </span>
+                        {#if (rowTriage?.stack_conflict_prs ?? 0) > 0}
+                          <span
+                            class="gp-chip"
+                            data-tone="warn"
+                            data-testid="pr-row-stack-conflict"
+                            title={`Overlaps with ${rowTriage?.stack_conflict_prs} locally fetched PR(s) across ${rowTriage?.stack_conflict_files} file(s)`}
+                          >
+                            {rowTriage?.stack_conflict_prs} stack overlap
+                          </span>
+                        {/if}
                         <FreshnessBadge freshness={prHeadFreshness($freshnessStore.byRevision, pr)} />
                         {#if orderEntry}
                           <span

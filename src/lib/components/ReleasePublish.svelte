@@ -38,6 +38,8 @@
   let releaseTag = $state("");
   let releaseMessage = $state("");
   let releaseConfirmed = $state(false);
+  let signTag = $state(false);
+  let signingKey = $state("");
   /** Once the person types a tag, a later tag-list refresh must not replace it. */
   let tagEdited = $state(false);
   /** Once the person types a message, the tag no longer rewrites it. */
@@ -70,6 +72,8 @@
     untrack(() => {
       open = false;
       releaseConfirmed = false;
+      signTag = false;
+      signingKey = "";
       tagEdited = false;
       messageEdited = false;
       error = null;
@@ -102,7 +106,12 @@
     error = null;
     secretScanBlocked = false;
     try {
-      const outcome = await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets);
+      const outcome = signTag
+        ? await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets, {
+            sign: true,
+            signingKey: signingKey.trim() || undefined,
+          })
+        : await repoStore.publishRelease(tag, releaseMessage.trim() || `Release ${tag}`, allowSecrets);
       if ($repoStore.currentPath !== repo) {
         // The push ran in the repository it was asked for; the reader moved on.
         // A pushed tag is not undone by switching tabs, so say what happened
@@ -117,6 +126,8 @@
         return;
       }
       releaseConfirmed = false;
+      signTag = false;
+      signingKey = "";
       open = false;
       tagEdited = false;
       messageEdited = false;
@@ -183,6 +194,22 @@
         oninput={(event) => editTag(event.currentTarget.value)}
       />
       <input class="gp-field w-full" maxlength="4096" placeholder="Release message" aria-label="Release message" bind:value={releaseMessage} oninput={() => (messageEdited = true)} />
+      <div class="rounded-lg bg-surfaceHover p-2 space-y-2">
+        <Checkbox
+          checked={signTag}
+          onchange={(next) => (signTag = next)}
+          label="Sign tag"
+          description="Sign the release tag with Git's configured GPG or SSH key."
+        />
+        {#if signTag}
+          <input
+            class="gp-field w-full font-mono"
+            placeholder="Signing key ID or path (optional)"
+            aria-label="Signing key"
+            bind:value={signingKey}
+          />
+        {/if}
+      </div>
       <div class="rounded-lg bg-surfaceHover p-2">
         <Checkbox
           checked={releaseConfirmed}

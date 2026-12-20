@@ -266,6 +266,7 @@ export const CONTRACTS = Object.freeze([
   { label: "word-diff", rustPath: rust("diff", "word_diff.rs"), tsPath: ts("diff", "wordDiff.ts"), structs: ["IntraLineDiff"] },
   { label: "conflict", rustPath: rust("diff", "conflict.rs"), tsPath: ts("diff", "conflict.ts"), structs: ["ConflictDocument", "ConflictChunk"] },
   { label: "conflict-session", rustPath: rust("diff", "conflict_session.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["ConflictSnapshot", "ConflictStage", "ConflictSaveRequest", "ConflictSaveOutcome"] },
+  { label: "conflict-bulk-mergetool", rustPath: rust("engine", "git_writer.rs"), tsPath: ts("diff", "conflictSession.ts"), structs: ["MergetoolConfig", "BulkResolveFileError", "BulkResolveConflictsOutcome"] },
   // The trusted-folder settings pane. `refused` and `live` are what keep a
   // folder that cannot be trusted, or one that was replaced, from reading as
   // approved; a rename on either side would read as `undefined`.

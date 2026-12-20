@@ -1,7 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { spawn } from "node:child_process";
+import { randomBytes } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createConnection, createServer as createNetServer } from "node:net";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it, vi } from "vitest";
 import {
   ARMS,
   buildInterleavedSchedule,
@@ -10,7 +17,9 @@ import {
   checkInterleaving,
   checkLiveDisplayEnvironment,
   computeSpread,
+  connectPtydWithRetry,
   countDsrReplies,
+  createChildProcessMonitor,
   discoverRendererPid,
   encodePtydFrame,
   evaluateStage1Verdict,
@@ -24,9 +33,14 @@ import {
   parseMacOsPsThreads,
   parseMacOsRssMib,
   PTYD_PROTOCOL,
+  PTYD_SOCKET_NAME,
   PtydFrameDecoder,
+  PtydUnixClient,
   renderMarkdownReport,
   STAGE1_GPUI_TRADEOFFS,
+  startXtermWebglBridge,
+  terminateChildProcess,
+  waitForFileOrAbort,
   type AbRunRecord,
 } from "./stage1-ab-bench.mjs";
 
@@ -341,4 +355,328 @@ describe("stage1-ab-bench: fail-closed Stage 1 verdict & reporting", () => {
     expect(md).toContain("vendored Tauri fork");
     expect(md).toContain("Windows waylode-ptyd transport gap");
   });
+});
+
+const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+
+function findBuiltPtydBinary(): string | null {
+  if (process.platform === "win32") return null;
+  const candidates = [
+    process.env.WAYLODE_PTYD_BIN,
+    path.join(REPO_ROOT, "src-tauri", "target", "release", "waylode-ptyd"),
+    path.join(REPO_ROOT, "src-tauri", "target", "debug", "waylode-ptyd"),
+  ];
+  for (const candidate of candidates) {
+    if (candidate && existsSync(candidate)) return candidate;
+  }
+  return null;
+}
+
+/**
+ * Opens a minimal RFC 6455 WebSocket upgrade request to the local
+ * `startXtermWebglBridge` HTTP server and resolves once the 101 Switching
+ * Protocols response arrives.
+ */
+function openBridgeWebSocket(
+  port: number,
+  sessionId: string,
+): Promise<{ socket: import("node:net").Socket; closed: Promise<void> }> {
+  return new Promise((resolve, reject) => {
+    const socket = createConnection({ host: "127.0.0.1", port });
+    const key = randomBytes(16).toString("base64");
+    const closed = new Promise<void>((res) => {
+      socket.once("close", () => res());
+    });
+    let upgraded = false;
+    let buf = "";
+
+    socket.once("connect", () => {
+      socket.write(
+        `GET /ws?session=${encodeURIComponent(sessionId)} HTTP/1.1\r\n` +
+          `Host: 127.0.0.1:${port}\r\n` +
+          "Upgrade: websocket\r\n" +
+          "Connection: Upgrade\r\n" +
+          `Sec-WebSocket-Key: ${key}\r\n` +
+          "Sec-WebSocket-Version: 13\r\n\r\n",
+      );
+    });
+
+    const onData = (chunk: Buffer) => {
+      if (upgraded) return;
+      buf += chunk.toString("latin1");
+      if (buf.includes("\r\n\r\n")) {
+        upgraded = true;
+        socket.off("data", onData);
+        if (!buf.startsWith("HTTP/1.1 101")) {
+          socket.destroy();
+          reject(new Error(`Unexpected WebSocket upgrade response: ${buf.split("\r\n")[0]}`));
+          return;
+        }
+        resolve({ socket, closed });
+      }
+    };
+    socket.on("data", onData);
+    socket.once("error", (err) => {
+      if (!upgraded) reject(err);
+    });
+  });
+}
+
+describe("stage1-ab-bench: single-client handoff & arm error surfacing", () => {
+  it("fails fast with exit code and captured stderr when a renderer exits before resultFile appears", async () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-proc-"));
+    const resultFile = path.join(workDir, "never-created.json");
+    const proc = spawn(
+      process.execPath,
+      [
+        "-e",
+        'process.stderr.write("failed to connect to waylode-ptyd: Another Waylode window is connected\\n"); process.exit(1);',
+      ],
+      { stdio: ["ignore", "ignore", "pipe"] },
+    );
+    const monitor = createChildProcessMonitor(proc, "waylode-gpui-term");
+    try {
+      await expect(
+        waitForFileOrAbort(resultFile, 5_000, { processMonitor: monitor }),
+      ).rejects.toThrow(/waylode-gpui-term exited unexpectedly \(exit code 1\)[\s\S]*Another Waylode window is connected/);
+    } finally {
+      await terminateChildProcess(proc);
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("escalates SIGTERM to SIGKILL when a renderer process ignores SIGTERM", async () => {
+    const proc = spawn(
+      process.execPath,
+      ["-e", 'process.on("SIGTERM", () => {}); setInterval(() => {}, 1000);'],
+      { stdio: "ignore" },
+    );
+    // Give Node a moment to register the SIGTERM handler.
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    await terminateChildProcess(proc, { sigtermTimeoutMs: 150, sigkillTimeoutMs: 2_000 });
+    expect(proc.exitCode !== null || proc.signalCode !== null).toBe(true);
+  });
+
+  it.runIf(process.platform !== "win32")(
+    "enforces single-client handoff and logs bridge connect errors over a PROTOCOL 6 Unix socket",
+    async () => {
+      const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-mock-ptyd-"));
+      const socketPath = path.join(workDir, PTYD_SOCKET_NAME);
+      const sessions = new Set<string>();
+      const attachedSessions: string[] = [];
+      const killedSessions: string[] = [];
+      let activeClient: import("node:net").Socket | null = null;
+
+      const server = createNetServer((conn) => {
+        const decoder = new PtydFrameDecoder();
+        conn.on("data", (chunk) => {
+          for (const { header } of decoder.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk))) {
+            const id = header.id as number;
+            if (header.op === "hello") {
+              if (activeClient && activeClient !== conn) {
+                conn.write(
+                  encodePtydFrame({
+                    kind: "reply",
+                    id,
+                    error: "Another Waylode window is connected to this terminal host.",
+                  }),
+                );
+                conn.end();
+                continue;
+              }
+              activeClient = conn;
+              conn.write(
+                encodePtydFrame({
+                  kind: "reply",
+                  id,
+                  ok: { protocol: PTYD_PROTOCOL, build: "test", pid: process.pid, sessions: sessions.size },
+                }),
+              );
+            } else if (header.op === "spawn") {
+              const req = header.request as { session_id: string };
+              sessions.add(req.session_id);
+              conn.write(encodePtydFrame({ kind: "reply", id, ok: { session: req.session_id } }));
+            } else if (header.op === "attach") {
+              attachedSessions.push(String(header.session));
+              conn.write(encodePtydFrame({ kind: "reply", id, ok: { attached: true } }));
+            } else if (header.op === "kill") {
+              const sid = String(header.session);
+              sessions.delete(sid);
+              killedSessions.push(sid);
+              conn.write(encodePtydFrame({ kind: "reply", id, ok: { killed: true } }));
+            }
+          }
+        });
+        conn.on("close", () => {
+          if (activeClient === conn) activeClient = null;
+        });
+      });
+
+      await new Promise<void>((resolve) => server.listen(socketPath, () => resolve()));
+      const bridge = await startXtermWebglBridge(socketPath, 80, 24);
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      let controlClient: PtydUnixClient | null = null;
+
+      try {
+        controlClient = await PtydUnixClient.connect(socketPath, "stage1-ab-controller");
+        const sessionId = "handoff-mock-session";
+        await controlClient.request({
+          op: "spawn",
+          request: { session_id: sessionId },
+        });
+
+        // While controlClient is held open, a second client is rejected.
+        await expect(PtydUnixClient.connect(socketPath, "second-client")).rejects.toThrow(
+          /Another Waylode window is connected to this terminal host\./,
+        );
+
+        // Bridge connect attempt while controlClient is open logs to stderr and notifies onError.
+        const bridgeErrorPromise = new Promise<Error>((resolve) => {
+          const unsub = bridge.onError((err) => {
+            unsub();
+            resolve(err);
+          });
+        });
+        const rejectedWs = await openBridgeWebSocket(bridge.port, sessionId);
+        const bridgeErr = await bridgeErrorPromise;
+        await rejectedWs.closed;
+        expect(bridgeErr.message).toContain("Another Waylode window is connected to this terminal host.");
+        const logged = stderrSpy.mock.calls.map(([chunk]) => String(chunk)).join("");
+        expect(logged).toContain("[stage1-ab xterm-webgl bridge]");
+        expect(logged).toContain("Another Waylode window is connected to this terminal host.");
+
+        // waitForFileOrAbort rejects immediately when the bridge has recorded an error.
+        await expect(
+          waitForFileOrAbort(path.join(workDir, "missing.json"), 5_000, { bridge }),
+        ).rejects.toThrow(/xterm-webgl bridge failed/);
+
+        // Release controlClient so the renderer arm can attach.
+        bridge.clearError();
+        await controlClient.close();
+        controlClient = null;
+
+        const rendererClient = await PtydUnixClient.connect(socketPath, "stage1-ab-gpui");
+        await rendererClient.request({ op: "attach", session: sessionId, rows: 24, cols: 80 });
+        await rendererClient.close();
+
+        // Bridge WebSocket also attaches cleanly and releases its client on closeActiveClients().
+        const ws = await openBridgeWebSocket(bridge.port, sessionId);
+        await new Promise((resolve) => setTimeout(resolve, 100));
+        expect(bridge.getLastError()).toBeNull();
+        expect(attachedSessions).toEqual([sessionId, sessionId]);
+        await bridge.closeActiveClients();
+        await ws.closed;
+
+        // Reconnect controlClient and kill the session.
+        controlClient = await connectPtydWithRetry(socketPath, "stage1-ab-controller");
+        await controlClient.request({ op: "kill", session: sessionId });
+        expect(killedSessions).toEqual([sessionId]);
+      } finally {
+        stderrSpy.mockRestore();
+        if (controlClient) await controlClient.close();
+        await bridge.close();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+  );
+
+  const builtPtydBin = findBuiltPtydBinary();
+  it.runIf(Boolean(builtPtydBin))(
+    "verifies live waylode-ptyd single-client rejection, handoff, bridge error logging, and kill",
+    async () => {
+      const ptydBin = builtPtydBin as string;
+      const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-live-ptyd-"));
+      const ptydDir = path.join(workDir, "ptyd");
+      mkdirSync(ptydDir, { recursive: true });
+      const socketPath = path.join(ptydDir, PTYD_SOCKET_NAME);
+
+      const ptydProc = spawn(ptydBin, ["--dir", ptydDir, "--idle-exit-ms", "30000"], {
+        stdio: "ignore",
+      });
+      const bridge = await startXtermWebglBridge(socketPath, 80, 24);
+      const stderrSpy = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
+      let controlClient: PtydUnixClient | null = null;
+      let secondClient: PtydUnixClient | null = null;
+
+      try {
+        await waitForFileOrAbort(socketPath, 10_000);
+        controlClient = await PtydUnixClient.connect(socketPath, "stage1-ab-controller");
+
+        const sessionId = `term-${process.pid}-1`;
+        let spawned = false;
+        try {
+          await controlClient.request({
+            op: "spawn",
+            request: {
+              session_id: sessionId,
+              place: { kind: "task", cwd: REPO_ROOT },
+              rows: 24,
+              cols: 80,
+              program: process.execPath,
+              args: ["-e", "setTimeout(() => {}, 30000)"],
+              env: null,
+              run_id: sessionId,
+            },
+          });
+          spawned = true;
+        } catch (err) {
+          const msg = err instanceof Error ? err.message : String(err);
+          if (!msg.includes("REPOSITORY_TRUST_REQUIRED")) throw err;
+        }
+
+        // Holding controlClient open triggers waylode-ptyd's single-client rejection.
+        await expect(PtydUnixClient.connect(socketPath, "stage1-ab-second")).rejects.toThrow(
+          /Another Waylode window is connected to this terminal host\./,
+        );
+
+        // Opening an xterm-webgl bridge WebSocket while controlClient is open logs the error to stderr.
+        const bridgeErrorPromise = new Promise<Error>((resolve) => {
+          const unsub = bridge.onError((err) => {
+            unsub();
+            resolve(err);
+          });
+        });
+        const rejectedWs = await openBridgeWebSocket(bridge.port, sessionId);
+        const bridgeErr = await bridgeErrorPromise;
+        await rejectedWs.closed;
+        expect(bridgeErr.message).toContain("Another Waylode window is connected to this terminal host.");
+        const logged = stderrSpy.mock.calls.map(([chunk]) => String(chunk)).join("");
+        expect(logged).toContain("[stage1-ab xterm-webgl bridge]");
+        expect(logged).toContain("Another Waylode window is connected to this terminal host.");
+
+        // Release controlClient, then connect a second client (attach if spawned, else list) and close it.
+        bridge.clearError();
+        await controlClient.close();
+        controlClient = null;
+
+        secondClient = await connectPtydWithRetry(socketPath, "stage1-ab-second");
+        if (spawned) {
+          await secondClient.request({ op: "attach", session: sessionId, rows: 24, cols: 80 });
+        } else {
+          await secondClient.request({ op: "list" });
+        }
+        await secondClient.close();
+        secondClient = null;
+
+        // Reconnect controlClient and kill the session (or list if untrusted sandbox).
+        controlClient = await connectPtydWithRetry(socketPath, "stage1-ab-controller");
+        if (spawned) {
+          await controlClient.request({ op: "kill", session: sessionId });
+        } else {
+          await controlClient.request({ op: "list" });
+        }
+        await controlClient.close();
+        controlClient = null;
+      } finally {
+        stderrSpy.mockRestore();
+        if (secondClient) await secondClient.close();
+        if (controlClient) await controlClient.close();
+        await bridge.close();
+        await terminateChildProcess(ptydProc);
+        rmSync(workDir, { recursive: true, force: true });
+      }
+    },
+    30_000,
+  );
 });

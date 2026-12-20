@@ -651,20 +651,29 @@ export function createTabActions(deps: TabActionsDeps) {
     watchCoordinator.onActivated(session.path);
     statusPoller.resetDuration();
     statusPoller.rearm();
-    if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
-    await watchCoordinator.acquireWatch(id, session.path, true);
-    if (
+    const needsHydrate =
       extras.force ||
       refreshOwed ||
-      !hydration.snapshotIsFresh(id, activation.generation)
-    ) {
+      !hydration.snapshotIsFresh(id, activation.generation);
+    const activationTasks: Promise<void>[] = [
+      watchCoordinator.acquireWatch(id, session.path, true),
+    ];
+    if (!extras.force) {
+      activationTasks.push(watchCoordinator.noteTabActivated(session.path));
+    }
+    if (needsHydrate) {
       if (extras.bootMinimal) {
         deferredSecondaryTabId = id;
-        await hydration.hydrate(id, session.path, activation.generation, "boot");
+        activationTasks.push(
+          hydration.hydrate(id, session.path, activation.generation, "boot"),
+        );
       } else {
-        await hydration.hydrate(id, session.path, activation.generation);
+        activationTasks.push(
+          hydration.hydrate(id, session.path, activation.generation),
+        );
       }
     }
+    await Promise.all(activationTasks);
     statusPoller.ensure();
     deps.flushPersist();
   }
@@ -1195,10 +1204,6 @@ export function createTabActions(deps: TabActionsDeps) {
       if (ids.length === 0) return;
       await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
         if (run !== deferredHydrationRun) return;
-        if (deferredResolveIds.has(id)) {
-          const ok = await resolveDeferredTab(id);
-          if (!ok || run !== deferredHydrationRun) return;
-        }
         const session = deps.getInternal().sessions[id];
         if (
           !session ||
@@ -1224,7 +1229,7 @@ export function createTabActions(deps: TabActionsDeps) {
           return;
         }
         if (watchCoordinator.hasWatch(id)) {
-          await hydration.hydrate(id, path, generation);
+          await hydration.hydrate(id, path, generation, "status");
         } else {
           deps.applyToSession(id, generation, { isLoading: false });
         }
@@ -1257,10 +1262,6 @@ export function createTabActions(deps: TabActionsDeps) {
       if (ids.length === 0) return;
       await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
         if (run !== deferredHydrationRun) return;
-        if (deferredResolveIds.has(id)) {
-          const ok = await resolveDeferredTab(id);
-          if (!ok || run !== deferredHydrationRun) return;
-        }
         const session = deps.getInternal().sessions[id];
         if (
           !session ||
@@ -1286,7 +1287,7 @@ export function createTabActions(deps: TabActionsDeps) {
           return;
         }
         if (watchCoordinator.hasWatch(id)) {
-          await hydration.hydrate(id, path, generation);
+          await hydration.hydrate(id, path, generation, "status");
         } else {
           deps.applyToSession(id, generation, { isLoading: false });
         }

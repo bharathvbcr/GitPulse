@@ -264,7 +264,8 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
         evaluate_preflight_gate, load_repo_gate_policy, PrGateAction, PrGatePolicy,
     };
     use waylode_lib::github::pr_preflight::{
-        PrPreflightCiNote, PrPreflightMergeability, PrPreflightReport,
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability, PrPreflightReport,
     };
     use waylode_lib::github::PullRequestCheckRun;
 
@@ -288,6 +289,23 @@ fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() 
             state: "conflict".into(),
             conflict_paths: vec!["src/lib.rs".into()],
             conflict_paths_total: 1,
+            reason: None,
+        },
+        collision_radar: PrPreflightCollisionRadar {
+            state: "clean".into(),
+            odb_conflicts: 0,
+            claim_conflicts: 0,
+            semantic_conflicts: 0,
+            conflict_paths: vec![],
+            truncated: false,
+            reason: None,
+        },
+        devmap_blast: PrPreflightDevmapBlast {
+            available: false,
+            changed_files_count: 0,
+            total_impacted: 0,
+            affected_tests_count: 0,
+            truncated: false,
             reason: None,
         },
         ci_status: "failure".into(),

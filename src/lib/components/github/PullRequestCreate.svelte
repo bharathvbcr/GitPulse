@@ -18,6 +18,11 @@
   import { confirmAndRunPrAction } from "../../github/prActions";
   import type { PrPreflightReport } from "../../github/types";
   import {
+    runPrTriage,
+    triageRiskTone,
+    type PrTriageReport,
+  } from "../../stores/lappiStore";
+  import {
     composerDraftStore,
     confirmDiscardDraft,
     prCreateDraftKey,
@@ -156,6 +161,54 @@
 
   const ready = $derived(!!headBranch && title.trim().length > 0 && base.trim().length > 0 && base.trim() !== headBranch);
 
+  let triage = $state<PrTriageReport | null>(null);
+  let triageLoading = $state(false);
+  let triageError = $state<string | null>(null);
+  let triageGuard: AsyncGuard | null = null;
+
+  async function refreshBranchTriage(targetRepo: string, targetBase: string, targetHead: string) {
+    triageGuard?.cancel();
+    const guard = createAsyncGuard();
+    triageGuard = guard;
+    triageLoading = true;
+    triageError = null;
+    try {
+      const report = await runPrTriage({
+        repoPath: targetRepo,
+        baseRef: targetBase,
+        headRef: targetHead,
+      });
+      if (guard.isLive()) triage = report;
+    } catch (err) {
+      if (guard.isLive()) {
+        const copy = describeFailure({ verb: "triage", object: `${targetHead} → ${targetBase}` }, err);
+        triageError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+      }
+    } finally {
+      if (guard.isLive()) triageLoading = false;
+    }
+  }
+
+  $effect(() => {
+    const targetRepo = repoPath;
+    const targetHead = headBranch?.trim() ?? "";
+    const targetBase = base.trim();
+    if (!targetRepo || !targetHead || !targetBase || targetBase === targetHead) {
+      triageGuard?.cancel();
+      triage = null;
+      triageLoading = false;
+      triageError = null;
+      return;
+    }
+    const timer = setTimeout(() => {
+      void refreshBranchTriage(targetRepo, targetBase, targetHead);
+    }, 200);
+    return () => {
+      clearTimeout(timer);
+      triageGuard?.cancel();
+    };
+  });
+
   async function handleCancel() {
     const ok = await confirmDiscardDraft({
       dirty: title.trim().length > 0 || body.trim().length > 0,
@@ -269,6 +322,63 @@
         <div class="text-meta text-textMuted">Running local preflight…</div>
       {/if}
     </div>
+    {#if base.trim() && base.trim() !== headBranch}
+      <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-1.5" data-testid="pr-create-local-triage">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex items-center gap-2">
+            <span class="gp-label">Local branch triage</span>
+            {#if triage}
+              <span class="gp-chip" data-tone={triageRiskTone(triage.deterministic_risk)} data-testid="pr-create-triage-risk">
+                {triage.deterministic_risk} risk
+              </span>
+              {#if triage.advisor.advisory_label}
+                <span class="gp-chip" data-tone="accent">Lappi: {triage.advisor.advisory_label}</span>
+              {/if}
+            {:else if triageLoading}
+              <span class="text-micro text-textMuted">Checking local diff and collisions…</span>
+            {/if}
+          </div>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={triageLoading || busy}
+            data-testid="pr-create-triage-refresh"
+            onclick={() => { if (headBranch && base.trim()) void refreshBranchTriage(repoPath, base.trim(), headBranch); }}
+          >
+            {triageLoading ? "Checking…" : "Rescan"}
+          </button>
+        </div>
+        {#if triageError}
+          <div class="gp-notice" data-tone="unknown" role="status">{triageError}</div>
+        {:else if triage}
+          <div class="flex flex-wrap gap-x-3 gap-y-1 text-micro text-textMuted font-mono">
+            <span>
+              Diff: {triage.diff.file_count} file{triage.diff.file_count === 1 ? "" : "s"}
+              (+{triage.diff.additions} −{triage.diff.deletions})
+            </span>
+            <span>Worktree collisions: {triage.collisions.overlapping_pr_files}</span>
+            {#if triage.stack_conflicts}
+              <span>Stack overlap: {triage.stack_conflicts.conflicting_prs} PR{triage.stack_conflicts.conflicting_prs === 1 ? "" : "s"}</span>
+            {/if}
+            <span>
+              {#if triage.impact.available}
+                Impact: {triage.impact.total_impacted_files} file{triage.impact.total_impacted_files === 1 ? "" : "s"}
+              {:else}
+                Impact: unavailable locally
+              {/if}
+            </span>
+          </div>
+          {#if triage.reasons.length > 0}
+            <ul class="text-micro text-textMuted space-y-0.5">
+              {#each triage.reasons as reason}
+                <li>{reason}</li>
+              {/each}
+            </ul>
+          {/if}
+        {/if}
+      </div>
+    {/if}
     <div class="flex flex-wrap items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>
       {#if preflightBlocked}

@@ -734,7 +734,6 @@ describe("BranchList mutation contract", () => {
   const firstPrompt = (body: string) => Math.min(...["await askConfirm(", "await askText("].map((p) => body.indexOf(p)).filter((i) => i >= 0));
 
   it.each([
-    ["runCreateTag", "repoStore.createTag(trimmed, at?.commitId, undefined, target)"],
     ["runDeleteTag", "repoStore.deleteTag(tag.name, target)"],
     ["runRename", "repoStore.renameBranch(branch.name, trimmed, target)"],
     ["runDelete", "repoStore.deleteBranch(branch.name, false, target)"],
@@ -744,6 +743,24 @@ describe("BranchList mutation contract", () => {
     expect(body.indexOf("repoStore.captureTarget()")).toBeLessThan(firstPrompt(body));
     expect(body).toContain(call);
     expect(body).toContain("reportFailure(");
+  });
+
+  it("runCreateTag captures its repository before opening the tag dialog and supports signing", () => {
+    const openBody = functionBody(source, "runCreateTag");
+    expect(openBody).toContain("const target = repoStore.captureTarget();");
+    expect(openBody).toContain("createTagRequest = { at, target };");
+
+    const submitBody = functionBody(source, "submitCreateTag");
+    expect(submitBody).toContain("repoStore.createTag(trimmed, req.at?.commitId, message, req.target,");
+    expect(submitBody).toContain("sign: true");
+    expect(submitBody).toContain("reportFailure(");
+
+    expect(source).toContain('data-testid="create-tag-dialog"');
+    expect(source).toContain('label="Sign tag"');
+    expect(source).toContain('aria-label="Signing key"');
+    expect(source).toContain("Verify signature");
+    expect(source).toContain("repoStore.verifyTagSignature(tag.name)");
+    expect(source).toContain('data-testid="sidebar-tag-signature"');
   });
 
   it("force-deletes against the same repository", () => {
