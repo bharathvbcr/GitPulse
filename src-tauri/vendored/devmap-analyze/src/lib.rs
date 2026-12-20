@@ -48,7 +48,7 @@ pub use clustering::{detect_communities, detect_communities_with_packages, Commu
 pub use dead_clusters::{
     dead_clusters, merge_partitioned_dead_clusters, summarize_repo_scc, DeadClusterReport,
     DeadClusterScan, FileDeclDep, QuotientNode, RepoFileDeclSummary, RepoSccSummary, SinkSccNode,
-    DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE, DEAD_CLUSTER_MEMBER_CAP,
+    UnreachableFileEntry, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE, DEAD_CLUSTER_MEMBER_CAP,
     DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
@@ -229,6 +229,21 @@ pub fn analyze_with_packages(
                          missed call edge into this component makes the whole \
                          finding wrong",
                     );
+                }
+            }
+            let cluster_conf_by_id: std::collections::HashMap<u32, f32> = scan
+                .clusters
+                .iter()
+                .map(|c| (c.cluster_id, c.confidence))
+                .collect();
+            for entry in &mut scan.unreachable_files_detailed {
+                if let Some(capped) = entry
+                    .cluster_id
+                    .and_then(|cid| cluster_conf_by_id.get(&cid).copied())
+                {
+                    entry.confidence = entry.confidence.min(capped);
+                } else if degraded {
+                    entry.confidence = liveness.coverage.cap(entry.confidence);
                 }
             }
             scan
