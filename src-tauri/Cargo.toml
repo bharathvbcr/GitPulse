@@ -700,6 +700,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "probe_and_mcp_pool"
+harness = false
+test = false
+
+[[bench]]
 name = "divergence_50_worktrees"
 harness = false
 test = false

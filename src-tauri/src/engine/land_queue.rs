@@ -481,6 +481,120 @@ pub struct LandPlanMeta {
     pub batch_index: Option<usize>,
     /// Reason planning degraded to strict FIFO ordering, if any.
     pub degraded_reason: Option<String>,
+    /// Parked ODB conflict proposal ref (`refs/gitpulse/proposals/...`) created for this lane, if any.
+    pub proposal_ref: Option<String>,
+}
+
+/// Read-only merge-queue planner shared by desktop IPC (`cmd_worktree_merge_queue_plan`)
+/// and MCP (`waylode_merge_queue_plan`).
+///
+/// Validates repository path/git-safe trust and optional `target_branch`, then computes
+/// compatible batches and recommended merge order via `devmap_query::plan_merge_queue`.
+/// When the DevMap SQLite store is missing or unavailable, degrades cleanly to FIFO with
+/// a visible `degraded_reason` rather than failing or mutating repository refs.
+pub fn plan_merge_queue_report(
+    repo_path: &str,
+    target_branch: Option<&str>,
+    targets: &[String],
+    external_conflicts: Vec<devmap_query::ExternalConflictPair>,
+    budget_ms: Option<u64>,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    if targets.is_empty() {
+        return Err("At least one target is required for merge-queue planning".into());
+    }
+    if targets.len() > 32 {
+        return Err("At most 32 targets may be planned at once".into());
+    }
+    let repo = crate::engine::git_cli::validate_repo_git_safe(repo_path)?;
+    let base_ref = match target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            crate::engine::git_writer::validate_ref_name(name)?;
+            Some(name.to_string())
+        }
+        None => crate::engine::git_reader::compute_default_base(&repo)
+            .checked()
+            .ok()
+            .and_then(|d| d.base.map(|(n, _)| n)),
+    };
+
+    let base_head_sha = base_ref
+        .as_deref()
+        .and_then(|b| {
+            crate::engine::git_cli::git_text(
+                &repo,
+                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
+            )
+            .ok()
+        })
+        .or_else(|| {
+            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        return Ok(devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
+        ));
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            return Ok(devmap_query::MergeQueuePlanReport::degraded(
+                targets,
+                base_head_sha,
+                format!("DevMap store unavailable: {err}"),
+            ));
+        }
+    };
+
+    let options = devmap_query::MergeQueuePlanOptions {
+        base_ref,
+        budget_ms: budget_ms
+            .unwrap_or(2_000)
+            .clamp(1, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    let mut report = match devmap_query::plan_merge_queue(&repo, &store, targets, &options) {
+        Ok(report) => report,
+        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            format!("merge-queue planning failed: {err}"),
+        ),
+    };
+    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
+        && options.external_conflicts.is_empty()
+    {
+        match crate::devmap::serve::plan_merge_queue_via_mcp(
+            &repo,
+            targets,
+            options.base_ref.as_deref(),
+            options.limit,
+            options.max_targets,
+            std::time::Duration::from_millis(options.budget_ms),
+        ) {
+            Ok(remote_report) => {
+                report = remote_report;
+            }
+            Err(err) => {
+                let base_reason = report.degraded_reason.unwrap_or_else(|| {
+                    "semantic conflict detection requires tree-sitter parse support".to_string()
+                });
+                report.degraded_reason = Some(format!(
+                    "{base_reason}; devmap-serve MCP delegation failed ({})",
+                    err.into_message()
+                ));
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Successful outcome of a [`LandRequest`].
@@ -2510,6 +2624,7 @@ impl LandQueueRegistry {
                         plan_applied: planned.plan_applied,
                         batch_index: planned.batch_indices.get(&idx).copied(),
                         degraded_reason: planned.degraded_reason.clone(),
+                        proposal_ref: None,
                     };
                 }
                 planned_groups = planned.groups.into_iter().collect();
@@ -5341,21 +5456,20 @@ fn deliver_batch_outcomes(
         let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
             message: "land batch terminated without an outcome".into(),
         }));
-        match &res {
+        let proposal_ref = match &res {
             Ok(outcome) if outcome.reverted_by.is_none() => {
                 drop_proposal_best_effort(repo, target_branch, &entry.req.source_oid);
+                None
             }
-            Err(LandError::Conflict { .. }) => {
-                create_conflict_proposal_best_effort(
-                    repo,
-                    target_branch,
-                    &entry.req.source_oid,
-                    &entry.req.branch,
-                    Some(conflict_cache),
-                    #[cfg(test)]
-                    verdict_cache_hits,
-                );
-            }
+            Err(LandError::Conflict { .. }) => create_conflict_proposal_best_effort(
+                repo,
+                target_branch,
+                &entry.req.source_oid,
+                &entry.req.branch,
+                Some(conflict_cache),
+                #[cfg(test)]
+                verdict_cache_hits,
+            ),
             Err(_) if auto_resolved_attempted.contains(&idx) => {
                 create_conflict_proposal_best_effort(
                     repo,
@@ -5365,11 +5479,12 @@ fn deliver_batch_outcomes(
                     Some(conflict_cache),
                     #[cfg(test)]
                     verdict_cache_hits,
-                );
+                )
             }
-            _ => {}
-        }
-        let meta = std::mem::take(&mut lane_plan_meta[idx]);
+            _ => None,
+        };
+        let mut meta = std::mem::take(&mut lane_plan_meta[idx]);
+        meta.proposal_ref = proposal_ref;
         entry.deliver(res, meta);
     }
 }
@@ -5915,7 +6030,7 @@ fn create_conflict_proposal_best_effort(
     requested_by: &str,
     conflict_cache: Option<&Mutex<ConflictVerdictCache>>,
     #[cfg(test)] verdict_cache_hits: &std::sync::atomic::AtomicUsize,
-) {
+) -> Option<String> {
     use crate::engine::land_proposals::{
         create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
         mechanical_resolver, ConflictFileKey, CreateProposalRequest, FileResolutionVerdict,
@@ -5923,13 +6038,13 @@ fn create_conflict_proposal_best_effort(
     };
 
     if !is_full_lowercase_oid(source_oid) {
-        return;
+        return None;
     }
     let Ok(tip_oid) = read_target_tip(repo, target_branch) else {
-        return;
+        return None;
     };
     if !is_full_lowercase_oid(&tip_oid) {
-        return;
+        return None;
     }
     let inspection = match inspect_merge_conflicts_quarantined(repo, &tip_oid, source_oid) {
         Ok(inspection) => inspection,
@@ -5939,11 +6054,11 @@ fn create_conflict_proposal_best_effort(
                 "failed to inspect conflict proposal for {target_branch}/{source_oid}: {}",
                 err.message()
             );
-            return;
+            return None;
         }
     };
     if inspection.clean || inspection.conflicts.is_empty() {
-        return;
+        return None;
     }
 
     let conflict_keys: Vec<ConflictFileKey> = inspection
@@ -6054,7 +6169,7 @@ fn create_conflict_proposal_best_effort(
     }
 
     if files.is_empty() {
-        return;
+        return None;
     }
     let requester = if requested_by.trim().is_empty() {
         "land-queue"
@@ -6066,7 +6181,7 @@ fn create_conflict_proposal_best_effort(
     } else {
         "land-queue"
     };
-    if let Err(err) = create_proposal(
+    match create_proposal(
         repo,
         &CreateProposalRequest {
             branch: target_branch.to_string(),
@@ -6078,11 +6193,15 @@ fn create_conflict_proposal_best_effort(
             expected_old_oid: None,
         },
     ) {
-        log::warn!(
-            target: "land_queue",
-            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
-            err.message()
-        );
+        Ok(summary) => Some(summary.ref_name),
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            None
+        }
     }
 }
 

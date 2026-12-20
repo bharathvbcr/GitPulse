@@ -4177,3 +4177,60 @@ fn putting_back_leaves_alone_what_was_born_before_the_slowing_and_what_is_under_
 mod review;
 #[path = "relief_tests/rung_c.rs"]
 mod rung_c;
+
+#[test]
+fn relief_watchdog_parks_when_frozen_empty_and_wakes_on_frozen_entry() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Condvar, Mutex};
+
+    let _serial = act_serial();
+    let watch = Arc::new(Watch::default());
+    let fake = Arc::new(Fake::default());
+    let passes = Arc::new(AtomicUsize::new(0));
+
+    let w_thread = Arc::clone(&watch);
+    let a_thread = Arc::clone(&fake);
+    let p_thread = Arc::clone(&passes);
+    let handle = std::thread::spawn(move || {
+        w_thread.run_loop(a_thread.as_ref(), Duration::from_millis(25), |_| {
+            p_thread.fetch_add(1, Ordering::SeqCst);
+        });
+    });
+
+    // While `state.frozen` is empty, the watchdog must remain parked with 0
+    // passes across multiple watchdog intervals.
+    let idle_gate = (Mutex::new(false), Condvar::new());
+    let guard = idle_gate.0.lock().unwrap();
+    let _ = idle_gate
+        .1
+        .wait_timeout(guard, Duration::from_millis(120))
+        .unwrap();
+    assert_eq!(
+        passes.load(Ordering::SeqCst),
+        0,
+        "watchdog must run zero passes while state.frozen is empty"
+    );
+
+    // Adding an overdue frozen process must wake the watchdog well within
+    // WATCHDOG_EVERY and deliver Signal::Cont without holding Watch.state.
+    let overdue_since = Instant::now()
+        .checked_sub(FREEZE_CAP + WATCHDOG_GRACE + Duration::from_secs(5))
+        .unwrap_or_else(Instant::now);
+    let wake_start = Instant::now();
+    watch.add(Watched {
+        pid: 4242,
+        start_us: 9_004_242,
+        since: overdue_since,
+    });
+
+    let woke = crate::test_support::wait_until(WATCHDOG_EVERY, || fake.conts().contains(&4242));
+    assert!(
+        woke,
+        "watchdog must wake and continue overdue process within WATCHDOG_EVERY"
+    );
+    assert!(wake_start.elapsed() < WATCHDOG_EVERY);
+    assert!(passes.load(Ordering::SeqCst) >= 1);
+
+    watch.stop();
+    handle.join().expect("watchdog thread joins cleanly");
+}
