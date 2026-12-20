@@ -3,47 +3,94 @@
 
 import { withDeadline } from "../async/deadline";
 import { WORK_DEADLINE_MESSAGE, workTimeout } from "./request";
-import { validateWorkResponse } from "./contracts";
+import { validateWorkResponse, validateWorktreeList } from "./contracts";
 import { invoke } from "../ipc/invoke";
 import { readGitHubContext } from "../ipc/githubContext";
 import { formatError } from "../ui/formatError";
-import { mapItems, DEFAULT_FAN_OUT } from "../async/pool";
 import type { GitHubContext } from "../github/types";
 import { notePullRequests } from "../github/pullRequestReads";
 import type { GrantView } from "../grants/types";
 import type { LedgerEvent } from "../ledger/types";
-import { loadWorktreeTasks } from "../tasks/bindings";
-import { loadTaskScopes } from "../tasks/scopes";
-import type { TaskView } from "../tasks/types";
+import type { TaskScope, TaskView } from "../tasks/types";
 import type { WorktreeInfo } from "../branches/types";
 import type { RepoOperation } from "../repos/operation";
 import { projectWork, type WorkInputs, type WorkProjection, type WorkSources } from "./projection";
 
 /**
- * Gathering the five sources the Work view joins.
+ * Gathering the local and remote sources the Work view joins.
  *
- * Each is fetched independently and each failure is recorded rather than
- * thrown: one source being down must degrade the screen, not blank it. What
- * the projection then renders is "here is what we could see, and here is what
- * we could not" — which is the only honest thing a joined view can say.
+ * All local facets arrive together from one composite `cmd_work_snapshot` IPC,
+ * while `cmd_github_context` runs asynchronously so network latency never
+ * delays local row paint. Each facet carries its own `ok` / `error` state:
+ * one source being down must degrade the screen, not blank it.
  */
 
 /** Ledger rows read for the verdict tally. */
 export const LEDGER_WINDOW = 500;
 
-/** Worktrees whose task binding is resolved. Each costs one IPC round trip. */
+/** Worktrees whose task binding is resolved inside `cmd_work_snapshot`. */
 export const MAX_BINDING_LOOKUPS = 64;
 
-/** Task scopes fetched for their titles. */
+/** Task scopes fetched for their titles inside `cmd_work_snapshot`. */
 export const MAX_TITLE_LOOKUPS = 32;
 
-/**
- * Worktrees probed for a parked merge/rebase/cherry-pick. One IPC round trip
- * each, and the probe is a single `git rev-parse` on an idle worktree — but a
- * repository with hundreds of worktrees must not turn opening this screen into
- * hundreds of subprocesses, so the sweep is bounded like every other here.
- */
+/** Non-bare worktrees probed for parked git operations inside `cmd_work_snapshot`. */
 export const MAX_OPERATION_PROBES = 32;
+
+export interface FacetResult<T> {
+  ok: boolean;
+  value: T | null;
+  error: string | null;
+}
+
+export interface OperationsFacet {
+  by_path: Record<string, RepoOperation | null>;
+  failed: number;
+  first_error: string | null;
+  total_candidates: number;
+  probed: number;
+  truncated: boolean;
+}
+
+export interface BindingsFacet {
+  by_path: Record<string, string>;
+  failed: number;
+  first_error: string | null;
+  total_worktrees: number;
+  looked_up: number;
+  truncated: boolean;
+}
+
+export interface ScopesFacet {
+  items: TaskScope[];
+  total_task_ids: number;
+  requested: number;
+  truncated: boolean;
+}
+
+export interface WorkSnapshotTruncation {
+  operations_truncated: boolean;
+  operations_probed: number;
+  operations_total: number;
+  bindings_truncated: boolean;
+  bindings_looked_up: number;
+  bindings_total: number;
+  titles_truncated: boolean;
+  titles_loaded: number;
+  titles_total: number;
+  ledger_limit: number;
+}
+
+export interface WorkSnapshot {
+  tasks: FacetResult<TaskView>;
+  worktrees: FacetResult<WorktreeInfo[]>;
+  operations: FacetResult<OperationsFacet>;
+  bindings: FacetResult<BindingsFacet>;
+  scopes: FacetResult<ScopesFacet>;
+  ledger: FacetResult<LedgerEvent[]>;
+  grants: FacetResult<GrantView>;
+  truncation: WorkSnapshotTruncation;
+}
 
 export interface WorkLoadDeps {
   invoke?: typeof invoke;
@@ -51,6 +98,12 @@ export interface WorkLoadDeps {
   timeoutMs?: number;
   /** Read GitHub again even if a fresh shared read exists: a refresh the person asked for. */
   forceGitHub?: boolean;
+  /**
+   * Invoked as soon as `cmd_work_snapshot` resolves (before `cmd_github_context`
+   * finishes) so callers can paint local rows immediately while GitHub pull
+   * requests and workflow runs overlay asynchronously.
+   */
+  onLocal?: (projection: WorkProjection) => void;
 }
 
 const ABSENT = { ok: true, present: false, detail: "" } as const;
@@ -76,12 +129,224 @@ function noteFailure(
   return { ok: false, present: true, detail };
 }
 
+function asFacetRecord(snapshot: Record<string, unknown>, key: string): FacetResult<unknown> {
+  const entry = snapshot[key];
+  if (!entry || typeof entry !== "object" || Array.isArray(entry)) {
+    throw new Error(`cmd_work_snapshot: invalid response (missing ${key} facet)`);
+  }
+  const f = entry as Record<string, unknown>;
+  if (typeof f.ok !== "boolean") {
+    throw new Error(`cmd_work_snapshot: invalid response (${key}.ok must be boolean)`);
+  }
+  return {
+    ok: f.ok,
+    value: f.value ?? null,
+    error: typeof f.error === "string" ? f.error : null,
+  };
+}
+
+function applySnapshot(snapshot: WorkSnapshot, input: WorkInputs, sources: WorkSources): void {
+  const raw = snapshot as unknown as Record<string, unknown>;
+
+  // 1. Tasks
+  try {
+    const tasks = asFacetRecord(raw, "tasks") as FacetResult<TaskView>;
+    if (tasks.value != null) validateWorkResponse("cmd_task_view", tasks.value);
+    if (!tasks.ok) {
+      sources.tasks = failed(tasks.error ?? "task view failed");
+    } else if (!tasks.value) {
+      sources.tasks = failed("task view missing");
+    } else if (tasks.value.error) {
+      sources.tasks = failed(tasks.value.error);
+    } else if (!tasks.value.available) {
+      sources.tasks = { ...ABSENT };
+    } else {
+      sources.tasks = { ...READ };
+      input.leases = tasks.value.leases;
+    }
+  } catch (e) {
+    sources.tasks = failed(e);
+  }
+
+  // 2. Worktrees, parked operations, and bindings
+  try {
+    const worktrees = asFacetRecord(raw, "worktrees") as FacetResult<WorktreeInfo[]>;
+    if (!worktrees.ok) {
+      sources.worktrees = failed(worktrees.error ?? "worktree listing failed");
+    } else {
+      validateWorktreeList(worktrees.value);
+      const distinct = [...new Map((worktrees.value ?? []).map((w) => [w.path, w])).values()];
+      sources.worktrees = { ...READ };
+      input.worktrees = distinct;
+
+      // Parked operations facet
+      const opsFacet = asFacetRecord(raw, "operations") as FacetResult<OperationsFacet>;
+      if (opsFacet.value != null) {
+        const ops = opsFacet.value;
+        if (ops.truncated) {
+          sources.worktrees = noteFailure(
+            sources.worktrees,
+            `only the first ${ops.probed} of ${ops.total_candidates} worktrees were probed for parked operations`,
+          );
+        }
+        const operations: Record<string, RepoOperation | null> = Object.create(null);
+        for (const [wtPath, op] of Object.entries(ops.by_path ?? {})) {
+          validateWorkResponse("cmd_repo_operation", op);
+          operations[wtPath] = op;
+        }
+        if (ops.failed > 0) {
+          const why = ops.first_error ? ` (${ops.first_error})` : "";
+          sources.worktrees = noteFailure(
+            sources.worktrees,
+            `couldn't read parked operations for ${ops.failed} worktree${ops.failed === 1 ? "" : "s"}${why}`,
+          );
+        } else if (!opsFacet.ok && opsFacet.error) {
+          sources.worktrees = noteFailure(sources.worktrees, opsFacet.error);
+        }
+        input.operations = operations;
+      } else if (!opsFacet.ok) {
+        sources.worktrees = noteFailure(sources.worktrees, opsFacet.error ?? "parked operations failed");
+      }
+
+      // Bindings facet
+      if (distinct.length > 0) {
+        const bindFacet = asFacetRecord(raw, "bindings") as FacetResult<BindingsFacet>;
+        if (bindFacet.value != null) {
+          const binds = bindFacet.value;
+          const bindings: Record<string, string> = Object.create(null);
+          for (const [wtPath, taskId] of Object.entries(binds.by_path ?? {})) {
+            if (typeof taskId === "string" && taskId) bindings[wtPath] = taskId;
+          }
+          input.bindings = bindings;
+          if (binds.failed > 0) {
+            const why = binds.first_error ? ` (${binds.first_error})` : "";
+            sources.worktrees = noteFailure(
+              sources.worktrees,
+              `couldn't read task binding for ${binds.failed} worktree${binds.failed === 1 ? "" : "s"}${why}`,
+            );
+          } else if (!bindFacet.ok && bindFacet.error) {
+            sources.worktrees = noteFailure(sources.worktrees, bindFacet.error);
+          }
+          if (binds.truncated) {
+            sources.worktrees = noteFailure(
+              sources.worktrees,
+              `only the first ${binds.looked_up} of ${binds.total_worktrees} worktrees had their task binding resolved`,
+            );
+          }
+        } else if (!bindFacet.ok) {
+          sources.worktrees = noteFailure(sources.worktrees, bindFacet.error ?? "task bindings failed");
+        }
+      }
+    }
+  } catch (e) {
+    sources.worktrees = failed(e);
+  }
+
+  // 3. Ledger
+  try {
+    const ledger = asFacetRecord(raw, "ledger") as FacetResult<LedgerEvent[]>;
+    if (!ledger.ok) {
+      sources.ledger = failed(ledger.error ?? "ledger tail failed");
+    } else {
+      validateWorkResponse("cmd_ledger_tail", ledger.value);
+      sources.ledger = { ...READ };
+      input.events = ledger.value;
+    }
+  } catch (e) {
+    sources.ledger = failed(e);
+  }
+
+  // 4. Grants
+  try {
+    const grants = asFacetRecord(raw, "grants") as FacetResult<GrantView>;
+    if (grants.value != null) validateWorkResponse("cmd_grants_view", grants.value);
+    if (!grants.ok) {
+      sources.grants = failed(grants.error ?? "grants view failed");
+    } else if (!grants.value) {
+      sources.grants = failed("grants view missing");
+    } else if (grants.value.error) {
+      sources.grants = failed(grants.value.error);
+    } else if (!grants.value.available) {
+      sources.grants = { ...ABSENT };
+    } else {
+      sources.grants = { ...READ };
+      input.grants = grants.value.grants;
+    }
+  } catch (e) {
+    sources.grants = failed(e);
+  }
+
+  // 5. Task scopes / titles
+  try {
+    const scopesFacet = asFacetRecord(raw, "scopes") as FacetResult<ScopesFacet>;
+    const sc = scopesFacet.value;
+    if (sc != null) {
+      if (sc.truncated) {
+        sources.tasks = noteFailure(
+          sources.tasks,
+          `titles loaded for ${sc.requested} of ${sc.total_task_ids} tasks; other rows use task IDs`,
+        );
+      }
+      if (!scopesFacet.ok) {
+        const reason = scopesFacet.error ?? "task scopes failed";
+        sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${reason}); using task IDs`);
+      } else {
+        validateWorkResponse("cmd_task_scopes", sc.items);
+        const titles: Record<string, string> = Object.create(null);
+        for (const scope of sc.items) {
+          if (scope.title) titles[scope.id] = scope.title;
+        }
+        input.titles = titles;
+      }
+    } else if (!scopesFacet.ok) {
+      const reason = scopesFacet.error ?? "task scopes failed";
+      sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${reason}); using task IDs`);
+    }
+  } catch (e) {
+    sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${formatError(e)}); using task IDs`);
+  }
+}
+
+function applyGitHub(
+  repoPath: string,
+  github: { ok: true; v: GitHubContext } | { ok: false; e: unknown },
+  input: WorkInputs,
+  sources: WorkSources,
+): void {
+  if (!github.ok) {
+    sources.github = failed(github.e);
+  } else if (github.v.error) {
+    sources.github = failed(github.v.error);
+  } else if (!github.v.available) {
+    sources.github = { ...ABSENT };
+  } else {
+    // A section that failed inside an otherwise usable context degrades this
+    // source too: the runs list being empty because `gh` choked is not the
+    // same fact as there being no runs.
+    const details = [
+      github.v.prs_error,
+      github.v.runs_error,
+      ...(github.v.warnings ?? []),
+      github.v.prs_truncated ? "pull request list truncated" : "",
+      github.v.runs_truncated ? "workflow run list truncated" : "",
+    ].filter(Boolean);
+    sources.github = details.length ? failed(details.join("; ")) : { ...READ };
+    input.pullRequests = github.v.pull_requests;
+    // Row 2's glance shows the branch's pull request from this read.
+    notePullRequests(repoPath, github.v);
+    input.runs = github.v.workflow_runs;
+  }
+}
+
 /**
  * Loads and joins everything the Work view shows for one repository.
  *
+ * Fetches all local facets via one `cmd_work_snapshot` IPC while running
+ * `cmd_github_context` asynchronously in parallel. If `deps.onLocal` is
+ * supplied, it fires immediately once the local snapshot lands so the UI
+ * paints local rows before GitHub responds.
+ *
  * Never rejects: a failure anywhere becomes a degraded source in the result.
- * The caller renders a projection either way, because a screen that vanishes
- * on one bad source tells the reader less than one that says which source.
  */
 export async function loadWork(
   repoPath: string,
@@ -92,13 +357,23 @@ export async function loadWork(
   const nativeCall = deps.invoke ?? invoke;
   const sharesGitHub = deps.invoke === undefined;
   const deadline = Date.now() + workTimeout(deps.timeoutMs);
-  const call: typeof invoke = async <T>(command: string, args?: Parameters<typeof invoke>[1], options?: Parameters<typeof invoke>[2]): Promise<T> => {
+  const invokeFn: typeof invoke = async <T>(
+    command: string,
+    args?: Parameters<typeof invoke>[1],
+    options?: Parameters<typeof invoke>[2],
+  ): Promise<T> => {
     if (deps.signal?.aborted) throw new Error("Overview refresh superseded");
-    const read = sharesGitHub && command === "cmd_github_context"
-      ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
-      : () => nativeCall<T>(command, args, options);
-    const result = await withDeadline(read, deadline - Date.now(), { signal: deps.signal, message: WORK_DEADLINE_MESSAGE });
-    validateWorkResponse(command, result);
+    const read =
+      sharesGitHub && command === "cmd_github_context"
+        ? () => readGitHubContext<T>(repoPath, { force: deps.forceGitHub === true })
+        : () => nativeCall<T>(command, args, options);
+    const result = await withDeadline(read, deadline - Date.now(), {
+      signal: deps.signal,
+      message: WORK_DEADLINE_MESSAGE,
+    });
+    if (command !== "cmd_work_snapshot") {
+      validateWorkResponse(command, result);
+    }
     return result;
   };
 
@@ -123,194 +398,53 @@ export async function loadWork(
     sources,
   };
 
-  // Fetched together: they do not depend on each other, and the view is not
-  // worth five sequential round trips.
-  const [tasks, worktrees, github, ledger, grants] = await Promise.all([
-    call<TaskView>("cmd_task_view", { repoPath }).then(
-      (v) => ({ ok: true as const, v }),
-      (e) => ({ ok: false as const, e }),
-    ),
-    // Dirty counts are all this view reads; the full scan is the panel's.
-    call<WorktreeInfo[]>("cmd_list_worktrees", { repoPath, depth: "dirty" }).then(
-      (v) => ({ ok: true as const, v }),
-      (e) => ({ ok: false as const, e }),
-    ),
-    call<GitHubContext>("cmd_github_context", { repoPath }).then(
-      (v) => ({ ok: true as const, v }),
-      (e) => ({ ok: false as const, e }),
-    ),
-    call<LedgerEvent[]>("cmd_ledger_tail", { repoPath, cursor: 0, limit: LEDGER_WINDOW }).then(
-      (v) => ({ ok: true as const, v }),
-      (e) => ({ ok: false as const, e }),
-    ),
-    call<GrantView>("cmd_grants_view", { repoPath }).then(
-      (v) => ({ ok: true as const, v }),
-      (e) => ({ ok: false as const, e }),
-    ),
-  ]);
+  // Start the single local composite snapshot and the async GitHub read
+  // together. Local rows never wait for GitHub.
+  const snapshotPromise = invokeFn<WorkSnapshot>("cmd_work_snapshot", {
+    repoPath,
+    ledgerLimit: LEDGER_WINDOW,
+  }).then(
+    (v) => ({ ok: true as const, v }),
+    (e) => ({ ok: false as const, e }),
+  );
+  const githubPromise = invokeFn<GitHubContext>("cmd_github_context", { repoPath }).then(
+    (v) => ({ ok: true as const, v }),
+    (e) => ({ ok: false as const, e }),
+  );
 
-  if (!tasks.ok) {
-    sources.tasks = failed(tasks.e);
-  } else if (tasks.v.error) {
-    sources.tasks = failed(tasks.v.error);
-  } else if (!tasks.v.available) {
-    sources.tasks = { ...ABSENT };
+  const snapshot = await snapshotPromise;
+  if (!snapshot.ok) {
+    sources.tasks = failed(snapshot.e);
+    sources.worktrees = failed(snapshot.e);
+    sources.ledger = failed(snapshot.e);
+    sources.grants = failed(snapshot.e);
+  } else if (!snapshot.v || typeof snapshot.v !== "object" || Array.isArray(snapshot.v)) {
+    const err = new Error("cmd_work_snapshot: invalid response (expected an object)");
+    sources.tasks = failed(err);
+    sources.worktrees = failed(err);
+    sources.ledger = failed(err);
+    sources.grants = failed(err);
   } else {
-    sources.tasks = { ...READ };
-    input.leases = tasks.v.leases;
+    applySnapshot(snapshot.v, input, sources);
   }
 
-  if (!worktrees.ok) {
-    sources.worktrees = failed(worktrees.e);
-  } else {
-    sources.worktrees = { ...READ };
-    input.worktrees = worktrees.v;
-
-    // Parked operations, per worktree. `cmd_repo_operation` answers for the
-    // worktree it is given — MERGE_HEAD and friends live in the linked
-    // worktree's own git dir — so this is the only way to learn that the
-    // worktree in the NEXT window is stuck mid-rebase.
-    //
-    // Filter before slicing: a bare entry at the front used to consume a
-    // probe slot, so a later non-bare worktree past the cap was never asked
-    // and never reported as unasked. A probe that throws is a degraded
-    // source, not an idle worktree — showing nothing because the check
-    // itself broke is the failure mode that strands a user mid-rebase with
-    // a UI insisting everything is fine.
-    const distinct = [...new Map(worktrees.v.map(w => [w.path, w])).values()];
-    input.worktrees = distinct;
-    const candidates = distinct.filter((w) => !w.is_bare);
-    const probes = candidates.slice(0, MAX_OPERATION_PROBES);
-    if (candidates.length > probes.length) {
-      sources.worktrees = noteFailure(
-        sources.worktrees,
-        `only the first ${MAX_OPERATION_PROBES} of ${candidates.length} worktrees were probed for parked operations`,
-      );
-    }
-    // Bounded rather than all at once: every probe spawns git, and 32 of them
-    // in the same instant is a share of the descriptor budget this view has no
-    // claim to — see `async/pool`.
-    const parked = await mapItems(probes, DEFAULT_FAN_OUT, (w) =>
-      call<RepoOperation | null>("cmd_repo_operation", { repoPath: w.path }).then(
-        (v) => ({ path: w.path, operation: v, ok: true as const }),
-        (e) => ({ path: w.path, operation: null, ok: false as const, detail: formatError(e) }),
-      ),
+  if (deps.onLocal && !deps.signal?.aborted) {
+    deps.onLocal(
+      projectWork({
+        ...input,
+        sources: {
+          tasks: { ...sources.tasks },
+          worktrees: { ...sources.worktrees },
+          github: { ...sources.github },
+          ledger: { ...sources.ledger },
+          grants: { ...sources.grants },
+        },
+      }),
     );
-    const operations: Record<string, RepoOperation | null> = Object.create(null);
-    let probeFailures = 0;
-    let probeFailureDetail = "";
-    for (const result of parked) {
-      if (!result.ok) {
-        probeFailures += 1;
-        if (!probeFailureDetail) probeFailureDetail = result.detail;
-        continue;
-      }
-      operations[result.path] = result.operation;
-    }
-    if (probeFailures > 0) {
-      const why = probeFailureDetail ? ` (${probeFailureDetail})` : "";
-      sources.worktrees = noteFailure(
-        sources.worktrees,
-        `couldn't read parked operations for ${probeFailures} worktree${probeFailures === 1 ? "" : "s"}${why}`,
-      );
-    }
-    input.operations = operations;
   }
 
-  if (!github.ok) {
-    sources.github = failed(github.e);
-  } else if (github.v.error) {
-    sources.github = failed(github.v.error);
-  } else if (!github.v.available) {
-    sources.github = { ...ABSENT };
-  } else {
-    // A section that failed inside an otherwise usable context degrades this
-    // source too: the runs list being empty because `gh` choked is not the
-    // same fact as there being no runs.
-    const details = [github.v.prs_error, github.v.runs_error, ...(github.v.warnings ?? []),
-      github.v.prs_truncated ? "pull request list truncated" : "",
-      github.v.runs_truncated ? "workflow run list truncated" : ""].filter(Boolean);
-    sources.github = details.length ? failed(details.join("; ")) : { ...READ };
-    input.pullRequests = github.v.pull_requests;
-    // Row 2's glance shows the branch's pull request from this read.
-    notePullRequests(repoPath, github.v);
-    input.runs = github.v.workflow_runs;
-  }
-
-  if (!ledger.ok) {
-    sources.ledger = failed(ledger.e);
-  } else {
-    sources.ledger = { ...READ };
-    input.events = ledger.v;
-  }
-
-  if (!grants.ok) {
-    sources.grants = failed(grants.e);
-  } else if (grants.v.error) {
-    sources.grants = failed(grants.v.error);
-  } else if (!grants.v.available) {
-    sources.grants = { ...ABSENT };
-  } else {
-    sources.grants = { ...READ };
-    input.grants = grants.v.grants;
-  }
-
-  // Worktree → task bindings. One call each, so it is capped; a worktree past
-  // the cap lands in the unbound bucket, and `worktrees` is marked degraded so
-  // that never silently reads as "bound to nothing".
-  if (input.worktrees && input.worktrees.length > 0) {
-    const looked = input.worktrees.slice(0, MAX_BINDING_LOOKUPS);
-    const bindings: Record<string, string> = Object.create(null);
-    const bindingReads = await loadWorktreeTasks(
-      call,
-      repoPath,
-      looked.map((worktree) => worktree.path),
-    );
-    let bindingFailures = 0;
-    let bindingFailureDetail = "";
-    for (const result of bindingReads) {
-      if (!result.ok) {
-        bindingFailures += 1;
-        if (!bindingFailureDetail) bindingFailureDetail = result.detail;
-        continue;
-      }
-      if (result.taskId) bindings[result.path] = result.taskId;
-    }
-    input.bindings = bindings;
-    if (bindingFailures > 0) {
-      const why = bindingFailureDetail ? ` (${bindingFailureDetail})` : "";
-      sources.worktrees = noteFailure(
-        sources.worktrees,
-        `couldn't read task binding for ${bindingFailures} worktree${bindingFailures === 1 ? "" : "s"}${why}`,
-      );
-    }
-    if (input.worktrees.length > looked.length) {
-      sources.worktrees = noteFailure(
-        sources.worktrees,
-        `only the first ${MAX_BINDING_LOOKUPS} of ${input.worktrees.length} worktrees ` +
-          `had their task binding resolved`,
-      );
-    }
-  }
-
-  // Titles for the tasks that ended up on screen.
-  const allTaskIds = [...new Set([...(input.leases ?? []).map(l => l.task_id), ...Object.values(input.bindings)])];
-  const taskIds = allTaskIds.slice(0, MAX_TITLE_LOOKUPS);
-  if (taskIds.length < allTaskIds.length) sources.tasks = noteFailure(sources.tasks,
-    `titles loaded for ${taskIds.length} of ${allTaskIds.length} tasks; other rows use task IDs`);
-  if (taskIds.length > 0) {
-    const titles: Record<string, string> = Object.create(null);
-    try {
-      const scopes = await loadTaskScopes(call, repoPath, taskIds);
-      for (const taskId of taskIds) {
-        const title = scopes[taskId]?.title;
-        if (title) titles[taskId] = title;
-      }
-    } catch (e) {
-      sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${formatError(e)}); using task IDs`);
-    }
-    input.titles = titles;
-  }
+  const github = await githubPromise;
+  applyGitHub(repoPath, github, input, sources);
 
   return projectWork(input);
 }

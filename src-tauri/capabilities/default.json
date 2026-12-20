@@ -528,6 +528,7 @@
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle",
     "allow-cmd-lfs-read-object-preview",
-    "allow-cmd-lfs-pull"
+    "allow-cmd-lfs-pull",
+    "allow-cmd-work-snapshot"
   ]
 }
