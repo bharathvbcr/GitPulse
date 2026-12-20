@@ -129,6 +129,7 @@ pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
+pub mod work_snapshot;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
@@ -1024,6 +1025,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_bind_worktree_task,
             cmd_unbind_worktree_task,
             cmd_worktree_task,
+            cmd_work_snapshot,
             cmd_catch_up,
             cmd_grants_view,
             cmd_provenance_freshness,

@@ -74,6 +74,7 @@ mod runners;
 mod staging;
 mod terminals;
 mod updater;
+mod work_snapshot;
 mod worktrees;
 
 pub use analysis::*;
@@ -102,6 +103,7 @@ pub use runners::*;
 pub use staging::*;
 pub use terminals::*;
 pub use updater::*;
+pub use work_snapshot::*;
 pub use worktrees::*;
 
 /// Runs a blocking body on Tauri's blocking thread pool instead of an async
