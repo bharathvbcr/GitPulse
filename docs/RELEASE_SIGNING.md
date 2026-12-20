@@ -1,0 +1,37 @@
+# Waylode Release Signing Architecture
+
+Waylode ships release signing in two deliberate phases so cryptographic updater trust is enforced immediately without blocking on OS vendor certificate enrollment.
+
+## Phase 1 — Signed Updater Manifests & Checksums (Active)
+
+1. **Ed25519 Minisign Updater Public Key (`src-tauri/tauri.conf.json`)**
+   - `plugins.updater.pubkey` carries a real base64-encoded Ed25519 minisign public key (never the synthetic `WAYLODE1` / `5741594C4F444531` placeholder).
+   - `plugins.updater.endpoints` points to the HTTPS release-channel manifest (`https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json`).
+   - Private keys (`TAURI_SIGNING_PRIVATE_KEY` and optional `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`) are **never** committed to Git; they live exclusively in the protected `release-signing` GitHub Environment.
+
+2. **GPG Checksums Signing Key (`docs/security/WAYLODE_RELEASE_GPG.asc`)**
+   - `Waylode_<v>_SHA256SUMS.txt` is signed with `GPG_PRIVATE_KEY` (and optional `GPG_PASSPHRASE`) inside an ephemeral `GNUPGHOME` (`chmod 700`, wiped on exit) to produce `Waylode_<v>_SHA256SUMS.txt.asc`.
+   - Before cutting the first signed release, the repository owner must replace the committed public keys (`plugins.updater.pubkey` in `src-tauri/tauri.conf.json` and `docs/security/WAYLODE_RELEASE_GPG.asc`) with their offline/HSM-backed release public keys and populate the `release-signing` GitHub Environment secrets.
+
+3. **Isolated `sign-manifests` CI Job (`.github/workflows/release.yml`)**
+   - Runs under `environment: release-signing` (requiring repository owner approval).
+   - Holds `permissions: { contents: read }` only — it cannot mutate tags or releases.
+   - Disables dependency caching (`no-cache: true`) and never runs in untrusted build/test jobs.
+   - Generates and signs `Waylode_<v>_update-meta.json` (`tauri signer sign --app-version <v>` -> `.sig`) and signs `Waylode_<v>_SHA256SUMS.txt` (`gpg --detach-sign --armor` -> `.asc`).
+   - The `verify` job independently verifies both `.sig` (via `scripts/sign-manifest.mjs --verify`) and `.asc` (via `gpg --verify` against `docs/security/WAYLODE_RELEASE_GPG.asc`) before `release-state.mjs finalize` is allowed to proceed.
+
+4. **Fail-Closed Client Verification (`src-tauri/src/updates/mod.rs`)**
+   - Fetches channel manifests over HTTPS only (`reqwest` + `rustls` with `https_only(true)`).
+   - Verifies the Ed25519 / minisign signature against the embedded `plugins.updater.pubkey`, rejecting synthetic placeholder keys, unsigned or tampered manifests, and SemVer downgrades (`UpdaterError::DowngradeRefused`).
+   - In `GitPulse-labs`, enterprise `policy.json` (`updates_disabled`, `pinned_channel`, `custom_update_base_url`, and fail-closed `PolicyLoadOutcome::Rejected`) is enforced before any outbound network activity.
+
+## Phase 2 — OS Code Signing & Notarization (Deferred)
+
+Platform binary code signing is intentionally deferred until Apple Developer ID and Windows Authenticode certificates are provisioned:
+
+- **macOS (`src-tauri/tauri.conf.json:L62-L64` -> `bundle.macOS.signingIdentity: null`)**
+  - Provision `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` in the `release-signing` environment.
+  - Enable `codesign` + `notarytool` stapling in the macOS bundle/signing stage.
+- **Windows (`src-tauri/tauri.conf.json:L62-L64` -> `bundle.windows.certificateThumbprint: null`)**
+  - Provision EV Authenticode or Azure Trusted Signing credentials (`WINDOWS_SIGNING_THUMBPRINT` / `AZURE_SIGNING_*`) in the `release-signing` environment.
+  - Configure `bundle.windows.signCommand` or `certificateThumbprint` + `timestampUrl`.

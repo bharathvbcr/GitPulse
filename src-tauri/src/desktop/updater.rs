@@ -1348,7 +1348,7 @@ pub fn verify_minisign_signature_box(
 /// and update payload downloads. Never bypasses the shared `ring` + OS roots
 /// TLS configuration.
 pub fn updater_http_client(timeout: Duration) -> Result<reqwest::Client, UpdaterError> {
-    let builder = crate::remote::tunnel::rustls_http_client_builder()
+    let builder = crate::tls::rustls_http_client_builder()
         .map_err(|e| UpdaterError::Network(format!("rustls client initialization failed: {e}")))?;
     builder
         .timeout(timeout)

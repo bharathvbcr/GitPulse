@@ -273,7 +273,7 @@ fn handle_codeintel_impact(
 
 #[cfg(unix)]
 fn handle_ptyd_list_sessions(config: &DaemonConfig, timeout: Duration) -> Result<Value, RpcError> {
-    use crate::remote::ptyd_handoff::connect_and_hello_once;
+    use crate::daemon::ptyd_handoff::connect_and_hello_once;
     use crate::terminal::host::legacy::{discover_with_legacy, LegacyStatus};
     use crate::terminal::host::proto::{self, Envelope, HostFrame, Request, PROTOCOL};
     use crate::terminal::host::{default_dir, legacy_dir, socket_name};

@@ -121,6 +121,7 @@
     "harness/vtReplayClasses.ts",
     "harness/vtReplayDiff.ts",
     "harness/workspace-presets.html",
+    "labs",
     "packages/waylode-core/src/agents/bridge.ts",
     "packages/waylode-core/src/client/MobilePrefsSync.ts",
     "packages/waylode-core/src/client/SeenSync.ts",

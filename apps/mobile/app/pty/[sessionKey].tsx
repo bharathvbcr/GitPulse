@@ -95,6 +95,7 @@ export default function PtyDrawerScreen() {
 
   // Stream read-only PTY output into quarantined WebView
   useEffect(() => {
+    if (!client) return;
     return client.subscribePtyOutput((key, chunkB64) => {
       if (key !== decodedKey) return;
       const safeJson = JSON.stringify(chunkB64);
