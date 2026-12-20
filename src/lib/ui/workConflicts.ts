@@ -22,11 +22,15 @@ export const WORK_CONFLICTS_ID = "work-conflicts";
  */
 const pending = writable(false);
 const pendingReveal = writable(false);
+const pendingProposalRef = writable<string | null>(null);
 const panelOpen = writable(false);
 const draftProbe = writable(0);
 
 /** Read-only view for the Overview pane, which consumes requests. */
 export const conflictsFocusRequest = { subscribe: pending.subscribe };
+
+/** Read-only view of a pending ODB proposal ref handoff for `ConflictEditor`. */
+export const conflictsProposalRequest = { subscribe: pendingProposalRef.subscribe };
 
 /** Read-only view of whether the Overview conflict editor is currently open. */
 export const conflictsPanelOpen = { subscribe: panelOpen.subscribe };
@@ -45,9 +49,17 @@ export function bumpConflictDraftProbe(): void {
 }
 
 /** Asks Overview to bring the conflict editor on screen once it can. */
-export function requestConflictsFocus(options?: { reveal?: boolean }): void {
-  if (options?.reveal) pendingReveal.set(true);
-  else if (!get(pending)) pendingReveal.set(false);
+export function requestConflictsFocus(options?: { reveal?: boolean; proposalRef?: string | null }): void {
+  const proposalRef = options?.proposalRef?.trim() || null;
+  if (proposalRef) {
+    pendingProposalRef.set(proposalRef);
+    pendingReveal.set(true);
+  } else if (options?.reveal) {
+    pendingReveal.set(true);
+  } else if (!get(pending)) {
+    pendingReveal.set(false);
+    pendingProposalRef.set(null);
+  }
   pending.set(true);
 }
 
@@ -64,13 +76,35 @@ function takeFlag(store: Writable<boolean>): boolean {
 export const takeConflictsReveal = (): boolean => takeFlag(pendingReveal);
 
 /**
+ * Takes the pending proposal ref handoff and clears it so a later visit to
+ * Overview does not reload an older proposal.
+ */
+export function takeConflictsProposalRef(): string | null {
+  const ref = get(pendingProposalRef);
+  if (ref !== null) pendingProposalRef.set(null);
+  return ref;
+}
+
+/**
  * Takes the pending request and clears it, so a later visit to Overview for
  * an unrelated reason does not jump to the editor.
  */
 export const takeConflictsFocus = (): boolean => takeFlag(pending);
 
-/** The one door to the conflict editor: Overview, scrolled to the editor. */
+/**
+ * The one door to the conflict editor: Overview, scrolled to the editor.
+ *
+ * Takes no arguments on purpose: doors bind it directly as a click handler
+ * (`onclick={openConflicts}`), so any parameter would receive the DOM event.
+ * A parked proposal handoff goes through {@link openConflictProposal}.
+ */
 export function openConflicts(): void {
   requestConflictsFocus({ reveal: true });
+  repoStore.setActiveTab("work", "overview");
+}
+
+/** Opens the conflict editor and hands it the parked ODB proposal `proposalRef`. */
+export function openConflictProposal(proposalRef: string | null | undefined): void {
+  requestConflictsFocus({ reveal: true, proposalRef: proposalRef ?? null });
   repoStore.setActiveTab("work", "overview");
 }

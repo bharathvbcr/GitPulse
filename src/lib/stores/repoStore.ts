@@ -104,6 +104,14 @@ import { createCommitDraftStore } from "./commitDraftStore";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { FilePatch } from "../diff/patchBuilder";
 import type { ReleasePublishResult } from "../ops/model";
+
+/** Verified session provenance attached to desktop commit commands when present. */
+export interface CommitSessionContext {
+  sessionId: string;
+  actorKind?: string;
+  transcriptPath?: string | null;
+  summary?: string | null;
+}
 import {
   ACTIVATION_FRESH_MS,
   createHydrationController,
@@ -930,6 +938,7 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       amend: boolean = false,
       allowSecrets: boolean = false,
       noVerify: boolean = false,
+      sessionContext?: CommitSessionContext | null,
     ) => {
       const label = message.trim()
         ? message.split("\n")[0].slice(0, 80)
@@ -937,16 +946,30 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           ? "amend (--no-edit)"
           : "";
       return runMutating("commit", label, (path) =>
-        invokeFn("cmd_commit", { repoPath: path, message, amend, allowSecrets, noVerify }),
+        invokeFn("cmd_commit", {
+          repoPath: path,
+          message,
+          amend,
+          allowSecrets,
+          noVerify,
+          ...(sessionContext ? { sessionContext } : {}),
+        }),
       );
     },
     quickCommit: async (
       message: string,
       allowSecrets: boolean = false,
       noVerify: boolean = false,
+      sessionContext?: CommitSessionContext | null,
     ) =>
       runMutating("commit", message.split("\n")[0].slice(0, 80), (path) =>
-        invokeFn("cmd_quick_commit", { repoPath: path, message, allowSecrets, noVerify }),
+        invokeFn("cmd_quick_commit", {
+          repoPath: path,
+          message,
+          allowSecrets,
+          noVerify,
+          ...(sessionContext ? { sessionContext } : {}),
+        }),
       ),
     checkoutBranch: async (branchName: string) =>
       runMutating("checkout", branchName, (path) =>

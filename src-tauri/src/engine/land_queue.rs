@@ -36,7 +36,9 @@ use crate::engine::conflict_resolver::resolve_conflict_file;
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
-use crate::engine::git_writer::{is_full_oid, repo_mutation_lock, GitWriter};
+use crate::engine::git_writer::{
+    apply_provenance_trailers, is_full_oid, repo_mutation_lock, CommitSessionContext, GitWriter,
+};
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
     read_blob_from_quarantine, ConflictFileKey, ConflictVerdictCache, FileResolutionVerdict,
@@ -52,6 +54,7 @@ use crate::engine::object_quarantine::{
     MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
+use crate::engine::provenance::{read_session_note, write_session_note};
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
@@ -409,6 +412,11 @@ pub struct LandRequest {
     pub verify_in_scratch: bool,
     /// Optional cooperative cancellation token checked while queued/waiting.
     pub cancel: Option<Arc<AtomicBool>>,
+    /// Optional verified session provenance attached to commits published by
+    /// this landing. When omitted, `LandQueue` checks whether `source_oid`
+    /// already carries a recorded `SessionEpisodeNote` and attaches that
+    /// session attribution to any newly created merge or squash commit SHA.
+    pub session: Option<CommitSessionContext>,
 }
 
 impl LandRequest {
@@ -430,6 +438,7 @@ impl LandRequest {
             branch_wide_ticket: false,
             verify_in_scratch: true,
             cancel: None,
+            session: None,
         }
     }
 }
@@ -472,6 +481,120 @@ pub struct LandPlanMeta {
     pub batch_index: Option<usize>,
     /// Reason planning degraded to strict FIFO ordering, if any.
     pub degraded_reason: Option<String>,
+    /// Parked ODB conflict proposal ref (`refs/gitpulse/proposals/...`) created for this lane, if any.
+    pub proposal_ref: Option<String>,
+}
+
+/// Read-only merge-queue planner shared by desktop IPC (`cmd_worktree_merge_queue_plan`)
+/// and MCP (`waylode_merge_queue_plan`).
+///
+/// Validates repository path/git-safe trust and optional `target_branch`, then computes
+/// compatible batches and recommended merge order via `devmap_query::plan_merge_queue`.
+/// When the DevMap SQLite store is missing or unavailable, degrades cleanly to FIFO with
+/// a visible `degraded_reason` rather than failing or mutating repository refs.
+pub fn plan_merge_queue_report(
+    repo_path: &str,
+    target_branch: Option<&str>,
+    targets: &[String],
+    external_conflicts: Vec<devmap_query::ExternalConflictPair>,
+    budget_ms: Option<u64>,
+) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
+    if targets.is_empty() {
+        return Err("At least one target is required for merge-queue planning".into());
+    }
+    if targets.len() > 32 {
+        return Err("At most 32 targets may be planned at once".into());
+    }
+    let repo = crate::engine::git_cli::validate_repo_git_safe(repo_path)?;
+    let base_ref = match target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(name) => {
+            crate::engine::git_writer::validate_ref_name(name)?;
+            Some(name.to_string())
+        }
+        None => crate::engine::git_reader::compute_default_base(&repo)
+            .checked()
+            .ok()
+            .and_then(|d| d.base.map(|(n, _)| n)),
+    };
+
+    let base_head_sha = base_ref
+        .as_deref()
+        .and_then(|b| {
+            crate::engine::git_cli::git_text(
+                &repo,
+                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
+            )
+            .ok()
+        })
+        .or_else(|| {
+            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
+        })
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+
+    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
+    if !db_path.is_file() {
+        return Ok(devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
+        ));
+    }
+
+    let store = match devmap_store::Store::open_read_only(&db_path) {
+        Ok(store) => store,
+        Err(err) => {
+            return Ok(devmap_query::MergeQueuePlanReport::degraded(
+                targets,
+                base_head_sha,
+                format!("DevMap store unavailable: {err}"),
+            ));
+        }
+    };
+
+    let options = devmap_query::MergeQueuePlanOptions {
+        base_ref,
+        budget_ms: budget_ms
+            .unwrap_or(2_000)
+            .clamp(1, devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
+        external_conflicts,
+        ..devmap_query::MergeQueuePlanOptions::default()
+    };
+
+    let mut report = match devmap_query::plan_merge_queue(&repo, &store, targets, &options) {
+        Ok(report) => report,
+        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
+            targets,
+            base_head_sha,
+            format!("merge-queue planning failed: {err}"),
+        ),
+    };
+    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
+        && options.external_conflicts.is_empty()
+    {
+        match crate::devmap::serve::plan_merge_queue_via_mcp(
+            &repo,
+            targets,
+            options.base_ref.as_deref(),
+            options.limit,
+            options.max_targets,
+            std::time::Duration::from_millis(options.budget_ms),
+        ) {
+            Ok(remote_report) => {
+                report = remote_report;
+            }
+            Err(err) => {
+                let base_reason = report.degraded_reason.unwrap_or_else(|| {
+                    "semantic conflict detection requires tree-sitter parse support".to_string()
+                });
+                report.degraded_reason = Some(format!(
+                    "{base_reason}; devmap-serve MCP delegation failed ({})",
+                    err.into_message()
+                ));
+            }
+        }
+    }
+    Ok(report)
 }
 
 /// Successful outcome of a [`LandRequest`].
@@ -1416,6 +1539,7 @@ impl LandQueueRegistry {
             &actual_tip,
             &candidate_commit_oid,
             &identities,
+            &[],
             1,
             verified_tip,
             true,
@@ -2291,6 +2415,7 @@ impl LandQueueRegistry {
                     &base_tip,
                     &ready.cur_tip,
                     &ready.recorded_identities,
+                    &ready.recorded_sessions,
                     ready.members.len(),
                     ready.verified_tip.as_deref(),
                     false,
@@ -2499,6 +2624,7 @@ impl LandQueueRegistry {
                         plan_applied: planned.plan_applied,
                         batch_index: planned.batch_indices.get(&idx).copied(),
                         degraded_reason: planned.degraded_reason.clone(),
+                        proposal_ref: None,
                     };
                 }
                 planned_groups = planned.groups.into_iter().collect();
@@ -3075,6 +3201,7 @@ impl LandQueueRegistry {
                     &tip,
                     &attempt.cur_tip,
                     &attempt.recorded_identities,
+                    &attempt.recorded_sessions,
                     attempt.members.len(),
                     verified_tip.as_deref(),
                     sub.from_hook_rejection && attempt.members.len() == 1,
@@ -3557,6 +3684,7 @@ impl LandQueueRegistry {
                 members: attempt.members,
                 member_count_before: attempt.member_count_before,
                 recorded_identities: attempt.recorded_identities,
+                recorded_sessions: attempt.recorded_sessions,
                 steps: attempt.steps,
                 verified_tip,
                 verify_outcome,
@@ -3970,6 +4098,7 @@ impl LandQueueRegistry {
                 &base_tip,
                 &attempt.cur_tip,
                 &attempt.recorded_identities,
+                &attempt.recorded_sessions,
                 attempt.members.len(),
                 verify_res.verified_tip.as_deref(),
                 is_solo_fallback,
@@ -4401,6 +4530,7 @@ impl LandQueueRegistry {
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
         let mut recorded_identities: Vec<(String, String)> = Vec::new();
+        let mut recorded_sessions: Vec<(String, CommitSessionContext)> = Vec::new();
         let mut steps: Vec<(usize, StepResult)> = Vec::with_capacity(remaining.len());
         let mut discovered_conflicts: Vec<devmap_query::ExternalConflictPair> = Vec::new();
         let mut auto_resolved_verdicts: Vec<FileResolutionVerdict> = Vec::new();
@@ -4594,6 +4724,7 @@ impl LandQueueRegistry {
                 }
             };
 
+            let effective_session = resolve_request_session(repo, req);
             let cur_tree = quarantine.tree_of(&cur)?;
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
@@ -4622,7 +4753,7 @@ impl LandQueueRegistry {
                     ));
                     continue;
                 }
-                let message = match req
+                let raw_message = match req
                     .commit_message
                     .as_deref()
                     .filter(|m| !m.trim().is_empty())
@@ -4631,6 +4762,8 @@ impl LandQueueRegistry {
                     None if req.squash => format!("Merge branch '{}' (squashed)", req.branch),
                     None => format!("Merge branch '{}' into {target_branch}", req.branch),
                 };
+                let message =
+                    apply_provenance_trailers(repo, &raw_message, effective_session.as_ref());
                 let second = if req.squash {
                     None
                 } else {
@@ -4648,6 +4781,11 @@ impl LandQueueRegistry {
             members.push(orig_idx);
             landed_as.insert(req.source_oid.clone(), cur.clone());
             recorded_identities.push((req.source_oid.clone(), cur.clone()));
+            if let Some(session_ctx) = effective_session {
+                if cur != req.source_oid || req.session.is_some() {
+                    recorded_sessions.push((cur.clone(), session_ctx));
+                }
+            }
             steps.push((
                 orig_idx,
                 StepResult::Merged {
@@ -4663,6 +4801,7 @@ impl LandQueueRegistry {
             members,
             member_count_before,
             recorded_identities,
+            recorded_sessions,
             steps,
             discovered_conflicts,
             auto_resolved_verdicts,
@@ -4678,6 +4817,7 @@ impl LandQueueRegistry {
         expected_tip: &str,
         candidate_tip: &str,
         identities: &[(String, String)],
+        session_notes: &[(String, CommitSessionContext)],
         member_count: usize,
         verified_tip: Option<&str>,
         is_solo_fallback: bool,
@@ -4763,6 +4903,19 @@ impl LandQueueRegistry {
             &mut gate,
         ) {
             Ok(landed) => {
+                if !session_notes.is_empty() {
+                    let repo_str = repo.to_string_lossy();
+                    for (landed_oid, session_ctx) in session_notes {
+                        if let Some(note) = session_ctx.to_note() {
+                            if let Err(err) = write_session_note(&repo_str, landed_oid, &note) {
+                                log::warn!(
+                                    "LandQueue confirmed CAS but failed to write session note for {landed_oid}: {}",
+                                    err.message()
+                                );
+                            }
+                        }
+                    }
+                }
                 if let Err(err) = confirm_land_intent(repo, &invocation_id) {
                     log::warn!("LandQueue confirmed CAS but failed to update intent row: {err}");
                 }
@@ -4784,6 +4937,36 @@ impl LandQueueRegistry {
     }
 }
 
+/// Resolves the effective session provenance for a landing request:
+/// prefers explicit `req.session` when non-blank, otherwise falls back to a
+/// recorded `SessionEpisodeNote` on `req.source_oid` so commits authored via
+/// `waylode_worktree_commit` retain deterministic attribution across merge and
+/// squash landings (never copying `VerificationNote` per owner decision 10).
+fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
+    if let Some(ref ctx) = req.session {
+        if !ctx.session_id.trim().is_empty() {
+            return Some(ctx.clone());
+        }
+    }
+    let repo_str = repo.to_string_lossy();
+    read_session_note(&repo_str, &req.source_oid)
+        .ok()
+        .flatten()
+        .and_then(|note| {
+            let sid = note.session_id.trim();
+            if sid.is_empty() {
+                None
+            } else {
+                Some(CommitSessionContext {
+                    session_id: sid.to_string(),
+                    actor_kind: note.actor_kind,
+                    transcript_path: note.transcript_path,
+                    summary: note.summary,
+                })
+            }
+        })
+}
+
 struct AttemptState {
     quarantine: QuarantineSession,
     cur_tip: String,
@@ -4791,6 +4974,7 @@ struct AttemptState {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
+    recorded_sessions: Vec<(String, CommitSessionContext)>,
     steps: Vec<(usize, StepResult)>,
     discovered_conflicts: Vec<devmap_query::ExternalConflictPair>,
     auto_resolved_verdicts: Vec<FileResolutionVerdict>,
@@ -5229,6 +5413,7 @@ struct PreparedAttempt {
     members: Vec<usize>,
     member_count_before: HashMap<usize, usize>,
     recorded_identities: Vec<(String, String)>,
+    recorded_sessions: Vec<(String, CommitSessionContext)>,
     steps: Vec<(usize, StepResult)>,
     verified_tip: Option<String>,
     verify_outcome: Option<ScratchVerifyOutcome>,
@@ -5271,21 +5456,20 @@ fn deliver_batch_outcomes(
         let res = final_outcomes[idx].take().unwrap_or(Err(LandError::Failed {
             message: "land batch terminated without an outcome".into(),
         }));
-        match &res {
+        let proposal_ref = match &res {
             Ok(outcome) if outcome.reverted_by.is_none() => {
                 drop_proposal_best_effort(repo, target_branch, &entry.req.source_oid);
+                None
             }
-            Err(LandError::Conflict { .. }) => {
-                create_conflict_proposal_best_effort(
-                    repo,
-                    target_branch,
-                    &entry.req.source_oid,
-                    &entry.req.branch,
-                    Some(conflict_cache),
-                    #[cfg(test)]
-                    verdict_cache_hits,
-                );
-            }
+            Err(LandError::Conflict { .. }) => create_conflict_proposal_best_effort(
+                repo,
+                target_branch,
+                &entry.req.source_oid,
+                &entry.req.branch,
+                Some(conflict_cache),
+                #[cfg(test)]
+                verdict_cache_hits,
+            ),
             Err(_) if auto_resolved_attempted.contains(&idx) => {
                 create_conflict_proposal_best_effort(
                     repo,
@@ -5295,11 +5479,12 @@ fn deliver_batch_outcomes(
                     Some(conflict_cache),
                     #[cfg(test)]
                     verdict_cache_hits,
-                );
+                )
             }
-            _ => {}
-        }
-        let meta = std::mem::take(&mut lane_plan_meta[idx]);
+            _ => None,
+        };
+        let mut meta = std::mem::take(&mut lane_plan_meta[idx]);
+        meta.proposal_ref = proposal_ref;
         entry.deliver(res, meta);
     }
 }
@@ -5845,7 +6030,7 @@ fn create_conflict_proposal_best_effort(
     requested_by: &str,
     conflict_cache: Option<&Mutex<ConflictVerdictCache>>,
     #[cfg(test)] verdict_cache_hits: &std::sync::atomic::AtomicUsize,
-) {
+) -> Option<String> {
     use crate::engine::land_proposals::{
         create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
         mechanical_resolver, ConflictFileKey, CreateProposalRequest, FileResolutionVerdict,
@@ -5853,13 +6038,13 @@ fn create_conflict_proposal_best_effort(
     };
 
     if !is_full_lowercase_oid(source_oid) {
-        return;
+        return None;
     }
     let Ok(tip_oid) = read_target_tip(repo, target_branch) else {
-        return;
+        return None;
     };
     if !is_full_lowercase_oid(&tip_oid) {
-        return;
+        return None;
     }
     let inspection = match inspect_merge_conflicts_quarantined(repo, &tip_oid, source_oid) {
         Ok(inspection) => inspection,
@@ -5869,11 +6054,11 @@ fn create_conflict_proposal_best_effort(
                 "failed to inspect conflict proposal for {target_branch}/{source_oid}: {}",
                 err.message()
             );
-            return;
+            return None;
         }
     };
     if inspection.clean || inspection.conflicts.is_empty() {
-        return;
+        return None;
     }
 
     let conflict_keys: Vec<ConflictFileKey> = inspection
@@ -5984,7 +6169,7 @@ fn create_conflict_proposal_best_effort(
     }
 
     if files.is_empty() {
-        return;
+        return None;
     }
     let requester = if requested_by.trim().is_empty() {
         "land-queue"
@@ -5996,7 +6181,7 @@ fn create_conflict_proposal_best_effort(
     } else {
         "land-queue"
     };
-    if let Err(err) = create_proposal(
+    match create_proposal(
         repo,
         &CreateProposalRequest {
             branch: target_branch.to_string(),
@@ -6008,11 +6193,15 @@ fn create_conflict_proposal_best_effort(
             expected_old_oid: None,
         },
     ) {
-        log::warn!(
-            target: "land_queue",
-            "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
-            err.message()
-        );
+        Ok(summary) => Some(summary.ref_name),
+        Err(err) => {
+            log::warn!(
+                target: "land_queue",
+                "failed to persist conflict proposal for {target_branch}/{source_oid}: {}",
+                err.message()
+            );
+            None
+        }
     }
 }
 

@@ -4427,6 +4427,12 @@
   "waylode_worktree_commit": {
     "additionalProperties": false,
     "properties": {
+      "actor_kind": {
+        "description": "Optional actor kind for session provenance (e.g. 'agent', 'human'; defaults to 'agent' when session_id is provided) (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "allow_secrets": {
         "description": "Reserved flag; secret-scan overrides require explicit human confirmation in the Waylode desktop UI and are refused over MCP (default false)",
         "type": "boolean"
@@ -4456,9 +4462,27 @@
         "minLength": 1,
         "type": "string"
       },
+      "session_id": {
+        "description": "Optional Waylode session ID to record in refs/notes/gitpulse/sessions for deterministic commit provenance (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
       "stage_all": {
         "description": "Stage all tracked modifications and non-ignored untracked files via git add --all before committing (default false)",
         "type": "boolean"
+      },
+      "summary": {
+        "description": "Optional short summary of the session episode recorded on the commit note (at most 512 characters)",
+        "maxLength": 512,
+        "minLength": 1,
+        "type": "string"
+      },
+      "transcript_path": {
+        "description": "Optional transcript file path associated with the committing session (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
       },
       "worktree_path": {
         "description": "Optional worktree path within the repository family to commit inside (defaults to repo_path) (at most 4096 characters)",

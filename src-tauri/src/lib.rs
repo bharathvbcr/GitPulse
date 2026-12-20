@@ -653,7 +653,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 }
             }
             // Spawn non-window-blocking disk tasks (trust migration, mod load &
-            // watcher, Antigravity plugin sync) off the pre-WebView critical path.
+            // watcher, Antigravity plugin sync, bridge migration handoff) off
+            // the pre-WebView critical path.
             startup::spawn_post_webview_tasks(app.handle());
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
@@ -780,6 +781,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_mergetool_config,
             cmd_launch_mergetool,
             cmd_bulk_resolve_conflicts,
+            cmd_list_conflict_proposals,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
             cmd_land_resolved_proposal,
@@ -907,6 +909,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_prune_worktree,
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
+            cmd_worktree_merge_queue_plan,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,

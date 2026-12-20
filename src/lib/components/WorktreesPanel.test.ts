@@ -468,3 +468,37 @@ describe("WorktreesPanel fork lane flow", () => {
     expect(buttonMarkup).toContain("focus-visible:opacity-100");
   });
 });
+
+describe("WorktreesPanel Land Queue plan preview and ConflictEditor handoff", () => {
+  it("renders inline merge-queue plan preview and cancels stale responses on selection or repo change", () => {
+    expect(source).toContain("planWorktreeMergeQueue(repo, null, targets)");
+    expect(source).toContain('data-testid="worktrees-land-plan-btn"');
+    expect(source).toContain('data-testid="worktrees-land-queue-plan"');
+    expect(source).toContain('data-testid="worktrees-plan-status"');
+    expect(source).toContain('data-testid="worktrees-plan-degraded"');
+    expect(source).toContain('data-testid="worktrees-plan-order"');
+    expect(source).toContain('data-testid="worktrees-plan-batches"');
+    expect(source).toContain("batchPlan.compatible_batches");
+    expect(source).toContain("batchPlan.recommended_order");
+    expect(source).toContain("batchPlan.has_conflicts");
+    expect(source).toContain("batchPlan.degraded_reason");
+
+    const previewFn = source.slice(
+      source.indexOf("async function previewBatchPlan"),
+      source.indexOf("async function runBatchLand"),
+    );
+    expect(previewFn).toContain("batchPlanGuard?.cancel();");
+    expect(previewFn).toContain("createAsyncGuard()");
+    expect(previewFn).toContain("if (!guard.isLive() || !tabScope.isCurrent(epoch) || $repoStore.currentPath !== repo) return;");
+  });
+
+  it("displays plan_applied, plan_batch_index, plan_degraded_reason, and Resolve proposal handoff on batchResult", () => {
+    const resultBlock = source.slice(source.indexOf('data-testid="worktrees-land-queue-result"'));
+    expect(resultBlock).toContain("batchResult.plan_applied");
+    expect(resultBlock).toContain("batchResult.plan_degraded_reason");
+    expect(resultBlock).toContain("out.plan_batch_index");
+    expect(resultBlock).toContain("out.proposal_ref");
+    expect(resultBlock).toContain('data-testid="worktrees-resolve-proposal-btn"');
+    expect(resultBlock).toContain("openConflictProposal(out.proposal_ref)");
+  });
+});

@@ -467,6 +467,42 @@ describe("harness error retention", () => {
     expect(get(store).error).toContain("transport unavailable");
   });
 
+  it("forwards pre-probed HarnessStatus and forceRefresh from refresh() and reconnect() into cmd_ai_status", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const refreshedHarness: HarnessStatus = {
+      ...harnessOk,
+      posture: "refreshed",
+    };
+    const reconnectedHarness: HarnessStatus = {
+      ...harnessOk,
+      posture: "reconnected",
+    };
+    const store = createHarnessStore({
+      invoke: (async (cmd: string, args?: Record<string, unknown>) => {
+        calls.push({ cmd, args });
+        if (cmd === "cmd_harness_status") return refreshedHarness;
+        if (cmd === "cmd_harness_reconnect") return reconnectedHarness;
+        if (cmd === "cmd_ai_status") {
+          return aiWith("m", (args?.harness as HarnessStatus) ?? harnessOk);
+        }
+        throw new Error(`unexpected ${cmd}`);
+      }) as never,
+    });
+
+    await store.refresh();
+    expect(calls[0].cmd).toBe("cmd_harness_status");
+    expect(calls[1].cmd).toBe("cmd_ai_status");
+    expect(calls[1].args?.harness).toEqual(refreshedHarness);
+    expect(calls[1].args?.forceRefresh).toBe(true);
+
+    calls.length = 0;
+    await store.reconnect();
+    expect(calls[0].cmd).toBe("cmd_harness_reconnect");
+    expect(calls[1].cmd).toBe("cmd_ai_status");
+    expect(calls[1].args?.harness).toEqual(reconnectedHarness);
+    expect(calls[1].args?.forceRefresh).toBe(true);
+  });
+
   it("never stores a JavaScript runtime fault as the Manvi status reason", async () => {
     const raw = "Cannot read properties of undefined (reading 'invoke')";
     const store = createHarnessStore({
