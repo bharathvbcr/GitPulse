@@ -1675,6 +1675,10 @@
   "waylode_change_context": {
     "additionalProperties": false,
     "properties": {
+      "include_blast": {
+        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
