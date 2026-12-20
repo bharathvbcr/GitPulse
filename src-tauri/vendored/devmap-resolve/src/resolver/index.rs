@@ -1,11 +1,19 @@
 use super::*;
 use devmap_extract::model::rust_mod_declaration_name;
 
+pub(super) struct Pass2Universe {
+    pub(super) python_packages: BTreeSet<String>,
+    pub(super) rust_crates: BTreeSet<String>,
+    pub(super) js_dir_names: BTreeSet<String>,
+    pub(super) jvm_package_dirs: BTreeSet<String>,
+}
+
 impl Resolver {
     pub fn index_extractions(&mut self, extractions: &[Extraction]) {
         // The resolver indexes a complete snapshot. Resetting prevents stale
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
+        self.file_index_meta.clear();
         self.symbol_index.clear();
         self.file_symbols.clear();
         self.selector_symbols.clear();
@@ -202,530 +210,7 @@ impl Resolver {
         // binding resolution must not depend on whether the importer happens
         // to precede its target in the input slice.
         for ext in extractions {
-            let family = LangFamily::from_lang(&ext.language);
-            let mut file_syms = Vec::new();
-            // Overloads: two callables of one name in one file and one
-            // container, in a language that overloads by signature.
-            let overloads_by_signature = matches!(
-                ext.language.as_str(),
-                "kotlin" | "swift" | "java" | "csharp" | "scala"
-            );
-            let mut callable_names: BTreeMap<&str, usize> = BTreeMap::new();
-            if overloads_by_signature {
-                for sym in &ext.symbols {
-                    if matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
-                        *callable_names
-                            .entry(sym.qualified_name.as_str())
-                            .or_default() += 1;
-                    }
-                }
-            }
-            let mut file_identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
-            let file_names: BTreeSet<&str> = ext
-                .symbols
-                .iter()
-                .map(|symbol| symbol.qualified_name.as_str())
-                .collect();
-            let rust_scope =
-                (ext.language == "rust").then(|| super::rust_site_scope::RustFileScope::build(ext));
-            let sym_chains: BTreeMap<&str, Vec<String>> = rust_scope
-                .as_ref()
-                .map(|scope| {
-                    ext.symbols
-                        .iter()
-                        .map(|sym| {
-                            (
-                                sym.qualified_name.as_str(),
-                                scope.inline_chain_at(sym.span.start_byte),
-                            )
-                        })
-                        .collect()
-                })
-                .unwrap_or_default();
-            for sym in &ext.symbols {
-                if family == LangFamily::Rust {
-                    if let Some(signature) = &sym.signature {
-                        self.rust_signatures.insert(
-                            (ext.file_path.clone(), sym.qualified_name.clone()),
-                            signature.clone(),
-                        );
-                    }
-                }
-                if !sym.is_exported
-                    && Self::visibility_is_enforced(family)
-                    && (family != LangFamily::JsTs || Self::is_js_module(ext))
-                {
-                    self.unexported_symbols
-                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                }
-                // A later `#[cfg]` copy is `base@<start>`. Callers of the bare
-                // name still mean the one function, so the lookup identity is
-                // the base when that base is also declared in the same module
-                // chain. Distinct inline modules keep their own identity.
-                let canonical =
-                    devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
-                let identity: Arc<str> = if canonical != sym.qualified_name
-                    && !sym_chains.is_empty()
-                    && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
-                {
-                    Arc::from(sym.qualified_name.as_str())
-                } else {
-                    Arc::from(canonical)
-                };
-                // A Python redefinition, a Rust impl of two traits, or a local
-                // function of the same name in two different functions are not
-                // siblings of one id.
-                if overloads_by_signature
-                    && matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
-                    && callable_names.get(sym.qualified_name.as_str()) > Some(&1)
-                    && !file_identities.insert((
-                        sym.qualified_name.as_str(),
-                        Self::innermost_container(ext, sym),
-                    ))
-                {
-                    self.shared_identities
-                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                }
-                self.symbol_index
-                    .entry(sym.name.clone())
-                    .or_default()
-                    .push((
-                        ext.file_path.clone(),
-                        sym.kind,
-                        family,
-                        Arc::clone(&identity),
-                    ));
-                // Methods (and Swift enum cases, which are called like methods)
-                // live in `type_methods`; struct/class/interface fields and
-                // Swift member properties live in `type_fields` under their
-                // plain member name with no sentinel prefix.
-                let is_swift_enum_case = family == LangFamily::Swift
-                    && sym.kind == SymbolKind::Field
-                    && !sym.is_member_property();
-                if sym.kind == SymbolKind::Method
-                    || is_swift_enum_case
-                    || sym.kind == SymbolKind::Field
-                {
-                    if let Some(type_name) = sym
-                        .parent_symbol
-                        .as_deref()
-                        .and_then(|parent| parent.rsplit("::").next())
-                        .map(|tail| {
-                            if family == LangFamily::CStyle {
-                                tail.rsplit('.').next().unwrap_or(tail)
-                            } else {
-                                tail
-                            }
-                        })
-                    {
-                        let target_map = if sym.kind == SymbolKind::Field && !is_swift_enum_case {
-                            &mut self.type_fields
-                        } else {
-                            &mut self.type_methods
-                        };
-                        if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
-                            self.rust_declared_method_names.insert(sym.name.clone());
-                            if Self::is_rust_slice_impl_key(type_name) {
-                                rust_slice_impl_types.insert(type_name.to_string());
-                            }
-                        }
-                        target_map
-                            .entry((family, type_name.to_string(), sym.name.clone()))
-                            .or_default()
-                            .push((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                if let Some(written) = &sym.return_type {
-                    self.return_types.insert(
-                        (ext.file_path.clone(), sym.qualified_name.clone()),
-                        written.clone(),
-                    );
-                }
-                self.symbol_index
-                    .entry(sym.qualified_name.clone())
-                    .or_default()
-                    .push((
-                        ext.file_path.clone(),
-                        sym.kind,
-                        family,
-                        Arc::clone(&identity),
-                    ));
-                // A bare spelling is only an identity when exactly one declaration
-                // owns it. Every global candidate separately retains its full identity.
-                self.qualified_names
-                    .entry((ext.file_path.clone(), sym.name.clone()))
-                    .and_modify(|known| {
-                        if known.as_deref() != Some(identity.as_ref()) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(Arc::clone(&identity)));
-                // Parent links are keyed by full graph identity.
-                let parent = self
-                    .symbol_parents
-                    .entry((ext.file_path.clone(), sym.qualified_name.clone()))
-                    .or_insert_with(|| {
-                        sym.parent_symbol
-                            .clone()
-                            .unwrap_or_else(|| ext.file_path.clone())
-                    })
-                    .clone();
-                self.scope_children
-                    .entry((ext.file_path.clone(), parent, sym.name.clone()))
-                    .or_default()
-                    .push((sym.kind, Arc::clone(&identity)));
-                // The markup/stylesheet namespace, kept out of the rungs above.
-                if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
-                    let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
-                    if !declaring.iter().any(|known| known.file == ext.file_path) {
-                        declaring.push(SelectorDeclaration {
-                            file: ext.file_path.clone(),
-                            in_global_sheet: is_global_stylesheet(&ext.language),
-                        });
-                    }
-                }
-                file_syms.push(sym.name.clone());
-            }
-            if family == LangFamily::CStyle {
-                for qname in &ext.tu_private_statics {
-                    let identity =
-                        devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
-                    self.unexported_symbols
-                        .insert((ext.file_path.clone(), identity.to_string()));
-                }
-                // C++ anonymous-namespace declarations (`namespace { ... }`) in
-                // non-header translation units have internal linkage and must
-                // never bind cross-file via `UniqueGlobal` or `import_bindings`.
-                if !ext.cpp_namespace_scopes.is_empty()
-                    && !cpp_using::is_cpp_header_file(&ext.file_path)
-                {
-                    for sym in &ext.symbols {
-                        if sym.kind != SymbolKind::File
-                            && ext
-                                .cpp_namespace_at(sym.span.start_byte)
-                                .is_some_and(|scope| {
-                                    scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
-                                })
-                        {
-                            let identity = devmap_extract::model::cfg_canonical(
-                                sym.qualified_name.as_str(),
-                                &file_names,
-                            );
-                            self.unexported_symbols
-                                .insert((ext.file_path.clone(), identity.to_string()));
-                        }
-                    }
-                }
-            }
-            self.file_symbols.insert(ext.file_path.clone(), file_syms);
-            self.index_entry_names(ext);
-            for (scope, local) in &ext.scope_locals {
-                if local.starts_with(|c: char| c.is_ascii_uppercase()) {
-                    self.uppercase_local_names
-                        .insert((ext.file_path.clone(), local.clone()));
-                }
-                self.scope_locals
-                    .insert((ext.file_path.clone(), scope.clone(), local.clone()));
-            }
-            if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
-                && ext
-                    .exports
-                    .iter()
-                    .any(|export| export.exported_name == "*" && export.module_specifier.is_some())
-            {
-                self.star_export_files.insert(ext.file_path.clone());
-            }
-            for (owner, target) in &ext.rust_deref_targets {
-                self.rust_deref_targets
-                    .entry(owner.clone())
-                    .and_modify(|known| {
-                        if known.as_deref() != Some(target.as_str()) {
-                            *known = None;
-                        }
-                    })
-                    .or_insert_with(|| Some(target.clone()));
-            }
-            if !ext.rust_blanket_impl_params.is_empty() {
-                for sym in ext
-                    .symbols
-                    .iter()
-                    .filter(|sym| sym.kind == SymbolKind::Method)
-                {
-                    let blanket = sym
-                        .parent_symbol
-                        .as_deref()
-                        .and_then(|parent| parent.rsplit("::").next())
-                        .is_some_and(|owner| {
-                            ext.rust_blanket_impl_params.iter().any(|p| p == owner)
-                        });
-                    if blanket {
-                        let hit = (ext.file_path.clone(), sym.qualified_name.clone());
-                        let hits = self
-                            .rust_blanket_methods
-                            .entry(sym.name.clone())
-                            .or_default();
-                        if !hits.contains(&hit) {
-                            hits.push(hit);
-                        }
-                    }
-                }
-            }
-            if let Some(scope) = rust_scope {
-                if !scope.is_known() {
-                    self.rust_interim_files
-                        .insert(ext.file_path.clone(), "rust_scope_facts_missing");
-                } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
-                    if !facts.method_impls.is_empty() {
-                        self.rust_impl_row_files.insert(ext.file_path.clone());
-                        let by_span: BTreeMap<(usize, usize), &str> = ext
-                            .symbols
-                            .iter()
-                            .filter(|sym| sym.kind == SymbolKind::Method)
-                            .map(|sym| {
-                                (
-                                    (sym.span.start_byte, sym.span.end_byte),
-                                    sym.qualified_name.as_str(),
-                                )
-                            })
-                            .collect();
-                        for impl_entry in &facts.method_impls {
-                            let tail = impl_entry
-                                .owner
-                                .rsplit("::")
-                                .next()
-                                .unwrap_or(&impl_entry.owner)
-                                .to_string();
-                            let symbol = by_span
-                                .get(&(impl_entry.span.start_byte, impl_entry.span.end_byte))
-                                .copied()
-                                .unwrap_or("")
-                                .to_string();
-                            self.rust_method_impls
-                                .entry((
-                                    ext.file_path.clone(),
-                                    tail,
-                                    impl_entry.method_name.clone(),
-                                ))
-                                .or_default()
-                                .push(super::rust_site_scope::RustImplRecord {
-                                    owner: impl_entry.owner.clone(),
-                                    symbol,
-                                    kind: impl_entry.kind.clone(),
-                                    module: impl_entry.module.clone(),
-                                    specialized: impl_entry.specialized,
-                                });
-                        }
-                    }
-                }
-                for sym in &ext.symbols {
-                    if scope.is_under_cfg(sym.span.start_byte) {
-                        self.rust_cfg_bodies
-                            .insert((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                self.rust_site_scope.insert(ext.file_path.clone(), scope);
-            }
-            if !ext.rust_inline_modules.is_empty() {
-                self.rust_inline_modules.insert(
-                    ext.file_path.clone(),
-                    ext.rust_inline_modules.iter().cloned().collect(),
-                );
-            }
-            if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
-                self.go_package_by_file
-                    .insert(ext.file_path.clone(), pkg.to_string());
-                if ext.go_build_constrained {
-                    self.go_constrained_files.insert(ext.file_path.clone());
-                }
-                // X45. The package block, indexed. `parent_symbol` is the
-                // extractor's own answer for "what declares this", and a
-                // file-level parent is exactly what Go puts in the package
-                // block; a method's parent is its type, and no bare name
-                // reaches one.
-                let dir = Self::parent_dir(&ext.file_path);
-                for sym in &ext.symbols {
-                    if sym.kind == SymbolKind::File {
-                        continue;
-                    }
-                    let file_level = sym
-                        .parent_symbol
-                        .as_deref()
-                        .is_none_or(|parent| parent == ext.file_path);
-                    if !file_level {
-                        continue;
-                    }
-                    self.go_package_symbols
-                        .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
-                        .or_default()
-                        .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
-                }
-                for sym in &ext.symbols {
-                    if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
-                        self.go_package_methods
-                            .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
-                            .or_default()
-                            .push((ext.file_path.clone(), sym.qualified_name.clone()));
-                    }
-                }
-                self.go_model.index(ext, &dir, pkg);
-                for name in ext.go_member_names.iter().flatten() {
-                    self.go_package_member_vetoes.insert((
-                        dir.clone(),
-                        pkg.to_string(),
-                        name.clone(),
-                    ));
-                }
-            }
-            // Keyed on the directory, not the package clause: a file that
-            // failed to parse has no clause to key on, and it may belong to
-            // any package in its directory.
-            // A `Partial` parse vouches only because its extraction vetoes every
-            // unexported token in the file (see `go_unexported_tokens`); every
-            // other non-clean outcome contributed no member list worth trusting.
-            if ext.parse_outcome.may_have_lost_declarations() {
-                self.declaration_loss_scopes.insert(ext.file_path.clone());
-                if ext.file_path.ends_with(".go") {
-                    self.declaration_loss_scopes
-                        .insert(format!("go:{}", Self::parent_dir(&ext.file_path)));
-                }
-            }
-            if ext.file_path.ends_with(".go")
-                && (!matches!(
-                    ext.parse_outcome,
-                    ParseOutcome::Clean | ParseOutcome::Partial { .. }
-                ) || ext.go_member_names.is_none())
-            {
-                self.go_package_dirs_unvouched
-                    .insert(Self::parent_dir(&ext.file_path));
-            }
-            for alias in &ext.swift_type_aliases {
-                self.swift_type_aliases
-                    .entry(alias.name.clone())
-                    .or_default()
-                    .push(alias.clone());
-            }
-            for fact in &ext.kotlin_fn_facts {
-                self.kotlin_fn_facts
-                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
-            }
-            for fact in &ext.cpp_template_fn_facts {
-                self.cpp_template_fn_facts
-                    .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
-            }
-            if family == LangFamily::Swift {
-                // A generic parameter's declaration is a `Type` reference like
-                // any other: `id<Item>(_ x: Item) -> Item` has one for the
-                // clause, one for the parameter and one for the return, and
-                // `Box<Element>` has one on the type itself. What tells a
-                // parameter from a named type is therefore how many unassigned
-                // mentions a callable makes of the name (a lone one is the
-                // return type) and whether the owner type mentions it outside
-                // any member. Counted here so the resolver reads one fact.
-                let type_identities: BTreeSet<&str> = ext
-                    .symbols
-                    .iter()
-                    .filter(|sym| {
-                        matches!(
-                            sym.kind,
-                            SymbolKind::Class
-                                | SymbolKind::Struct
-                                | SymbolKind::Enum
-                                | SymbolKind::Interface
-                        )
-                    })
-                    .map(|sym| sym.qualified_name.as_str())
-                    .collect();
-                for reference in &ext.references {
-                    if reference.kind != ReferenceKind::Type {
-                        continue;
-                    }
-                    if let (Some(owner), None) = (
-                        reference.enclosing_symbol.as_deref(),
-                        reference.assigned_to.as_deref(),
-                    ) {
-                        let written = reference
-                            .name
-                            .rsplit('.')
-                            .next()
-                            .unwrap_or(&reference.name)
-                            .to_string();
-                        if type_identities.contains(owner) {
-                            let bare = owner.rsplit("::").next().unwrap_or(owner);
-                            let bare = bare.rsplit('.').next().unwrap_or(bare);
-                            self.swift_type_header_mentions
-                                .insert((bare.to_string(), written.clone()));
-                        }
-                        *self
-                            .swift_unassigned_type_mentions
-                            .entry((ext.file_path.clone(), owner.to_string(), written))
-                            .or_insert(0) += 1;
-                    }
-                }
-            }
-            if let Some(package) = ext.jvm_package.as_deref() {
-                self.jvm_package_by_file
-                    .insert(ext.file_path.clone(), package.to_string());
-                for sym in &ext.symbols {
-                    if sym.kind != SymbolKind::File {
-                        self.jvm_package_symbols
-                            .entry((package.to_string(), sym.name.clone()))
-                            .or_default()
-                            .insert(ext.file_path.clone());
-                    }
-                }
-                if let Some(package) = Package::new(package) {
-                    self.index_jvm_decls(ext, &package);
-                }
-            } else if ext.language == "java" {
-                // No `package` header: the Java unnamed package. Its types are
-                // reachable by simple name from the same package, and by no import.
-                self.index_jvm_decls(ext, &Package::unnamed());
-            }
-            if ext.language == "swift" {
-                let modules = self.swift_modules_of(&ext.file_path);
-                if !modules.is_empty() {
-                    self.swift_module_by_file
-                        .insert(ext.file_path.clone(), modules.clone());
-                    for module in &modules {
-                        self.swift_module_files
-                            .entry(module.clone())
-                            .or_default()
-                            .insert(ext.file_path.clone());
-                        for sym in &ext.symbols {
-                            if sym.kind == SymbolKind::File {
-                                continue;
-                            }
-                            let file_level = sym
-                                .parent_symbol
-                                .as_deref()
-                                .is_none_or(|parent| parent == ext.file_path);
-                            if !file_level {
-                                continue;
-                            }
-                            // `private` and `fileprivate` — the two levels Swift's
-                            // `is_exported` answers false for — confine a name to
-                            // its own file, so neither a sibling of the module nor
-                            // an importer can bind it. Indexing one anyway let
-                            // `import ChronosCore` put `DialDrag.swift`'s private
-                            // `forwardSpan` in scope for an app file whose struct
-                            // declares its own, and the struct's method — the real
-                            // target — was published dead (the audit's Swift row).
-                            // Same-file references never consult this index.
-                            if !sym.is_exported {
-                                continue;
-                            }
-                            self.swift_module_symbols
-                                .entry((module.clone(), sym.name.clone()))
-                                .or_default()
-                                .push((
-                                    ext.file_path.clone(),
-                                    sym.qualified_name.clone(),
-                                    sym.kind,
-                                ));
-                        }
-                    }
-                }
-            }
+            self.index_file_pass1(ext, &mut rust_slice_impl_types);
         }
         self.drop_kotlin_aliases_shadowing_a_declaration();
 
@@ -921,63 +406,7 @@ impl Resolver {
         self.index_cpp_extractions(extractions);
         self.index_csharp_extractions(extractions);
         self.index_php_extractions(extractions);
-        // Python packages this corpus indexes, by the name an absolute import
-        // would spell: every directory holding an indexed `__init__.py`.
-        let python_packages: BTreeSet<String> = self
-            .file_symbols
-            .keys()
-            .filter_map(|path| {
-                let dir = path.strip_suffix("/__init__.py")?;
-                dir.rsplit('/').next().map(str::to_string)
-            })
-            .collect();
-        let rust_crates: BTreeSet<String> = self.rust_crate_roots.keys().cloned().collect();
-        // The directory path of every indexed JVM source file, at every suffix:
-        // `core/src/main/java/com/fx/util/A.kt` holds `util`, `fx/util`,
-        // `com/fx/util` and so on. A JVM package is its directory path, so a
-        // dotted import whose package matches one is an import into this
-        // repository, whatever the build layout puts above it.
-        // Directory names of indexed JS/TS files: a scoped specifier
-        // `@acme/shared` whose last segment names one is a workspace package
-        // of this repository, not a registry package.
-        let js_dir_names: BTreeSet<String> = self
-            .file_symbols
-            .keys()
-            .filter(|path| {
-                matches!(
-                    path.rsplit('.').next(),
-                    Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
-                )
-            })
-            .flat_map(|path| {
-                let mut parts: Vec<&str> = path.split('/').collect();
-                parts.pop();
-                parts.into_iter().map(str::to_string)
-            })
-            .collect();
-        let jvm_package_dirs: BTreeSet<String> = self
-            .file_symbols
-            .keys()
-            .filter(|path| {
-                matches!(
-                    path.rsplit('.').next(),
-                    Some("kt" | "kts" | "java" | "scala")
-                )
-            })
-            .flat_map(|path| {
-                let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
-                let mut suffixes = Vec::new();
-                let mut rest = dir;
-                while !rest.is_empty() {
-                    suffixes.push(rest.to_string());
-                    match rest.split_once('/') {
-                        Some((_, tail)) => rest = tail,
-                        None => break,
-                    }
-                }
-                suffixes
-            })
-            .collect();
+        let pass2_universe = self.build_pass2_universe();
 
         // Between the passes, and necessarily so: following a barrel needs the
         // complete symbol universe pass one builds, and pass two's import
@@ -1036,1440 +465,7 @@ impl Resolver {
         // Pass two resolves aliases and receiver hints against the complete
         // universe built above.
         for ext in extractions {
-            let mut file_bindings = BTreeMap::new();
-            let mut rust_glob_proposals: BTreeMap<String, Option<(String, String)>> =
-                BTreeMap::new();
-            let mut file_rust_targets: Vec<((usize, String), (String, String))> = Vec::new();
-            // The value-binding subset of `file_bindings`; see `value_imports`.
-            let mut file_values: Vec<(String, (String, String))> = Vec::new();
-            // SC18: the mirror of `file_bindings` — every local name whose
-            // module resolved to no indexed file. Recorded from the same walk so
-            // the two maps cannot disagree about what an import specifier means.
-            let mut file_external: BTreeMap<String, String> = BTreeMap::new();
-            // The half of that mirror whose specifier is repo-relative, and so
-            // proves an index gap rather than an outside origin.
-            let mut file_local_gap: BTreeMap<String, String> = BTreeMap::new();
-            // X43. The specifier's own leading segment, recorded beside the
-            // local handle. A path is written from its root — `serde_json::
-            // from_str(...)` — and the root of a specifier is a key no
-            // handle-keyed map holds.
-            let mut file_external_roots: BTreeSet<String> = BTreeSet::new();
-            let mut file_local_roots: BTreeSet<String> = BTreeSet::new();
-            // Specifiers a governing tsconfig `paths` pattern maps into this
-            // tree. Owned, so the closure below holds no borrow of `self`.
-            let ts_mapped: BTreeSet<String> = ext
-                .imports
-                .iter()
-                .filter(|imp| {
-                    self.specifier_is_ts_mapped(
-                        &ext.file_path,
-                        &ext.language,
-                        &imp.module_specifier,
-                    )
-                })
-                .map(|imp| imp.module_specifier.clone())
-                .collect();
-            // An absolute specifier whose root names a package this corpus
-            // indexes — `from pkg.core import Engine` with `lib/pkg/__init__.py`
-            // indexed, `use xlib::engine` with `xlib` a `[lib] name` here — is
-            // an index gap however the ladder failed it, exactly as a
-            // repo-relative one is. Filing it `External` printed live code's
-            // only callers as "expected", and nothing vetoed the dead verdict.
-            let ext_rust_dep_roots = (ext.language == "rust")
-                .then(|| {
-                    devmap_extract::gomod::owning_rust_crate(
-                        &self.rust_manifest_crates,
-                        &ext.file_path,
-                    )
-                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
-                    .cloned()
-                })
-                .flatten();
-            let names_an_indexed_package = |specifier: &str| {
-                let root = Self::path_root(specifier.trim_matches(|c| c == '\'' || c == '"'));
-                match ext.language.as_str() {
-                    "python" => python_packages.contains(root),
-                    "rust" => match ext_rust_dep_roots.as_ref().and_then(|deps| deps.get(root)) {
-                        Some(Some(_)) => true,
-                        Some(None) => false,
-                        None => rust_crates.contains(root),
-                    },
-                    "typescript" | "tsx" | "javascript" | "jsx" => {
-                        let spec = specifier.trim_matches(|c| c == '\'' || c == '"');
-                        spec.starts_with('@')
-                            && spec
-                                .rsplit('/')
-                                .next()
-                                .is_some_and(|name| js_dir_names.contains(name))
-                    }
-                    "kotlin" | "java" | "scala" => {
-                        // `com.fx.util.format` names the package `com.fx.util`
-                        // (the last segment is the member) or, for `com.fx.*`
-                        // or an import of a package itself, the whole path.
-                        let dotted = specifier
-                            .trim_matches(|c| c == '\'' || c == '"')
-                            .trim_end_matches(".*");
-                        let whole = dotted.replace('.', "/");
-                        jvm_package_dirs.contains(&whole)
-                            || dotted.rsplit_once('.').is_some_and(|(package, _)| {
-                                jvm_package_dirs.contains(&package.replace('.', "/"))
-                            })
-                    }
-                    _ => false,
-                }
-            };
-            let mut unresolved_import = |local: String, specifier: &str| {
-                let root = Self::path_root(specifier);
-                if Self::specifier_is_repo_relative(specifier)
-                    || ts_mapped.contains(specifier)
-                    || names_an_indexed_package(specifier)
-                {
-                    if !root.is_empty() {
-                        file_local_roots.insert(root.to_string());
-                    }
-                    file_local_gap.insert(local, specifier.to_string());
-                } else {
-                    if !root.is_empty() {
-                        file_external_roots.insert(root.to_string());
-                    }
-                    file_external.insert(local, specifier.to_string());
-                }
-            };
-            let mut file_path_modules: BTreeMap<(Option<String>, String), String> = BTreeMap::new();
-            // Before this file's imports are read: they consult it.
-            let search_path = self.search_dirs_of(ext);
-            if !search_path.entries.is_empty() {
-                self.py_search_dirs
-                    .insert(ext.file_path.clone(), search_path);
-            }
-            // A Python import written inside a function or class body binds a
-            // name in that scope, not the module's. The table is flat, so such
-            // an import must not take a name the module scope already binds
-            // (a later `import two as o` in a function is not what a class at
-            // module level reads as `o`); it still binds one nothing else does.
-            let py_scopes = (LangFamily::from_lang(&ext.language) == LangFamily::Python)
-                .then(|| pytypes::python_scope_containers(ext));
-            // What each such import bound, by the scope that wrote it, and the
-            // names the module scope itself imports.
-            let mut file_scoped: BTreeMap<String, BTreeMap<String, Option<(String, String)>>> =
-                BTreeMap::new();
-            let mut module_imported: BTreeSet<String> = BTreeSet::new();
-            let mut note_scoped = |scope: &str, local: &str, bound: Option<(String, String)>| {
-                use std::collections::btree_map::Entry;
-                match file_scoped
-                    .entry(scope.to_string())
-                    .or_default()
-                    .entry(local.to_string())
-                {
-                    Entry::Vacant(slot) => {
-                        slot.insert(bound);
-                    }
-                    // Two imports of one name in one scope: whichever ran.
-                    Entry::Occupied(mut slot) => {
-                        if *slot.get() != bound {
-                            slot.insert(None);
-                        }
-                    }
-                }
-            };
-            for imp in &ext.imports {
-                let nested_python: Option<String> = py_scopes.as_ref().and_then(|scopes| {
-                    pytypes::python_innermost_container(scopes, &imp.span)
-                        .map(|(_, scope)| scope.to_string())
-                });
-                // A Python module loaded by file path binds a *scoped* handle,
-                // so it goes to its own table and never to `file_bindings`. A
-                // load that binds nothing (`run_path`) contributes only the
-                // file edge, which the resolution pass emits.
-                if let Some(load) = &imp.path_load {
-                    if let Some(local) = imp.alias.as_ref() {
-                        if let Some(target) = self.resolve_loaded_module(ext, imp, load) {
-                            file_path_modules.insert((load.scope.clone(), local.clone()), target);
-                        }
-                    }
-                    continue;
-                }
-                // A Java static import carries its member in `imported_names`
-                // (extract-v98 M1) for the Java route verdict; the generic named-import
-                // binder below would resolve `a.B.m` as a path and could stem-bind it,
-                // so Java takes the whole-module branch it always took.
-                if !imp.imported_names.is_empty() && ext.language != "java" {
-                    for (idx, name) in imp.imported_names.iter().enumerate() {
-                        // A legacy singular alias is safe only for a single
-                        // imported symbol. Applying it to every entry would
-                        // corrupt multi-alias imports when old serialized
-                        // data has no aligned local_names vector.
-                        let local = imp
-                            .local_names
-                            .get(idx)
-                            .map(String::as_str)
-                            .filter(|local| !local.is_empty())
-                            .or_else(|| {
-                                (imp.imported_names.len() == 1)
-                                    .then_some(imp.alias.as_deref())
-                                    .flatten()
-                            })
-                            .unwrap_or(name.as_str());
-                        if ext.language == "rust" && local != name && local != "." && local != "_" {
-                            self.rust_aliased_names.insert(local.to_string());
-                        }
-                        let spec = Self::import_spec_for_name(&imp.module_specifier, name);
-                        // A Swift kinded import (`import struct Foundation.Date`)
-                        // names a **module**, not a file. `resolve_import_path`
-                        // would look for a file called `Foundation` and either
-                        // miss or, worse, bind a coincidental `Foundation.swift`.
-                        let direct = if ext.language == "swift" {
-                            self.swift_file_declaring(&imp.module_specifier, name)
-                        } else {
-                            self.resolve_import_path(&ext.file_path, &ext.language, &spec)
-                                .filter(ResolvedImportTarget::is_exact)
-                                .map(ResolvedImportTarget::into_path)
-                                .or_else(|| {
-                                    self.resolve_via_search_dirs(ext, imp.span.start_byte, &spec)
-                                })
-                        };
-                        // `from pkg import cmd` binds an attribute of
-                        // `pkg/__init__.py` when that file defines one, and the
-                        // *submodule* `pkg/cmd.py` when it does not. Only the
-                        // first was ever tried, so every submodule import bound
-                        // to the package `__init__` — a file that does not
-                        // declare the name — and every use through it resolved
-                        // to nothing.
-                        //
-                        // That is how `from devcouncil.cli.commands import
-                        // baseline, boot, …` lost its edges. Each name is a
-                        // module; `app.command(...)(baseline.baseline)` is the
-                        // only use of the command behind it; with the binding
-                        // pointing at `commands/__init__.py`, which declares
-                        // none of them, all ten CLI entry points in that one
-                        // file read as confidently dead.
-                        //
-                        // The `__init__` binding still wins when it really does
-                        // declare the name, which is what a re-exporting
-                        // package means and the order Python itself uses.
-                        // `import { default as X }` and the default a mixed
-                        // `import X, { y }` carries ask the module for the name
-                        // `default`, which no symbol has: the module's own
-                        // `export default <local>` says which one it is.
-                        let default_local = (name == "default")
-                            .then(|| {
-                                direct
-                                    .as_deref()
-                                    .and_then(|file| self.default_exports.get(file))
-                            })
-                            .flatten();
-                        let name = default_local.unwrap_or(name);
-                        let declares_name = default_local.is_some()
-                            || direct.as_deref().is_some_and(|file| {
-                                if ext.language == "rust" {
-                                    self.rust_declared_file_level(file, name)
-                                } else {
-                                    self.file_symbols
-                                        .get(file)
-                                        .is_some_and(|symbols| symbols.iter().any(|s| s == name))
-                                }
-                            });
-                        // The barrel's own statement, used before the
-                        // fallbacks. `export { thing } from './impl'` says
-                        // where `thing` comes from; without consulting it the
-                        // binding points at a file that declares no such
-                        // symbol, the ladder falls through to the bare-name
-                        // global lookup, and a name two files declare fans out
-                        // ambiguously to both — including one the caller
-                        // demonstrably does not call.
-                        let via_reexport = (!declares_name)
-                            .then(|| {
-                                direct.as_deref().and_then(|file| {
-                                    self.reexport_chains
-                                        .get(&format!("{file}::{name}"))
-                                        .and_then(|terminal| {
-                                            terminal.rsplit_once("::").map(|(f, declared)| {
-                                                (f.to_string(), declared.to_string())
-                                            })
-                                        })
-                                        .or_else(|| {
-                                            (ext.language == "rust")
-                                                .then(|| {
-                                                    self.rust_restricted_terminal_at(
-                                                        &ext.file_path,
-                                                        super::rust_site_scope::Site::of(
-                                                            imp.span.start_byte,
-                                                        ),
-                                                        file,
-                                                        name,
-                                                    )
-                                                })
-                                                .flatten()
-                                        })
-                                })
-                            })
-                            .flatten();
-                        // A renaming re-export (`export { a as b }`, `from impl
-                        // import a as b`) publishes `b` and declares `a`; the
-                        // binding must name what the terminal file declares,
-                        // or every lookup through it asks for a name that file
-                        // does not have.
-                        let mut declared_as = name.clone();
-                        let is_namespace_reexport = via_reexport
-                            .as_ref()
-                            .is_some_and(|(_, symbol)| symbol == "*");
-                        // Both branches that answer with a file *declaring* the
-                        // name bind a value; a namespace re-export (`export * as
-                        // ns from ...`) and the submodule fallback below bind a
-                        // module. `via_reexport` keeps the terminal's own name,
-                        // because `export { svc as questions }` publishes a name
-                        // the declaring file never wrote.
-                        let declared_value = if declares_name {
-                            direct.clone().map(|file| (file, name.clone()))
-                        } else if is_namespace_reexport {
-                            None
-                        } else {
-                            via_reexport.clone()
-                        };
-                        // Only where an import binds one namespace. A Rust
-                        // `use blast::{blast}` binds the function while
-                        // `blast::Report` still walks the module of the same
-                        // name — values and modules live apart there, so the
-                        // binding says nothing about what a path through it
-                        // means.
-                        let single_namespace = matches!(
-                            LangFamily::from_lang(&ext.language),
-                            LangFamily::JsTs | LangFamily::Python
-                        );
-                        if let (true, Some(declared), Some(_)) =
-                            (single_namespace, &declared_value, &direct)
-                        {
-                            file_values.push((local.to_string(), declared.clone()));
-                        }
-                        let resolved = if declares_name {
-                            direct
-                        } else if let Some((file, symbol)) = via_reexport {
-                            declared_as = symbol;
-                            Some(file)
-                        } else {
-                            let submodule = match ext.language.as_str() {
-                                "python" => {
-                                    let dotted =
-                                        Self::python_submodule_spec(&imp.module_specifier, name);
-                                    self.resolve_import_path(&ext.file_path, &ext.language, &dotted)
-                                        .map(ResolvedImportTarget::into_path)
-                                        .or_else(|| {
-                                            self.resolve_via_search_dirs(
-                                                ext,
-                                                imp.span.start_byte,
-                                                &dotted,
-                                            )
-                                        })
-                                }
-                                // The same shape in Rust: `use devmap_serve::
-                                // session_log;` names the module `session_log`,
-                                // and the crate root it was bound to declares
-                                // no such item — `pub mod session_log;` is a
-                                // module declaration, not a symbol — so every
-                                // `session_log::read_live()` through it found
-                                // nothing. Only a file that *is* that module
-                                // counts: a walk that popped the name back off
-                                // lands on the parent, which is `direct`.
-                                "rust" => self
-                                    .resolve_import_path(
-                                        &ext.file_path,
-                                        &ext.language,
-                                        &format!("{}::{}", imp.module_specifier, name),
-                                    )
-                                    .map(ResolvedImportTarget::into_path)
-                                    .filter(|file| {
-                                        file.ends_with(&format!("/{name}.rs"))
-                                            || file.ends_with(&format!("/{name}/mod.rs"))
-                                    }),
-                                _ => None,
-                            };
-                            submodule.or(direct)
-                        };
-                        if let Some(target_f) = resolved {
-                            if let Some(scope) = &nested_python {
-                                note_scoped(
-                                    scope,
-                                    local,
-                                    Some((target_f.clone(), declared_as.clone())),
-                                );
-                                file_bindings
-                                    .entry(local.to_string())
-                                    .or_insert((target_f, declared_as));
-                            } else {
-                                module_imported.insert(local.to_string());
-                                if ext.language == "rust" {
-                                    file_rust_targets.push((
-                                        (imp.span.start_byte, local.to_string()),
-                                        (target_f.clone(), declared_as.clone()),
-                                    ));
-                                }
-                                file_bindings.insert(local.to_string(), (target_f, declared_as));
-                            }
-                        } else {
-                            if let Some(scope) = &nested_python {
-                                note_scoped(scope, local, None);
-                            }
-                            unresolved_import(local.to_string(), &imp.module_specifier);
-                        }
-                    }
-                } else {
-                    let alias = imp.alias.as_deref();
-                    if alias == Some("_") {
-                        continue;
-                    }
-                    let all_targets = self.resolve_import_targets_or_search_dirs(ext, imp);
-                    if all_targets.is_empty() {
-                        // A whole-module import that named no indexed file:
-                        // `import "strings"`, `import react from "react"`. The
-                        // local name is the package handle, so a later
-                        // `strings.TrimSpace` can be recognised by its receiver.
-                        //
-                        // `.` is not a handle — it is the marker for "bind
-                        // everything this module exports", so a glob whose
-                        // module resolved to nothing must fall back to the
-                        // specifier's own last segment. Keying `external_imports`
-                        // under `"."` would file the evidence under a name no
-                        // call site can ever mention.
-                        let local = alias
-                            .filter(|alias| *alias != ".")
-                            .map(str::to_string)
-                            .unwrap_or_else(|| {
-                                Self::import_local_name(&ext.language, &imp.module_specifier)
-                            });
-                        if let Some(scope) = &nested_python {
-                            note_scoped(scope, &local, None);
-                        }
-                        // A Java static import of one member names that member, so the
-                        // evidence is also filed under the name a call mentions: the
-                        // class handle above is not a name any call uses.
-                        if ext.language == "java" {
-                            if let [member] = imp.imported_names.as_slice() {
-                                if member != STAR_IMPORT {
-                                    unresolved_import(member.clone(), &imp.module_specifier);
-                                }
-                            }
-                        }
-                        unresolved_import(local, &imp.module_specifier);
-                        continue;
-                    }
-                    // Basename-fallback targets (C-family headers and Erlang
-                    // includes matched only by unique filename) emit an Imports
-                    // edge at UniqueGlobal (HIGH), but must not populate
-                    // deterministic `file_bindings` or `cstyle_included_files`
-                    // where downstream call resolution would elevate them to
-                    // Confidence::DETERMINISTIC.
-                    let targets: Vec<String> = all_targets
-                        .into_iter()
-                        .filter(ResolvedImportTarget::is_exact)
-                        .map(ResolvedImportTarget::into_path)
-                        .collect();
-                    let Some(target_f) = targets.first().cloned() else {
-                        continue;
-                    };
-                    // `from m import *`, marked by the alias `*` as a Go
-                    // dot-import is by `.`. The wildcard names nothing, but it is
-                    // evidence about every bare name in the file, and is kept as
-                    // such rather than dropped:
-                    //
-                    // * a source the tree does not index took the early exit
-                    //   above and sits under [`STAR_IMPORT`] in the external or
-                    //   unindexed half, which every bare-name rung reads as "this
-                    //   name may come from there" and so will not bind to a
-                    //   namesake;
-                    // * an indexed source binds the names it declares at file
-                    //   level, as Python does — public ones only, and never over
-                    //   an explicit import, which `or_insert_with` keeps.
-                    if alias == Some(STAR_IMPORT) {
-                        for file in targets.iter().filter(|file| **file != ext.file_path) {
-                            for symbol in self.file_symbols.get(file).into_iter().flatten() {
-                                if !symbol.starts_with('_')
-                                    && self.declared_at_file_level(file, symbol)
-                                {
-                                    file_bindings
-                                        .entry(symbol.clone())
-                                        .or_insert_with(|| (file.clone(), symbol.clone()));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if alias == Some(".") {
-                        // Rust: an item declared, or imported by name, in the
-                        // glob's own scope shadows what the glob brings in under
-                        // that name, so the glob binds nothing for it. Block-scope
-                        // Rust globs bind via `rust_glob_names`, never file-wide
-                        // `import_bindings`.
-                        let glob_pos = imp.span.start_byte;
-                        let rust_scope = if ext.language == "rust" {
-                            self.rust_site_scope.get(&ext.file_path)
-                        } else {
-                            None
-                        };
-                        if ext.language == "rust"
-                            && rust_scope.is_some_and(|scope| {
-                                scope.is_known() && !scope.is_module_scope_at(glob_pos)
-                            })
-                        {
-                            continue;
-                        }
-                        let shadowed = |name: &str| {
-                            rust_scope.is_some_and(|scope| scope.shadows_glob_at(name, glob_pos))
-                        };
-                        let glob_site = super::rust_site_scope::Site::of(glob_pos);
-                        let mut propose_rust = |name: &str, proposal: Option<(String, String)>| {
-                            use std::collections::btree_map::Entry;
-                            match rust_glob_proposals.entry(name.to_string()) {
-                                Entry::Vacant(v) => {
-                                    v.insert(proposal);
-                                }
-                                Entry::Occupied(mut o) => {
-                                    if o.get().as_ref() != proposal.as_ref() {
-                                        o.insert(None);
-                                    }
-                                }
-                            }
-                        };
-                        for file in &targets {
-                            if file == &ext.file_path {
-                                continue;
-                            }
-                            if let Some(syms) = self.file_symbols.get(file) {
-                                for name in syms {
-                                    if ext.language == "rust" {
-                                        let visible = self
-                                            .rust_site_scope
-                                            .get(file)
-                                            .filter(|scope| scope.is_known())
-                                            .and_then(|scope| scope.root_decl(name))
-                                            .is_some_and(|decl| {
-                                                self.rust_decl_is_visible_to(
-                                                    &ext.file_path,
-                                                    file,
-                                                    &decl.vis,
-                                                )
-                                            });
-                                        if shadowed(name) || !visible {
-                                            continue;
-                                        }
-                                        propose_rust(name, Some((file.clone(), name.clone())));
-                                        continue;
-                                    }
-                                    file_bindings
-                                        .entry(name.clone())
-                                        .or_insert_with(|| (file.clone(), name.clone()));
-                                }
-                            }
-                            if ext.language == "rust"
-                                && self
-                                    .rust_module_graph
-                                    .is_path_attr_child(&ext.file_path, file)
-                            {
-                                for (name, declarer) in self.rust_scope_published(file) {
-                                    if shadowed(&name) {
-                                        continue;
-                                    }
-                                    propose_rust(
-                                        &name,
-                                        declarer.map(|declarer| (declarer, name.clone())),
-                                    );
-                                }
-                            }
-                            if ext.language == "rust" {
-                                let (published, complete) =
-                                    self.rust_glob_published(&ext.file_path, glob_site, file);
-                                for (name, published_by) in published {
-                                    if shadowed(&name) {
-                                        continue;
-                                    }
-                                    if !complete {
-                                        continue;
-                                    }
-                                    propose_rust(&name, published_by.map(|p| (p, name.clone())));
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if ext.language == "swift" {
-                        // `import Kit` puts Kit's file-level names in
-                        // unqualified scope. Only file-level declarations —
-                        // the same population `swift_module_symbols` holds —
-                        // so a method of some type cannot become a bare callee.
-                        if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
-                            for ((owner, name), decls) in self.swift_module_symbols.iter() {
-                                if owner != module {
-                                    continue;
-                                }
-                                let others: Vec<_> = decls
-                                    .iter()
-                                    .filter(|(path, symbol, _)| {
-                                        path != &ext.file_path
-                                            && self.candidate_is_visible_from(
-                                                LangFamily::Swift,
-                                                &ext.file_path,
-                                                path,
-                                                symbol,
-                                            )
-                                    })
-                                    .collect();
-                                if others.len() != 1 {
-                                    continue;
-                                }
-                                let (file, _, _) = others[0];
-                                // The importing file's own module shadows what an
-                                // import brings in under the same name.
-                                if self.own_module_declares(&ext.file_path, name) {
-                                    continue;
-                                }
-                                file_bindings
-                                    .entry(name.clone())
-                                    .or_insert_with(|| (file.clone(), name.clone()));
-                            }
-                        }
-                    }
-                    // C# `using` directives (namespaces, `using static`, and
-                    // aliases) are resolved semantically via `CSharpIndex` in
-                    // `csharp_using.rs`; populating the generic flat
-                    // `import_bindings` table with a namespace name or alias
-                    // pointing at `targets[0]` would intercept C# type/call
-                    // resolution before `csharp_using.rs` runs.
-                    if ext.language == "csharp" {
-                        continue;
-                    }
-                    let local = alias.map(str::to_string).unwrap_or_else(|| {
-                        Self::import_local_name(&ext.language, &imp.module_specifier)
-                    });
-                    // A JS/TS `import X from './m'` binds whatever `./m`
-                    // publishes as its default, under whatever name `./m` gave
-                    // it — not a symbol called `X`.
-                    //
-                    // A Kotlin `import a.b.format as fmt` binds `fmt`, but the
-                    // declaration it names is `format`: the binding's second
-                    // half is what the target file declares.
-                    if LangFamily::from_lang(&ext.language) == LangFamily::CStyle {
-                        self.cstyle_included_files
-                            .entry(ext.file_path.clone())
-                            .or_default()
-                            .insert(target_f.clone());
-                    }
-                    let binding = if LangFamily::from_lang(&ext.language) == LangFamily::JsTs {
-                        self.default_binding(&target_f, &local)
-                    } else if ext.language == "kotlin" && alias.is_some() {
-                        (
-                            target_f,
-                            Self::import_local_name(&ext.language, &imp.module_specifier),
-                        )
-                    } else {
-                        (target_f, local.clone())
-                    };
-                    if let Some(scope) = &nested_python {
-                        // `import a.b` binds the package `a`, the same package a
-                        // module-level `import a` binds, not the module the flat
-                        // table files under `b`. The scope's `a` is that package
-                        // (none when it names no indexed file), and the flat
-                        // table gains nothing for `b`.
-                        let root = imp.module_specifier.split('.').next().unwrap_or("");
-                        if alias.is_none() && root != local {
-                            let package = self
-                                .resolve_import_path(&ext.file_path, &ext.language, root)
-                                .map(|target| (target.into_path(), root.to_string()));
-                            note_scoped(scope, root, package);
-                        } else {
-                            note_scoped(scope, &local, Some(binding.clone()));
-                            file_bindings.entry(local).or_insert(binding);
-                        }
-                    } else {
-                        module_imported.insert(local.clone());
-                        file_bindings.insert(local, binding);
-                    }
-                }
-            }
-            // A name only functions bind, and bind to different things, has no
-            // one binding in the flat table. A name the module also binds is
-            // not a conflict: a module-scope read is the module's, and a read
-            // in a function asks the scope walk first.
-            let mut targets_by_name: BTreeMap<&str, BTreeSet<&Option<(String, String)>>> =
-                BTreeMap::new();
-            for names in file_scoped.values() {
-                for (name, bound) in names {
-                    targets_by_name.entry(name).or_default().insert(bound);
-                }
-            }
-            for (name, targets) in targets_by_name {
-                if targets.len() > 1 && !module_imported.contains(name) {
-                    self.python_ambiguous_scoped_imports
-                        .insert((ext.file_path.clone(), name.to_string()));
-                }
-            }
-            for (scope, names) in file_scoped {
-                self.python_scoped_import_bindings
-                    .insert((ext.file_path.clone(), scope), names);
-            }
-            for (name, target_opt) in rust_glob_proposals {
-                if let Some(target) = target_opt {
-                    file_bindings.entry(name).or_insert(target);
-                }
-            }
-            for ((at, local), target) in file_rust_targets {
-                self.rust_import_targets
-                    .insert((ext.file_path.clone(), at, local), target);
-            }
-            let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
-            if ext.language == "rust" {
-                if let Some(manifest) = devmap_extract::gomod::owning_rust_crate(
-                    &self.rust_manifest_crates,
-                    &ext.file_path,
-                ) {
-                    if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
-                        let excluded_deps: BTreeSet<&str> = manifest
-                            .dependencies
-                            .iter()
-                            .filter(|dep| {
-                                dep.unresolved_inherited
-                                    || dep.path.as_ref().is_some_and(|dep_path| {
-                                        Self::normalize_rel(&dep_path.base, &dep_path.path)
-                                            .is_some()
-                                    })
-                            })
-                            .map(|dep| dep.name.as_str())
-                            .collect();
-                        for dep in &manifest.dependencies {
-                            let name = dep.name.as_str();
-                            if name.is_empty()
-                                || excluded_deps.contains(name)
-                                || manifest.names.iter().any(|own| own == name)
-                                || file_local_roots.contains(name)
-                            {
-                                continue;
-                            }
-                            if matches!(deps_map.get(name), Some(None)) {
-                                file_external_roots.insert(name.to_string());
-                                if !crate::builtins::is_reserved_module_root(LangFamily::Rust, name)
-                                {
-                                    file_cargo_external_roots.insert(name.to_string());
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-            if !file_external.is_empty() {
-                self.external_imports
-                    .insert(ext.file_path.clone(), file_external);
-            }
-            if !file_external_roots.is_empty() {
-                self.external_module_roots
-                    .insert(ext.file_path.clone(), file_external_roots);
-            }
-            if !file_cargo_external_roots.is_empty() {
-                self.rust_cargo_external_roots
-                    .insert(ext.file_path.clone(), file_cargo_external_roots);
-            }
-            if !file_local_roots.is_empty() {
-                self.local_module_roots
-                    .insert(ext.file_path.clone(), file_local_roots);
-            }
-            if !file_local_gap.is_empty() {
-                self.unindexed_local_imports
-                    .insert(ext.file_path.clone(), file_local_gap);
-            }
-            for (local, declared) in file_values {
-                // A later whole-module import of the same local name replaces
-                // the binding, and with it the claim that the name is a value.
-                let still_value = file_bindings
-                    .get(&local)
-                    .is_some_and(|(target, _): &(String, String)| target == &declared.0);
-                if still_value {
-                    self.value_imports
-                        .insert((ext.file_path.clone(), local), declared);
-                }
-            }
-            if !file_bindings.is_empty() {
-                self.import_bindings
-                    .insert(ext.file_path.clone(), file_bindings);
-            }
-            if !file_path_modules.is_empty() {
-                self.path_module_bindings
-                    .insert(ext.file_path.clone(), file_path_modules);
-            }
-
-            let family = LangFamily::from_lang(&ext.language);
-            if family == LangFamily::Python {
-                let binds = pytypes::python_import_binds(ext);
-                if !binds.is_empty() {
-                    self.python_import_binds
-                        .insert(ext.file_path.clone(), binds);
-                }
-                if pytypes::python_all_is_dynamic(ext) {
-                    self.python_dynamic_all.insert(ext.file_path.clone());
-                }
-                for callable in pytypes::python_decorated_callables(ext) {
-                    self.python_decorated
-                        .insert((ext.file_path.clone(), callable));
-                }
-                for (key, encloser) in pytypes::python_class_enclosers(ext) {
-                    self.python_class_enclosers
-                        .entry(key)
-                        .or_default()
-                        .push(encloser);
-                }
-                if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
-                    self.py_facts_extracted.insert(ext.file_path.clone());
-                    for item in &facts.local_rebindings {
-                        self.py_local_rebindings.insert((
-                            ext.file_path.clone(),
-                            item.scope.clone(),
-                            item.name.clone(),
-                        ));
-                    }
-                    for item in &facts.multi_bound_locals {
-                        self.py_multi_bound_locals.insert((
-                            ext.file_path.clone(),
-                            item.scope.clone(),
-                            item.name.clone(),
-                        ));
-                    }
-                    for item in &facts.callable_params {
-                        self.py_callable_params.insert((
-                            ext.file_path.clone(),
-                            item.scope.clone(),
-                            item.name.clone(),
-                        ));
-                    }
-                    for item in &facts.attr_assigns {
-                        if let Some(scope) = &item.scope {
-                            self.py_attr_assigns
-                                .entry((ext.file_path.clone(), scope.clone(), item.target.clone()))
-                                .or_default()
-                                .push((item.receiver.clone(), item.attribute.clone()));
-                        }
-                    }
-                    for item in &facts.tuple_unpacks {
-                        if let Some(scope) = &item.scope {
-                            let arity = item.targets.len();
-                            for (index, target) in item.targets.iter().enumerate() {
-                                self.py_tuple_unpacks
-                                    .entry((ext.file_path.clone(), scope.clone(), target.clone()))
-                                    .or_default()
-                                    .push((item.callee.clone(), index, arity));
-                            }
-                        }
-                    }
-                    for item in &facts.return_shapes {
-                        self.py_return_shapes
-                            .entry((ext.file_path.clone(), item.function_qname.clone()))
-                            .or_default()
-                            .push(item.clone());
-                    }
-                    for item in &facts.pytest_fixtures {
-                        self.py_fixtures
-                            .entry((ext.file_path.clone(), item.fixture_name.clone()))
-                            .or_default()
-                            .push(item.function_qname.clone());
-                        self.py_fixture_functions
-                            .insert((ext.file_path.clone(), item.function_qname.clone()));
-                    }
-                    for item in &facts.pytest_parametrize {
-                        let entry = self
-                            .py_parametrized_params
-                            .entry((ext.file_path.clone(), item.target_qname.clone()))
-                            .or_insert_with(|| (BTreeSet::new(), false));
-                        entry.0.extend(item.param_names.iter().cloned());
-                        entry.1 |= item.opaque;
-                    }
-                }
-            }
-            // X42. The supertype table, read from the heritage references the
-            // extractor emits. `enclosing_symbol` on one of these is the
-            // *declaring* type — that is what makes the `Extends` edge have two
-            // endpoints — so its tail is the subtype's name and the reference's
-            // own name is the supertype's.
-            // The span of the previous Python base written for a subtype: the
-            // extractor emits one reference per segment of a dotted base
-            // (`pkg.Base` is `pkg`, then `Base`) over one span.
-            let mut last_python_base: Option<(String, usize, usize)> = None;
-            for reference in &ext.references {
-                if !matches!(
-                    reference.kind,
-                    ReferenceKind::Heritage | ReferenceKind::HeritageInterface
-                ) {
-                    continue;
-                }
-                if family == LangFamily::Swift
-                    && self
-                        .resolve_heritage_source_symbol(ext, reference)
-                        .is_none()
-                {
-                    continue;
-                }
-                let Some(subtype) = reference
-                    .enclosing_symbol
-                    .as_deref()
-                    .filter(|symbol| *symbol != ext.file_path)
-                    .and_then(|symbol| symbol.rsplit("::").next())
-                    .map(|tail| {
-                        if family == LangFamily::CStyle {
-                            tail.rsplit('.').next().unwrap_or(tail)
-                        } else {
-                            tail
-                        }
-                    })
-                    .filter(|subtype| !subtype.is_empty())
-                else {
-                    continue;
-                };
-                // A qualified base (`base.Widget`, `crate::m::Widget`) reduces
-                // to the bare name, which is the key `type_methods` uses.
-                let supertype = reference
-                    .name
-                    .rsplit("::")
-                    .next()
-                    .unwrap_or(&reference.name)
-                    .rsplit('.')
-                    .next()
-                    .unwrap_or(&reference.name);
-                if family == LangFamily::Python && !reference.name.is_empty() {
-                    let bases = self
-                        .python_bases
-                        .entry((ext.file_path.clone(), subtype.to_string()))
-                        .or_default();
-                    let span = (
-                        subtype.to_string(),
-                        reference.span.start_byte,
-                        reference.span.end_byte,
-                    );
-                    match bases.last_mut() {
-                        // The member comes first, then the qualifier segments
-                        // from the root down (`C`, `a`, `b` for `a.b.C`).
-                        Some(last) if last_python_base.as_ref() == Some(&span) => {
-                            *last = match last.rsplit_once('.') {
-                                Some((qualifier, member)) => {
-                                    format!("{qualifier}.{}.{member}", reference.name)
-                                }
-                                None => format!("{}.{last}", reference.name),
-                            };
-                        }
-                        _ => bases.push(reference.name.clone()),
-                    }
-                    last_python_base = Some(span);
-                }
-                // An opaque base names no class: it has no supertype row.
-                if supertype.is_empty()
-                    || supertype == subtype
-                    || (family == LangFamily::Python && reference.name == OPAQUE_BASE)
-                {
-                    continue;
-                }
-                if family == LangFamily::Rust && Self::is_rust_slice_impl_key(subtype) {
-                    rust_slice_impl_types.insert(subtype.to_string());
-                }
-                self.supertypes
-                    .entry((family, subtype.to_string()))
-                    .or_default()
-                    .insert(supertype.to_string());
-                self.subtypes
-                    .entry((family, supertype.to_string()))
-                    .or_default()
-                    .insert(subtype.to_string());
-                if family == LangFamily::Ruby && reference.kind == ReferenceKind::HeritageInterface
-                {
-                    self.ruby_mixin_includers
-                        .entry(supertype.to_string())
-                        .or_default()
-                        .insert(subtype.to_string());
-                }
-            }
-            // The type-kind symbols this file declares, by name and by
-            // qualified name, for `is_type_scope` below. Built once per file:
-            // that check used to scan every symbol of the file for every
-            // receiver reference, splitting the scope name on `::` once per
-            // symbol: 44% of the profiler samples under `index_extractions` in a
-            // build of this repository.
-            let declared_types = DeclaredTypes::of(ext);
-            let mut explicit_jsts_annotations: std::collections::HashSet<String> =
-                std::collections::HashSet::new();
-            let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
-            for reference in &ext.references {
-                let Some(raw_receiver) = &reference.assigned_to else {
-                    continue;
-                };
-                if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
-                    if let Some(stripped) =
-                        raw_receiver.strip_suffix(devmap_extract::model::JS_ELEMENT_SLOT)
-                    {
-                        if !reference.name.is_empty() {
-                            if stripped.starts_with("this.") {
-                                let scope = reference.enclosing_symbol.as_deref();
-                                let owner_scope = scope
-                                    .and_then(|s| {
-                                        self.jsts_enclosing_or_self_class(&ext.file_path, s)
-                                    })
-                                    .map(|owner| format!("{}::{}", ext.file_path, owner));
-                                if let Some(target_scope) = owner_scope.as_deref().or(scope) {
-                                    let key = format!(
-                                        "{}:{}:{}@elem",
-                                        ext.file_path, target_scope, stripped
-                                    );
-                                    Self::bind_receiver(
-                                        &mut self.declared_types,
-                                        &mut self.poisoned_receiver_keys,
-                                        key,
-                                        &reference.name,
-                                    );
-                                }
-                            } else {
-                                let scope = reference.enclosing_symbol.as_deref();
-                                if let Some(scope) = scope {
-                                    let key =
-                                        format!("{}:{}:{}@elem", ext.file_path, scope, stripped);
-                                    Self::bind_receiver(
-                                        &mut self.declared_types,
-                                        &mut self.poisoned_receiver_keys,
-                                        key,
-                                        &reference.name,
-                                    );
-                                }
-                                if scope.is_none() || scope == Some(ext.file_path.as_str()) {
-                                    let key = format!("{}:{}@elem", ext.file_path, stripped);
-                                    Self::bind_receiver(
-                                        &mut self.declared_types,
-                                        &mut self.poisoned_receiver_keys,
-                                        key,
-                                        &reference.name,
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                }
-                let (receiver_str, is_js_builtin_slot, is_js_literal_slot) =
-                    if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
-                        if let Some(stripped) =
-                            raw_receiver.strip_suffix(devmap_extract::model::JS_BUILTIN_SLOT)
-                        {
-                            (stripped, true, false)
-                        } else if let Some(stripped) =
-                            raw_receiver.strip_suffix(devmap_extract::model::JS_LITERAL_SLOT)
-                        {
-                            (stripped, false, true)
-                        } else {
-                            (raw_receiver.as_str(), false, false)
-                        }
-                    } else {
-                        (raw_receiver.as_str(), false, false)
-                    };
-                let receiver = receiver_str;
-                // `self.engine = Engine()`: the extractor spells a Python field
-                // target `self.<name>`, which is no local's name, so it never
-                // reaches the receiver maps below. It is the owning class's
-                // initializer for that field, read by `field_initializer_type`.
-                if family == LangFamily::Python {
-                    if let Some(field) = receiver.strip_prefix("self.") {
-                        self.record_python_field_initializer(ext, reference, field);
-                        continue;
-                    }
-                }
-                if family == LangFamily::JsTs {
-                    if let Some(field) = receiver.strip_prefix("this.") {
-                        self.record_jsts_field_initializer(ext, reference, field);
-                        let scope = reference.enclosing_symbol.as_deref();
-                        let owner_scope = scope
-                            .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
-                            .map(|owner| format!("{}::{}", ext.file_path, owner));
-                        let target_scope = owner_scope.as_deref().or(scope);
-                        if reference.kind == ReferenceKind::Call {
-                            if let Some(target_scope) = target_scope {
-                                jsts_call_assigned_keys.push(format!(
-                                    "{}:{}:{}@type",
-                                    ext.file_path, target_scope, receiver
-                                ));
-                            }
-                        } else if (reference.kind == ReferenceKind::Type
-                            || (reference.kind == ReferenceKind::Constructor
-                                && reference.receiver_expr.is_none()))
-                            && !reference.name.is_empty()
-                        {
-                            if let Some(target_scope) = target_scope {
-                                let key =
-                                    format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
-                                if reference.kind == ReferenceKind::Type && !is_js_literal_slot {
-                                    explicit_jsts_annotations.insert(key.clone());
-                                }
-                                let compatible =
-                                    self.declared_types.get(&key).is_some_and(|prev| {
-                                        Self::jsts_compatible_declared_type(prev, &reference.name)
-                                    });
-                                if !compatible {
-                                    Self::bind_receiver(
-                                        &mut self.declared_types,
-                                        &mut self.poisoned_receiver_keys,
-                                        key,
-                                        &reference.name,
-                                    );
-                                }
-                            }
-                        }
-                        continue;
-                    }
-                    if reference.kind == ReferenceKind::Call {
-                        let scope = reference.enclosing_symbol.as_deref();
-                        if let Some(scope) = scope {
-                            jsts_call_assigned_keys
-                                .push(format!("{}:{}:{}@type", ext.file_path, scope, receiver));
-                        }
-                        if scope.is_none() || scope == Some(ext.file_path.as_str()) {
-                            jsts_call_assigned_keys
-                                .push(format!("{}:{}@type", ext.file_path, receiver));
-                        }
-                    }
-                }
-                // `@engine = Engine.new` in a Ruby class method: record the
-                // constructed type on the enclosing class so `@engine.tick()`
-                // and cross-file `ctx.engine.tick()` can resolve `engine`.
-                if family == LangFamily::Ruby && reference.kind == ReferenceKind::Constructor {
-                    if let Some(field) = receiver
-                        .strip_prefix('@')
-                        .filter(|f| !f.is_empty() && !f.starts_with('@'))
-                    {
-                        if let Some(owner) = reference
-                            .enclosing_symbol
-                            .as_deref()
-                            .and_then(|scope| self.declaring_type_of(&ext.file_path, scope))
-                            .map(str::to_string)
-                        {
-                            let file = ext.file_path.as_str();
-                            let owner_scope = format!("{file}::{owner}");
-                            let bare_key = format!("{file}:{owner_scope}:{field}");
-                            let sigil_key = format!("{file}:{owner_scope}:@{field}");
-                            let ty = reference.name.as_str();
-                            Self::bind_receiver(
-                                &mut self.scoped_receiver_types,
-                                &mut self.poisoned_receiver_keys,
-                                bare_key,
-                                ty,
-                            );
-                            Self::bind_receiver(
-                                &mut self.scoped_receiver_types,
-                                &mut self.poisoned_receiver_keys,
-                                sigil_key,
-                                ty,
-                            );
-                            continue;
-                        }
-                    }
-                }
-                // A Kotlin property initialized by a factory call names no type,
-                // but the factory's declaration does. `lazy` itself is the
-                // delegate, not the value.
-                if family == LangFamily::Kotlin
-                    && reference.kind == ReferenceKind::Call
-                    && reference.name != "lazy"
-                {
-                    if let (Some(scope), Some(shape)) = (
-                        reference.enclosing_symbol.as_deref(),
-                        reference.initializer_shape(&ext.calls),
-                    ) {
-                        self.field_initializers
-                            .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
-                            .or_insert(shape);
-                    }
-                    if let Some(scope) = reference.enclosing_symbol.as_deref() {
-                        if let Some(cta) = ext.kotlin_call_type_args.iter().find(|cta| {
-                            cta.start_byte == reference.span.start_byte
-                                || ext.calls.iter().any(|call| {
-                                    call.span.start_byte == cta.start_byte
-                                        && call.span.start_byte <= reference.span.start_byte
-                                        && reference.span.end_byte <= call.span.end_byte
-                                })
-                        }) {
-                            self.kotlin_binding_type_args
-                                .entry((
-                                    ext.file_path.clone(),
-                                    scope.to_string(),
-                                    receiver.to_string(),
-                                ))
-                                .or_insert_with(|| cta.clone());
-                        }
-                    }
-                }
-                if family == LangFamily::CStyle && reference.kind == ReferenceKind::Call {
-                    let scope = reference
-                        .enclosing_symbol
-                        .as_deref()
-                        .unwrap_or(ext.file_path.as_str());
-                    if let Some(cta) = ext.cpp_call_type_args.iter().find(|cta| {
-                        cta.start_byte == reference.span.start_byte
-                            || ext.calls.iter().any(|call| {
-                                call.span.start_byte == cta.start_byte
-                                    && call.span.start_byte <= reference.span.start_byte
-                                    && reference.span.end_byte <= call.span.end_byte
-                            })
-                    }) {
-                        let key = (
-                            ext.file_path.clone(),
-                            scope.to_string(),
-                            receiver.to_string(),
-                        );
-                        match self.cpp_binding_type_args.get(&key) {
-                            None => {
-                                self.cpp_binding_type_args.insert(key, Some(cta.clone()));
-                            }
-                            Some(Some(existing)) if existing.type_args != cta.type_args => {
-                                self.cpp_binding_type_args.insert(key, None);
-                            }
-                            Some(_) => {}
-                        }
-                    }
-                }
-                let is_type_scope = reference.enclosing_symbol.as_deref().is_some_and(|scope| {
-                    if scope == ext.file_path {
-                        return false;
-                    }
-                    let is_type = |name: &str| declared_types.contains(name);
-                    is_type(scope)
-                        || self
-                            .declaring_type_of(&ext.file_path, scope)
-                            .is_some_and(is_type)
-                });
-                // SC25: record what the author declared *before* asking whether
-                // it is indexed. A `*testing.T` parameter names a type this
-                // corpus will never contain, which is exactly what makes it
-                // recognisable as external — the dispatch map below drops it
-                // for the same reason it is useful here.
-                if (matches!(
-                    reference.kind,
-                    ReferenceKind::Type | ReferenceKind::TypeQualifier
-                ) || (reference.kind == ReferenceKind::Constructor
-                    && (family != LangFamily::JsTs || reference.receiver_expr.is_none())))
-                    && !reference.name.is_empty()
-                {
-                    if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
-                        self.uppercase_local_names
-                            .insert((ext.file_path.clone(), receiver.to_string()));
-                    }
-                    // Qualifiers are namespaced apart from bare type names so a
-                    // package called `Foo` and a type called `Foo` cannot
-                    // overwrite one another.
-                    let slot = if reference.kind == ReferenceKind::TypeQualifier {
-                        "@mod"
-                    } else {
-                        "@type"
-                    };
-                    let is_explicit_jsts = family == LangFamily::JsTs
-                        && reference.kind == ReferenceKind::Type
-                        && !is_js_literal_slot;
-                    let scope = reference.enclosing_symbol.as_deref();
-                    if let Some(scope) = scope {
-                        let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
-                        if is_explicit_jsts {
-                            explicit_jsts_annotations.insert(key.clone());
-                        }
-                        let compatible = family == LangFamily::JsTs
-                            && slot == "@type"
-                            && self.declared_types.get(&key).is_some_and(|prev| {
-                                Self::jsts_compatible_declared_type(prev, &reference.name)
-                            });
-                        if !compatible {
-                            Self::bind_receiver(
-                                &mut self.declared_types,
-                                &mut self.poisoned_receiver_keys,
-                                key,
-                                &reference.name,
-                            );
-                        }
-                    }
-                    let write_file_fallback = !is_type_scope
-                        && (family != LangFamily::JsTs
-                            || scope.is_none()
-                            || scope == Some(ext.file_path.as_str()));
-                    if write_file_fallback {
-                        let key = format!("{}:{}{}", ext.file_path, receiver, slot);
-                        if is_explicit_jsts {
-                            explicit_jsts_annotations.insert(key.clone());
-                        }
-                        let compatible = family == LangFamily::JsTs
-                            && slot == "@type"
-                            && self.declared_types.get(&key).is_some_and(|prev| {
-                                Self::jsts_compatible_declared_type(prev, &reference.name)
-                            });
-                        if !compatible {
-                            Self::bind_receiver(
-                                &mut self.declared_types,
-                                &mut self.poisoned_receiver_keys,
-                                key,
-                                &reference.name,
-                            );
-                        }
-                    }
-                }
-                if is_js_builtin_slot || is_js_literal_slot {
-                    continue;
-                }
-                let Some(candidates) = self.symbol_index.get(&reference.name) else {
-                    continue;
-                };
-                let types: Vec<_> = candidates
-                    .iter()
-                    .filter(|(path, kind, candidate_family, identity)| {
-                        family.admits(*candidate_family)
-                            && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
-                            // Swift: a `private`/`fileprivate` type of another
-                            // file is not a type this file can write, so it
-                            // does not make the name ambiguous here.
-                            && (family != LangFamily::Swift
-                                || self.candidate_is_visible_from(
-                                    family,
-                                    &ext.file_path,
-                                    path,
-                                    identity,
-                                ))
-                    })
-                    .map(|(path, kind, _, _)| (path, kind))
-                    .collect();
-                // Python says which class a name is — this file's own `class`
-                // statement, else the import that bound it — so a name more
-                // than one file declares still types the receiver; the lookup
-                // at the call restricts to that class's file.
-                // `K.A()` with `K` a class this file declares reads `A` off the
-                // class: a class attribute, not the class `A` the name alone
-                // would name.
-                //
-                // `K` is that class only where the reading scope does not
-                // rebind it (`import m as K` inside the function is a module),
-                // and when `K` declares a nested `class A` the attribute is
-                // that class, which the unique-name rule below may still bind.
-                let local_class_qualifier = family == LangFamily::Python
-                    && reference
-                        .receiver_expr
-                        .clone()
-                        .or_else(|| {
-                            reference.initializer_shape(&ext.calls).and_then(|shape| {
-                                shape
-                                    .rsplit_once('.')
-                                    .map(|(qualifier, _)| qualifier.to_string())
-                            })
-                        })
-                        .as_deref()
-                        .is_some_and(|qualifier| {
-                            let root = qualifier.split('.').next().unwrap_or(qualifier);
-                            let declares_class = |name: &str| {
-                                self.symbol_index.get(name).into_iter().flatten().any(
-                                    |(path, kind, candidate_family, _)| {
-                                        *path == ext.file_path
-                                            && *kind == SymbolKind::Class
-                                            && *candidate_family == LangFamily::Python
-                                    },
-                                )
-                            };
-                            declares_class(root)
-                                && !reference.enclosing_symbol.as_deref().is_some_and(|scope| {
-                                    self.python_scope_lookup(&ext.file_path, scope, root, 0)
-                                        .is_some()
-                                })
-                        });
-                let nested_class_attribute = local_class_qualifier
-                    && ext.symbols.iter().any(|nested| {
-                        nested.name == reference.name
-                            && nested.kind == SymbolKind::Class
-                            // The extractor files a class written in a class under
-                            // the file; its span says which class it sits in.
-                            && ext.symbols.iter().any(|owner| {
-                                owner.kind == SymbolKind::Class
-                                    && owner.name != nested.name
-                                    && owner.span.start_byte <= nested.span.start_byte
-                                    && nested.span.end_byte <= owner.span.end_byte
-                            })
-                    });
-                let class_attribute = local_class_qualifier && !nested_class_attribute;
-                let python_names_one_class = family == LangFamily::Python
-                    && !local_class_qualifier
-                    && self
-                        .python_class_named(
-                            &ext.file_path,
-                            reference.enclosing_symbol.as_deref(),
-                            &reference.name,
-                        )
-                        .is_some();
-                if (types.len() == 1 && !class_attribute) || python_names_one_class {
-                    if let Some(scope) = reference.enclosing_symbol.as_deref() {
-                        Self::bind_receiver(
-                            &mut self.scoped_receiver_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}:{}", ext.file_path, scope, receiver),
-                            &reference.name,
-                        );
-                    }
-                    if !is_type_scope {
-                        Self::bind_receiver(
-                            &mut self.receiver_types,
-                            &mut self.poisoned_receiver_keys,
-                            format!("{}:{}", ext.file_path, receiver),
-                            &reference.name,
-                        );
-                    }
-                }
-            }
-            for key in jsts_call_assigned_keys {
-                if !explicit_jsts_annotations.contains(&key) {
-                    self.declared_types.remove(&key);
-                    self.poisoned_receiver_keys.insert(key);
-                }
-            }
-            self.index_module_value_types(ext, family);
-            self.index_inert_values(ext, family);
-            self.index_js_objects(ext);
-            self.index_svelte_store_payloads(ext);
-            self.index_swift_environment_properties(ext);
-            // A `let x = self.field` (including through `if` / `&`) takes the
-            // field's type, so `x.run()` can dispatch. Field `Type` references
-            // are indexed just above; this pass is a second walk so a field
-            // declared later in the file still types an earlier `let`.
-            for reference in &ext.references {
-                if reference.kind != ReferenceKind::Name {
-                    continue;
-                }
-                let Some(local) = reference
-                    .assigned_to
-                    .as_deref()
-                    .filter(|name| !name.is_empty())
-                else {
-                    continue;
-                };
-                if !reference
-                    .receiver_expr
-                    .as_deref()
-                    .is_some_and(Self::receiver_is_self)
-                {
-                    continue;
-                }
-                let Some(caller) = reference.enclosing_symbol.as_deref() else {
-                    continue;
-                };
-                let Some(type_name) = self
-                    .declaring_type_of(&ext.file_path, caller)
-                    .map(str::to_string)
-                else {
-                    continue;
-                };
-                let field = reference.name.as_str();
-                let file = ext.file_path.as_str();
-                let field_type = [
-                    format!("{file}:{file}::{type_name}:{field}"),
-                    format!("{file}:{type_name}:{field}"),
-                ]
-                .into_iter()
-                .find_map(|key| self.scoped_receiver_types.get(&key).cloned());
-                let Some(field_type) = field_type else {
-                    continue;
-                };
-                Self::bind_receiver(
-                    &mut self.scoped_receiver_types,
-                    &mut self.poisoned_receiver_keys,
-                    format!("{file}:{caller}:{local}"),
-                    &field_type,
-                );
-            }
+            self.index_file_pass2(ext, &pass2_universe, &mut rust_slice_impl_types);
         }
         // Swift static-property initializer (`private let m = Mgr.shared`):
         // resolved after all files' `scoped_receiver_types` and `declared_types`
@@ -2555,64 +551,2036 @@ impl Resolver {
             }
         }
         for ext in extractions {
-            if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
-                continue;
-            }
-            let callables: Vec<(usize, usize, &str)> = ext
-                .symbols
-                .iter()
-                .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
-                .map(|s| {
-                    (
-                        s.span.start_byte,
-                        s.span.end_byte,
-                        s.qualified_name.as_str(),
-                    )
-                })
-                .collect();
-            let mut per_key: BTreeMap<(String, String), Vec<(usize, RustLocalSummary)>> =
-                BTreeMap::new();
-            for binding in &ext.local_bindings {
-                let scope = binding.scope.as_deref().or_else(|| {
-                    callables
-                        .iter()
-                        .filter(|(start, end, _)| {
-                            *start <= binding.start_byte && binding.start_byte <= *end
-                        })
-                        .min_by_key(|(start, end, _)| end.saturating_sub(*start))
-                        .map(|(_, _, qname)| *qname)
-                });
-                let Some(scope) = scope else {
-                    continue;
-                };
-                let summary = (
-                    binding.declared_type.clone(),
-                    binding.initializer.clone(),
-                    binding.element_of.clone(),
-                );
-                per_key
-                    .entry((scope.to_string(), binding.name.clone()))
-                    .or_default()
-                    .push((binding.start_byte, summary));
-            }
-            for ((scope, name), mut entries) in per_key {
-                entries.sort_by_key(|(start_byte, _)| *start_byte);
-                let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
-                for (start_byte, summary) in entries {
-                    if let Some((_, last)) = compressed.last() {
-                        if *last == summary {
-                            continue;
-                        }
-                    }
-                    compressed.push((start_byte, summary));
-                }
-                self.rust_local_bindings
-                    .insert((ext.file_path.clone(), scope, name), compressed);
-            }
+            self.index_rust_local_bindings_for_file(ext);
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
+        for ext in extractions {
+            let meta = self.compute_file_index_meta(ext);
+            self.file_index_meta.insert(ext.file_path.clone(), meta);
+        }
         self.refresh_bucket_fingerprints();
+    }
+
+    pub(super) fn build_pass2_universe(&self) -> Pass2Universe {
+        let python_packages: BTreeSet<String> = self
+            .file_symbols
+            .as_untracked()
+            .keys()
+            .filter_map(|path| {
+                let dir = path.strip_suffix("/__init__.py")?;
+                dir.rsplit('/').next().map(str::to_string)
+            })
+            .collect();
+        let rust_crates: BTreeSet<String> = self
+            .rust_crate_roots
+            .as_untracked()
+            .keys()
+            .cloned()
+            .collect();
+        let js_dir_names: BTreeSet<String> = self
+            .file_symbols
+            .as_untracked()
+            .keys()
+            .filter(|path| {
+                matches!(
+                    path.rsplit('.').next(),
+                    Some("ts" | "tsx" | "js" | "jsx" | "mjs" | "cjs")
+                )
+            })
+            .flat_map(|path| {
+                let mut parts: Vec<&str> = path.split('/').collect();
+                parts.pop();
+                parts.into_iter().map(str::to_string)
+            })
+            .collect();
+        let jvm_package_dirs: BTreeSet<String> = self
+            .file_symbols
+            .as_untracked()
+            .keys()
+            .filter(|path| {
+                matches!(
+                    path.rsplit('.').next(),
+                    Some("kt" | "kts" | "java" | "scala")
+                )
+            })
+            .flat_map(|path| {
+                let dir = path.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                let mut suffixes = Vec::new();
+                let mut rest = dir;
+                while !rest.is_empty() {
+                    suffixes.push(rest.to_string());
+                    match rest.split_once('/') {
+                        Some((_, tail)) => rest = tail,
+                        None => break,
+                    }
+                }
+                suffixes
+            })
+            .collect();
+        Pass2Universe {
+            python_packages,
+            rust_crates,
+            js_dir_names,
+            jvm_package_dirs,
+        }
+    }
+
+    pub(super) fn index_file_pass1(
+        &mut self,
+        ext: &Extraction,
+        rust_slice_impl_types: &mut BTreeSet<String>,
+    ) {
+        self.index_file_pass1_inner(ext, rust_slice_impl_types, true);
+    }
+
+    pub(super) fn index_file_pass1_inner(
+        &mut self,
+        ext: &Extraction,
+        rust_slice_impl_types: &mut BTreeSet<String>,
+        index_go_model: bool,
+    ) {
+        let family = LangFamily::from_lang(&ext.language);
+        let mut file_syms = Vec::new();
+        let overloads_by_signature = matches!(
+            ext.language.as_str(),
+            "kotlin" | "swift" | "java" | "csharp" | "scala"
+        );
+        let mut callable_names: BTreeMap<&str, usize> = BTreeMap::new();
+        if overloads_by_signature {
+            for sym in &ext.symbols {
+                if matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
+                    *callable_names
+                        .entry(sym.qualified_name.as_str())
+                        .or_default() += 1;
+                }
+            }
+        }
+        let mut file_identities: BTreeSet<(&str, Option<&str>)> = BTreeSet::new();
+        let file_names: BTreeSet<&str> = ext
+            .symbols
+            .iter()
+            .map(|symbol| symbol.qualified_name.as_str())
+            .collect();
+        let rust_scope =
+            (ext.language == "rust").then(|| super::rust_site_scope::RustFileScope::build(ext));
+        let sym_chains: BTreeMap<&str, Vec<String>> = rust_scope
+            .as_ref()
+            .map(|scope| {
+                ext.symbols
+                    .iter()
+                    .map(|sym| {
+                        (
+                            sym.qualified_name.as_str(),
+                            scope.inline_chain_at(sym.span.start_byte),
+                        )
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        for sym in &ext.symbols {
+            if family == LangFamily::Rust {
+                if let Some(signature) = &sym.signature {
+                    self.rust_signatures.insert(
+                        (ext.file_path.clone(), sym.qualified_name.clone()),
+                        signature.clone(),
+                    );
+                }
+            }
+            if !sym.is_exported
+                && Self::visibility_is_enforced(family)
+                && (family != LangFamily::JsTs || Self::is_js_module(ext))
+            {
+                self.unexported_symbols
+                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+            }
+            let canonical =
+                devmap_extract::model::cfg_canonical(sym.qualified_name.as_str(), &file_names);
+            let identity: Arc<str> = if canonical != sym.qualified_name
+                && !sym_chains.is_empty()
+                && sym_chains.get(canonical) != sym_chains.get(sym.qualified_name.as_str())
+            {
+                Arc::from(sym.qualified_name.as_str())
+            } else {
+                Arc::from(canonical)
+            };
+            if overloads_by_signature
+                && matches!(sym.kind, SymbolKind::Function | SymbolKind::Method)
+                && callable_names.get(sym.qualified_name.as_str()) > Some(&1)
+                && !file_identities.insert((
+                    sym.qualified_name.as_str(),
+                    Self::innermost_container(ext, sym),
+                ))
+            {
+                self.shared_identities
+                    .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+            }
+            self.symbol_index
+                .entry(sym.name.clone())
+                .or_default()
+                .push((
+                    ext.file_path.clone(),
+                    sym.kind,
+                    family,
+                    Arc::clone(&identity),
+                ));
+            let is_swift_enum_case = family == LangFamily::Swift
+                && sym.kind == SymbolKind::Field
+                && !sym.is_member_property();
+            if sym.kind == SymbolKind::Method || is_swift_enum_case || sym.kind == SymbolKind::Field
+            {
+                if let Some(type_name) = sym
+                    .parent_symbol
+                    .as_deref()
+                    .and_then(|parent| parent.rsplit("::").next())
+                    .map(|tail| {
+                        if family == LangFamily::CStyle {
+                            tail.rsplit('.').next().unwrap_or(tail)
+                        } else {
+                            tail
+                        }
+                    })
+                {
+                    let target_map = if sym.kind == SymbolKind::Field && !is_swift_enum_case {
+                        &mut self.type_fields
+                    } else {
+                        &mut self.type_methods
+                    };
+                    if family == LangFamily::Rust && sym.kind == SymbolKind::Method {
+                        self.rust_declared_method_names.insert(sym.name.clone());
+                        if Self::is_rust_slice_impl_key(type_name) {
+                            rust_slice_impl_types.insert(type_name.to_string());
+                        }
+                    }
+                    target_map
+                        .entry((family, type_name.to_string(), sym.name.clone()))
+                        .or_default()
+                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            if let Some(written) = &sym.return_type {
+                self.return_types.insert(
+                    (ext.file_path.clone(), sym.qualified_name.clone()),
+                    written.clone(),
+                );
+            }
+            self.symbol_index
+                .entry(sym.qualified_name.clone())
+                .or_default()
+                .push((
+                    ext.file_path.clone(),
+                    sym.kind,
+                    family,
+                    Arc::clone(&identity),
+                ));
+            self.qualified_names
+                .entry((ext.file_path.clone(), sym.name.clone()))
+                .and_modify(|known| {
+                    if known.as_deref() != Some(identity.as_ref()) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(Arc::clone(&identity)));
+            let parent = self
+                .symbol_parents
+                .entry((ext.file_path.clone(), sym.qualified_name.clone()))
+                .or_insert_with(|| {
+                    sym.parent_symbol
+                        .clone()
+                        .unwrap_or_else(|| ext.file_path.clone())
+                })
+                .clone();
+            self.scope_children
+                .entry((ext.file_path.clone(), parent, sym.name.clone()))
+                .or_default()
+                .push((sym.kind, Arc::clone(&identity)));
+            if matches!(sym.kind, SymbolKind::MarkupAnchor | SymbolKind::StyleRule) {
+                let declaring = self.selector_symbols.entry(sym.name.clone()).or_default();
+                if !declaring.iter().any(|known| known.file == ext.file_path) {
+                    declaring.push(SelectorDeclaration {
+                        file: ext.file_path.clone(),
+                        in_global_sheet: is_global_stylesheet(&ext.language),
+                    });
+                }
+            }
+            file_syms.push(sym.name.clone());
+        }
+        if family == LangFamily::CStyle {
+            for qname in &ext.tu_private_statics {
+                let identity = devmap_extract::model::cfg_canonical(qname.as_str(), &file_names);
+                self.unexported_symbols
+                    .insert((ext.file_path.clone(), identity.to_string()));
+            }
+            if !ext.cpp_namespace_scopes.is_empty()
+                && !cpp_using::is_cpp_header_file(&ext.file_path)
+            {
+                for sym in &ext.symbols {
+                    if sym.kind != SymbolKind::File
+                        && ext
+                            .cpp_namespace_at(sym.span.start_byte)
+                            .is_some_and(|scope| {
+                                scope.is_anonymous || scope.path.iter().any(|seg| seg == "anon")
+                            })
+                    {
+                        let identity = devmap_extract::model::cfg_canonical(
+                            sym.qualified_name.as_str(),
+                            &file_names,
+                        );
+                        self.unexported_symbols
+                            .insert((ext.file_path.clone(), identity.to_string()));
+                    }
+                }
+            }
+        }
+        self.file_symbols.insert(ext.file_path.clone(), file_syms);
+        self.index_entry_names(ext);
+        for (scope, local) in &ext.scope_locals {
+            if local.starts_with(|c: char| c.is_ascii_uppercase()) {
+                self.uppercase_local_names
+                    .insert((ext.file_path.clone(), local.clone()));
+            }
+            self.scope_locals
+                .insert((ext.file_path.clone(), scope.clone(), local.clone()));
+        }
+        if LangFamily::from_lang(&ext.language) == LangFamily::JsTs
+            && ext
+                .exports
+                .iter()
+                .any(|export| export.exported_name == "*" && export.module_specifier.is_some())
+        {
+            self.star_export_files.insert(ext.file_path.clone());
+        }
+        for (owner, target) in &ext.rust_deref_targets {
+            self.rust_deref_targets
+                .entry(owner.clone())
+                .and_modify(|known| {
+                    if known.as_deref() != Some(target.as_str()) {
+                        *known = None;
+                    }
+                })
+                .or_insert_with(|| Some(target.clone()));
+        }
+        if !ext.rust_blanket_impl_params.is_empty() {
+            for sym in ext
+                .symbols
+                .iter()
+                .filter(|sym| sym.kind == SymbolKind::Method)
+            {
+                let blanket = sym
+                    .parent_symbol
+                    .as_deref()
+                    .and_then(|parent| parent.rsplit("::").next())
+                    .is_some_and(|owner| ext.rust_blanket_impl_params.iter().any(|p| p == owner));
+                if blanket {
+                    let hit = (ext.file_path.clone(), sym.qualified_name.clone());
+                    let hits = self
+                        .rust_blanket_methods
+                        .entry(sym.name.clone())
+                        .or_default();
+                    if !hits.contains(&hit) {
+                        hits.push(hit);
+                    }
+                }
+            }
+        }
+        if let Some(scope) = rust_scope {
+            if !scope.is_known() {
+                self.rust_interim_files
+                    .insert(ext.file_path.clone(), "rust_scope_facts_missing");
+            } else if let Some(facts) = ext.rust_scope_facts.as_ref() {
+                if !facts.method_impls.is_empty() {
+                    self.rust_impl_row_files.insert(ext.file_path.clone());
+                    let by_span: BTreeMap<(usize, usize), &str> = ext
+                        .symbols
+                        .iter()
+                        .filter(|sym| sym.kind == SymbolKind::Method)
+                        .map(|sym| {
+                            (
+                                (sym.span.start_byte, sym.span.end_byte),
+                                sym.qualified_name.as_str(),
+                            )
+                        })
+                        .collect();
+                    for impl_entry in &facts.method_impls {
+                        let tail = impl_entry
+                            .owner
+                            .rsplit("::")
+                            .next()
+                            .unwrap_or(&impl_entry.owner)
+                            .to_string();
+                        let symbol = by_span
+                            .get(&(impl_entry.span.start_byte, impl_entry.span.end_byte))
+                            .copied()
+                            .unwrap_or("")
+                            .to_string();
+                        self.rust_method_impls
+                            .entry((ext.file_path.clone(), tail, impl_entry.method_name.clone()))
+                            .or_default()
+                            .push(super::rust_site_scope::RustImplRecord {
+                                owner: impl_entry.owner.clone(),
+                                symbol,
+                                kind: impl_entry.kind.clone(),
+                                module: impl_entry.module.clone(),
+                                specialized: impl_entry.specialized,
+                            });
+                    }
+                }
+            }
+            for sym in &ext.symbols {
+                if scope.is_under_cfg(sym.span.start_byte) {
+                    self.rust_cfg_bodies
+                        .insert((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            self.rust_site_scope.insert(ext.file_path.clone(), scope);
+        }
+        if !ext.rust_inline_modules.is_empty() {
+            self.rust_inline_modules.insert(
+                ext.file_path.clone(),
+                ext.rust_inline_modules.iter().cloned().collect(),
+            );
+        }
+        if let Some(pkg) = ext.go_package.as_deref().filter(|pkg| !pkg.is_empty()) {
+            self.go_package_by_file
+                .insert(ext.file_path.clone(), pkg.to_string());
+            if ext.go_build_constrained {
+                self.go_constrained_files.insert(ext.file_path.clone());
+            }
+            let dir = Self::parent_dir(&ext.file_path);
+            for sym in &ext.symbols {
+                if sym.kind == SymbolKind::File {
+                    continue;
+                }
+                let file_level = sym
+                    .parent_symbol
+                    .as_deref()
+                    .is_none_or(|parent| parent == ext.file_path);
+                if !file_level {
+                    continue;
+                }
+                self.go_package_symbols
+                    .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
+                    .or_default()
+                    .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
+            }
+            for sym in &ext.symbols {
+                if sym.kind == SymbolKind::Method && Self::go_name_is_unexported(&sym.name) {
+                    self.go_package_methods
+                        .entry((dir.clone(), pkg.to_string(), sym.name.clone()))
+                        .or_default()
+                        .push((ext.file_path.clone(), sym.qualified_name.clone()));
+                }
+            }
+            if index_go_model {
+                self.go_model.index(ext, &dir, pkg);
+            }
+            for name in ext.go_member_names.iter().flatten() {
+                self.go_package_member_vetoes
+                    .insert((dir.clone(), pkg.to_string(), name.clone()));
+            }
+        }
+        if ext.parse_outcome.may_have_lost_declarations() {
+            self.declaration_loss_scopes.insert(ext.file_path.clone());
+            if ext.file_path.ends_with(".go") {
+                self.declaration_loss_scopes
+                    .insert(format!("go:{}", Self::parent_dir(&ext.file_path)));
+            }
+        }
+        if ext.file_path.ends_with(".go")
+            && (!matches!(
+                ext.parse_outcome,
+                ParseOutcome::Clean | ParseOutcome::Partial { .. }
+            ) || ext.go_member_names.is_none())
+        {
+            self.go_package_dirs_unvouched
+                .insert(Self::parent_dir(&ext.file_path));
+        }
+        for alias in &ext.swift_type_aliases {
+            self.swift_type_aliases
+                .entry(alias.name.clone())
+                .or_default()
+                .push(alias.clone());
+        }
+        for fact in &ext.kotlin_fn_facts {
+            self.kotlin_fn_facts
+                .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+        }
+        for fact in &ext.cpp_template_fn_facts {
+            self.cpp_template_fn_facts
+                .insert((ext.file_path.clone(), fact.symbol.clone()), fact.clone());
+        }
+        if family == LangFamily::Swift {
+            let type_identities: BTreeSet<&str> = ext
+                .symbols
+                .iter()
+                .filter(|sym| {
+                    matches!(
+                        sym.kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                    )
+                })
+                .map(|sym| sym.qualified_name.as_str())
+                .collect();
+            for reference in &ext.references {
+                if reference.kind != ReferenceKind::Type {
+                    continue;
+                }
+                if let (Some(owner), None) = (
+                    reference.enclosing_symbol.as_deref(),
+                    reference.assigned_to.as_deref(),
+                ) {
+                    let written = reference
+                        .name
+                        .rsplit('.')
+                        .next()
+                        .unwrap_or(&reference.name)
+                        .to_string();
+                    if type_identities.contains(owner) {
+                        let bare = owner.rsplit("::").next().unwrap_or(owner);
+                        let bare = bare.rsplit('.').next().unwrap_or(bare);
+                        self.swift_type_header_mentions
+                            .insert((bare.to_string(), written.clone()));
+                    }
+                    *self
+                        .swift_unassigned_type_mentions
+                        .entry((ext.file_path.clone(), owner.to_string(), written))
+                        .or_insert(0) += 1;
+                }
+            }
+        }
+        if let Some(package) = ext.jvm_package.as_deref() {
+            self.jvm_package_by_file
+                .insert(ext.file_path.clone(), package.to_string());
+            for sym in &ext.symbols {
+                if sym.kind != SymbolKind::File {
+                    self.jvm_package_symbols
+                        .entry((package.to_string(), sym.name.clone()))
+                        .or_default()
+                        .insert(ext.file_path.clone());
+                }
+            }
+            if let Some(package) = Package::new(package) {
+                self.index_jvm_decls(ext, &package);
+            }
+        } else if ext.language == "java" {
+            self.index_jvm_decls(ext, &Package::unnamed());
+        }
+        if ext.language == "swift" {
+            let modules = self.swift_modules_of(&ext.file_path);
+            if !modules.is_empty() {
+                self.swift_module_by_file
+                    .insert(ext.file_path.clone(), modules.clone());
+                for module in &modules {
+                    self.swift_module_files
+                        .entry(module.clone())
+                        .or_default()
+                        .insert(ext.file_path.clone());
+                    for sym in &ext.symbols {
+                        if sym.kind == SymbolKind::File {
+                            continue;
+                        }
+                        let file_level = sym
+                            .parent_symbol
+                            .as_deref()
+                            .is_none_or(|parent| parent == ext.file_path);
+                        if !file_level || !sym.is_exported {
+                            continue;
+                        }
+                        self.swift_module_symbols
+                            .entry((module.clone(), sym.name.clone()))
+                            .or_default()
+                            .push((ext.file_path.clone(), sym.qualified_name.clone(), sym.kind));
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn index_rust_local_bindings_for_file(&mut self, ext: &Extraction) {
+        if LangFamily::from_lang(&ext.language) != LangFamily::Rust {
+            return;
+        }
+        let callables: Vec<(usize, usize, &str)> = ext
+            .symbols
+            .iter()
+            .filter(|s| matches!(s.kind, SymbolKind::Function | SymbolKind::Method))
+            .map(|s| {
+                (
+                    s.span.start_byte,
+                    s.span.end_byte,
+                    s.qualified_name.as_str(),
+                )
+            })
+            .collect();
+        let mut per_key: BTreeMap<(String, String), Vec<(usize, RustLocalSummary)>> =
+            BTreeMap::new();
+        for binding in &ext.local_bindings {
+            let scope = binding.scope.as_deref().or_else(|| {
+                callables
+                    .iter()
+                    .filter(|(start, end, _)| {
+                        *start <= binding.start_byte && binding.start_byte <= *end
+                    })
+                    .min_by_key(|(start, end, _)| end.saturating_sub(*start))
+                    .map(|(_, _, qname)| *qname)
+            });
+            let Some(scope) = scope else {
+                continue;
+            };
+            let summary = (
+                binding.declared_type.clone(),
+                binding.initializer.clone(),
+                binding.element_of.clone(),
+            );
+            per_key
+                .entry((scope.to_string(), binding.name.clone()))
+                .or_default()
+                .push((binding.start_byte, summary));
+        }
+        for ((scope, name), mut entries) in per_key {
+            entries.sort_by_key(|(start_byte, _)| *start_byte);
+            let mut compressed: Vec<(usize, RustLocalSummary)> = Vec::new();
+            for (start_byte, summary) in entries {
+                if let Some((_, last)) = compressed.last() {
+                    if *last == summary {
+                        continue;
+                    }
+                }
+                compressed.push((start_byte, summary));
+            }
+            self.rust_local_bindings
+                .insert((ext.file_path.clone(), scope, name), compressed);
+        }
+    }
+
+    pub(super) fn index_file_pass2(
+        &mut self,
+        ext: &Extraction,
+        universe: &Pass2Universe,
+        rust_slice_impl_types: &mut BTreeSet<String>,
+    ) {
+        let python_packages = &universe.python_packages;
+        let rust_crates = &universe.rust_crates;
+        let js_dir_names = &universe.js_dir_names;
+        let jvm_package_dirs = &universe.jvm_package_dirs;
+        let mut file_bindings = BTreeMap::new();
+        let mut rust_glob_proposals: BTreeMap<String, Option<(String, String)>> = BTreeMap::new();
+        let mut file_rust_targets: Vec<((usize, String), (String, String))> = Vec::new();
+        // The value-binding subset of `file_bindings`; see `value_imports`.
+        let mut file_values: Vec<(String, (String, String))> = Vec::new();
+        // SC18: the mirror of `file_bindings` — every local name whose
+        // module resolved to no indexed file. Recorded from the same walk so
+        // the two maps cannot disagree about what an import specifier means.
+        let mut file_external: BTreeMap<String, String> = BTreeMap::new();
+        // The half of that mirror whose specifier is repo-relative, and so
+        // proves an index gap rather than an outside origin.
+        let mut file_local_gap: BTreeMap<String, String> = BTreeMap::new();
+        // X43. The specifier's own leading segment, recorded beside the
+        // local handle. A path is written from its root — `serde_json::
+        // from_str(...)` — and the root of a specifier is a key no
+        // handle-keyed map holds.
+        let mut file_external_roots: BTreeSet<String> = BTreeSet::new();
+        let mut file_local_roots: BTreeSet<String> = BTreeSet::new();
+        // Specifiers a governing tsconfig `paths` pattern maps into this
+        // tree. Owned, so the closure below holds no borrow of `self`.
+        let ts_mapped: BTreeSet<String> = ext
+            .imports
+            .iter()
+            .filter(|imp| {
+                self.specifier_is_ts_mapped(&ext.file_path, &ext.language, &imp.module_specifier)
+            })
+            .map(|imp| imp.module_specifier.clone())
+            .collect();
+        // An absolute specifier whose root names a package this corpus
+        // indexes — `from pkg.core import Engine` with `lib/pkg/__init__.py`
+        // indexed, `use xlib::engine` with `xlib` a `[lib] name` here — is
+        // an index gap however the ladder failed it, exactly as a
+        // repo-relative one is. Filing it `External` printed live code's
+        // only callers as "expected", and nothing vetoed the dead verdict.
+        let ext_rust_dep_roots = (ext.language == "rust")
+            .then(|| {
+                devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, &ext.file_path)
+                    .and_then(|m| self.rust_crate_dep_roots.get(&m.dir))
+                    .cloned()
+            })
+            .flatten();
+        let names_an_indexed_package = |specifier: &str| {
+            let root = Self::path_root(specifier.trim_matches(|c| c == '\'' || c == '"'));
+            match ext.language.as_str() {
+                "python" => python_packages.contains(root),
+                "rust" => match ext_rust_dep_roots.as_ref().and_then(|deps| deps.get(root)) {
+                    Some(Some(_)) => true,
+                    Some(None) => false,
+                    None => rust_crates.contains(root),
+                },
+                "typescript" | "tsx" | "javascript" | "jsx" => {
+                    let spec = specifier.trim_matches(|c| c == '\'' || c == '"');
+                    spec.starts_with('@')
+                        && spec
+                            .rsplit('/')
+                            .next()
+                            .is_some_and(|name| js_dir_names.contains(name))
+                }
+                "kotlin" | "java" | "scala" => {
+                    // `com.fx.util.format` names the package `com.fx.util`
+                    // (the last segment is the member) or, for `com.fx.*`
+                    // or an import of a package itself, the whole path.
+                    let dotted = specifier
+                        .trim_matches(|c| c == '\'' || c == '"')
+                        .trim_end_matches(".*");
+                    let whole = dotted.replace('.', "/");
+                    jvm_package_dirs.contains(&whole)
+                        || dotted.rsplit_once('.').is_some_and(|(package, _)| {
+                            jvm_package_dirs.contains(&package.replace('.', "/"))
+                        })
+                }
+                _ => false,
+            }
+        };
+        let mut unresolved_import = |local: String, specifier: &str| {
+            let root = Self::path_root(specifier);
+            if Self::specifier_is_repo_relative(specifier)
+                || ts_mapped.contains(specifier)
+                || names_an_indexed_package(specifier)
+            {
+                if !root.is_empty() {
+                    file_local_roots.insert(root.to_string());
+                }
+                file_local_gap.insert(local, specifier.to_string());
+            } else {
+                if !root.is_empty() {
+                    file_external_roots.insert(root.to_string());
+                }
+                file_external.insert(local, specifier.to_string());
+            }
+        };
+        let mut file_path_modules: BTreeMap<(Option<String>, String), String> = BTreeMap::new();
+        // Before this file's imports are read: they consult it.
+        let search_path = self.search_dirs_of(ext);
+        if !search_path.entries.is_empty() {
+            self.py_search_dirs
+                .insert(ext.file_path.clone(), search_path);
+        }
+        // A Python import written inside a function or class body binds a
+        // name in that scope, not the module's. The table is flat, so such
+        // an import must not take a name the module scope already binds
+        // (a later `import two as o` in a function is not what a class at
+        // module level reads as `o`); it still binds one nothing else does.
+        let py_scopes = (LangFamily::from_lang(&ext.language) == LangFamily::Python)
+            .then(|| pytypes::python_scope_containers(ext));
+        // What each such import bound, by the scope that wrote it, and the
+        // names the module scope itself imports.
+        let mut file_scoped: BTreeMap<String, BTreeMap<String, Option<(String, String)>>> =
+            BTreeMap::new();
+        let mut module_imported: BTreeSet<String> = BTreeSet::new();
+        let mut note_scoped = |scope: &str, local: &str, bound: Option<(String, String)>| {
+            use std::collections::btree_map::Entry;
+            match file_scoped
+                .entry(scope.to_string())
+                .or_default()
+                .entry(local.to_string())
+            {
+                Entry::Vacant(slot) => {
+                    slot.insert(bound);
+                }
+                // Two imports of one name in one scope: whichever ran.
+                Entry::Occupied(mut slot) => {
+                    if *slot.get() != bound {
+                        slot.insert(None);
+                    }
+                }
+            }
+        };
+        for imp in &ext.imports {
+            let nested_python: Option<String> = py_scopes.as_ref().and_then(|scopes| {
+                pytypes::python_innermost_container(scopes, &imp.span)
+                    .map(|(_, scope)| scope.to_string())
+            });
+            // A Python module loaded by file path binds a *scoped* handle,
+            // so it goes to its own table and never to `file_bindings`. A
+            // load that binds nothing (`run_path`) contributes only the
+            // file edge, which the resolution pass emits.
+            if let Some(load) = &imp.path_load {
+                if let Some(local) = imp.alias.as_ref() {
+                    if let Some(target) = self.resolve_loaded_module(ext, imp, load) {
+                        file_path_modules.insert((load.scope.clone(), local.clone()), target);
+                    }
+                }
+                continue;
+            }
+            // A Java static import carries its member in `imported_names`
+            // (extract-v98 M1) for the Java route verdict; the generic named-import
+            // binder below would resolve `a.B.m` as a path and could stem-bind it,
+            // so Java takes the whole-module branch it always took.
+            if !imp.imported_names.is_empty() && ext.language != "java" {
+                for (idx, name) in imp.imported_names.iter().enumerate() {
+                    // A legacy singular alias is safe only for a single
+                    // imported symbol. Applying it to every entry would
+                    // corrupt multi-alias imports when old serialized
+                    // data has no aligned local_names vector.
+                    let local = imp
+                        .local_names
+                        .get(idx)
+                        .map(String::as_str)
+                        .filter(|local| !local.is_empty())
+                        .or_else(|| {
+                            (imp.imported_names.len() == 1)
+                                .then_some(imp.alias.as_deref())
+                                .flatten()
+                        })
+                        .unwrap_or(name.as_str());
+                    if ext.language == "rust" && local != name && local != "." && local != "_" {
+                        self.rust_aliased_names.insert(local.to_string());
+                    }
+                    let spec = Self::import_spec_for_name(&imp.module_specifier, name);
+                    // A Swift kinded import (`import struct Foundation.Date`)
+                    // names a **module**, not a file. `resolve_import_path`
+                    // would look for a file called `Foundation` and either
+                    // miss or, worse, bind a coincidental `Foundation.swift`.
+                    let direct = if ext.language == "swift" {
+                        self.swift_file_declaring(&imp.module_specifier, name)
+                    } else {
+                        self.resolve_import_path(&ext.file_path, &ext.language, &spec)
+                            .filter(ResolvedImportTarget::is_exact)
+                            .map(ResolvedImportTarget::into_path)
+                            .or_else(|| {
+                                self.resolve_via_search_dirs(ext, imp.span.start_byte, &spec)
+                            })
+                    };
+                    // `from pkg import cmd` binds an attribute of
+                    // `pkg/__init__.py` when that file defines one, and the
+                    // *submodule* `pkg/cmd.py` when it does not. Only the
+                    // first was ever tried, so every submodule import bound
+                    // to the package `__init__` — a file that does not
+                    // declare the name — and every use through it resolved
+                    // to nothing.
+                    //
+                    // That is how `from devcouncil.cli.commands import
+                    // baseline, boot, …` lost its edges. Each name is a
+                    // module; `app.command(...)(baseline.baseline)` is the
+                    // only use of the command behind it; with the binding
+                    // pointing at `commands/__init__.py`, which declares
+                    // none of them, all ten CLI entry points in that one
+                    // file read as confidently dead.
+                    //
+                    // The `__init__` binding still wins when it really does
+                    // declare the name, which is what a re-exporting
+                    // package means and the order Python itself uses.
+                    // `import { default as X }` and the default a mixed
+                    // `import X, { y }` carries ask the module for the name
+                    // `default`, which no symbol has: the module's own
+                    // `export default <local>` says which one it is.
+                    let default_local = (name == "default")
+                        .then(|| {
+                            direct
+                                .as_deref()
+                                .and_then(|file| self.default_exports.get(file))
+                        })
+                        .flatten();
+                    let name = default_local.unwrap_or(name);
+                    let declares_name = default_local.is_some()
+                        || direct.as_deref().is_some_and(|file| {
+                            if ext.language == "rust" {
+                                self.rust_declared_file_level(file, name)
+                            } else {
+                                self.file_symbols
+                                    .get(file)
+                                    .is_some_and(|symbols| symbols.iter().any(|s| s == name))
+                            }
+                        });
+                    // The barrel's own statement, used before the
+                    // fallbacks. `export { thing } from './impl'` says
+                    // where `thing` comes from; without consulting it the
+                    // binding points at a file that declares no such
+                    // symbol, the ladder falls through to the bare-name
+                    // global lookup, and a name two files declare fans out
+                    // ambiguously to both — including one the caller
+                    // demonstrably does not call.
+                    let via_reexport = (!declares_name)
+                        .then(|| {
+                            direct.as_deref().and_then(|file| {
+                                self.reexport_chains
+                                    .get(&format!("{file}::{name}"))
+                                    .and_then(|terminal| {
+                                        terminal.rsplit_once("::").map(|(f, declared)| {
+                                            (f.to_string(), declared.to_string())
+                                        })
+                                    })
+                                    .or_else(|| {
+                                        (ext.language == "rust")
+                                            .then(|| {
+                                                self.rust_restricted_terminal_at(
+                                                    &ext.file_path,
+                                                    super::rust_site_scope::Site::of(
+                                                        imp.span.start_byte,
+                                                    ),
+                                                    file,
+                                                    name,
+                                                )
+                                            })
+                                            .flatten()
+                                    })
+                            })
+                        })
+                        .flatten();
+                    // A renaming re-export (`export { a as b }`, `from impl
+                    // import a as b`) publishes `b` and declares `a`; the
+                    // binding must name what the terminal file declares,
+                    // or every lookup through it asks for a name that file
+                    // does not have.
+                    let mut declared_as = name.clone();
+                    let is_namespace_reexport = via_reexport
+                        .as_ref()
+                        .is_some_and(|(_, symbol)| symbol == "*");
+                    // Both branches that answer with a file *declaring* the
+                    // name bind a value; a namespace re-export (`export * as
+                    // ns from ...`) and the submodule fallback below bind a
+                    // module. `via_reexport` keeps the terminal's own name,
+                    // because `export { svc as questions }` publishes a name
+                    // the declaring file never wrote.
+                    let declared_value = if declares_name {
+                        direct.clone().map(|file| (file, name.clone()))
+                    } else if is_namespace_reexport {
+                        None
+                    } else {
+                        via_reexport.clone()
+                    };
+                    // Only where an import binds one namespace. A Rust
+                    // `use blast::{blast}` binds the function while
+                    // `blast::Report` still walks the module of the same
+                    // name — values and modules live apart there, so the
+                    // binding says nothing about what a path through it
+                    // means.
+                    let single_namespace = matches!(
+                        LangFamily::from_lang(&ext.language),
+                        LangFamily::JsTs | LangFamily::Python
+                    );
+                    if let (true, Some(declared), Some(_)) =
+                        (single_namespace, &declared_value, &direct)
+                    {
+                        file_values.push((local.to_string(), declared.clone()));
+                    }
+                    let resolved = if declares_name {
+                        direct
+                    } else if let Some((file, symbol)) = via_reexport {
+                        declared_as = symbol;
+                        Some(file)
+                    } else {
+                        let submodule = match ext.language.as_str() {
+                            "python" => {
+                                let dotted =
+                                    Self::python_submodule_spec(&imp.module_specifier, name);
+                                self.resolve_import_path(&ext.file_path, &ext.language, &dotted)
+                                    .map(ResolvedImportTarget::into_path)
+                                    .or_else(|| {
+                                        self.resolve_via_search_dirs(
+                                            ext,
+                                            imp.span.start_byte,
+                                            &dotted,
+                                        )
+                                    })
+                            }
+                            // The same shape in Rust: `use devmap_serve::
+                            // session_log;` names the module `session_log`,
+                            // and the crate root it was bound to declares
+                            // no such item — `pub mod session_log;` is a
+                            // module declaration, not a symbol — so every
+                            // `session_log::read_live()` through it found
+                            // nothing. Only a file that *is* that module
+                            // counts: a walk that popped the name back off
+                            // lands on the parent, which is `direct`.
+                            "rust" => self
+                                .resolve_import_path(
+                                    &ext.file_path,
+                                    &ext.language,
+                                    &format!("{}::{}", imp.module_specifier, name),
+                                )
+                                .map(ResolvedImportTarget::into_path)
+                                .filter(|file| {
+                                    file.ends_with(&format!("/{name}.rs"))
+                                        || file.ends_with(&format!("/{name}/mod.rs"))
+                                }),
+                            _ => None,
+                        };
+                        submodule.or(direct)
+                    };
+                    if let Some(target_f) = resolved {
+                        if let Some(scope) = &nested_python {
+                            note_scoped(
+                                scope,
+                                local,
+                                Some((target_f.clone(), declared_as.clone())),
+                            );
+                            file_bindings
+                                .entry(local.to_string())
+                                .or_insert((target_f, declared_as));
+                        } else {
+                            module_imported.insert(local.to_string());
+                            if ext.language == "rust" {
+                                file_rust_targets.push((
+                                    (imp.span.start_byte, local.to_string()),
+                                    (target_f.clone(), declared_as.clone()),
+                                ));
+                            }
+                            file_bindings.insert(local.to_string(), (target_f, declared_as));
+                        }
+                    } else {
+                        if let Some(scope) = &nested_python {
+                            note_scoped(scope, local, None);
+                        }
+                        unresolved_import(local.to_string(), &imp.module_specifier);
+                    }
+                }
+            } else {
+                let alias = imp.alias.as_deref();
+                if alias == Some("_") {
+                    continue;
+                }
+                let all_targets = self.resolve_import_targets_or_search_dirs(ext, imp);
+                if all_targets.is_empty() {
+                    // A whole-module import that named no indexed file:
+                    // `import "strings"`, `import react from "react"`. The
+                    // local name is the package handle, so a later
+                    // `strings.TrimSpace` can be recognised by its receiver.
+                    //
+                    // `.` is not a handle — it is the marker for "bind
+                    // everything this module exports", so a glob whose
+                    // module resolved to nothing must fall back to the
+                    // specifier's own last segment. Keying `external_imports`
+                    // under `"."` would file the evidence under a name no
+                    // call site can ever mention.
+                    let local = alias
+                        .filter(|alias| *alias != ".")
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            Self::import_local_name(&ext.language, &imp.module_specifier)
+                        });
+                    if let Some(scope) = &nested_python {
+                        note_scoped(scope, &local, None);
+                    }
+                    // A Java static import of one member names that member, so the
+                    // evidence is also filed under the name a call mentions: the
+                    // class handle above is not a name any call uses.
+                    if ext.language == "java" {
+                        if let [member] = imp.imported_names.as_slice() {
+                            if member != STAR_IMPORT {
+                                unresolved_import(member.clone(), &imp.module_specifier);
+                            }
+                        }
+                    }
+                    unresolved_import(local, &imp.module_specifier);
+                    continue;
+                }
+                // Basename-fallback targets (C-family headers and Erlang
+                // includes matched only by unique filename) emit an Imports
+                // edge at UniqueGlobal (HIGH), but must not populate
+                // deterministic `file_bindings` or `cstyle_included_files`
+                // where downstream call resolution would elevate them to
+                // Confidence::DETERMINISTIC.
+                let targets: Vec<String> = all_targets
+                    .into_iter()
+                    .filter(ResolvedImportTarget::is_exact)
+                    .map(ResolvedImportTarget::into_path)
+                    .collect();
+                let Some(target_f) = targets.first().cloned() else {
+                    continue;
+                };
+                // `from m import *`, marked by the alias `*` as a Go
+                // dot-import is by `.`. The wildcard names nothing, but it is
+                // evidence about every bare name in the file, and is kept as
+                // such rather than dropped:
+                //
+                // * a source the tree does not index took the early exit
+                //   above and sits under [`STAR_IMPORT`] in the external or
+                //   unindexed half, which every bare-name rung reads as "this
+                //   name may come from there" and so will not bind to a
+                //   namesake;
+                // * an indexed source binds the names it declares at file
+                //   level, as Python does — public ones only, and never over
+                //   an explicit import, which `or_insert_with` keeps.
+                if alias == Some(STAR_IMPORT) {
+                    for file in targets.iter().filter(|file| **file != ext.file_path) {
+                        for symbol in self.file_symbols.get(file).into_iter().flatten() {
+                            if !symbol.starts_with('_') && self.declared_at_file_level(file, symbol)
+                            {
+                                file_bindings
+                                    .entry(symbol.clone())
+                                    .or_insert_with(|| (file.clone(), symbol.clone()));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if alias == Some(".") {
+                    // Rust: an item declared, or imported by name, in the
+                    // glob's own scope shadows what the glob brings in under
+                    // that name, so the glob binds nothing for it. Block-scope
+                    // Rust globs bind via `rust_glob_names`, never file-wide
+                    // `import_bindings`.
+                    let glob_pos = imp.span.start_byte;
+                    let rust_scope = if ext.language == "rust" {
+                        self.rust_site_scope.get(&ext.file_path)
+                    } else {
+                        None
+                    };
+                    if ext.language == "rust"
+                        && rust_scope.is_some_and(|scope| {
+                            scope.is_known() && !scope.is_module_scope_at(glob_pos)
+                        })
+                    {
+                        continue;
+                    }
+                    let shadowed = |name: &str| {
+                        rust_scope.is_some_and(|scope| scope.shadows_glob_at(name, glob_pos))
+                    };
+                    let glob_site = super::rust_site_scope::Site::of(glob_pos);
+                    let mut propose_rust = |name: &str, proposal: Option<(String, String)>| {
+                        use std::collections::btree_map::Entry;
+                        match rust_glob_proposals.entry(name.to_string()) {
+                            Entry::Vacant(v) => {
+                                v.insert(proposal);
+                            }
+                            Entry::Occupied(mut o) => {
+                                if o.get().as_ref() != proposal.as_ref() {
+                                    o.insert(None);
+                                }
+                            }
+                        }
+                    };
+                    for file in &targets {
+                        if file == &ext.file_path {
+                            continue;
+                        }
+                        if let Some(syms) = self.file_symbols.get(file) {
+                            for name in syms {
+                                if ext.language == "rust" {
+                                    let visible = self
+                                        .rust_site_scope
+                                        .get(file)
+                                        .filter(|scope| scope.is_known())
+                                        .and_then(|scope| scope.root_decl(name))
+                                        .is_some_and(|decl| {
+                                            self.rust_decl_is_visible_to(
+                                                &ext.file_path,
+                                                file,
+                                                &decl.vis,
+                                            )
+                                        });
+                                    if shadowed(name) || !visible {
+                                        continue;
+                                    }
+                                    propose_rust(name, Some((file.clone(), name.clone())));
+                                    continue;
+                                }
+                                file_bindings
+                                    .entry(name.clone())
+                                    .or_insert_with(|| (file.clone(), name.clone()));
+                            }
+                        }
+                        if ext.language == "rust"
+                            && self
+                                .rust_module_graph
+                                .is_path_attr_child(&ext.file_path, file)
+                        {
+                            for (name, declarer) in self.rust_scope_published(file) {
+                                if shadowed(&name) {
+                                    continue;
+                                }
+                                propose_rust(
+                                    &name,
+                                    declarer.map(|declarer| (declarer, name.clone())),
+                                );
+                            }
+                        }
+                        if ext.language == "rust" {
+                            let (published, complete) =
+                                self.rust_glob_published(&ext.file_path, glob_site, file);
+                            for (name, published_by) in published {
+                                if shadowed(&name) {
+                                    continue;
+                                }
+                                if !complete {
+                                    continue;
+                                }
+                                propose_rust(&name, published_by.map(|p| (p, name.clone())));
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if ext.language == "swift" {
+                    // `import Kit` puts Kit's file-level names in
+                    // unqualified scope. Only file-level declarations —
+                    // the same population `swift_module_symbols` holds —
+                    // so a method of some type cannot become a bare callee.
+                    if let Some(module) = self.swift_module_named_by(&imp.module_specifier) {
+                        for ((owner, name), decls) in self.swift_module_symbols.iter() {
+                            if owner != module {
+                                continue;
+                            }
+                            let others: Vec<_> = decls
+                                .iter()
+                                .filter(|(path, symbol, _)| {
+                                    path != &ext.file_path
+                                        && self.candidate_is_visible_from(
+                                            LangFamily::Swift,
+                                            &ext.file_path,
+                                            path,
+                                            symbol,
+                                        )
+                                })
+                                .collect();
+                            if others.len() != 1 {
+                                continue;
+                            }
+                            let (file, _, _) = others[0];
+                            // The importing file's own module shadows what an
+                            // import brings in under the same name.
+                            if self.own_module_declares(&ext.file_path, name) {
+                                continue;
+                            }
+                            file_bindings
+                                .entry(name.clone())
+                                .or_insert_with(|| (file.clone(), name.clone()));
+                        }
+                    }
+                }
+                // C# `using` directives (namespaces, `using static`, and
+                // aliases) are resolved semantically via `CSharpIndex` in
+                // `csharp_using.rs`; populating the generic flat
+                // `import_bindings` table with a namespace name or alias
+                // pointing at `targets[0]` would intercept C# type/call
+                // resolution before `csharp_using.rs` runs.
+                if ext.language == "csharp" {
+                    continue;
+                }
+                let local = alias.map(str::to_string).unwrap_or_else(|| {
+                    Self::import_local_name(&ext.language, &imp.module_specifier)
+                });
+                // A JS/TS `import X from './m'` binds whatever `./m`
+                // publishes as its default, under whatever name `./m` gave
+                // it — not a symbol called `X`.
+                //
+                // A Kotlin `import a.b.format as fmt` binds `fmt`, but the
+                // declaration it names is `format`: the binding's second
+                // half is what the target file declares.
+                if LangFamily::from_lang(&ext.language) == LangFamily::CStyle {
+                    self.cstyle_included_files
+                        .entry(ext.file_path.clone())
+                        .or_default()
+                        .insert(target_f.clone());
+                }
+                let binding = if LangFamily::from_lang(&ext.language) == LangFamily::JsTs {
+                    self.default_binding(&target_f, &local)
+                } else if ext.language == "kotlin" && alias.is_some() {
+                    (
+                        target_f,
+                        Self::import_local_name(&ext.language, &imp.module_specifier),
+                    )
+                } else {
+                    (target_f, local.clone())
+                };
+                if let Some(scope) = &nested_python {
+                    // `import a.b` binds the package `a`, the same package a
+                    // module-level `import a` binds, not the module the flat
+                    // table files under `b`. The scope's `a` is that package
+                    // (none when it names no indexed file), and the flat
+                    // table gains nothing for `b`.
+                    let root = imp.module_specifier.split('.').next().unwrap_or("");
+                    if alias.is_none() && root != local {
+                        let package = self
+                            .resolve_import_path(&ext.file_path, &ext.language, root)
+                            .map(|target| (target.into_path(), root.to_string()));
+                        note_scoped(scope, root, package);
+                    } else {
+                        note_scoped(scope, &local, Some(binding.clone()));
+                        file_bindings.entry(local).or_insert(binding);
+                    }
+                } else {
+                    module_imported.insert(local.clone());
+                    file_bindings.insert(local, binding);
+                }
+            }
+        }
+        // A name only functions bind, and bind to different things, has no
+        // one binding in the flat table. A name the module also binds is
+        // not a conflict: a module-scope read is the module's, and a read
+        // in a function asks the scope walk first.
+        let mut targets_by_name: BTreeMap<&str, BTreeSet<&Option<(String, String)>>> =
+            BTreeMap::new();
+        for names in file_scoped.values() {
+            for (name, bound) in names {
+                targets_by_name.entry(name).or_default().insert(bound);
+            }
+        }
+        for (name, targets) in targets_by_name {
+            if targets.len() > 1 && !module_imported.contains(name) {
+                self.python_ambiguous_scoped_imports
+                    .insert((ext.file_path.clone(), name.to_string()));
+            }
+        }
+        for (scope, names) in file_scoped {
+            self.python_scoped_import_bindings
+                .insert((ext.file_path.clone(), scope), names);
+        }
+        for (name, target_opt) in rust_glob_proposals {
+            if let Some(target) = target_opt {
+                file_bindings.entry(name).or_insert(target);
+            }
+        }
+        for ((at, local), target) in file_rust_targets {
+            self.rust_import_targets
+                .insert((ext.file_path.clone(), at, local), target);
+        }
+        let mut file_cargo_external_roots: BTreeSet<String> = BTreeSet::new();
+        if ext.language == "rust" {
+            if let Some(manifest) =
+                devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, &ext.file_path)
+            {
+                if let Some(deps_map) = self.rust_crate_dep_roots.get(&manifest.dir) {
+                    let excluded_deps: BTreeSet<&str> = manifest
+                        .dependencies
+                        .iter()
+                        .filter(|dep| {
+                            dep.unresolved_inherited
+                                || dep.path.as_ref().is_some_and(|dep_path| {
+                                    Self::normalize_rel(&dep_path.base, &dep_path.path).is_some()
+                                })
+                        })
+                        .map(|dep| dep.name.as_str())
+                        .collect();
+                    for dep in &manifest.dependencies {
+                        let name = dep.name.as_str();
+                        if name.is_empty()
+                            || excluded_deps.contains(name)
+                            || manifest.names.iter().any(|own| own == name)
+                            || file_local_roots.contains(name)
+                        {
+                            continue;
+                        }
+                        if matches!(deps_map.get(name), Some(None)) {
+                            file_external_roots.insert(name.to_string());
+                            if !crate::builtins::is_reserved_module_root(LangFamily::Rust, name) {
+                                file_cargo_external_roots.insert(name.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !file_external.is_empty() {
+            self.external_imports
+                .insert(ext.file_path.clone(), file_external);
+        }
+        if !file_external_roots.is_empty() {
+            self.external_module_roots
+                .insert(ext.file_path.clone(), file_external_roots);
+        }
+        if !file_cargo_external_roots.is_empty() {
+            self.rust_cargo_external_roots
+                .insert(ext.file_path.clone(), file_cargo_external_roots);
+        }
+        if !file_local_roots.is_empty() {
+            self.local_module_roots
+                .insert(ext.file_path.clone(), file_local_roots);
+        }
+        if !file_local_gap.is_empty() {
+            self.unindexed_local_imports
+                .insert(ext.file_path.clone(), file_local_gap);
+        }
+        for (local, declared) in file_values {
+            // A later whole-module import of the same local name replaces
+            // the binding, and with it the claim that the name is a value.
+            let still_value = file_bindings
+                .get(&local)
+                .is_some_and(|(target, _): &(String, String)| target == &declared.0);
+            if still_value {
+                self.value_imports
+                    .insert((ext.file_path.clone(), local), declared);
+            }
+        }
+        if !file_bindings.is_empty() {
+            self.import_bindings
+                .insert(ext.file_path.clone(), file_bindings);
+        }
+        if !file_path_modules.is_empty() {
+            self.path_module_bindings
+                .insert(ext.file_path.clone(), file_path_modules);
+        }
+
+        let family = LangFamily::from_lang(&ext.language);
+        if family == LangFamily::Python {
+            let binds = pytypes::python_import_binds(ext);
+            if !binds.is_empty() {
+                self.python_import_binds
+                    .insert(ext.file_path.clone(), binds);
+            }
+            if pytypes::python_all_is_dynamic(ext) {
+                self.python_dynamic_all.insert(ext.file_path.clone());
+            }
+            for callable in pytypes::python_decorated_callables(ext) {
+                self.python_decorated
+                    .insert((ext.file_path.clone(), callable));
+            }
+            for (key, encloser) in pytypes::python_class_enclosers(ext) {
+                self.python_class_enclosers
+                    .entry(key)
+                    .or_default()
+                    .push(encloser);
+            }
+            if let Some(facts) = ext.py_facts.as_ref().filter(|f| !f.capped) {
+                self.py_facts_extracted.insert(ext.file_path.clone());
+                for item in &facts.local_rebindings {
+                    self.py_local_rebindings.insert((
+                        ext.file_path.clone(),
+                        item.scope.clone(),
+                        item.name.clone(),
+                    ));
+                }
+                for item in &facts.multi_bound_locals {
+                    self.py_multi_bound_locals.insert((
+                        ext.file_path.clone(),
+                        item.scope.clone(),
+                        item.name.clone(),
+                    ));
+                }
+                for item in &facts.callable_params {
+                    self.py_callable_params.insert((
+                        ext.file_path.clone(),
+                        item.scope.clone(),
+                        item.name.clone(),
+                    ));
+                }
+                for item in &facts.attr_assigns {
+                    if let Some(scope) = &item.scope {
+                        self.py_attr_assigns
+                            .entry((ext.file_path.clone(), scope.clone(), item.target.clone()))
+                            .or_default()
+                            .push((item.receiver.clone(), item.attribute.clone()));
+                    }
+                }
+                for item in &facts.tuple_unpacks {
+                    if let Some(scope) = &item.scope {
+                        let arity = item.targets.len();
+                        for (index, target) in item.targets.iter().enumerate() {
+                            self.py_tuple_unpacks
+                                .entry((ext.file_path.clone(), scope.clone(), target.clone()))
+                                .or_default()
+                                .push((item.callee.clone(), index, arity));
+                        }
+                    }
+                }
+                for item in &facts.return_shapes {
+                    self.py_return_shapes
+                        .entry((ext.file_path.clone(), item.function_qname.clone()))
+                        .or_default()
+                        .push(item.clone());
+                }
+                for item in &facts.pytest_fixtures {
+                    self.py_fixtures
+                        .entry((ext.file_path.clone(), item.fixture_name.clone()))
+                        .or_default()
+                        .push(item.function_qname.clone());
+                    self.py_fixture_functions
+                        .insert((ext.file_path.clone(), item.function_qname.clone()));
+                }
+                for item in &facts.pytest_parametrize {
+                    let entry = self
+                        .py_parametrized_params
+                        .entry((ext.file_path.clone(), item.target_qname.clone()))
+                        .or_insert_with(|| (BTreeSet::new(), false));
+                    entry.0.extend(item.param_names.iter().cloned());
+                    entry.1 |= item.opaque;
+                }
+            }
+        }
+        // X42. The supertype table, read from the heritage references the
+        // extractor emits. `enclosing_symbol` on one of these is the
+        // *declaring* type — that is what makes the `Extends` edge have two
+        // endpoints — so its tail is the subtype's name and the reference's
+        // own name is the supertype's.
+        // The span of the previous Python base written for a subtype: the
+        // extractor emits one reference per segment of a dotted base
+        // (`pkg.Base` is `pkg`, then `Base`) over one span.
+        let mut last_python_base: Option<(String, usize, usize)> = None;
+        for reference in &ext.references {
+            if !matches!(
+                reference.kind,
+                ReferenceKind::Heritage | ReferenceKind::HeritageInterface
+            ) {
+                continue;
+            }
+            if family == LangFamily::Swift
+                && self
+                    .resolve_heritage_source_symbol(ext, reference)
+                    .is_none()
+            {
+                continue;
+            }
+            let Some(subtype) = reference
+                .enclosing_symbol
+                .as_deref()
+                .filter(|symbol| *symbol != ext.file_path)
+                .and_then(|symbol| symbol.rsplit("::").next())
+                .map(|tail| {
+                    if family == LangFamily::CStyle {
+                        tail.rsplit('.').next().unwrap_or(tail)
+                    } else {
+                        tail
+                    }
+                })
+                .filter(|subtype| !subtype.is_empty())
+            else {
+                continue;
+            };
+            // A qualified base (`base.Widget`, `crate::m::Widget`) reduces
+            // to the bare name, which is the key `type_methods` uses.
+            let supertype = reference
+                .name
+                .rsplit("::")
+                .next()
+                .unwrap_or(&reference.name)
+                .rsplit('.')
+                .next()
+                .unwrap_or(&reference.name);
+            if family == LangFamily::Python && !reference.name.is_empty() {
+                let bases = self
+                    .python_bases
+                    .entry((ext.file_path.clone(), subtype.to_string()))
+                    .or_default();
+                let span = (
+                    subtype.to_string(),
+                    reference.span.start_byte,
+                    reference.span.end_byte,
+                );
+                match bases.last_mut() {
+                    // The member comes first, then the qualifier segments
+                    // from the root down (`C`, `a`, `b` for `a.b.C`).
+                    Some(last) if last_python_base.as_ref() == Some(&span) => {
+                        *last = match last.rsplit_once('.') {
+                            Some((qualifier, member)) => {
+                                format!("{qualifier}.{}.{member}", reference.name)
+                            }
+                            None => format!("{}.{last}", reference.name),
+                        };
+                    }
+                    _ => bases.push(reference.name.clone()),
+                }
+                last_python_base = Some(span);
+            }
+            // An opaque base names no class: it has no supertype row.
+            if supertype.is_empty()
+                || supertype == subtype
+                || (family == LangFamily::Python && reference.name == OPAQUE_BASE)
+            {
+                continue;
+            }
+            if family == LangFamily::Rust && Self::is_rust_slice_impl_key(subtype) {
+                rust_slice_impl_types.insert(subtype.to_string());
+            }
+            self.supertypes
+                .entry((family, subtype.to_string()))
+                .or_default()
+                .insert(supertype.to_string());
+            self.subtypes
+                .entry((family, supertype.to_string()))
+                .or_default()
+                .insert(subtype.to_string());
+            if family == LangFamily::Ruby && reference.kind == ReferenceKind::HeritageInterface {
+                self.ruby_mixin_includers
+                    .entry(supertype.to_string())
+                    .or_default()
+                    .insert(subtype.to_string());
+            }
+        }
+        // The type-kind symbols this file declares, by name and by
+        // qualified name, for `is_type_scope` below. Built once per file:
+        // that check used to scan every symbol of the file for every
+        // receiver reference, splitting the scope name on `::` once per
+        // symbol: 44% of the profiler samples under `index_extractions` in a
+        // build of this repository.
+        let declared_types = DeclaredTypes::of(ext);
+        let mut explicit_jsts_annotations: std::collections::HashSet<String> =
+            std::collections::HashSet::new();
+        let mut jsts_call_assigned_keys: Vec<String> = Vec::new();
+        for reference in &ext.references {
+            let Some(raw_receiver) = &reference.assigned_to else {
+                continue;
+            };
+            if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                if let Some(stripped) =
+                    raw_receiver.strip_suffix(devmap_extract::model::JS_ELEMENT_SLOT)
+                {
+                    if !reference.name.is_empty() {
+                        if stripped.starts_with("this.") {
+                            let scope = reference.enclosing_symbol.as_deref();
+                            let owner_scope = scope
+                                .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
+                                .map(|owner| format!("{}::{}", ext.file_path, owner));
+                            if let Some(target_scope) = owner_scope.as_deref().or(scope) {
+                                let key =
+                                    format!("{}:{}:{}@elem", ext.file_path, target_scope, stripped);
+                                Self::bind_receiver(
+                                    &mut self.declared_types,
+                                    &mut self.poisoned_receiver_keys,
+                                    key,
+                                    &reference.name,
+                                );
+                            }
+                        } else {
+                            let scope = reference.enclosing_symbol.as_deref();
+                            if let Some(scope) = scope {
+                                let key = format!("{}:{}:{}@elem", ext.file_path, scope, stripped);
+                                Self::bind_receiver(
+                                    &mut self.declared_types,
+                                    &mut self.poisoned_receiver_keys,
+                                    key,
+                                    &reference.name,
+                                );
+                            }
+                            if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                                let key = format!("{}:{}@elem", ext.file_path, stripped);
+                                Self::bind_receiver(
+                                    &mut self.declared_types,
+                                    &mut self.poisoned_receiver_keys,
+                                    key,
+                                    &reference.name,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+            }
+            let (receiver_str, is_js_builtin_slot, is_js_literal_slot) =
+                if family == LangFamily::JsTs && reference.kind == ReferenceKind::Type {
+                    if let Some(stripped) =
+                        raw_receiver.strip_suffix(devmap_extract::model::JS_BUILTIN_SLOT)
+                    {
+                        (stripped, true, false)
+                    } else if let Some(stripped) =
+                        raw_receiver.strip_suffix(devmap_extract::model::JS_LITERAL_SLOT)
+                    {
+                        (stripped, false, true)
+                    } else {
+                        (raw_receiver.as_str(), false, false)
+                    }
+                } else {
+                    (raw_receiver.as_str(), false, false)
+                };
+            let receiver = receiver_str;
+            // `self.engine = Engine()`: the extractor spells a Python field
+            // target `self.<name>`, which is no local's name, so it never
+            // reaches the receiver maps below. It is the owning class's
+            // initializer for that field, read by `field_initializer_type`.
+            if family == LangFamily::Python {
+                if let Some(field) = receiver.strip_prefix("self.") {
+                    self.record_python_field_initializer(ext, reference, field);
+                    continue;
+                }
+            }
+            if family == LangFamily::JsTs {
+                if let Some(field) = receiver.strip_prefix("this.") {
+                    self.record_jsts_field_initializer(ext, reference, field);
+                    let scope = reference.enclosing_symbol.as_deref();
+                    let owner_scope = scope
+                        .and_then(|s| self.jsts_enclosing_or_self_class(&ext.file_path, s))
+                        .map(|owner| format!("{}::{}", ext.file_path, owner));
+                    let target_scope = owner_scope.as_deref().or(scope);
+                    if reference.kind == ReferenceKind::Call {
+                        if let Some(target_scope) = target_scope {
+                            jsts_call_assigned_keys.push(format!(
+                                "{}:{}:{}@type",
+                                ext.file_path, target_scope, receiver
+                            ));
+                        }
+                    } else if (reference.kind == ReferenceKind::Type
+                        || (reference.kind == ReferenceKind::Constructor
+                            && reference.receiver_expr.is_none()))
+                        && !reference.name.is_empty()
+                    {
+                        if let Some(target_scope) = target_scope {
+                            let key =
+                                format!("{}:{}:{}@type", ext.file_path, target_scope, receiver);
+                            if reference.kind == ReferenceKind::Type && !is_js_literal_slot {
+                                explicit_jsts_annotations.insert(key.clone());
+                            }
+                            let compatible = self.declared_types.get(&key).is_some_and(|prev| {
+                                Self::jsts_compatible_declared_type(prev, &reference.name)
+                            });
+                            if !compatible {
+                                Self::bind_receiver(
+                                    &mut self.declared_types,
+                                    &mut self.poisoned_receiver_keys,
+                                    key,
+                                    &reference.name,
+                                );
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if reference.kind == ReferenceKind::Call {
+                    let scope = reference.enclosing_symbol.as_deref();
+                    if let Some(scope) = scope {
+                        jsts_call_assigned_keys
+                            .push(format!("{}:{}:{}@type", ext.file_path, scope, receiver));
+                    }
+                    if scope.is_none() || scope == Some(ext.file_path.as_str()) {
+                        jsts_call_assigned_keys
+                            .push(format!("{}:{}@type", ext.file_path, receiver));
+                    }
+                }
+            }
+            // `@engine = Engine.new` in a Ruby class method: record the
+            // constructed type on the enclosing class so `@engine.tick()`
+            // and cross-file `ctx.engine.tick()` can resolve `engine`.
+            if family == LangFamily::Ruby && reference.kind == ReferenceKind::Constructor {
+                if let Some(field) = receiver
+                    .strip_prefix('@')
+                    .filter(|f| !f.is_empty() && !f.starts_with('@'))
+                {
+                    if let Some(owner) = reference
+                        .enclosing_symbol
+                        .as_deref()
+                        .and_then(|scope| self.declaring_type_of(&ext.file_path, scope))
+                        .map(str::to_string)
+                    {
+                        let file = ext.file_path.as_str();
+                        let owner_scope = format!("{file}::{owner}");
+                        let bare_key = format!("{file}:{owner_scope}:{field}");
+                        let sigil_key = format!("{file}:{owner_scope}:@{field}");
+                        let ty = reference.name.as_str();
+                        Self::bind_receiver(
+                            &mut self.scoped_receiver_types,
+                            &mut self.poisoned_receiver_keys,
+                            bare_key,
+                            ty,
+                        );
+                        Self::bind_receiver(
+                            &mut self.scoped_receiver_types,
+                            &mut self.poisoned_receiver_keys,
+                            sigil_key,
+                            ty,
+                        );
+                        continue;
+                    }
+                }
+            }
+            // A Kotlin property initialized by a factory call names no type,
+            // but the factory's declaration does. `lazy` itself is the
+            // delegate, not the value.
+            if family == LangFamily::Kotlin
+                && reference.kind == ReferenceKind::Call
+                && reference.name != "lazy"
+            {
+                if let (Some(scope), Some(shape)) = (
+                    reference.enclosing_symbol.as_deref(),
+                    reference.initializer_shape(&ext.calls),
+                ) {
+                    self.field_initializers
+                        .entry(format!("{}:{}:{}", ext.file_path, scope, receiver))
+                        .or_insert(shape);
+                }
+                if let Some(scope) = reference.enclosing_symbol.as_deref() {
+                    if let Some(cta) = ext.kotlin_call_type_args.iter().find(|cta| {
+                        cta.start_byte == reference.span.start_byte
+                            || ext.calls.iter().any(|call| {
+                                call.span.start_byte == cta.start_byte
+                                    && call.span.start_byte <= reference.span.start_byte
+                                    && reference.span.end_byte <= call.span.end_byte
+                            })
+                    }) {
+                        self.kotlin_binding_type_args
+                            .entry((
+                                ext.file_path.clone(),
+                                scope.to_string(),
+                                receiver.to_string(),
+                            ))
+                            .or_insert_with(|| cta.clone());
+                    }
+                }
+            }
+            if family == LangFamily::CStyle && reference.kind == ReferenceKind::Call {
+                let scope = reference
+                    .enclosing_symbol
+                    .as_deref()
+                    .unwrap_or(ext.file_path.as_str());
+                if let Some(cta) = ext.cpp_call_type_args.iter().find(|cta| {
+                    cta.start_byte == reference.span.start_byte
+                        || ext.calls.iter().any(|call| {
+                            call.span.start_byte == cta.start_byte
+                                && call.span.start_byte <= reference.span.start_byte
+                                && reference.span.end_byte <= call.span.end_byte
+                        })
+                }) {
+                    let key = (
+                        ext.file_path.clone(),
+                        scope.to_string(),
+                        receiver.to_string(),
+                    );
+                    match self.cpp_binding_type_args.get(&key) {
+                        None => {
+                            self.cpp_binding_type_args.insert(key, Some(cta.clone()));
+                        }
+                        Some(Some(existing)) if existing.type_args != cta.type_args => {
+                            self.cpp_binding_type_args.insert(key, None);
+                        }
+                        Some(_) => {}
+                    }
+                }
+            }
+            let is_type_scope = reference.enclosing_symbol.as_deref().is_some_and(|scope| {
+                if scope == ext.file_path {
+                    return false;
+                }
+                let is_type = |name: &str| declared_types.contains(name);
+                is_type(scope)
+                    || self
+                        .declaring_type_of(&ext.file_path, scope)
+                        .is_some_and(is_type)
+            });
+            // SC25: record what the author declared *before* asking whether
+            // it is indexed. A `*testing.T` parameter names a type this
+            // corpus will never contain, which is exactly what makes it
+            // recognisable as external — the dispatch map below drops it
+            // for the same reason it is useful here.
+            if (matches!(
+                reference.kind,
+                ReferenceKind::Type | ReferenceKind::TypeQualifier
+            ) || (reference.kind == ReferenceKind::Constructor
+                && (family != LangFamily::JsTs || reference.receiver_expr.is_none())))
+                && !reference.name.is_empty()
+            {
+                if receiver.starts_with(|c: char| c.is_ascii_uppercase()) {
+                    self.uppercase_local_names
+                        .insert((ext.file_path.clone(), receiver.to_string()));
+                }
+                // Qualifiers are namespaced apart from bare type names so a
+                // package called `Foo` and a type called `Foo` cannot
+                // overwrite one another.
+                let slot = if reference.kind == ReferenceKind::TypeQualifier {
+                    "@mod"
+                } else {
+                    "@type"
+                };
+                let is_explicit_jsts = family == LangFamily::JsTs
+                    && reference.kind == ReferenceKind::Type
+                    && !is_js_literal_slot;
+                let scope = reference.enclosing_symbol.as_deref();
+                if let Some(scope) = scope {
+                    let key = format!("{}:{}:{}{}", ext.file_path, scope, receiver, slot);
+                    if is_explicit_jsts {
+                        explicit_jsts_annotations.insert(key.clone());
+                    }
+                    let compatible = family == LangFamily::JsTs
+                        && slot == "@type"
+                        && self.declared_types.get(&key).is_some_and(|prev| {
+                            Self::jsts_compatible_declared_type(prev, &reference.name)
+                        });
+                    if !compatible {
+                        Self::bind_receiver(
+                            &mut self.declared_types,
+                            &mut self.poisoned_receiver_keys,
+                            key,
+                            &reference.name,
+                        );
+                    }
+                }
+                let write_file_fallback = !is_type_scope
+                    && (family != LangFamily::JsTs
+                        || scope.is_none()
+                        || scope == Some(ext.file_path.as_str()));
+                if write_file_fallback {
+                    let key = format!("{}:{}{}", ext.file_path, receiver, slot);
+                    if is_explicit_jsts {
+                        explicit_jsts_annotations.insert(key.clone());
+                    }
+                    let compatible = family == LangFamily::JsTs
+                        && slot == "@type"
+                        && self.declared_types.get(&key).is_some_and(|prev| {
+                            Self::jsts_compatible_declared_type(prev, &reference.name)
+                        });
+                    if !compatible {
+                        Self::bind_receiver(
+                            &mut self.declared_types,
+                            &mut self.poisoned_receiver_keys,
+                            key,
+                            &reference.name,
+                        );
+                    }
+                }
+            }
+            if is_js_builtin_slot || is_js_literal_slot {
+                continue;
+            }
+            let Some(candidates) = self.symbol_index.get(&reference.name) else {
+                continue;
+            };
+            let types: Vec<_> = candidates
+                .iter()
+                .filter(|(path, kind, candidate_family, identity)| {
+                    family.admits(*candidate_family)
+                            && matches!(kind, SymbolKind::Class | SymbolKind::Struct)
+                            // Swift: a `private`/`fileprivate` type of another
+                            // file is not a type this file can write, so it
+                            // does not make the name ambiguous here.
+                            && (family != LangFamily::Swift
+                                || self.candidate_is_visible_from(
+                                    family,
+                                    &ext.file_path,
+                                    path,
+                                    identity,
+                                ))
+                })
+                .map(|(path, kind, _, _)| (path, kind))
+                .collect();
+            // Python says which class a name is — this file's own `class`
+            // statement, else the import that bound it — so a name more
+            // than one file declares still types the receiver; the lookup
+            // at the call restricts to that class's file.
+            // `K.A()` with `K` a class this file declares reads `A` off the
+            // class: a class attribute, not the class `A` the name alone
+            // would name.
+            //
+            // `K` is that class only where the reading scope does not
+            // rebind it (`import m as K` inside the function is a module),
+            // and when `K` declares a nested `class A` the attribute is
+            // that class, which the unique-name rule below may still bind.
+            let local_class_qualifier = family == LangFamily::Python
+                && reference
+                    .receiver_expr
+                    .clone()
+                    .or_else(|| {
+                        reference.initializer_shape(&ext.calls).and_then(|shape| {
+                            shape
+                                .rsplit_once('.')
+                                .map(|(qualifier, _)| qualifier.to_string())
+                        })
+                    })
+                    .as_deref()
+                    .is_some_and(|qualifier| {
+                        let root = qualifier.split('.').next().unwrap_or(qualifier);
+                        let declares_class = |name: &str| {
+                            self.symbol_index.get(name).into_iter().flatten().any(
+                                |(path, kind, candidate_family, _)| {
+                                    *path == ext.file_path
+                                        && *kind == SymbolKind::Class
+                                        && *candidate_family == LangFamily::Python
+                                },
+                            )
+                        };
+                        declares_class(root)
+                            && !reference.enclosing_symbol.as_deref().is_some_and(|scope| {
+                                self.python_scope_lookup(&ext.file_path, scope, root, 0)
+                                    .is_some()
+                            })
+                    });
+            let nested_class_attribute = local_class_qualifier
+                && ext.symbols.iter().any(|nested| {
+                    nested.name == reference.name
+                            && nested.kind == SymbolKind::Class
+                            // The extractor files a class written in a class under
+                            // the file; its span says which class it sits in.
+                            && ext.symbols.iter().any(|owner| {
+                                owner.kind == SymbolKind::Class
+                                    && owner.name != nested.name
+                                    && owner.span.start_byte <= nested.span.start_byte
+                                    && nested.span.end_byte <= owner.span.end_byte
+                            })
+                });
+            let class_attribute = local_class_qualifier && !nested_class_attribute;
+            let python_names_one_class = family == LangFamily::Python
+                && !local_class_qualifier
+                && self
+                    .python_class_named(
+                        &ext.file_path,
+                        reference.enclosing_symbol.as_deref(),
+                        &reference.name,
+                    )
+                    .is_some();
+            if (types.len() == 1 && !class_attribute) || python_names_one_class {
+                if let Some(scope) = reference.enclosing_symbol.as_deref() {
+                    Self::bind_receiver(
+                        &mut self.scoped_receiver_types,
+                        &mut self.poisoned_receiver_keys,
+                        format!("{}:{}:{}", ext.file_path, scope, receiver),
+                        &reference.name,
+                    );
+                }
+                if !is_type_scope {
+                    Self::bind_receiver(
+                        &mut self.receiver_types,
+                        &mut self.poisoned_receiver_keys,
+                        format!("{}:{}", ext.file_path, receiver),
+                        &reference.name,
+                    );
+                }
+            }
+        }
+        for key in jsts_call_assigned_keys {
+            if !explicit_jsts_annotations.contains(&key) {
+                self.declared_types.remove(&key);
+                self.poisoned_receiver_keys.insert(key);
+            }
+        }
+        self.index_module_value_types(ext, family);
+        self.index_inert_values(ext, family);
+        self.index_js_objects(ext);
+        self.index_svelte_store_payloads(ext);
+        self.index_swift_environment_properties(ext);
+        // A `let x = self.field` (including through `if` / `&`) takes the
+        // field's type, so `x.run()` can dispatch. Field `Type` references
+        // are indexed just above; this pass is a second walk so a field
+        // declared later in the file still types an earlier `let`.
+        for reference in &ext.references {
+            if reference.kind != ReferenceKind::Name {
+                continue;
+            }
+            let Some(local) = reference
+                .assigned_to
+                .as_deref()
+                .filter(|name| !name.is_empty())
+            else {
+                continue;
+            };
+            if !reference
+                .receiver_expr
+                .as_deref()
+                .is_some_and(Self::receiver_is_self)
+            {
+                continue;
+            }
+            let Some(caller) = reference.enclosing_symbol.as_deref() else {
+                continue;
+            };
+            let Some(type_name) = self
+                .declaring_type_of(&ext.file_path, caller)
+                .map(str::to_string)
+            else {
+                continue;
+            };
+            let field = reference.name.as_str();
+            let file = ext.file_path.as_str();
+            let field_type = [
+                format!("{file}:{file}::{type_name}:{field}"),
+                format!("{file}:{type_name}:{field}"),
+            ]
+            .into_iter()
+            .find_map(|key| self.scoped_receiver_types.get(&key).cloned());
+            let Some(field_type) = field_type else {
+                continue;
+            };
+            Self::bind_receiver(
+                &mut self.scoped_receiver_types,
+                &mut self.poisoned_receiver_keys,
+                format!("{file}:{caller}:{local}"),
+                &field_type,
+            );
+        }
     }
 
     /// Resolve every file.

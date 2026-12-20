@@ -61,7 +61,34 @@ export const ROLLING_TAG = "update-channels";
 export const WITHDRAWN_ASSET = "withdrawn.json";
 
 export const CHANNELS = Object.freeze(["stable", "beta", "labs", "nightly"]);
+export const CANONICAL_CHANNELS = Object.freeze(["oss-stable", "oss-beta", "labs-stable", "labs-beta"]);
+export const CHANNEL_TO_CANONICAL = Object.freeze({
+  stable: "oss-stable",
+  beta: "oss-beta",
+  labs: "labs-stable",
+  nightly: "labs-beta",
+});
+export const CANONICAL_TO_CHANNEL = Object.freeze({
+  "oss-stable": "stable",
+  "oss-beta": "beta",
+  "labs-stable": "labs",
+  "labs-beta": "nightly",
+});
+export const ACCEPTED_CHANNELS = Object.freeze([...CHANNELS, ...CANONICAL_CHANNELS]);
 export const ACTIONS = Object.freeze(["publish", "halt", "resume", "set-rollout", "withdraw"]);
+
+/**
+ * Normalizes either a legacy (`stable`, `beta`, `labs`, `nightly`) or canonical
+ * (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`) channel name to the
+ * internal legacy key used for release eligibility.
+ *
+ * @param {string} raw
+ * @returns {string | null}
+ */
+export function normalizeChannelArg(raw) {
+  if (CHANNELS.includes(raw)) return raw;
+  return /** @type {Record<string, string>} */ (CANONICAL_TO_CHANNEL)[raw] ?? null;
+}
 
 /** The manifest's extension block carries this schema number. */
 export const WAYLODE_SCHEMA = 1;
@@ -136,7 +163,7 @@ export function parseHaltReason(value) {
  */
 export function buildManifest({ version, signatures, pubDate, notes, channel, metaText, metaSig, state = { halted: false, haltReason: "", percent: 100 } }) {
   if (parseReleaseVersion(version) === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
-  if (!CHANNELS.includes(channel)) throw new Error(`unknown channel ${JSON.stringify(channel)}`);
+  if (!ACCEPTED_CHANNELS.includes(channel)) throw new Error(`unknown channel ${JSON.stringify(channel)}`);
   if (Number.isNaN(Date.parse(pubDate)) || !/^\d{4}-\d{2}-\d{2}T/.test(pubDate)) {
     throw new Error(`pub_date must be an RFC 3339 timestamp, got ${JSON.stringify(pubDate)}`);
   }
@@ -189,7 +216,7 @@ export function validateManifest(doc) {
   const w = /** @type {Record<string, unknown> | undefined} */ (manifest.waylode);
   if (!w || typeof w !== "object") throw new Error("manifest has no waylode block");
   if (w.schema !== WAYLODE_SCHEMA) throw new Error(`waylode.schema ${JSON.stringify(w.schema)} is not ${WAYLODE_SCHEMA}`);
-  if (typeof w.channel !== "string" || !CHANNELS.includes(w.channel)) throw new Error("waylode.channel is not a channel");
+  if (typeof w.channel !== "string" || !ACCEPTED_CHANNELS.includes(w.channel)) throw new Error("waylode.channel is not a channel");
   if (typeof w.halted !== "boolean") throw new Error("waylode.halted is not a boolean");
   if (typeof w.halt_reason !== "string" || [...w.halt_reason].length > 200) throw new Error("waylode.halt_reason is not a string of at most 200 characters");
   const percent = /** @type {{ percent?: unknown } | undefined} */ (w.rollout)?.percent;
@@ -635,7 +662,7 @@ export function publishChannelManifests(options) {
     if (!tag || !isReleaseTag(tag)) throw new Error(`tag ${JSON.stringify(tag)} is not a release tag (vX.Y.Z, vX.Y.Z-beta.N, labs-X.Y.Z-labs.N or nightly-YYYYMMDD)`);
   }
   if (action === "halt" || action === "resume" || action === "set-rollout") {
-    if (!channel || !CHANNELS.includes(channel)) throw new Error(`--channel must be one of ${CHANNELS.join(", ")}`);
+    if (!channel || normalizeChannelArg(channel) === null) throw new Error(`--channel must be one of ${ACCEPTED_CHANNELS.join(", ")}`);
   }
   const haltReason = action === "halt" ? parseHaltReason(reason) : "";
   const percent = action === "set-rollout" ? parseRolloutPercent(rolloutPercent) : null;
@@ -665,7 +692,8 @@ export function publishChannelManifests(options) {
   const cache = new Map();
 
   if (action === "halt" || action === "resume" || action === "set-rollout") {
-    const chan = /** @type {string} */ (channel);
+    const chan = /** @type {string} */ (normalizeChannelArg(/** @type {string} */ (channel)));
+    const canonicalChan = /** @type {Record<string, string>} */ (CHANNEL_TO_CANONICAL)[chan];
     const { current } = channelFloor(gh, repo, existing, chan, sleep);
     if (current === null) throw new Error(`${chan}.json does not exist; there is nothing to ${action}`);
     const currentTag = /** @type {string} */ (tagForVersion(current.version));
@@ -685,7 +713,13 @@ export function publishChannelManifests(options) {
     const body = `${JSON.stringify(next, null, 2)}\n`;
     const same = body === `${JSON.stringify(current, null, 2)}\n`;
     result.plan.push({ channel: chan, write: !same, reason: same ? `${chan} already has this ${action}` : `${action} at ${current.version}`, version: current.version });
-    if (!same && !dryRun && rolling) writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
+    if (!same && !dryRun && rolling) {
+      writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
+      const canonicalNext = /** @type {Manifest} */ (structuredClone(next));
+      canonicalNext.waylode.channel = canonicalChan;
+      validateManifest(canonicalNext);
+      writeAsset({ gh, repo, rolling, name: `${canonicalChan}.json`, body: `${JSON.stringify(canonicalNext, null, 2)}\n`, sleep });
+    }
     return result;
   }
 
@@ -707,7 +741,12 @@ export function publishChannelManifests(options) {
   const { heads, skipped } = recomputeHeads(context, listReleases(gh, repo, sleep), set, cache);
   result.skipped = skipped;
   result.createdRollingRelease = created;
+  /** @type {Array<{ name: string, body: string }>} */
+  const canonicalWrites = [];
+  /** @type {string[]} */
+  const canonicalDeletes = [];
   for (const chan of CHANNELS) {
+    const canonicalChan = /** @type {Record<string, string>} */ (CHANNEL_TO_CANONICAL)[chan];
     const { current, floor } = channelFloor(gh, repo, existing, chan, sleep);
     const head = heads[chan];
     const stray = existing.find((asset) => asset.name === `${chan}.json.next`);
@@ -718,7 +757,12 @@ export function publishChannelManifests(options) {
         throw new Error(`${chan}: no eligible release, but ${chan}.json holds ${floor}; only withdraw may lower a channel`);
       }
       result.plan.push({ channel: chan, write: current !== null, reason: "no eligible release: removing the channel file" });
-      if (!dryRun) for (const asset of existing.filter((candidate) => candidate.name === `${chan}.json` || candidate.name === `${chan}.json.next`)) deleteAsset(gh, repo, asset, sleep);
+      if (!dryRun) {
+        for (const asset of existing.filter((candidate) => candidate.name === `${chan}.json` || candidate.name === `${chan}.json.next`)) {
+          deleteAsset(gh, repo, asset, sleep);
+        }
+        canonicalDeletes.push(canonicalChan);
+      }
       continue;
     }
     if (action !== "withdraw" && floor !== null && compareReleaseVersions(head.version, floor) < 0) {
@@ -734,14 +778,35 @@ export function publishChannelManifests(options) {
     }
     const manifest = manifestFor(head, chan, state);
     const body = `${JSON.stringify(manifest, null, 2)}\n`;
-    const upToDate = current !== null && body === `${JSON.stringify(current, null, 2)}\n`;
-    if (upToDate) {
+    const canonicalManifest = manifestFor(head, canonicalChan, state);
+    const canonicalBody = `${JSON.stringify(canonicalManifest, null, 2)}\n`;
+    const legacyUpToDate = current !== null && body === `${JSON.stringify(current, null, 2)}\n`;
+    const currentCanonicalRaw = readJsonAsset(gh, repo, existing, `${canonicalChan}.json`, sleep);
+    const canonicalUpToDate = currentCanonicalRaw !== null && canonicalBody === `${JSON.stringify(currentCanonicalRaw, null, 2)}\n`;
+    if (legacyUpToDate && canonicalUpToDate) {
       result.plan.push({ channel: chan, write: false, reason: `already at ${head.version}`, version: head.version });
       if (stray && !dryRun) deleteAsset(gh, repo, stray, sleep);
       continue;
     }
     result.plan.push({ channel: chan, write: true, reason: current === null ? "absent" : `${current.version} -> ${head.version}`, version: head.version });
-    if (!dryRun && rolling) writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
+    if (!dryRun && rolling) {
+      if (!legacyUpToDate) {
+        writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
+      }
+      if (!canonicalUpToDate) {
+        canonicalWrites.push({ name: `${canonicalChan}.json`, body: canonicalBody });
+      }
+    }
+  }
+  if (!dryRun && rolling) {
+    for (const canonicalChan of canonicalDeletes) {
+      for (const asset of existing.filter((candidate) => candidate.name === `${canonicalChan}.json` || candidate.name === `${canonicalChan}.json.next`)) {
+        deleteAsset(gh, repo, asset, sleep);
+      }
+    }
+    for (const { name, body } of canonicalWrites) {
+      writeAsset({ gh, repo, rolling, name, body, sleep });
+    }
   }
   return result;
 }

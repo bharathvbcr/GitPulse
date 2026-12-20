@@ -385,6 +385,15 @@ impl std::fmt::Debug for Store {
 impl Store {
     /// Opens (or creates) a store at `path` and ensures the schema is present.
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        if path.is_file() {
+            workbench::restore_exact_downgrade_snapshot_if_newer(path).map_err(|message| {
+                StoreError::Workbench {
+                    code: "backup_restore_failed",
+                    message,
+                }
+            })?;
+        }
         let conn = Connection::open(path)?;
         Self::prepare(conn)
     }
@@ -405,6 +414,12 @@ impl Store {
                 path: path.display().to_string(),
             });
         }
+        workbench::restore_exact_downgrade_snapshot_if_newer(path).map_err(|message| {
+            StoreError::Workbench {
+                code: "backup_restore_failed",
+                message,
+            }
+        })?;
         // Checked *and* opened without SQLITE_OPEN_CREATE: the exists() test
         // above is for the message, and the flags are what make the guarantee,
         // so a file deleted between the two cannot slip through as a creation.

@@ -287,7 +287,7 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
-    fn latest_extraction_for_path(&self, path: &str) -> anyhow::Result<Option<Extraction>> {
+    pub fn latest_extraction_for_path(&self, path: &str) -> anyhow::Result<Option<Extraction>> {
         if let Some(stacked) = self.stacked {
             stacked.latest_extraction_for_path(path)
         } else {
@@ -2306,55 +2306,121 @@ path, or `file::symbol` for both `from` and `to`"
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
         if has_concrete_starts {
-            if let Some(scoped_index) = self.store.scoped_attribution_index(generation)? {
-                let mut sym_names = Vec::new();
-                let mut target_files = Vec::new();
-                for (_, _, sym_files) in &wanted {
-                    for (sym, file) in sym_files {
-                        sym_names.push(sym.clone());
-                        target_files.push(file.clone());
-                    }
+            let mut sym_names = Vec::new();
+            let mut target_files = Vec::new();
+            for (_, _, sym_files) in &wanted {
+                for (sym, file) in sym_files {
+                    sym_names.push(sym.clone());
+                    target_files.push(file.clone());
                 }
-                let manifests = self.store.package_manifests_for_generation(generation)?;
-                let Some(export_map) = self
-                    .store
-                    .symbol_export_status_at_generation(generation, &sym_names)?
-                else {
-                    return Ok(NamesakeRead::GenerationGone);
-                };
-                let Some(importers) = self
-                    .store
-                    .importing_files_for_targets(generation, &target_files)?
-                else {
-                    return Ok(NamesakeRead::GenerationGone);
-                };
+            }
+            let manifests = self.store.package_manifests_for_generation(generation)?;
+            let Some(export_map) = self
+                .store
+                .symbol_export_status_at_generation(generation, &sym_names)?
+            else {
+                return Ok(NamesakeRead::GenerationGone);
+            };
+            let Some(importers) = self
+                .store
+                .importing_files_for_targets(generation, &target_files)?
+            else {
+                return Ok(NamesakeRead::GenerationGone);
+            };
 
-                let mut scopes_by_name: BTreeMap<
-                    String,
-                    BTreeSet<(devmap_store::AttributionScopeKind, String)>,
-                > = BTreeMap::new();
+            let mut scopes_by_name: BTreeMap<
+                String,
+                BTreeSet<(devmap_store::AttributionScopeKind, String)>,
+            > = BTreeMap::new();
+            let mut probe_key_set: BTreeSet<devmap_store::ScopedBucketKey> = BTreeSet::new();
+            let mut outer_keys_by_name: BTreeMap<String, Vec<devmap_store::ScopedBucketKey>> =
+                BTreeMap::new();
+
+            for (name, families, sym_files) in &wanted {
+                let mut allowed = BTreeSet::new();
+                for (sym, file) in sym_files {
+                    let is_exported = export_map.get(sym.as_str()).copied().unwrap_or(true);
+                    allowed.extend(gaps::allowed_scopes_for_symbol(
+                        file,
+                        is_exported,
+                        &manifests,
+                        &importers,
+                    ));
+                }
+                for (scope_kind, scope_id) in &allowed {
+                    probe_key_set.insert(devmap_store::ScopedBucketKey::new(
+                        *scope_kind,
+                        scope_id.as_str(),
+                        name.as_str(),
+                    ));
+                }
+                if !families.is_empty() {
+                    let mut outer_keys = Vec::new();
+                    for pkg in &manifests.packages {
+                        if allowed.contains(&(
+                            devmap_store::AttributionScopeKind::Package,
+                            pkg.package_id.clone(),
+                        )) {
+                            continue;
+                        }
+                        let key = devmap_store::ScopedBucketKey::new(
+                            devmap_store::AttributionScopeKind::Package,
+                            pkg.package_id.as_str(),
+                            name.as_str(),
+                        );
+                        probe_key_set.insert(key.clone());
+                        outer_keys.push(key);
+                    }
+                    for &family in LangFamily::ALL {
+                        if families.iter().any(|target| family.admits(*target)) {
+                            continue;
+                        }
+                        let lang_id = family.scope_id();
+                        if allowed.contains(&(
+                            devmap_store::AttributionScopeKind::Lang,
+                            lang_id.to_string(),
+                        )) {
+                            continue;
+                        }
+                        let key = devmap_store::ScopedBucketKey::new(
+                            devmap_store::AttributionScopeKind::Lang,
+                            lang_id,
+                            name.as_str(),
+                        );
+                        probe_key_set.insert(key.clone());
+                        outer_keys.push(key);
+                    }
+                    outer_keys_by_name.insert(name.clone(), outer_keys);
+                }
+                scopes_by_name.insert(name.clone(), allowed);
+            }
+
+            let probe_keys: Vec<devmap_store::ScopedBucketKey> =
+                probe_key_set.into_iter().collect();
+            if let Some(buckets) = self
+                .store
+                .scoped_attribution_buckets(generation, &probe_keys)?
+            {
                 let mut overflow_names: Vec<String> = Vec::new();
                 let mut bucket_sites_by_name: BTreeMap<
                     String,
                     Vec<devmap_store::ScopedAttributionSite>,
                 > = BTreeMap::new();
 
-                for (name, _, sym_files) in &wanted {
-                    let mut allowed = BTreeSet::new();
-                    for (sym, file) in sym_files {
-                        let is_exported = export_map.get(sym.as_str()).copied().unwrap_or(true);
-                        allowed.extend(gaps::allowed_scopes_for_symbol(
-                            file,
-                            is_exported,
-                            &manifests,
-                            &importers,
-                        ));
-                    }
+                for (name, _, _) in &wanted {
+                    let Some(allowed) = scopes_by_name.get(name) else {
+                        continue;
+                    };
                     let mut seen = BTreeSet::new();
                     let mut sites = Vec::new();
                     let mut has_overflow = false;
-                    for (scope_kind, scope_id) in &allowed {
-                        let Some(bucket) = scoped_index.get(*scope_kind, scope_id, name) else {
+                    for (scope_kind, scope_id) in allowed {
+                        let key = devmap_store::ScopedBucketKey::new(
+                            *scope_kind,
+                            scope_id.as_str(),
+                            name.as_str(),
+                        );
+                        let Some(bucket) = buckets.get(&key) else {
                             continue;
                         };
                         if bucket.is_truncated() {
@@ -2376,7 +2442,6 @@ path, or `file::symbol` for both `from` and `to`"
                     } else {
                         bucket_sites_by_name.insert(name.clone(), sites);
                     }
-                    scopes_by_name.insert(name.clone(), allowed);
                 }
 
                 let mut overflow_found = if overflow_names.is_empty() {
@@ -2472,32 +2537,40 @@ path, or `file::symbol` for both `from` and `to`"
                             });
                         }
                         if !families.is_empty() {
-                            for (key, bucket) in scoped_index.outer_buckets_for_callee(&name) {
-                                if allowed.is_some_and(|a| {
-                                    a.contains(&(key.scope_kind, key.scope_id.clone()))
-                                }) {
-                                    continue;
-                                }
-                                let mut non_admitted = 0usize;
-                                for site in &bucket.sites {
-                                    if let Some(stacked) = self.stacked {
-                                        let src = Path::new(&site.source_file);
-                                        if stacked.overlay().is_file_tombstoned(src)
-                                            || stacked.overlay().modified_files.contains_key(src)
+                            if let Some(outer_keys) = outer_keys_by_name.get(&name) {
+                                for key in outer_keys {
+                                    let Some(bucket) = buckets.get(key) else {
+                                        continue;
+                                    };
+                                    let mut non_admitted = 0usize;
+                                    for site in &bucket.sites {
+                                        if let Some(stacked) = self.stacked {
+                                            let src = Path::new(&site.source_file);
+                                            if stacked.overlay().is_file_tombstoned(src)
+                                                || stacked
+                                                    .overlay()
+                                                    .modified_files
+                                                    .contains_key(src)
+                                            {
+                                                continue;
+                                            }
+                                        }
+                                        let site_family = family_of_path(&site.source_file);
+                                        if !families
+                                            .iter()
+                                            .any(|target| site_family.admits(*target))
                                         {
-                                            continue;
+                                            non_admitted += 1;
                                         }
                                     }
-                                    let site_family = family_of_path(&site.source_file);
-                                    if !families.iter().any(|target| site_family.admits(*target)) {
-                                        non_admitted += 1;
-                                    }
-                                }
-                                if non_admitted > 0 {
-                                    namesakes.other_language_sites += non_admitted;
-                                    if key.scope_kind == devmap_store::AttributionScopeKind::Lang {
-                                        namesakes.other_language_sites +=
-                                            bucket.overflow_count as usize;
+                                    if non_admitted > 0 {
+                                        namesakes.other_language_sites += non_admitted;
+                                        if key.scope_kind
+                                            == devmap_store::AttributionScopeKind::Lang
+                                        {
+                                            namesakes.other_language_sites +=
+                                                bucket.overflow_count as usize;
+                                        }
                                     }
                                 }
                             }

@@ -1,9 +1,9 @@
 //! Shared rustls client configuration backed by the `ring` crypto provider and
 //! the OS native root certificate store.
 //!
-//! Used by outbound HTTPS clients (such as `github::forge`) so every TLS
-//! connection uses an explicit `ring` provider and WebPKI verification without
-//! relying on a process-global default provider or `native-tls` / OpenSSL.
+//! Used by outbound HTTPS clients (such as `github::forge` and `desktop::updater`)
+//! so every TLS connection uses an explicit `ring` provider and WebPKI verification
+//! without relying on a process-global default provider or `native-tls` / OpenSSL.
 
 use std::sync::Arc;
 
@@ -25,6 +25,13 @@ pub(crate) fn client_config() -> Result<Arc<rustls::ClientConfig>, String> {
         );
     }
     client_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
+}
+
+/// Builds a `reqwest::ClientBuilder` backed by the shared rustls (`ring` + OS roots)
+/// TLS configuration. Required because `reqwest` is compiled with `rustls-no-provider`.
+pub(crate) fn rustls_http_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    let tls = client_config()?;
+    Ok(reqwest::Client::builder().use_preconfigured_tls(rustls::ClientConfig::clone(&tls)))
 }
 
 /// Builds the config for a given root set, split from the OS lookup so the fail-closed

@@ -41,6 +41,15 @@ export const SPEC_CONTRACT_REL = path.join(
 export const CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
 export const ALLOWLIST_REL = path.join("contracts", "svelte-parity-allowlist.json");
 export const DENYLIST_REL = path.join("contracts", "public-boundary-denylist.json");
+export const DC_STORE_CARGO_REL = path.join("src-tauri", "vendored", "dc-store", "Cargo.toml");
+export const DC_STORE_WORKBENCH_REL = path.join(
+  "src-tauri",
+  "vendored",
+  "dc-store",
+  "src",
+  "workbench",
+  "mod.rs",
+);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -594,6 +603,146 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
 }
 
 /**
+ * Compares two `major.minor.patch` semver strings.
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function compareSemver(a, b) {
+  const pa = a.split(".").map((n) => Number.parseInt(n, 10));
+  const pb = b.split(".").map((n) => Number.parseInt(n, 10));
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/**
+ * Reads vendored `dc-store` Cargo.toml `version` and `WORKBENCH_SCHEMA`.
+ * @param {string} repoRoot
+ * @returns {{ present: false } | { present: true, version: string | null, workbenchSchema: number | null }}
+ */
+export function readDcStoreInfo(repoRoot) {
+  const cargoPath = path.join(repoRoot, DC_STORE_CARGO_REL);
+  const workbenchPath = path.join(repoRoot, DC_STORE_WORKBENCH_REL);
+  if (!existsSync(cargoPath) && !existsSync(workbenchPath)) {
+    return { present: false };
+  }
+  let version = null;
+  if (existsSync(cargoPath)) {
+    const cargoText = readFileSync(cargoPath, "utf8");
+    const pkgSection = cargoText.match(/\[package\][\s\S]*?(?=\n\[|$)/)?.[0] ?? cargoText;
+    const versionMatch = pkgSection.match(/^\s*version\s*=\s*"(\d+\.\d+\.\d+)"/m);
+    if (versionMatch) version = versionMatch[1];
+  }
+  let workbenchSchema = null;
+  if (existsSync(workbenchPath)) {
+    const wbText = withoutComments(readFileSync(workbenchPath, "utf8"));
+    const schemaMatch = wbText.match(/\bpub\s+const\s+WORKBENCH_SCHEMA\s*:\s*i64\s*=\s*(\d+)\s*;/);
+    if (schemaMatch) workbenchSchema = Number.parseInt(schemaMatch[1], 10);
+  }
+  return { present: true, version, workbenchSchema };
+}
+
+/**
+ * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances.
+ * Schema 17 shipped as `0.2.5`; schema 19+ must be at least `0.2.6`.
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function checkLocalDcStoreSchemaVersion(repoRoot) {
+  const reader = "Vendored dc-store schema vs Cargo.toml version";
+  const info = readDcStoreInfo(repoRoot);
+  if (!info.present) {
+    return { reader, verdict: "absent", detail: "vendored dc-store not present" };
+  }
+  if (!info.version || info.workbenchSchema === null) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `could not read dc-store version (${info.version ?? "missing"}) or WORKBENCH_SCHEMA (${info.workbenchSchema ?? "missing"})`,
+    };
+  }
+  if (info.workbenchSchema >= 19 && compareSemver(info.version, "0.2.6") < 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.6 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}`,
+  };
+}
+
+/**
+ * Verifies OSS and Labs agree on vendored `dc-store` `WORKBENCH_SCHEMA` and crate version,
+ * preventing unversioned schema drift across editions.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling dc-store WORKBENCH_SCHEMA & version";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  const ours = readDcStoreInfo(repoRoot);
+  const theirs = readDcStoreInfo(siblingRoot);
+  if (!ours.present || !theirs.present) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "vendored dc-store missing in one checkout",
+    };
+  }
+  if (!ours.version || ours.workbenchSchema === null || !theirs.version || theirs.workbenchSchema === null) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "could not parse dc-store version or WORKBENCH_SCHEMA in one checkout",
+    };
+  }
+  if (ours.workbenchSchema !== theirs.workbenchSchema) {
+    if (ours.version === theirs.version) {
+      return {
+        reader,
+        verdict: "stale",
+        detail: `unversioned dc-store schema drift: WORKBENCH_SCHEMA ${ours.workbenchSchema} vs ${theirs.workbenchSchema} while both declare version ${ours.version}`,
+      };
+    }
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA mismatch: ${ours.workbenchSchema} (v${ours.version}) vs ${theirs.workbenchSchema} (v${theirs.version})`,
+    };
+  }
+  if (ours.version !== theirs.version) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `dc-store Cargo.toml version mismatch for WORKBENCH_SCHEMA=${ours.workbenchSchema}: ${ours.version} vs ${theirs.version}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `WORKBENCH_SCHEMA=${ours.workbenchSchema}, dc-store v${ours.version} matches sibling`,
+  };
+}
+
+/**
  * Resolves the sibling checkout (`GitPulse-labs` <-> `GitPulse`), or `null` if absent.
  * @param {string} repoRoot
  * @param {string | undefined} explicitSibling
@@ -658,9 +807,11 @@ export function collect(opts = {}) {
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
       checkRelayCapabilityParity(repoRoot, "primary"),
+      checkLocalDcStoreSchemaVersion(repoRoot),
     ];
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -669,7 +820,9 @@ export function collect(opts = {}) {
     checkLocalContractChecksum(repoRoot),
     checkRelayCapabilityParity(repoRoot, "labs"),
     checkFeatureSurfaceParity(repoRoot),
+    checkLocalDcStoreSchemaVersion(repoRoot),
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };

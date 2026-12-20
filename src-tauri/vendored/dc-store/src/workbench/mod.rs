@@ -24,8 +24,8 @@ mod signals;
 mod vacuum;
 
 pub use backups::{
-    BackupRetention, DEFAULT_KEPT_BACKUPS, KEEP_BACKUPS_ENV, MAX_MOVED_ASIDE, PruneReport,
-    moved_aside_copies,
+    BackupRetention, DEFAULT_KEPT_BACKUPS, DowngradeRestoreReport, KEEP_BACKUPS_ENV,
+    MAX_MOVED_ASIDE, PruneReport, moved_aside_copies,
 };
 pub use briefs::{AGENT_GUIDANCE, AGENT_GUIDANCE_HEADING};
 pub use legacy::Retired;
@@ -796,14 +796,74 @@ fn write_fresh_copy(
     reader
         .execute("VACUUM INTO ?1", [target])
         .map_err(|error| discard(error.to_string()))?;
+    backups::set_private_file_permissions(&partial)
+        .map_err(|error| discard(format!("could not set 0600 permissions on backup: {error}")))?;
     existing_backup_verdict(&partial, expected_version, must_hold_table)
         .map_err(|reason| discard(format!("the copy it wrote does not read back: {reason}")))?;
     std::fs::rename(&partial, backup).map_err(|error| discard(error.to_string()))?;
+    let _ = backups::set_private_file_permissions(backup);
     Ok(Backup {
         path: backup.to_path_buf(),
         created: true,
         displaced: None,
     })
+}
+
+/// Inspects `profile` read-only and, when its workbench `work_meta` schema
+/// version exceeds [`WORKBENCH_SCHEMA`], archives the newer database file with
+/// a timestamped suffix and restores the highest compatible verified
+/// `<profile>.pre-schema-<v>.bak` snapshot (`1 <= v <= WORKBENCH_SCHEMA`)
+/// automatically.
+///
+/// Returns `Ok(None)` without modifying `profile` when the file does not exist,
+/// is not a workbench database, is already at or below [`WORKBENCH_SCHEMA`], or
+/// has no compatible verified snapshot beside it.
+pub fn restore_downgrade_snapshot_if_newer(
+    profile: &std::path::Path,
+) -> std::result::Result<Option<DowngradeRestoreReport>, String> {
+    restore_downgrade_snapshot_in_range(profile, 1, WORKBENCH_SCHEMA)
+}
+
+/// Same as [`restore_downgrade_snapshot_if_newer`], restricted to a verified
+/// snapshot matching [`WORKBENCH_SCHEMA`] exactly so [`Store::open`] can open
+/// the restored database immediately for both reads and writes without
+/// requiring a follow-up upgrade step.
+pub(crate) fn restore_exact_downgrade_snapshot_if_newer(
+    profile: &std::path::Path,
+) -> std::result::Result<Option<DowngradeRestoreReport>, String> {
+    restore_downgrade_snapshot_in_range(profile, WORKBENCH_SCHEMA, WORKBENCH_SCHEMA)
+}
+
+fn restore_downgrade_snapshot_in_range(
+    profile: &std::path::Path,
+    min_compatible_version: i64,
+    max_compatible_version: i64,
+) -> std::result::Result<Option<DowngradeRestoreReport>, String> {
+    if !profile.is_file() {
+        return Ok(None);
+    }
+    let found_version = {
+        let Ok(conn) = Connection::open_with_flags(
+            profile,
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        ) else {
+            return Ok(None);
+        };
+        let _ = conn.busy_timeout(crate::BUSY_TIMEOUT);
+        match work_meta_version(&conn) {
+            Ok(Some(v)) => v,
+            _ => return Ok(None),
+        }
+    };
+    if found_version <= max_compatible_version {
+        return Ok(None);
+    }
+    backups::restore_downgrade_snapshot(
+        profile,
+        found_version,
+        min_compatible_version,
+        max_compatible_version,
+    )
 }
 
 fn local_repository_request() -> String {

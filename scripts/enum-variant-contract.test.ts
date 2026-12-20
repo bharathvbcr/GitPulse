@@ -384,6 +384,10 @@ const NO_TS_MIRROR = new Map<string, string>([
     "PackEntryKind",
     "manifest entry kind inside the offline `waylode workspace pack` / `unpack` archive format (workspace_pack.rs); both writer and reader are Rust CLI code, and no Tauri IPC command or event carries it to the frontend",
   ],
+  [
+    "PrPlanActionKind",
+    "the PR orchestration plan (src-tauri/src/github/orchestrate.rs) is served to local Rust/CLI/MCP callers only; no frontend module reads a plan action",
+  ],
 ]);
 
 /** serde's rename_all, for the rules this repo uses. */
