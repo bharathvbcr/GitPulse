@@ -1,27 +1,41 @@
-//! Experimental static semantic-conflict interference analysis (`DEVMAP_EXP_SEMANTIC_CONFLICT`).
+//! Static semantic-conflict interference analysis (`DEVMAP_EXP_SEMANTIC_CONFLICT`).
 //!
 //! Deterministic, zero-network static interference pass for [`crate::merge_queue`] combining:
 //! - Bounded multi-hop (up to 2-hop) cross-branch caller-callee mutation and new call-site
 //!   interference (`arXiv:2310.04269`).
-//! - Signature and contract drift detection across branches (parameter lists, return types,
-//!   exported struct/interface members).
+//! - Tree-sitter AST signature and contract drift detection across branches (parameter lists,
+//!   return types, exported methods/functions) backed by `devmap-extract` across all 35 linked
+//!   tree-sitter grammars.
 //! - Shared-state override assignment (OA) analysis with an opt-in ablation between unaliased
 //!   field/state matching (`arXiv:2310.04269`) and scoped receiver/owner alias filtering
 //!   (`arXiv:2507.20081`).
 //!
-//! Gated behind `DEVMAP_EXP_SEMANTIC_CONFLICT` (off by default). When unset or falsy, no extra
-//! git I/O or source scanning is performed and `merge_queue.rs` preserves byte-identical output.
+//! Enabled by default in [`SemanticConflictMode::Hybrid`]. Set `DEVMAP_EXP_SEMANTIC_CONFLICT=off`
+//! to explicitly disable the pass (recorded in `MergeQueuePlanReport`). When built without the
+//! `parse` feature, or when any file/byte cap is exceeded, analysis fails closed with
+//! `verified = false`, `status = "degraded"`, `has_conflicts = None`, and an explicit
+//! `degraded_reason`.
 
 use crate::context_pack::parse_exp_flag;
 use crate::merge_queue::PrecollectedMergeTarget;
+#[cfg(feature = "parse")]
 use crate::stacked::run_git_checked;
 use devmap_store::CsrGraphReader;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+#[cfg(feature = "parse")]
+use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::time::Instant;
 
-/// Environment variable gating the experimental static semantic-conflict analyzer.
+#[cfg(feature = "parse")]
+use devmap_extract::{AccessMode, Extraction, LineIndex, SymbolKind};
+#[cfg(feature = "parse")]
+use std::sync::OnceLock;
+#[cfg(feature = "parse")]
+use std::time::Duration;
+
+/// Environment variable controlling the static semantic-conflict analyzer.
 pub const EXP_SEMANTIC_CONFLICT_ENV: &str = "DEVMAP_EXP_SEMANTIC_CONFLICT";
 
 /// Maximum modified/added source files scanned per target to bound wall-clock latency.
@@ -37,8 +51,7 @@ pub const MAX_TWO_HOP_EXPANSIONS_PER_PAIR: usize = 2_048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticConflictMode {
-    /// Disabled (production default). Zero extra I/O or analysis.
-    #[default]
+    /// Explicitly disabled (`DEVMAP_EXP_SEMANTIC_CONFLICT=off`). Zero extra I/O or analysis.
     Off,
     /// Ablation arm (`arXiv:2310.04269`): 2-hop call-graph interference, new call-site checks,
     /// signature/contract drift, and unaliased shared-state override matching.
@@ -46,9 +59,9 @@ pub enum SemanticConflictMode {
     /// Ablation arm (`arXiv:2507.20081`): scoped alias-filtered shared-state override analysis
     /// and direct signature/contract drift without transitive call-graph expansion.
     AliasFiltered,
-    /// Default enabled mode (`DEVMAP_EXP_SEMANTIC_CONFLICT=1`): combines bounded 2-hop
-    /// call-graph interference, signature/contract drift, and scoped alias-filtered shared-state
-    /// override analysis.
+    /// Production default: combines bounded 2-hop call-graph interference, AST signature/contract
+    /// drift, and scoped alias-filtered shared-state override analysis.
+    #[default]
     Hybrid,
 }
 
@@ -68,10 +81,13 @@ impl SemanticConflictMode {
 }
 
 /// Parse an explicit `DEVMAP_EXP_SEMANTIC_CONFLICT` value into a [`SemanticConflictMode`].
+///
+/// Empty string resolves to the default [`SemanticConflictMode::Hybrid`].
+/// `"0"`, `"false"`, `"no"`, and `"off"` explicitly opt out ([`SemanticConflictMode::Off`]).
 pub fn parse_semantic_conflict_mode(raw: &str) -> SemanticConflictMode {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return SemanticConflictMode::Off;
+        return SemanticConflictMode::Hybrid;
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => SemanticConflictMode::Off,
@@ -87,12 +103,12 @@ pub fn parse_semantic_conflict_mode(raw: &str) -> SemanticConflictMode {
     }
 }
 
-/// Read [`EXP_SEMANTIC_CONFLICT_ENV`] from the process environment (off by default).
+/// Read [`EXP_SEMANTIC_CONFLICT_ENV`] from the process environment (default: [`SemanticConflictMode::Hybrid`]).
 pub fn semantic_conflict_mode() -> SemanticConflictMode {
     std::env::var(EXP_SEMANTIC_CONFLICT_ENV)
         .ok()
         .map(|raw| parse_semantic_conflict_mode(&raw))
-        .unwrap_or(SemanticConflictMode::Off)
+        .unwrap_or(SemanticConflictMode::Hybrid)
 }
 
 /// Category of static semantic interference detected between two branches.
@@ -128,7 +144,9 @@ pub struct SemanticInterferenceFinding {
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct SignatureDriftRecord {
     pub file_path: String,
+    pub module_scope: String,
     pub symbol_name: String,
+    pub qualified_name: String,
     pub base_signature: String,
     pub target_signature: String,
 }
@@ -139,6 +157,8 @@ pub struct ExtractedCallSite {
     pub file_path: String,
     pub caller_symbol: String,
     pub callee_name: String,
+    /// Module- or receiver-qualified callee target when resolved from AST receiver/imports.
+    pub qualified_callee: Option<String>,
     pub is_added_line: bool,
 }
 
@@ -155,7 +175,7 @@ pub struct StateWriteRecord {
     pub owner_resolved: bool,
 }
 
-/// Lightweight per-target static summary extracted when `DEVMAP_EXP_SEMANTIC_CONFLICT` is active.
+/// Per-target static AST summary extracted for semantic interference checks.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TargetSemanticSummary {
     pub target: String,
@@ -164,6 +184,21 @@ pub struct TargetSemanticSummary {
     pub call_sites: Vec<ExtractedCallSite>,
     pub state_writes: Vec<StateWriteRecord>,
     pub timed_out: bool,
+    /// `true` when the target touched more than [`MAX_SEMANTIC_FILES_PER_TARGET`] supported files.
+    pub files_capped: bool,
+    /// `true` when any touched file exceeded [`MAX_SEMANTIC_FILE_BYTES`].
+    pub bytes_capped: bool,
+    /// Relative paths skipped because of file-count or file-byte caps.
+    pub skipped_files: Vec<String>,
+    /// `true` when `devmap-query` was built without the `parse` feature so AST extraction could not run.
+    pub parse_unavailable: bool,
+}
+
+impl TargetSemanticSummary {
+    /// Whether any scan cap (`MAX_SEMANTIC_FILES_PER_TARGET` or `MAX_SEMANTIC_FILE_BYTES`) triggered.
+    pub fn is_capped(&self) -> bool {
+        self.files_capped || self.bytes_capped || !self.skipped_files.is_empty()
+    }
 }
 
 /// Result of pairwise static interference analysis between two merge-queue targets.
@@ -173,28 +208,30 @@ pub struct PairInterferenceResult {
     pub timed_out: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SourceLang {
-    Rust,
-    Go,
-    TypeScript,
-    Generic,
+#[cfg(feature = "parse")]
+fn supported_grammar_set() -> &'static HashSet<&'static str> {
+    static SUPPORTED: OnceLock<HashSet<&'static str>> = OnceLock::new();
+    SUPPORTED.get_or_init(|| {
+        devmap_extract::treesitter::linked_grammar_keys()
+            .into_iter()
+            .collect()
+    })
 }
 
-impl SourceLang {
-    fn from_path(path: &str) -> Option<Self> {
-        let ext = Path::new(path).extension()?.to_str()?.to_ascii_lowercase();
-        match ext.as_str() {
-            "rs" => Some(Self::Rust),
-            "go" => Some(Self::Go),
-            "ts" | "tsx" | "js" | "jsx" | "mts" | "cts" => Some(Self::TypeScript),
-            "py" | "java" | "c" | "cc" | "cpp" | "h" | "hpp" | "cs" => Some(Self::Generic),
-            _ => None,
-        }
+/// Returns the `devmap-extract` grammar key for `rel_path` when it maps to one of the
+/// linked tree-sitter grammars in `devmap-extract/src/treesitter/entry.rs`.
+#[cfg(feature = "parse")]
+pub(crate) fn detect_supported_language(rel_path: &str) -> Option<&'static str> {
+    let lang = devmap_extract::detect_language(Path::new(rel_path));
+    if supported_grammar_set().contains(lang) {
+        Some(lang)
+    } else {
+        None
     }
 }
 
 /// Collect a deterministic static interference summary for one merge-queue target.
+#[cfg(feature = "parse")]
 pub fn collect_target_semantic_summary(
     repo_root: &Path,
     target: &PrecollectedMergeTarget,
@@ -224,12 +261,14 @@ pub fn collect_target_semantic_summary(
             summary.timed_out = true;
             break;
         }
-        if scanned >= MAX_SEMANTIC_FILES_PER_TARGET {
-            break;
-        }
-        let Some(lang) = SourceLang::from_path(rel_path) else {
+        let Some(lang) = detect_supported_language(rel_path) else {
             continue;
         };
+        if scanned >= MAX_SEMANTIC_FILES_PER_TARGET {
+            summary.files_capped = true;
+            summary.skipped_files.push(rel_path.to_string());
+            continue;
+        }
         scanned += 1;
 
         let target_src = read_target_file(git_dir, is_worktree, &target.target, rel_path);
@@ -239,15 +278,16 @@ pub fn collect_target_semantic_summary(
             merge_base.and_then(|mb| read_git_blob(git_dir, mb, rel_path))
         };
 
-        if let Some(ref src) = target_src {
-            if src.len() > MAX_SEMANTIC_FILE_BYTES {
-                continue;
-            }
-        }
-        if let Some(ref src) = base_src {
-            if src.len() > MAX_SEMANTIC_FILE_BYTES {
-                continue;
-            }
+        let target_too_big = target_src
+            .as_ref()
+            .is_some_and(|src| src.len() > MAX_SEMANTIC_FILE_BYTES);
+        let base_too_big = base_src
+            .as_ref()
+            .is_some_and(|src| src.len() > MAX_SEMANTIC_FILE_BYTES);
+        if target_too_big || base_too_big {
+            summary.bytes_capped = true;
+            summary.skipped_files.push(rel_path.to_string());
+            continue;
         }
 
         analyze_file_delta(
@@ -255,8 +295,12 @@ pub fn collect_target_semantic_summary(
             lang,
             base_src.as_deref(),
             target_src.as_deref(),
+            deadline,
             &mut summary,
         );
+        if summary.timed_out {
+            break;
+        }
     }
 
     summary.signature_drifts.sort();
@@ -265,30 +309,81 @@ pub fn collect_target_semantic_summary(
     summary.call_sites.dedup();
     summary.state_writes.sort();
     summary.state_writes.dedup();
+    summary.skipped_files.sort();
+    summary.skipped_files.dedup();
     summary
 }
 
-/// Analyze a single file's `(base, target)` pair and append findings to `summary`.
+/// Fail-closed stub when `devmap-query` is compiled without the `parse` feature.
+#[cfg(not(feature = "parse"))]
+pub fn collect_target_semantic_summary(
+    _repo_root: &Path,
+    target: &PrecollectedMergeTarget,
+    _deadline: Instant,
+) -> TargetSemanticSummary {
+    TargetSemanticSummary {
+        target: target.target.clone(),
+        parse_unavailable: true,
+        ..Default::default()
+    }
+}
+
+/// Analyze a single file's `(base, target)` pair using `devmap-extract` tree-sitter AST extraction.
+#[cfg(feature = "parse")]
 fn analyze_file_delta(
     rel_path: &str,
-    lang: SourceLang,
+    lang: &str,
     base_src: Option<&str>,
     target_src: Option<&str>,
+    deadline: Instant,
     summary: &mut TargetSemanticSummary,
 ) {
     let base_text = base_src.unwrap_or("");
     let target_text = target_src.unwrap_or("");
+    let module_scope = module_scope_from_path(rel_path);
 
-    let base_sigs = extract_signatures(base_text, lang);
-    let target_sigs = extract_signatures(target_text, lang);
+    let base_ext = if base_text.is_empty() {
+        None
+    } else {
+        match extract_ast_with_deadline(rel_path, lang, base_text, deadline) {
+            Some(ext) => Some(ext),
+            None => {
+                summary.timed_out = true;
+                return;
+            }
+        }
+    };
+    let target_ext = if target_text.is_empty() {
+        None
+    } else {
+        match extract_ast_with_deadline(rel_path, lang, target_text, deadline) {
+            Some(ext) => Some(ext),
+            None => {
+                summary.timed_out = true;
+                return;
+            }
+        }
+    };
+
+    let base_sigs = base_ext
+        .as_ref()
+        .map(|ext| extract_signatures_ast(ext, base_text))
+        .unwrap_or_default();
+    let target_sigs = target_ext
+        .as_ref()
+        .map(|ext| extract_signatures_ast(ext, target_text))
+        .unwrap_or_default();
 
     // 1. Signature / contract drift: changed or removed signatures.
     for (name, base_sig) in &base_sigs {
+        let qualified_name = qualify_module_symbol(&module_scope, name);
         match target_sigs.get(name) {
             Some(target_sig) if target_sig != base_sig => {
                 summary.signature_drifts.push(SignatureDriftRecord {
                     file_path: rel_path.to_string(),
+                    module_scope: module_scope.clone(),
                     symbol_name: name.clone(),
+                    qualified_name,
                     base_signature: base_sig.clone(),
                     target_signature: target_sig.clone(),
                 });
@@ -297,7 +392,9 @@ fn analyze_file_delta(
             None => {
                 summary.signature_drifts.push(SignatureDriftRecord {
                     file_path: rel_path.to_string(),
+                    module_scope: module_scope.clone(),
                     symbol_name: name.clone(),
+                    qualified_name,
                     base_signature: base_sig.clone(),
                     target_signature: "<removed>".to_string(),
                 });
@@ -307,80 +404,54 @@ fn analyze_file_delta(
         }
     }
 
-    // 2. Compute added/changed lines in target relative to base.
+    let Some(ref target_ext) = target_ext else {
+        return;
+    };
+
+    // 2. Compute added/changed 1-based line numbers in target relative to base.
     let changed_line_indices = diff_added_line_indices(base_text, target_text);
     if changed_line_indices.is_empty() {
         return;
     }
+    let changed_lines_1based: HashSet<u32> = changed_line_indices
+        .iter()
+        .map(|&idx| (idx as u32).saturating_add(1))
+        .collect();
 
-    let module_scope = module_scope_from_path(rel_path);
-    let target_lines: Vec<&str> = target_text.lines().collect();
-    let scopes = compute_line_scopes(&target_lines, lang, &module_scope);
-    let globals = extract_module_globals(&target_lines, lang);
+    let line_index = LineIndex::new(target_text);
+    let scopes = compute_scopes_ast(target_ext, target_text, &line_index);
 
     let mut touched_funcs: BTreeSet<String> = BTreeSet::new();
-    for &idx in &changed_line_indices {
-        if let Some(scope) = scopes.get(idx) {
-            if !scope.func_name.is_empty() {
-                touched_funcs.insert(scope.func_name.clone());
-                summary.modified_symbols.insert(scope.func_name.clone());
-            }
+    for &line in &changed_lines_1based {
+        if let Some(func_name) = scopes.enclosing_callable_name(line) {
+            touched_funcs.insert(func_name.to_string());
+            summary.modified_symbols.insert(func_name.to_string());
         }
     }
 
-    // Extract calls and state writes from changed lines (and calls inside touched functions).
-    for (idx, &raw_line) in target_lines.iter().enumerate() {
-        let is_changed = changed_line_indices.contains(&idx);
-        let Some(scope) = scopes.get(idx) else {
-            continue;
-        };
-        let in_touched_func =
-            !scope.func_name.is_empty() && touched_funcs.contains(&scope.func_name);
-        if !is_changed && !in_touched_func {
-            continue;
-        }
+    // 3. Extract AST call sites from changed lines and touched functions.
+    extract_call_sites_ast(
+        target_ext,
+        rel_path,
+        &module_scope,
+        &line_index,
+        &changed_lines_1based,
+        &touched_funcs,
+        &scopes,
+        &mut summary.call_sites,
+    );
 
-        let code = strip_line_comment(raw_line, lang).trim();
-        if code.is_empty() {
-            continue;
-        }
-
-        // Skip pure declaration lines when extracting calls.
-        let is_decl_header = is_signature_header(code, lang);
-        if !is_decl_header {
-            for callee in extract_call_names(code) {
-                if callee == scope.func_name {
-                    continue;
-                }
-                summary.call_sites.push(ExtractedCallSite {
-                    file_path: rel_path.to_string(),
-                    caller_symbol: if scope.func_name.is_empty() {
-                        module_scope.clone()
-                    } else {
-                        scope.func_name.clone()
-                    },
-                    callee_name: callee,
-                    is_added_line: is_changed,
-                });
-            }
-        }
-
-        if is_changed && !is_decl_header {
-            for write in extract_state_writes(code, lang, scope, &module_scope, &globals) {
-                summary.state_writes.push(StateWriteRecord {
-                    file_path: rel_path.to_string(),
-                    enclosing_symbol: if scope.func_name.is_empty() {
-                        module_scope.clone()
-                    } else {
-                        scope.func_name.clone()
-                    },
-                    raw_target: write.raw_target,
-                    scoped_alias: write.scoped_alias,
-                    owner_resolved: write.owner_resolved,
-                });
-            }
-        }
-    }
+    // 4. Extract AST shared-state writes from changed lines.
+    extract_state_writes_ast(
+        target_ext,
+        target_text,
+        rel_path,
+        &module_scope,
+        &line_index,
+        &changed_lines_1based,
+        &scopes,
+        &mut summary.state_writes,
+    );
 }
 
 /// Pairwise static interference check between two merge-queue targets.
@@ -470,24 +541,10 @@ fn detect_signature_drift(
         return;
     }
 
-    // Index consumer's call sites (both source-extracted and delta call edges).
-    let mut consumer_calls: HashMap<String, Vec<String>> = HashMap::new();
-    for call in &consumer_sum.call_sites {
-        consumer_calls
-            .entry(call.callee_name.clone())
-            .or_default()
-            .push(format!("{}::{}", call.file_path, call.caller_symbol));
-    }
-    for edge in &consumer.delta.delta_call_edges {
-        let leaf = leaf_name(&edge.callee_target).to_string();
-        consumer_calls
-            .entry(leaf)
-            .or_default()
-            .push(format!("{}::{}", edge.caller_file, edge.caller_symbol));
-    }
-
-    // Also collect leaf names of base CSR symbols called by consumer's dirty nodes.
-    let mut csr_called_leaves: HashMap<String, Vec<String>> = HashMap::new();
+    // 1. Collect exact CSR-resolved call edges from consumer's dirty nodes to drifter's dirty nodes.
+    //    Keyed by (drifter file_path, drifter qualified_name) so unrelated modules with the same
+    //    leaf name can never collide.
+    let mut csr_called_targets: Vec<(String, String, String)> = Vec::new();
     if !consumer.dirty.is_empty() && !drifter.dirty.is_empty() {
         for u in consumer.dirty.to_vec() {
             let caller_label = consumer
@@ -498,10 +555,11 @@ fn detect_signature_drift(
             for &dst in csr.outgoing_edges(u) {
                 if dst != u && drifter.dirty.contains(dst) {
                     if let Some(sym) = drifter.node_symbols.get(&dst) {
-                        csr_called_leaves
-                            .entry(leaf_name(&sym.qualified_name).to_string())
-                            .or_default()
-                            .push(caller_label.clone());
+                        csr_called_targets.push((
+                            sym.file_path.clone(),
+                            sym.qualified_name.clone(),
+                            caller_label.clone(),
+                        ));
                     }
                 }
             }
@@ -509,25 +567,238 @@ fn detect_signature_drift(
     }
 
     for drift in &drifter_sum.signature_drifts {
-        let leaf = leaf_name(&drift.symbol_name);
-        if let Some(callers) = consumer_calls
-            .get(leaf)
-            .or_else(|| csr_called_leaves.get(leaf))
-        {
-            if let Some(caller) = callers.first() {
-                out.insert(SemanticInterferenceFinding {
-                    kind: SemanticInterferenceKind::SignatureContractDrift,
-                    symbol_a: format!("{}::{}", drift.file_path, drift.symbol_name),
-                    symbol_b: caller.clone(),
-                    shared_target: drift.symbol_name.clone(),
-                    detail: format!(
-                        "signature changed `{}` -> `{}` while opposite branch calls `{}`",
-                        drift.base_signature, drift.target_signature, drift.symbol_name
-                    ),
-                });
+        let mut matched_caller: Option<String> = None;
+
+        // Tier A: CSR-verified edge targeting the exact drifted file and symbol.
+        for (dst_file, dst_qname, caller_label) in &csr_called_targets {
+            if dst_file == &drift.file_path && symbol_matches_drift(dst_qname, drift) {
+                matched_caller = Some(caller_label.clone());
+                break;
+            }
+        }
+
+        // Tier B: Delta call edges with qualified/module matching.
+        if matched_caller.is_none() {
+            for edge in &consumer.delta.delta_call_edges {
+                if call_target_matches_drift(
+                    &edge.caller_file,
+                    leaf_name(&edge.callee_target),
+                    qualified_part(&edge.callee_target),
+                    drift,
+                ) {
+                    matched_caller = Some(format!("{}::{}", edge.caller_file, edge.caller_symbol));
+                    break;
+                }
+            }
+        }
+
+        // Tier C: AST-extracted call sites with qualified/module/import matching.
+        if matched_caller.is_none() {
+            for call in &consumer_sum.call_sites {
+                if call_target_matches_drift(
+                    &call.file_path,
+                    &call.callee_name,
+                    call.qualified_callee.as_deref(),
+                    drift,
+                ) {
+                    matched_caller = Some(format!("{}::{}", call.file_path, call.caller_symbol));
+                    break;
+                }
+            }
+        }
+
+        if let Some(caller) = matched_caller {
+            out.insert(SemanticInterferenceFinding {
+                kind: SemanticInterferenceKind::SignatureContractDrift,
+                symbol_a: format!("{}::{}", drift.file_path, drift.symbol_name),
+                symbol_b: caller,
+                shared_target: drift.symbol_name.clone(),
+                detail: format!(
+                    "signature changed `{}` -> `{}` while opposite branch calls `{}`",
+                    drift.base_signature, drift.target_signature, drift.qualified_name
+                ),
+            });
+        }
+    }
+}
+
+/// Check whether a CSR symbol `qualified_name` in the same file matches `drift`.
+fn symbol_matches_drift(csr_qname: &str, drift: &SignatureDriftRecord) -> bool {
+    let norm_csr = normalize_symbol_path(csr_qname);
+    let norm_sym = normalize_symbol_path(&drift.symbol_name);
+    let norm_q = normalize_symbol_path(&drift.qualified_name);
+    if norm_csr == norm_sym || norm_csr == norm_q {
+        return true;
+    }
+    if norm_csr.ends_with(&format!("::{norm_sym}")) {
+        return true;
+    }
+    // If drift has an owner (`Type::method`), require the CSR symbol to carry the same owner.
+    if let Some((owner, leaf)) = norm_sym.rsplit_once("::") {
+        return leaf_name(&norm_csr) == leaf
+            && norm_csr
+                .split("::")
+                .any(|seg| seg.eq_ignore_ascii_case(owner));
+    }
+    leaf_name(&norm_csr) == leaf_name(&norm_sym)
+}
+
+/// Determine whether a call site from `caller_file` with leaf `callee_leaf` and optional
+/// `qualified_callee` matches `drift` without bare-leaf cross-module false positives.
+fn call_target_matches_drift(
+    caller_file: &str,
+    callee_leaf: &str,
+    qualified_callee: Option<&str>,
+    drift: &SignatureDriftRecord,
+) -> bool {
+    let drift_leaf = leaf_name(&drift.symbol_name);
+    if callee_leaf != drift_leaf {
+        return false;
+    }
+
+    let drift_norm_sym = normalize_symbol_path(&drift.symbol_name);
+    let drift_owner = drift_norm_sym.rsplit_once("::").map(|(owner, _)| owner);
+
+    // Same file: match directly (respecting owner type if both specify one).
+    if caller_file == drift.file_path {
+        if let Some(q) = qualified_callee {
+            let norm_q = normalize_symbol_path(q);
+            if let Some(owner) = drift_owner {
+                if let Some((q_prefix, _)) = norm_q.rsplit_once("::") {
+                    return qualifier_matches_owner_or_module(q_prefix, Some(owner), drift);
+                }
+            }
+        }
+        return true;
+    }
+
+    // Cross-file with explicit qualifier or import-resolved target: must match drift's module or owner.
+    if let Some(q) = qualified_callee {
+        let norm_q = normalize_symbol_path(q);
+        if norm_q == normalize_symbol_path(&drift.qualified_name) {
+            return true;
+        }
+        if let Some((q_prefix, _)) = norm_q.rsplit_once("::") {
+            return qualifier_matches_owner_or_module(q_prefix, drift_owner, drift);
+        }
+        return false;
+    }
+
+    // Cross-file unqualified call (no receiver, no import binding, no local shadow):
+    // Only match when both files live in the same package/directory (e.g. Go/Java package
+    // siblings or same-directory Rust/TS module siblings). Unrelated directories/modules with
+    // the same leaf function name do not match.
+    same_parent_dir(caller_file, &drift.file_path) && drift_owner.is_none()
+}
+
+fn qualifier_matches_owner_or_module(
+    q_prefix: &str,
+    drift_owner: Option<&str>,
+    drift: &SignatureDriftRecord,
+) -> bool {
+    let q_segs: Vec<&str> = q_prefix
+        .split("::")
+        .filter(|s| !s.is_empty() && !matches!(*s, "crate" | "super" | "self" | "this" | "."))
+        .collect();
+    if q_segs.is_empty() {
+        return false;
+    }
+    let last_seg = *q_segs.last().unwrap_or(&"");
+
+    // 1. Owner type match (e.g. `Order::cancel` or `billing::Order::cancel`).
+    if let Some(owner) = drift_owner {
+        if last_seg == owner {
+            // If there is also a module segment before the owner, ensure it doesn't contradict drift's path.
+            if q_segs.len() >= 2 {
+                let mod_seg = q_segs[q_segs.len() - 2];
+                return path_contains_module_segment(
+                    &drift.file_path,
+                    &drift.module_scope,
+                    mod_seg,
+                );
+            }
+            return true;
+        }
+        // If drift is a method on `owner`, a qualifier naming a different type/module doesn't match
+        // unless it matches drift's module scope.
+        return false;
+    }
+
+    // 2. Module/path match (e.g. `tax::compute_tax`, `billing::tax::compute_tax`).
+    if last_seg == drift.module_scope {
+        if q_segs.len() >= 2 {
+            let parent_seg = q_segs[q_segs.len() - 2];
+            return path_contains_module_segment(&drift.file_path, &drift.module_scope, parent_seg);
+        }
+        return true;
+    }
+
+    // Handle `mod.rs` / `__init__.py` / `index.ts` where directory name is the module name.
+    if is_index_module_file(&drift.file_path) {
+        if let Some(dir_name) = parent_dir_name(&drift.file_path) {
+            if last_seg == dir_name {
+                return true;
             }
         }
     }
+
+    // Handle Go/Java package name matching parent directory name.
+    if let Some(dir_name) = parent_dir_name(&drift.file_path) {
+        if last_seg == dir_name
+            && (drift.file_path.ends_with(".go") || drift.file_path.ends_with(".java"))
+        {
+            return true;
+        }
+    }
+
+    false
+}
+
+fn path_contains_module_segment(file_path: &str, module_scope: &str, seg: &str) -> bool {
+    if seg == module_scope {
+        return true;
+    }
+    Path::new(file_path)
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .any(|c| {
+            let stem = c.split('.').next().unwrap_or(c);
+            stem == seg
+        })
+}
+
+fn is_index_module_file(file_path: &str) -> bool {
+    matches!(
+        Path::new(file_path).file_stem().and_then(|s| s.to_str()),
+        Some("mod" | "lib" | "__init__" | "index")
+    )
+}
+
+fn parent_dir_name(file_path: &str) -> Option<&str> {
+    Path::new(file_path)
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|s| s.to_str())
+}
+
+fn same_parent_dir(a: &str, b: &str) -> bool {
+    Path::new(a).parent() == Path::new(b).parent()
+}
+
+fn qualified_part(target: &str) -> Option<&str> {
+    if target.contains("::") || target.contains('.') || target.contains('/') {
+        Some(target)
+    } else {
+        None
+    }
+}
+
+fn normalize_symbol_path(sym: &str) -> String {
+    sym.replace(['.', '/'], "::")
+        .split("::")
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("::")
 }
 
 fn detect_shared_state_overrides(
@@ -716,7 +987,7 @@ fn detect_added_call_interference(
         }
         if let Some(callee_label) = modified_leaves.get(&call.callee_name) {
             // Avoid self-referential noise when both branches edit the same helper name trivially.
-            if call.caller_symbol == call.callee_name {
+            if leaf_name(&call.caller_symbol) == call.callee_name {
                 continue;
             }
             out.insert(SemanticInterferenceFinding {
@@ -734,9 +1005,10 @@ fn detect_added_call_interference(
 }
 
 // ---------------------------------------------------------------------------
-// Lightweight deterministic source extractors (Rust, Go, TypeScript, Generic)
+// Tree-sitter AST extractors backed by `devmap-extract`
 // ---------------------------------------------------------------------------
 
+#[cfg(feature = "parse")]
 fn read_git_blob(git_dir: &Path, rev: &str, rel_path: &str) -> Option<String> {
     let spec = format!("{rev}:{rel_path}");
     let bytes = run_git_checked(git_dir, &["show", &spec]).ok()?;
@@ -746,6 +1018,7 @@ fn read_git_blob(git_dir: &Path, rev: &str, rel_path: &str) -> Option<String> {
     String::from_utf8(bytes).ok()
 }
 
+#[cfg(feature = "parse")]
 fn read_target_file(
     git_dir: &Path,
     is_worktree: bool,
@@ -763,12 +1036,32 @@ fn read_target_file(
     }
 }
 
+#[cfg(feature = "parse")]
 fn module_scope_from_path(rel_path: &str) -> String {
-    Path::new(rel_path)
+    let path = Path::new(rel_path);
+    let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
-        .unwrap_or("module")
-        .to_string()
+        .unwrap_or("module");
+    if matches!(stem, "mod" | "lib" | "__init__" | "index") {
+        if let Some(parent) = path
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|s| s.to_str())
+        {
+            return parent.to_string();
+        }
+    }
+    stem.to_string()
+}
+
+#[cfg(feature = "parse")]
+fn qualify_module_symbol(module_scope: &str, symbol_name: &str) -> String {
+    if symbol_name.starts_with(&format!("{module_scope}::")) {
+        symbol_name.to_string()
+    } else {
+        format!("{module_scope}::{symbol_name}")
+    }
 }
 
 fn leaf_name(sym: &str) -> &str {
@@ -800,34 +1093,9 @@ fn is_trivial_symbol_name(name: &str) -> bool {
         )
 }
 
-fn strip_line_comment(line: &str, lang: SourceLang) -> &str {
-    let comment_marker = match lang {
-        SourceLang::Rust | SourceLang::Go | SourceLang::TypeScript | SourceLang::Generic => "//",
-    };
-    let mut in_single = false;
-    let mut in_double = false;
-    let bytes = line.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && (in_single || in_double) {
-            i += 2;
-            continue;
-        }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double && line[i..].starts_with(comment_marker) {
-            return &line[..i];
-        }
-        i += 1;
-    }
-    line
-}
-
 /// Compute 0-based line indices in `target` that were added or modified compared to `base`.
 /// Uses a deterministic line-multiset / LCS-free positional + frequency diff bounded in O(N).
+#[cfg(feature = "parse")]
 fn diff_added_line_indices(base: &str, target: &str) -> HashSet<usize> {
     let mut base_counts: HashMap<&str, usize> = HashMap::new();
     for line in base.lines() {
@@ -850,725 +1118,142 @@ fn diff_added_line_indices(base: &str, target: &str) -> HashSet<usize> {
     changed
 }
 
+#[cfg(feature = "parse")]
 fn normalize_sig_whitespace(sig: &str) -> String {
     sig.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn extract_signatures(src: &str, lang: SourceLang) -> BTreeMap<String, String> {
-    let mut sigs = BTreeMap::new();
-    let lines: Vec<&str> = src.lines().collect();
-    let mut current_type: Option<String> = None;
-    let mut type_brace_depth: i32 = 0;
-    let mut brace_depth: i32 = 0;
+#[cfg(feature = "parse")]
+fn extract_ast_with_deadline(
+    rel_path: &str,
+    lang: &str,
+    src: &str,
+    deadline: Instant,
+) -> Option<Extraction> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return None;
+    }
+    let budget = remaining.min(Duration::from_secs(5));
+    let ext =
+        devmap_extract::treesitter::extract_treesitter_with_budget(rel_path, lang, src, budget);
+    if ext.is_budget_refusal() {
+        return None;
+    }
+    Some(ext)
+}
 
-    for raw in &lines {
-        let code = strip_line_comment(raw, lang).trim();
-        if code.is_empty() {
+#[cfg(feature = "parse")]
+fn parent_owner_type<'a>(
+    sym: &'a devmap_extract::ExtractedSymbol,
+    ext: &'a Extraction,
+    file_symbols: &HashSet<&str>,
+) -> Option<String> {
+    let parent = sym.parent_symbol.as_deref()?;
+    if parent == ext.file_path || file_symbols.contains(parent) {
+        return None;
+    }
+    // Check if parent matches a declared type symbol in this extraction.
+    for s in &ext.symbols {
+        if matches!(
+            s.kind,
+            SymbolKind::Class
+                | SymbolKind::Struct
+                | SymbolKind::Interface
+                | SymbolKind::Trait
+                | SymbolKind::Enum
+        ) && (s.qualified_name == parent || s.name == parent)
+        {
+            return Some(s.name.clone());
+        }
+    }
+    // Fallback for impl blocks whose parent_symbol is e.g. `src/order.rs::Order` or `Order`.
+    let candidate = parent.rsplit("::").next().unwrap_or(parent);
+    if !candidate.is_empty()
+        && candidate != ext.file_path
+        && !candidate.contains('/')
+        && !candidate.contains('.')
+    {
+        return Some(candidate.to_string());
+    }
+    None
+}
+
+#[cfg(feature = "parse")]
+fn canonical_symbol_name(
+    sym: &devmap_extract::ExtractedSymbol,
+    ext: &Extraction,
+    file_symbols: &HashSet<&str>,
+) -> String {
+    if let Some(owner) = parent_owner_type(sym, ext, file_symbols) {
+        if owner != sym.name {
+            return format!("{owner}::{}", sym.name);
+        }
+    }
+    sym.name.clone()
+}
+
+/// Extract canonical callable signatures from a `devmap-extract` AST [`Extraction`].
+#[cfg(feature = "parse")]
+fn extract_signatures_ast(ext: &Extraction, src: &str) -> BTreeMap<String, String> {
+    let file_symbols: HashSet<&str> = ext
+        .symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::File | SymbolKind::Module))
+        .flat_map(|s| [s.qualified_name.as_str(), s.name.as_str()])
+        .collect();
+    let mut sigs = BTreeMap::new();
+    for sym in &ext.symbols {
+        if !matches!(sym.kind, SymbolKind::Function | SymbolKind::Method) {
             continue;
         }
-
-        // Track enclosing impl/struct/class/interface block for qualified signatures.
-        if let Some(owner) = parse_type_block_owner(code, lang) {
-            if code.contains('{') {
-                current_type = Some(owner);
-                type_brace_depth = brace_depth + 1;
-            }
-        }
-
-        if let Some((name, sig)) = parse_function_signature(code, lang) {
-            let full_name = match (&current_type, lang) {
-                (Some(owner), SourceLang::Rust | SourceLang::TypeScript)
-                    if brace_depth >= type_brace_depth =>
-                {
-                    format!("{owner}::{name}")
-                }
-                _ => name,
-            };
-            sigs.insert(full_name, normalize_sig_whitespace(&sig));
-        }
-
-        for ch in code.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth = brace_depth.saturating_sub(1);
-                    if current_type.is_some() && brace_depth < type_brace_depth {
-                        current_type = None;
-                        type_brace_depth = 0;
-                    }
-                }
-                _ => {}
-            }
+        let name = canonical_symbol_name(sym, ext, &file_symbols);
+        let sig_text = extract_symbol_header_signature(sym, src);
+        if !sig_text.is_empty() {
+            sigs.insert(name, sig_text);
         }
     }
     sigs
 }
 
-fn parse_type_block_owner(code: &str, lang: SourceLang) -> Option<String> {
-    match lang {
-        SourceLang::Rust => {
-            if let Some(rest) = code.strip_prefix("impl") {
-                if rest.starts_with(char::is_whitespace) || rest.starts_with('<') {
-                    let header = rest.split('{').next().unwrap_or(rest).trim();
-                    // Handle `impl Trait for Type` -> `Type`, or `impl<T> Type<T>` -> `Type`.
-                    let target = header.split(" for ").last().unwrap_or(header).trim();
-                    return extract_first_ident_skipping_generics(target);
-                }
-            }
-            for kw in ["pub struct ", "struct "] {
-                if let Some(rest) = code.strip_prefix(kw) {
-                    return extract_leading_ident(rest);
-                }
-            }
-            None
-        }
-        SourceLang::Go => {
-            if let Some(rest) = code.strip_prefix("type ") {
-                if rest.contains(" struct") || rest.contains(" interface") {
-                    return extract_leading_ident(rest);
-                }
-            }
-            None
-        }
-        SourceLang::TypeScript => {
-            for kw in [
-                "export class ",
-                "export default class ",
-                "class ",
-                "export interface ",
-                "interface ",
-            ] {
-                if let Some(rest) = code.strip_prefix(kw) {
-                    return extract_leading_ident(rest);
-                }
-            }
-            None
-        }
-        SourceLang::Generic => None,
-    }
-}
-
-fn extract_first_ident_skipping_generics(s: &str) -> Option<String> {
-    let mut s = s.trim();
-    if s.starts_with('<') {
-        let mut depth = 0usize;
-        let mut end = 0usize;
-        for (i, ch) in s.char_indices() {
-            match ch {
-                '<' => depth += 1,
-                '>' => {
-                    depth = depth.saturating_sub(1);
-                    if depth == 0 {
-                        end = i + 1;
-                        break;
-                    }
-                }
-                _ => {}
-            }
-        }
-        if end > 0 && end < s.len() {
-            s = s[end..].trim();
-        }
-    }
-    extract_leading_ident(s)
-}
-
-fn extract_leading_ident(s: &str) -> Option<String> {
-    let trimmed = s.trim_start();
-    let ident: String = trimmed
-        .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '_')
-        .collect();
-    if ident.is_empty() {
-        None
-    } else {
-        Some(ident)
-    }
-}
-
-fn is_signature_header(code: &str, lang: SourceLang) -> bool {
-    parse_function_signature(code, lang).is_some()
-}
-
-fn parse_function_signature(code: &str, lang: SourceLang) -> Option<(String, String)> {
-    let header = code.split('{').next().unwrap_or(code).trim();
-    match lang {
-        SourceLang::Rust => {
-            let fn_pos = find_keyword_token(header, "fn")?;
-            let after_fn = header[fn_pos + 2..].trim_start();
-            let name = extract_leading_ident(after_fn)?;
-            if !after_fn.contains('(') {
-                return None;
-            }
-            Some((name, header[fn_pos..].trim().to_string()))
-        }
-        SourceLang::Go => {
-            let rest = header.strip_prefix("func ")?.trim_start();
-            if rest.starts_with('(') {
-                // Method: `func (r *Receiver) Name(args) ret`
-                let close = rest.find(')')?;
-                let recv = &rest[1..close];
-                let recv_type = extract_go_receiver_type(recv);
-                let after = rest[close + 1..].trim_start();
-                let name = extract_leading_ident(after)?;
-                if !after.contains('(') {
-                    return None;
-                }
-                let qualified = match recv_type {
-                    Some(rt) => format!("{rt}::{name}"),
-                    None => name,
-                };
-                Some((qualified, header.to_string()))
-            } else {
-                let name = extract_leading_ident(rest)?;
-                if !rest.contains('(') {
-                    return None;
-                }
-                Some((name, header.to_string()))
-            }
-        }
-        SourceLang::TypeScript => {
-            if let Some(pos) = find_keyword_token(header, "function") {
-                let after = header[pos + 8..].trim_start();
-                let name = extract_leading_ident(after)?;
-                if after.contains('(') {
-                    return Some((name, header[pos..].trim().to_string()));
-                }
-            }
-            // Arrow function: `export const foo = (a: number): number =>`
-            if header.contains("=>") && header.contains('(') {
-                for kw in ["export const ", "const ", "export let ", "let "] {
-                    if let Some(rest) = header.strip_prefix(kw) {
-                        if let Some(name) = extract_leading_ident(rest) {
-                            let sig = header.split("=>").next().unwrap_or(header).trim();
-                            return Some((name, sig.to_string()));
-                        }
-                    }
-                }
-            }
-            // Class method: `public compute(a: number): number` or `compute(a: number): number`
-            if header.contains('(')
-                && header.contains(')')
-                && !header.starts_with("if")
-                && !header.starts_with("for")
-                && !header.starts_with("while")
-                && !header.starts_with("switch")
-                && !header.starts_with("catch")
-                && !header.starts_with("return")
-                && !header.contains('=')
-                && code.ends_with('{')
-            {
-                let cleaned = header
-                    .trim_start_matches("public ")
-                    .trim_start_matches("private ")
-                    .trim_start_matches("protected ")
-                    .trim_start_matches("async ")
-                    .trim_start_matches("static ")
-                    .trim();
-                if let Some(name) = extract_leading_ident(cleaned) {
-                    if name != "constructor" && !is_keyword_call(&name) {
-                        return Some((name, cleaned.to_string()));
-                    }
-                }
-            }
-            None
-        }
-        SourceLang::Generic => None,
-    }
-}
-
-fn find_keyword_token(s: &str, kw: &str) -> Option<usize> {
-    let bytes = s.as_bytes();
-    let kw_bytes = kw.as_bytes();
-    let mut idx = 0;
-    while idx + kw_bytes.len() <= bytes.len() {
-        if &bytes[idx..idx + kw_bytes.len()] == kw_bytes {
-            let left_ok =
-                idx == 0 || !(bytes[idx - 1].is_ascii_alphanumeric() || bytes[idx - 1] == b'_');
-            let right_pos = idx + kw_bytes.len();
-            let right_ok = right_pos == bytes.len()
-                || !(bytes[right_pos].is_ascii_alphanumeric() || bytes[right_pos] == b'_');
-            if left_ok && right_ok {
-                return Some(idx);
-            }
-        }
-        idx += 1;
-    }
-    None
-}
-
-fn extract_go_receiver_type(recv: &str) -> Option<String> {
-    // e.g. `s *Server` or `cfg Config` -> `Server` / `Config`
-    let last = recv.split_whitespace().last()?;
-    let trimmed = last.trim_start_matches('*');
-    extract_leading_ident(trimmed)
-}
-
-#[derive(Debug, Clone, Default)]
-struct LineScope {
-    func_name: String,
-    owner_type: Option<String>,
-    /// Map of local variable / parameter name -> resolved type name (for scoped alias resolution).
-    var_types: HashMap<String, String>,
-    /// Set of pure local scalar variables declared in this function.
-    local_vars: HashSet<String>,
-}
-
-fn compute_line_scopes(lines: &[&str], lang: SourceLang, _module_scope: &str) -> Vec<LineScope> {
-    let mut result = Vec::with_capacity(lines.len());
-    let mut brace_depth: i32 = 0;
-    let mut current_type: Option<String> = None;
-    let mut type_depth: i32 = 0;
-    let mut current_func = String::new();
-    let mut func_depth: i32 = 0;
-    let mut var_types: HashMap<String, String> = HashMap::new();
-    let mut local_vars: HashSet<String> = HashSet::new();
-
-    for raw in lines {
-        let code = strip_line_comment(raw, lang).trim();
-
-        if let Some(owner) = parse_type_block_owner(code, lang) {
-            if code.contains('{') {
-                current_type = Some(owner);
-                type_depth = brace_depth + 1;
-            }
-        }
-
-        if let Some((fn_name, _sig)) = parse_function_signature(code, lang) {
-            current_func = fn_name.clone();
-            func_depth = brace_depth + 1;
-            var_types.clear();
-            local_vars.clear();
-
-            // Seed receiver/parameter types for scoped alias resolution (`arXiv:2507.20081`).
-            if let Some(ref owner) = current_type {
-                var_types.insert("self".to_string(), owner.clone());
-                var_types.insert("this".to_string(), owner.clone());
-            }
-            if lang == SourceLang::Go {
-                if let Some((recv_var, recv_ty)) = parse_go_receiver_var_and_type(code) {
-                    var_types.insert(recv_var, recv_ty);
-                }
-            }
-            for (p_name, p_ty) in parse_param_types(code, lang) {
-                if let Some(ty) = p_ty {
-                    var_types.insert(p_name.clone(), ty);
-                }
-                local_vars.insert(p_name);
-            }
-        } else if !current_func.is_empty() {
-            if let Some((v_name, v_ty)) = parse_local_var_decl(code, lang) {
-                local_vars.insert(v_name.clone());
-                if let Some(ty) = v_ty {
-                    var_types.insert(v_name, ty);
-                }
-            }
-        }
-
-        result.push(LineScope {
-            func_name: current_func.clone(),
-            owner_type: current_type.clone(),
-            var_types: var_types.clone(),
-            local_vars: local_vars.clone(),
-        });
-
-        for ch in code.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => {
-                    brace_depth = brace_depth.saturating_sub(1);
-                    if !current_func.is_empty() && brace_depth < func_depth {
-                        current_func.clear();
-                        func_depth = 0;
-                        var_types.clear();
-                        local_vars.clear();
-                    }
-                    if current_type.is_some() && brace_depth < type_depth {
-                        current_type = None;
-                        type_depth = 0;
-                    }
-                }
-                _ => {}
+#[cfg(feature = "parse")]
+fn extract_symbol_header_signature(sym: &devmap_extract::ExtractedSymbol, src: &str) -> String {
+    // Prefer slicing the declaration header directly from the AST span up to the body delimiter
+    // so parameter types, default values, and return annotations are faithfully captured across
+    // all 35 grammars (Python `:`, Rust/Go/Java/TS/C++ `{`, arrow `=>`).
+    if sym.span.start_byte < sym.span.end_byte && sym.span.end_byte <= src.len() {
+        if let Some(slice) = src.get(sym.span.start_byte..sym.span.end_byte) {
+            let header = slice_declaration_header(slice);
+            let norm = normalize_sig_whitespace(header);
+            if !norm.is_empty() {
+                return norm;
             }
         }
     }
-
-    result
+    if let Some(ref sig) = sym.signature {
+        let norm = normalize_sig_whitespace(sig);
+        if !norm.is_empty() {
+            return norm;
+        }
+    }
+    if let Some(hash) = sym.declaration_hash {
+        return format!("decl#{hash:016x}");
+    }
+    String::new()
 }
 
-fn parse_go_receiver_var_and_type(code: &str) -> Option<(String, String)> {
-    let rest = code.strip_prefix("func ")?.trim_start();
-    if !rest.starts_with('(') {
-        return None;
-    }
-    let close = rest.find(')')?;
-    let parts: Vec<&str> = rest[1..close].split_whitespace().collect();
-    if parts.len() >= 2 {
-        let var = extract_leading_ident(parts[0])?;
-        let ty = extract_leading_ident(parts[1].trim_start_matches('*'))?;
-        Some((var, ty))
-    } else {
-        None
-    }
-}
-
-fn parse_param_types(code: &str, lang: SourceLang) -> Vec<(String, Option<String>)> {
-    let mut out = Vec::new();
-    // Skip Go receiver parens if present.
-    let search = if lang == SourceLang::Go {
-        if let Some(rest) = code.strip_prefix("func ").map(str::trim_start) {
-            if rest.starts_with('(') {
-                if let Some(close) = rest.find(')') {
-                    &rest[close + 1..]
-                } else {
-                    rest
-                }
-            } else {
-                rest
-            }
-        } else {
-            code
-        }
-    } else {
-        code
-    };
-
-    let Some(open) = search.find('(') else {
-        return out;
-    };
-    let Some(close_rel) = search[open + 1..].find(')') else {
-        return out;
-    };
-    let params = &search[open + 1..open + 1 + close_rel];
-
-    for param in params.split(',') {
-        let p = param.trim();
-        if p.is_empty() || p == "&self" || p == "&mut self" || p == "self" || p == "mut self" {
-            continue;
-        }
-        match lang {
-            SourceLang::Rust | SourceLang::TypeScript => {
-                if let Some((lhs, rhs)) = p.split_once(':') {
-                    let name = lhs
-                        .trim()
-                        .trim_start_matches("mut ")
-                        .trim_start_matches("readonly ")
-                        .trim();
-                    if let Some(ident) = extract_leading_ident(name) {
-                        let ty_clean = rhs
-                            .trim()
-                            .trim_start_matches('&')
-                            .trim_start_matches("mut ")
-                            .trim();
-                        let ty = extract_leading_ident(ty_clean);
-                        out.push((ident, ty));
-                    }
-                }
-            }
-            SourceLang::Go => {
-                let parts: Vec<&str> = p.split_whitespace().collect();
-                if parts.len() >= 2 {
-                    if let Some(ident) = extract_leading_ident(parts[0]) {
-                        let ty = extract_leading_ident(parts[1].trim_start_matches('*'));
-                        out.push((ident, ty));
-                    }
-                }
-            }
-            SourceLang::Generic => {}
-        }
-    }
-    out
-}
-
-fn parse_local_var_decl(code: &str, lang: SourceLang) -> Option<(String, Option<String>)> {
-    match lang {
-        SourceLang::Rust => {
-            let rest = code.strip_prefix("let ")?.trim_start();
-            let rest = rest.strip_prefix("mut ").unwrap_or(rest).trim_start();
-            let name = extract_leading_ident(rest)?;
-            let ty = rest.split_once(':').and_then(|(_, after)| {
-                extract_leading_ident(
-                    after
-                        .trim()
-                        .trim_start_matches('&')
-                        .trim_start_matches("mut "),
-                )
-            });
-            Some((name, ty))
-        }
-        SourceLang::Go => {
-            if let Some((lhs, _)) = code.split_once(":=") {
-                let name = extract_leading_ident(lhs.trim())?;
-                return Some((name, None));
-            }
-            if let Some(rest) = code.strip_prefix("var ") {
-                let parts: Vec<&str> = rest.split_whitespace().collect();
-                if let Some(name) = parts.first().and_then(|s| extract_leading_ident(s)) {
-                    let ty = parts
-                        .get(1)
-                        .and_then(|s| extract_leading_ident(s.trim_start_matches('*')));
-                    return Some((name, ty));
-                }
-            }
-            None
-        }
-        SourceLang::TypeScript => {
-            for kw in ["const ", "let ", "var "] {
-                if let Some(rest) = code.strip_prefix(kw) {
-                    let name = extract_leading_ident(rest)?;
-                    let ty = rest
-                        .split_once(':')
-                        .and_then(|(_, after)| extract_leading_ident(after.trim()));
-                    return Some((name, ty));
-                }
-            }
-            None
-        }
-        SourceLang::Generic => None,
-    }
-}
-
-fn extract_module_globals(lines: &[&str], lang: SourceLang) -> HashSet<String> {
-    let mut globals = HashSet::new();
-    let mut brace_depth: i32 = 0;
-
-    for raw in lines {
-        let code = strip_line_comment(raw, lang).trim();
-        if brace_depth == 0 {
-            match lang {
-                SourceLang::Rust => {
-                    for kw in [
-                        "pub static mut ",
-                        "pub static ",
-                        "static mut ",
-                        "static ",
-                        "pub const ",
-                        "const ",
-                    ] {
-                        if let Some(rest) = code.strip_prefix(kw) {
-                            if let Some(name) = extract_leading_ident(rest) {
-                                globals.insert(name);
-                            }
-                        }
-                    }
-                }
-                SourceLang::Go => {
-                    for kw in ["var ", "const "] {
-                        if let Some(rest) = code.strip_prefix(kw) {
-                            if let Some(name) = extract_leading_ident(rest) {
-                                globals.insert(name);
-                            }
-                        }
-                    }
-                }
-                SourceLang::TypeScript => {
-                    for kw in [
-                        "export let ",
-                        "export const ",
-                        "export var ",
-                        "let ",
-                        "const ",
-                        "var ",
-                    ] {
-                        if let Some(rest) = code.strip_prefix(kw) {
-                            if !code.contains("=>") {
-                                if let Some(name) = extract_leading_ident(rest) {
-                                    globals.insert(name);
-                                }
-                            }
-                        }
-                    }
-                }
-                SourceLang::Generic => {}
-            }
-        }
-        for ch in code.chars() {
-            match ch {
-                '{' => brace_depth += 1,
-                '}' => brace_depth = brace_depth.saturating_sub(1),
-                _ => {}
-            }
-        }
-    }
-    globals
-}
-
-struct RawStateWrite {
-    raw_target: String,
-    scoped_alias: String,
-    owner_resolved: bool,
-}
-
-fn extract_state_writes(
-    code: &str,
-    lang: SourceLang,
-    scope: &LineScope,
-    module_scope: &str,
-    globals: &HashSet<String>,
-) -> Vec<RawStateWrite> {
-    let mut out = Vec::new();
-
-    // 1. Direct assignments: `<lhs> = <rhs>` (or `+=`, `-=`, `*=`, `/=`, `|=`, `&=`)
-    //    excluding `==`, `!=`, `<=`, `>=`, `=>`, `:=`.
-    if let Some(lhs) = find_assignment_lhs(code) {
-        let lhs = lhs
-            .trim()
-            .trim_start_matches("unsafe { ")
-            .trim_start_matches('*')
-            .trim();
-        // Skip local variable declarations (`let x = ...`, `const x = ...`, `var x = ...`).
-        let is_decl = lhs.starts_with("let ")
-            || lhs.starts_with("const ")
-            || lhs.starts_with("var ")
-            || lhs.starts_with("static ")
-            || lhs.starts_with("pub ");
-
-        if !is_decl && !lhs.is_empty() {
-            // Strip index suffix `map[k]` -> `map` for base target, preserving field chain.
-            let base_lhs = lhs.split('[').next().unwrap_or(lhs).trim();
-            if let Some((recv, field)) = base_lhs.rsplit_once('.') {
-                let recv_root = recv.split('.').next().unwrap_or(recv).trim();
-                if let Some(field_ident) = extract_leading_ident(field) {
-                    if let Some(owner_ty) = scope.var_types.get(recv_root) {
-                        out.push(RawStateWrite {
-                            raw_target: field_ident.clone(),
-                            scoped_alias: format!("{owner_ty}::{field_ident}"),
-                            owner_resolved: true,
-                        });
-                    } else if globals.contains(recv_root) {
-                        out.push(RawStateWrite {
-                            raw_target: format!("{recv_root}.{field_ident}"),
-                            scoped_alias: format!("{module_scope}::{recv_root}.{field_ident}"),
-                            owner_resolved: true,
-                        });
-                    } else if recv_root == "self" || recv_root == "this" {
-                        if let Some(ref owner_ty) = scope.owner_type {
-                            out.push(RawStateWrite {
-                                raw_target: field_ident.clone(),
-                                scoped_alias: format!("{owner_ty}::{field_ident}"),
-                                owner_resolved: true,
-                            });
-                        } else {
-                            out.push(RawStateWrite {
-                                raw_target: field_ident,
-                                scoped_alias: String::new(),
-                                owner_resolved: false,
-                            });
-                        }
-                    } else {
-                        out.push(RawStateWrite {
-                            raw_target: field_ident,
-                            scoped_alias: String::new(),
-                            owner_resolved: false,
-                        });
-                    }
-                }
-            } else if let Some(var_ident) = extract_leading_ident(base_lhs) {
-                // Bare identifier assignment: only shared state if it's a module global
-                // (or uppercase static) and NOT a local variable.
-                let is_upper_static = var_ident.len() >= 2
-                    && var_ident
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                if (globals.contains(&var_ident) || is_upper_static)
-                    && !scope.local_vars.contains(&var_ident)
-                {
-                    out.push(RawStateWrite {
-                        raw_target: var_ident.clone(),
-                        scoped_alias: format!("{module_scope}::{var_ident}"),
-                        owner_resolved: true,
-                    });
-                }
-            }
-        }
-    }
-
-    // 2. Mutating method calls on receiver/global state:
-    //    `STATE.store(...)`, `cache.set(...)`, `self.items.push(...)`, `registry.insert(...)`
-    for mut_method in [
-        ".store(", ".set(", ".insert(", ".push(", ".delete(", ".clear(", ".swap(",
-    ] {
-        if let Some(pos) = code.find(mut_method) {
-            let prefix = code[..pos].trim();
-            let target_expr = prefix
-                .rsplit(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != '.' && c != ':')
-                .next()
-                .unwrap_or("");
-            if target_expr.is_empty() {
-                continue;
-            }
-            if let Some((recv, field)) = target_expr.rsplit_once('.') {
-                let recv_root = recv.split('.').next().unwrap_or(recv);
-                if let Some(field_ident) = extract_leading_ident(field) {
-                    if let Some(owner_ty) = scope.var_types.get(recv_root) {
-                        out.push(RawStateWrite {
-                            raw_target: field_ident.clone(),
-                            scoped_alias: format!("{owner_ty}::{field_ident}"),
-                            owner_resolved: true,
-                        });
-                    } else if globals.contains(recv_root) {
-                        out.push(RawStateWrite {
-                            raw_target: format!("{recv_root}.{field_ident}"),
-                            scoped_alias: format!("{module_scope}::{recv_root}.{field_ident}"),
-                            owner_resolved: true,
-                        });
-                    } else {
-                        out.push(RawStateWrite {
-                            raw_target: field_ident,
-                            scoped_alias: String::new(),
-                            owner_resolved: false,
-                        });
-                    }
-                }
-            } else if let Some(var_ident) = extract_leading_ident(target_expr) {
-                let is_upper_static = var_ident.len() >= 2
-                    && var_ident
-                        .chars()
-                        .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
-                if (globals.contains(&var_ident) || is_upper_static)
-                    && !scope.local_vars.contains(&var_ident)
-                {
-                    out.push(RawStateWrite {
-                        raw_target: var_ident.clone(),
-                        scoped_alias: format!("{module_scope}::{var_ident}"),
-                        owner_resolved: true,
-                    });
-                }
-            }
-        }
-    }
-
-    // Also handle Go `atomic.Store*(&global, ...)`
-    if lang == SourceLang::Go {
-        if let Some(pos) = code.find("atomic.Store") {
-            if let Some(open) = code[pos..].find('(') {
-                let after = &code[pos + open + 1..];
-                if let Some(first_arg) = after.split(',').next() {
-                    let arg = first_arg.trim().trim_start_matches('&');
-                    if let Some(ident) = extract_leading_ident(arg) {
-                        if globals.contains(&ident) && !scope.local_vars.contains(&ident) {
-                            out.push(RawStateWrite {
-                                raw_target: ident.clone(),
-                                scoped_alias: format!("{module_scope}::{ident}"),
-                                owner_resolved: true,
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    out
-}
-
-fn find_assignment_lhs(code: &str) -> Option<&str> {
-    let bytes = code.as_bytes();
+/// Extract the declaration header from a function/method AST node slice, stopping before the body.
+#[cfg(feature = "parse")]
+fn slice_declaration_header(slice: &str) -> &str {
+    let bytes = slice.as_bytes();
+    let mut paren_depth = 0i32;
+    let mut bracket_depth = 0i32;
+    let mut angle_depth = 0i32;
+    let mut seen_paren = false;
     let mut in_single = false;
     let mut in_double = false;
-    let mut paren_depth = 0i32;
-
     let mut i = 0;
+
     while i < bytes.len() {
         let b = bytes[i];
         if b == b'\\' && (in_single || in_double) {
@@ -1581,123 +1266,619 @@ fn find_assignment_lhs(code: &str) -> Option<&str> {
             in_double = !in_double;
         } else if !in_single && !in_double {
             match b {
-                b'(' => paren_depth += 1,
+                b'(' => {
+                    paren_depth += 1;
+                    seen_paren = true;
+                }
                 b')' => paren_depth = paren_depth.saturating_sub(1),
-                b'=' if paren_depth == 0 => {
-                    let prev = if i > 0 { bytes[i - 1] } else { 0 };
-                    let next = if i + 1 < bytes.len() { bytes[i + 1] } else { 0 };
-                    // Reject `==`, `!=`, `<=`, `>=`, `=>`, `:=`.
-                    if next == b'='
-                        || next == b'>'
-                        || prev == b'='
-                        || prev == b'!'
-                        || prev == b'<'
-                        || prev == b'>'
-                        || prev == b':'
+                b'[' => bracket_depth += 1,
+                b']' => bracket_depth = bracket_depth.saturating_sub(1),
+                b'<' => angle_depth += 1,
+                b'>' => angle_depth = angle_depth.saturating_sub(1),
+                b'{' if paren_depth == 0 && bracket_depth == 0 => {
+                    return slice[..i].trim();
+                }
+                b'=' if paren_depth == 0
+                    && bracket_depth == 0
+                    && seen_paren
+                    && i + 1 < bytes.len()
+                    && bytes[i + 1] == b'>' =>
+                {
+                    return slice[..i].trim();
+                }
+                b':' if paren_depth == 0
+                    && bracket_depth == 0
+                    && angle_depth == 0
+                    && seen_paren =>
+                {
+                    // Python / Ruby / YAML-like `def foo(a: int) -> int:` ends header at `:` followed by newline/EOF.
+                    let rest = slice[i + 1..].trim_start_matches([' ', '\t']);
+                    if rest.is_empty()
+                        || rest.starts_with('\n')
+                        || rest.starts_with('\r')
+                        || rest.starts_with('#')
                     {
-                        i += 1;
-                        continue;
+                        return slice[..i].trim();
                     }
-                    let lhs_end = if matches!(prev, b'+' | b'-' | b'*' | b'/' | b'|' | b'&') {
-                        i - 1
-                    } else {
-                        i
-                    };
-                    return Some(&code[..lhs_end]);
+                }
+                b';' if paren_depth == 0 && bracket_depth == 0 => {
+                    return slice[..i].trim();
                 }
                 _ => {}
             }
         }
         i += 1;
     }
-    None
+    slice.lines().next().unwrap_or(slice).trim()
 }
 
-fn extract_call_names(code: &str) -> Vec<String> {
-    let mut out = Vec::new();
-    let bytes = code.as_bytes();
-    let mut in_single = false;
-    let mut in_double = false;
-    let mut i = 0;
+#[cfg(feature = "parse")]
+struct CallableSpan {
+    start_line: u32,
+    end_line: u32,
+    canonical_name: String,
+    qualified_name: String,
+    owner_type: Option<String>,
+}
 
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && (in_single || in_double) {
-            i += 2;
-            continue;
+#[cfg(feature = "parse")]
+struct OwnerSpan {
+    start_line: u32,
+    end_line: u32,
+    name: String,
+}
+
+#[cfg(feature = "parse")]
+struct AstFileScopes {
+    callables: Vec<CallableSpan>,
+    owners: Vec<OwnerSpan>,
+    module_globals: HashSet<String>,
+    /// Map from scope key (canonical or qualified callable name) -> (var_name -> resolved type).
+    var_types: HashMap<String, HashMap<String, String>>,
+    /// Map from scope key -> local variable names declared in that scope.
+    local_vars: HashMap<String, HashSet<String>>,
+    /// All top-level or local callable names defined in this file.
+    defined_callables: HashSet<String>,
+}
+
+#[cfg(feature = "parse")]
+impl AstFileScopes {
+    fn enclosing_callable(&self, line: u32) -> Option<&CallableSpan> {
+        self.callables
+            .iter()
+            .filter(|c| c.start_line <= line && line <= c.end_line)
+            .min_by_key(|c| c.end_line.saturating_sub(c.start_line))
+    }
+
+    fn enclosing_callable_name(&self, line: u32) -> Option<&str> {
+        self.enclosing_callable(line)
+            .map(|c| c.canonical_name.as_str())
+    }
+
+    fn enclosing_owner(&self, line: u32) -> Option<&str> {
+        if let Some(c) = self.enclosing_callable(line) {
+            if let Some(ref owner) = c.owner_type {
+                return Some(owner.as_str());
+            }
         }
-        if b == b'\'' && !in_double {
-            in_single = !in_single;
-        } else if b == b'"' && !in_single {
-            in_double = !in_double;
-        } else if !in_single && !in_double && b == b'(' {
-            // Walk backward to collect identifier immediately preceding `(`.
-            let mut end = i;
-            while end > 0 && bytes[end - 1].is_ascii_whitespace() {
-                end -= 1;
+        self.owners
+            .iter()
+            .filter(|o| o.start_line <= line && line <= o.end_line)
+            .min_by_key(|o| o.end_line.saturating_sub(o.start_line))
+            .map(|o| o.name.as_str())
+    }
+
+    fn resolve_var_type(&self, line: u32, scope_hint: Option<&str>, var: &str) -> Option<String> {
+        if matches!(var, "self" | "this") {
+            if let Some(owner) = self.enclosing_owner(line) {
+                return Some(owner.to_string());
             }
-            let mut start = end;
-            while start > 0
-                && (bytes[start - 1].is_ascii_alphanumeric() || bytes[start - 1] == b'_')
-            {
-                start -= 1;
+        }
+        if let Some(callable) = self.enclosing_callable(line) {
+            if let Some(map) = self.var_types.get(&callable.qualified_name) {
+                if let Some(ty) = map.get(var) {
+                    return Some(ty.clone());
+                }
             }
-            if start < end {
-                let ident = &code[start..end];
-                if !is_keyword_call(ident)
-                    && !ident.chars().next().is_some_and(|c| c.is_ascii_digit())
-                {
-                    out.push(ident.to_string());
+            if let Some(map) = self.var_types.get(&callable.canonical_name) {
+                if let Some(ty) = map.get(var) {
+                    return Some(ty.clone());
                 }
             }
         }
-        i += 1;
+        if let Some(hint) = scope_hint {
+            if let Some(map) = self.var_types.get(hint) {
+                if let Some(ty) = map.get(var) {
+                    return Some(ty.clone());
+                }
+            }
+        }
+        None
     }
-    out
+
+    fn is_local_var(&self, line: u32, scope_hint: Option<&str>, var: &str) -> bool {
+        if let Some(callable) = self.enclosing_callable(line) {
+            if self
+                .local_vars
+                .get(&callable.qualified_name)
+                .is_some_and(|s| s.contains(var))
+                || self
+                    .local_vars
+                    .get(&callable.canonical_name)
+                    .is_some_and(|s| s.contains(var))
+            {
+                return true;
+            }
+        }
+        if let Some(hint) = scope_hint {
+            if self.local_vars.get(hint).is_some_and(|s| s.contains(var)) {
+                return true;
+            }
+        }
+        false
+    }
 }
 
-fn is_keyword_call(ident: &str) -> bool {
-    matches!(
-        ident,
-        "if" | "for"
-            | "while"
-            | "match"
-            | "switch"
-            | "return"
-            | "sizeof"
-            | "typeof"
-            | "new"
-            | "delete"
-            | "await"
-            | "catch"
-            | "function"
-            | "fn"
-            | "func"
-            | "Some"
-            | "None"
-            | "Ok"
-            | "Err"
-            | "Vec"
-            | "String"
-            | "Box"
-            | "Arc"
-            | "make"
-            | "len"
-            | "cap"
-            | "append"
-            | "println"
-            | "eprintln"
-            | "format"
-            | "assert"
-            | "assert_eq"
-            | "assert_ne"
-            | "panic"
-            | "console"
-            | "Number"
-            | "Boolean"
-            | "Object"
-            | "Array"
-    )
+#[cfg(feature = "parse")]
+fn compute_scopes_ast(ext: &Extraction, src: &str, line_index: &LineIndex) -> AstFileScopes {
+    let mut callables = Vec::new();
+    let mut owners = Vec::new();
+    let mut module_globals = HashSet::new();
+    let mut defined_callables = HashSet::new();
+    let mut var_types: HashMap<String, HashMap<String, String>> = HashMap::new();
+    let mut local_vars: HashMap<String, HashSet<String>> = HashMap::new();
+
+    let file_symbols: HashSet<&str> = ext
+        .symbols
+        .iter()
+        .filter(|s| matches!(s.kind, SymbolKind::File | SymbolKind::Module))
+        .flat_map(|s| [s.qualified_name.as_str(), s.name.as_str()])
+        .collect();
+
+    for sym in &ext.symbols {
+        let (start_line, end_line) = line_index.line_range(&sym.span);
+        match sym.kind {
+            SymbolKind::Function | SymbolKind::Method => {
+                let canonical = canonical_symbol_name(sym, ext, &file_symbols);
+                defined_callables.insert(sym.name.clone());
+                let owner_type = parent_owner_type(sym, ext, &file_symbols);
+                callables.push(CallableSpan {
+                    start_line,
+                    end_line,
+                    canonical_name: canonical.clone(),
+                    qualified_name: sym.qualified_name.clone(),
+                    owner_type: owner_type.clone(),
+                });
+
+                // Seed `self`/`this` -> owner_type for methods.
+                if let Some(ref owner) = owner_type {
+                    for key in [&sym.qualified_name, &canonical] {
+                        let map = var_types.entry(key.clone()).or_default();
+                        map.insert("self".to_string(), owner.clone());
+                        map.insert("this".to_string(), owner.clone());
+                    }
+                }
+
+                // Seed Go receiver var -> receiver type from header (e.g. `func (c *BillingConfig) ...`).
+                if ext.language == "go"
+                    && sym.span.start_byte < sym.span.end_byte
+                    && sym.span.end_byte <= src.len()
+                {
+                    if let Some(slice) = src.get(sym.span.start_byte..sym.span.end_byte) {
+                        if let Some((recv_var, recv_ty)) = parse_go_receiver_from_ast_slice(slice) {
+                            for key in [&sym.qualified_name, &canonical] {
+                                var_types
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .insert(recv_var.clone(), recv_ty.clone());
+                                local_vars
+                                    .entry(key.clone())
+                                    .or_default()
+                                    .insert(recv_var.clone());
+                            }
+                        }
+                    }
+                }
+            }
+            SymbolKind::Class
+            | SymbolKind::Struct
+            | SymbolKind::Interface
+            | SymbolKind::Trait
+            | SymbolKind::Enum => {
+                owners.push(OwnerSpan {
+                    start_line,
+                    end_line,
+                    name: sym.name.clone(),
+                });
+            }
+            SymbolKind::Variable if sym.parent_symbol.is_none() => {
+                module_globals.insert(sym.name.clone());
+            }
+            _ => {}
+        }
+    }
+
+    for (scope, name) in &ext.scope_locals {
+        local_vars
+            .entry(scope.clone())
+            .or_default()
+            .insert(name.clone());
+    }
+
+    for binding in &ext.local_bindings {
+        let scope_key = binding.scope.clone().unwrap_or_default();
+        local_vars
+            .entry(scope_key.clone())
+            .or_default()
+            .insert(binding.name.clone());
+        if let Some(ref ty) = binding.declared_type {
+            let clean = clean_type_name(ty);
+            if !clean.is_empty() {
+                var_types
+                    .entry(scope_key)
+                    .or_default()
+                    .insert(binding.name.clone(), clean);
+            }
+        }
+    }
+
+    AstFileScopes {
+        callables,
+        owners,
+        module_globals,
+        var_types,
+        local_vars,
+        defined_callables,
+    }
+}
+
+#[cfg(feature = "parse")]
+fn clean_type_name(raw: &str) -> String {
+    let trimmed = raw
+        .trim()
+        .trim_start_matches('&')
+        .trim_start_matches("mut ")
+        .trim_start_matches('*')
+        .trim();
+    let base = trimmed
+        .split(['<', '[', '(', ' '])
+        .next()
+        .unwrap_or(trimmed);
+    leaf_name(base).to_string()
+}
+
+#[cfg(feature = "parse")]
+fn parse_go_receiver_from_ast_slice(slice: &str) -> Option<(String, String)> {
+    let first_line = slice.lines().next()?.trim();
+    let rest = first_line.strip_prefix("func ")?.trim_start();
+    if !rest.starts_with('(') {
+        return None;
+    }
+    let close = rest.find(')')?;
+    let parts: Vec<&str> = rest[1..close].split_whitespace().collect();
+    if parts.len() >= 2 {
+        let var = parts[0].trim();
+        let ty = clean_type_name(parts[1]);
+        if !var.is_empty() && !ty.is_empty() {
+            return Some((var.to_string(), ty));
+        }
+    }
+    None
+}
+
+#[cfg(feature = "parse")]
+fn build_import_binding_map(ext: &Extraction) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for imp in &ext.imports {
+        let mod_norm = normalize_import_module(&imp.module_specifier);
+        if mod_norm.is_empty() {
+            continue;
+        }
+        if let Some(ref alias) = imp.alias {
+            if !alias.is_empty() {
+                map.insert(alias.clone(), mod_norm.clone());
+            }
+        }
+        if imp.imported_names.is_empty() {
+            let mod_leaf = leaf_name(&mod_norm);
+            if !mod_leaf.is_empty() {
+                map.entry(mod_leaf.to_string())
+                    .or_insert_with(|| mod_norm.clone());
+            }
+        } else {
+            for (idx, imported) in imp.imported_names.iter().enumerate() {
+                let local = imp.local_names.get(idx).unwrap_or(imported);
+                if local.is_empty() || local == "*" {
+                    continue;
+                }
+                map.insert(local.clone(), format!("{mod_norm}::{imported}"));
+            }
+        }
+    }
+    map
+}
+
+#[cfg(feature = "parse")]
+fn normalize_import_module(spec: &str) -> String {
+    let trimmed = spec
+        .trim()
+        .trim_matches(['"', '\''])
+        .trim_start_matches("./")
+        .trim_start_matches("../");
+    let without_ext = trimmed
+        .strip_suffix(".ts")
+        .or_else(|| trimmed.strip_suffix(".tsx"))
+        .or_else(|| trimmed.strip_suffix(".js"))
+        .or_else(|| trimmed.strip_suffix(".jsx"))
+        .or_else(|| trimmed.strip_suffix(".py"))
+        .or_else(|| trimmed.strip_suffix(".rs"))
+        .unwrap_or(trimmed);
+    normalize_symbol_path(without_ext)
+}
+
+#[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
+fn extract_call_sites_ast(
+    ext: &Extraction,
+    rel_path: &str,
+    module_scope: &str,
+    line_index: &LineIndex,
+    changed_lines_1based: &HashSet<u32>,
+    touched_funcs: &BTreeSet<String>,
+    scopes: &AstFileScopes,
+    out: &mut Vec<ExtractedCallSite>,
+) {
+    let import_map = build_import_binding_map(ext);
+
+    for call in &ext.calls {
+        let (call_line, _) = line_index.line_range(&call.span);
+        let is_changed = changed_lines_1based.contains(&call_line);
+        let caller_symbol = scopes
+            .enclosing_callable_name(call_line)
+            .map(ToString::to_string)
+            .or_else(|| {
+                call.caller_symbol
+                    .as_deref()
+                    .map(|s| leaf_name(s).to_string())
+            })
+            .unwrap_or_else(|| module_scope.to_string());
+        let in_touched_func = !caller_symbol.is_empty() && touched_funcs.contains(&caller_symbol);
+        if !is_changed && !in_touched_func {
+            continue;
+        }
+        if call.callee_name == leaf_name(&caller_symbol) {
+            continue;
+        }
+
+        let qualified_callee =
+            resolve_call_qualifier(call, call_line, module_scope, &import_map, scopes);
+
+        out.push(ExtractedCallSite {
+            file_path: rel_path.to_string(),
+            caller_symbol,
+            callee_name: call.callee_name.clone(),
+            qualified_callee,
+            is_added_line: is_changed,
+        });
+    }
+}
+
+#[cfg(feature = "parse")]
+fn resolve_call_qualifier(
+    call: &devmap_extract::ExtractedCall,
+    call_line: u32,
+    module_scope: &str,
+    import_map: &HashMap<String, String>,
+    scopes: &AstFileScopes,
+) -> Option<String> {
+    if let Some(ref recv) = call.receiver_expr {
+        let norm_recv = normalize_symbol_path(recv);
+        let recv_root = norm_recv.split("::").next().unwrap_or(&norm_recv);
+        if let Some(imported) = import_map.get(recv_root) {
+            return Some(format!("{imported}::{}", call.callee_name));
+        }
+        if let Some(ty) =
+            scopes.resolve_var_type(call_line, call.caller_symbol.as_deref(), recv_root)
+        {
+            return Some(format!("{ty}::{}", call.callee_name));
+        }
+        if !norm_recv.is_empty() {
+            return Some(format!("{norm_recv}::{}", call.callee_name));
+        }
+    }
+    if let Some(imported) = import_map.get(&call.callee_name) {
+        return Some(imported.clone());
+    }
+    if scopes.defined_callables.contains(&call.callee_name) {
+        return Some(format!("{module_scope}::{}", call.callee_name));
+    }
+    None
+}
+
+#[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
+fn extract_state_writes_ast(
+    ext: &Extraction,
+    src: &str,
+    rel_path: &str,
+    module_scope: &str,
+    line_index: &LineIndex,
+    changed_lines_1based: &HashSet<u32>,
+    scopes: &AstFileScopes,
+    out: &mut Vec<StateWriteRecord>,
+) {
+    // 1. AST references classified as Write or ReadWrite by `devmap-extract`.
+    for reference in &ext.references {
+        if !matches!(
+            reference.access_mode,
+            Some(AccessMode::Write | AccessMode::ReadWrite)
+        ) {
+            continue;
+        }
+        let (ref_line, _) = line_index.line_range(&reference.span);
+        if !changed_lines_1based.contains(&ref_line) {
+            continue;
+        }
+        let enclosing_symbol = scopes
+            .enclosing_callable_name(ref_line)
+            .map(ToString::to_string)
+            .or_else(|| {
+                reference
+                    .enclosing_symbol
+                    .as_deref()
+                    .map(|s| leaf_name(s).to_string())
+            })
+            .unwrap_or_else(|| module_scope.to_string());
+
+        if let Some(ref recv) = reference.receiver_expr {
+            push_receiver_state_write(
+                rel_path,
+                &enclosing_symbol,
+                recv,
+                &reference.name,
+                ref_line,
+                reference.enclosing_symbol.as_deref(),
+                module_scope,
+                scopes,
+                out,
+            );
+        } else {
+            let var_ident = &reference.name;
+            let is_upper_static = var_ident.len() >= 2
+                && var_ident
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+            if (scopes.module_globals.contains(var_ident) || is_upper_static)
+                && !scopes.is_local_var(ref_line, reference.enclosing_symbol.as_deref(), var_ident)
+            {
+                out.push(StateWriteRecord {
+                    file_path: rel_path.to_string(),
+                    enclosing_symbol,
+                    raw_target: var_ident.clone(),
+                    scoped_alias: format!("{module_scope}::{var_ident}"),
+                    owner_resolved: true,
+                });
+            }
+        }
+    }
+
+    // 2. AST mutating method calls on receiver/global state (`store`, `set`, `insert`, `push`, etc.).
+    for call in &ext.calls {
+        let (call_line, _) = line_index.line_range(&call.span);
+        if !changed_lines_1based.contains(&call_line) {
+            continue;
+        }
+        let enclosing_symbol = scopes
+            .enclosing_callable_name(call_line)
+            .map(ToString::to_string)
+            .or_else(|| {
+                call.caller_symbol
+                    .as_deref()
+                    .map(|s| leaf_name(s).to_string())
+            })
+            .unwrap_or_else(|| module_scope.to_string());
+
+        if matches!(
+            call.callee_name.as_str(),
+            "store" | "set" | "insert" | "push" | "delete" | "clear" | "swap" | "append"
+        ) {
+            if let Some(ref recv) = call.receiver_expr {
+                let norm_recv = recv.trim();
+                if let Some((base, field)) = norm_recv.rsplit_once('.') {
+                    push_receiver_state_write(
+                        rel_path,
+                        &enclosing_symbol,
+                        base,
+                        field,
+                        call_line,
+                        call.caller_symbol.as_deref(),
+                        module_scope,
+                        scopes,
+                        out,
+                    );
+                } else {
+                    let is_upper_static = norm_recv.len() >= 2
+                        && norm_recv
+                            .chars()
+                            .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '_');
+                    if (scopes.module_globals.contains(norm_recv) || is_upper_static)
+                        && !scopes.is_local_var(call_line, call.caller_symbol.as_deref(), norm_recv)
+                    {
+                        out.push(StateWriteRecord {
+                            file_path: rel_path.to_string(),
+                            enclosing_symbol,
+                            raw_target: norm_recv.to_string(),
+                            scoped_alias: format!("{module_scope}::{norm_recv}"),
+                            owner_resolved: true,
+                        });
+                    }
+                }
+            }
+        } else if ext.language == "go"
+            && call.receiver_expr.as_deref() == Some("atomic")
+            && call.callee_name.starts_with("Store")
+        {
+            if let Some(slice) = src.get(call.span.start_byte..call.span.end_byte) {
+                if let Some(open) = slice.find('(') {
+                    if let Some(first_arg) = slice[open + 1..].split(',').next() {
+                        let ident = first_arg.trim().trim_start_matches('&');
+                        if scopes.module_globals.contains(ident)
+                            && !scopes.is_local_var(call_line, call.caller_symbol.as_deref(), ident)
+                        {
+                            out.push(StateWriteRecord {
+                                file_path: rel_path.to_string(),
+                                enclosing_symbol,
+                                raw_target: ident.to_string(),
+                                scoped_alias: format!("{module_scope}::{ident}"),
+                                owner_resolved: true,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
+fn push_receiver_state_write(
+    rel_path: &str,
+    enclosing_symbol: &str,
+    recv: &str,
+    field: &str,
+    line: u32,
+    scope_hint: Option<&str>,
+    module_scope: &str,
+    scopes: &AstFileScopes,
+    out: &mut Vec<StateWriteRecord>,
+) {
+    let recv_root = recv.split(['.', ':']).next().unwrap_or(recv).trim();
+    if let Some(owner_ty) = scopes.resolve_var_type(line, scope_hint, recv_root) {
+        out.push(StateWriteRecord {
+            file_path: rel_path.to_string(),
+            enclosing_symbol: enclosing_symbol.to_string(),
+            raw_target: field.to_string(),
+            scoped_alias: format!("{owner_ty}::{field}"),
+            owner_resolved: true,
+        });
+    } else if scopes.module_globals.contains(recv_root) {
+        out.push(StateWriteRecord {
+            file_path: rel_path.to_string(),
+            enclosing_symbol: enclosing_symbol.to_string(),
+            raw_target: format!("{recv_root}.{field}"),
+            scoped_alias: format!("{module_scope}::{recv_root}.{field}"),
+            owner_resolved: true,
+        });
+    } else {
+        out.push(StateWriteRecord {
+            file_path: rel_path.to_string(),
+            enclosing_symbol: enclosing_symbol.to_string(),
+            raw_target: field.to_string(),
+            scoped_alias: String::new(),
+            owner_resolved: false,
+        });
+    }
 }
 
 #[cfg(test)]
@@ -1749,11 +1930,26 @@ mod tests {
     }
 
     #[test]
-    fn parse_mode_defaults_off_and_recognizes_ablation_modes() {
-        assert_eq!(parse_semantic_conflict_mode(""), SemanticConflictMode::Off);
+    fn parse_mode_defaults_hybrid_and_recognizes_opt_out_and_ablation_modes() {
+        assert_eq!(
+            SemanticConflictMode::default(),
+            SemanticConflictMode::Hybrid
+        );
+        assert_eq!(
+            parse_semantic_conflict_mode(""),
+            SemanticConflictMode::Hybrid
+        );
         assert_eq!(parse_semantic_conflict_mode("0"), SemanticConflictMode::Off);
         assert_eq!(
+            parse_semantic_conflict_mode("off"),
+            SemanticConflictMode::Off
+        );
+        assert_eq!(
             parse_semantic_conflict_mode("false"),
+            SemanticConflictMode::Off
+        );
+        assert_eq!(
+            parse_semantic_conflict_mode("no"),
             SemanticConflictMode::Off
         );
         assert_eq!(
@@ -1786,6 +1982,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn detects_rust_signature_drift_against_opposite_branch_caller() {
         let base_lib = "pub fn compute_tax(amount: i64) -> i64 {\n    amount / 10\n}\n";
@@ -1796,15 +1993,17 @@ mod tests {
         let right_caller =
             "pub fn checkout(total: i64) -> i64 {\n    total + compute_tax(total)\n}\n";
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut sum_a = TargetSemanticSummary {
             target: "left".to_string(),
             ..Default::default()
         };
         analyze_file_delta(
             "src/tax.rs",
-            SourceLang::Rust,
+            "rust",
             Some(base_lib),
             Some(left_lib),
+            deadline,
             &mut sum_a,
         );
 
@@ -1814,9 +2013,10 @@ mod tests {
         };
         analyze_file_delta(
             "src/checkout.rs",
-            SourceLang::Rust,
+            "rust",
             Some(base_caller),
             Some(right_caller),
+            deadline,
             &mut sum_b,
         );
 
@@ -1831,7 +2031,7 @@ mod tests {
             &csr,
             SemanticConflictMode::Hybrid,
             16,
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         );
         assert!(!res.timed_out);
         assert!(res.findings.iter().any(|f| f.kind
@@ -1839,6 +2039,212 @@ mod tests {
             && f.shared_target == "compute_tax"));
     }
 
+    #[cfg(feature = "parse")]
+    #[test]
+    fn detects_ast_signature_drift_in_python_java_go_and_typescript() {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let csr = build_csr(2, &[]);
+        let a = empty_target("left", &[0]);
+        let b = empty_target("right", &[1]);
+
+        // Python
+        let mut py_a = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "pkg/tax.py",
+            "python",
+            Some("def compute_tax(amount: int) -> int:\n    return amount // 10\n"),
+            Some("def compute_tax(amount: int, rate_bps: int) -> int:\n    return amount * rate_bps // 10000\n"),
+            deadline,
+            &mut py_a,
+        );
+        let mut py_b = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "pkg/checkout.py",
+            "python",
+            Some("from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total\n"),
+            Some("from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total + compute_tax(total)\n"),
+            deadline,
+            &mut py_b,
+        );
+        let py_res = analyze_pair_semantic_interference(
+            &a,
+            &py_a,
+            &b,
+            &py_b,
+            &csr,
+            SemanticConflictMode::Hybrid,
+            16,
+            deadline,
+        );
+        assert!(
+            py_res.findings.iter().any(|f| f.kind
+                == SemanticInterferenceKind::SignatureContractDrift
+                && f.shared_target == "compute_tax"),
+            "expected Python SignatureContractDrift, got: {:?}",
+            py_res.findings
+        );
+
+        // Java
+        let mut java_a = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/billing/Tax.java",
+            "java",
+            Some("package billing;\npublic class Tax {\n    public static int computeTax(int amount) {\n        return amount / 10;\n    }\n}\n"),
+            Some("package billing;\npublic class Tax {\n    public static int computeTax(int amount, int rateBps) {\n        return amount * rateBps / 10000;\n    }\n}\n"),
+            deadline,
+            &mut java_a,
+        );
+        let mut java_b = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/billing/Checkout.java",
+            "java",
+            Some("package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt;\n    }\n}\n"),
+            Some("package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt + Tax.computeTax(amt);\n    }\n}\n"),
+            deadline,
+            &mut java_b,
+        );
+        let java_res = analyze_pair_semantic_interference(
+            &a,
+            &java_a,
+            &b,
+            &java_b,
+            &csr,
+            SemanticConflictMode::Hybrid,
+            16,
+            deadline,
+        );
+        assert!(
+            java_res.findings.iter().any(|f| f.kind
+                == SemanticInterferenceKind::SignatureContractDrift
+                && f.shared_target.contains("computeTax")),
+            "expected Java SignatureContractDrift, got: {:?}",
+            java_res.findings
+        );
+
+        // Go
+        let mut go_a = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "pkg/billing/tax.go",
+            "go",
+            Some("package billing\nfunc ComputeTax(amount int) int {\n    return amount / 10\n}\n"),
+            Some("package billing\nfunc ComputeTax(amount int, rateBps int) int {\n    return amount * rateBps / 10000\n}\n"),
+            deadline,
+            &mut go_a,
+        );
+        let mut go_b = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "pkg/billing/checkout.go",
+            "go",
+            Some("package billing\nfunc Checkout(total int) int {\n    return total\n}\n"),
+            Some("package billing\nfunc Checkout(total int) int {\n    return total + ComputeTax(total)\n}\n"),
+            deadline,
+            &mut go_b,
+        );
+        let go_res = analyze_pair_semantic_interference(
+            &a,
+            &go_a,
+            &b,
+            &go_b,
+            &csr,
+            SemanticConflictMode::Hybrid,
+            16,
+            deadline,
+        );
+        assert!(
+            go_res.findings.iter().any(|f| f.kind
+                == SemanticInterferenceKind::SignatureContractDrift
+                && f.shared_target == "ComputeTax"),
+            "expected Go SignatureContractDrift, got: {:?}",
+            go_res.findings
+        );
+
+        // TypeScript
+        let mut ts_a = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/billing/tax.ts",
+            "typescript",
+            Some("export function computeTax(amount: number): number {\n  return amount / 10;\n}\n"),
+            Some("export function computeTax(amount: number, rateBps: number): number {\n  return (amount * rateBps) / 10000;\n}\n"),
+            deadline,
+            &mut ts_a,
+        );
+        let mut ts_b = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/billing/checkout.ts",
+            "typescript",
+            Some("import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total;\n}\n"),
+            Some("import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total + computeTax(total);\n}\n"),
+            deadline,
+            &mut ts_b,
+        );
+        let ts_res = analyze_pair_semantic_interference(
+            &a,
+            &ts_a,
+            &b,
+            &ts_b,
+            &csr,
+            SemanticConflictMode::Hybrid,
+            16,
+            deadline,
+        );
+        assert!(
+            ts_res.findings.iter().any(|f| f.kind
+                == SemanticInterferenceKind::SignatureContractDrift
+                && f.shared_target == "computeTax"),
+            "expected TypeScript SignatureContractDrift, got: {:?}",
+            ts_res.findings
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn unrelated_modules_with_same_leaf_name_do_not_trigger_false_signature_drift() {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        // Branch A changes `auth::validate` signature.
+        let mut sum_a = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/auth/validator.rs",
+            "rust",
+            Some("pub fn validate(token: &str) -> bool {\n    !token.is_empty()\n}\n"),
+            Some("pub fn validate(token: &str, strict: bool) -> bool {\n    strict && !token.is_empty()\n}\n"),
+            deadline,
+            &mut sum_a,
+        );
+
+        // Branch B calls `billing::validate` from an unrelated module.
+        let mut sum_b = TargetSemanticSummary::default();
+        analyze_file_delta(
+            "src/checkout/handler.rs",
+            "rust",
+            Some("use crate::billing::validate;\npub fn handle(amt: i64) -> bool {\n    amt > 0\n}\n"),
+            Some("use crate::billing::validate;\npub fn handle(amt: i64) -> bool {\n    validate(amt)\n}\n"),
+            deadline,
+            &mut sum_b,
+        );
+
+        let csr = build_csr(2, &[]);
+        let a = empty_target("left", &[0]);
+        let b = empty_target("right", &[1]);
+        let res = analyze_pair_semantic_interference(
+            &a,
+            &sum_a,
+            &b,
+            &sum_b,
+            &csr,
+            SemanticConflictMode::Hybrid,
+            16,
+            deadline,
+        );
+        assert!(
+            !res.findings
+                .iter()
+                .any(|f| f.kind == SemanticInterferenceKind::SignatureContractDrift),
+            "unrelated modules with same leaf name must not produce false SignatureContractDrift: {:?}",
+            res.findings
+        );
+    }
+
+    #[cfg(feature = "parse")]
     #[test]
     fn scoped_alias_filtering_eliminates_distinct_struct_field_false_positives() {
         let base_order = "struct Order { status: i32 }\nimpl Order {\n    fn cancel(&mut self) {\n        self.status = 0;\n    }\n}\n";
@@ -1847,20 +2253,23 @@ mod tests {
         let base_ship = "struct Shipment { status: i32 }\nimpl Shipment {\n    fn dispatch(&mut self) {\n        self.status = 0;\n    }\n}\n";
         let right_ship = "struct Shipment { status: i32 }\nimpl Shipment {\n    fn dispatch(&mut self) {\n        self.status = 3;\n    }\n}\n";
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut sum_a = TargetSemanticSummary::default();
         analyze_file_delta(
             "src/order.rs",
-            SourceLang::Rust,
+            "rust",
             Some(base_order),
             Some(left_order),
+            deadline,
             &mut sum_a,
         );
         let mut sum_b = TargetSemanticSummary::default();
         analyze_file_delta(
             "src/shipment.rs",
-            SourceLang::Rust,
+            "rust",
             Some(base_ship),
             Some(right_ship),
+            deadline,
             &mut sum_b,
         );
 
@@ -1877,7 +2286,7 @@ mod tests {
             &csr,
             SemanticConflictMode::CallGraph,
             16,
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         );
         assert!(cg
             .findings
@@ -1894,7 +2303,7 @@ mod tests {
             &csr,
             SemanticConflictMode::AliasFiltered,
             16,
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         );
         assert!(alias.findings.is_empty());
 
@@ -1906,32 +2315,36 @@ mod tests {
             &csr,
             SemanticConflictMode::Hybrid,
             16,
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         );
         assert!(hybrid.findings.is_empty());
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn detects_same_struct_shared_state_override_in_go_and_ts() {
-        // Go: two methods on *BillingConfig concurrently mutate cfg.TaxRate.
+        // Go: two methods on *BillingConfig concurrently mutate c.TaxRate.
         let base_go = "package billing\ntype BillingConfig struct { TaxRate int }\nfunc (c *BillingConfig) ApplyPromo() {\n}\nfunc (c *BillingConfig) ApplyRegion() {\n}\n";
         let left_go = "package billing\ntype BillingConfig struct { TaxRate int }\nfunc (c *BillingConfig) ApplyPromo() {\n    c.TaxRate = 5\n}\nfunc (c *BillingConfig) ApplyRegion() {\n}\n";
         let right_go = "package billing\ntype BillingConfig struct { TaxRate int }\nfunc (c *BillingConfig) ApplyPromo() {\n}\nfunc (c *BillingConfig) ApplyRegion() {\n    c.TaxRate = 12\n}\n";
 
+        let deadline = Instant::now() + Duration::from_secs(5);
         let mut sum_a = TargetSemanticSummary::default();
         analyze_file_delta(
             "billing.go",
-            SourceLang::Go,
+            "go",
             Some(base_go),
             Some(left_go),
+            deadline,
             &mut sum_a,
         );
         let mut sum_b = TargetSemanticSummary::default();
         analyze_file_delta(
             "billing.go",
-            SourceLang::Go,
+            "go",
             Some(base_go),
             Some(right_go),
+            deadline,
             &mut sum_b,
         );
 
@@ -1947,7 +2360,7 @@ mod tests {
             &csr,
             SemanticConflictMode::AliasFiltered,
             16,
-            Instant::now() + Duration::from_secs(5),
+            deadline,
         );
         assert!(res
             .findings
@@ -1991,5 +2404,49 @@ mod tests {
             Instant::now() + Duration::from_secs(5),
         );
         assert!(alias_only.findings.is_empty());
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn dispatches_all_linked_devmap_extract_grammars() {
+        let supported = supported_grammar_set();
+        assert!(
+            supported.len() >= 33,
+            "expected at least 33 built-in linked grammars, got {}",
+            supported.len()
+        );
+        for (path, expected) in [
+            ("a.py", "python"),
+            ("a.java", "java"),
+            ("a.rs", "rust"),
+            ("a.go", "go"),
+            ("a.ts", "typescript"),
+            ("a.kt", "kotlin"),
+            ("a.swift", "swift"),
+            ("a.rb", "ruby"),
+            ("a.cs", "csharp"),
+            ("a.cpp", "cpp"),
+            ("a.sql", "sql"),
+            ("a.sh", "shell"),
+            ("a.proto", "protobuf"),
+        ] {
+            assert_eq!(
+                detect_supported_language(path),
+                Some(expected),
+                "path={path}"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn no_parse_feature_marks_parse_unavailable() {
+        let target = empty_target("left", &[0]);
+        let sum = collect_target_semantic_summary(
+            Path::new("."),
+            &target,
+            Instant::now() + Duration::from_secs(5),
+        );
+        assert!(sum.parse_unavailable);
     }
 }

@@ -30,6 +30,7 @@ type PhpTarget = (String, String, SymbolKind);
 /// Every table is a tracked dependency bucket (like `CSharpIndex`), so a
 /// file whose resolution read a PHP FQN is re-resolved when that FQN's
 /// declarations change instead of being reused from a stale snapshot.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(super) struct PhpNamespaceIndex {
     /// Every declared PHP namespace path (plus all backslash prefixes:
     /// `"Acme\\Core"` inserts `"Acme"` and `"Acme\\Core"`).

@@ -1230,7 +1230,7 @@ only where a row lists `git_processes`.
 <!-- perf-table:start committed-baselines -->
 | Runner class | OS / Arch | Benches | Total rows | Sample commit(s) | Smoke? |
 | --- | --- | ---: | ---: | --- | --- |
-| `linux-x86_64` | `linux/x86_64` | 18 | 188 | `20ffb148` | smoke (N=3) |
+| `linux-x86_64` | `linux/x86_64` | 21 | 205 | `20ffb148` | smoke (N=3) |
 | `local-macos-aarch64` | `macos/aarch64` | 12 | 91 | `011ac9a2`, `c462eda6`, `43f54d7f`, `920c25c3` | full |
 
 | Host class | Commit | Bench | Row | min-of-N | Counters |

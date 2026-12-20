@@ -13,7 +13,7 @@
   import { describeFailure } from "../ui/copy/describeFailure";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
-  import { hostOSFromUserAgent } from "../platform";
+  import Checkbox from "./Checkbox.svelte";
   import Skeleton from "./Skeleton.svelte";
   import {
     applyAgentConnect,
@@ -28,6 +28,7 @@
     hasInstalledPlugins,
     pluginBundleConfirmText,
     pluginBundleSummary,
+    type ConnectOptions,
     type ConnectPlan,
     type ConnectResult,
     type PluginPlan,
@@ -48,6 +49,11 @@
   let copyNote = $state<string | null>(null);
   let commandsNote = $state<{ id: string; text: string } | null>(null);
   let loaded = $state(false);
+  let includePlugins = $state(false);
+
+  function connectOptions(): ConnectOptions {
+    return { include_plugins: includePlugins };
+  }
 
   function failure(verb: string, object: string, cause: unknown): string {
     const copy = describeFailure({ verb, object }, cause);
@@ -59,7 +65,7 @@
     loading = true;
     try {
       const [connectOutcome, pluginOutcome] = await Promise.allSettled([
-        getAgentConnectPlan(),
+        getAgentConnectPlan(connectOptions()),
         getPluginBundlePlan({ operation: "install" }),
       ]);
       if (connectOutcome.status === "fulfilled") {
@@ -93,7 +99,7 @@
     if (!ok) return;
     applying = true;
     try {
-      const outcome = await applyAgentConnect();
+      const outcome = await applyAgentConnect(connectOptions());
       results = outcome.results;
       plan = outcome.plan;
       error = null;
@@ -137,7 +143,7 @@
       pluginError = null;
       // Refresh MCP connect plan so duplicate registration cleanup is visible immediately.
       try {
-        plan = await getAgentConnectPlan();
+        plan = await getAgentConnectPlan(connectOptions());
         error = null;
       } catch (cause) {
         error = failure("check", "the agent connection", cause);
@@ -151,8 +157,7 @@
 
   async function copyPrompt() {
     if (!plan) return;
-    const windows = hostOSFromUserAgent() === "windows";
-    copyNote = (await copyText(buildSetupPrompt(plan, windows)))
+    copyNote = (await copyText(buildSetupPrompt(plan)))
       ? "Copied. Paste it into Claude Code, Codex, Cursor, or Antigravity."
       : "Couldn't copy. Try again.";
   }
@@ -192,6 +197,17 @@
       binaries into <span class="font-mono">~/.local/bin</span> and registers the server with each
       agent's own command or config. Previewed first; nothing is written until you confirm.
     </p>
+
+    <Checkbox
+      testId="include-plugins-toggle"
+      label="Include offline plugin bundles (Claude Code, Cursor, Antigravity, Codex)"
+      checked={includePlugins}
+      disabled={loading || applying}
+      onchange={(next) => {
+        includePlugins = next;
+        void refresh();
+      }}
+    />
 
     {#if error}
       <div class="gp-notice" data-tone="danger" role="alert">{error}</div>

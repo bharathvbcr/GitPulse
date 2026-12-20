@@ -27,6 +27,7 @@
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { consumePaletteOpenSignal } from "../palette/openRequest";
 
   /**
    * The view bar's search field shows this same palette inline, as a results
@@ -46,7 +47,13 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let {
+    openSignal = 0,
+    initialQuery = "",
+    onClone,
+    onRebase,
+    dropdown = null,
+  }: { openSignal?: number; initialQuery?: string; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -294,9 +301,10 @@
   }
 
   $effect(() => {
-    if (openSignal > servedSignal) {
-      servedSignal = openSignal;
-      untrack(requestOpen);
+    const next = consumePaletteOpenSignal(openSignal, servedSignal, initialQuery);
+    if (next.shouldOpen) {
+      servedSignal = next.servedSignal;
+      untrack(() => requestOpen(next.initialQuery));
     }
   });
   // Inline, each opening is a fresh session, as `requestOpen` is for the

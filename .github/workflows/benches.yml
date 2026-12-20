@@ -108,27 +108,16 @@ jobs:
         shell: bash
         run: |
           set -uo pipefail
-          mkdir -p "$GITPULSE_BENCH_JSON_DIR" bench-diagnostics
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
           failed=0
           for bench in $BENCHES; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
             echo "::endgroup::"
           done
-          for bench in $DIAG_BENCHES; do
-            echo "::group::cargo bench --bench $bench (diagnostic)"
-            GITPULSE_BENCH_JSON_DIR=bench-diagnostics cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
-            echo "::endgroup::"
-          done
-          if command -v devmap >/dev/null 2>&1; then
-            echo "::group::cargo bench --bench worktree_create"
-            GITPULSE_BENCH_JSON_DIR=bench-diagnostics cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench worktree_create -- --smoke || failed=1
-            echo "::endgroup::"
-          fi
           exit "$failed"
         env:
-          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history graph_diff graph_spawns graph_window idle_wakeups leak_scan live_index mcp_protocol notify_stdin_bench repo_read terminal_pty watcher worktree_teardown
-          DIAG_BENCHES: git_inprocess_reads graph_hit_path
+          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
 
       - name: Run extended real-repo and idle-soak benchmarks (smoke)
         shell: bash

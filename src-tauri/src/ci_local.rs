@@ -307,12 +307,14 @@ fn find_go_modules(repo_root: &Path) -> Vec<Option<String>> {
 }
 
 /// Optional `[land_queue]` section in `.waylode/ci.toml` controlling how
-/// scratch verification treats narrowed (`"passed-affected"`) verdicts.
+/// scratch verification treats narrowed (`"passed-affected"`) verdicts and
+/// which target branches require scratch verification.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarativeLandQueueConfig {
     pub scratch_verification_policy: Option<crate::engine::land_queue::ScratchVerificationPolicy>,
     pub target_branch_policies:
         std::collections::BTreeMap<String, crate::engine::land_queue::ScratchVerificationPolicy>,
+    pub protected_branches: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -757,6 +759,19 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                     .get_or_insert_with(DeclarativeLandQueueConfig::default);
                 if key == "scratch_verification_policy" {
                     lq.scratch_verification_policy = Some(parse_policy_value(val, line_no)?);
+                } else if key == "protected_branches" {
+                    let branches = parse_toml_string_array(val)?;
+                    for branch in branches {
+                        let trimmed = branch.trim();
+                        if trimmed.is_empty() {
+                            return Err(format!(
+                                "Empty branch name in [land_queue].protected_branches on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into());
+                        }
+                        lq.protected_branches.push(trimmed.to_string());
+                    }
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -829,6 +844,9 @@ fn nextest_installed() -> bool {
 
 /// Upgrades planned `cargo test` steps to `cargo nextest run` when `cargo-nextest`
 /// is installed (and not disabled in `.waylode/ci.toml`).
+///
+/// Steps that are already planned as `cargo nextest run` (for example narrowed
+/// `-E` filter steps emitted by `plan_ci_from_affected`) are left untouched.
 fn apply_nextest_if_installed(steps: &mut [CiStep], use_nextest: bool) {
     if !use_nextest {
         return;
@@ -848,6 +866,9 @@ fn apply_nextest_if_installed(steps: &mut [CiStep], use_nextest: bool) {
             new_args.push(arg.clone());
         }
         step.args = new_args;
+        if step.name.contains("nextest") {
+            continue;
+        }
         if let Some(rest) = step.name.strip_prefix("Rust tests (") {
             step.name = format!("Rust tests (nextest — {rest}");
         } else {
@@ -1065,53 +1086,110 @@ fn base_test_step_name(name: &str) -> &str {
     }
 }
 
+fn is_valid_rust_ident(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit())
+        && s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+}
+
+fn is_valid_rust_target_name(s: &str) -> bool {
+    !s.is_empty()
+        && !s.starts_with(|c: char| c.is_ascii_digit() || c == '-')
+        && s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
 /// Cargo integration-test target name for `tests/foo.rs` → `foo`. Cargo names an
 /// auto-discovered target by its file stem verbatim, so `tests/my-test.rs` is
 /// `--test my-test`; `my_test` would be "no test target named".
+///
+/// Malformed target names (whitespace, punctuation, DSL metacharacters) return
+/// `None` so callers fail closed rather than injecting invalid filter syntax.
 fn rust_integration_test_name(path: &str) -> Option<String> {
     let norm = path.replace('\\', "/");
     let file = norm.rsplit('/').next()?;
-    if !file.ends_with(".rs") {
-        return None;
-    }
+    let stem = file.strip_suffix(".rs")?;
     let parent = norm.rsplit_once('/')?.0;
     let in_tests_dir = parent == "tests" || parent.ends_with("/tests");
-    if !in_tests_dir {
+    if !in_tests_dir || !is_valid_rust_target_name(stem) {
         return None;
     }
-    Some(file.trim_end_matches(".rs").to_string())
+    Some(stem.to_string())
 }
 
-/// The module-name filter for a unit-test file, or why there is none.
+/// Resolved unit-test target for a single Rust file under `src/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RustUnitTarget {
+    /// `src/lib.rs` (crate library root): maps to `--lib` / `kind(lib)`.
+    FullLib,
+    /// A module-path filter such as `bar` or `engine::`.
+    ModuleFilter(String),
+}
+
+/// The unit-test target for a Rust file under `src/`, or why there is none.
 ///
 /// Only a file under a `src/` directory holds unit tests; `tests/sub/x.rs`
 /// (not a cargo target), `benches/`, `examples/` and `build.rs` do not, and a
-/// substring filter built from their stems would run something unrelated. The
-/// stem must also be a Rust identifier a test path can contain, and not one of
-/// the non-module stems in [`NON_FILTER_STEMS`].
-fn rust_unit_filter(path: &str) -> Result<String, String> {
+/// substring filter built from their stems would run something unrelated.
+///
+/// - `src/<path>/mod.rs` resolves to its parent module path (e.g.
+///   `src/engine/mod.rs` → `engine::`).
+/// - `src/lib.rs` maps to [`RustUnitTarget::FullLib`].
+/// - `src/main.rs`, `src/mod.rs`, and invalid identifiers fail closed.
+fn rust_unit_filter(path: &str) -> Result<RustUnitTarget, String> {
     let norm = path.replace('\\', "/");
     let (parent, file) = norm.rsplit_once('/').unwrap_or(("", norm.as_str()));
-    let dirs: Vec<&str> = parent.split('/').collect();
-    let in_src = dirs.contains(&"src")
-        && !dirs
-            .iter()
-            .any(|d| matches!(*d, "tests" | "benches" | "examples"));
-    if !in_src {
+    let Some(raw_stem) = file.strip_suffix(".rs") else {
         return Err(format!(
             "affected Rust file {path} is not a unit-test file under src/ or an integration target"
         ));
+    };
+    let dirs: Vec<&str> = parent.split('/').filter(|d| !d.is_empty()).collect();
+    let src_idx = dirs.iter().rposition(|d| *d == "src");
+    let in_src = src_idx.is_some()
+        && !dirs
+            .iter()
+            .any(|d| matches!(*d, "tests" | "benches" | "examples"));
+    let Some(src_idx) = src_idx.filter(|_| in_src) else {
+        return Err(format!(
+            "affected Rust file {path} is not a unit-test file under src/ or an integration target"
+        ));
+    };
+    let rel_dirs = &dirs[src_idx + 1..];
+    let stem = raw_stem.replace('-', "_");
+
+    if stem == "lib" && rel_dirs.is_empty() {
+        return Ok(RustUnitTarget::FullLib);
     }
-    let stem = file.strip_suffix(".rs").unwrap_or(file).replace('-', "_");
-    let identifier = !stem.is_empty()
-        && !stem.starts_with(|c: char| c.is_ascii_digit())
-        && stem.chars().all(|c| c.is_ascii_alphanumeric() || c == '_');
-    if !identifier || NON_FILTER_STEMS.contains(&stem.as_str()) {
+
+    if stem == "mod" {
+        if rel_dirs.is_empty() {
+            return Err(format!(
+                "affected Rust unit-test file {path} has no parent module under src/"
+            ));
+        }
+        let mut segments = Vec::with_capacity(rel_dirs.len());
+        for dir in rel_dirs {
+            let seg = dir.replace('-', "_");
+            if !is_valid_rust_ident(&seg) || NON_FILTER_STEMS.contains(&seg.as_str()) {
+                return Err(format!(
+                    "affected Rust unit-test file {path} has invalid module segment `{dir}`"
+                ));
+            }
+            segments.push(seg);
+        }
+        return Ok(RustUnitTarget::ModuleFilter(format!(
+            "{}::",
+            segments.join("::")
+        )));
+    }
+
+    if !is_valid_rust_ident(&stem) || NON_FILTER_STEMS.contains(&stem.as_str()) {
         return Err(format!(
             "affected Rust unit-test file {path} has no module name a cargo filter could match"
         ));
     }
-    Ok(stem)
+    Ok(RustUnitTarget::ModuleFilter(stem))
 }
 
 fn frontend_test_args(paths: &[String]) -> Vec<String> {
@@ -1120,84 +1198,218 @@ fn frontend_test_args(paths: &[String]) -> Vec<String> {
     args
 }
 
-/// How a narrowed `cargo test` can honestly name a set of affected Rust test
-/// files. Cargo has no multi-file path filter and `--test` excludes the lib
-/// target, so only two shapes exist; every other shape is [`Err`] so the planner
-/// widens to the full suite instead of silently running something smaller than
-/// what was asked for.
-#[derive(Debug, PartialEq, Eq)]
-enum RustScope {
-    /// Integration targets only: `--test a --test b`.
-    Integration(Vec<String>),
-    /// Exactly one unit-test file, named by a module-path substring filter.
-    UnitFilter(String),
+/// Maximum number of per-module `cargo test --lib -- <module>` sub-steps emitted
+/// on the non-nextest fallback path before widening unit filters to a single
+/// `cargo test --lib` step to avoid excessive sequential Cargo invocations.
+const MAX_SPLIT_CARGO_UNIT_STEPS: usize = 8;
+
+/// Combined narrowed scope for a set of affected Rust test files.
+///
+/// Holds zero or more resolved unit-module filters, an optional `full_lib` flag
+/// for `src/lib.rs`, and zero or more auto-discovered integration targets.
+/// Any unresolvable Rust path (`main.rs`, `build.rs`, `benches/`, `examples/`,
+/// invalid identifiers) causes [`rust_scope`] to return `Err` so the planner
+/// fails closed to the full suite.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+struct RustScope {
+    /// Resolved unit-module filters (e.g. `bar`, `engine::`), sorted and deduped.
+    /// Empty when `full_lib` is true.
+    unit_filters: Vec<String>,
+    /// True when `src/lib.rs` is affected, requiring the full lib target.
+    full_lib: bool,
+    /// Integration test binary target names (e.g. `smoke`, `my-test`), sorted and deduped.
+    integration_targets: Vec<String>,
 }
 
-/// Stems that are not module names: `src/x/mod.rs`, `src/lib.rs` and
-/// `src/main.rs` would become the cargo filter `mod`/`lib`/`main`, which matches
-/// (nearly) no test, so the step would exit 0 having run nothing.
+/// Stems that are not standalone module names: `mod`, `lib`, and `main`.
+/// `src/<path>/mod.rs` and `src/lib.rs` are handled explicitly in
+/// [`rust_unit_filter`]; `src/main.rs`, `src/mod.rs`, and nested `lib.rs`
+/// remain fail-closed.
 const NON_FILTER_STEMS: &[&str] = &["mod", "lib", "main"];
 
 fn rust_scope(paths: &[String]) -> Result<RustScope, String> {
-    let mut integration = Vec::new();
-    let mut unit = Vec::new();
+    if paths.is_empty() {
+        return Err("no affected Rust test files".to_string());
+    }
+    let mut scope = RustScope::default();
     for path in paths {
-        match rust_integration_test_name(path) {
-            Some(name) => integration.push(name),
-            None => unit.push(path.as_str()),
-        }
-    }
-    integration.sort();
-    integration.dedup();
-    unit.sort_unstable();
-    unit.dedup();
-
-    if !integration.is_empty() && !unit.is_empty() {
-        return Err(format!(
-            "affected Rust tests mix integration targets ({}) with unit-test files ({}) — cargo cannot run both as one narrowed command",
-            integration.join(", "),
-            unit.join(", ")
-        ));
-    }
-    if unit.len() > 1 {
-        return Err(format!(
-            "affected Rust unit-test files cannot be path-filtered together ({})",
-            unit.join(", ")
-        ));
-    }
-    if let Some(path) = unit.first() {
-        return rust_unit_filter(path).map(RustScope::UnitFilter);
-    }
-    Ok(RustScope::Integration(integration))
-}
-
-fn rust_test_args(manifest: &str, scope: &RustScope) -> Vec<String> {
-    let mut args = vec![
-        "test".into(),
-        "--manifest-path".into(),
-        manifest.to_string(),
-    ];
-    match scope {
-        RustScope::Integration(names) => {
-            for name in names {
-                args.push("--test".into());
-                args.push(name.clone());
+        if let Some(name) = rust_integration_test_name(path) {
+            scope.integration_targets.push(name);
+        } else {
+            match rust_unit_filter(path)? {
+                RustUnitTarget::FullLib => scope.full_lib = true,
+                RustUnitTarget::ModuleFilter(filter) => scope.unit_filters.push(filter),
             }
         }
-        RustScope::UnitFilter(stem) => {
-            args.push("--".into());
-            args.push(stem.clone());
+    }
+    scope.integration_targets.sort();
+    scope.integration_targets.dedup();
+    if scope.full_lib {
+        // Full lib target (`--lib` / `kind(lib)`) already subsumes every unit filter.
+        scope.unit_filters.clear();
+    } else {
+        scope.unit_filters.sort();
+        scope.unit_filters.dedup();
+    }
+    if !scope.full_lib && scope.unit_filters.is_empty() && scope.integration_targets.is_empty() {
+        return Err("no resolvable affected Rust test targets".to_string());
+    }
+    Ok(scope)
+}
+
+/// Builds a validated `cargo nextest run -E <expr>` filterset expression
+/// covering every unit filter, full-lib target, and integration binary in `scope`.
+fn nextest_filter_expr(scope: &RustScope) -> String {
+    let mut clauses = Vec::new();
+    if scope.full_lib {
+        clauses.push("kind(lib)".to_string());
+    } else {
+        for module in &scope.unit_filters {
+            debug_assert!(module
+                .trim_end_matches("::")
+                .split("::")
+                .all(is_valid_rust_ident));
+            clauses.push(format!("kind(lib) & test({module})"));
         }
     }
-    args
+    for target in &scope.integration_targets {
+        debug_assert!(is_valid_rust_target_name(target));
+        clauses.push(format!("kind(test) & binary({target})"));
+    }
+    if clauses.len() == 1 {
+        clauses.remove(0)
+    } else {
+        clauses
+            .into_iter()
+            .map(|c| if c.contains('&') { format!("({c})") } else { c })
+            .collect::<Vec<_>>()
+            .join(" | ")
+    }
+}
+
+fn rust_step_label(sub_label: Option<&str>, detail: &str) -> String {
+    match sub_label {
+        Some(sub) => format!("Rust tests ({sub} — {detail})"),
+        None => format!("Rust tests ({detail})"),
+    }
+}
+
+/// Builds narrowed Rust test step(s) for `scope`.
+///
+/// - When `use_nextest` is true, emits a single `cargo nextest run --manifest-path <manifest> -E <expr>` step.
+/// - When `use_nextest` is false, emits split `cargo test` steps: one `--lib -- <module>`
+///   step per unit filter (or a single `--lib` step when `full_lib` is true or unit
+///   filters exceed [`MAX_SPLIT_CARGO_UNIT_STEPS`]), plus one `--test <name>...` step
+///   when integration targets are present.
+fn rust_test_steps(
+    manifest: &str,
+    scope: &RustScope,
+    affected_count: usize,
+    sub_label: Option<&str>,
+    use_nextest: bool,
+) -> Vec<CiStep> {
+    if use_nextest {
+        let expr = nextest_filter_expr(scope);
+        return vec![CiStep {
+            name: rust_step_label(sub_label, &format!("nextest — {affected_count} affected")),
+            program: "cargo".into(),
+            args: vec![
+                "nextest".into(),
+                "run".into(),
+                "--manifest-path".into(),
+                manifest.to_string(),
+                "-E".into(),
+                expr,
+            ],
+        }];
+    }
+
+    let mut steps = Vec::new();
+    let collapse_to_full_lib =
+        scope.full_lib || scope.unit_filters.len() > MAX_SPLIT_CARGO_UNIT_STEPS;
+
+    if collapse_to_full_lib {
+        steps.push(CiStep {
+            name: rust_step_label(sub_label, "lib"),
+            program: "cargo".into(),
+            args: vec![
+                "test".into(),
+                "--manifest-path".into(),
+                manifest.to_string(),
+                "--lib".into(),
+            ],
+        });
+    } else {
+        for filter in &scope.unit_filters {
+            steps.push(CiStep {
+                name: rust_step_label(sub_label, &format!("unit: {filter}")),
+                program: "cargo".into(),
+                args: vec![
+                    "test".into(),
+                    "--manifest-path".into(),
+                    manifest.to_string(),
+                    "--lib".into(),
+                    "--".into(),
+                    filter.clone(),
+                ],
+            });
+        }
+    }
+
+    if !scope.integration_targets.is_empty() {
+        let mut args = vec![
+            "test".into(),
+            "--manifest-path".into(),
+            manifest.to_string(),
+        ];
+        for name in &scope.integration_targets {
+            args.push("--test".into());
+            args.push(name.clone());
+        }
+        steps.push(CiStep {
+            name: rust_step_label(
+                sub_label,
+                &format!("integration: {}", scope.integration_targets.join(", ")),
+            ),
+            program: "cargo".into(),
+            args,
+        });
+    }
+
+    steps
+}
+
+fn cargo_step_manifest(args: &[String]) -> Option<&str> {
+    args.windows(2)
+        .find(|w| w[0] == "--manifest-path")
+        .map(|w| w[1].as_str())
+}
+
+fn rust_step_sub_label(step_name: &str) -> Option<&str> {
+    step_name
+        .strip_prefix("Rust tests (")
+        .and_then(|rest| rest.strip_suffix(')'))
+        .filter(|s| !s.is_empty())
 }
 
 fn python_test_args(paths: &[String]) -> Vec<String> {
     paths.to_vec()
 }
 
-fn go_test_args(paths: &[String]) -> Vec<String> {
-    let mut pkgs: Vec<String> = paths
+fn go_step_subdir(args: &[String]) -> Option<String> {
+    args.windows(2)
+        .find(|w| w[0] == "-C")
+        .map(|w| {
+            w[1].replace('\\', "/")
+                .trim_start_matches("./")
+                .trim_matches('/')
+                .to_string()
+        })
+        .filter(|s| !s.is_empty())
+}
+
+fn go_test_args_for_subdir(subdir: Option<&str>, rel_paths: &[String]) -> Vec<String> {
+    let mut pkgs: Vec<String> = rel_paths
         .iter()
         .map(|p| {
             let norm = p.replace('\\', "/");
@@ -1211,8 +1423,54 @@ fn go_test_args(paths: &[String]) -> Vec<String> {
     pkgs.sort();
     pkgs.dedup();
     let mut args = vec!["test".to_string()];
+    if let Some(dir) = subdir {
+        args.push("-C".into());
+        args.push(dir.to_string());
+    }
     args.extend(pkgs);
     args
+}
+
+/// Maps each affected Go test file to its owning planned Go test step (longest
+/// matching `-C <subdir>/` prefix, or the root Go module when present).
+///
+/// Returns `Err(orphans)` if one or more affected Go files belong to no planned
+/// Go module so the planner fails closed instead of silently dropping them.
+fn assign_go_paths_to_modules(
+    go_subdirs: &[Option<String>],
+    paths: &[String],
+) -> Result<std::collections::BTreeMap<Option<String>, Vec<String>>, Vec<String>> {
+    let has_root = go_subdirs.iter().any(Option::is_none);
+    let mut subdirs: Vec<&str> = go_subdirs.iter().filter_map(Option::as_deref).collect();
+    // Match deepest sub-module prefix first so nested `go.mod` directories own their files.
+    subdirs.sort_by(|a, b| b.len().cmp(&a.len()).then_with(|| a.cmp(b)));
+
+    let mut assigned: std::collections::BTreeMap<Option<String>, Vec<String>> =
+        std::collections::BTreeMap::new();
+    let mut orphans = Vec::new();
+
+    for path in paths {
+        let norm = path.replace('\\', "/");
+        let trimmed = norm.trim_start_matches("./");
+        let matched_subdir = subdirs.iter().find_map(|dir| {
+            trimmed
+                .strip_prefix(dir)
+                .and_then(|rest| rest.strip_prefix('/'))
+                .map(|rel| ((*dir).to_string(), rel.to_string()))
+        });
+        if let Some((dir, rel)) = matched_subdir {
+            assigned.entry(Some(dir)).or_default().push(rel);
+        } else if has_root {
+            assigned.entry(None).or_default().push(trimmed.to_string());
+        } else {
+            orphans.push(path.clone());
+        }
+    }
+
+    if !orphans.is_empty() {
+        return Err(orphans);
+    }
+    Ok(assigned)
 }
 
 /// Compose a plan from an already-fetched affected-tests report.
@@ -1223,6 +1481,7 @@ pub fn plan_ci_from_affected(
     repo_root: &Path,
     seeds: &[String],
     affected: &crate::codeintel::CodeintelAffectedTests,
+    use_nextest: bool,
 ) -> CiPlan {
     let mut steps = plan_ci_steps(repo_root);
     let seed_owned = seeds.to_vec();
@@ -1288,9 +1547,8 @@ pub fn plan_ci_from_affected(
         };
     }
 
-    // A Rust path set cargo cannot name as one narrowed command (mixed
-    // integration + unit files, several unit files, a `mod`/`lib`/`main` stem)
-    // fails closed: narrowing it would drop a file or run zero tests.
+    // Any unresolvable Rust path (`main.rs`, `build.rs`, `benches/`, `examples/`,
+    // invalid identifiers) fails closed: narrowing it would drop a file or run zero tests.
     let rust_scope = match by_family
         .get(&TestRunnerFamily::Rust)
         .map(|p| rust_scope(p))
@@ -1346,44 +1604,81 @@ pub fn plan_ci_from_affected(
         }
     }
 
-    let manifest = find_cargo_manifest(repo_root).map(|p| p.to_string_lossy().to_string());
-    steps.retain(|s| {
-        if !is_test_step_name(&s.name) {
-            return true;
+    // Verify every affected Go file belongs to a planned Go module (root or `-C <subdir>`).
+    let go_assignments = if let Some(go_paths) = by_family.get(&TestRunnerFamily::Go) {
+        let go_subdirs: Vec<Option<String>> = steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Go tests")
+            .map(|s| go_step_subdir(&s.args))
+            .collect();
+        match assign_go_paths_to_modules(&go_subdirs, go_paths) {
+            Ok(map) => Some(map),
+            Err(orphans) => {
+                let reason = format!(
+                    "affected Go test file(s) belong to no planned Go module: {} — running the full suite",
+                    orphans.join(", ")
+                );
+                annotate_full_suite_steps(&mut steps, &reason);
+                return CiPlan {
+                    steps,
+                    test_scope: CiTestScope::full_suite(reason, seed_owned),
+                };
+            }
         }
-        match base_test_step_name(&s.name) {
-            "Frontend unit tests" => by_family.contains_key(&TestRunnerFamily::Frontend),
-            "Rust tests" => by_family.contains_key(&TestRunnerFamily::Rust),
-            "Go tests" => by_family.contains_key(&TestRunnerFamily::Go),
-            "Python tests" => by_family.contains_key(&TestRunnerFamily::Python),
-            _ => true,
-        }
-    });
+    } else {
+        None
+    };
 
-    for step in steps.iter_mut() {
+    let primary_manifest = find_cargo_manifest(repo_root).map(|p| p.to_string_lossy().to_string());
+    let mut narrowed_steps = Vec::with_capacity(steps.len());
+
+    for mut step in steps {
+        if !is_test_step_name(&step.name) {
+            narrowed_steps.push(step);
+            continue;
+        }
         match base_test_step_name(&step.name) {
             "Frontend unit tests" => {
                 if let Some(paths) = by_family.get(&TestRunnerFamily::Frontend) {
                     step.name = format!("Frontend unit tests ({} affected)", paths.len());
                     step.args = frontend_test_args(paths);
+                    narrowed_steps.push(step);
                 }
             }
             "Rust tests" => {
-                if let (Some(paths), Some(scope), Some(manifest)) = (
-                    by_family.get(&TestRunnerFamily::Rust),
-                    rust_scope.as_ref(),
-                    manifest.as_deref(),
-                ) {
-                    step.name = format!("Rust tests ({} affected)", paths.len());
-                    step.args = rust_test_args(manifest, scope);
+                if let (Some(paths), Some(scope)) =
+                    (by_family.get(&TestRunnerFamily::Rust), rust_scope.as_ref())
+                {
+                    let step_manifest =
+                        cargo_step_manifest(&step.args).or(primary_manifest.as_deref());
+                    if let Some(manifest) = step_manifest {
+                        let sub_label = rust_step_sub_label(&step.name);
+                        narrowed_steps.extend(rust_test_steps(
+                            manifest,
+                            scope,
+                            paths.len(),
+                            sub_label,
+                            use_nextest,
+                        ));
+                    } else {
+                        narrowed_steps.push(step);
+                    }
                 }
             }
             "Go tests" => {
-                if let Some(paths) = by_family.get(&TestRunnerFamily::Go) {
-                    // Sub-module Go steps (`-C <subdir>`) fall back cleanly to their scoped module unless root go.mod is present.
-                    if !step.args.iter().any(|a| a == "-C") {
-                        step.name = format!("Go tests ({} affected)", paths.len());
-                        step.args = go_test_args(paths);
+                if let Some(assignments) = go_assignments.as_ref() {
+                    let subdir = go_step_subdir(&step.args);
+                    if let Some(rel_paths) = assignments.get(&subdir) {
+                        if !rel_paths.is_empty() {
+                            step.name = match subdir.as_deref() {
+                                Some(dir) => {
+                                    format!("Go tests ({dir} — {} affected)", rel_paths.len())
+                                }
+                                None => format!("Go tests ({} affected)", rel_paths.len()),
+                            };
+                            step.args = go_test_args_for_subdir(subdir.as_deref(), rel_paths);
+                            narrowed_steps.push(step);
+                        }
                     }
                 }
             }
@@ -1391,21 +1686,22 @@ pub fn plan_ci_from_affected(
                 if let Some(paths) = by_family.get(&TestRunnerFamily::Python) {
                     step.name = format!("Python tests ({} affected)", paths.len());
                     step.args = python_test_args(paths);
+                    narrowed_steps.push(step);
                 }
             }
-            _ => {}
+            _ => narrowed_steps.push(step),
         }
     }
 
     CiPlan {
-        steps,
+        steps: narrowed_steps,
         test_scope: CiTestScope::affected(test_files, seed_owned),
     }
 }
 
 /// Seed from changed paths, query affected tests, and plan — or fall back to
 /// the full suite with a loud reason when the graph is partial.
-pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
+pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String], use_nextest: bool) -> CiPlan {
     if seeds.is_empty() {
         return plan_ci_from_affected(
             repo_root,
@@ -1424,6 +1720,7 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
                 fail_closed: true,
                 fail_closed_reason: Some("no seeds provided".into()),
             },
+            use_nextest,
         );
     }
     let repo_str = repo_root.to_string_lossy();
@@ -1433,7 +1730,7 @@ pub fn plan_ci_with_affected(repo_root: &Path, seeds: &[String]) -> CiPlan {
         None,
         crate::codeintel::WalkBounds::default(),
     );
-    plan_ci_from_affected(repo_root, seeds, &affected)
+    plan_ci_from_affected(repo_root, seeds, &affected, use_nextest)
 }
 
 /// Quieter, non-interactive npm output without disabling lifecycle scripts
@@ -1834,7 +2131,7 @@ pub fn run_ci_local_with_manifest(
                 test_scope: CiTestScope::full_suite(reason, Vec::new()),
             }
         } else {
-            plan_ci_from_affected(&repo, &manifest.seeds, &manifest.affected)
+            plan_ci_from_affected(&repo, &manifest.seeds, &manifest.affected, use_nextest)
         }
     } else {
         let seeds = match crate::engine::git_reader::GitReader::get_status(repo_path) {
@@ -1862,7 +2159,7 @@ pub fn run_ci_local_with_manifest(
                 return Ok(finish_run(&repo, plan, started, attempt_task));
             }
         };
-        plan_ci_with_affected(&repo, &seeds)
+        plan_ci_with_affected(&repo, &seeds, use_nextest)
     };
     if plan.steps.is_empty() {
         return Err(
@@ -2531,7 +2828,7 @@ mod tests {
     fn empty_seeds_fail_closed_to_the_full_suite() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
-        let plan = plan_ci_from_affected(dir.path(), &[], &fail_closed_affected("no seeds"));
+        let plan = plan_ci_from_affected(dir.path(), &[], &fail_closed_affected("no seeds"), false);
         assert_eq!(plan.test_scope.mode, "full_suite");
         assert!(plan.test_scope.fail_closed);
         assert!(
@@ -2569,6 +2866,7 @@ mod tests {
             dir.path(),
             &seeds,
             &fail_closed_affected("2 seed(s) matched nothing in the map"),
+            false,
         );
         assert!(plan.test_scope.fail_closed);
         assert_eq!(plan.test_scope.mode, "full_suite");
@@ -2595,8 +2893,12 @@ mod tests {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(dir.path().join("package.json"), "{}").unwrap();
         let seeds = vec!["src/lib/foo.ts".into()];
-        let plan =
-            plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["src/lib/foo.test.ts"]));
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &seeds,
+            &ok_affected(&["src/lib/foo.test.ts"]),
+            false,
+        );
         assert!(!plan.test_scope.fail_closed);
         assert_eq!(plan.test_scope.mode, "affected");
         assert_eq!(
@@ -2631,7 +2933,8 @@ mod tests {
         )
         .unwrap();
         let seeds = vec!["src/lib.rs".into()];
-        let plan = plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["tests/smoke.rs"]));
+        let plan =
+            plan_ci_from_affected(dir.path(), &seeds, &ok_affected(&["tests/smoke.rs"]), false);
         assert_eq!(plan.test_scope.mode, "affected");
         let rust = plan
             .steps
@@ -2653,6 +2956,7 @@ mod tests {
             dir.path(),
             &["src/x.rs".into()],
             &ok_affected(&["tests/x.rs"]),
+            false,
         );
         assert!(plan.test_scope.fail_closed);
         assert!(
@@ -2664,24 +2968,47 @@ mod tests {
     }
 
     #[test]
-    fn multiple_rust_unit_test_files_fail_closed() {
+    fn multiple_rust_unit_test_files_narrow_with_nextest_and_split_cargo() {
         let dir = tempfile::TempDir::new().unwrap();
         std::fs::write(
             dir.path().join("Cargo.toml"),
             "[package]\nname=\"t\"\nversion=\"1.2.3\"\n",
         )
         .unwrap();
-        let plan = plan_ci_from_affected(
-            dir.path(),
-            &["src/a.rs".into()],
-            &ok_affected(&["src/a.rs", "src/b.rs"]),
+        let affected = ok_affected(&["src/a.rs", "src/b.rs"]);
+
+        let nextest_plan = plan_ci_from_affected(dir.path(), &["src/a.rs".into()], &affected, true);
+        assert!(!nextest_plan.test_scope.fail_closed);
+        assert_eq!(nextest_plan.test_scope.mode, "affected");
+        let nextest_steps: Vec<&CiStep> = nextest_plan
+            .steps
+            .iter()
+            .filter(|s| s.name.starts_with("Rust tests"))
+            .collect();
+        assert_eq!(nextest_steps.len(), 1);
+        assert!(nextest_steps[0].name.contains("nextest"));
+        assert_eq!(
+            nextest_steps[0].args.last().map(String::as_str),
+            Some("(kind(lib) & test(a)) | (kind(lib) & test(b))")
         );
-        assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
-        assert!(
-            plan.test_scope.reason.contains("cannot be path-filtered"),
-            "{}",
-            plan.test_scope.reason
-        );
+
+        let cargo_plan = plan_ci_from_affected(dir.path(), &["src/a.rs".into()], &affected, false);
+        assert!(!cargo_plan.test_scope.fail_closed);
+        assert_eq!(cargo_plan.test_scope.mode, "affected");
+        let cargo_steps: Vec<&CiStep> = cargo_plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+            .collect();
+        assert_eq!(cargo_steps.len(), 2, "{cargo_steps:?}");
+        assert_eq!(cargo_steps[0].name, "Rust tests (unit: a)");
+        assert_eq!(cargo_steps[1].name, "Rust tests (unit: b)");
+        assert!(cargo_steps[0]
+            .args
+            .ends_with(&["--lib".into(), "--".into(), "a".into()]));
+        assert!(cargo_steps[1]
+            .args
+            .ends_with(&["--lib".into(), "--".into(), "b".into()]));
     }
 
     #[test]
@@ -2721,34 +3048,49 @@ mod tests {
         plan.steps.iter().find(|s| s.name.starts_with("Rust tests"))
     }
 
-    /// `--test foo --` used to be emitted here: the `bar` unit filter was
-    /// dropped and the lib target (where `bar`'s tests live) was excluded.
     #[test]
-    fn integration_targets_mixed_with_a_unit_file_fail_closed() {
+    fn integration_targets_mixed_with_a_unit_file_narrow_with_nextest_and_split_cargo() {
         let dir = rust_dir();
-        let plan = plan_ci_from_affected(
-            dir.path(),
-            &["src/bar.rs".into()],
-            &ok_affected(&["tests/foo.rs", "src/bar.rs"]),
-        );
-        assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
-        assert_eq!(plan.test_scope.mode, "full_suite");
-        let rust = rust_step(&plan).expect("rust tests");
+        let affected = ok_affected(&["tests/foo.rs", "src/bar.rs"]);
+
+        let nextest_plan =
+            plan_ci_from_affected(dir.path(), &["src/bar.rs".into()], &affected, true);
+        assert!(!nextest_plan.test_scope.fail_closed);
+        assert_eq!(nextest_plan.test_scope.mode, "affected");
+        let rust = rust_step(&nextest_plan).expect("rust tests");
+        assert!(rust.name.contains("nextest"));
         assert_eq!(
-            rust.args.len(),
-            3,
-            "full suite, no narrowing: {:?}",
-            rust.args
+            rust.args.last().map(String::as_str),
+            Some("(kind(lib) & test(bar)) | (kind(test) & binary(foo))")
         );
+
+        let cargo_plan =
+            plan_ci_from_affected(dir.path(), &["src/bar.rs".into()], &affected, false);
+        assert!(!cargo_plan.test_scope.fail_closed);
+        assert_eq!(cargo_plan.test_scope.mode, "affected");
+        let rust_steps: Vec<&CiStep> = cargo_plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+            .collect();
+        assert_eq!(rust_steps.len(), 2, "{rust_steps:?}");
+        assert_eq!(rust_steps[0].name, "Rust tests (unit: bar)");
+        assert!(rust_steps[0]
+            .args
+            .ends_with(&["--lib".into(), "--".into(), "bar".into()]));
+        assert_eq!(rust_steps[1].name, "Rust tests (integration: foo)");
+        assert!(rust_steps[1]
+            .args
+            .ends_with(&["--test".into(), "foo".into()]));
     }
 
-    /// `mod`/`lib`/`main` as a cargo filter matches ~nothing, exits 0, and
-    /// the step "passes" having run no test.
+    /// `main.rs`, `src/mod.rs`, and `build.rs` still fail closed to the full suite.
     #[test]
-    fn a_unit_file_named_mod_lib_or_main_fails_closed() {
-        for file in ["src/x/mod.rs", "src/lib.rs", "src/main.rs"] {
+    fn main_rs_and_root_mod_rs_still_fail_closed() {
+        for file in ["src/main.rs", "src/mod.rs", "build.rs"] {
             let dir = rust_dir();
-            let plan = plan_ci_from_affected(dir.path(), &[file.into()], &ok_affected(&[file]));
+            let plan =
+                plan_ci_from_affected(dir.path(), &[file.into()], &ok_affected(&[file]), false);
             assert!(
                 plan.test_scope.fail_closed,
                 "{file}: {}",
@@ -2764,12 +3106,171 @@ mod tests {
     }
 
     #[test]
+    fn mod_rs_and_lib_rs_narrow_instead_of_failing_closed() {
+        let dir = rust_dir();
+        let mod_plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/engine/mod.rs".into()],
+            &ok_affected(&["src/engine/mod.rs"]),
+            false,
+        );
+        assert!(!mod_plan.test_scope.fail_closed);
+        let mod_step = rust_step(&mod_plan).expect("rust tests");
+        assert_eq!(mod_step.name, "Rust tests (unit: engine::)");
+        assert!(mod_step
+            .args
+            .ends_with(&["--lib".into(), "--".into(), "engine::".into()]));
+
+        let lib_plan = plan_ci_from_affected(
+            dir.path(),
+            &["src/lib.rs".into()],
+            &ok_affected(&["src/lib.rs", "src/bar.rs"]),
+            false,
+        );
+        assert!(!lib_plan.test_scope.fail_closed);
+        let lib_steps: Vec<&CiStep> = lib_plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+            .collect();
+        assert_eq!(lib_steps.len(), 1, "{lib_steps:?}");
+        assert_eq!(lib_steps[0].name, "Rust tests (lib)");
+        assert_eq!(lib_steps[0].args.last().map(String::as_str), Some("--lib"));
+    }
+
+    #[test]
+    fn many_rust_unit_modules_collapse_to_single_lib_step() {
+        let dir = rust_dir();
+        let paths: Vec<String> = (0..=MAX_SPLIT_CARGO_UNIT_STEPS)
+            .map(|i| format!("src/mod_{i}.rs"))
+            .collect();
+        let path_refs: Vec<&str> = paths.iter().map(String::as_str).collect();
+        let plan = plan_ci_from_affected(dir.path(), &paths, &ok_affected(&path_refs), false);
+        assert!(!plan.test_scope.fail_closed);
+        let rust_steps: Vec<&CiStep> = plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+            .collect();
+        assert_eq!(rust_steps.len(), 1, "{rust_steps:?}");
+        assert_eq!(rust_steps[0].name, "Rust tests (lib)");
+        assert_eq!(rust_steps[0].args.last().map(String::as_str), Some("--lib"));
+    }
+
+    #[test]
+    fn nextest_upgrades_every_expanded_rust_step_and_parses_summaries() {
+        let dir = rust_dir();
+        let mut plan = plan_ci_from_affected(
+            dir.path(),
+            &[
+                "src/a.rs".into(),
+                "src/engine/mod.rs".into(),
+                "tests/smoke.rs".into(),
+            ],
+            &ok_affected(&["src/a.rs", "src/engine/mod.rs", "tests/smoke.rs"]),
+            false,
+        );
+        apply_nextest_if_installed(&mut plan.steps, true);
+        let rust_steps: Vec<&CiStep> = plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+            .collect();
+        assert_eq!(rust_steps.len(), 3, "{rust_steps:?}");
+        assert_eq!(rust_steps[0].name, "Rust tests (nextest — unit: a)");
+        assert_eq!(
+            &rust_steps[0].args[0..2],
+            &["nextest".to_string(), "run".to_string()]
+        );
+        assert_eq!(rust_steps[0].args.last().map(String::as_str), Some("a"));
+        assert!(!rust_steps[0].args.contains(&"--".to_string()));
+
+        assert_eq!(rust_steps[1].name, "Rust tests (nextest — unit: engine::)");
+        assert_eq!(
+            rust_steps[1].args.last().map(String::as_str),
+            Some("engine::")
+        );
+
+        assert_eq!(
+            rust_steps[2].name,
+            "Rust tests (nextest — integration: smoke)"
+        );
+        assert!(rust_steps[2]
+            .args
+            .ends_with(&["--test".into(), "smoke".into()]));
+
+        let summary = "     Summary [   0.5s] 4 tests run: 4 passed, 0 skipped\n";
+        for step in rust_steps {
+            assert!(is_test_step_name(&step.name), "{}", step.name);
+            assert_eq!(executed_test_count(&step.name, summary), Some(4));
+        }
+    }
+
+    #[test]
+    fn go_submodule_narrowing_strips_prefix_omits_unmatched_and_fails_closed_on_uncovered() {
+        let dir = tempfile::TempDir::new().unwrap();
+        std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+        std::fs::create_dir_all(dir.path().join("services/worker")).unwrap();
+        std::fs::write(
+            dir.path().join("services/api/go.mod"),
+            "module example.com/api\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("services/worker/go.mod"),
+            "module example.com/worker\n",
+        )
+        .unwrap();
+
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &["services/api/internal/auth/token.go".into()],
+            &ok_affected(&[
+                "services/api/internal/auth/token_test.go",
+                "services/api/main_test.go",
+            ]),
+            false,
+        );
+        assert!(!plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+        let go_steps: Vec<&CiStep> = plan
+            .steps
+            .iter()
+            .filter(|s| base_test_step_name(&s.name) == "Go tests")
+            .collect();
+        assert_eq!(
+            go_steps.len(),
+            1,
+            "untouched worker module must be omitted: {go_steps:?}"
+        );
+        assert_eq!(go_steps[0].name, "Go tests (services/api — 2 affected)");
+        assert_eq!(
+            go_steps[0].args,
+            vec!["test", "-C", "services/api", ".", "./internal/auth"]
+        );
+
+        // An affected Go file outside any planned Go module must fail closed.
+        let uncovered = plan_ci_from_affected(
+            dir.path(),
+            &["other/pkg/x.go".into()],
+            &ok_affected(&["other/pkg/x_test.go"]),
+            false,
+        );
+        assert!(
+            uncovered.test_scope.fail_closed,
+            "uncovered Go module must fail closed: {}",
+            uncovered.test_scope.reason
+        );
+        assert_eq!(uncovered.test_scope.mode, "full_suite");
+    }
+
+    #[test]
     fn a_single_named_unit_file_still_narrows_to_its_filter() {
         let dir = rust_dir();
         let plan = plan_ci_from_affected(
             dir.path(),
             &["src/bar.rs".into()],
             &ok_affected(&["src/bar.rs"]),
+            false,
         );
         assert_eq!(plan.test_scope.mode, "affected");
         let rust = rust_step(&plan).expect("rust tests");
@@ -3369,7 +3870,12 @@ mod polyglot_ci_tests {
             fail_closed: false,
             fail_closed_reason: None,
         };
-        let plan = plan_ci_from_affected(dir.path(), &["internal/auth/token.go".into()], &affected);
+        let plan = plan_ci_from_affected(
+            dir.path(),
+            &["internal/auth/token.go".into()],
+            &affected,
+            false,
+        );
         let go_step = plan
             .steps
             .iter()
@@ -3441,6 +3947,23 @@ mod polyglot_ci_tests {
         let summary = "     Summary [   0.5s] 5 tests run: 5 passed, 0 skipped\n";
         assert_eq!(executed_test_count(&steps[0].name, summary), Some(5));
         assert_eq!(executed_test_count("Rust tests", summary), None);
+
+        // Already-planned `cargo nextest run` steps (e.g. `-E` filter steps) must stay untouched.
+        let mut planned_nextest = vec![CiStep {
+            name: "Rust tests (nextest — 2 affected)".into(),
+            program: "cargo".into(),
+            args: vec![
+                "nextest".into(),
+                "run".into(),
+                "--manifest-path".into(),
+                "/r/Cargo.toml".into(),
+                "-E".into(),
+                "(kind(lib) & test(a)) | (kind(lib) & test(b))".into(),
+            ],
+        }];
+        let before = planned_nextest.clone();
+        apply_nextest_if_installed(&mut planned_nextest, true);
+        assert_eq!(planned_nextest, before);
     }
 
     #[test]
@@ -3530,6 +4053,7 @@ nextest = true
 
 [land_queue]
 scratch_verification_policy = "accept_narrowed"
+protected_branches = ["release/*", "qa"]
 target_branch_policies.staging = "promote_to_full_suite"
 
 [land_queue.target_branch_policies]
@@ -3549,6 +4073,7 @@ args = ["check"]
             lq.scratch_verification_policy,
             Some(ScratchVerificationPolicy::AcceptNarrowed)
         );
+        assert_eq!(lq.protected_branches, vec!["release/*", "qa"]);
         assert_eq!(
             lq.target_branch_policies.get("main"),
             Some(&ScratchVerificationPolicy::RequireFullSuite)
@@ -3567,6 +4092,7 @@ args = ["check"]
         for bad_toml in [
             "[land_queue]\nscratch_verification_policy = \"allow_all\"\n",
             "[land_queue]\nscratch_verification_policy = \"\"\n",
+            "[land_queue]\nprotected_branches = [\"\"]\n",
             "[land_queue]\nunknown_opt = \"accept_narrowed\"\n",
             "[land_queue.target_branch_policies]\nmain = \"full_suite\"\n",
             "[land_queue.branches]\n\"\" = \"require_full_suite\"\n",

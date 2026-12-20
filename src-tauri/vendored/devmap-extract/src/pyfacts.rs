@@ -24,9 +24,9 @@ use std::time::Instant;
 use tree_sitter::Node;
 
 use crate::model::{
-    DynamicDispatch, ExtractedSymbol, PyAttrAssign, PyFixtureFact, PyLocalRebind,
-    PyParametrizeFact, PyReturnExpr, PyReturnFact, PyTupleUnpack, PythonFacts, SymbolKind,
-    MAX_PY_FACTS_PER_FILE,
+    DynamicDispatch, DynamicDispatchKind, ExtractedSymbol, PyAttrAssign, PyFixtureFact,
+    PyLocalRebind, PyParametrizeFact, PyReturnExpr, PyReturnFact, PyTupleUnpack, PythonFacts,
+    SymbolKind, MAX_PY_FACTS_PER_FILE,
 };
 
 /// What [`collect`] hands back: `Extraction::dynamic_dispatch`,
@@ -68,6 +68,7 @@ struct PyFactsCollector<'a> {
     nodes_visited: usize,
     depth: usize,
     facts: PythonFacts,
+    dynamic_dispatch: Vec<DynamicDispatch>,
     diagnostics: Vec<String>,
     /// Per-scope binding site counts (including imports, parameters,
     /// assignments, loops, etc.) used to emit `multi_bound_locals`.
@@ -87,6 +88,7 @@ impl<'a> PyFactsCollector<'a> {
             nodes_visited: 0,
             depth: 0,
             facts: PythonFacts::default(),
+            dynamic_dispatch: Vec::new(),
             diagnostics: Vec::new(),
             binding_counts: BTreeMap::new(),
             imported: BTreeSet::new(),
@@ -115,7 +117,8 @@ impl<'a> PyFactsCollector<'a> {
             + self.facts.pytest_fixtures.len()
             + self.facts.pytest_parametrize.len()
             + self.facts.tuple_unpacks.len()
-            + self.facts.return_shapes.len();
+            + self.facts.return_shapes.len()
+            + self.dynamic_dispatch.len();
         if total >= MAX_PY_FACTS_PER_FILE {
             self.facts.capped = true;
             self.diagnostics.push(format!(
@@ -356,6 +359,10 @@ impl<'a> PyFactsCollector<'a> {
                 if let Some(fn_qname) = scope {
                     self.record_return_or_yield(node, fn_qname, true);
                 }
+                self.walk_children(node, scope);
+            }
+            "call" => {
+                self.record_dynamic_dispatch(node, scope);
                 self.walk_children(node, scope);
             }
             _ => {
@@ -936,12 +943,57 @@ impl<'a> PyFactsCollector<'a> {
         self.facts.tuple_unpacks.dedup();
         self.facts.return_shapes.sort();
         self.facts.return_shapes.dedup();
+        self.dynamic_dispatch.sort();
+        self.dynamic_dispatch.dedup();
 
         PyFacts {
-            dynamic_dispatch: Vec::new(),
+            dynamic_dispatch: self.dynamic_dispatch,
             py_facts: Some(self.facts),
             diagnostics: self.diagnostics,
         }
+    }
+
+    fn record_dynamic_dispatch(&mut self, call_node: Node, scope: Option<&str>) {
+        let Some(callee) = call_node.child_by_field_name("function") else {
+            return;
+        };
+        if callee.kind() != "call" {
+            return;
+        }
+        let Some(inner_fn) = callee.child_by_field_name("function") else {
+            return;
+        };
+        if inner_fn.kind() != "identifier" || self.text(inner_fn) != "getattr" {
+            return;
+        }
+        let Some(args) = callee.child_by_field_name("arguments") else {
+            return;
+        };
+        let mut positional = Vec::new();
+        let mut cursor = args.walk();
+        for child in args.named_children(&mut cursor) {
+            if child.kind() == "keyword_argument" || child.kind() == "comment" {
+                continue;
+            }
+            positional.push(child);
+            if positional.len() == 2 {
+                break;
+            }
+        }
+        if positional.len() < 2 {
+            return;
+        }
+        let receiver = dotted_chain(positional[0], self.source);
+        let (name_prefix, name_is_literal) =
+            extract_getattr_name_prefix(positional[1], self.source);
+        self.dynamic_dispatch.push(DynamicDispatch {
+            caller_symbol: scope.map(str::to_string),
+            start_byte: call_node.start_byte(),
+            kind: DynamicDispatchKind::Getattr,
+            receiver,
+            name_prefix,
+            name_is_literal,
+        });
     }
 }
 
@@ -998,6 +1050,54 @@ fn extract_string_literal(node: Node, source: &str) -> Option<String> {
         }
     }
     None
+}
+
+fn extract_getattr_name_prefix(node: Node, source: &str) -> (Option<String>, bool) {
+    if let Some(lit) = extract_string_literal(node, source) {
+        return (Some(lit), true);
+    }
+    if node.kind() == "binary_operator" {
+        let is_add = node
+            .child_by_field_name("operator")
+            .and_then(|op| op.utf8_text(source.as_bytes()).ok())
+            .is_some_and(|op| op == "+");
+        if is_add {
+            if let Some(left) = node.child_by_field_name("left") {
+                if let Some(prefix) = extract_string_literal(left, source) {
+                    return (Some(prefix), false);
+                }
+            }
+        }
+    }
+    if node.kind() == "string" {
+        if let Ok(raw) = node.utf8_text(source.as_bytes()) {
+            if let Some(prefix_end) = raw.find(['\'', '"']) {
+                let prefix = &raw[..prefix_end];
+                if prefix.contains('f') || prefix.contains('F') {
+                    let mut cursor = node.walk();
+                    let mut saw_interp = false;
+                    let mut leading = String::new();
+                    for child in node.named_children(&mut cursor) {
+                        match child.kind() {
+                            "string_content" if !saw_interp => {
+                                if let Ok(text) = child.utf8_text(source.as_bytes()) {
+                                    leading.push_str(text);
+                                }
+                            }
+                            "interpolation" => {
+                                saw_interp = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                    if saw_interp && !leading.is_empty() {
+                        return (Some(leading), false);
+                    }
+                }
+            }
+        }
+    }
+    (None, false)
 }
 
 #[cfg(test)]
@@ -1070,5 +1170,42 @@ def test_it(env, z, a):
             !out.diagnostics.is_empty(),
             "expired deadline must emit a diagnostic"
         );
+    }
+
+    #[test]
+    fn collect_extracts_getattr_dynamic_dispatch_facts() {
+        let src = r#"
+class RpcServer:
+    def dispatch(self, method, p):
+        getattr(self, "_op_" + method)(p)
+        getattr(self, f"cmd_{method}")(p)
+        getattr(self, "exact_handler")(p)
+
+def unbounded(util, name):
+    return getattr(util, name)(1)
+"#;
+        let ext = crate::extract_file("bench/mh/rpc.py", src);
+        assert_eq!(ext.dynamic_dispatch.len(), 4);
+        assert!(ext.dynamic_dispatch.iter().any(|d| {
+            d.receiver.as_deref() == Some("self")
+                && d.name_prefix.as_deref() == Some("_op_")
+                && !d.name_is_literal
+                && d.caller_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("RpcServer.dispatch"))
+        }));
+        assert!(ext.dynamic_dispatch.iter().any(|d| {
+            d.receiver.as_deref() == Some("self")
+                && d.name_prefix.as_deref() == Some("cmd_")
+                && !d.name_is_literal
+        }));
+        assert!(ext.dynamic_dispatch.iter().any(|d| {
+            d.receiver.as_deref() == Some("self")
+                && d.name_prefix.as_deref() == Some("exact_handler")
+                && d.name_is_literal
+        }));
+        assert!(ext.dynamic_dispatch.iter().any(|d| {
+            d.receiver.as_deref() == Some("util") && d.name_prefix.is_none() && !d.name_is_literal
+        }));
     }
 }

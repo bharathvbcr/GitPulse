@@ -1,4 +1,4 @@
-import type { RebaseStep } from "../rebase/planner";
+import type { RebaseRangeCommit, RebaseStep } from "../rebase/planner";
 import { derived, get, readable, writable, type Readable } from "svelte/store";
 import { invoke, ipcErrorKind } from "../ipc/invoke";
 import { interfaceStore } from "./interfaceStore";
@@ -1284,6 +1284,14 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       runMutating(`operation-${action}`, action, (path) =>
         invokeFn("cmd_repo_operation_action", { repoPath: path, action }),
       ),
+    listRebaseCommits: async (ontoCommit: string): Promise<RebaseRangeCommit[]> => {
+      const session = activeSession();
+      if (!session) return [];
+      return invokeFn<RebaseRangeCommit[]>("cmd_list_rebase_commits", {
+        repoPath: session.path,
+        ontoCommit,
+      });
+    },
     rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
       runMutating("rebase", ontoCommit, (path) =>
         invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),

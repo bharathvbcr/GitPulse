@@ -20,7 +20,7 @@
 use super::*;
 
 /// One explicit import: the dotted path it names and, if renamed, the alias.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct ExplicitImport {
     pub path: String,
     pub alias: Option<String>,
@@ -48,14 +48,14 @@ impl ExplicitImport {
 
 /// A star import: its source without the trailing `.*`, and whether it is a
 /// Java `import static`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct StarImport {
     pub source: String,
     pub is_static: bool,
 }
 
 /// One file's imports.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct FileImports {
     pub explicit: Vec<ExplicitImport>,
     pub stars: Vec<StarImport>,

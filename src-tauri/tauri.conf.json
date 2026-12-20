@@ -91,7 +91,8 @@
     "shortDescription": "Fast, local-first Git desktop client and code intelligence workspace",
     "longDescription": "Waylode is a high-performance native desktop Git client, code intelligence engine, and task workspace built with Rust (Tauri 2) and Svelte 5.",
     "resources": {
-      "../plugins/waylode/": "plugin/"
+      "../plugins/waylode/": "plugin/",
+      "../packages/shared-contracts/manifest.json": "contracts/manifest.json"
     },
     "fileAssociations": [
       {
@@ -110,6 +111,9 @@
   },
   "plugins": {
     "updater": {
+      "endpoints": [
+        "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/stable.json"
+      ],
       "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK"
     }
   }
