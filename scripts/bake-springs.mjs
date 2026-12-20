@@ -285,6 +285,11 @@ export function generate() {
   const baked = SPRING_SPECS.map((spec) => ({ spec, spring: bakeSpring(spec.damping, spec.stiffness) }));
   const names = baked.map(({ spec }) => `"${spec.name}"`).join(" | ");
   const lines = [
+    // The REUSE header every first-party source file carries; emitted here so
+    // regenerating keeps it and `--check` compares against the committed file.
+    "// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram",
+    "// SPDX-License-Identifier: MIT OR Apache-2.0",
+    "",
     "// GENERATED FILE - do not edit by hand.",
     "// Source: scripts/bake-springs.mjs (damped harmonic oscillator, unit mass, step response).",
     "// Regenerate: node scripts/bake-springs.mjs",

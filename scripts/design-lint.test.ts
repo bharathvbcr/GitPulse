@@ -250,7 +250,8 @@ describe("design-lint widened scopes: <style> blocks, stylesheets and .ts string
 
   it("rule 14 flags a retired verb at the start of a label, and only there", () => {
     const found = hits(14, "rule-14-verbs.positive.svelte");
-    expect(found.map((v) => `${v.line}:${v.term}`)).toEqual(["1:Retry", "2:Reload", "2:Reload", "3:Recheck", "4:Launch", "5:Retry", "6:Organise", "7:Retry", "7:Retry"]);
+    // Lines 1-3 of every fixture are its SPDX header; markup starts on line 4.
+    expect(found.map((v) => `${v.line}:${v.term}`)).toEqual(["4:Retry", "5:Reload", "5:Reload", "6:Recheck", "7:Launch", "8:Retry", "9:Organise", "10:Retry", "10:Retry"]);
     expect(found[0].message).toContain('say "Try again"');
     expect(hits(14, "rule-14-verbs.negative.svelte")).toEqual([]);
   });
@@ -266,11 +267,12 @@ describe("design-lint widened scopes: <style> blocks, stylesheets and .ts string
       ["src/lib/x.svelte", fixture("rule-17.positive.svelte")],
     ]);
     const undefinedUses = violations.filter((v) => v.rule === 17);
+    // Both fixtures open with a three-line SPDX header.
     expect(undefinedUses.map((v) => `${v.file}:${v.line}:${v.term}`)).toEqual([
-      "src/lib/x.svelte:1:gp-missing",
-      "src/lib/x.svelte:2:gp-input",
-      "src/lib/x.svelte:2:gp-ghosty",
-      "src/lib/x.svelte:5:gp-nope",
+      "src/lib/x.svelte:4:gp-missing",
+      "src/lib/x.svelte:5:gp-input",
+      "src/lib/x.svelte:5:gp-ghosty",
+      "src/lib/x.svelte:8:gp-nope",
     ]);
   });
 
@@ -288,9 +290,9 @@ describe("design-lint widened scopes: <style> blocks, stylesheets and .ts string
       ["src/lib/x.svelte", fixture("rule-17.positive.svelte")],
     ]);
     expect(violations.filter((v) => v.rule === 18).map((v) => `${v.file}:${v.line}:${v.term}`)).toEqual([
-      "src/app.css:7:gp-menu-item",
-      "src/app.css:10:gp-row",
-      "src/app.css:13:gp-dead",
+      "src/app.css:10:gp-menu-item",
+      "src/app.css:13:gp-row",
+      "src/app.css:16:gp-dead",
     ]);
   });
 
