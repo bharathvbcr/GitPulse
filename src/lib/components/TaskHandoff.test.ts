@@ -275,6 +275,16 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain("overrideConflicts");
     expect(form).toContain("override_conflicts");
   });
+
+  it("loads structured symbol scopes, lets the user edit them, forwards candidateSymbols into preflight, and shows symbol-claim refusals", () => {
+    expect(form).toContain("planned_symbols");
+    expect(form).toContain("agent_appended_symbols");
+    expect(form).toContain("candidateSymbols");
+    expect(form).toContain('data-testid="handoff-symbol-scope"');
+    expect(form).toContain('data-testid="handoff-loaded-symbols"');
+    expect(form).toContain('data-testid="handoff-checked-symbols"');
+    expect(form).toContain('data-testid="handoff-preflight-symbol-conflicts"');
+  });
 });
 
 
