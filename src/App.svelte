@@ -219,6 +219,7 @@
     keymapStore,
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
+  import { initKeybindingsBridge } from "./lib/keyboard/keybindingsBridge";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
@@ -818,6 +819,8 @@
     };
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
+    // File-backed keybindings (~/.config/waylode/keybindings.json) with live reload & localStorage fallback.
+    track(initKeybindingsBridge());
 
     const openShortcuts = () => {
       isShortcutsOpen = true;
@@ -1068,7 +1071,11 @@
           runGatedAction("surface.fleet");
           return true;
         case "palette.open":
-          openCommandPalette();
+          if (!paletteMounted) {
+            openCommandPalette();
+            return true;
+          }
+          window.dispatchEvent(new CustomEvent("gitpulse:palette"));
           return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
@@ -1077,8 +1084,11 @@
           isSettingsModalOpen = true;
           return true;
         case "terminal.dock":
-          if ($repoStore.currentPath) runGatedAction("dock.toggle");
-          return true;
+          if ($repoStore.currentPath) {
+            repoStore.toggleTerminal();
+            return true;
+          }
+          return false;
         case "zen.toggle":
           interfaceStore.toggleZenMode();
           return true;
