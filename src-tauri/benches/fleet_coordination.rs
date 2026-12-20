@@ -34,9 +34,8 @@ use waylode_lib::engine::agent_bus::{
     register_or_update_lane, release_lane, scan_parallel_agent_radar, MAX_ACTIVE_LANES,
 };
 use waylode_lib::engine::git_cli::{git_text, git_with_stdin};
-use waylode_lib::engine::provenance::{
-    freshness_batch, write_session_note, SessionEpisodeNote, SESSION_NOTES_REF,
-};
+use waylode_lib::engine::git_writer::{CommitSessionContext, GitWriter};
+use waylode_lib::engine::provenance::{freshness_batch, SESSION_NOTES_REF};
 use waylode_lib::insights::{collision_for_path, collision_risk};
 use waylode_lib::procguard::LockedSpawn;
 
@@ -150,40 +149,38 @@ fn build_fleet_fixture(branches: usize) -> FleetFixture {
     }
     stream.push('\n');
 
-    let mut branch_names = Vec::with_capacity(branches);
-    for i in 0..branches {
-        let branch = format!("fleet/b{i:03}");
-        let msg = format!("feat(lane-{i:03}): concurrent agent work\n");
-        let file_body = format!("pub fn lane_{i:03}_work() -> usize {{\n    {i} * 17 + 3\n}}\n");
-        stream.push_str(&format!(
-            "commit refs/heads/{branch}\ncommitter Fleet Bench <fleet@example.com> {BASE_TIMESTAMP} +0000\ndata {}\n{msg}from :1\nM 100644 inline lanes/lane_{i:03}.rs\ndata {}\n{file_body}\n\n",
-            msg.len(),
-            file_body.len()
-        ));
-        branch_names.push(branch);
-    }
-
     git_with_stdin(&main, &["fast-import", "--quiet"], stream.as_bytes())
-        .expect("fast-import fleet branches");
+        .expect("fast-import fleet base");
     git(&main, &["checkout", "-q", "-f", "main"]);
+    let base_sha = git(&main, &["rev-parse", "main"]).trim().to_string();
 
-    // Resolve all branch tip SHAs and write deterministic session notes.
+    // Create all N concurrent branch commits through production GitWriter session
+    // wiring so deterministic refs/notes/gitpulse/sessions notes are recorded by
+    // the real commit path rather than manual fixture seeding.
+    let mut branch_names = Vec::with_capacity(branches);
     let mut tip_shas = Vec::with_capacity(branches);
     let repo_str = main.to_str().expect("utf-8 repo path");
-    for (i, branch) in branch_names.iter().enumerate() {
-        let sha = git(&main, &["rev-parse", branch]).trim().to_string();
-        let note = SessionEpisodeNote {
+    for i in 0..branches {
+        let branch = format!("fleet/b{i:03}");
+        git(&main, &["checkout", "-q", "-B", &branch, &base_sha]);
+        std::fs::create_dir_all(main.join("lanes")).expect("create lanes dir");
+        let rel_path = format!("lanes/lane_{i:03}.rs");
+        let file_body = format!("pub fn lane_{i:03}_work() -> usize {{\n    {i} * 17 + 3\n}}\n");
+        std::fs::write(main.join(&rel_path), file_body).expect("write lane file");
+        let msg = format!("feat(lane-{i:03}): concurrent agent work");
+        let session = CommitSessionContext {
             session_id: format!("fleet-session-{branches}-{i:03}"),
             actor_kind: "agent".to_string(),
             transcript_path: None,
-            created_at: BASE_TIMESTAMP,
             summary: Some(format!("agent commit on {branch}")),
-            attribution: Some("recorded".to_string()),
-            window_ms: None,
         };
-        write_session_note(repo_str, &sha, &note).expect("write deterministic session note");
+        GitWriter::commit_files_with_session(repo_str, &msg, &[rel_path], Some(&session))
+            .expect("commit branch via production GitWriter session wiring");
+        let sha = git(&main, &["rev-parse", "HEAD"]).trim().to_string();
+        branch_names.push(branch);
         tip_shas.push(sha);
     }
+    git(&main, &["checkout", "-q", "-f", "main"]);
 
     // Create linked worktrees with overlapping dirty edits on shared/hot_{0,1}.rs
     // so collision radar detects deterministic collisions across worktrees.

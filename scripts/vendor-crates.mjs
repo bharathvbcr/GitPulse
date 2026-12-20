@@ -771,6 +771,7 @@ export const LOCAL_OWNED_CONTRACTS = new Set([
   "public-boundary-denylist.json",
   "svelte-parity-allowlist.json",
   "lappi.wire.schema.json",
+  "lappi.tasks.schema.json",
   "lappi.caller-record.schema.json",
   "lappi.golden.v1.json",
 ]);

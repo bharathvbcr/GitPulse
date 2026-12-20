@@ -1084,6 +1084,14 @@ pub struct RebaseRangeCommit {
     pub summary: String,
 }
 
+/// Git configuration key enabling opt-in plain-Git provenance trailers
+/// (`Waylode-Session`, `Waylode-Actor`) on commits and landings.
+///
+/// Strictly opt-in and disabled by default so existing commit messages remain
+/// unchanged byte for byte unless a repository enables it (`git config
+/// waylode.provenanceTrailers true`).
+pub const PROVENANCE_TRAILERS_CONFIG_KEY: &str = "waylode.provenanceTrailers";
+
 /// Verified session context for an agent-initiated commit.
 ///
 /// Passed to [`GitWriter::commit_with_session`],
@@ -1091,11 +1099,16 @@ pub struct RebaseRangeCommit {
 /// [`GitWriter::commit_files_with_session`] so Waylode records a deterministic
 /// [`SessionEpisodeNote`] under `refs/notes/gitpulse/sessions` immediately
 /// after the commit lands.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct CommitSessionContext {
+    #[serde(alias = "session_id")]
     pub session_id: String,
+    #[serde(default, alias = "actor_kind")]
     pub actor_kind: String,
+    #[serde(default, alias = "transcript_path")]
     pub transcript_path: Option<String>,
+    #[serde(default)]
     pub summary: Option<String>,
 }
 
@@ -1112,7 +1125,7 @@ impl CommitSessionContext {
 
     /// Converts this context into a recorded [`SessionEpisodeNote`], returning
     /// `None` if `session_id` is empty or whitespace-only.
-    fn to_note(&self) -> Option<SessionEpisodeNote> {
+    pub(crate) fn to_note(&self) -> Option<SessionEpisodeNote> {
         let session_id = self.session_id.trim();
         if session_id.is_empty() {
             return None;
@@ -1140,10 +1153,110 @@ impl CommitSessionContext {
     }
 }
 
+/// Returns `true` when the repository explicitly opted in to plain-Git
+/// provenance trailers via `git config waylode.provenanceTrailers true`.
+///
+/// Defaults to `false` when unset, invalid, or unreadable.
+pub(crate) fn provenance_trailers_enabled(repo: &Path) -> bool {
+    let Ok(run) = git_captured(
+        repo,
+        &[
+            "config",
+            "--type=bool",
+            "--get",
+            PROVENANCE_TRAILERS_CONFIG_KEY,
+        ],
+    ) else {
+        return false;
+    };
+    run.success
+        && String::from_utf8_lossy(&run.stdout)
+            .trim()
+            .eq_ignore_ascii_case("true")
+}
+
+fn sanitize_trailer_value(raw: &str) -> String {
+    raw.chars()
+        .filter(|&c| c != '\r' && c != '\n' && c != '\0')
+        .collect::<String>()
+        .trim()
+        .to_string()
+}
+
+fn is_git_trailer_line(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && value.starts_with(' ')
+}
+
+/// Appends structured plain-Git provenance trailers (`Waylode-Session`,
+/// `Waylode-Actor`) to `message` when `waylode.provenanceTrailers` is enabled
+/// in `repo` and `session` carries a non-blank `session_id`.
+///
+/// When disabled or when `message` is empty (e.g. `commit --amend --no-edit`),
+/// returns `message` unchanged byte for byte.
+pub(crate) fn apply_provenance_trailers(
+    repo: &Path,
+    message: &str,
+    session: Option<&CommitSessionContext>,
+) -> String {
+    if message.is_empty() || !provenance_trailers_enabled(repo) {
+        return message.to_string();
+    }
+    let Some(ctx) = session else {
+        return message.to_string();
+    };
+    let session_id = sanitize_trailer_value(&ctx.session_id);
+    if session_id.is_empty() {
+        return message.to_string();
+    }
+    let actor_raw = sanitize_trailer_value(&ctx.actor_kind);
+    let actor_kind = if actor_raw.is_empty() {
+        "agent".to_string()
+    } else {
+        actor_raw
+    };
+
+    let mut to_append = Vec::new();
+    let has_session_trailer = message.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("Waylode-Session"))
+    });
+    let has_actor_trailer = message.lines().any(|line| {
+        line.split_once(':')
+            .is_some_and(|(k, _)| k.eq_ignore_ascii_case("Waylode-Actor"))
+    });
+    if !has_session_trailer {
+        to_append.push(format!("Waylode-Session: {session_id}"));
+    }
+    if !has_actor_trailer {
+        to_append.push(format!("Waylode-Actor: {actor_kind}"));
+    }
+    if to_append.is_empty() {
+        return message.to_string();
+    }
+
+    let trimmed = message.trim_end_matches(['\r', '\n']);
+    let last_paragraph_has_trailers = trimmed.rsplit("\n\n").next().is_some_and(|para| {
+        let lines: Vec<&str> = para.lines().collect();
+        !lines.is_empty() && lines.iter().all(|line| is_git_trailer_line(line))
+    }) && trimmed.contains("\n\n");
+
+    let separator = if last_paragraph_has_trailers {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{trimmed}{separator}{}", to_append.join("\n"))
+}
+
 /// Records a deterministic session note for `commit_sha` under the shared
 /// repository mutation lock so parallel worktrees do not contend on
 /// `refs/notes/gitpulse/sessions.lock`.
-fn record_commit_session_note(
+pub(crate) fn record_commit_session_note(
     repo: &Path,
     commit_sha: &str,
     session: Option<&CommitSessionContext>,
@@ -2044,13 +2157,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
             return Err("Commit message must not be empty".into());
         }
         Self::require_identity(&repo)?;
+        let effective_message = apply_provenance_trailers(&repo, message, session);
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard_staged_secrets(&repo, &[], secrets)?;
-            let output = Self::commit_inner(&repo, message, amend, no_verify)?;
+            let output = Self::commit_inner(&repo, &effective_message, amend, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2133,12 +2247,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
+        let effective_message = apply_provenance_trailers(&repo, message, session);
         let (output, commit_sha) = {
             let _wt_lock = worktree_mutation_lock(&repo);
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let output = Self::quick_commit_inner(&repo, message, secrets, no_verify)?;
+            let output = Self::quick_commit_inner(&repo, &effective_message, secrets, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2223,13 +2338,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // is handed, so the two cannot match different files. Programmatic
             // callers have no person to override a refusal.
             guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
+            let effective_message = apply_provenance_trailers(&repo, message, session);
             let output = git_with_stdin(
                 &repo,
                 &[
                     "commit",
                     "--only",
                     "-m",
-                    message,
+                    &effective_message,
                     "--pathspec-from-file=-",
                     "--pathspec-file-nul",
                 ],

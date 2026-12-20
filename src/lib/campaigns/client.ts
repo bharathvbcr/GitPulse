@@ -2,6 +2,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { invoke } from "../ipc/invoke";
+import type { CompareFiles } from "../diff/compareTypes";
+import type { DiffPayload } from "../repos/storeTypes";
 
 /** Mirrors Rust campaigns::dag::NodeRole (serde snake_case). */
 export type NodeRole = "author" | "verifier";
@@ -91,6 +93,7 @@ export interface BestOfNCandidateResult {
 export interface BestOfNRaceView {
   id: string;
   repo_path: string;
+  base_oid: string;
   title: string;
   prompt: string;
   status: RaceStatus;
@@ -188,18 +191,78 @@ export function promoteBestOfNWinner(
 }
 
 export function verifyBestOfNCandidate(
+  repoPath: string,
   raceId: string,
   candidateId: string,
 ): Promise<ComparisonMatrix> {
   return invoke<ComparisonMatrix>("cmd_best_of_n_verify", {
+    repoPath,
     raceId,
     candidateId,
   });
 }
 
-export function compareBestOfNRace(raceId: string): Promise<ComparisonMatrix> {
+export function compareBestOfNRace(
+  repoPath: string,
+  raceId: string,
+): Promise<ComparisonMatrix> {
   return invoke<ComparisonMatrix>("cmd_best_of_n_compare", {
+    repoPath,
     raceId,
+  });
+}
+
+export function cancelBestOfNRace(
+  repoPath: string,
+  raceId: string,
+): Promise<BestOfNRaceView> {
+  return invoke<BestOfNRaceView>("cmd_best_of_n_cancel", {
+    repoPath,
+    raceId,
+  });
+}
+
+export function recordBestOfNCandidateRun(
+  repoPath: string,
+  raceId: string,
+  candidateId: string,
+  durationMs: number,
+  costUsd: number,
+  error: string | null = null,
+): Promise<BestOfNRaceView> {
+  return invoke<BestOfNRaceView>("cmd_best_of_n_record_run", {
+    repoPath,
+    raceId,
+    candidateId,
+    durationMs,
+    costUsd,
+    error,
+  });
+}
+
+export function getBestOfNCandidateCompareFiles(
+  repoPath: string,
+  from: string,
+  to: string,
+): Promise<CompareFiles> {
+  return invoke<CompareFiles>("cmd_get_compare_files", {
+    repoPath,
+    from,
+    to,
+  });
+}
+
+export function getBestOfNCandidateCompareDiff(
+  repoPath: string,
+  from: string,
+  to: string,
+  filePath?: string,
+): Promise<DiffPayload> {
+  return invoke<DiffPayload>("cmd_get_compare_diff", {
+    repoPath,
+    from,
+    to,
+    ...(filePath ? { filePath } : {}),
   });
 }
 

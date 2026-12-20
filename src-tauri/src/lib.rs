@@ -129,6 +129,7 @@ pub mod trust_cli;
 pub mod updates;
 pub mod watcher;
 pub(crate) mod win_private;
+pub mod work_snapshot;
 pub mod workbench;
 pub mod workspace;
 pub mod workspace_registry;
@@ -652,7 +653,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 }
             }
             // Spawn non-window-blocking disk tasks (trust migration, mod load &
-            // watcher, Antigravity plugin sync) off the pre-WebView critical path.
+            // watcher, Antigravity plugin sync, bridge migration handoff) off
+            // the pre-WebView critical path.
             startup::spawn_post_webview_tasks(app.handle());
             // The cold-start half of the same request the single-instance hook
             // answers for a warm one. macOS delivers it as `RunEvent::Opened`
@@ -664,26 +666,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                     desktop::queue_and_emit_open(app.handle(), std::path::Path::new(path));
                 }
             }
-            // Write replay-safe bridge migration receipt (~/.config/waylode/migration-state.json)
-            // preserving user config checksums and keychain inventory for handoff to the
-            // Developer ID signed unified Waylode release.
-            match desktop::bridge_migration::run_bridge_handoff_default() {
-                Ok(receipt) => {
-                    log::info!(
-                        target: "setup",
-                        "bridge migration receipt ready: signing_mode={} configs={} keychain_services={}",
-                        receipt.source_signing_mode,
-                        receipt.config_checksums.len(),
-                        receipt.keychain_services.len()
-                    );
-                }
-                Err(error) => {
-                    log::warn!(
-                        target: "setup",
-                        "bridge migration receipt skipped: {error}"
-                    );
-                }
-            }
+            // Bridge migration receipt handoff (`~/.config/waylode/migration-state.json`)
+            // runs off the setup thread inside `startup::spawn_post_webview_tasks`.
             // Last, so a request another launch sent while this one started is
             // answered after the `--background` hide above rather than undone
             // by it, and after the notification worker it may need exists.
@@ -797,6 +781,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_get_mergetool_config,
             cmd_launch_mergetool,
             cmd_bulk_resolve_conflicts,
+            cmd_list_conflict_proposals,
             cmd_load_conflict_proposal,
             cmd_build_resolved_proposal_tree,
             cmd_land_resolved_proposal,
@@ -920,6 +905,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_prune_worktree,
             cmd_worktree_merge_teardown,
             cmd_worktree_merge_batch,
+            cmd_worktree_merge_queue_plan,
             cmd_worktree_cow_sync,
             cmd_worktree_routes,
             cmd_worktree_ai_summary,
@@ -1042,6 +1028,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_bind_worktree_task,
             cmd_unbind_worktree_task,
             cmd_worktree_task,
+            cmd_work_snapshot,
             cmd_catch_up,
             cmd_grants_view,
             cmd_provenance_freshness,
@@ -1076,6 +1063,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_insights_snapshot,
             cmd_collision_risk,
             cmd_launch_preflight,
+            cmd_plan_wave_batch,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
@@ -1115,6 +1103,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_lappi_settings,
             cmd_lappi_settings_save,
             cmd_lappi_pr_triage,
+            cmd_lappi_pr_triage_batch,
             cmd_host_load_status,
             cmd_host_relief_status,
             cmd_host_relief_request_resume,
@@ -1198,6 +1187,8 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             engine::best_of_n::cmd_best_of_n_promote,
             engine::best_of_n::cmd_best_of_n_verify,
             engine::best_of_n::cmd_best_of_n_compare,
+            engine::best_of_n::cmd_best_of_n_cancel,
+            engine::best_of_n::cmd_best_of_n_record_run,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
