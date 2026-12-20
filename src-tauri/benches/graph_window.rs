@@ -45,15 +45,12 @@ use std::collections::HashMap;
 use common::{interleave, Case, Report, Sample};
 use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{
-    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
-    assemble_commit_graph_with_options, decode_commit_graph_payload, encode_commit_graph_payload,
-    CommitGraphPayload, GraphNotes,
-};
 use waylode_lib::graph::{
-    decode_graph_binary, CoarsenMode, CoarsenOptions, CommitGraphSlice, LaneHint,
-    LinearRunCollapseOptions, RawCommitNode, RefDecoration, RefKind, SessionKey,
-    SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_options, decode_commit_graph_payload, decode_graph_binary,
+    encode_commit_graph_payload, CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice,
+    GraphNotes, LaneHint, LinearRunCollapseOptions, RawCommitNode, RefDecoration, RefKind,
+    SessionKey, SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];

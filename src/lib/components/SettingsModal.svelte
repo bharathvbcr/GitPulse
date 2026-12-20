@@ -4,6 +4,9 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
+  import ExtensionSlot from "./ExtensionSlot.svelte";
+  import { extensionSlotRegistry } from "../ui/extensionSlots";
+  const extensionSettingsSections = extensionSlotRegistry.settingsSections;
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
   import {
@@ -2394,6 +2397,21 @@
                   {/if}
                 </section>
               {/if}
+              <ExtensionSlot slot="settings:section-content" props={{ sectionId: entry.id, searchQuery: query }} />
+            </div>
+          {/each}
+          {#each $extensionSettingsSections as extSection (extSection.id)}
+            <div
+              id="settings-panel-ext-{extSection.id}"
+              role="tabpanel"
+              data-waylode-extension-section={extSection.id}
+              hidden={noMatches}
+            >
+              <LazyMount
+                load={extSection.load}
+                name={extSection.label}
+                props={{ active: isOpen, searchQuery: query }}
+              />
             </div>
           {/each}
         </div>
@@ -2412,7 +2430,10 @@
           <RotateCcw size={11} />
           <span>Restore defaults</span>
         </button>
-        <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        <div class="flex items-center gap-2">
+          <ExtensionSlot slot="settings:section-footer" props={{ sectionId: activeSection }} />
+          <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        </div>
       </div>
     </div>
   </div>

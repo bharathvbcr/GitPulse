@@ -109,6 +109,7 @@
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
+  import ExtensionSlot from "./lib/components/ExtensionSlot.svelte";
   // The first-run walkthrough is mounted at startup (it decides for itself whether
   // to open) but its code is its own chunk; see lazyLoaders.ts for why the loader
   // lives there.
@@ -219,6 +220,7 @@
     keymapStore,
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
+  import { initKeybindingsBridge } from "./lib/keyboard/keybindingsBridge";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
@@ -818,6 +820,8 @@
     };
     // Opt-in per repository; with nothing enabled each tick does no work.
     track(repoStore.startAutoFetch());
+    // File-backed keybindings (~/.config/waylode/keybindings.json) with live reload & localStorage fallback.
+    track(initKeybindingsBridge());
 
     const openShortcuts = () => {
       isShortcutsOpen = true;
@@ -1068,7 +1072,11 @@
           runGatedAction("surface.fleet");
           return true;
         case "palette.open":
-          openCommandPalette();
+          if (!paletteMounted) {
+            openCommandPalette();
+            return true;
+          }
+          window.dispatchEvent(new CustomEvent("gitpulse:palette"));
           return true;
         case "shortcuts.open":
           isShortcutsOpen = true;
@@ -1077,8 +1085,11 @@
           isSettingsModalOpen = true;
           return true;
         case "terminal.dock":
-          if ($repoStore.currentPath) runGatedAction("dock.toggle");
-          return true;
+          if ($repoStore.currentPath) {
+            repoStore.toggleTerminal();
+            return true;
+          }
+          return false;
         case "zen.toggle":
           interfaceStore.toggleZenMode();
           return true;
@@ -1761,6 +1772,7 @@
     <!-- Host-wide chips, last so the Diagnostics badge sits at the window corner. -->
     <div class="gp-titlebar-actions flex items-center gap-2 shrink-0 pl-2 h-full" data-waylode-slot="titlebar:right">
       <LazyMount load={loadSlotHost} name="Title-bar slots" props={{ slot: "titlebar:right" }} />
+      <ExtensionSlot slot="app:titlebar-right" props={{ repoPath: $currentRepoPath }} />
       {#if !elementHidden("manvi", $featureStore.disabled)}
         {#if $interfaceStore.showHarnessBadges && !manviInStatusBar}
           <HarnessBadge variant="compact" />
@@ -2097,6 +2109,7 @@
     {/if}
     <LeaderHud />
     <Tooltip />
+    <ExtensionSlot slot="app:global-overlays" props={{ repoPath: $currentRepoPath }} />
   </svelte:boundary>
   <div data-waylode-protected="true" class="contents">
     <svelte:boundary failed={paneFailed} onerror={(error) => paneCrashes.report("prompt", error)}>

@@ -1,3 +1,4 @@
+pub mod assemble;
 pub mod binary;
 pub mod coarsen;
 pub mod collapse;
@@ -7,6 +8,12 @@ pub mod refs;
 pub mod session_cache;
 pub mod simplify;
 
+pub use assemble::{
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, encode_commit_graph_payload, resolve_mainline_hint,
+    CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
+};
 pub use binary::{
     decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
     GraphPayloadMeta, LaneSegment,

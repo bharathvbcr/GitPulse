@@ -24,7 +24,6 @@ const GUI_CRATES = [
   "tauri-plugin-opener",
   "tauri-plugin-autostart",
   "tauri-plugin-single-instance",
-  "tauri-plugin-updater",
   "rfd",
   "wry",
 ];
