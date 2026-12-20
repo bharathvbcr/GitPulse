@@ -21,7 +21,16 @@ pub const FACT_INCOMPLETE: &str = "devmap.diagnostics.incomplete";
 pub const FACT_DEGRADED_REASONS: &str = "devmap.diagnostics.degraded_reasons";
 
 /// Current schema version for [`DevMapCompletenessEnvelope`].
-pub const COMPLETENESS_ENVELOPE_SCHEMA_VERSION: u32 = 1;
+///
+/// v2 unifies `walk_incomplete` to the nullable string type `["string", "null"]`
+/// shared across `protocols/devmap/stdio.v4.json` and all `devmap --json`
+/// structs. v1 envelopes (`walk_incomplete: bool`) remain readable during
+/// migration so historical provenance logs continue to replay.
+pub const COMPLETENESS_ENVELOPE_SCHEMA_VERSION: u32 = 2;
+
+/// Minimum supported schema version accepted when replaying historical
+/// [`DevMapCompletenessEnvelope`] records.
+pub const COMPLETENESS_ENVELOPE_MIN_SUPPORTED_SCHEMA_VERSION: u32 = 1;
 
 /// Observation fact keys emitted for the shared DevMap completeness envelope.
 pub const FACT_COMPLETENESS_SCHEMA_VERSION: &str = "devmap.completeness.schema_version";
@@ -42,6 +51,29 @@ pub struct CompletenessUnattributed {
     pub status: Option<String>,
 }
 
+fn deserialize_walk_incomplete<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let val = Value::deserialize(deserializer)?;
+    match val {
+        Value::Null => Ok(None),
+        Value::String(s) => {
+            if s.trim().is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(s))
+            }
+        }
+        // Historical v1 provenance logs serialized `walk_incomplete` as a boolean.
+        Value::Bool(false) => Ok(None),
+        Value::Bool(true) => Ok(Some("walk_incomplete".to_string())),
+        other => Err(serde::de::Error::custom(format!(
+            "walk_incomplete must be string or null (or legacy v1 bool), got {other}"
+        ))),
+    }
+}
+
 /// Shared, versioned, fail-closed DevMap completeness envelope recorded in an
 /// [`Observation`]'s `facts` map and replayed deterministically with zero I/O.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -49,7 +81,8 @@ pub struct CompletenessUnattributed {
 pub struct DevMapCompletenessEnvelope {
     pub schema_version: u32,
     pub complete: bool,
-    pub walk_incomplete: bool,
+    #[serde(default, deserialize_with = "deserialize_walk_incomplete")]
+    pub walk_incomplete: Option<String>,
     pub truncated: bool,
     pub stale: bool,
     pub degraded_reasons: Vec<String>,
@@ -62,9 +95,12 @@ impl DevMapCompletenessEnvelope {
     /// version, incomplete or truncated graph walk, stale index, degraded
     /// reasons, or unattributed paths (fail-closed).
     pub fn is_incomplete_or_degraded(&self) -> bool {
-        self.schema_version != COMPLETENESS_ENVELOPE_SCHEMA_VERSION
+        let supported_version = self.schema_version
+            >= COMPLETENESS_ENVELOPE_MIN_SUPPORTED_SCHEMA_VERSION
+            && self.schema_version <= COMPLETENESS_ENVELOPE_SCHEMA_VERSION;
+        !supported_version
             || !self.complete
-            || self.walk_incomplete
+            || self.walk_incomplete.is_some()
             || self.truncated
             || self.stale
             || !self.degraded_reasons.is_empty()
@@ -391,7 +427,10 @@ pub fn completeness_envelope_facts(
     );
     facts.insert(
         FACT_COMPLETENESS_WALK_INCOMPLETE.into(),
-        Value::Bool(envelope.walk_incomplete),
+        match &envelope.walk_incomplete {
+            Some(reason) => Value::String(reason.clone()),
+            None => Value::Null,
+        },
     );
     facts.insert(
         FACT_COMPLETENESS_TRUNCATED.into(),
@@ -444,11 +483,19 @@ pub fn extract_completeness_envelope(
         .and_then(Value::as_bool)
         .unwrap_or(false);
 
-    let walk_incomplete = observation
-        .facts
-        .get(FACT_COMPLETENESS_WALK_INCOMPLETE)
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
+    let walk_incomplete = match observation.facts.get(FACT_COMPLETENESS_WALK_INCOMPLETE) {
+        Some(Value::Null) => None,
+        Some(Value::String(s)) => {
+            if s.trim().is_empty() {
+                None
+            } else {
+                Some(s.clone())
+            }
+        }
+        Some(Value::Bool(false)) if schema_version == 1 => None,
+        Some(Value::Bool(true)) if schema_version == 1 => Some("walk_incomplete".to_string()),
+        _ => Some("malformed_walk_incomplete".to_string()),
+    };
 
     let truncated = observation
         .facts
@@ -518,7 +565,18 @@ pub fn parse_completeness_envelope_from_json(
         )));
     }
     strict_json::validate(bytes).map_err(|e| Error(format!("invalid JSON: {e}")))?;
-    let env: DevMapCompletenessEnvelope = serde_json::from_slice(bytes)
+    let raw: Value = serde_json::from_slice(bytes)
+        .map_err(|e| Error(format!("invalid completeness envelope JSON: {e}")))?;
+    if let Some(sv) = raw.get("schema_version").and_then(Value::as_u64)
+        && sv >= 2
+        && raw.get("walk_incomplete").is_some_and(Value::is_boolean)
+    {
+        return Err(Error(
+            "invalid completeness envelope JSON: v2 walk_incomplete must be string or null, not boolean"
+                .into(),
+        ));
+    }
+    let env: DevMapCompletenessEnvelope = serde_json::from_value(raw)
         .map_err(|e| Error(format!("invalid completeness envelope JSON: {e}")))?;
     Ok(env)
 }
@@ -763,17 +821,79 @@ mod tests {
         let clean_env = DevMapCompletenessEnvelope {
             schema_version: COMPLETENESS_ENVELOPE_SCHEMA_VERSION,
             complete: true,
-            walk_incomplete: false,
+            walk_incomplete: None,
             truncated: false,
             stale: false,
             degraded_reasons: vec![],
             unattributed: vec![],
         };
+        let clean_json = serde_json::to_vec(&clean_env).unwrap();
+        let clean_val: Value = serde_json::from_slice(&clean_json).unwrap();
+        assert!(clean_val["walk_incomplete"].is_null());
         let parsed =
-            parse_completeness_envelope_from_json(&serde_json::to_vec(&clean_env).unwrap())
-                .expect("parse clean envelope");
+            parse_completeness_envelope_from_json(&clean_json).expect("parse clean envelope");
         assert_eq!(parsed, clean_env);
         assert!(!parsed.is_incomplete_or_degraded());
+
+        // Historical v1 boolean envelopes remain readable during v2 migration.
+        let v1_clean = br#"{
+            "schema_version": 1,
+            "complete": true,
+            "walk_incomplete": false,
+            "truncated": false,
+            "stale": false,
+            "degraded_reasons": []
+        }"#;
+        let parsed_v1_clean =
+            parse_completeness_envelope_from_json(v1_clean).expect("parse v1 clean envelope");
+        assert_eq!(parsed_v1_clean.schema_version, 1);
+        assert_eq!(parsed_v1_clean.walk_incomplete, None);
+        assert!(!parsed_v1_clean.is_incomplete_or_degraded());
+
+        let v1_incomplete = br#"{
+            "schema_version": 1,
+            "complete": false,
+            "walk_incomplete": true,
+            "truncated": false,
+            "stale": false,
+            "degraded_reasons": ["blast_partial_coverage"]
+        }"#;
+        let parsed_v1_inc = parse_completeness_envelope_from_json(v1_incomplete)
+            .expect("parse v1 incomplete envelope");
+        assert_eq!(
+            parsed_v1_inc.walk_incomplete.as_deref(),
+            Some("walk_incomplete")
+        );
+        assert!(parsed_v1_inc.is_incomplete_or_degraded());
+
+        // v2 envelopes must reject legacy boolean walk_incomplete.
+        let v2_bool = br#"{
+            "schema_version": 2,
+            "complete": true,
+            "walk_incomplete": false,
+            "truncated": false,
+            "stale": false,
+            "degraded_reasons": []
+        }"#;
+        assert!(parse_completeness_envelope_from_json(v2_bool).is_err());
+
+        // Historical v1 observation facts with boolean walk_incomplete replay cleanly.
+        let mut v1_facts = BTreeMap::new();
+        v1_facts.insert(FACT_COMPLETENESS_SCHEMA_VERSION.into(), Value::from(1));
+        v1_facts.insert(FACT_COMPLETENESS_COMPLETE.into(), Value::Bool(true));
+        v1_facts.insert(FACT_COMPLETENESS_WALK_INCOMPLETE.into(), Value::Bool(false));
+        v1_facts.insert(FACT_COMPLETENESS_TRUNCATED.into(), Value::Bool(false));
+        v1_facts.insert(FACT_COMPLETENESS_STALE.into(), Value::Bool(false));
+        v1_facts.insert(FACT_COMPLETENESS_DEGRADED_REASONS.into(), json!([]));
+        v1_facts.insert(FACT_COMPLETENESS_UNATTRIBUTED.into(), json!([]));
+        let rep_v1_clean = verify(
+            &contract_bytes,
+            &make_bundle_with_facts(v1_facts),
+            &expected,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(rep_v1_clean.verdict, Verdict::Passed);
 
         let rep_clean = verify(
             &contract_bytes,
@@ -790,7 +910,7 @@ mod tests {
                 ..clean_env.clone()
             },
             DevMapCompletenessEnvelope {
-                walk_incomplete: true,
+                walk_incomplete: Some("depth cap reached".into()),
                 ..clean_env.clone()
             },
             DevMapCompletenessEnvelope {
