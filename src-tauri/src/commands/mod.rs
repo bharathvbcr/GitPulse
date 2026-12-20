@@ -37,9 +37,7 @@ use crate::github::{
     DependabotReport, GitHubContext, IssueBody,
 };
 use crate::graph::{
-    coarsen_history, mainline_chain_ids, simplify_history_reporting, CoarsenMode, CoarsenOptions,
-    LaneSolver, MainlineHint, RawCommitNode, RefDecoration, RefKind, RefScope, VisualCommitRow,
-    DEFAULT_COARSEN_THRESHOLD,
+    CoarsenMode, CoarsenOptions, RawCommitNode, RefDecoration, RefScope, DEFAULT_COARSEN_THRESHOLD,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
@@ -62,6 +60,7 @@ mod history;
 mod inspect;
 mod intel;
 mod isolation;
+mod keybindings;
 mod knowledge;
 mod ledger_adopt;
 mod lfs;
@@ -89,6 +88,7 @@ pub use history::*;
 pub use inspect::*;
 pub use intel::*;
 pub use isolation::*;
+pub use keybindings::*;
 pub use knowledge::*;
 pub use ledger_adopt::*;
 pub use lfs::*;

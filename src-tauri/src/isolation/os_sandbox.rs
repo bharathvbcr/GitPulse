@@ -56,6 +56,14 @@ pub fn sanitized_os_sandbox_env(
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 fn build_os_sandbox_env(spec: &IsolationSpawnSpec) -> Vec<(String, String)> {
     let mut env = Vec::new();
+    if !spec.scoped_git_signing {
+        // Keep local commits working inside OS sandboxes where SSH_AUTH_SOCK
+        // and GPG_AGENT_INFO are stripped; signing happens on the host after
+        // fetch/review via `resign_and_push_lane_on_host`.
+        env.push(("GIT_CONFIG_COUNT".to_owned(), "1".to_owned()));
+        env.push(("GIT_CONFIG_KEY_0".to_owned(), "commit.gpgsign".to_owned()));
+        env.push(("GIT_CONFIG_VALUE_0".to_owned(), "false".to_owned()));
+    }
     if spec.egress.mode == EgressMode::Allowlist {
         if let Some(proxy_addr) = &spec.egress_proxy_addr {
             let proxy_url =
@@ -263,7 +271,11 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
                 "(allow network-outbound (remote ip \"localhost:{port}\"))\n"
             ));
         }
-        EgressMode::Open => {}
+        EgressMode::Open => {
+            // Even under Open IP egress, deny outbound AF_UNIX sockets so
+            // sandboxed lanes cannot connect to host SSH/GPG/Docker sockets.
+            sbpl.push_str("(deny network-outbound (remote unix-socket))\n");
+        }
     }
 
     // Opt-in scoped Git signing broker: allow ONLY the single validated per-lane
@@ -1008,6 +1020,38 @@ mod tests {
             .windows(3)
             .any(|w| w == ["--ro-bind", "/dev/null", file_canon.as_str()]));
         assert!(!args.iter().any(|a| a.contains("missing-dotfile")));
+    }
+
+    #[test]
+    fn seatbelt_open_mode_denies_outbound_unix_sockets_and_sandbox_env_disables_commit_gpgsign() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.egress.mode = EgressMode::Open;
+        let sbpl = build_macos_sbpl_profile(&spec).unwrap();
+        assert!(
+            sbpl.contains("(deny network-outbound (remote unix-socket))"),
+            "Seatbelt Open mode must deny outbound AF_UNIX sockets:\n{sbpl}"
+        );
+
+        #[cfg(any(target_os = "macos", target_os = "linux"))]
+        {
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |_| true).unwrap();
+            assert!(wrapped
+                .env
+                .contains(&("GIT_CONFIG_COUNT".to_owned(), "1".to_owned())));
+            assert!(wrapped
+                .env
+                .contains(&("GIT_CONFIG_KEY_0".to_owned(), "commit.gpgsign".to_owned())));
+            assert!(wrapped
+                .env
+                .contains(&("GIT_CONFIG_VALUE_0".to_owned(), "false".to_owned())));
+            assert!(wrapped.env_remove.contains(&"SSH_AUTH_SOCK"));
+            assert!(wrapped.env_remove.contains(&"GPG_AGENT_INFO"));
+        }
     }
 
     #[test]

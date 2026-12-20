@@ -49,6 +49,8 @@
     "check:docs": "node scripts/gen-docs.mjs --check",
     "check:edition-parity": "node scripts/check-edition-parity.mjs",
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
+    "generate:perf-docs": "node scripts/generate-perf-docs.mjs",
+    "check:perf-docs": "node scripts/generate-perf-docs.mjs --check",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "check:dco": "bash scripts/check-dco.sh",
     "check:license-boundary": "bash scripts/check-license-boundary.sh",

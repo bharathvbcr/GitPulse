@@ -14,6 +14,7 @@
 
 pub(crate) mod anthropic_account;
 pub(crate) mod claude_key;
+pub use claude_key::declare_headless_key_owner;
 pub mod hosted;
 // Only the macOS Keychain drivers ask it; its tests run on any Unix.
 #[cfg(any(target_os = "macos", all(test, unix)))]

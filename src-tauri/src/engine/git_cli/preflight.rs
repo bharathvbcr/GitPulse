@@ -268,9 +268,10 @@ pub(crate) const COMMIT_GRAPH_CHANGED_PATHS: (u32, u32, u32) = (2, 27, 0);
 /// [`MIN_GIT_VERSION`], which is still the hard `git worktree list -z` floor.
 pub(crate) const MERGE_TREE_WRITE_TREE: (u32, u32, u32) = (2, 38, 0);
 
-/// `git worktree add --relative-paths`: stores relative `gitdir:` pointers so
-/// linked worktrees survive workspace volume relocation without mutating shared
-/// `.git/config` from Waylode. An optional row: below 2.48 callers omit the flag.
+/// `git worktree add/repair --relative-paths`: writes relative `gitdir:`
+/// pointers so linked worktrees survive moving a workspace volume to a new
+/// mount path without mutating shared `.git/config`. An optional row: below
+/// 2.48, worktree creation omits the flag and falls back cleanly.
 pub(crate) const WORKTREE_RELATIVE_PATHS: (u32, u32, u32) = (2, 48, 0);
 
 /// `git hook list <event>`: what git would run for a hook event, config-defined

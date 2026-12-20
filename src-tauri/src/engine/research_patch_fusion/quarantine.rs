@@ -61,6 +61,23 @@ impl QuarantinedMaterialization {
     }
 }
 
+/// Result of folding candidate commits/trees via `ObjectQuarantine::open_stream`
+/// while retaining the owning [`ObjectQuarantine`] so optional scratch
+/// verification can check out `result.tree_oid` without mutating the main ODB.
+#[derive(Debug)]
+pub struct RetainedQuarantinedMerge {
+    pub result: QuarantinedMergeResult,
+    quarantine: Option<ObjectQuarantine>,
+}
+
+impl RetainedQuarantinedMerge {
+    /// Path to the scratch `GIT_OBJECT_DIRECTORY` owning `result.tree_oid`,
+    /// if a stream quarantine was created.
+    pub fn quarantine_dir(&self) -> Option<&Path> {
+        self.quarantine.as_ref().map(ObjectQuarantine::path)
+    }
+}
+
 /// Sequentially merges two or more candidate commits/trees sharing `base_oid`
 /// inside a single [`ObjectQuarantine`] via [`ObjectQuarantine::open_stream`].
 ///
@@ -75,12 +92,39 @@ pub fn merge_candidates_quarantined(
     merge_candidates_quarantined_unchecked(repo, base_oid, candidate_oids, timeout)
 }
 
+/// Same as [`merge_candidates_quarantined`], but retains the underlying
+/// [`ObjectQuarantine`] handle until the returned value is dropped so callers
+/// can check out the merged tree into a detached scratch worktree.
+///
+/// Refuses to run unless `WAYLODE_RESEARCH_PATCH_FUSION=1` is set.
+pub fn merge_candidates_quarantined_retained(
+    repo: &Path,
+    base_oid: &str,
+    candidate_oids: &[String],
+    timeout: Duration,
+) -> Result<RetainedQuarantinedMerge, FusionError> {
+    require_runtime_flag()?;
+    merge_candidates_quarantined_retained_unchecked(repo, base_oid, candidate_oids, timeout)
+}
+
 pub(crate) fn merge_candidates_quarantined_unchecked(
     repo: &Path,
     base_oid: &str,
     candidate_oids: &[String],
     timeout: Duration,
 ) -> Result<QuarantinedMergeResult, FusionError> {
+    Ok(
+        merge_candidates_quarantined_retained_unchecked(repo, base_oid, candidate_oids, timeout)?
+            .result,
+    )
+}
+
+pub(crate) fn merge_candidates_quarantined_retained_unchecked(
+    repo: &Path,
+    base_oid: &str,
+    candidate_oids: &[String],
+    timeout: Duration,
+) -> Result<RetainedQuarantinedMerge, FusionError> {
     if candidate_oids.is_empty() {
         return Err(FusionError::InvalidCandidateSet(
             "no candidate OIDs provided for quarantined merge".to_string(),
@@ -88,11 +132,14 @@ pub(crate) fn merge_candidates_quarantined_unchecked(
     }
     if candidate_oids.len() == 1 {
         let tree = resolve_tree_oid(repo, &candidate_oids[0])?;
-        return Ok(QuarantinedMergeResult {
-            tree_oid: Some(tree),
-            clean: true,
-            conflict_paths: Vec::new(),
-            steps: 0,
+        return Ok(RetainedQuarantinedMerge {
+            result: QuarantinedMergeResult {
+                tree_oid: Some(tree),
+                clean: true,
+                conflict_paths: Vec::new(),
+                steps: 0,
+            },
+            quarantine: None,
         });
     }
 
@@ -113,21 +160,28 @@ pub(crate) fn merge_candidates_quarantined_unchecked(
                 current = tree;
             }
             MergeOutcome::Conflicted { paths, .. } => {
-                return Ok(QuarantinedMergeResult {
-                    tree_oid: None,
-                    clean: false,
-                    conflict_paths: paths,
-                    steps,
+                return Ok(RetainedQuarantinedMerge {
+                    result: QuarantinedMergeResult {
+                        tree_oid: None,
+                        clean: false,
+                        conflict_paths: paths,
+                        steps,
+                    },
+                    quarantine: None,
                 });
             }
         }
     }
 
-    Ok(QuarantinedMergeResult {
-        tree_oid: Some(current),
-        clean: true,
-        conflict_paths: Vec::new(),
-        steps,
+    let quarantine = stream.into_quarantine();
+    Ok(RetainedQuarantinedMerge {
+        result: QuarantinedMergeResult {
+            tree_oid: Some(current),
+            clean: true,
+            conflict_paths: Vec::new(),
+            steps,
+        },
+        quarantine: Some(quarantine),
     })
 }
 

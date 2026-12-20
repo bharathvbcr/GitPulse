@@ -57,15 +57,23 @@ pub struct IdleTrimReport {
     pub os_allocator_trimmed: bool,
 }
 
-/// Runs a best-effort, non-blocking idle memory trim pass across caches,
-/// already-open idle SQLite connections, and the OS heap allocator.
-#[cfg(feature = "gui")]
-pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
+/// Runs the non-Tauri portion of the idle memory trim pass: evicts cold
+/// in-process caches (`engine::ref_cache`, `docs::vault_cache`), trims
+/// already-open idle SQLite stores (`churn_store`, `ledger`, plus an optional
+/// `WorkbenchState`), and asks the OS allocator to release unused heap pages.
+pub fn run_idle_trim_core(workbench: Option<&crate::workbench::WorkbenchState>) -> IdleTrimReport {
     let ref_cache_evicted = crate::engine::ref_cache::trim_idle();
     let _ = crate::engine::gix_pool::trim_idle();
     let _ = crate::engine::worktree::diff_stamp_trim_idle();
     let docs_vault_evicted = crate::docs::trim_idle_cache();
-    let sqlite_trimmed = trim_idle_sqlite_stores(app);
+    let mut sqlite_trimmed = 0usize;
+    if let Some(wb) = workbench {
+        if wb.trim_idle() {
+            sqlite_trimmed += 1;
+        }
+    }
+    sqlite_trimmed += crate::engine::churn_store::trim_idle();
+    sqlite_trimmed += crate::ledger::trim_idle();
     let os_allocator_trimmed = trim_os_allocator();
     IdleTrimReport {
         ref_cache_evicted,
@@ -75,19 +83,12 @@ pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimRe
     }
 }
 
+/// Runs a best-effort, non-blocking idle memory trim pass across caches,
+/// already-open idle SQLite connections, and the OS heap allocator.
 #[cfg(feature = "gui")]
-fn trim_idle_sqlite_stores<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> usize {
-    let mut trimmed = 0usize;
-
-    if let Some(workbench) = app.try_state::<crate::workbench::WorkbenchState>() {
-        if workbench.trim_idle() {
-            trimmed += 1;
-        }
-    }
-
-    trimmed += crate::engine::churn_store::trim_idle();
-    trimmed += crate::ledger::trim_idle();
-    trimmed
+pub fn run_idle_trim<R: tauri::Runtime>(app: &tauri::AppHandle<R>) -> IdleTrimReport {
+    let workbench = app.try_state::<crate::workbench::WorkbenchState>();
+    run_idle_trim_core(workbench.as_deref())
 }
 
 /// Asks the platform memory allocator to release idle heap pages back to the OS.

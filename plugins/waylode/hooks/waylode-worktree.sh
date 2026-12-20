@@ -163,6 +163,20 @@ local_default_base() {
   fi
 }
 
+# Whether installed git supports `git worktree add --relative-paths` (>= 2.48).
+git_supports_relative_paths() {
+  ver=$(git --version 2>/dev/null) || return 1
+  case $ver in
+    'git version '*) ;;
+    *) return 1 ;;
+  esac
+  nums=${ver#'git version '}
+  major=$(printf '%s' "$nums" | awk -F'[^0-9]+' '{print $1}')
+  minor=$(printf '%s' "$nums" | awk -F'[^0-9]+' '{print $2}')
+  [ -n "$major" ] && [ -n "$minor" ] || return 1
+  [ "$major" -gt 2 ] || { [ "$major" -eq 2 ] && [ "$minor" -ge 48 ]; }
+}
+
 create() {
   name=$(field name)
   case $name in
@@ -196,16 +210,7 @@ create() {
   fi
   base=$(local_default_base "$root")
   rel_flag=
-  if git --version 2>/dev/null | awk '
-    /^git version [0-9]+/ {
-      sub(/^git version /, "")
-      n = split($0, v, /[^0-9]+/)
-      maj = (n >= 1 && v[1] != "") ? v[1] + 0 : 0
-      min = (n >= 2 && v[2] != "") ? v[2] + 0 : 0
-      exit !(maj > 2 || (maj == 2 && min >= 48))
-    }
-    { exit 1 }
-  '; then
+  if git_supports_relative_paths; then
     rel_flag=--relative-paths
   fi
   if [ -n "$base" ]; then

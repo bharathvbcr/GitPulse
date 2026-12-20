@@ -352,10 +352,11 @@ fn devmap_query_enforces_hard_topological_order_and_cycle_determinism() {
 fn land_queue_lands_callee_before_caller_and_preserves_caller_input_order() {
     let (_dir, root, _base_sha, callee_oid, caller_oid) = seed_caller_callee_repo();
     let reg = LandQueueRegistry::new(LandQueueConfig::default());
-    let results = reg.submit_batch_with_plan(vec![
-        LandRequest::new(&root, "caller", "main", &caller_oid),
-        LandRequest::new(&root, "callee", "main", &callee_oid),
-    ]);
+    let mut caller_req = LandRequest::new(&root, "caller", "main", &caller_oid);
+    caller_req.verify_in_scratch = false;
+    let mut callee_req = LandRequest::new(&root, "callee", "main", &callee_oid);
+    callee_req.verify_in_scratch = false;
+    let results = reg.submit_batch_with_plan(vec![caller_req, callee_req]);
     assert_eq!(results.len(), 2);
     let (caller_res, caller_meta) = &results[0];
     let (callee_res, callee_meta) = &results[1];
@@ -419,11 +420,13 @@ fn land_queue_external_conflict_feedback_and_missing_or_stale_csr_fallback() {
     git_ok(&root_a, &["checkout", "main"]);
 
     let reg = LandQueueRegistry::new(LandQueueConfig::default());
-    let results = reg.submit_batch_with_plan(vec![
-        LandRequest::new(&root_a, "conflict_a", "main", &a_oid),
-        LandRequest::new(&root_a, "clean_lane", "main", &clean_oid),
-        LandRequest::new(&root_a, "conflict_b", "main", &b_oid),
-    ]);
+    let mut req_a = LandRequest::new(&root_a, "conflict_a", "main", &a_oid);
+    req_a.verify_in_scratch = false;
+    let mut req_clean = LandRequest::new(&root_a, "clean_lane", "main", &clean_oid);
+    req_clean.verify_in_scratch = false;
+    let mut req_b = LandRequest::new(&root_a, "conflict_b", "main", &b_oid);
+    req_b.verify_in_scratch = false;
+    let results = reg.submit_batch_with_plan(vec![req_a, req_clean, req_b]);
     assert!(results[0].0.is_ok(), "conflict_a should land");
     assert!(results[1].0.is_ok(), "clean_lane should land");
     assert!(
@@ -444,10 +447,11 @@ fn land_queue_external_conflict_feedback_and_missing_or_stale_csr_fallback() {
         &["commit", "-m", "advance main past CSR base_head_sha"],
     );
 
-    let stale_results = reg.submit_batch_with_plan(vec![
-        LandRequest::new(&root_b, "caller", "main", &caller_oid),
-        LandRequest::new(&root_b, "callee", "main", &callee_oid),
-    ]);
+    let mut caller_req = LandRequest::new(&root_b, "caller", "main", &caller_oid);
+    caller_req.verify_in_scratch = false;
+    let mut callee_req = LandRequest::new(&root_b, "callee", "main", &callee_oid);
+    callee_req.verify_in_scratch = false;
+    let stale_results = reg.submit_batch_with_plan(vec![caller_req, callee_req]);
     assert!(stale_results[0].0.is_ok());
     assert!(stale_results[1].0.is_ok());
     assert!(!stale_results[0].1.plan_applied);
@@ -583,8 +587,8 @@ fn mcp_merge_queue_plan_and_worktree_merge_batch_surface_plan_metadata() {
                 "repo_path": root.to_string_lossy(),
                 "target_branch": "main",
                 "lanes": [
-                    { "branch": "caller" },
-                    { "branch": "callee" }
+                    { "branch": "caller", "verify_in_scratch": false },
+                    { "branch": "callee", "verify_in_scratch": false }
                 ]
             }
         }

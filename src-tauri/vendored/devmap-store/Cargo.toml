@@ -42,3 +42,6 @@ parse = ["devmap-extract/parse", "devmap-resolve/parse", "devmap-analyze/parse"]
 # a test: dependents enable it under `[dev-dependencies]`, which resolver 3
 # keeps out of release and `cargo build` graphs.
 test-hooks = []
+
+[lints.clippy]
+all = "warn"

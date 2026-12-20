@@ -324,6 +324,15 @@ impl MergeTreeStream {
         self.spawns
     }
 
+    /// Closes any live streaming child and returns the underlying
+    /// [`ObjectQuarantine`] so Study 007b callers can check out merged trees
+    /// written by the stream before cleanup on drop.
+    #[cfg(feature = "research-patch-fusion")]
+    pub(crate) fn into_quarantine(mut self) -> ObjectQuarantine {
+        self.live.take();
+        self.quarantine
+    }
+
     /// Merges two full-OID commits using the batch stream (or single-shot fallback
     /// if Git lacks `--stdin`).
     pub fn merge_tree(

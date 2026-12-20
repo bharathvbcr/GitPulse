@@ -138,24 +138,31 @@ pub(crate) fn binary_name(tool: ExternalTool) -> &'static str {
 }
 
 /// Whether `tool` has a supported prebuilt target on this platform.
+/// Manvi has no Windows release target (CGO / `O_NOFOLLOW`).
 #[cfg(test)]
 fn platform_supported(tool: ExternalTool) -> Result<(), String> {
     platform_supported_for_target(tool, platform_target())
 }
 
 fn platform_supported_for_target(tool: ExternalTool, target: &str) -> Result<(), String> {
-    if target == "unsupported" {
+    if target == "unsupported" || target.trim().is_empty() {
         return Err(format!(
             "no prebuilt {} release for this platform",
             tool.as_str()
         ));
     }
+    if matches!(tool, ExternalTool::Manvi) && target.contains("windows") {
+        return Err(
+            "manvi has no Windows prebuilt (syscall::O_NOFOLLOW); use go install or a checkout"
+                .into(),
+        );
+    }
     Ok(())
 }
 
-/// How a pinned release asset is packaged. Declared by the pin, never guessed
-/// from the file name or the bytes: the digest vouches for the asset, and the
-/// pin vouches for what it is.
+/// How a pinned release asset is packaged. Declared by the pin or signed
+/// manifest, never guessed from the file name or the bytes: the digest vouches
+/// for the asset, and the pin/manifest vouches for what it is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AssetFormat {
     /// `.tar.gz`, unpacked with `tar -xzf`; the binary is found inside.
@@ -384,6 +391,26 @@ pub fn verify_sidecar_manifest_signature(
         bytes: *verifying_key_bytes,
     }];
     verify_sidecar_manifest_signature_with_keys(manifest, &key).map(|_| ())
+}
+
+/// Verifies the Ed25519 signature against any trusted raw 32-byte key in
+/// `verifying_keys` (supports primary + rollover key). Fails closed when
+/// `verifying_keys` is empty.
+pub fn verify_sidecar_manifest_signature_any(
+    manifest: &SignedReleaseManifest,
+    verifying_keys: &[[u8; 32]],
+) -> Result<(), String> {
+    if verifying_keys.is_empty() {
+        return Err("no trusted sidecar release verifying keys configured".to_string());
+    }
+    let mut last_err = String::new();
+    for key in verifying_keys {
+        match verify_sidecar_manifest_signature(manifest, key) {
+            Ok(()) => return Ok(()),
+            Err(err) => last_err = err,
+        }
+    }
+    Err(last_err)
 }
 
 /// Verifies that a sidecar release's declared schema versions match the
@@ -2351,9 +2378,10 @@ mod tests {
 
     #[test]
     fn manvi_windows_target_is_supported_when_pinned() {
-        assert!(
-            platform_supported_for_target(ExternalTool::Manvi, "x86_64-pc-windows-msvc").is_ok()
-        );
+        let err = platform_supported_for_target(ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+            .unwrap_err();
+        assert!(err.contains("Windows"), "{err}");
+        assert!(err.contains("go install"), "{err}");
         assert!(platform_supported_for_target(ExternalTool::Manvi, "unsupported").is_err());
 
         let digest = "cd".repeat(32);
@@ -2365,19 +2393,28 @@ mod tests {
             format: AssetFormat::Raw,
             sha256: Box::leak(digest.into_boxed_str()),
         }];
-        let ReleaseAvailability::Available {
-            asset_url,
-            version,
-            sha256,
-            asset_name,
-        } = release_urls_in_for_target(&table, ExternalTool::Manvi, "x86_64-pc-windows-msvc")
+        let ReleaseAvailability::Unavailable { reason } =
+            release_urls_in_for_target(&table, ExternalTool::Manvi, "x86_64-pc-windows-msvc")
         else {
-            panic!("a pinned Windows Manvi target must be accepted");
+            panic!(
+                "Windows Manvi must return clean unavailable fallback until a Windows engine ships"
+            );
         };
-        assert!(asset_url.ends_with("/releases/download/v0.1.0/manvi-v0.1.0-windows-amd64.exe"));
-        assert_eq!(version, "v0.1.0");
-        assert_eq!(sha256, "cd".repeat(32));
-        assert_eq!(asset_name, "manvi-v0.1.0-windows-amd64.exe");
+        assert!(reason.contains("Windows"), "{reason}");
+
+        let resolved = resolve_with_fallback(
+            &table,
+            None,
+            ExternalTool::Manvi,
+            "x86_64-pc-windows-msvc",
+            None,
+        );
+        assert_eq!(resolved.source, "platform_unsupported");
+        assert!(resolved.requires_toolchain_fallback);
+        assert!(matches!(
+            resolved.availability,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("Windows")
+        ));
     }
 
     #[test]
@@ -2596,6 +2633,285 @@ mod tests {
         let sig = signing.sign(&payload);
         manifest.signature = base64::engine::general_purpose::STANDARD.encode(sig.to_bytes());
         manifest
+    }
+
+    #[test]
+    fn signed_manifest_resolves_all_five_target_triples_with_schema_parity() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[19u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+
+        let devmap_manifest = signed_sidecar_manifest(
+            &signing,
+            "devmap",
+            "v0.3.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
+        );
+        for triple in SUPPORTED_TARGET_TRIPLES {
+            let res = resolve_manifest_release(
+                &devmap_manifest,
+                ExternalTool::Devmap,
+                triple,
+                Some("0.2.5"),
+                &verifying,
+            );
+            match res {
+                ReleaseAvailability::Available {
+                    asset_url,
+                    version,
+                    sha256,
+                    asset_name,
+                } => {
+                    assert!(asset_url.starts_with("https://"), "{asset_url}");
+                    assert_eq!(version, "v0.3.0");
+                    assert_eq!(sha256, "ab".repeat(32));
+                    assert!(asset_name.contains(triple), "{asset_name}");
+                }
+                ReleaseAvailability::Unavailable { reason } => {
+                    panic!("expected {triple} to resolve, got: {reason}");
+                }
+            }
+        }
+
+        // Linux -gnu hosts resolve static -musl assets symmetrically.
+        for gnu_target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            assert!(matches!(
+                resolve_manifest_release(
+                    &devmap_manifest,
+                    ExternalTool::Devmap,
+                    gnu_target,
+                    None,
+                    &verifying
+                ),
+                ReleaseAvailability::Available { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn signed_manifest_rejects_tampered_signature_and_stale_schemas() {
+        let signing = ed25519_dalek::SigningKey::from_bytes(&[23u8; 32]);
+        let verifying = signing.verifying_key().to_bytes();
+
+        let mut devmap = signed_sidecar_manifest(
+            &signing,
+            "devmap",
+            "v0.3.0",
+            Some(devmap_store::schema::CURRENT_SCHEMA_VERSION),
+            Some(dc_store::SCHEMA_VERSION),
+            Some(dc_store::workbench::WORKBENCH_SCHEMA as u32),
+        );
+        devmap.assets[0].sha256 = "cd".repeat(32);
+        let tampered = resolve_manifest_release(
+            &devmap,
+            ExternalTool::Devmap,
+            "aarch64-apple-darwin",
+            None,
+            &verifying,
+        );
+        assert!(matches!(
+            tampered,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("signature")
+        ));
+
+        let missing_wb = signed_sidecar_manifest(
+            &signing,
+            "manvi",
+            "v0.1.3",
+            None,
+            Some(dc_store::SCHEMA_VERSION),
+            None,
+        );
+        assert!(matches!(
+            resolve_manifest_release(
+                &missing_wb,
+                ExternalTool::Manvi,
+                "aarch64-apple-darwin",
+                None,
+                &verifying
+            ),
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("workbench_schema")
+        ));
+
+        let stale_wb = signed_sidecar_manifest(
+            &signing,
+            "manvi",
+            "v0.1.3",
+            None,
+            Some(dc_store::SCHEMA_VERSION),
+            Some((dc_store::workbench::WORKBENCH_SCHEMA + 1) as u32),
+        );
+        assert!(matches!(
+            resolve_manifest_release(
+                &stale_wb,
+                ExternalTool::Manvi,
+                "aarch64-apple-darwin",
+                None,
+                &verifying
+            ),
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("workbench_schema")
+        ));
+    }
+
+    #[test]
+    fn golden_fixture_manifests_match_canonical_payload_and_verify_ed25519() {
+        #[derive(Deserialize)]
+        struct GoldenKeypair {
+            public_key_hex: String,
+        }
+        #[derive(Deserialize)]
+        struct GoldenEntry {
+            canonical_payload: String,
+            manifest: SignedReleaseManifest,
+        }
+        #[derive(Deserialize)]
+        struct GoldenFixture {
+            schema_version: u32,
+            test_keypair: GoldenKeypair,
+            devmap: GoldenEntry,
+            manvi: GoldenEntry,
+        }
+
+        let raw = include_str!("../../../protocols/sidecar-manifest/golden.v1.json");
+        let golden: GoldenFixture =
+            serde_json::from_str(raw).expect("parse protocols/sidecar-manifest/golden.v1.json");
+        assert_eq!(golden.schema_version, 1);
+
+        let key_bytes: Vec<u8> = (0..golden.test_keypair.public_key_hex.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&golden.test_keypair.public_key_hex[i..i + 2], 16).unwrap())
+            .collect();
+        let verifying: [u8; 32] = key_bytes
+            .try_into()
+            .expect("golden public key must be 32 bytes");
+
+        for entry in [&golden.devmap, &golden.manvi] {
+            let payload = canonical_sidecar_manifest_payload(&entry.manifest);
+            assert_eq!(
+                String::from_utf8(payload).unwrap(),
+                entry.canonical_payload,
+                "canonical payload for {} diverged from golden fixture",
+                entry.manifest.tool
+            );
+            verify_sidecar_manifest_signature(&entry.manifest, &verifying).unwrap_or_else(|e| {
+                panic!(
+                    "golden {} manifest failed Ed25519 verification: {e}",
+                    entry.manifest.tool
+                )
+            });
+
+            let mut tampered = entry.manifest.clone();
+            tampered.workbench_schema = tampered.workbench_schema.map(|v| v + 1);
+            assert!(verify_sidecar_manifest_signature(&tampered, &verifying).is_err());
+        }
+
+        // Verify Linux -gnu hosts resolve golden -musl manvi assets via target_triple_candidates.
+        for gnu_target in ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"] {
+            let candidates = target_triple_candidates(gnu_target);
+            assert!(
+                candidates
+                    .iter()
+                    .any(|c| { golden.manvi.manifest.assets.iter().any(|a| a.target == *c) }),
+                "golden manvi manifest must resolve for {gnu_target}"
+            );
+        }
+
+        // Verify Windows devmap .zip entry is present in golden devmap manifest.
+        let win_devmap = golden
+            .devmap
+            .manifest
+            .assets
+            .iter()
+            .find(|a| a.target == "x86_64-pc-windows-msvc")
+            .expect("golden devmap manifest must include x86_64-pc-windows-msvc");
+        assert_eq!(
+            win_devmap.asset_name,
+            "devmap-cli-x86_64-pc-windows-msvc.zip"
+        );
+        assert_eq!(
+            AssetFormat::parse(&win_devmap.format).unwrap(),
+            AssetFormat::Zip
+        );
+
+        // Verify Windows manvi returns clean toolchain fallback without cryptographic failure.
+        let win_manvi = resolve_with_fallback(
+            &[],
+            Some((&golden.manvi.manifest, &verifying)),
+            ExternalTool::Manvi,
+            "x86_64-pc-windows-msvc",
+            None,
+        );
+        assert_eq!(win_manvi.source, "platform_unsupported");
+        assert!(win_manvi.requires_toolchain_fallback);
+        assert!(matches!(
+            win_manvi.availability,
+            ReleaseAvailability::Unavailable { ref reason } if reason.contains("Windows")
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_zip_archive_is_unpacked_and_symlinked_binaries_are_refused() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let src = dir.path().join("src").join("nested");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(src.join("devmap"), "#!/bin/sh\necho fixture\n").unwrap();
+
+        let archive = dir.path().join("devmap-cli-x86_64-pc-windows-msvc.zip");
+        let mut zip_cmd = Command::new("zip");
+        zip_cmd.current_dir(dir.path().join("src")).args([
+            "-rq",
+            archive.to_str().unwrap(),
+            "nested",
+        ]);
+        let zip_res = process::run_bounded_capped(
+            zip_cmd,
+            "zip create",
+            Duration::from_secs(30),
+            None,
+            64 * 1024,
+        )
+        .expect("run zip");
+        assert!(
+            zip_res.success,
+            "zip create failed: {}",
+            String::from_utf8_lossy(&zip_res.stderr)
+        );
+
+        let dest = dir.path().join("out").join("devmap");
+        unpack_asset(&archive, AssetFormat::Zip, ExternalTool::Devmap, &dest).unwrap();
+        assert_installed_executable(&dest);
+
+        // Symlinked binary inside a zip archive must be rejected by find_named_file.
+        let sym_src = dir.path().join("sym_src");
+        fs::create_dir_all(&sym_src).unwrap();
+        std::os::unix::fs::symlink("/etc/hosts", sym_src.join("devmap")).unwrap();
+        let sym_archive = dir.path().join("devmap-symlink.zip");
+        let mut sym_zip = Command::new("zip");
+        sym_zip
+            .current_dir(&sym_src)
+            .args(["-ryq", sym_archive.to_str().unwrap(), "devmap"]);
+        let sym_res = process::run_bounded_capped(
+            sym_zip,
+            "zip create symlink",
+            Duration::from_secs(30),
+            None,
+            64 * 1024,
+        )
+        .expect("run zip symlink");
+        assert!(sym_res.success);
+
+        let sym_dest = dir.path().join("out_sym").join("devmap");
+        let err = unpack_asset(
+            &sym_archive,
+            AssetFormat::Zip,
+            ExternalTool::Devmap,
+            &sym_dest,
+        )
+        .unwrap_err();
+        assert!(err.contains("symlink"), "{}", err.message());
+        assert!(!sym_dest.exists());
     }
 
     #[test]

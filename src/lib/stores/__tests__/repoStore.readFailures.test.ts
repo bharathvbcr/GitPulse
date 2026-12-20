@@ -4,7 +4,13 @@
 // ft-038e6ba5: reads that fail must not look like empty or successful ones.
 import { describe, expect, it } from "vitest";
 import { get, writable } from "svelte/store";
-import { createRepoStore, type BranchInfo, type InvokeFn } from "../repoStore";
+import {
+  createRepoStore,
+  deriveRepoStatusViewState,
+  type BranchInfo,
+  type InvokeFn,
+  type RepoState,
+} from "../repoStore";
 import { memoryStorage } from "../../repos/persist";
 import type { FilterState } from "../filterStore";
 
@@ -163,5 +169,138 @@ describe("tab switching clears stale background hydration errors", () => {
     await store.activateTab(tabAId);
     expect(get(store).currentPath).toBe("/r/tab-a");
     expect(get(store).error).toBeNull();
+  });
+});
+
+describe("repoStatusViewState precedence and read failures", () => {
+  const baseState = (): Pick<
+    RepoState,
+    "error" | "isLoading" | "hasHydrated" | "statusUnavailableSince" | "statuses" | "currentPath"
+  > => ({
+    currentPath: "/r/repo",
+    error: null,
+    isLoading: false,
+    hasHydrated: true,
+    statusUnavailableSince: null,
+    statuses: [],
+  });
+
+  const dirtyStatus = {
+    path: "a.ts",
+    status_code: "M",
+    is_staged: false,
+    is_conflicted: false,
+    additions: 1,
+    deletions: 0,
+  };
+
+  it("enforces deterministic precedence: error > loading > stale > dirty > clean", () => {
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        error: "git failed",
+        isLoading: true,
+        hasHydrated: false,
+        statusUnavailableSince: 1234,
+        statuses: [dirtyStatus],
+      }),
+    ).toBe("error");
+
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        error: "git failed",
+        statusUnavailableSince: 1234,
+      }),
+    ).toBe("error");
+
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        isLoading: true,
+        hasHydrated: false,
+        statusUnavailableSince: 1234,
+      }),
+    ).toBe("loading");
+
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        isLoading: false,
+        hasHydrated: false,
+      }),
+    ).toBe("loading");
+
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        statusUnavailableSince: 1234,
+        statuses: [dirtyStatus],
+      }),
+    ).toBe("stale");
+
+    expect(
+      deriveRepoStatusViewState({
+        ...baseState(),
+        statuses: [dirtyStatus],
+      }),
+    ).toBe("dirty");
+
+    expect(deriveRepoStatusViewState(baseState())).toBe("clean");
+  });
+
+  it("transitions repoStatusViewState through loading, error, and clean on failed then recovered reads", async () => {
+    let failStatus = true;
+    const statusGate = deferred<unknown[]>();
+    const { store } = makeStore((cmd) => {
+      if (cmd === "cmd_branch_stats") {
+        return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 };
+      }
+      throw new Error(`unexpected ${cmd}`);
+    });
+    void store;
+
+    const invoke: InvokeFn = async (cmd, args) => {
+      const path = String(args?.repoPath ?? "");
+      switch (cmd) {
+        case "cmd_resolve_repo": return { path, name: "r", is_bare: false } as never;
+        case "cmd_list_branches": return [branch("main", "m1", { is_current: true, is_default: true })] as never;
+        case "cmd_get_status":
+          if (failStatus) {
+            await statusGate.promise;
+            throw new Error("git status failed");
+          }
+          return [] as never;
+        case "cmd_list_tags": return { tags: [], truncated: false } as never;
+        case "cmd_repo_operation": return null as never;
+        case "cmd_stash_list": return { entries: [], truncated: false } as never;
+        case "cmd_watch_repo": return path as never;
+        case "cmd_branch_stats":
+          return { compared_to: "main", updates: [], computed: 0, cached: 0, capped: false, compute_failures: 0 } as never;
+        default: return undefined as never;
+      }
+    };
+    const filter = writable<FilterState>({ searchQuery: "", selectedBranch: null });
+    const gatedStore = createRepoStore({
+      invoke,
+      storage: memoryStorage(),
+      caseInsensitive: true,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: { subscribe: filter.subscribe, setSearch: () => {}, selectBranch: () => {}, clear: () => {} },
+    });
+
+    const open = gatedStore.openRepo("/r/fail-read");
+    await flush();
+    expect(get(gatedStore.repoStatusViewState)).toBe("loading");
+
+    statusGate.resolve([]);
+    await open;
+    expect(get(gatedStore).error).not.toBeNull();
+    expect(get(gatedStore.repoStatusViewState)).toBe("error");
+
+    failStatus = false;
+    await gatedStore.refresh();
+    expect(get(gatedStore).error).toBeNull();
+    expect(get(gatedStore.repoStatusViewState)).toBe("clean");
   });
 });

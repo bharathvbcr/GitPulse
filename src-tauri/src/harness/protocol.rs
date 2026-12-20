@@ -14,6 +14,11 @@ use serde_json::Value;
 /// Protocol major version this client was written against.
 pub const PROTOCOL_VERSION: i64 = 1;
 
+/// Lowercase hex SHA-256 of `contracts/serve.ops.schema.json` compiled into
+/// this binary by `build.rs`. Compared against `HelloResult.contract_digest`
+/// on every `manvi serve` handshake so contract drift fails closed locally.
+pub const COMPILED_CONTRACT_DIGEST: &str = env!("WAYLODE_SERVE_CONTRACT_DIGEST");
+
 pub const OP_HELLO: &str = "hello";
 pub const OP_POLICY_CHECK_FILE: &str = "policy.check.file";
 pub const OP_POLICY_CHECK_COMMAND: &str = "policy.check.command";
@@ -88,6 +93,25 @@ pub struct HelloResult {
     pub withholds_provider_credentials: Option<bool>,
     #[serde(default)]
     pub withheld_provider_env: Option<Vec<String>>,
+    /// Lowercase hex SHA-256 of `contracts/serve.ops.schema.json` embedded into
+    /// the running `manvi` binary at build time. `None` means an older `manvi`
+    /// that predates digest advertising; callers warn rather than hard-fail.
+    #[serde(default)]
+    pub contract_digest: Option<String>,
+}
+
+/// Verdict for comparing a sidecar's `HelloResult.contract_digest` against
+/// [`COMPILED_CONTRACT_DIGEST`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ContractDigestStatus {
+    /// Sidecar advertised the exact SHA-256 compiled into this build.
+    Matched,
+    /// Sidecar omitted `contract_digest` (or sent `null`), indicating an older
+    /// `manvi` build; callers degrade gracefully with a warning.
+    Missing,
+    /// Sidecar advertised a different digest (or an empty string); callers
+    /// must fail closed with an actionable upgrade diagnostic.
+    Mismatch { expected: String, actual: String },
 }
 
 /// One op's lane and the deadline Manvi enforces on it.
@@ -132,6 +156,83 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Classifies `self.contract_digest` against `expected` (normally
+    /// [`COMPILED_CONTRACT_DIGEST`]).
+    pub fn contract_digest_status(&self, expected: &str) -> ContractDigestStatus {
+        match &self.contract_digest {
+            None => ContractDigestStatus::Missing,
+            Some(actual) if actual == expected => ContractDigestStatus::Matched,
+            Some(actual) => ContractDigestStatus::Mismatch {
+                expected: expected.to_owned(),
+                actual: actual.clone(),
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod contract_digest_tests {
+    use super::*;
+
+    #[test]
+    fn compiled_contract_digest_is_valid_sha256_hex() {
+        assert_eq!(COMPILED_CONTRACT_DIGEST.len(), 64);
+        assert!(
+            COMPILED_CONTRACT_DIGEST
+                .bytes()
+                .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "expected lowercase hex sha256, got {COMPILED_CONTRACT_DIGEST:?}"
+        );
+    }
+
+    #[test]
+    fn contract_digest_status_matches_warns_on_missing_and_fails_on_mismatch() {
+        let matched: HelloResult = serde_json::from_str(&format!(
+            r#"{{"protocol":1,"ops":[],"posture":"host","contract_digest":"{COMPILED_CONTRACT_DIGEST}"}}"#
+        ))
+        .unwrap();
+        assert_eq!(
+            matched.contract_digest_status(COMPILED_CONTRACT_DIGEST),
+            ContractDigestStatus::Matched
+        );
+
+        let omitted: HelloResult =
+            serde_json::from_str(r#"{"protocol":1,"ops":[],"posture":"host"}"#).unwrap();
+        assert_eq!(
+            omitted.contract_digest_status(COMPILED_CONTRACT_DIGEST),
+            ContractDigestStatus::Missing
+        );
+
+        let explicit_null: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":[],"posture":"host","contract_digest":null}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit_null.contract_digest_status(COMPILED_CONTRACT_DIGEST),
+            ContractDigestStatus::Missing
+        );
+
+        let mismatched: HelloResult = serde_json::from_str(
+            r#"{"protocol":1,"ops":[],"posture":"host","contract_digest":"deadbeef"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            mismatched.contract_digest_status(COMPILED_CONTRACT_DIGEST),
+            ContractDigestStatus::Mismatch {
+                expected: COMPILED_CONTRACT_DIGEST.to_owned(),
+                actual: "deadbeef".to_owned(),
+            }
+        );
+
+        assert!(
+            serde_json::from_str::<HelloResult>(
+                r#"{"protocol":1,"ops":[],"posture":"host","contract_digest":123}"#
+            )
+            .is_err(),
+            "non-string contract_digest must be rejected as a protocol error"
+        );
     }
 }
 

@@ -43,16 +43,16 @@
 
 mod common;
 
+use std::collections::HashMap;
+
 use common::{interleave, Case, Report, Sample};
 use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
-use waylode_lib::commands::{
-    assemble_commit_graph_with_coarsening, decode_commit_graph_payload,
-    encode_commit_graph_payload, CommitGraphPayload, GraphNotes,
-};
 use waylode_lib::graph::{
-    decode_graph_binary, CoarsenMode, CoarsenOptions, CommitGraphSlice, RawCommitNode, SessionKey,
-    SolvedGraphSession, DEFAULT_VIEWPORT_SLICE_ROWS,
+    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, decode_graph_binary, encode_commit_graph_payload, CoarsenMode,
+    CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint, RawCommitNode,
+    SessionKey, SolvedGraphSession, VisualCommitRow, DEFAULT_VIEWPORT_SLICE_ROWS,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
@@ -123,6 +123,45 @@ fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload 
     assemble_owned(commits.to_vec(), mode)
 }
 
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> u64 {
+    let mut crossings = 0u64;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            crossings += rows[check_row]
+                .active_lanes
+                .iter()
+                .filter(|&&col| col > lo && col < hi)
+                .count() as u64;
+        }
+    }
+    crossings
+}
+
+fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> u64 {
+    let prior: HashMap<&str, (u32, u32)> = before
+        .iter()
+        .map(|r| (r.id.as_str(), (r.lane, r.color_index)))
+        .collect();
+    after
+        .iter()
+        .filter(|r| {
+            prior
+                .get(r.id.as_str())
+                .is_some_and(|&(col, color)| col != r.lane || color != r.color_index)
+        })
+        .count() as u64
+}
+
 fn main() {
     let mut report = Report::new("graph_window");
     let opts = &report.opts;
@@ -134,6 +173,41 @@ fn main() {
     let payloads: Vec<CommitGraphPayload> = fixtures
         .iter()
         .map(|(_, c)| assemble(c, CoarsenMode::Off))
+        .collect();
+    let incremented: Vec<(Vec<RawCommitNode>, HashMap<String, LaneHint>)> = fixtures
+        .iter()
+        .zip(&payloads)
+        .map(|((_, commits), payload)| {
+            let mut next_commits = Vec::with_capacity(commits.len());
+            let new_tip = node(
+                commits.len() + 1,
+                commits
+                    .first()
+                    .map(|c| vec![c.id.clone()])
+                    .unwrap_or_default(),
+            );
+            next_commits.push(new_tip);
+            next_commits.extend(
+                commits
+                    .iter()
+                    .take(commits.len().saturating_sub(1))
+                    .cloned(),
+            );
+            let hints: HashMap<String, LaneHint> = payload
+                .rows
+                .iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        LaneHint {
+                            column: r.lane,
+                            color: r.color_index,
+                        },
+                    )
+                })
+                .collect();
+            (next_commits, hints)
+        })
         .collect();
     let encoded: Vec<Vec<u8>> = payloads.iter().map(encode_commit_graph_payload).collect();
     // Sanity-check full wire parity once before timing.
@@ -192,6 +266,7 @@ fn main() {
     let mut cases: Vec<Case> = Vec::new();
     for (index, (label, commits)) in fixtures.iter().enumerate() {
         let payload = &payloads[index];
+        let (next_commits, lane_hints) = &incremented[index];
         let bytes = &encoded[index];
         let session = &sessions[index];
         let slice_bytes = &slice_encoded[index];
@@ -202,11 +277,39 @@ fn main() {
             let payload = assemble_owned(owned, CoarsenMode::Off);
             let elapsed = started.elapsed();
             let connections: usize = payload.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&payload.rows);
             std::hint::black_box(&payload);
             Sample::default()
                 .elapsed(elapsed)
                 .counter("rows", payload.rows.len() as u64)
                 .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+        }));
+        cases.push(Case::new(format!("solve_with_hints {label}"), move || {
+            let uncoarsened = CoarsenOptions {
+                mode: CoarsenMode::Off,
+                ..CoarsenOptions::default()
+            };
+            let solved = assemble_commit_graph_with_options(
+                next_commits.clone(),
+                next_commits.len(),
+                &CommitFilter::default(),
+                Vec::new(),
+                Some("main"),
+                next_commits.first().map(|c| c.id.clone()),
+                GraphNotes::default(),
+                lane_hints,
+                &uncoarsened,
+            );
+            let connections: usize = solved.rows.iter().map(|r| r.connections.len()).sum();
+            let crossings = count_horizontal_crossings(&solved.rows);
+            let nodes_moved = count_moved_nodes(&payload.rows, &solved.rows);
+            std::hint::black_box(&solved);
+            Sample::default()
+                .counter("rows", solved.rows.len() as u64)
+                .counter("connections", connections as u64)
+                .counter("crossings", crossings)
+                .counter("nodes_moved", nodes_moved)
         }));
         cases.push(Case::new(format!("serialize {label}"), move || {
             let out = encode_commit_graph_payload(payload);

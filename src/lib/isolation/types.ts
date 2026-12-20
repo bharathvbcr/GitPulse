@@ -154,3 +154,12 @@ export interface EgressAuditEntry {
   credential_injected: boolean;
   detail: string;
 }
+
+export interface HostResignPushResult {
+  lane_branch: string;
+  previous_sha: string;
+  resigned_sha: string;
+  commits_resigned: number;
+  pushed_remote?: string;
+  pushed_ref?: string;
+}

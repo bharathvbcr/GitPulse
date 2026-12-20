@@ -104,6 +104,8 @@
   let query = $state("");
   let debouncedQuery = $state("");
   const applyFilter = debounce((q: string) => (debouncedQuery = q), FILTER_DEBOUNCE_MS);
+  const statusViewState = repoStore.repoStatusViewState;
+  const isLoadingStore = repoStore.isLoading;
 
   // Row heights follow the density store AND the row-layout preference, so
   // window math, row styles, and app.css's content-visibility hint can never
@@ -1479,27 +1481,40 @@
     class="h-full overflow-y-auto min-h-0 relative select-none will-change-scroll {scrollerAir}"
   >
     {#if allRows.length === 0}
-      <!-- Keep precedence identical across repository views (error, isLoading,
-           statusUnavailableSince !== null, then empty list). Any new repository
-           view must replicate these three guards because no single canonical
-           store selector enforces them. -->
-      {#if $repoStore.error}
+      {#if $statusViewState === "loading"}
         <EmptyState
           compact
-          icon={AlertTriangle}
-          title="Couldn't load branches"
-          hint={$repoStore.error}
-          action={{ label: "Retry", icon: RefreshCw, onClick: () => void repoStore.refresh() }}
+          icon={Loader2}
+          title="Loading branches…"
+          hint="Reading local and remote branches."
         />
-      {:else if $repoStore.isLoading}
-        <EmptyState compact icon={Loader2} title="Loading branches…" />
-      {:else if $repoStore.statusUnavailableSince !== null}
+      {:else if $statusViewState === "error"}
         <EmptyState
           compact
           icon={AlertTriangle}
-          title="Branch status unavailable"
-          hint="Repository status stopped updating and may be out of date."
-          action={{ label: "Retry", icon: RefreshCw, onClick: () => void repoStore.refresh() }}
+          title="Branches unavailable"
+          hint={$repoStore.error ?? "The branch list couldn't be read."}
+          action={{
+            label: "Try again",
+            icon: RefreshCw,
+            busy: $isLoadingStore,
+            disabled: $isLoadingStore,
+            onClick: () => void repoStore.refresh(),
+          }}
+        />
+      {:else if $statusViewState === "stale"}
+        <EmptyState
+          compact
+          icon={AlertTriangle}
+          title="Status stale"
+          hint="Repository status stopped answering, so this list may be out of date."
+          action={{
+            label: "Refresh",
+            icon: RefreshCw,
+            busy: $isLoadingStore,
+            disabled: $isLoadingStore,
+            onClick: () => void repoStore.refresh(),
+          }}
         />
       {:else}
         <EmptyState compact icon={GitBranch} title={query ? `No branches match "${query}"` : "No branches found"} />

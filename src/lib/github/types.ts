@@ -207,6 +207,127 @@ export interface PullRequestInfo {
   head_owner?: string;
 }
 
+/** Mirrors `PullRequestCheckRun` in src-tauri/src/github/mod.rs. */
+export interface PullRequestCheckRun {
+  name: string;
+  status: string;
+  conclusion: string;
+  check_run_id: number | null;
+  details_url: string;
+  workflow_name: string;
+  bucket: string;
+}
+
+/** Mirrors `CheckRunAnnotation` in src-tauri/src/github/mod.rs. */
+export interface CheckRunAnnotation {
+  path: string;
+  start_line: number;
+  end_line: number;
+  annotation_level: string;
+  title: string;
+  message: string;
+}
+
+/** Mirrors `CheckRunAnnotationsReport` in src-tauri/src/github/mod.rs. */
+export interface CheckRunAnnotationsReport {
+  available: boolean;
+  check_run_id: number;
+  annotations: CheckRunAnnotation[];
+  truncated: boolean;
+  error: string | null;
+}
+
+/** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightCiNote {
+  status: string;
+  verdict: string | null;
+  checked_by: string | null;
+  verified_at: number | null;
+  reason: string | null;
+}
+
+/** Mirrors `PrPreflightMergeability` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightMergeability {
+  state: string;
+  conflict_paths: string[];
+  conflict_paths_total: number;
+  reason: string | null;
+}
+
+/** Mirrors `PrPreflightReport` in src-tauri/src/github/pr_preflight.rs. */
+export interface PrPreflightReport {
+  verdict: string;
+  number: number | null;
+  head_ref: string;
+  base_ref: string;
+  head_oid: string;
+  base_oid: string;
+  working_tree_clean: boolean;
+  dirty_files_count: number;
+  ci_note: PrPreflightCiNote;
+  mergeability: PrPreflightMergeability;
+  ci_status: string;
+  failing_checks: PullRequestCheckRun[];
+  pending_checks: PullRequestCheckRun[];
+  warnings: string[];
+  blockers: string[];
+}
+
+/** Mirrors `PrConflictPair` in src-tauri/src/github/pr_order.rs. */
+export interface PrConflictPair {
+  pr_a: number;
+  pr_b: number;
+  state: string;
+  paths: string[];
+  paths_total: number;
+  reason: string | null;
+}
+
+/** Mirrors `PrDependencyEdge` in src-tauri/src/github/pr_order.rs. */
+export interface PrDependencyEdge {
+  upstream_pr: number;
+  downstream_pr: number;
+  basis: string;
+  evidence: string[];
+}
+
+/** Mirrors `PrOrderEntry` in src-tauri/src/github/pr_order.rs. */
+export interface PrOrderEntry {
+  number: number;
+  title: string;
+  head_ref: string;
+  base_ref: string;
+  head_oid: string;
+  url: string;
+  is_draft: boolean;
+  rank: number;
+  depends_on: number[];
+  conflicts_with: number[];
+  changed_files_count: number;
+  unindexed_files_count: number;
+  in_cycle: boolean;
+  fetch_error: string | null;
+}
+
+/** Mirrors `PrOrderReport` in src-tauri/src/github/pr_order.rs. */
+export interface PrOrderReport {
+  ok: boolean;
+  available: boolean;
+  error: string | null;
+  prs_total: number;
+  prs_analyzed: number;
+  pairs_total: number;
+  pairs_checked: number;
+  truncated: boolean;
+  devmap_available: boolean;
+  order: PrOrderEntry[];
+  conflicts: PrConflictPair[];
+  dependencies: PrDependencyEdge[];
+  cycles: number[][];
+  unindexed_files: string[];
+  warnings: string[];
+}
+
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
 export interface PullRequestDetail {
   number: number;
@@ -228,6 +349,8 @@ export interface PullRequestDetail {
   merge_state: string;
   review_decision: string;
   ci_status: string;
+  /** Individual Check Runs and Status Contexts from `statusCheckRollup`. */
+  checks?: PullRequestCheckRun[];
 }
 
 /** Mirrors `PullRequestDiff` in src-tauri/src/github/mod.rs (`gh pr diff`). */
@@ -245,7 +368,14 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 export type PrAction =
   | { kind: "create"; title: string; body: string; base: string; draft: boolean }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
-  | { kind: "merge"; number: number; method: PrMergeMethod; delete_branch: boolean; head_oid: string };
+  | {
+      kind: "merge";
+      number: number;
+      method: PrMergeMethod;
+      delete_branch: boolean;
+      head_oid: string;
+      override_preflight?: boolean;
+    };
 
 /**
  * The full context payload. Declared inside GitHubPanel until `check:types`

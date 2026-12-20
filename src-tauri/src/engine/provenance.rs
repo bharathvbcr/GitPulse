@@ -50,6 +50,8 @@ pub const VERIFICATION_NOTES_REF: &str = "refs/notes/gitpulse/verification";
 pub const SESSION_NOTES_REF: &str = "refs/notes/gitpulse/sessions";
 /// Namespace prefix for monotonically advancing verified green branch pointers.
 pub const GREEN_REF_PREFIX: &str = "refs/gitpulse/green/";
+/// Namespace prefix for monotonically advancing DevMap-narrowed green branch pointers.
+pub const NARROWED_GREEN_REF_PREFIX: &str = "refs/gitpulse/green-narrowed/";
 /// Maximum byte length of a full Git ref name (matching `git-ai` `MaxReferenceNameLength`).
 const MAX_REF_NAME_BYTES: usize = 1024;
 /// DWIM decoy prefixes rejected when validating a green branch name.
@@ -374,21 +376,18 @@ fn is_full_lowercase_oid(oid: &str) -> bool {
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
-fn validate_green_branch(branch: &str) -> Result<String, CommandError> {
+fn validate_green_branch_under(prefix: &str, branch: &str) -> Result<String, CommandError> {
     if branch == "HEAD" {
         return Err("Invalid branch name for green ref: 'HEAD' is not allowed".into());
     }
-    if DWIM_DECOY_PREFIXES
-        .iter()
-        .any(|prefix| branch.starts_with(prefix))
-    {
+    if DWIM_DECOY_PREFIXES.iter().any(|p| branch.starts_with(p)) {
         return Err(format!(
             "Invalid branch name for green ref {branch:?}: DWIM ref prefix is not allowed"
         )
         .into());
     }
     crate::engine::git_writer::validate_ref_name(branch)?;
-    let green_ref = format!("{GREEN_REF_PREFIX}{branch}");
+    let green_ref = format!("{prefix}{branch}");
     crate::engine::git_writer::validate_ref_name(&green_ref)?;
     if green_ref.len() > MAX_REF_NAME_BYTES {
         return Err(
@@ -396,6 +395,10 @@ fn validate_green_branch(branch: &str) -> Result<String, CommandError> {
         );
     }
     Ok(green_ref)
+}
+
+fn validate_green_branch(branch: &str) -> Result<String, CommandError> {
+    validate_green_branch_under(GREEN_REF_PREFIX, branch)
 }
 
 /// Reads the exact full ref without DWIM fallback (`for-each-ref` + literal
@@ -453,6 +456,28 @@ pub fn advance_green_ref(
     verified_oid: &str,
 ) -> Result<bool, CommandError> {
     let green_ref = validate_green_branch(branch)?;
+    advance_monotonic_ref(repo, &green_ref, verified_oid)
+}
+
+/// Monotonically advances `refs/gitpulse/green-narrowed/<branch>` to
+/// `verified_oid` via atomic CAS (`git update-ref`). Used when narrowed
+/// affected-test verification (`"passed-affected"`) advances a dedicated
+/// narrowed green ref while reserving `refs/gitpulse/green/<branch>` for
+/// full-suite passes.
+pub fn advance_narrowed_green_ref(
+    repo: &Path,
+    branch: &str,
+    verified_oid: &str,
+) -> Result<bool, CommandError> {
+    let narrowed_ref = validate_green_branch_under(NARROWED_GREEN_REF_PREFIX, branch)?;
+    advance_monotonic_ref(repo, &narrowed_ref, verified_oid)
+}
+
+fn advance_monotonic_ref(
+    repo: &Path,
+    green_ref: &str,
+    verified_oid: &str,
+) -> Result<bool, CommandError> {
     if !is_full_lowercase_oid(verified_oid) {
         return Err(format!("Invalid commit id for green ref: {verified_oid:?}").into());
     }
@@ -470,7 +495,7 @@ pub fn advance_green_ref(
         .into());
     }
 
-    let current = read_exact_ref(repo, &green_ref)?;
+    let current = read_exact_ref(repo, green_ref)?;
     if current.as_deref() == Some(verified_oid) {
         return Ok(false);
     }
@@ -493,7 +518,7 @@ pub fn advance_green_ref(
         &[
             "update-ref",
             "--no-deref",
-            &green_ref,
+            green_ref,
             verified_oid,
             &expected_old,
         ],

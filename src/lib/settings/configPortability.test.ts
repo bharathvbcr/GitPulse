@@ -79,6 +79,52 @@ describe("configPortability", () => {
     expect(() => importWaylodeConfig("[]")).toThrow("Config root must be a JSON object.");
   });
 
+  it("exports canonical keybindings.json schema and imports both standalone and legacy keybinding payloads", () => {
+    keymapStore.rebindAction("global", "git.fetch", "Alt+Shift+F");
+    const exported = exportWaylodeConfig();
+    expect(exported.keybindings.version).toBe(2);
+    expect(exported.keybindings.leader_key).toBe("Ctrl+Space");
+    expect(exported.keybindings.global["Alt+Shift+F"]).toBe("git.fetch");
+
+    // Standalone keybindings.json root import
+    keymapStore.resetToDefaults();
+    const standaloneSummary = importWaylodeConfig(
+      JSON.stringify({
+        version: 1,
+        preset: "vim-triage",
+        leader_key: "Ctrl+B",
+        global: { "CmdOrCtrl+J": "palette.open" },
+      }),
+    );
+    expect(standaloneSummary.appliedKeybindings).toBe(true);
+    expect(keymapStore.getState().preset).toBe("vim-triage");
+    expect(keymapStore.getState().leaderKey).toBe("Ctrl+B");
+    expect(keymapStore.getState().keys.global?.["CmdOrCtrl+J"]).toBe("palette.open");
+
+    // Legacy { keybindings: { preset, leaderKey, keys } } import
+    keymapStore.resetToDefaults();
+    const legacySummary = importWaylodeConfig(
+      JSON.stringify({
+        version: 1,
+        keybindings: {
+          preset: "default",
+          leaderKey: "Space",
+          keys: {
+            global: { "Alt+Shift+P": "git.pull" },
+            terminal: {},
+            tasks: {},
+            diff: {},
+            views: {},
+            leader: {},
+          },
+        },
+      }),
+    );
+    expect(legacySummary.appliedKeybindings).toBe(true);
+    expect(keymapStore.getState().leaderKey).toBe("Space");
+    expect(keymapStore.getState().keys.global?.["Alt+Shift+P"]).toBe("git.pull");
+  });
+
   it("round-trips the git-keyboard preset and migrates legacy keymapOverrides", () => {
     keymapStore.applyPreset("git-keyboard");
     const json = serializeWaylodeConfig(exportWaylodeConfig());

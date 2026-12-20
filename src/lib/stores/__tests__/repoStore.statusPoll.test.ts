@@ -217,4 +217,40 @@ describe("a status poll that keeps failing", () => {
     await untilFailures(state, 2);
     expect(get(store).statusUnavailableSince).toBeNull();
   });
+
+  it("transitions repoStatusViewState to stale after consecutive poll failures without clearing cached statuses, and recovers on refresh", async () => {
+    vi.useFakeTimers();
+    const { store, state } = harness();
+    expect(get(store.repoStatusViewState)).toBe("clean");
+
+    const seen: string[] = [];
+    const unsubscribe = store.repoStatusViewState.subscribe((value) => seen.push(value));
+    expect(seen).toEqual(["clean"]);
+
+    await store.openRepo("/r/stale-view");
+    expect(get(store.repoStatusViewState)).toBe("dirty");
+    expect(get(store).statuses).toHaveLength(1);
+    expect(seen).toEqual(["clean", "loading", "dirty"]);
+
+    // Unrelated publish (e.g., changing active tab) must not re-emit repoStatusViewState.
+    store.setActiveTab("history");
+    expect(seen).toEqual(["clean", "loading", "dirty"]);
+
+    state.failing = true;
+    await untilFailures(state, 3);
+    expect(get(store).statusUnavailableSince).not.toBeNull();
+    expect(get(store).error).toBeNull();
+    expect(get(store.repoStatusViewState)).toBe("stale");
+    // Cached statuses remain visible alongside the stale warning.
+    expect(get(store).statuses).toHaveLength(1);
+    expect(seen).toEqual(["clean", "loading", "dirty", "stale"]);
+
+    // A successful refresh clears staleness and restores the classified working-tree state.
+    state.failing = false;
+    await store.refresh();
+    expect(get(store).statusUnavailableSince).toBeNull();
+    expect(get(store.repoStatusViewState)).toBe("dirty");
+    expect(seen).toEqual(["clean", "loading", "dirty", "stale", "dirty"]);
+    unsubscribe();
+  });
 });

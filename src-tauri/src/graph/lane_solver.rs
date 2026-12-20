@@ -4,11 +4,13 @@
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap};
+use std::collections::{BTreeSet, BinaryHeap, HashMap};
+use std::ops::Bound::Excluded;
 
-/// Conversion trait allowing [`LaneSolver::solve`] and
-/// [`LaneSolver::solve_with_mainline`] to take owned `Vec<RawCommitNode>`
-/// without cloning commit strings while keeping borrowed slice callers working.
+/// Conversion trait allowing [`LaneSolver::solve`],
+/// [`LaneSolver::solve_with_mainline`], and [`LaneSolver::solve_with_hints`]
+/// to take owned `Vec<RawCommitNode>` without cloning commit strings while
+/// keeping borrowed slice callers working.
 pub trait IntoCommitVec {
     fn into_commit_vec(self) -> Vec<RawCommitNode>;
 }
@@ -132,6 +134,14 @@ pub struct MainlineHint {
     pub fallback_tip: Option<String>,
 }
 
+/// Prior column and palette color for a commit from a previous solve, used to
+/// preserve visual lane continuity across incremental reloads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct LaneHint {
+    pub column: u32,
+    pub color: u32,
+}
+
 /// Stable-column lane solver with a pinned mainline.
 ///
 /// The graph is decomposed into **branch segments**: maximal first-parent
@@ -202,6 +212,13 @@ struct Segment {
     /// other branch is ever drawn on it — above the mainline's tip, below
     /// its root, or in any hole between its commits.
     pinned: bool,
+    /// Segment that spawned this segment from a merge row (if any).
+    spawn_from: Option<usize>,
+    /// Segment this segment closes into on its first-parent chain (if any).
+    close_into: Option<usize>,
+    /// Prior `(column, color)` inherited from a surviving commit in this
+    /// segment during [`LaneSolver::solve_with_hints`].
+    hint: Option<LaneHint>,
     column: u32,
     color: u32,
 }
@@ -215,6 +232,9 @@ impl Segment {
             close_target: None,
             dangling_tail: false,
             pinned: false,
+            spawn_from: None,
+            close_into: None,
+            hint: None,
             column: 0,
             color: 0,
         }
@@ -361,6 +381,22 @@ impl LaneSolver {
         commits: impl IntoCommitVec,
         hint: &MainlineHint,
     ) -> Vec<VisualCommitRow> {
+        self.solve_with_hints(commits, hint, &HashMap::new())
+    }
+
+    /// Solves the visual DAG layout for a topologically sorted list of
+    /// commits, keeping the branch described by `hint` straight on column 0
+    /// and preserving prior columns and colors from `lane_hints` for surviving
+    /// segments whenever free and consistent with mainline pinning.
+    ///
+    /// When passed an owned `Vec<RawCommitNode>`, commit strings and parent
+    /// vectors are moved directly into [`VisualCommitRow`] without cloning.
+    pub fn solve_with_hints(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        lane_hints: &HashMap<String, LaneHint>,
+    ) -> Vec<VisualCommitRow> {
         let commits = commits.into_commit_vec();
         let n = commits.len();
         if n == 0 {
@@ -427,6 +463,14 @@ impl LaneSolver {
                 };
                 seg_of_row[i] = seg_id;
                 segments[seg_id].last_row = i;
+                if seg_id != MAINLINE_SEGMENT
+                    && segments[seg_id].hint.is_none()
+                    && !lane_hints.is_empty()
+                {
+                    if let Some(&prior) = lane_hints.get(commit.id.as_str()) {
+                        segments[seg_id].hint = Some(prior);
+                    }
+                }
 
                 // Does this segment's chain continue below this commit? Set by a
                 // live first parent (continuation or close); when the first
@@ -464,6 +508,9 @@ impl LaneSolver {
                                 seg.close_target
                                     .map_or(parent_row, |cur: usize| cur.max(parent_row)),
                             );
+                            if seg.close_into.is_none() {
+                                seg.close_into = Some(existing);
+                            }
                         } else if existing == seg_id {
                             // Pre-claimed by this very segment (the mainline
                             // chain): straight continuation, nothing to
@@ -500,7 +547,9 @@ impl LaneSolver {
                         // A genuinely new branch peels off this merge: born at
                         // the merge row (the connector occupies its column from
                         // here), visible in active_lanes from the row below.
-                        segments.push(Segment::new(i, i + 1, parent_row));
+                        let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                        spawned_seg.spawn_from = Some(seg_id);
+                        segments.push(spawned_seg);
                         let spawned = segments.len() - 1;
                         pending[parent_row] = spawned;
                         pending_count += 1;
@@ -533,37 +582,128 @@ impl LaneSolver {
         // ---- Pass 2: interval column allocation + colors. ---------------
         // Segments were created in nondecreasing `alloc_from` order (the
         // mainline at row 0, tips at their own row, spawns at their merge
-        // row), so creation order IS the sweep order. Lowest-free-column
-        // greedy over intervals is optimal: width == maximum number of
-        // concurrently reserved columns, the mainline's whole-window
-        // reservation included. The mainline is swept first from row 0, so
-        // it takes column 0 and — reserved to the window's end — keeps it.
-        let mut width: u32 = 0;
+        // row), so creation order IS the sweep order.
+        //
+        // When `lane_hints` is non-empty, surviving non-mainline segments with
+        // a valid prior column claim their prior columns first (Phase 2a) so
+        // newly introduced branches above them cannot cascade-displace
+        // unaffected segments. Remaining segments (Phase 2b) are then placed
+        // in birth order into the free column that minimizes horizontal edge
+        // crossings against currently active segments, breaking ties
+        // deterministically by lowest column index.
+        //
+        // When `lane_hints` is empty, Phase 2a is a no-op and Phase 2b picks
+        // only from `free` (expanding `width` only when `free` is empty),
+        // preserving optimal interval-graph peak width while minimizing
+        // horizontal edge crossings.
+        let mut width: u32 = 1;
         {
+            let seg_count = segments.len();
+            let mut allocated = vec![false; seg_count];
+            // Mainline is always pinned to MAINLINE_COLUMN for the whole window.
+            segments[MAINLINE_SEGMENT].column = MAINLINE_COLUMN;
+            allocated[MAINLINE_SEGMENT] = true;
+
+            // Per-column sorted disjoint intervals `(alloc_from, alloc_until)`
+            // reserved by Phase 2a hinted segments.
+            let mut hinted_intervals: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+            if !lane_hints.is_empty() {
+                for (s, seg) in segments.iter_mut().enumerate().skip(1) {
+                    let Some(prior) = seg.hint else {
+                        continue;
+                    };
+                    if prior.column == MAINLINE_COLUMN
+                        || (prior.column as usize) > seg_count.saturating_add(64)
+                    {
+                        continue;
+                    }
+                    let start = seg.alloc_from;
+                    let until = seg.alloc_until(window_end);
+                    let intervals = hinted_intervals.entry(prior.column).or_default();
+                    let overlaps = intervals
+                        .last()
+                        .is_some_and(|&(_, prev_until)| prev_until >= start);
+                    if !overlaps {
+                        intervals.push((start, until));
+                        seg.column = prior.column;
+                        allocated[s] = true;
+                        width = width.max(prior.column.saturating_add(1));
+                    }
+                }
+            }
+
             let mut free: BTreeSet<u32> = BTreeSet::new();
+            let mut busy_cols: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            for seg in segments.iter_mut() {
-                let start = seg.alloc_from;
-                while let Some(&Reverse((until, column))) = busy.peek() {
-                    if until < start {
+            // Mainline holds column 0 for the whole window.
+            busy_cols.insert(MAINLINE_COLUMN);
+            busy.push(Reverse((
+                segments[MAINLINE_SEGMENT].alloc_until(window_end),
+                MAINLINE_COLUMN,
+            )));
+            if !hinted_intervals.is_empty() {
+                // Any column in 1..width not yet in `busy_cols` starts in `free`
+                // (conflict checks against `hinted_intervals` guard its spans).
+                for col in 1..width {
+                    free.insert(col);
+                }
+            }
+
+            for s in 1..seg_count {
+                let start = segments[s].alloc_from;
+                let until = segments[s].alloc_until(window_end);
+                while let Some(&Reverse((exp_until, column))) = busy.peek() {
+                    if exp_until < start {
                         busy.pop();
+                        busy_cols.remove(&column);
                         free.insert(column);
                     } else {
                         break;
                     }
                 }
-                let column = match free.iter().next().copied() {
+
+                if allocated[s] {
+                    let column = segments[s].column;
+                    free.remove(&column);
+                    busy_cols.insert(column);
+                    busy.push(Reverse((until, column)));
+                    continue;
+                }
+
+                // Collect anchor columns for crossing-aware selection.
+                let mut anchors = [0u32; 2];
+                let mut anchor_len = 0usize;
+                if let Some(p) = segments[s].spawn_from {
+                    if allocated[p] {
+                        anchors[anchor_len] = segments[p].column;
+                        anchor_len += 1;
+                    }
+                }
+                if let Some(t) = segments[s].close_into {
+                    if allocated[t] {
+                        anchors[anchor_len] = segments[t].column;
+                        anchor_len += 1;
+                    }
+                }
+                let anchors = &anchors[..anchor_len];
+
+                let column =
+                    choose_free_column(&free, &busy_cols, &hinted_intervals, anchors, start, until);
+                let column = match column {
                     Some(c) => {
                         free.remove(&c);
                         c
                     }
                     None => {
+                        let c = width;
                         width += 1;
-                        width - 1
+                        c
                     }
                 };
-                seg.column = column;
-                busy.push(Reverse((seg.alloc_until(window_end), column)));
+                segments[s].column = column;
+                allocated[s] = true;
+                busy_cols.insert(column);
+                busy.push(Reverse((until, column)));
             }
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
@@ -584,50 +724,95 @@ impl LaneSolver {
             /// beginning under which the two still read as one line.
             const ADJACENT_REUSE_ROWS: usize = 2;
             let palette = self.palette_size as usize;
+            let mainline_color = MAINLINE_COLOR % self.palette_size;
+            let mut hinted_color_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); palette];
+            let mut color_reserved = vec![false; segments.len()];
+            if !lane_hints.is_empty() {
+                for (s, seg) in segments.iter_mut().enumerate().skip(1) {
+                    let Some(prior) = seg.hint else {
+                        continue;
+                    };
+                    if (prior.color as usize) >= palette || prior.color == mainline_color {
+                        continue;
+                    }
+                    let start = seg.alloc_from;
+                    let until = seg.alloc_until(window_end);
+                    let intervals = &mut hinted_color_intervals[prior.color as usize];
+                    let overlaps = intervals
+                        .last()
+                        .is_some_and(|&(_, prev_until)| prev_until >= start);
+                    if !overlaps {
+                        intervals.push((start, until));
+                        seg.color = prior.color;
+                        color_reserved[s] = true;
+                    }
+                }
+            }
             let mut in_use = vec![0u32; palette];
             let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             let mut cursor: usize = MAINLINE_COLOR as usize;
             // Per column: (alloc_until, color) of its latest occupant so far.
             // Allocation order is start order, so this IS the predecessor.
             let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
-            for seg in segments.iter_mut() {
+            for (s, seg) in segments.iter_mut().enumerate() {
                 let start = seg.alloc_from;
-                while let Some(&Reverse((until, color))) = expiry.peek() {
-                    if until < start {
+                let until = seg.alloc_until(window_end);
+                while let Some(&Reverse((exp_until, color))) = expiry.peek() {
+                    if exp_until < start {
                         expiry.pop();
                         in_use[color as usize] = in_use[color as usize].saturating_sub(1);
                     } else {
                         break;
                     }
                 }
-                let avoid = column_history[seg.column as usize].and_then(|(until, color)| {
-                    (start <= until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
+                let avoid = column_history[seg.column as usize].and_then(|(prev_until, color)| {
+                    (start <= prev_until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
                 });
-                let mut chosen = (cursor % palette) as u32;
-                let mut found = false;
-                for step in 0..palette {
-                    let candidate = (cursor + step) % palette;
-                    if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
-                        chosen = candidate as u32;
-                        found = true;
-                        break;
-                    }
-                }
-                if !found {
-                    // Every non-adjacent color is live: the predecessor's
-                    // color beats colliding with a concurrently visible lane.
+                let chosen = if color_reserved[s] {
+                    seg.color
+                } else {
+                    let color_free_of_hints = |cand: usize| -> bool {
+                        !intervals_overlap(&hinted_color_intervals[cand], start, until)
+                    };
+                    let mut chosen = (cursor % palette) as u32;
+                    let mut found = false;
                     for step in 0..palette {
                         let candidate = (cursor + step) % palette;
-                        if in_use[candidate] == 0 {
+                        if in_use[candidate] == 0
+                            && avoid != Some(candidate as u32)
+                            && color_free_of_hints(candidate)
+                        {
                             chosen = candidate as u32;
+                            found = true;
                             break;
                         }
                     }
-                }
+                    if !found {
+                        for step in 0..palette {
+                            let candidate = (cursor + step) % palette;
+                            if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
+                                chosen = candidate as u32;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        // Every non-adjacent color is live: the predecessor's
+                        // color beats colliding with a concurrently visible lane.
+                        for step in 0..palette {
+                            let candidate = (cursor + step) % palette;
+                            if in_use[candidate] == 0 {
+                                chosen = candidate as u32;
+                                break;
+                            }
+                        }
+                    }
+                    chosen
+                };
                 seg.color = chosen;
                 cursor = (chosen as usize + 1) % palette;
                 in_use[chosen as usize] += 1;
-                let until = seg.alloc_until(window_end);
                 expiry.push(Reverse((until, chosen)));
                 column_history[seg.column as usize] = Some((until, chosen));
             }
@@ -751,6 +936,92 @@ impl LaneSolver {
 
         visual_rows
     }
+}
+
+/// Returns true if any sorted disjoint interval `(a, b)` in `intervals`
+/// overlaps `[start, until]`.
+fn intervals_overlap(intervals: &[(usize, usize)], start: usize, until: usize) -> bool {
+    let idx = intervals.partition_point(|&(_, end)| end < start);
+    intervals
+        .get(idx)
+        .is_some_and(|&(other_start, _)| other_start <= until)
+}
+
+/// Picks a free column for a segment spanning `[start, until]` that does not
+/// collide with any pre-assigned hinted interval on that column and minimizes
+/// horizontal edge crossings against currently active columns (`busy_cols`)
+/// for the segment's known `anchors`, breaking ties deterministically by
+/// lowest column index.
+fn choose_free_column(
+    free: &BTreeSet<u32>,
+    busy_cols: &BTreeSet<u32>,
+    hinted_intervals: &HashMap<u32, Vec<(usize, usize)>>,
+    anchors: &[u32],
+    start: usize,
+    until: usize,
+) -> Option<u32> {
+    if free.is_empty() {
+        return None;
+    }
+    let is_usable = |col: u32| -> bool {
+        hinted_intervals
+            .get(&col)
+            .is_none_or(|intervals| !intervals_overlap(intervals, start, until))
+    };
+    if anchors.is_empty() {
+        return free.iter().copied().find(|&c| is_usable(c));
+    }
+
+    let crossing_cost = |col: u32| -> usize {
+        let mut cost = 0usize;
+        for &anchor in anchors {
+            let lo = col.min(anchor);
+            let hi = col.max(anchor);
+            if lo + 1 < hi {
+                cost += busy_cols.range((Excluded(lo), Excluded(hi))).count();
+            }
+        }
+        cost
+    };
+
+    let mut best: Option<(usize, u32)> = None;
+    let mut consider = |col: u32| {
+        if !is_usable(col) {
+            return;
+        }
+        let cost = crossing_cost(col);
+        match best {
+            None => best = Some((cost, col)),
+            Some((best_cost, best_col))
+                if cost < best_cost || (cost == best_cost && col < best_col) =>
+            {
+                best = Some((cost, col));
+            }
+            _ => {}
+        }
+    };
+
+    if free.len() <= 64 {
+        for &col in free {
+            consider(col);
+        }
+    } else {
+        if let Some(&first) = free.iter().next() {
+            consider(first);
+        }
+        for &anchor in anchors {
+            if let Some(&left) = free.range(..anchor).next_back() {
+                consider(left);
+            }
+            if let Some(&right) = free.range(anchor..).next() {
+                consider(right);
+            }
+        }
+        if best.is_none() {
+            return free.iter().copied().find(|&c| is_usable(c));
+        }
+    }
+    best.map(|(_, col)| col)
 }
 
 #[cfg(test)]

@@ -364,6 +364,15 @@ export interface RepoSession {
   fetchedAt: number | null;
 }
 
+/**
+ * Canonical classification of the active repository's status surface.
+ *
+ * Views (Sidebar, BranchList, WorkView) read `repoStore.repoStatusViewState`
+ * instead of re-deriving ad-hoc guards so loading, failed, or stalled reads
+ * never fall back to clean or empty copy.
+ */
+export type RepoStatusViewState = "loading" | "error" | "stale" | "clean" | "dirty";
+
 export interface RepoState {
   openTabs: OpenRepoTab[];
   activeTabId: string | null;
@@ -440,6 +449,8 @@ export interface RepoState {
   isBare: boolean;
   /** Hydration epoch of the active session; bumps on every activation. */
   generation: number;
+  /** True once the active session's first snapshot has landed and rendered. */
+  hasHydrated: boolean;
   /** True while the active session's progressive branch-stats fetch is in flight. */
   statsPending: boolean;
   /** True when the active session's last branch-stats attempt failed. */

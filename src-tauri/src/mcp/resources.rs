@@ -1073,7 +1073,10 @@ mod tests {
                 "waylode_stack_restack",
                 "waylode_checkpoint_restore",
                 "waylode_worktree_commit",
-                "waylode_awake_session"
+                "waylode_awake_session",
+                "waylode_pr_create",
+                "waylode_pr_review",
+                "waylode_pr_merge"
             ])
         );
         assert_eq!(
