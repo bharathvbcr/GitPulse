@@ -855,15 +855,23 @@ async fn tunnel_returns_going_away_on_1001_and_keychain_locked_without_connectin
     srv.await.unwrap();
     assert!(matches!(end2, TunnelSessionEnd::GoingAway(_)));
 
-    let (full, uri) = build_host_tunnel_url("wss://relay.gitpulse.dev/", 9, 42).unwrap();
+    let (full, uri) = build_host_tunnel_url("wss://waylode-relay.vbcr.dev/", 9, 42).unwrap();
     assert_eq!(
         full,
-        "wss://relay.gitpulse.dev/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42"
+        "wss://waylode-relay.vbcr.dev/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42"
     );
     assert_eq!(uri, "/v1/tunnel/ws?role=host&after_epoch=9&after_seq=42");
     let hdrs =
         sign_relay_request("host-1", &host_ed_seed, "GET", &uri, 1700000000000, &[]).unwrap();
     assert_eq!(hdrs.device_id, "host-1");
+}
+
+#[test]
+fn default_cloud_relay_url_uses_owned_host_and_never_retired_hosts() {
+    assert_eq!(DEFAULT_CLOUD_RELAY_URL, "wss://waylode-relay.vbcr.dev");
+    for retired in ["relay.gitpulse.dev", "relay.waylode.dev"] {
+        assert!(!DEFAULT_CLOUD_RELAY_URL.contains(retired), "{retired}");
+    }
 }
 
 // ---------------------------------------------------------------------------

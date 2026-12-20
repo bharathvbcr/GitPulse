@@ -236,17 +236,17 @@
         "[dev-dependencies]"
       ],
       "rewrites": [
-        "package.version = \"0.2.5\"",
+        "package.version = \"0.2.6\"",
         "package.license = \"MIT OR Apache-2.0\"",
         "dependencies.rusqlite from the workspace",
         "inlined [lints] from the workspace"
       ],
       "files": {
-        "Cargo.toml": "f9d431f0df685b11c19ebbbfc317cb3541a414ab9e19e6d3120948301e6342ff",
+        "Cargo.toml": "4b5b96b37a40047a9efa821151f95375698ae035854913a1e68fe969caf467d5",
         "src/bin/dcstore.rs": "e9e9cb4ffbc1cfbbd3114357860b8a27831df2df3d27412a7dc304472fa95354",
         "src/commit_wire.rs": "895897f5a2f3146bd70a43197ac78891bb50c22f56727403b0a9bf7c3aa6f3d6",
         "src/json.rs": "1592c71d3accb24200c55ac4294d0c832fc0e7b87ab669f71baae7c932489176",
-        "src/lib.rs": "ce3b5830ac5ddfeb58e27cb150ff92cf4394b4055766001e539e1621610f213f",
+        "src/lib.rs": "8701581793b17dcb361ddca05fd25b67b6cb8f72c0695e90788d161fbdb189bf",
         "src/records.rs": "6cac69b5ffc3b30a931e40ca97aa49dbbf619391c5e75f9bd6b0ae231fb70766",
         "src/schema.rs": "dec4260c464bbb9b766457696b4f803db1ecdd2faf6b7f49e3cd921573d9b6f8",
         "src/tasks.rs": "8c300e5c71a593d07275420e6387cdf6d777701954596108ff20489da99bdeae",
@@ -257,7 +257,7 @@
         "src/workbench/automation.rs": "83742de80a6ff2a73039bdbe12cab25dd022b094018845295d17c6dd646da466",
         "src/workbench/automation.sql": "dd8d201b530e49fa7fe1a245ca267d879be35298ab7703723d0c2eb33ac514df",
         "src/workbench/backup_lock_tests.rs": "626d3042931d14a21cfb56d49a293a82f828e2f36ba620a16283a485eaaba398",
-        "src/workbench/backups.rs": "337819e17d6cf0aae4006e938ab4f9c04f20cf7324a515fd4e50c6a3ce1485e6",
+        "src/workbench/backups.rs": "b35d2c58db512e808d67f059c3c4a5bc84ca65b67bd6ca3c180d2846c89bb708",
         "src/workbench/briefs.rs": "0fa24309a38e62fd10d9494015c288ea9eec7edfc4c99d2e1805a6da1183ec0a",
         "src/workbench/compaction.rs": "0a07f2c35bb17edd1ab4892beab4830f02dc5929d01a4881e9b315e978002acd",
         "src/workbench/decisions.rs": "011eb69158bca65026908b555d210f291cf1f21bcc1fcb99f68378dc79d11aa4",
@@ -271,7 +271,7 @@
         "src/workbench/items.sql": "a0fa95047257e7433582b892878daa37275ef26877a45034d6dd069eaab31252",
         "src/workbench/legacy.rs": "a179c743f2ab71b9b1be4e1e58b38afacd6dc1eaf45382128eadb87664c21ec1",
         "src/workbench/logs_tests.rs": "b547962f24085c7a42404afba6026037719947d124d014332eae7684a8307030",
-        "src/workbench/mod.rs": "864c3ce97884102662c32b7eada4badd2431da1452f6e524d4446f6177ad3fd3",
+        "src/workbench/mod.rs": "a9783ceaea89775a4fb2d6730d8ad03f9b43d6462ee814c307565e35007278b6",
         "src/workbench/notifications.rs": "7d8f36ee803bd793acc06b379ed1985dc5aa4810e8817f6c13dd767a63728edc",
         "src/workbench/notifications.sql": "35d39f5bcd61a1750aeeee661b053fa1ee7298271c90b6f4357180b7323489c5",
         "src/workbench/outbox.rs": "4b66c2c469f83ab1368e81573440a858ca0f7e879be2e1d397b17c17c64046f0",

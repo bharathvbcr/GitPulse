@@ -244,8 +244,13 @@ fn a_non_test_step_is_never_judged_by_a_summary() {
 #[test]
 fn hyphenated_integration_target_keeps_its_hyphen() {
     let scope = rust_scope(&["tests/my-test.rs".to_string()]).unwrap();
-    let args = rust_test_args("Cargo.toml", &scope);
-    assert!(args.contains(&"my-test".to_string()), "{args:?}");
+    let steps = rust_test_steps("Cargo.toml", &scope, None);
+    assert_eq!(steps.len(), 1);
+    assert!(
+        steps[0].args.contains(&"my-test".to_string()),
+        "{:?}",
+        steps[0].args
+    );
 }
 
 /// `tests/sub/x.rs` is not a cargo target; it becomes the
@@ -279,10 +284,19 @@ fn dot_rs_has_no_module_name() {
 fn a_path_attribute_test_file_filter_that_matches_nothing_is_could_not_run() {
     assert_eq!(
         rust_scope(&["src/ci_local_adv_tests.rs".to_string()]),
-        Ok(RustScope::UnitFilter("ci_local_adv_tests".into()))
+        Ok(RustScope {
+            unit_filters: vec!["ci_local_adv_tests".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
     );
     let nothing = "running 0 tests\n\ntest result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 9 filtered out; finished in 0.00s\n";
-    let r = judge("Rust tests (1 affected)", "cargo", nothing, "");
+    let r = judge(
+        "Rust tests (unit: ci_local_adv_tests)",
+        "cargo",
+        nothing,
+        "",
+    );
     assert_eq!(r.status, "failed", "{}", r.detail);
     assert!(r.detail.starts_with(COULD_NOT_RUN), "{}", r.detail);
 }
@@ -294,15 +308,115 @@ fn rust_scope_normalisation_that_holds() {
             "./tests/a.rs".to_string(),
             "src-tauri/tests/a.rs".to_string()
         ]),
-        Ok(RustScope::Integration(vec!["a".into()]))
+        Ok(RustScope {
+            unit_filters: Vec::new(),
+            full_lib: false,
+            integration_targets: vec!["a".into()],
+        })
     );
     assert_eq!(
         rust_scope(&["src/a-b.rs".to_string()]),
-        Ok(RustScope::UnitFilter("a_b".into()))
+        Ok(RustScope {
+            unit_filters: vec!["a_b".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
     );
-    assert!(rust_scope(&["tests/a.rs".to_string(), "src/b.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/b.rs".to_string(), "src/c.rs".to_string()]).is_err());
-    assert!(rust_scope(&["src/x/mod.rs".to_string()]).is_err());
+    // Mixed integration + unit and multi-unit scopes are now structured instead of rejected.
+    assert_eq!(
+        rust_scope(&["tests/a.rs".to_string(), "src/b.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["b".into()],
+            full_lib: false,
+            integration_targets: vec!["a".into()],
+        })
+    );
+    assert_eq!(
+        rust_scope(&["src/b.rs".to_string(), "src/c.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["b".into(), "c".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
+    );
+    // `src/<path>/mod.rs` resolves to `<path>::`; `src/lib.rs` maps to full_lib.
+    assert_eq!(
+        rust_scope(&["src/x/mod.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["x::".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
+    );
+    assert_eq!(
+        rust_scope(&["src-tauri/src/engine/sub/mod.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: vec!["engine::sub::".into()],
+            full_lib: false,
+            integration_targets: Vec::new(),
+        })
+    );
+    assert_eq!(
+        rust_scope(&["src/lib.rs".to_string(), "src/b.rs".to_string()]),
+        Ok(RustScope {
+            unit_filters: Vec::new(),
+            full_lib: true,
+            integration_targets: Vec::new(),
+        })
+    );
+    // `main.rs`, root `src/mod.rs`, and invalid parent module segments still fail closed.
+    assert!(rust_scope(&["src/main.rs".to_string()]).is_err());
+    assert!(rust_scope(&["src/mod.rs".to_string()]).is_err());
+    assert!(rust_scope(&["src/1a/mod.rs".to_string()]).is_err());
+    assert!(rust_scope(&["build.rs".to_string()]).is_err());
+}
+
+#[test]
+fn multi_unit_mixed_and_mod_rs_expand_in_place_without_widening() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::write(
+        dir.path().join("Cargo.toml"),
+        "[package]\nname=\"t\"\nversion=\"1.2.3\"\n",
+    )
+    .unwrap();
+    let plan = plan_ci_from_affected(
+        dir.path(),
+        &[
+            "src/alpha.rs".into(),
+            "src/engine/mod.rs".into(),
+            "tests/smoke.rs".into(),
+        ],
+        &affected_of(&["src/alpha.rs", "src/engine/mod.rs", "tests/smoke.rs"]),
+    );
+    assert!(plan.test_scope.is_narrowed());
+    let rust_steps: Vec<&CiStep> = plan
+        .steps
+        .iter()
+        .filter(|s| base_test_step_name(&s.name) == "Rust tests")
+        .collect();
+    assert_eq!(rust_steps.len(), 3, "{rust_steps:?}");
+    assert_eq!(rust_steps[0].name, "Rust tests (unit: alpha)");
+    assert_eq!(rust_steps[1].name, "Rust tests (unit: engine::)");
+    assert_eq!(rust_steps[2].name, "Rust tests (integration: smoke)");
+}
+
+#[test]
+fn go_submodule_prefix_boundary_does_not_cross_sibling_dirs() {
+    let dir = tempfile::TempDir::new().unwrap();
+    std::fs::create_dir_all(dir.path().join("services/api")).unwrap();
+    std::fs::write(
+        dir.path().join("services/api/go.mod"),
+        "module example.com/api\n",
+    )
+    .unwrap();
+    // `services/api_v2` shares a string prefix with `services/api` but is NOT inside it.
+    let plan = plan_ci_from_affected(
+        dir.path(),
+        &["services/api_v2/foo.go".into()],
+        &affected_of(&["services/api_v2/foo_test.go"]),
+    );
+    assert!(plan.test_scope.fail_closed, "{}", plan.test_scope.reason);
+    assert_eq!(plan.test_scope.mode, "full_suite");
 }
 
 #[test]

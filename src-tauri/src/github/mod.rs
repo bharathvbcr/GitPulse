@@ -6,6 +6,7 @@ use crate::engine::process::{
 };
 use crate::ipc_error::CommandError;
 pub mod actions;
+pub mod ast_dedup;
 pub mod avatars;
 pub mod ci_watch_playbook;
 pub mod forge;

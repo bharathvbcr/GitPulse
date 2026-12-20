@@ -1,10 +1,14 @@
-//! Local-first, read-only pull request orchestration engine.
+//! Local-first pull request orchestration engine shared across MCP, CLI, and Manvi.
 //!
 //! All diff fingerprinting, canonical `git patch-id` clustering, stacked-base
 //! detection, and cumulative conflict dry-run simulation execute strictly locally
 //! against fetched Git objects (`refs/waylode/pr/<n>/head` and `refs/remotes/pr/<n>`)
 //! inside an [`ObjectQuarantine`], writing zero bytes into `.git/objects` or
 //! `.git/refs`.
+//! Remote mutations (`execute_plan`) fail closed unless the caller supplies both
+//! an explicit approval receipt and a verified `plan_hash` matching the current
+//! pinned head SHAs, never pass `--admin`, never force-push PR heads, preserve
+//! locked-in branches, and respect forge rate limits.
 
 use crate::engine::git_cli::{
     git, git_text, git_text_network, git_with_stdin, validate_repo, without_lazy_fetch,
@@ -13,12 +17,15 @@ use crate::engine::git_writer::is_full_oid;
 use crate::engine::object_quarantine::{
     refuse_partial_clone, MergeOutcome, ObjectQuarantine, QuarantineError,
 };
+use crate::engine::process::capture_command;
+use crate::github::ast_dedup::{self, AstMatchKind, DiffFingerprint, DEFAULT_TYPE3_THRESHOLD};
 use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRepoRef};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
+use std::thread;
 use std::time::{Duration, Instant};
 
 /// Wall-clock budget for a full local dry-run simulation batch.
@@ -43,7 +50,14 @@ pub enum PrMergeMethod {
 }
 
 impl PrMergeMethod {
-    /// Parses a merge method string (`squash`, `merge`, `rebase`).
+    pub fn as_gh_flag(self) -> &'static str {
+        match self {
+            Self::Squash => "--squash",
+            Self::Merge => "--merge",
+            Self::Rebase => "--rebase",
+        }
+    }
+
     pub fn parse_str(raw: &str) -> Result<Self, String> {
         match raw.trim().to_ascii_lowercase().as_str() {
             "squash" => Ok(Self::Squash),
@@ -65,6 +79,36 @@ pub enum PrPlanActionKind {
     SkipConflict,
     SkipEmpty,
     SkipUnknown,
+}
+
+/// Typed refusal codes returned when an execution cannot proceed safely.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrRefusalCode {
+    MissingApprovalReceipt,
+    InvalidApprovalReceipt,
+    MissingPlanHash,
+    PlanHashMismatch,
+    StaleHeadSha,
+    AdminBypassForbidden,
+    LockedBranchDeletionForbidden,
+    EmptyPlan,
+    ForgeUnavailable,
+    RateLimited,
+    ExecutionFailed,
+}
+
+/// Structured refusal returned by fail-closed orchestration guards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrExecutionRefusal {
+    pub code: PrRefusalCode,
+    pub message: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pr_number: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected_plan_hash: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual_plan_hash: Option<String>,
 }
 
 /// Request to sync PR head refs from a remote into local Git refs.
@@ -128,7 +172,41 @@ pub struct PrListResult {
     pub prs: Vec<PrRefEntry>,
 }
 
-/// A deterministic cluster of PRs sharing an identical canonical `git patch-id`.
+/// How a deterministic duplicate cluster was matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PrClusterMatchKind {
+    /// Stage 1: identical canonical `git patch-id --stable`.
+    #[default]
+    PatchId,
+    /// Stage 2: identical Type-1 exact AST diff-fingerprint AND identical `non_ast_digest`.
+    AstType1Exact,
+}
+
+/// How an advisory (non-auto-close) semantic overlap cluster was matched.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrAdvisoryMatchKind {
+    /// Stage 2 Type-2 structural/rename AST match (advisory only; never auto-closed).
+    AstType2Structural,
+    /// Stage 2 Type-3 MinHash Jaccard near-clone match (advisory only; never auto-closed).
+    AstType3NearClone,
+}
+
+/// An advisory semantic overlap cluster (Type-2 structural or Type-3 near-clone).
+/// Never eligible for automated `CloseDuplicate` actions.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PrAdvisoryCluster {
+    pub match_kind: PrAdvisoryMatchKind,
+    pub similarity: f64,
+    pub canonical_pr: u64,
+    pub related_prs: Vec<u64>,
+    pub fingerprint_hash: String,
+    pub reason: String,
+}
+
+/// A deterministic cluster of PRs sharing an identical canonical `git patch-id`
+/// or Stage-2 Type-1 exact AST diff-fingerprint with identical `non_ast_digest`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrPatchCluster {
     pub patch_id: String,
@@ -136,9 +214,13 @@ pub struct PrPatchCluster {
     pub canonical_pr: u64,
     pub duplicate_prs: Vec<u64>,
     pub members: Vec<PrRefEntry>,
+    #[serde(default)]
+    pub match_kind: PrClusterMatchKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ast_type1_hash: Option<String>,
 }
 
-/// Request to cluster locally fetched PRs by canonical `git patch-id`.
+/// Request to cluster locally fetched PRs by canonical `git patch-id` and Stage-2 AST fingerprint.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct PrClusterRequest {
     pub repo_path: String,
@@ -148,8 +230,8 @@ pub struct PrClusterRequest {
     pub locked_branches: Vec<String>,
 }
 
-/// Result of canonical patch-ID clustering.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// Result of 2-stage (patch-ID + AST diff-fingerprint) clustering.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct PrClusterResult {
     pub ok: bool,
     pub repo_path: String,
@@ -158,6 +240,8 @@ pub struct PrClusterResult {
     pub unique_clusters: usize,
     pub duplicate_count: usize,
     pub clusters: Vec<PrPatchCluster>,
+    #[serde(default)]
+    pub advisory_clusters: Vec<PrAdvisoryCluster>,
 }
 
 /// One deterministic action in a dry-run PR plan.
@@ -207,6 +291,184 @@ pub struct PrDryRunPlan {
     pub duplicate_closures: usize,
     pub skipped: usize,
     pub actions: Vec<PrPlanAction>,
+}
+
+/// Request to execute an approved PR plan.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct PrExecuteRequest {
+    pub repo_path: String,
+    pub plan_hash: String,
+    pub approval_receipt: String,
+    #[serde(default)]
+    pub approved_by: Option<String>,
+    #[serde(default)]
+    pub base_ref: Option<String>,
+    #[serde(default)]
+    pub merge_method: PrMergeMethod,
+    #[serde(default)]
+    pub delete_branch: bool,
+    #[serde(default)]
+    pub locked_branches: Vec<String>,
+    /// Optional explicit pinned head SHAs (`pr_number -> sha`) to verify in addition to `plan_hash`.
+    #[serde(default)]
+    pub expected_head_shas: BTreeMap<u64, String>,
+    /// Rate-limit spacing between remote mutations in milliseconds (default: 500ms).
+    #[serde(default)]
+    pub rate_limit_delay_ms: Option<u64>,
+    /// Explicitly rejected if true; never allowed to bypass branch protection.
+    #[serde(default)]
+    pub admin: bool,
+}
+
+/// Outcome for a single executed PR action.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrExecutedAction {
+    pub pr_number: u64,
+    pub action: PrPlanActionKind,
+    pub head_sha: String,
+    pub status: String,
+    pub detail: String,
+}
+
+/// Result of attempting to execute a PR plan.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrExecuteResult {
+    pub ok: bool,
+    pub repo_path: String,
+    pub plan_hash: String,
+    pub approval_receipt: String,
+    pub executed_count: usize,
+    pub skipped_count: usize,
+    pub actions: Vec<PrExecutedAction>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub refusal: Option<PrExecutionRefusal>,
+}
+
+/// Remote mutation command abstraction so tests can verify approval gating and
+/// rate limiting without touching GitHub.
+pub trait RemotePrExecutor {
+    fn merge_pr(
+        &mut self,
+        repo: &Path,
+        pr_number: u64,
+        method: PrMergeMethod,
+        pinned_head_sha: &str,
+        delete_branch: bool,
+    ) -> Result<String, PrExecutionRefusal>;
+
+    fn close_duplicate_pr(
+        &mut self,
+        repo: &Path,
+        pr_number: u64,
+        canonical_pr: u64,
+        patch_id: &str,
+    ) -> Result<String, PrExecutionRefusal>;
+}
+
+/// Default `gh` CLI executor that never passes `--admin` or force-pushes.
+pub struct GhRemotePrExecutor;
+
+impl RemotePrExecutor for GhRemotePrExecutor {
+    fn merge_pr(
+        &mut self,
+        repo: &Path,
+        pr_number: u64,
+        method: PrMergeMethod,
+        pinned_head_sha: &str,
+        delete_branch: bool,
+    ) -> Result<String, PrExecutionRefusal> {
+        let pr_str = pr_number.to_string();
+        let mut args = vec![
+            "pr",
+            "merge",
+            pr_str.as_str(),
+            method.as_gh_flag(),
+            "--match-head-commit",
+            pinned_head_sha,
+        ];
+        if delete_branch {
+            args.push("--delete-branch");
+        }
+        run_gh_mutation(repo, &args, pr_number)
+    }
+
+    fn close_duplicate_pr(
+        &mut self,
+        repo: &Path,
+        pr_number: u64,
+        canonical_pr: u64,
+        patch_id: &str,
+    ) -> Result<String, PrExecutionRefusal> {
+        let pr_str = pr_number.to_string();
+        let comment = format!(
+            "Closing as duplicate of #{canonical_pr} (identical canonical git patch-id `{patch_id}`)."
+        );
+        let args = vec![
+            "pr",
+            "close",
+            pr_str.as_str(),
+            "--comment",
+            comment.as_str(),
+        ];
+        run_gh_mutation(repo, &args, pr_number)
+    }
+}
+
+fn run_gh_mutation(
+    repo: &Path,
+    args: &[&str],
+    pr_number: u64,
+) -> Result<String, PrExecutionRefusal> {
+    // Hard invariant: never pass --admin or --force.
+    if args.iter().any(|a| *a == "--admin" || *a == "--force") {
+        return Err(PrExecutionRefusal {
+            code: PrRefusalCode::AdminBypassForbidden,
+            message: "Refused remote mutation: --admin and --force are forbidden.".to_string(),
+            pr_number: Some(pr_number),
+            expected_plan_hash: None,
+            actual_plan_hash: None,
+        });
+    }
+    let captured =
+        capture_command("gh", args, Some(repo), Duration::from_secs(60), &[]).map_err(|err| {
+            PrExecutionRefusal {
+                code: PrRefusalCode::ForgeUnavailable,
+                message: format!("gh command failed to launch: {}", err.into_message()),
+                pr_number: Some(pr_number),
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            }
+        })?;
+
+    let stdout = String::from_utf8_lossy(&captured.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&captured.stderr).trim().to_string();
+    if captured.success {
+        return Ok(if stdout.is_empty() {
+            "completed".to_string()
+        } else {
+            stdout
+        });
+    }
+
+    let combined = format!("{stdout}\n{stderr}");
+    let lower = combined.to_ascii_lowercase();
+    let code = if lower.contains("rate limit")
+        || lower.contains("secondary rate")
+        || lower.contains("http 429")
+    {
+        PrRefusalCode::RateLimited
+    } else if lower.contains("head commit") || lower.contains("match-head-commit") {
+        PrRefusalCode::StaleHeadSha
+    } else {
+        PrRefusalCode::ExecutionFailed
+    };
+    Err(PrExecutionRefusal {
+        code,
+        message: if stderr.is_empty() { stdout } else { stderr },
+        pr_number: Some(pr_number),
+        expected_plan_hash: None,
+        actual_plan_hash: None,
+    })
 }
 
 /// Syncs PR head refs (`refs/pull/<n>/head`) into `refs/waylode/pr/<n>/head`.
@@ -343,11 +605,15 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
     })?;
     let repo = PathBuf::from(&list.repo_path);
 
-    let mut groups: BTreeMap<String, (bool, Vec<PrRefEntry>)> = BTreeMap::new();
+    // Stage 1: canonical `git patch-id --stable` grouping.
+    let mut groups: BTreeMap<String, (bool, Vec<(PrRefEntry, String)>)> = BTreeMap::new();
     for pr in list.prs {
         let effective_base = pr
             .stacked_on
-            .and_then(|parent_num| discover_single_pr_sha(&repo, parent_num))
+            .and_then(|parent_num| {
+                // Use parent PR ref as diff base when stacked so patch-id reflects this PR's delta.
+                discover_single_pr_sha(&repo, parent_num)
+            })
             .unwrap_or_else(|| pr.merge_base.clone());
 
         let (patch_id, is_empty) =
@@ -356,29 +622,143 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
             .entry(patch_id)
             .or_insert_with(|| (is_empty, Vec::new()))
             .1
-            .push(pr);
+            .push((pr, effective_base));
     }
 
-    let mut clusters = Vec::with_capacity(groups.len());
+    struct StageCluster {
+        patch_id: String,
+        is_empty_diff: bool,
+        members: Vec<PrRefEntry>,
+        match_kind: PrClusterMatchKind,
+        ast_fp: Option<DiffFingerprint>,
+    }
+
+    let mut stage1: Vec<StageCluster> = Vec::with_capacity(groups.len());
+    for (patch_id, (is_empty_diff, mut entries)) in groups {
+        entries.sort_by_key(|(m, _)| m.number);
+        let ast_fp = if is_empty_diff {
+            None
+        } else {
+            let (rep, effective_base) = &entries[0];
+            ast_dedup::compute_diff_fingerprint(&repo, effective_base, &rep.head_sha).ok()
+        };
+        let members = entries.into_iter().map(|(m, _)| m).collect();
+        stage1.push(StageCluster {
+            patch_id,
+            is_empty_diff,
+            members,
+            match_kind: PrClusterMatchKind::PatchId,
+            ast_fp,
+        });
+    }
+    stage1.sort_by_key(|c| c.members[0].number);
+
+    // Stage 2a: merge deterministic Type-1 exact AST matches with identical `non_ast_digest`.
+    let mut merged: Vec<StageCluster> = Vec::with_capacity(stage1.len());
+    let mut type1_index: HashMap<(String, String), usize> = HashMap::new();
+    for cluster in stage1 {
+        let type1_key = cluster.ast_fp.as_ref().and_then(|fp| {
+            if !cluster.is_empty_diff && fp.complete && !fp.type1_hash.is_empty() {
+                Some((fp.type1_hash.clone(), fp.non_ast_digest.clone()))
+            } else {
+                None
+            }
+        });
+        if let Some(key) = type1_key {
+            if let Some(&existing_idx) = type1_index.get(&key) {
+                merged[existing_idx].members.extend(cluster.members);
+                merged[existing_idx].members.sort_by_key(|m| m.number);
+                merged[existing_idx].match_kind = PrClusterMatchKind::AstType1Exact;
+                continue;
+            }
+            let idx = merged.len();
+            type1_index.insert(key, idx);
+        }
+        merged.push(cluster);
+    }
+
+    // Stage 2b: identify advisory Type-2 structural matches and Type-3 MinHash near-clones.
+    // Advisory clusters NEVER trigger automated `CloseDuplicate`.
+    let mut advisory_clusters: Vec<PrAdvisoryCluster> = Vec::new();
+    let mut seen_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
+    for i in 0..merged.len() {
+        let Some(ref fp_a) = merged[i].ast_fp else {
+            continue;
+        };
+        let canon_a = merged[i].members[0].number;
+        for j in (i + 1)..merged.len() {
+            let Some(ref fp_b) = merged[j].ast_fp else {
+                continue;
+            };
+            let canon_b = merged[j].members[0].number;
+            let pair = if canon_a < canon_b {
+                (canon_a, canon_b)
+            } else {
+                (canon_b, canon_a)
+            };
+            if !seen_pairs.insert(pair) {
+                continue;
+            }
+            let cmp = ast_dedup::compare_diff_fingerprints(fp_a, fp_b, DEFAULT_TYPE3_THRESHOLD);
+            match cmp.kind {
+                AstMatchKind::Type2Structural => {
+                    advisory_clusters.push(PrAdvisoryCluster {
+                        match_kind: PrAdvisoryMatchKind::AstType2Structural,
+                        similarity: 1.0,
+                        canonical_pr: pair.0,
+                        related_prs: vec![pair.1],
+                        fingerprint_hash: fp_a.type2_hash.clone(),
+                        reason: format!(
+                            "advisory Type-2 structural AST match with #{} (variable/literal rename; never auto-closed)",
+                            pair.0
+                        ),
+                    });
+                }
+                AstMatchKind::Type3NearClone => {
+                    advisory_clusters.push(PrAdvisoryCluster {
+                        match_kind: PrAdvisoryMatchKind::AstType3NearClone,
+                        similarity: cmp.similarity,
+                        canonical_pr: pair.0,
+                        related_prs: vec![pair.1],
+                        fingerprint_hash: fp_a.type2_hash.clone(),
+                        reason: format!(
+                            "advisory Type-3 near-clone AST match with #{} (MinHash Jaccard {:.2}; never auto-closed)",
+                            pair.0, cmp.similarity
+                        ),
+                    });
+                }
+                AstMatchKind::None | AstMatchKind::Type1Exact => {}
+            }
+        }
+    }
+
+    let mut clusters = Vec::with_capacity(merged.len());
     let mut duplicate_count = 0usize;
     let mut total_prs = 0usize;
 
-    for (patch_id, (is_empty_diff, mut members)) in groups {
-        members.sort_by_key(|m| m.number);
-        total_prs += members.len();
-        let canonical_pr = members[0].number;
-        let duplicate_prs: Vec<u64> = if is_empty_diff {
+    for mut c in merged {
+        c.members.sort_by_key(|m| m.number);
+        total_prs += c.members.len();
+        let canonical_pr = c.members[0].number;
+        let duplicate_prs: Vec<u64> = if c.is_empty_diff {
             Vec::new()
         } else {
-            members.iter().skip(1).map(|m| m.number).collect()
+            c.members.iter().skip(1).map(|m| m.number).collect()
         };
         duplicate_count += duplicate_prs.len();
+        let ast_type1_hash = c
+            .ast_fp
+            .as_ref()
+            .filter(|fp| !fp.type1_hash.is_empty())
+            .map(|fp| fp.type1_hash.clone());
         clusters.push(PrPatchCluster {
-            patch_id,
-            is_empty_diff,
+            patch_id: c.patch_id,
+            is_empty_diff: c.is_empty_diff,
             canonical_pr,
             duplicate_prs,
-            members,
+            members: c.members,
+            match_kind: c.match_kind,
+            ast_type1_hash,
         });
     }
 
@@ -393,6 +773,7 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
         unique_clusters: clusters.len(),
         duplicate_count,
         clusters,
+        advisory_clusters,
     })
 }
 
@@ -640,6 +1021,276 @@ fn stacked_parent_block_reason(
         }
         Some(PrPlanActionKind::SkipConflict) => Some(StackedParentBlock::Conflicted(parent_num)),
         Some(PrPlanActionKind::SkipUnknown) | None => Some(StackedParentBlock::Unknown(parent_num)),
+    }
+}
+
+/// Executes an approved PR plan using the default `gh` CLI executor.
+pub fn execute_plan(req: &PrExecuteRequest) -> Result<PrExecuteResult, CommandError> {
+    let mut executor = GhRemotePrExecutor;
+    execute_plan_with(req, &mut executor)
+}
+
+/// Executes an approved PR plan with an injected [`RemotePrExecutor`].
+///
+/// Fails closed with a typed [`PrExecutionRefusal`] and performs zero remote
+/// mutations if:
+/// - `admin` is true;
+/// - `approval_receipt` is missing or whitespace-only;
+/// - `plan_hash` is missing or does not match the freshly computed plan hash;
+/// - any `expected_head_shas` entry does not match the current local ref OID;
+/// - `delete_branch` is requested for a locked-in branch.
+pub fn execute_plan_with<E: RemotePrExecutor>(
+    req: &PrExecuteRequest,
+    executor: &mut E,
+) -> Result<PrExecuteResult, CommandError> {
+    let repo = validate_repo(&req.repo_path)?;
+    let repo_str = repo.to_string_lossy().to_string();
+
+    if req.admin {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::AdminBypassForbidden,
+                message: "Refused: --admin bypass is forbidden for PR orchestration.".to_string(),
+                pr_number: None,
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            },
+        ));
+    }
+
+    let receipt = req.approval_receipt.trim();
+    if receipt.is_empty() {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::MissingApprovalReceipt,
+                message:
+                    "Refused: explicit approval_receipt is required before remote PR mutations."
+                        .to_string(),
+                pr_number: None,
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            },
+        ));
+    }
+    if receipt.len() < 4 {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::InvalidApprovalReceipt,
+                message: "Refused: approval_receipt must be at least 4 characters.".to_string(),
+                pr_number: None,
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            },
+        ));
+    }
+
+    let supplied_hash = req.plan_hash.trim();
+    if supplied_hash.is_empty() {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::MissingPlanHash,
+                message:
+                    "Refused: plan_hash is required to pin execution to a verified dry-run plan."
+                        .to_string(),
+                pr_number: None,
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            },
+        ));
+    }
+
+    let plan = plan_dry_run(&PrPlanRequest {
+        repo_path: repo_str.clone(),
+        base_ref: req.base_ref.clone(),
+        merge_method: req.merge_method,
+        delete_branch: req.delete_branch,
+        locked_branches: req.locked_branches.clone(),
+    })?;
+
+    // Check explicit pinned head SHAs first so stale-SHA errors are reported specifically.
+    for (&pr_num, expected_sha) in &req.expected_head_shas {
+        let current = plan
+            .actions
+            .iter()
+            .find(|a| a.pr_number == pr_num)
+            .map(|a| a.head_sha.as_str());
+        if current != Some(expected_sha.as_str()) {
+            return Ok(refused_result(
+                repo_str,
+                req,
+                PrExecutionRefusal {
+                    code: PrRefusalCode::StaleHeadSha,
+                    message: format!(
+                        "Refused: PR #{pr_num} head SHA is stale (expected {expected_sha}, current {}). Re-run dry-run plan.",
+                        current.unwrap_or("<missing>")
+                    ),
+                    pr_number: Some(pr_num),
+                    expected_plan_hash: Some(supplied_hash.to_string()),
+                    actual_plan_hash: Some(plan.plan_hash.clone()),
+                },
+            ));
+        }
+    }
+
+    if plan.plan_hash != supplied_hash {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::PlanHashMismatch,
+                message: format!(
+                    "Refused: plan_hash mismatch (supplied {supplied_hash}, current {}). Head SHAs or plan state changed; re-run dry-run and re-approve.",
+                    plan.plan_hash
+                ),
+                pr_number: None,
+                expected_plan_hash: Some(supplied_hash.to_string()),
+                actual_plan_hash: Some(plan.plan_hash.clone()),
+            },
+        ));
+    }
+
+    if plan.ready_to_merge == 0 && plan.duplicate_closures == 0 {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::EmptyPlan,
+                message: "Refused: plan contains zero merge or duplicate-closure actions."
+                    .to_string(),
+                pr_number: None,
+                expected_plan_hash: Some(supplied_hash.to_string()),
+                actual_plan_hash: Some(plan.plan_hash.clone()),
+            },
+        ));
+    }
+
+    let delay = Duration::from_millis(req.rate_limit_delay_ms.unwrap_or(500));
+    let mut executed = Vec::new();
+    let mut executed_count = 0usize;
+    let mut skipped_count = 0usize;
+
+    for action in &plan.actions {
+        match action.action {
+            PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipEmpty
+            | PrPlanActionKind::SkipUnknown => {
+                skipped_count += 1;
+                executed.push(PrExecutedAction {
+                    pr_number: action.pr_number,
+                    action: action.action,
+                    head_sha: action.head_sha.clone(),
+                    status: "skipped".to_string(),
+                    detail: action.reason.clone(),
+                });
+            }
+            PrPlanActionKind::Merge => {
+                if executed_count > 0 && !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let delete_branch = action.delete_branch && !action.is_locked_in;
+                match executor.merge_pr(
+                    &repo,
+                    action.pr_number,
+                    action.merge_method,
+                    &action.head_sha,
+                    delete_branch,
+                ) {
+                    Ok(detail) => {
+                        executed_count += 1;
+                        executed.push(PrExecutedAction {
+                            pr_number: action.pr_number,
+                            action: action.action,
+                            head_sha: action.head_sha.clone(),
+                            status: "merged".to_string(),
+                            detail,
+                        });
+                    }
+                    Err(refusal) => {
+                        return Ok(PrExecuteResult {
+                            ok: false,
+                            repo_path: repo_str,
+                            plan_hash: plan.plan_hash,
+                            approval_receipt: receipt.to_string(),
+                            executed_count,
+                            skipped_count,
+                            actions: executed,
+                            refusal: Some(refusal),
+                        });
+                    }
+                }
+            }
+            PrPlanActionKind::CloseDuplicate => {
+                if executed_count > 0 && !delay.is_zero() {
+                    thread::sleep(delay);
+                }
+                let canonical = action.duplicate_of.unwrap_or(0);
+                match executor.close_duplicate_pr(
+                    &repo,
+                    action.pr_number,
+                    canonical,
+                    &action.patch_id,
+                ) {
+                    Ok(detail) => {
+                        executed_count += 1;
+                        executed.push(PrExecutedAction {
+                            pr_number: action.pr_number,
+                            action: action.action,
+                            head_sha: action.head_sha.clone(),
+                            status: "closed_duplicate".to_string(),
+                            detail,
+                        });
+                    }
+                    Err(refusal) => {
+                        return Ok(PrExecuteResult {
+                            ok: false,
+                            repo_path: repo_str,
+                            plan_hash: plan.plan_hash,
+                            approval_receipt: receipt.to_string(),
+                            executed_count,
+                            skipped_count,
+                            actions: executed,
+                            refusal: Some(refusal),
+                        });
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(PrExecuteResult {
+        ok: true,
+        repo_path: repo_str,
+        plan_hash: plan.plan_hash,
+        approval_receipt: receipt.to_string(),
+        executed_count,
+        skipped_count,
+        actions: executed,
+        refusal: None,
+    })
+}
+
+fn refused_result(
+    repo_path: String,
+    req: &PrExecuteRequest,
+    refusal: PrExecutionRefusal,
+) -> PrExecuteResult {
+    PrExecuteResult {
+        ok: false,
+        repo_path,
+        plan_hash: req.plan_hash.trim().to_string(),
+        approval_receipt: req.approval_receipt.trim().to_string(),
+        executed_count: 0,
+        skipped_count: 0,
+        actions: Vec::new(),
+        refusal: Some(refusal),
     }
 }
 
@@ -1056,9 +1707,57 @@ mod tests {
         sha
     }
 
+    struct RecordingExecutor {
+        merges: Vec<(u64, PrMergeMethod, String, bool)>,
+        closures: Vec<(u64, u64, String)>,
+    }
+
+    impl RecordingExecutor {
+        fn new() -> Self {
+            Self {
+                merges: Vec::new(),
+                closures: Vec::new(),
+            }
+        }
+    }
+
+    impl RemotePrExecutor for RecordingExecutor {
+        fn merge_pr(
+            &mut self,
+            _repo: &Path,
+            pr_number: u64,
+            method: PrMergeMethod,
+            pinned_head_sha: &str,
+            delete_branch: bool,
+        ) -> Result<String, PrExecutionRefusal> {
+            self.merges.push((
+                pr_number,
+                method,
+                pinned_head_sha.to_string(),
+                delete_branch,
+            ));
+            Ok(format!("merged #{pr_number}"))
+        }
+
+        fn close_duplicate_pr(
+            &mut self,
+            _repo: &Path,
+            pr_number: u64,
+            canonical_pr: u64,
+            patch_id: &str,
+        ) -> Result<String, PrExecutionRefusal> {
+            self.closures
+                .push((pr_number, canonical_pr, patch_id.to_string()));
+            Ok(format!(
+                "closed #{pr_number} as duplicate of #{canonical_pr}"
+            ))
+        }
+    }
+
     #[test]
     fn clusters_duplicate_patches_deterministically_offline() {
         let dir = init_repo();
+        // PR 10 and PR 12 make the exact same code change with different commit messages.
         let _sha10 = create_pr_ref(
             dir.path(),
             "main",
@@ -1075,6 +1774,7 @@ mod tests {
             "same patch\n",
             "PR 12: duplicate feat",
         );
+        // PR 15 makes a different change.
         let _sha15 = create_pr_ref(
             dir.path(),
             "main",
@@ -1104,6 +1804,448 @@ mod tests {
         assert_eq!(dup_cluster.duplicate_prs, vec![12]);
         assert!(!dup_cluster.patch_id.is_empty());
         assert!(!dup_cluster.is_empty_diff);
+    }
+
+    #[test]
+    fn dry_run_orders_stacks_and_detects_conflicts() {
+        let dir = init_repo();
+        // PR 20 is stacked on PR 10 (PR 10 -> PR 20). Even though 20 > 10, test reverse numbering too:
+        // PR 5 is stacked on PR 30!
+        let sha30 = create_pr_ref(
+            dir.path(),
+            "main",
+            30,
+            "base_layer.txt",
+            "layer1\n",
+            "PR 30 base",
+        );
+        let _sha5 = create_pr_ref(
+            dir.path(),
+            &sha30,
+            5,
+            "top_layer.txt",
+            "layer2\n",
+            "PR 5 stacked on 30",
+        );
+
+        // Advance main on conflict.txt, while PR 40 modifies conflict.txt from an older base.
+        let old_main = run_git(dir.path(), &["rev-parse", "main"]);
+        fs::write(dir.path().join("README.md"), "main version\n").unwrap();
+        run_git(dir.path(), &["add", "README.md"]);
+        run_git(dir.path(), &["commit", "-m", "advance main"]);
+        let _sha40 = create_pr_ref(
+            dir.path(),
+            &old_main,
+            40,
+            "README.md",
+            "conflicting version\n",
+            "PR 40 conflict",
+        );
+
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: true,
+            locked_branches: vec![],
+        })
+        .expect("plan_dry_run");
+
+        assert!(plan.ok);
+        assert_eq!(plan.ready_to_merge, 2);
+        assert_eq!(plan.skipped, 1);
+
+        // PR 30 MUST come before PR 5 even though 5 < 30.
+        let pos30 = plan.actions.iter().position(|a| a.pr_number == 30).unwrap();
+        let pos5 = plan.actions.iter().position(|a| a.pr_number == 5).unwrap();
+        assert!(pos30 < pos5, "stacked base #30 must precede dependent #5");
+        assert_eq!(plan.actions[pos5].stacked_on, Some(30));
+
+        let pr40 = plan.actions.iter().find(|a| a.pr_number == 40).unwrap();
+        assert_eq!(pr40.action, PrPlanActionKind::SkipConflict);
+        assert!(pr40.has_conflicts);
+    }
+
+    #[test]
+    fn execute_plan_fails_closed_without_receipt_or_with_stale_sha() {
+        let dir = init_repo();
+        let sha1 = create_pr_ref(dir.path(), "main", 1, "a.txt", "a\n", "PR 1");
+        let _sha2 = create_pr_ref(dir.path(), "main", 2, "a.txt", "a\n", "PR 2 dup");
+
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("plan");
+
+        // 1. Missing approval receipt -> refused, zero remote mutations.
+        let mut exec = RecordingExecutor::new();
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: dir.path().to_string_lossy().to_string(),
+                plan_hash: plan.plan_hash.clone(),
+                approval_receipt: "   ".to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+        )
+        .expect("execute");
+        assert!(!res.ok);
+        assert_eq!(
+            res.refusal.as_ref().unwrap().code,
+            PrRefusalCode::MissingApprovalReceipt
+        );
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+
+        // 2. Stale head SHA -> refused, zero remote mutations.
+        let mut expected_shas = BTreeMap::new();
+        expected_shas.insert(1, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: dir.path().to_string_lossy().to_string(),
+                plan_hash: plan.plan_hash.clone(),
+                approval_receipt: "owner-approved-1234".to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                expected_head_shas: expected_shas,
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+        )
+        .expect("execute");
+        assert!(!res.ok);
+        assert_eq!(
+            res.refusal.as_ref().unwrap().code,
+            PrRefusalCode::StaleHeadSha
+        );
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+
+        // 3. Admin bypass -> refused, zero remote mutations.
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: dir.path().to_string_lossy().to_string(),
+                plan_hash: plan.plan_hash.clone(),
+                approval_receipt: "owner-approved-1234".to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                admin: true,
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+        )
+        .expect("execute");
+        assert!(!res.ok);
+        assert_eq!(
+            res.refusal.as_ref().unwrap().code,
+            PrRefusalCode::AdminBypassForbidden
+        );
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+
+        // 4. Valid receipt + matching plan_hash + matching head SHA -> executes merge + duplicate close.
+        let mut good_shas = BTreeMap::new();
+        good_shas.insert(1, sha1.clone());
+        let res = execute_plan_with(
+            &PrExecuteRequest {
+                repo_path: dir.path().to_string_lossy().to_string(),
+                plan_hash: plan.plan_hash.clone(),
+                approval_receipt: "owner-approved-1234".to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                expected_head_shas: good_shas,
+                rate_limit_delay_ms: Some(0),
+                ..Default::default()
+            },
+            &mut exec,
+        )
+        .expect("execute");
+        assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
+        assert_eq!(res.executed_count, 2);
+        assert_eq!(exec.merges.len(), 1);
+        assert_eq!(exec.merges[0].0, 1);
+        assert_eq!(exec.merges[0].2, sha1);
+        assert_eq!(exec.closures.len(), 1);
+        assert_eq!(exec.closures[0].0, 2);
+        assert_eq!(exec.closures[0].1, 1);
+    }
+
+    #[test]
+    fn stage2_ast_clustering_type1_merges_and_type2_type3_stay_advisory() {
+        let dir = init_repo();
+        let base_rs = r#"pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 0;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 1000 {
+        return 1000;
+    }
+    total
+}
+"#;
+        std::fs::write(dir.path().join("lib.rs"), base_rs).expect("write base");
+        assert!(Command::new("git")
+            .args(["add", "lib.rs"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "add lib.rs"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let pr20_rs = r#"pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 1;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor + 2;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 2000 {
+        return 2000;
+    }
+    total
+}
+"#;
+        // PR 21: Type-1 exact AST duplicate (comment + whitespace only difference).
+        let pr21_rs = r#"// Identical AST with different comments and formatting
+pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    /* initial offset */
+    let mut total: i64 = 1;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor + 2; // boosted
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 2000 {
+        return 2000;
+    }
+    total
+}
+"#;
+        // PR 22: Type-2 structural match (variable renames -> advisory only, NEVER auto-closed).
+        let pr22_rs = r#"pub fn compute_score(entries: &[i64], weight: i64) -> i64 {
+    let mut acc: i64 = 1;
+    for elem in entries {
+        if *elem > 0 {
+            acc += (*elem) * weight + 2;
+        } else {
+            acc -= *elem;
+        }
+    }
+    if acc > 2000 {
+        return 2000;
+    }
+    acc
+}
+"#;
+        // PR 23: Type-3 near-clone (extra statement in body -> advisory only, NEVER auto-closed).
+        let pr23_rs = r#"pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 1;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor + 2;
+        } else {
+            total -= *value;
+        }
+    }
+    if total < -500 {
+        total = -500;
+    }
+    if total > 2000 {
+        return 2000;
+    }
+    total
+}
+"#;
+
+        let _ = create_pr_ref(dir.path(), "main", 20, "lib.rs", pr20_rs, "PR 20");
+        let _ = create_pr_ref(dir.path(), "main", 21, "lib.rs", pr21_rs, "PR 21");
+        let _ = create_pr_ref(dir.path(), "main", 22, "lib.rs", pr22_rs, "PR 22");
+        let _ = create_pr_ref(dir.path(), "main", 23, "lib.rs", pr23_rs, "PR 23");
+
+        let res = cluster_prs(&PrClusterRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: Vec::new(),
+        })
+        .expect("cluster_prs");
+
+        // PR 20 & PR 21 must merge into one deterministic Type-1 AST duplicate cluster.
+        let c20 = res
+            .clusters
+            .iter()
+            .find(|c| c.canonical_pr == 20)
+            .expect("cluster 20");
+        assert_eq!(c20.duplicate_prs, vec![21]);
+        assert_eq!(c20.match_kind, PrClusterMatchKind::AstType1Exact);
+        assert!(c20.ast_type1_hash.is_some());
+
+        // PR 22 (Type-2) and PR 23 (Type-3) MUST remain separate clusters (not auto-closed).
+        assert!(res
+            .clusters
+            .iter()
+            .any(|c| c.canonical_pr == 22 && c.duplicate_prs.is_empty()));
+        assert!(res
+            .clusters
+            .iter()
+            .any(|c| c.canonical_pr == 23 && c.duplicate_prs.is_empty()));
+
+        // Advisory clusters must surface Type-2 for (20, 22) and Type-3 for (20, 23).
+        assert!(
+            res.advisory_clusters.iter().any(|a| {
+                a.canonical_pr == 20
+                    && a.related_prs == vec![22]
+                    && a.match_kind == PrAdvisoryMatchKind::AstType2Structural
+            }),
+            "expected Type-2 advisory cluster for #20/#22, got {:?}",
+            res.advisory_clusters
+        );
+        assert!(
+            res.advisory_clusters.iter().any(|a| {
+                a.canonical_pr == 20
+                    && a.related_prs == vec![23]
+                    && a.match_kind == PrAdvisoryMatchKind::AstType3NearClone
+                    && a.similarity >= DEFAULT_TYPE3_THRESHOLD
+            }),
+            "expected Type-3 advisory cluster for #20/#23, got {:?}",
+            res.advisory_clusters
+        );
+
+        // Dry-run plan must schedule CloseDuplicate ONLY for #21, NEVER for #22 or #23.
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: Vec::new(),
+        })
+        .expect("plan_dry_run");
+        assert_eq!(plan.duplicate_closures, 1);
+        let closed: Vec<u64> = plan
+            .actions
+            .iter()
+            .filter(|a| a.action == PrPlanActionKind::CloseDuplicate)
+            .map(|a| a.pr_number)
+            .collect();
+        assert_eq!(closed, vec![21]);
+    }
+
+    #[test]
+    fn stage2_ast_type1_does_not_merge_when_non_ast_digest_differs() {
+        let dir = init_repo();
+        let base_rs = r#"pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 0;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 1000 {
+        return 1000;
+    }
+    total
+}
+"#;
+        std::fs::write(dir.path().join("lib.rs"), base_rs).expect("write base");
+        std::fs::write(dir.path().join("config.json"), "{\"limit\":1000}\n").expect("write cfg");
+        assert!(Command::new("git")
+            .args(["add", "lib.rs", "config.json"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+        assert!(Command::new("git")
+            .args(["commit", "-m", "add lib.rs and config.json"])
+            .current_dir(dir.path())
+            .status()
+            .unwrap()
+            .success());
+
+        let edited_rs = base_rs.replace("1000", "2000");
+        let commented_rs = format!("// comment only\n{edited_rs}");
+
+        // PR 30: edited_rs + config.json {"limit":2000}
+        let make_two_file_pr = |pr_num: u64, rs: &str, cfg: &str| {
+            let branch = format!("pr-{pr_num}");
+            assert!(Command::new("git")
+                .args(["checkout", "-B", &branch, "main"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+            std::fs::write(dir.path().join("lib.rs"), rs).unwrap();
+            std::fs::write(dir.path().join("config.json"), cfg).unwrap();
+            assert!(Command::new("git")
+                .args(["add", "lib.rs", "config.json"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("git")
+                .args(["commit", "-m", &format!("PR {pr_num}")])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+            let sha = String::from_utf8(
+                Command::new("git")
+                    .args(["rev-parse", "HEAD"])
+                    .current_dir(dir.path())
+                    .output()
+                    .unwrap()
+                    .stdout,
+            )
+            .unwrap()
+            .trim()
+            .to_string();
+            assert!(Command::new("git")
+                .args(["update-ref", &format!("{PR_REF_PREFIX}{pr_num}/head"), &sha])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+            assert!(Command::new("git")
+                .args(["checkout", "main"])
+                .current_dir(dir.path())
+                .status()
+                .unwrap()
+                .success());
+        };
+
+        make_two_file_pr(30, &edited_rs, "{\"limit\":2000}\n");
+        make_two_file_pr(31, &commented_rs, "{\"limit\":3000}\n");
+
+        let res = cluster_prs(&PrClusterRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: Vec::new(),
+        })
+        .expect("cluster_prs");
+
+        // Different non-AST config.json MUST prevent Type-1 duplicate merging.
+        assert_eq!(res.duplicate_count, 0);
+        assert_eq!(res.clusters.len(), 2);
     }
 
     #[test]

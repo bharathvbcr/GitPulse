@@ -1,5 +1,7 @@
-# Publishes the updater's channel manifests (stable.json, beta.json,
-# nightly.json) of a published release to the rolling update-channels release.
+# Publishes the updater's signed 4-channel manifests (oss-stable.json,
+# oss-beta.json, labs-stable.json, labs-beta.json, plus legacy aliases
+# stable.json, beta.json, labs.json, nightly.json) of a published release to
+# the rolling update-channels release.
 # See scripts/publish-channel-manifests.mjs for what is written and when.
 #
 # Three ways in, one job:
@@ -53,7 +55,7 @@ on:
         required: false
         type: string
       channel:
-        description: 'halt / resume / set-rollout: stable, labs, beta or nightly (the script rejects anything else)'
+        description: 'halt / resume / set-rollout: oss-stable, oss-beta, labs-stable, labs-beta (legacy stable, labs, beta, nightly also accepted)'
         required: false
         type: string
       reason:
