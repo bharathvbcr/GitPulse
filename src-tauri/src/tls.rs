@@ -29,6 +29,13 @@ pub(crate) fn relay_tls_client_config() -> Result<Arc<rustls::ClientConfig>, Str
     relay_tls_config_from_roots(loaded.certs, &format!("{:?}", loaded.errors))
 }
 
+/// Builds a `reqwest::ClientBuilder` backed by the shared rustls (`ring` + OS roots)
+/// TLS configuration. Required because `reqwest` is compiled with `rustls-no-provider`.
+pub(crate) fn rustls_http_client_builder() -> Result<reqwest::ClientBuilder, String> {
+    let tls = relay_tls_client_config()?;
+    Ok(reqwest::Client::builder().use_preconfigured_tls(rustls::ClientConfig::clone(&tls)))
+}
+
 /// The config for a given root set, split from the OS lookup so the fail-closed refusal is
 /// testable on every host. `load_errors` is only text for the refusal.
 pub(crate) fn relay_tls_config_from_roots(

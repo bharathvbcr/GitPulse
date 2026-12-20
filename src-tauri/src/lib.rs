@@ -22,10 +22,13 @@ pub mod analyzer;
 pub mod browser;
 pub mod campaigns;
 pub mod ci_local;
+pub mod cli;
 pub mod codeintel;
 pub mod codex_app_server;
 #[cfg(feature = "gui")]
 pub mod commands;
+pub mod core_extension;
+pub use waylode_core_lib;
 pub(crate) mod coverage_toolchain;
 pub mod cred_broker;
 pub mod daemon;
@@ -40,6 +43,7 @@ pub mod devmap;
 pub mod diff;
 pub mod docs;
 pub mod engine;
+pub mod enterprise_policy;
 pub mod env_compat;
 pub mod firebase;
 mod fs_entry;
@@ -47,10 +51,12 @@ pub mod github;
 pub mod grants;
 pub mod graph;
 pub mod harness;
+pub mod headless_credentials;
 pub mod hooks;
 #[cfg(feature = "gui")]
 pub mod host_platform;
 pub mod path_layout;
+pub mod plugin_bundle;
 // Both builds: `ledger::transcript_fts` checkpoints its WAL through
 // `trim_sqlite_connection`. The hibernate pass itself is `gui`-only.
 pub mod idle_trim;
@@ -58,6 +64,7 @@ pub mod ingest;
 pub mod insights;
 pub mod ipc_error;
 pub mod isolation;
+pub mod keybindings;
 pub mod lappi;
 pub mod leak_scan;
 pub mod ledger;
@@ -258,6 +265,11 @@ fn prompt_blocked_profile_migration(reason: &str) -> bool {
 #[cfg(feature = "gui")]
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    run_with_extension(&core_extension::PrimaryEditionExtension);
+}
+
+#[cfg(feature = "gui")]
+pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E) {
     // First: tauri builds its default async runtime on the first use of any
     // `async_runtime` function, after which this cannot replace it.
     let pool_notes = [pools::install_async_runtime(), pools::install_rayon_pool()];
@@ -332,6 +344,7 @@ pub fn run() {
     // puts in the log whether that can work here.
     procguard::containment().log_setup();
     let builder = tauri::Builder::default();
+    let builder = extension.configure_builder(builder);
     // Registered before every other plugin, as this one requires: it decides
     // whether this process is the app or a message to the app, and nothing
     // should have started initialising by the time it answers that. macOS
@@ -347,7 +360,6 @@ pub fn run() {
     builder
         .plugin(desktop::navigation_guard())
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_autostart::init(
             tauri_plugin_autostart::MacosLauncher::LaunchAgent,
             Some(vec!["--background"]),
@@ -357,6 +369,7 @@ pub fn run() {
         .manage(workbench::WorkbenchState::default())
         .manage(mavi::MaviState::default())
         .manage(mods::ModsState::empty())
+        .manage(keybindings::KeybindingsState::load_default())
         .setup(|app| {
             use tauri::Manager as _;
             // On Windows/Linux, `tauri_plugin_single_instance` establishes
@@ -568,6 +581,13 @@ pub fn run() {
                 log::warn!(target: "leases", "build lease links not installed: could not start: {error}");
             }
             alerts::bridge::apply(tool_config::session_alerts().hook_bridge);
+            {
+                use tauri::Manager as _;
+                let kb_state = app.state::<keybindings::KeybindingsState>();
+                if let Err(error) = kb_state.start_watcher(app.handle().clone()) {
+                    log::warn!(target: "keybindings", "keybindings watcher not started: {error}");
+                }
+            }
             crate::tool_install::set_app_handle(app.handle().clone());
             crate::devmap::set_build_progress_handle(app.handle().clone());
             if let Err(error) = storage::hygiene::global::start_scheduler() {
@@ -859,6 +879,9 @@ pub fn run() {
             cmd_github_open_pr_worktree,
             cmd_github_pr_view,
             cmd_github_pr_diff,
+            cmd_github_pr_check_annotations,
+            cmd_github_pr_preflight,
+            cmd_github_pr_order,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,
@@ -1106,6 +1129,13 @@ pub fn run() {
             cmd_onboarding_clone_source,
             cmd_tool_capability_refresh,
             cmd_check_app_update,
+            cmd_updater_channel_status,
+            cmd_updater_set_channel,
+            cmd_updater_check,
+            cmd_updater_download_and_stage,
+            cmd_updater_readiness,
+            cmd_updater_apply,
+            cmd_updater_rollback,
             cmd_mods_list,
             cmd_mods_install,
             cmd_mods_set_enabled,
@@ -1114,6 +1144,9 @@ pub fn run() {
             cmd_mods_safe_mode,
             cmd_config_export,
             cmd_config_import,
+            cmd_keybindings_read,
+            cmd_keybindings_write,
+            cmd_keybindings_validate,
             supervisor::cmd_degraded_subsystems,
             daemon_lock::cmd_daemon_status,
             // Wave-2 Primary endpoints activated in Wave-3 (22)
@@ -1151,6 +1184,8 @@ pub fn run() {
             engine::best_of_n::cmd_best_of_n_list,
             engine::best_of_n::cmd_best_of_n_start,
             engine::best_of_n::cmd_best_of_n_promote,
+            engine::best_of_n::cmd_best_of_n_verify,
+            engine::best_of_n::cmd_best_of_n_compare,
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
@@ -1165,6 +1200,7 @@ pub fn run() {
             cmd_isolation_enforce_floor,
             cmd_isolation_reconcile_lanes,
             cmd_isolation_egress_log,
+            cmd_isolation_resign_and_push_lane,
             desktop::awake::commands::cmd_awake_status,
             desktop::awake::commands::cmd_awake_start,
             desktop::awake::commands::cmd_awake_extend,

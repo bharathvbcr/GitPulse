@@ -700,6 +700,9 @@ tool_args! {
     struct ChangeContextArgs {
         repo_path: String = repo_spec(),
         worktree_path: Option<String> = path_spec("Worktree to describe; defaults to repo_path"),
+        include_blast: Option<bool> = Spec::flag(
+            "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        ),
     }
 }
 
@@ -2272,7 +2275,7 @@ tool_args! {
             512,
         ),
         verify_in_scratch: Option<bool> = Spec::flag(
-            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+            "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default true)",
         ),
     }
 }
@@ -2594,6 +2597,111 @@ tool_args! {
     }
 }
 
+tool_args! {
+    struct PrListArgs {
+        repo_path: String = repo_spec(),
+        state: Option<String> = Spec::one_of(
+            "Pull request state filter (default 'open')",
+            &["open", "closed", "merged", "all"],
+        ),
+        limit: Option<u64> = Spec::int(
+            "Maximum number of pull requests to return (1..=50, default 30)",
+            1,
+            50,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrViewArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, u32::MAX as u64),
+    }
+}
+
+tool_args! {
+    struct PrChecksArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, u32::MAX as u64),
+        include_annotations: Option<bool> = Spec::flag(
+            "Fetch Check Run annotations via gh api for failing checks (default false)",
+        ),
+    }
+}
+
+tool_args! {
+    struct PrPreflightArgs {
+        repo_path: String = repo_spec(),
+        number: Option<u64> = Spec::int(
+            "Optional open pull request number; omit to preflight the current local branch before creating a PR",
+            1,
+            u32::MAX as u64,
+        ),
+        base_ref: Option<String> = path_spec(
+            "Optional target base branch override (defaults to the PR base branch or repository default branch)",
+        ),
+    }
+}
+
+tool_args! {
+    struct PrOrderArgs {
+        repo_path: String = repo_spec(),
+        pr_numbers: Option<Vec<String>> = Spec::bytes_array(
+            "Optional subset of open pull request numbers as decimal strings to analyze",
+            crate::github::pr_order::MAX_ORDER_PRS,
+            32,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrCreateArgs {
+        repo_path: String = repo_spec(),
+        title: String = Spec::chars("Pull request title", 1, 256),
+        body: Option<String> = Spec::chars("Pull request description body", 0, 65536),
+        base: String = path_spec("Target base branch on GitHub"),
+        draft: Option<bool> = Spec::flag("Create as a draft pull request (default false)"),
+    }
+}
+
+tool_args! {
+    struct PrReviewArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, u32::MAX as u64),
+        verdict: String = Spec::one_of(
+            "Review verdict: 'approve', 'request_changes', or 'comment'",
+            &["approve", "request_changes", "comment"],
+        ),
+        body: Option<String> = Spec::chars(
+            "Review comment body (required for 'comment' and 'request_changes')",
+            0,
+            65536,
+        ),
+    }
+}
+
+tool_args! {
+    struct PrMergeArgs {
+        repo_path: String = repo_spec(),
+        number: u64 = Spec::int("Pull request number", 1, u32::MAX as u64),
+        method: Option<String> = Spec::one_of(
+            "Merge strategy: 'squash' (default), 'merge', or 'rebase'",
+            &["squash", "merge", "rebase"],
+        ),
+        delete_branch: Option<bool> = Spec::flag(
+            "Delete the head branch after merging (default false)",
+        ),
+        head_oid: String = Spec::bytes(
+            "Full 40- or 64-character hex head commit SHA to pin via --match-head-commit",
+            40,
+            64,
+        ),
+        override_preflight: Option<bool> = Spec::flag(
+            "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
+        ),
+    }
+}
+
 fn awake_sudoers_output_schema() -> Value {
     let mut props = serde_json::Map::new();
     for (k, v) in [
@@ -2894,6 +3002,61 @@ fn ok_error_output(extra: Value, required: &[&str]) -> Value {
     json!({ "type": "object", "properties": properties, "required": names })
 }
 
+/// Opt-in bounded DevMap blast summary returned inside `waylode_change_context`
+/// when `include_blast: true`.
+fn change_context_blast_output() -> Value {
+    let freshness = json!({
+        "type": "object",
+        "properties": {
+            "available": { "type": "boolean" },
+            "is_fresh": { "type": ["boolean", "null"] },
+            "source_freshness": { "type": ["boolean", "null"] },
+            "analyzer_freshness": { "type": ["boolean", "null"] },
+            "pending_count": { "type": ["integer", "null"] },
+            "generation_id": { "type": ["integer", "null"] },
+            "freshness_reason": { "type": "string" },
+            "reason": { "type": "string" }
+        },
+        "required": [
+            "available",
+            "is_fresh",
+            "source_freshness",
+            "analyzer_freshness",
+            "pending_count",
+            "generation_id"
+        ]
+    });
+    json!({
+        "type": "object",
+        "description": "Opt-in bounded DevMap blast summary (`complete`, `unattributed`, impacted symbols, affected tests, and index `freshness`). Present only when `include_blast: true` and the store is available.",
+        "properties": {
+            "change": { "type": "string" },
+            "complete": { "type": "boolean" },
+            "truncated": { "type": "boolean" },
+            "seeds_count": { "type": "integer", "minimum": 0 },
+            "impacted_count": { "type": "integer", "minimum": 0 },
+            "unattributed_count": { "type": "integer", "minimum": 0 },
+            "impacted": { "type": "array" },
+            "unattributed": { "type": "array" },
+            "affected_tests": { "type": "array" },
+            "walk_incomplete": { "type": "string" },
+            "freshness": freshness
+        },
+        "required": [
+            "change",
+            "complete",
+            "truncated",
+            "seeds_count",
+            "impacted_count",
+            "unattributed_count",
+            "impacted",
+            "unattributed",
+            "affected_tests",
+            "freshness"
+        ]
+    })
+}
+
 /// The collision facet ([`insights::CollisionRisk`]): the answer of
 /// `waylode_collision_risk`, and the `collisions` field of
 /// `waylode_change_context`, which carries the whole facet so its rows keep
@@ -3191,7 +3354,7 @@ fn build_tools() -> Vec<Value> {
         tool(
             "waylode_change_context",
             "Change context",
-            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, and collisions that involve it.",
+            "In-flight context for one worktree: branch, dirty files, parked merge/rebase, bound task, collisions that involve it, and an optional bounded DevMap blast summary when `include_blast: true`.",
             ChangeContextArgs::properties(),
             &ChangeContextArgs::required(),
             json!({
@@ -3236,6 +3399,9 @@ fn build_tools() -> Vec<Value> {
                     },
                     "impact_ok": { "type": "boolean" },
                     "impact_error": { "type": "string" },
+                    "blast": change_context_blast_output(),
+                    "blast_ok": { "type": "boolean" },
+                    "blast_error": { "type": "string" },
                     "deferred": deferred_property(),
                     "retry_after_ms": retry_after_property()
                 },
@@ -5311,6 +5477,151 @@ fn build_tools() -> Vec<Value> {
             awake_snapshot_output_schema(),
             false,
         ),
+        tool(
+            "waylode_pr_list",
+            "List GitHub pull requests",
+            "List GitHub pull requests for a repository with aggregate CI status, review decision, and draft/fork metadata via `gh pr list`. Read-only; degrades explicitly when `gh` or a GitHub remote is unavailable.",
+            PrListArgs::properties(),
+            &PrListArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "pull_requests": { "type": "array", "items": { "type": "object" } },
+                    "truncated": { "type": "boolean" }
+                },
+                "required": ["pull_requests", "truncated"]
+            }),
+        ),
+        tool(
+            "waylode_pr_view",
+            "View GitHub pull request details",
+            "Fetch full metadata, mergeability, head commit OID, aggregate CI status, and structured individual Check Runs for a single pull request via `gh pr view`. Read-only.",
+            PrViewArgs::properties(),
+            &PrViewArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "number": { "type": "integer" },
+                    "title": { "type": "string" },
+                    "state": { "type": "string" },
+                    "head_oid": { "type": "string" },
+                    "ci_status": { "type": "string" },
+                    "checks": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["number", "title", "state", "head_oid", "ci_status", "checks"]
+            }),
+        ),
+        tool(
+            "waylode_pr_checks",
+            "Inspect pull request Check Runs and annotations",
+            "Return every structured Check Run and Status Context from a pull request's `statusCheckRollup`, optionally fetching on-demand failure annotations via `gh api` when `include_annotations` is true. Read-only.",
+            PrChecksArgs::properties(),
+            &PrChecksArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "number": { "type": "integer" },
+                    "head_oid": { "type": "string" },
+                    "ci_status": { "type": "string" },
+                    "checks": { "type": "array", "items": { "type": "object" } },
+                    "annotations": { "type": "array", "items": { "type": "object" } }
+                },
+                "required": ["number", "head_oid", "ci_status", "checks", "annotations"]
+            }),
+        ),
+        tool(
+            "waylode_pr_preflight",
+            "Run local-first PR preflight checks",
+            "Validate working-tree cleanliness, check git-native `ci_local` verification notes on `head_oid`, run a quarantined `git merge-tree` dry run against the base branch via ObjectQuarantine, and report failing checks without mutating any local branch, working tree, or object database.",
+            PrPreflightArgs::properties(),
+            &PrPreflightArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "verdict": { "type": "string" },
+                    "head_oid": { "type": "string" },
+                    "base_ref": { "type": "string" },
+                    "working_tree_clean": { "type": "boolean" },
+                    "ci_note": { "type": "object" },
+                    "mergeability": { "type": "object" },
+                    "blockers": { "type": "array", "items": { "type": "string" } },
+                    "warnings": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["verdict", "head_oid", "base_ref", "working_tree_clean", "ci_note", "mergeability", "blockers", "warnings"]
+            }),
+        ),
+        tool(
+            "waylode_pr_order",
+            "Compute cross-PR conflicts and DevMap merge order",
+            "Fetch open pull request heads via per-call `refs/pull/N/head` staging refs (always cleaned up on drop), run bounded pairwise quarantined `git merge-tree` conflict checks, overlay DevMap dependency edges, and return a deterministic topological merge sequence with cycle and truncation warnings.",
+            PrOrderArgs::properties(),
+            &PrOrderArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "available": { "type": "boolean" },
+                    "truncated": { "type": "boolean" },
+                    "devmap_available": { "type": "boolean" },
+                    "order": { "type": "array", "items": { "type": "object" } },
+                    "conflicts": { "type": "array", "items": { "type": "object" } },
+                    "dependencies": { "type": "array", "items": { "type": "object" } },
+                    "cycles": { "type": "array", "items": { "type": "array", "items": { "type": "integer" } } },
+                    "warnings": { "type": "array", "items": { "type": "string" } }
+                },
+                "required": ["ok", "available", "truncated", "devmap_available", "order", "conflicts", "dependencies", "cycles", "warnings"]
+            }),
+        ),
+        mutating_tool(
+            "waylode_pr_create",
+            "Create GitHub pull request",
+            "Open a pull request from the current branch into `base` via `gh pr create` under repository trust and `harness::guard_command`. Never pushes implicitly.",
+            PrCreateArgs::properties(),
+            &PrCreateArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "output": { "type": "string" },
+                    "policy": { "type": "object" }
+                },
+                "required": ["ok", "output", "policy"]
+            }),
+            false,
+        ),
+        mutating_tool(
+            "waylode_pr_review",
+            "Submit GitHub pull request review",
+            "Submit an approve, comment, or request_changes review on a pull request via `gh pr review` under repository trust and `harness::guard_command`.",
+            PrReviewArgs::properties(),
+            &PrReviewArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "output": { "type": "string" },
+                    "policy": { "type": "object" }
+                },
+                "required": ["ok", "output", "policy"]
+            }),
+            false,
+        ),
+        destructive_tool(
+            "waylode_pr_merge",
+            "Merge GitHub pull request",
+            "Merge a pull request via `gh pr merge` pinned to `head_oid` (`--match-head-commit`) under repository trust and `harness::guard_command`. Fails closed when local preflight detects a conflict or stale head unless `override_preflight` is explicitly true.",
+            PrMergeArgs::properties(),
+            &PrMergeArgs::required(),
+            json!({
+                "type": "object",
+                "properties": {
+                    "ok": { "type": "boolean" },
+                    "output": { "type": "string" },
+                    "policy": { "type": "object" }
+                },
+                "required": ["ok", "output", "policy"]
+            }),
+        ),
     ];
     tools.extend(devmap_parity::tool_definitions());
     tools
@@ -5335,7 +5646,7 @@ fn discover_result(modern: bool) -> Value {
             json!({
                 "supportedVersions": [PROTOCOL_VERSION],
                 "capabilities": capabilities(),
-                "instructions": "Waylode control plane (88 canonical tools by default: 75 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, and waylode_stack_restack; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
+                "instructions": "Waylode control plane (96 canonical tools by default: 83 waylode_* + 13 devmap_*; set WAYLODE_MCP_NO_DEVMAP=1 when standalone `devmap mcp` is loaded). Read tools (readOnlyHint: true) never mutate git or task state: waylode_insights, waylode_sessions, waylode_status, waylode_active_changes, waylode_collision_risk, waylode_merge_conflicts, waylode_merge_queue_plan, waylode_change_context, waylode_ledger_events, waylode_turn_checkpoints, waylode_task_view, waylode_list_tasks, waylode_get_task, waylode_terminal_list, waylode_terminal_wait, waylode_terminal_read, waylode_worktree_inbox, waylode_inbox_read, waylode_agent_peers, waylode_agent_peek, waylode_agent_status, waylode_worktree_radar, waylode_campaign_audit, waylode_host_load, waylode_awake_status, waylode_stack_info, waylode_codeintel_*, waylode_provenance, waylode_landed, waylode_pr_list, waylode_pr_view, waylode_pr_checks, waylode_pr_preflight, waylode_pr_order, and devmap_*. Writes are policy-gated (repository trust + harness::guard_command) across: task board (waylode_add_task, waylode_import_tasks, waylode_complete_task, waylode_delete_task, waylode_merge_tasks), worktrees & landing/stacks/checkpoints (waylode_worktree_create, waylode_worktree_switch, waylode_worktree_isolate, waylode_worktree_prune, waylode_worktree_merge, waylode_worktree_merge_batch, waylode_worktree_commit, waylode_worktree_claim, waylode_worktree_release, waylode_worktree_send_message, waylode_worktree_overlay_sync, waylode_land_proposals, waylode_stack_restack, waylode_checkpoint_restore), pull requests (waylode_pr_create, waylode_pr_review, waylode_pr_merge), inbox/A2A/handoffs/claims/kickoff (waylode_inbox_post, waylode_inbox_withdraw, waylode_inbox_answer, waylode_kickoff_agent, waylode_agent_register, waylode_agent_deregister, waylode_agent_send, waylode_agent_inbox, waylode_agent_wait, waylode_agent_handoff, waylode_agent_result, waylode_claim_transfer), and desktop terminal/browser/teardown (waylode_browser_open, waylode_terminal_spawn, waylode_terminal_exec, waylode_terminal_open_file, waylode_terminal_send, waylode_terminal_close, waylode_session_teardown). Host Keep Awake on macOS (waylode_awake_session) is a host-wide write with no repository-trust gate: it reaches only the running app's own session over its mailbox, and it is refused until the person turns on the awake tool family (\"mcp\": {\"awake\": true} in tools.json), which starts off. Start with waylode_insights and waylode_host_load before fanning out parallel lanes; use waylode_change_context, waylode_collision_risk, waylode_merge_queue_plan, waylode_worktree_claim, waylode_worktree_radar, and waylode_agent_* / waylode_claim_transfer for multi-agent coordination; land cleanly with waylode_worktree_commit, waylode_worktree_merge_batch, waylode_land_proposals, waylode_stack_restack, waylode_pr_preflight, waylode_pr_order, and waylode_pr_merge; wrap up with waylode_agent_deregister, waylode_worktree_release, waylode_session_teardown, and waylode_complete_task. Views are also addressable as waylode://<facet>{+repo_path} resources; waylode://server/manifest describes the full catalog. Pass absolute repo_path on every repository-scoped call.",
             }),
         ),
         DISCOVER_TTL_MS,
@@ -5911,12 +6222,14 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_change_context" => {
             let a: ChangeContextArgs = parse(name, arguments)?;
+            let include_blast = a.include_blast.unwrap_or(false);
             Ok(with_production_retry(|retry| {
                 read_insights(
                     || {
-                        json!(insights::change_context(
+                        json!(insights::change_context_with_options(
                             &a.repo_path,
-                            a.worktree_path.as_deref()
+                            a.worktree_path.as_deref(),
+                            include_blast,
                         ))
                     },
                     retry,
@@ -7589,6 +7902,191 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 owner.awake_session(&req, std::time::Duration::from_secs(25))
             }
         }
+        "waylode_pr_list" => {
+            let a: PrListArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let state = a.state.as_deref().unwrap_or("open");
+            let limit = a.limit.unwrap_or(30) as usize;
+            let (pull_requests, truncated) =
+                crate::github::list_pull_requests_for_repo(&a.repo_path, state, limit)
+                    .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "pull_requests": pull_requests,
+                "truncated": truncated
+            }))
+        }
+        "waylode_pr_view" => {
+            let a: PrViewArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let detail = crate::github::view_pull_request(&a.repo_path, a.number)
+                .map_err(CommandError::into_message)?;
+            serde_json::to_value(detail).map_err(|e| format!("Failed to serialize PR detail: {e}"))
+        }
+        "waylode_pr_checks" => {
+            let a: PrChecksArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let detail = crate::github::view_pull_request(&a.repo_path, a.number)
+                .map_err(CommandError::into_message)?;
+            let mut annotations = Vec::new();
+            if a.include_annotations.unwrap_or(false) {
+                for check in detail.checks.iter().filter(|c| c.bucket == "fail").take(10) {
+                    if let Some(check_run_id) = check.check_run_id {
+                        annotations.push(crate::github::fetch_check_run_annotations(
+                            &a.repo_path,
+                            check_run_id,
+                        ));
+                    }
+                }
+            }
+            Ok(json!({
+                "number": detail.number,
+                "head_oid": detail.head_oid,
+                "ci_status": detail.ci_status,
+                "checks": detail.checks,
+                "annotations": annotations
+            }))
+        }
+        "waylode_pr_preflight" => {
+            let a: PrPreflightArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let report = crate::github::pr_preflight::preflight_pull_request(
+                &a.repo_path,
+                a.number,
+                a.base_ref.as_deref(),
+            )
+            .map_err(CommandError::into_message)?;
+            serde_json::to_value(report)
+                .map_err(|e| format!("Failed to serialize PR preflight report: {e}"))
+        }
+        "waylode_pr_order" => {
+            let a: PrOrderArgs = parse(name, arguments)?;
+            crate::engine::validate_repo_git_safe(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let parsed_numbers = if let Some(ref raw) = a.pr_numbers {
+                let mut nums = Vec::with_capacity(raw.len());
+                for item in raw {
+                    let n = item.trim().parse::<u64>().map_err(|_| {
+                        format!("invalid PR number {item:?}: expected a positive integer")
+                    })?;
+                    if n == 0 {
+                        return Err("PR numbers must be >= 1".to_string());
+                    }
+                    nums.push(n);
+                }
+                Some(nums)
+            } else {
+                None
+            };
+            let report = crate::github::pr_order::order_pull_requests(
+                &a.repo_path,
+                parsed_numbers.as_deref(),
+            )
+            .map_err(CommandError::into_message)?;
+            serde_json::to_value(report)
+                .map_err(|e| format!("Failed to serialize PR order report: {e}"))
+        }
+        "waylode_pr_create" => {
+            let a: PrCreateArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let remote = crate::github::discover_github_remote(&a.repo_path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let head = crate::engine::git_reader::GitReader::current_branch(&a.repo_path)
+                .map_err(CommandError::into_message)?;
+            let action = crate::github::PrAction::Create {
+                title: a.title,
+                body: a.body.unwrap_or_default(),
+                base: a.base,
+                draft: a.draft.unwrap_or(false),
+            };
+            let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())
+                .map_err(CommandError::into_message)?;
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "output": output,
+                "policy": policy
+            }))
+        }
+        "waylode_pr_review" => {
+            let a: PrReviewArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let remote = crate::github::discover_github_remote(&a.repo_path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let verdict = match a.verdict.as_str() {
+                "approve" => crate::github::PrReviewVerdict::Approve,
+                "request_changes" => crate::github::PrReviewVerdict::RequestChanges,
+                "comment" => crate::github::PrReviewVerdict::Comment,
+                other => return Err(format!("unsupported review verdict: {other}")),
+            };
+            let action = crate::github::PrAction::Review {
+                number: a.number,
+                verdict,
+                body: a.body.unwrap_or_default(),
+            };
+            let argv = crate::github::pr_action_argv(&remote, &action, None)
+                .map_err(CommandError::into_message)?;
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "output": output,
+                "policy": policy
+            }))
+        }
+        "waylode_pr_merge" => {
+            let a: PrMergeArgs = parse(name, arguments)?;
+            crate::repository_trust::require(std::path::Path::new(&a.repo_path))
+                .map_err(CommandError::into_message)?;
+            let remote = crate::github::discover_github_remote(&a.repo_path)
+                .map_err(CommandError::into_message)?
+                .ok_or_else(|| "No GitHub remote configured".to_string())?;
+            let method = match a.method.as_deref().unwrap_or("squash") {
+                "merge" => crate::github::PrMergeMethod::Merge,
+                "squash" => crate::github::PrMergeMethod::Squash,
+                "rebase" => crate::github::PrMergeMethod::Rebase,
+                other => return Err(format!("unsupported merge method: {other}")),
+            };
+            let override_preflight = a.override_preflight.unwrap_or(false);
+            let action = crate::github::PrAction::Merge {
+                number: a.number,
+                method,
+                delete_branch: a.delete_branch.unwrap_or(false),
+                head_oid: a.head_oid.clone(),
+                override_preflight,
+            };
+            let argv = crate::github::pr_action_argv(&remote, &action, None)
+                .map_err(CommandError::into_message)?;
+            if !override_preflight {
+                crate::github::pr_preflight::verify_merge_preflight(
+                    &a.repo_path,
+                    a.number,
+                    &a.head_oid,
+                )
+                .map_err(CommandError::into_message)?;
+            }
+            let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+            let policy = crate::harness::guard_command(&a.repo_path, &refs)?;
+            let output = crate::github::run_pr_action(&a.repo_path, &argv)
+                .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "output": output,
+                "policy": policy
+            }))
+        }
         _ => Err(format!("Unknown tool: {requested}")),
     }
 }
@@ -8204,7 +8702,7 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
         req.squash = squash;
         req.commit_message = lane.commit_message.clone();
         req.hot_files = lane.hot_files.clone().unwrap_or_default();
-        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(false);
+        req.verify_in_scratch = lane.verify_in_scratch.unwrap_or(true);
         queued_indices.push(idx);
         requests.push(req);
     }
@@ -9996,6 +10494,9 @@ mod tests {
                             | "waylode_agent_wait"
                             | "waylode_claim_transfer"
                             | "waylode_awake_session"
+                            | "waylode_pr_create"
+                            | "waylode_pr_review"
+                            | "waylode_pr_merge"
                     ),
                     "unexpected mutating tool {name}"
                 );
@@ -10014,6 +10515,7 @@ mod tests {
                             | "waylode_worktree_merge_batch"
                             | "waylode_checkpoint_restore"
                             | "waylode_session_teardown"
+                            | "waylode_pr_merge"
                     ),
                     "{name} has the wrong destructiveHint"
                 );
@@ -11952,7 +12454,8 @@ mod tests {
                 "lanes": [{
                     "branch": "feat/schema-batch",
                     "worktree_path": wt_batch_path,
-                    "squash": true
+                    "squash": true,
+                    "verify_in_scratch": false
                 }],
                 "remove_worktrees": true
             }),
@@ -16015,6 +16518,14 @@ mod tests {
             ("waylode_landed", LandedArgs),
             ("waylode_awake_status", AwakeStatusArgs),
             ("waylode_awake_session", AwakeSessionArgs),
+            ("waylode_pr_list", PrListArgs),
+            ("waylode_pr_view", PrViewArgs),
+            ("waylode_pr_checks", PrChecksArgs),
+            ("waylode_pr_preflight", PrPreflightArgs),
+            ("waylode_pr_order", PrOrderArgs),
+            ("waylode_pr_create", PrCreateArgs),
+            ("waylode_pr_review", PrReviewArgs),
+            ("waylode_pr_merge", PrMergeArgs),
             ("devmap_status", RepoArgs),
             ("devmap_search", dm::SearchArgs),
             ("devmap_dependencies", dm::DependenciesArgs),
@@ -16171,6 +16682,14 @@ mod tests {
                 ("waylode_landed", LandedArgs),
                 ("waylode_awake_status", AwakeStatusArgs),
                 ("waylode_awake_session", AwakeSessionArgs),
+                ("waylode_pr_list", PrListArgs),
+                ("waylode_pr_view", PrViewArgs),
+                ("waylode_pr_checks", PrChecksArgs),
+                ("waylode_pr_preflight", PrPreflightArgs),
+                ("waylode_pr_order", PrOrderArgs),
+                ("waylode_pr_create", PrCreateArgs),
+                ("waylode_pr_review", PrReviewArgs),
+                ("waylode_pr_merge", PrMergeArgs),
                 ("devmap_status", RepoArgs),
                 ("devmap_search", dm::SearchArgs),
                 ("devmap_dependencies", dm::DependenciesArgs),
@@ -18738,6 +19257,112 @@ mod deferral_retry_tests {
         )
         .expect("decide held");
         assert_eq!(held["decision"]["allowed"], false, "{held}");
+    }
+
+    #[test]
+    fn waylode_change_context_respects_include_blast_flag() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().to_str().unwrap();
+        crate::test_support::git_in(dir.path(), &["init", "-q", "-b", "main"]);
+        crate::test_support::trust_repo(dir.path());
+
+        let default_res = handle_tool_call("waylode_change_context", &json!({ "repo_path": root }))
+            .expect("default change_context");
+        assert!(default_res.get("blast").is_none(), "{default_res}");
+        assert!(default_res.get("blast_ok").is_none(), "{default_res}");
+        assert!(default_res.get("blast_error").is_none(), "{default_res}");
+
+        let explicit_false = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": false }),
+        )
+        .expect("explicit false change_context");
+        assert!(explicit_false.get("blast").is_none(), "{explicit_false}");
+        assert!(explicit_false.get("blast_ok").is_none(), "{explicit_false}");
+
+        let with_blast = handle_tool_call(
+            "waylode_change_context",
+            &json!({ "repo_path": root, "include_blast": true }),
+        )
+        .expect("include_blast true change_context");
+        assert_eq!(with_blast["blast_ok"], json!(false), "{with_blast}");
+        assert!(
+            with_blast["blast_error"]
+                .as_str()
+                .is_some_and(|e| !e.is_empty()),
+            "{with_blast}"
+        );
+        assert!(with_blast.get("blast").is_none(), "{with_blast}");
+    }
+
+    #[test]
+    fn mcp_worktree_merge_batch_defaults_verify_in_scratch_true_and_honors_false_opt_out() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(
+            repo,
+            &["checkout", "-q", "-b", "lane/mcp-verify", &base_oid],
+        );
+        std::fs::write(repo.join("mcp.txt"), "mcp\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "mcp.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "mcp feat"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+        let repo_path = repo.to_string_lossy().to_string();
+
+        // Omitting verify_in_scratch must default to true and fail closed without CI manifests.
+        let default_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                }],
+            }),
+        )
+        .expect("mcp merge batch returns per-lane outcome");
+        assert_eq!(
+            default_res["outcomes"][0]["status"], "failed",
+            "default verify_in_scratch=true must fail closed without CI manifests: {default_res}"
+        );
+        assert_eq!(
+            crate::engine::git_cli::git_text(repo, &["rev-parse", "refs/heads/main"])
+                .unwrap()
+                .trim(),
+            base_oid
+        );
+
+        // Explicit verify_in_scratch: false must opt out and land cleanly.
+        let opt_out_res = handle_tool_call(
+            "waylode_worktree_merge_batch",
+            &json!({
+                "repo_path": repo_path,
+                "target_branch": "main",
+                "lanes": [{
+                    "branch": "lane/mcp-verify",
+                    "squash": true,
+                    "verify_in_scratch": false,
+                }],
+            }),
+        )
+        .expect("explicit opt-out lands");
+        assert_eq!(
+            opt_out_res["outcomes"][0]["status"], "landed",
+            "explicit verify_in_scratch=false must land: {opt_out_res}"
+        );
     }
 
     #[test]

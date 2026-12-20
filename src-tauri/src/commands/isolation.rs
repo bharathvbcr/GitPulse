@@ -129,6 +129,7 @@ pub(crate) fn describe_policy_weakenings(
         writable_roots,
         allow_devcontainer,
         break_glass_devcontainer,
+        scoped_git_signing,
     } = next;
     let EgressPolicy {
         mode,
@@ -215,6 +216,9 @@ pub(crate) fn describe_policy_weakenings(
     }
     if !current.break_glass_devcontainer && *break_glass_devcontainer {
         reasons.push("enabled break_glass_devcontainer".to_owned());
+    }
+    if !current.scoped_git_signing && *scoped_git_signing {
+        reasons.push("enabled scoped_git_signing".to_owned());
     }
     for (name, was, now) in [
         ("memory_mib", current.limits.memory_mib, *memory_mib),
@@ -379,6 +383,30 @@ pub async fn cmd_isolation_egress_log(
     limit: Option<usize>,
 ) -> Result<Vec<EgressAuditEntry>, IpcError> {
     off_thread(move || Ok(egress_audit_snapshot(global_egress_audit_log(), limit))).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_isolation_resign_and_push_lane(
+    repo_path: String,
+    lane_branch: String,
+    base_commit: Option<String>,
+    remote: Option<String>,
+    remote_branch: Option<String>,
+    sign_commits: Option<bool>,
+) -> Result<crate::isolation::HostResignPushResult, IpcError> {
+    off_thread(move || {
+        let host_repo_root = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let req = crate::isolation::HostResignPushRequest {
+            host_repo_root,
+            lane_branch,
+            base_commit,
+            remote,
+            remote_branch,
+            sign_commits: sign_commits.unwrap_or(true),
+        };
+        crate::isolation::resign_and_push_lane_on_host(&req).map_err(CommandError::plain)
+    })
+    .await
 }
 
 #[cfg(test)]
