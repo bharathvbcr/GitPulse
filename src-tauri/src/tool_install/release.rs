@@ -3075,7 +3075,12 @@ mod tests {
         let junk_dest = dir.path().join("out2").join("devmap");
         let err =
             unpack_asset(&junk, AssetFormat::Zip, ExternalTool::Devmap, &junk_dest).unwrap_err();
-        assert!(err.contains("zip extract failed"), "{}", err.message());
+        // validate_zip_bytes refuses it before any extractor runs.
+        assert!(
+            err.contains("zip archive is truncated or invalid"),
+            "{}",
+            err.message()
+        );
         assert!(!junk_dest.exists());
 
         // Zip without the expected binary is refused cleanly.

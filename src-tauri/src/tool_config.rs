@@ -5269,7 +5269,7 @@ mod tests {
         with_temp_config(|path| {
             write_raw(
                 path,
-                r#"{"turn_checkpoints":{"enabled":false,"retention_days":7}}"#,
+                r#"{"version":1,"turn_checkpoints":{"enabled":false,"retention_days":7}}"#,
             );
             set_turn_checkpoints_enabled(true).unwrap();
             let stored = turn_checkpoint_settings();

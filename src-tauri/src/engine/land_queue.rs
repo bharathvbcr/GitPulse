@@ -1831,6 +1831,7 @@ impl LandQueueRegistry {
 
         match prepared {
             SpeculativePrepOutcome::Ready(ready) => {
+                let ready = *ready;
                 // Fast-path speculative hit: publish directly without rebuilding
                 // or re-verifying!
                 let batch_size = batch.len();
@@ -3018,7 +3019,7 @@ impl LandQueueRegistry {
         Some(SpeculativePrepared {
             batch,
             base_tip: spec_base_tip.to_string(),
-            prepared: SpeculativePrepOutcome::Ready(PreparedAttempt {
+            prepared: SpeculativePrepOutcome::Ready(Box::new(PreparedAttempt {
                 cur_tip: attempt.cur_tip,
                 members: attempt.members,
                 member_count_before: attempt.member_count_before,
@@ -3028,7 +3029,7 @@ impl LandQueueRegistry {
                 verify_outcome,
                 scratch_note,
                 tree_verify_cache_hits,
-            }),
+            })),
         })
     }
 
@@ -3850,7 +3851,7 @@ struct PreparedAttempt {
 }
 
 enum SpeculativePrepOutcome {
-    Ready(PreparedAttempt),
+    Ready(Box<PreparedAttempt>),
     NeedsFullExecution,
 }
 
@@ -7671,7 +7672,7 @@ mod tests {
         }
         let r2 = Arc::clone(&registry);
         let t2 = std::thread::spawn(move || r2.submit(req2));
-        let outcomes = vec![t1.join().unwrap(), t2.join().unwrap()];
+        let outcomes = [t1.join().unwrap(), t2.join().unwrap()];
         assert_eq!(outcomes.len(), 2);
         assert!(
             matches!(outcomes[0], Err(LandError::Failed { .. })),
