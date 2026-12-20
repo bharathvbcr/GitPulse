@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::engine::agent_bus::DEFAULT_MAX_HOPS;
 use std::sync::atomic::{AtomicUsize, Ordering};

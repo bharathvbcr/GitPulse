@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial stress against the real `gitpulse-mcp` process.
 //!
 //! `mcp_stdio.rs` proves the happy path over the wire. This file exists for

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opt-in cross-candidate test transfer matrix following CodeT
 //! (`arXiv:2207.10397`) and SWEPatchTest (`arXiv:2610.18004`).
 //!

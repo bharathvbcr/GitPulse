@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the head-divergence cache and of the pairwise merge
 //! read: staleness, refusals that must not be cached, repositories that share
 //! object names, and an all-unknown answer that must not read as complete.

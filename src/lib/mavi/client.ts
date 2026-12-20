@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The page's side of `src-tauri/src/mavi/mod.rs`. Every Mavi command crosses
  * IPC here and nowhere else.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unix output collection stays on the command's waiting thread. Each pass
 //! drains a bounded amount from each pipe, so a noisy child cannot starve its
 //! sibling pipe or the command deadline. A retained write end gets one shared

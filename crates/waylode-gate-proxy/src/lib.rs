@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Fail-closed verdict relay for remote agent hosts (spec 004, T-21).
 //!
 //! On a remote SSH host the agent's `PreToolUse` hook asks this proxy for a

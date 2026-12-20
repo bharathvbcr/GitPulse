@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the scrubbed-environment allowlist (W8-L3). The
 //! inherited environment is the PARENT's, which a repository cannot write; these
 //! tests pin that nothing a child tool treats as code injection or config

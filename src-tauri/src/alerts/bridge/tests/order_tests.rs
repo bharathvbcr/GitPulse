@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial: report ordering through the real bridge and the real hub.
 //!
 //! A session's `PostToolUse` (`tool_finished`) is followed by its `Stop`

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What this subsystem does when it is not being treated gently.
 //!
 //! Three loads, each chosen because it is something a real agent session can

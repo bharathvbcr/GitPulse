@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <section>
   <h2 class="text-sm">Navigation</h2>
   <div class="gp-separator" aria-hidden="true"></div>

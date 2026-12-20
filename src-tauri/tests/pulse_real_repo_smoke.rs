@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Exercises every Pulse-backing reader against a REAL repository.
 //!
 //! The unit tests build tiny fixture repos, which cannot surface the failures

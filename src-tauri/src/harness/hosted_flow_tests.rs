@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A hosted `manvi serve` end to end against a fake that speaks Manvi's socket
 //! protocol: starting one, recording whose it is, adopting it from a later
 //! connection, refusing one that is not ours, and leaving or stopping its runs

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A repository that moves keeps its ledger and keeps recording; a ledger that
 //! belongs to another repository is still refused.
 //!

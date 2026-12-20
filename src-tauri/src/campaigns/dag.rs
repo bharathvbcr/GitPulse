@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Multi-step Task-Board Campaign DAG supervisor.
 //!
 //! Coordinates parallel `Author` and adversarial `Verifier` lanes over an
@@ -960,8 +963,11 @@ impl CampaignDagSupervisor {
             .map_err(|e| CampaignDagError::Io(e.to_string()))?;
 
         let mut all_findings = Vec::new();
-        let mut to_pause: Vec<(usize, String, Vec<crate::engine::research_push_watchdog::WatchdogFinding>)> =
-            Vec::new();
+        let mut to_pause: Vec<(
+            usize,
+            String,
+            Vec<crate::engine::research_push_watchdog::WatchdogFinding>,
+        )> = Vec::new();
 
         for (idx, node) in self.dag.nodes.iter().enumerate() {
             if node.status != NodeStatus::Running {

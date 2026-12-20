@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Direct Unix-socket client for `waylode-ptyd` matching `PROTOCOL = 6` on `main`.
 //!
 //! Framing mirrors `src-tauri/src/terminal/host/proto.rs`:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W6-L4 adversarial review of `decode_hex` (ft-181d43a9): refusing non-ASCII
 //! must not change any valid-HEAD outcome, and every caller that reaches
 //! `decode_hex` before `is_hex_hash` must survive hostile text. All of these

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Runs one harness page that is not (yet) in BROWSER_HARNESSES, in headless
  * Chrome or the system WKWebView, and prints its verdict.

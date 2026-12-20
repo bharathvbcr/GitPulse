@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import SendToAgent from "../src/lib/components/SendToAgent.svelte";
   import type { AttentionSignal } from "../src/lib/workbench/client";

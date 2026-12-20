@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Validated `--via` arbitrary jump transport abstraction.
 //!
 //! Supports streaming structured agent / daemon protocols over clean

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { onMount, untrack, type Snippet } from "svelte";
   import { AlertTriangle, Bug, CheckCircle2, ListPlus, LoaderCircle, RefreshCw } from "@lucide/svelte";

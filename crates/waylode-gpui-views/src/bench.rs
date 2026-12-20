@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Repeated-run headless GPUI view benchmark (`--bench-view --runs N`).
 //!
 //! Measures real GPUI `TestAppContext` + `VisualTestContext` layout/render and

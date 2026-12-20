@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::css_sanitizer::{sanitize_mod_css, MAX_MOD_CSS_BYTES};
 use super::schema::{is_valid_mod_id, validate_manifest_json, ModManifest};
 use serde::{Deserialize, Serialize};

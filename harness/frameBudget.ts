@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** The longest one frame of the devmap stress pass may take. */
 export interface FrameBudget {
   ms: number;

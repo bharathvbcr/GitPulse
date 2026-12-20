@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which models each agent CLI can be started with, as each CLI says.
 //!
 //! The model settings row offers these as suggestions; the stored value stays

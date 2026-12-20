@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Application settings, tools, grants, provenance, cleaner and update commands.
 
 use super::*;
@@ -594,10 +597,7 @@ pub async fn cmd_turn_checkpoint_settings_save(
     enabled: bool,
 ) -> Result<TurnCheckpointSettingsView, IpcError> {
     off_thread(move || {
-        crate::tool_config::set_turn_checkpoint_settings(
-            crate::tool_config::TurnCheckpointSettings { enabled },
-        )
-        .map_err(CommandError::from)?;
+        crate::tool_config::set_turn_checkpoints_enabled(enabled).map_err(CommandError::from)?;
         Ok(TurnCheckpointSettingsView::from_stored(
             crate::tool_config::turn_checkpoint_settings(),
         ))

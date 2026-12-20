@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Why a Firebase call failed, said in terms a reader can act on, and a record
 //! of what was actually run.
 //!

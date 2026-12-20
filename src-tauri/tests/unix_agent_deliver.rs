@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Cross-platform Unix `Request::AgentDeliver` integration tests (Study 008).
 //!
 //! Verifies on Linux and macOS that:
@@ -21,6 +24,7 @@ use std::process::{Command, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use waylode_lib::desktop::instance::{claim, Claim, Request, SOCKET_FILE};
+use waylode_lib::procguard::LockedSpawn;
 
 const MCP_BIN: &str = env!("CARGO_BIN_EXE_waylode-mcp");
 
@@ -30,7 +34,7 @@ fn init_repo(trust: bool) -> tempfile::TempDir {
         let status = Command::new("git")
             .current_dir(dir.path())
             .args(args)
-            .status()
+            .status_locked()
             .expect("git spawn");
         assert!(status.success(), "git {args:?} failed");
     };
@@ -51,7 +55,7 @@ fn call_mcp_tool(name: &str, arguments: Value) -> Value {
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
-        .spawn()
+        .spawn_locked()
         .expect("spawn waylode-mcp");
 
     let mut stdin = child.stdin.take().unwrap();

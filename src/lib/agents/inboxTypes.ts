@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wire types for the Agent Coordination Bus, Agent Inbox, Structured Handoffs,
  * and Claim Transfers IPC surfaces.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The quarantine against real git: a merge that must write objects leaves the
 //! repository's object database byte for byte as it was, the scratch directory
 //! is gone on every way out, and the spawn gate and the deadline are honoured.

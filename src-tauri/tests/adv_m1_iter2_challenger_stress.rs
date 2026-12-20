@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial empirical challenge suite for Milestone 1 Iteration 2:
 //! 1. Sibling subtask collision (2, 5, 10 subtasks with overlapping keywords & prefixes).
 //! 2. Error fail-loud on child task errors (empty title, invalid characters, oversized titles).

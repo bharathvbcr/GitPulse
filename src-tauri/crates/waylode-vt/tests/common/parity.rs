@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Extractor parity: run vt100 (the oracle) and `VtCore` over the same bytes and classify
 //! every difference by cause.
 //!

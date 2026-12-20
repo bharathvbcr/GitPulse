@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of the budget-probe coverage lists (task ft-541eafaf):
 //! tools the lane parked in `EMPTY_ON_FIXTURES` are given data here and held to
 //! the 64 KiB budget for real.

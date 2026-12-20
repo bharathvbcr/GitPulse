@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Property-based invariant, round-trip parity, and 100k-scale tests for
 //! supernode coarsening (`waylode_lib::graph::coarsen`).
 //!
@@ -121,7 +124,7 @@ fn synthetic_window_history(count: usize) -> Vec<RawCommitNode> {
     let mut commits = Vec::with_capacity(count);
     let mut next = count;
     while next > 0 && commits.len() < count {
-        if next > 5 && next % 12 == 0 {
+        if next > 5 && next.is_multiple_of(12) {
             commits.push(make_node(
                 format!("{next:040x}"),
                 vec![format!("{:040x}", next - 4), format!("{:040x}", next - 1)],

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A renderer must acknowledge bytes before the PTY can outrun its webview.
 //!
 //! Unless there is no renderer. A webview reload discards the page that was

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on the branch-checkout writer: the judged argv versus the
 //! argv that runs, option and ref injection, and remote-name mapping.
 

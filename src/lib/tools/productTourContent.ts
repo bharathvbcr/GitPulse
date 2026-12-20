@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { HostOS } from "../platform";
 import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
 import { TOUR_STEPS, type TourStepId } from "./productTour";

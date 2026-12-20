@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The one "is this a plain object" guard for untrusted wire data: not null,
  * not an array. Parsers that validate backend and storage payloads narrow with

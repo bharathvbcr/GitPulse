@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { plural } from "../format";
 
 /** True when `candidate` is `path` itself or lies inside the directory `path`. */

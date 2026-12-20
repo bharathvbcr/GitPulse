@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Adversarial checks for the wheel guard, run against a real xterm buffer.
 // Tests marked KNOWN-GAP encode the behaviour the review says is missing and fail on the current code.
 import { createRequire } from "node:module";

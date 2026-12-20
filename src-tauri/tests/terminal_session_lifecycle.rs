@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A session lives exactly as long as its own process — not as long as the
 //! last descendant that still holds the terminal open — and it starts where
 //! it was asked to, or not at all.

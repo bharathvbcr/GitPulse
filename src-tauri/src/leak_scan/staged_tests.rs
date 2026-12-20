@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The commit gate against real repositories: what it blocks, what it lets
 //! through, and that a scan which could not finish never reads as clean.
 

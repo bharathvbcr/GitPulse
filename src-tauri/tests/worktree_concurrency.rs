@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Concurrent worktree-tab mutations must serialize on the shared git common
 //! dir rather than colliding, and lock/unlock/prune must be live-tested.
 

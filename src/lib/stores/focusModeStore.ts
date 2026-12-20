@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { get, writable } from "svelte/store";
 import { interfaceStore } from "./interfaceStore";
 import { repoStore } from "./repoStore";

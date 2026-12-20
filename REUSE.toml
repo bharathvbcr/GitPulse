@@ -1,0 +1,59 @@
+version = 1
+SPDX-PackageName = "Waylode"
+SPDX-PackageSupplier = "Bharath Chandra Vaddaram"
+SPDX-PackageDownloadLocation = "https://github.com/bharathvbcr/GitPulse"
+
+# Default fallback for non-source repository files (assets, lockfiles, configs,
+# docs, fixtures, templates, schemas, and extensionless scripts). Inline SPDX
+# headers in first-party source files take precedence under `closest`.
+[[annotations]]
+path = "**"
+precedence = "closest"
+SPDX-FileCopyrightText = "2026 Bharath Chandra Vaddaram"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+# Canonical license and legal files at root.
+[[annotations]]
+path = ["LICENSE", "LICENSE-MIT", "LICENSE-APACHE", "NOTICE", "DCO.txt", "REUSE.toml"]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Bharath Chandra Vaddaram"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+# Vendored third-party framework crates (not edited in-place; see NOTICE and
+# src-tauri/framework/PATCHES.json).
+[[annotations]]
+path = "src-tauri/framework/**"
+precedence = "override"
+SPDX-FileCopyrightText = "The Tauri Programme within The Commons Conservancy"
+SPDX-License-Identifier = "Apache-2.0 OR MIT"
+
+[[annotations]]
+path = "src-tauri/framework/libappindicator-sys/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2017 Kyle Machulis (qDot)"
+SPDX-License-Identifier = "MIT OR Apache-2.0"
+
+[[annotations]]
+path = "src-tauri/framework/notify/**"
+precedence = "override"
+SPDX-FileCopyrightText = "Félix Saparelli and notify contributors"
+SPDX-License-Identifier = "CC0-1.0"
+
+# Vendored upstream crates under src-tauri/vendored/ (not edited in-place;
+# verified by `bun run vendor:check`).
+[[annotations]]
+path = "src-tauri/vendored/**"
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Bharath Chandra Vaddaram"
+SPDX-License-Identifier = "Apache-2.0"
+
+[[annotations]]
+path = [
+  "src-tauri/vendored/markdev-highlight/**",
+  "src-tauri/vendored/markdev-html/**",
+  "src-tauri/vendored/markdev-md/**",
+  "src-tauri/vendored/markdev-vault/**",
+]
+precedence = "override"
+SPDX-FileCopyrightText = "2026 Bharath Chandra Vaddaram"
+SPDX-License-Identifier = "MIT"

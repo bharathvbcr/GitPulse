@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Credential redaction on the ledger's write path.
 //!
 //! Vendor-shaped tokens delegate to `dc_redact`, whose `SECRET_PATTERNS` table

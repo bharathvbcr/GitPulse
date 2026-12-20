@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! "These lines changed — what depends on them?" — `dc_regress::blast` wired
 //! into `codeintel`.
 //!

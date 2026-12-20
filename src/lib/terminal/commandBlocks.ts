@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Shell and agent OSC telemetry (`OSC 7`, `OSC 133`, `OSC 7501`), loopback
  * dev-server readiness detection, and semantic command-block tracking for

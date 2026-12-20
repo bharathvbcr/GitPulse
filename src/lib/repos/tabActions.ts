@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { get } from "svelte/store";
 import { DEFAULT_FAN_OUT, mapItems } from "../async/pool";
 import type { createCommitDraftStore } from "../stores/commitDraftStore";

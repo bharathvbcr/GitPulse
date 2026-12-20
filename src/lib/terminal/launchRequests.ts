@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { writable } from "svelte/store";
 import { isResumableSessionRef, isSessionId, normalizePaneFilePath, type LauncherKind, type ResumeLaunch, type SessionKind, type TabKind } from "./tabs";
 import { PERMISSION_MODES, type PermissionMode } from "./agentDefaults";

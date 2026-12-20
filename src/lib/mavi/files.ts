@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The repository-relative paths a batch of a local thread's lines says
  * changed: each finished edit (`tool_use_result.filePath`) and each path that

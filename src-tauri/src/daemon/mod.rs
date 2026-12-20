@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Headless remote workspace daemon (`waylode daemon --serve-stdio`).
 //!
 //! Serves versioned NDJSON JSON-RPC (`waylode-daemon/v1`) over stdin/stdout so

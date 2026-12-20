@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One wall-clock deadline across every read and write of a socket.
 //!
 //! `set_read_timeout` bounds a single `read(2)`. A peer that sends one byte

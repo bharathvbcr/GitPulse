@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end subprocess integration tests for the `gitpulse-worktree` binary.
 //!
 //! Exercises the compiled binary over OS pipes with an isolated trust profile:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure keyboard navigation helpers for Mavi triage:
  * - Global `]w` / `[w` jump to next/prev `needs_you` thread across repos/threads

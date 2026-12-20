@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The desktop shell's menu and open handling, driven on a real app handle.
 //!
 //! These take an `AppHandle<R>` and so were previously unreachable from a

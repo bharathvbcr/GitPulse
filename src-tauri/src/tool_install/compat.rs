@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Client for the DevCouncil-owned `dc-compat` binary compatibility verifier.
 //!
 //! Pins the expected `dc-compat` wire protocol version and the SHA-256 hex

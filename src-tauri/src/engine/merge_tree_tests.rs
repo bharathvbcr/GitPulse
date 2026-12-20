@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Data-safety tests for lane integration in the object database: the target
 //! ref moves only when every checkout that has it can follow, and a checkout
 //! never ends up with HEAD, index and files disagreeing.
@@ -817,4 +820,82 @@ fn a_busy_pool_falls_back_loudly_and_the_report_names_the_reason() {
     )
     .unwrap();
     assert!(!checkout_only.verified);
+}
+
+#[test]
+fn bounded_scratch_pool_allows_two_concurrent_verifiers_and_falls_back_on_low_disk() {
+    use crate::engine::merge_tree::{verify_in_scratch_with_pool_capacity, ScratchFallback};
+    use std::sync::{Arc, Barrier, Mutex};
+
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(dir.path());
+    let repo = dir.path().to_path_buf();
+    let head = git(&repo, &["rev-parse", "HEAD"]);
+    let common = crate::engine::git_cli::resolve_git_common_dir(&repo).unwrap();
+    let pool_root = common.join("gitpulse").join("verify-scratch");
+
+    let barrier = Arc::new(Barrier::new(2));
+    let seen_paths: Arc<Mutex<Vec<PathBuf>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let handles: Vec<_> = (0..2)
+        .map(|_| {
+            let repo = repo.clone();
+            let head = head.clone();
+            let barrier = Arc::clone(&barrier);
+            let seen_paths = Arc::clone(&seen_paths);
+            std::thread::spawn(move || {
+                let mut gate = allow_all;
+                verify_in_scratch_with_pool_capacity(
+                    &repo,
+                    &head,
+                    Some(&mut |scratch: &Path, _: &str| {
+                        seen_paths.lock().unwrap().push(scratch.to_path_buf());
+                        barrier.wait();
+                        Ok(())
+                    }),
+                    &mut gate,
+                    crate::sysload::free_bytes,
+                    2,
+                )
+                .unwrap()
+            })
+        })
+        .collect();
+
+    for h in handles {
+        let report = h.join().expect("pooled verifier thread must not panic");
+        assert!(report.verified);
+        assert_eq!(
+            report.fallback, None,
+            "two concurrent verifiers must both use pooled slots without fallback"
+        );
+    }
+
+    let paths = seen_paths.lock().unwrap();
+    assert_eq!(paths.len(), 2);
+    assert_ne!(
+        paths[0], paths[1],
+        "concurrent pooled verifiers must use distinct scratch worktrees"
+    );
+    assert!(
+        paths.iter().all(|p| p.starts_with(&pool_root)),
+        "both scratch paths must live under pool root: {paths:?}"
+    );
+
+    // Low disk headroom triggers fallback instead of allocating pooled worktrees.
+    let low_disk = verify_in_scratch_with_pool_capacity(
+        &repo,
+        &head,
+        Some(&mut |_: &Path, _: &str| Ok(())),
+        &mut allow_all,
+        |_| crate::sysload::Reading::Value(0),
+        2,
+    )
+    .unwrap();
+    assert!(low_disk.verified);
+    assert!(
+        matches!(low_disk.fallback, Some(ScratchFallback::LowDisk { .. })),
+        "expected LowDisk fallback when free space is 0, got {:?}",
+        low_disk.fallback
+    );
 }

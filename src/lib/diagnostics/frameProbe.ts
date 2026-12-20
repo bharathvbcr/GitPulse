@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Frame pacing as the page sees it: the interval between successive
  * `requestAnimationFrame` callbacks while a probe runs.

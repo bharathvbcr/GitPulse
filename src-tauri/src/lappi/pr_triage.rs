@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic local-first PR triage aggregator and optional Lappi advisor.
 //!
 //! Combines three local signals with zero network calls:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Shared display formatters. These are ports of the per-component helpers
  * they replaced; the exact output strings (including thresholds and the

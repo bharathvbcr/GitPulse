@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the host does with the store's newer semantics: a caller's request id
 //! reaches the store, a delete that was told to override a running attempt
 //! reaches the store with that, and the related-task scan and the creating

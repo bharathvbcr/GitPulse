@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of ft-9cfa5374 (deferred_worktree). Each test asserts
 //! the correct behaviour for a break the review found; all are fixed.
 

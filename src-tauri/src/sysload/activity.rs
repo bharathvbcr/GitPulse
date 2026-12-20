@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which agent sessions are idle, and whether one may be parked.
 //!
 //! # Why not SIGSTOP

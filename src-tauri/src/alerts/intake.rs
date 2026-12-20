@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The producers' side of the worker's queue.
 //!
 //! Everything that reaches the notification worker goes through [`Intake`]: a

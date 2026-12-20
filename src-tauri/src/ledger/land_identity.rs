@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Idempotent land identity tracking and revert detection (`revertOf`).
 //!
 //! Records `(repo_path, target_ref, source_oid) -> landed_oid` in the

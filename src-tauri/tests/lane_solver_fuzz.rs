@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Randomized property-based stress tests for the graph lane solver.
 //!
 //! Deterministic by construction: every case is derived from a seed fed into

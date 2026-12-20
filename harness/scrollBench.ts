@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Measures how a terminal scrolls through its history: per-frame times and how
  * far the viewport moves each frame, while scripted wheel input runs over a

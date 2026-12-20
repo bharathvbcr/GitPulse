@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { configureReadCancellation, configureSharedReads, withDeferralRetry } from "./invoke";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./sharedReads";

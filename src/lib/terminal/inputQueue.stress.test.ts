@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Model-based fuzz of the terminal input queue against a host that answers
  * slowly, never, or with errors, and a page whose own thread stalls.

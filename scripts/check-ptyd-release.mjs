@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Release-link `waylode-ptyd` the way the app bundle builds it, then check
  * that the terminal host carries none of the app's window runtime.

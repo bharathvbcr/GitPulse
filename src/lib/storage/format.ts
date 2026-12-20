@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Formatting helpers for the Storage view. Pure functions so they are
  * unit-testable and reusable from the copy-as-text renderer.

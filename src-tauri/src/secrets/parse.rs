@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Allowlist parse of Kingfisher JSON so secret fields never enter the report.
 //!
 //! Two layers. [`parse_kingfisher_json`] reads Kingfisher's envelope into

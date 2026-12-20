@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic two-tier conflict resolver for the batched land queue.
 //!
 //! Operates strictly on local Git blobs and the local DevMap SQLite store with

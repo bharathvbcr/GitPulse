@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hook's half of the report protocol: what it sends when the text is
 //! awkward, and what it says when the app refuses.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The last pull-request list each repository's `cmd_github_context` returned,
  * whoever asked for it (Work's load, the Remote panel, the Policy panel).

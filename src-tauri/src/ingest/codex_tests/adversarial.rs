@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the Codex source (lane W3-L5). Every fixture is
 //! synthetic. A test that FAILS here names a defect in the lane code; a test
 //! that passes records a held invariant. Failing tests are meant to stay red.

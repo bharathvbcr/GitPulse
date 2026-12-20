@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for lane integration in the object database: dirt that
 //! appears after the cleanliness check, a revert that must not overwrite
 //! another actor's ref move, restores that must be exact for every holder, and

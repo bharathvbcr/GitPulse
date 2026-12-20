@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The terminal control is a pill, not the old 10px muted label. It lives in
  * TerminalPill.svelte (the view bar), no longer in the status bar.

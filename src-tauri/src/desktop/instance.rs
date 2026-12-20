@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One GitPulse per profile on macOS, whichever copy of the app was launched.
 //!
 //! LaunchServices does not guarantee one instance of a bundle identifier. It

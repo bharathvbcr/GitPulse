@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which shell commands are heavy, and which are known to have exhausted this
 //! host's memory: the table the load gate (`load_gate`) reads.
 //!

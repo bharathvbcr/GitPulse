@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Verifies Developer Certificate of Origin (DCO 1.1) `Signed-off-by:` trailers
  * on every non-merge commit in a git revision range (`BASE..TIP`).

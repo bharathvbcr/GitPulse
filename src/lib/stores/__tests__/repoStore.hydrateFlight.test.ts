@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A repository's snapshot is read one at a time, a tab that was just read is
  * not read again on activation, the status poll rests in proportion to what it

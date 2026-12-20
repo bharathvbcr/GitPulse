@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Commit-to-session attribution: a transcript's `git commit` command and the
 //! reflog entry that followed it. Rows go in through the ledger's own writer
 //! (`append`), stamped the way ingest stamps them, so what is matched is what a

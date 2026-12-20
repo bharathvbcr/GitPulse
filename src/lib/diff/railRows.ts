@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Rows for the diff's file rail: what it lists, what each row is called, and
  * how a two-hundred-file commit stays navigable.

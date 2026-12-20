@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Pre-upgrade copies of the workbench profile: `<profile>.pre-schema-<N>.bak`
 //! and the other `<profile>.<stamp>.bak` copies the profile store writes beside
 //! the profile with `VACUUM INTO` before it migrates.

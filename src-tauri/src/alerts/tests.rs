@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The worker's behaviour, driven without an OS, a clock, or a config file.
 //!
 //! [`super::flush`] and [`super::admit`] are exercised directly rather than

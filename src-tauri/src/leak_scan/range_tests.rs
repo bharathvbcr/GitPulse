@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The push gate against real repositories and a real bare remote: what a
 //! push is refused for, what it is let through with, and that a scan which
 //! could not read everything the push sends never reads as clean.

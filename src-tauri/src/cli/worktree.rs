@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode worktree <args...>` delegation to `waylode-worktree`.
 
 use crate::engine::process::find_external_tool_with;

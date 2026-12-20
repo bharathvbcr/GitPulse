@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `notifications` without the desktop shell (`--no-default-features`, spec 004 T-25).
 //!
 //! Native banners are delivered by the app process. A headless process has no

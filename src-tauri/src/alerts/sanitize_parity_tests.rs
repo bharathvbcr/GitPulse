@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial: `alerts::text` against the renderer's `clean` over EVERY code
 //! point. `scripts/fixtures/hidden-codepoints.json` is generated from the
 //! Unicode data behind `\p{Cf}\p{Co}` / `\p{Cc}\s` (ranges of code points that

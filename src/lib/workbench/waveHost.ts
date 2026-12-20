@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The real effects behind a wave: Manvi's suggestions, the attempt launcher,
  * the verify gate, the worktree merge and the task store. Each is the seam the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { get, writable } from "svelte/store";
 import { identityKey, type PathIdentityOptions } from "../repos/paths";
 import { MAX_LIVE_RUNS } from "../workbench/vocabulary";

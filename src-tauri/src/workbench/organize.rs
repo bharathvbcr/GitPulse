@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Params for Manvi's `work.tasks.organize`, validated before any process I/O.
 //!
 //! The proposal is Manvi's: it reads the open board and returns priority

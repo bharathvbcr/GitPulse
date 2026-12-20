@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Command gusset-check proves GitPulse's Go import of the shared Gusset
 // engine: CPython fnmatch parity, the batched match-any path, and a real
 // panic inside the linked archive caught at the boundary (I2).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Resize clamp. This binary installs a counting allocator that aborts the
 //! process when live heap passes a cap, so the unclamped one-column case that
 //! made the engine allocate without bound fails fast instead of eating the host.

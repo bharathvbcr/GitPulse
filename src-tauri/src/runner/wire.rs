@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Every identifier this build writes on, or reads back from, a REMOTE runner
 //! host: the runner's directory under `$HOME`, the refs and branch it keeps in
 //! its mirror, the tmux socket and session names, the probe's marker lines and

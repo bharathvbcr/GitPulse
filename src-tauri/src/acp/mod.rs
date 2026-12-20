@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Open Agent Client Protocol (ACP) stdio JSON-RPC 2.0 client adapter.
 //!
 //! Speaks ACP over newline-delimited JSON-RPC 2.0 stdio:

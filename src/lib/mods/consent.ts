@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { InstalledModView, ModsSnapshot } from "./types";
 
 export const MOD_CHANGED_MESSAGE = "This mod changed; review it again";

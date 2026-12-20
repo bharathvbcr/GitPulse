@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Finding the local model server, and what it serves.
 //!
 //! The ports are the ones the runtimes actually bind: Ollama 11434, vLLM 8000,

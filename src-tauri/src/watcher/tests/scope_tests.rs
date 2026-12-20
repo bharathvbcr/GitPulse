@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The narrowed registration, through the real stream and the real loop.
 //!
 //! A child of `watcher::tests`, so it shares that module's fixtures (`git_init`,

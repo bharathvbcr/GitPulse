@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Shared A1 preview state: one `previewDevmapEdits` call feeds the commit
  * composer summary and the diff-rail markers. A second query path would drift.

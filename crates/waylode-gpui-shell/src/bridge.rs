@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Direct Rust command & event bridge for Stage 2 of the GPUI migration.
 //!
 //! Covers the **Diagnostics, Health & Platform** command family (12 commands)

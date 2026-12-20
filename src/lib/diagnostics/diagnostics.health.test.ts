@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { get } from "svelte/store";
 import { describe, expect, it } from "vitest";
 import { createDiagnostics, DIAGNOSTIC_STORAGE_KEY, formatDiagnosticReport, redactDiagnosticText, SECRET_FIELD_NAMES } from "./diagnostics";

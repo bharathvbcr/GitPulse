@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Open a pull request in a new linked worktree.
 //!
 //! `gh pr checkout --worktree` creates the worktree itself, so it would skip

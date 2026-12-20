@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The stash stack: listing it, and applying/popping/dropping entries safely.
 //!
 //! Before this module the client could only `stash push` and `stash pop`, and

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The action ledger: a durable, append-only record of what happened here.
 //!
 //! Before this, GitPulse's provenance was a 200-entry array in browser memory.

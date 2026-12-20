@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitPulse as a Lappi caller (`docs/caller-contract.md` in Lappi-decision).
 //!
 //! One decision point: a staged change the deterministic classifier in

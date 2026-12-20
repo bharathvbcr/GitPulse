@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The working-tree scan's choice of engine: the in-process scanner always,
 //! Kingfisher as a second opinion only on an explicit scan, and a scan with
 //! holes never clean.

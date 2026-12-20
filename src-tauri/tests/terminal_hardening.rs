@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Crash and wedge resilience of the terminal subsystem, against real PTYs.
 //!
 //! Every PTY is a child of this process, so what these pin is that nothing a

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { tick } from "svelte";
 import { codeGraphHitTestCount, codeGraphLayoutCount } from "../src/lib/codeintel/codeMap";
 import type { GraphVizLoad, GraphVizPayload } from "../src/lib/codeintel/types";

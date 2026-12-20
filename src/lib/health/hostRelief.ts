@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The pressure-relief supervisor's status as Health and the status bar read it
  * (`cmd_host_relief_status`, from `host-relief.v1.json`).

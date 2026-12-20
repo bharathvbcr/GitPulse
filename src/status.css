@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 html,body { margin:0; padding:0; background:transparent; }
 body { overflow:hidden; }
 *,*::before,*::after { box-sizing:border-box; }

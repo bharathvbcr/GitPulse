@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Local persistent scoped capability grants (`TTL + path-glob + argv-prefix`).
 //!
 //! Stored in `<repo>/.waylode/capability-grants.json` (separate from Manvi's

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The parts of the scroll bench that touch no DOM: the arms, the scripted
  * gestures, the synthetic output and the round order. They live apart from

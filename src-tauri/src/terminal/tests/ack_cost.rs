@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A measurement, not a test of behaviour: what an output acknowledgement costs
 //! the app and the host, and how often a view sends one.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Paced document rebuilds on the watcher path. */
 import { docsRefresh } from "./client";
 import { diagnostics } from "../diagnostics/diagnostics";

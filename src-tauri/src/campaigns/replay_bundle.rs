@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic Failed-Run Replay Bundle exporter.
 //!
 //! Captures the prompt/task specification, base commit SHA, diff patch,

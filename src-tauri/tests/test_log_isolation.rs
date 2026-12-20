@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A shipped binary a test starts must log into a directory the test owns.
 //!
 //! The binaries pick their log file from `GITPULSE_LOG_DIR`, and fall back to

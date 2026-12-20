@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reviewable repository hygiene and tool-owned shared-cache maintenance.
 pub(crate) mod agent;
 pub(crate) mod background;

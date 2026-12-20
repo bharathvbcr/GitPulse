@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Slow-switching WebGL context bench (WebKit). Not part of CI or `test:browser`.
 //
 //   node scripts/churn-bench.mjs --tier compact|roomy --output idle|stream [--phases 20:600,30:600] [--out file.json]

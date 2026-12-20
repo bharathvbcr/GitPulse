@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::common_dir_hub::{CommonDirHub, CommonDirSubscription, RefInterest, SubscriberPriority};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
 use super::scope::{self, EntryKind, Plan, WatchScope};

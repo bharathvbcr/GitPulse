@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { buildDevmap, getCodeintelStatus } from "../codeintel/client";
 import { buildFailureReason, type DevmapBuildOutcome } from "../codeintel/types";
 import { boundText } from "../codeintel/walkIncomplete";

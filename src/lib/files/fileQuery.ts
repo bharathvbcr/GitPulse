@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Explorer filter language. Inspired by VS Code tree-find and GitHub-style
  * path pickers, but parsed in pure TypeScript so the 100k-path contract stays

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Per-repository DevCouncil initialization — the setup a repository needs
 //! once, done when it is opened instead of retyped for every clone.
 //!

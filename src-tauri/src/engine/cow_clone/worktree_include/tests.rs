@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::test_support::git_in;

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The wire form of context shared between Mavi threads: what the agent
  * receives, what the receiving thread's timeline folds away, and that no

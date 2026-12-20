@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
@@ -73,6 +76,7 @@ export const REQUIRED_WORKFLOW_JOBS = Object.freeze({
     "Rust Tests (every OS shard ran)",
     "Gusset engine (Linux)",
     "No commit authored as a test fixture",
+    "REUSE / SPDX license compliance",
     "DCO 1.1 Signoff Check",
   ]),
   "coverage.yml": Object.freeze([

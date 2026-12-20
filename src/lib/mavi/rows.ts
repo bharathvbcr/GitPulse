@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Timeline items → display rows. Consecutive tool calls collapse into one
  * group row with a verb summary ("Read 3 files · Edited 2 files"), so a turn

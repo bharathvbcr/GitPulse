@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opt-in smoke test: solve a REAL repository's history and check every
 //! stable-column invariant at scale.
 //!

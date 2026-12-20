@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 use crate::procguard::LockedSpawn as _;
 use crate::repository_trust::{grant, inspect, REQUIRED};

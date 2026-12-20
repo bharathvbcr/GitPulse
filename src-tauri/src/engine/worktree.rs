@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Linked-worktree support.
 //!
 //! AI coding agents parallelize by checking a task out into its own worktree,
@@ -3485,34 +3488,10 @@ pub(crate) fn evict_diff_stamps_under_folder(folder: &Path) {
 /// - An entry lives [`DIFF_STAMP_TTL`] whatever the stamp says, which bounds
 ///   the inputs no stamp sees (files a config `include`s). Only measured
 ///   successes are kept, and at most [`diff_stamp::effective_capacity`] at once.
-#[cfg_attr(not(test), allow(dead_code))]
-pub(crate) fn diff_stamp_evict_all() -> usize {
-    diff_stamp::evict_all()
-}
-
 pub(crate) fn diff_stamp_trim_idle() -> usize {
     diff_stamp::trim_idle()
 }
 
-#[cfg(test)]
-pub(crate) fn diff_stamp_stats() -> diff_stamp::DiffStampStats {
-    diff_stamp::stats()
-}
-
-#[cfg(test)]
-pub(crate) fn diff_stamp_contains(path: &Path) -> bool {
-    diff_stamp::contains_worktree(path)
-}
-
-#[cfg(test)]
-pub(crate) fn diff_stamp_through_for_test(
-    dir: &Path,
-    status: &Arc<str>,
-    measure: impl FnOnce() -> Option<WorktreeDiffStat>,
-) -> Option<WorktreeDiffStat> {
-    let pass = ScanPass::now();
-    diff_stamp::through(dir, status, &pass, measure)
-}
 mod diff_stamp {
     use super::{ScanPass, WorktreeDiffStat};
     #[cfg(unix)]

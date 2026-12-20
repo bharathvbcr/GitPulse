@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import type { Task, TaskCard, TaskDraft, TaskStatus } from "./client";
 import { DISCOVERY_PAGES, WAVE_MARK, createWavePersister, decodeWave, encodeWave, findActiveWave, waveLabel, type WaveTaskApi } from "./waveStore";

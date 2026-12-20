@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reading agent transcripts, so provenance needs no agent to cooperate.
 //!
 //! Claude Code writes one JSONL file per session under

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { claimedReference, createTerminalLaunchRequests, TERMINAL_SESSION_CANCELED } from "./launchRequests";
 import { AGENT_MESSAGE_MAX_BYTES } from "../workbench/sendToAgent";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Test-only oracle: the app's vt100 screen mirror and its logical-line extractor.
 //!
 //! `extract_parser_logical_lines` below is copied from

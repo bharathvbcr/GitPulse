@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Shared POSIX host bootstrap for Waylode headless runners (cloud-init, SSH hosts,
 # OCI containers, and VMs).
 #

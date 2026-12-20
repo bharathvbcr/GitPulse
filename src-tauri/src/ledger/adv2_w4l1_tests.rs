@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-2 adversarial review of the transcript-row identity ulid (lane W4-L1,
 //! ft-001bf7fc). A test that FAILS here names a defect; a test that passes
 //! records a held invariant. Every fixture is synthetic.

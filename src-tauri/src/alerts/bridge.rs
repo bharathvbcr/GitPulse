@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The local socket an agent hook reports through.
 //!
 //! Reading the PTY tells GitPulse *that* a session wants attention. It cannot

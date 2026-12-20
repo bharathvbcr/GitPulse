@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { isViewTab, type ViewTab } from "../repos/persist";
 import { sectionDisabled, viewDisabled } from "../features/clamp";
 import { orderedViewNav, VIEW_NAV, type ViewNavItem } from "./viewNav";

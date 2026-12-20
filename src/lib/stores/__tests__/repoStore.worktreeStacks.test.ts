@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The store's half of worktree stacking: the family each tab carries, where a
  * new checkout lands, and the shortcuts that step through the strip as drawn.

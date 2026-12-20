@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! QoS tier selection and background-band outcomes for child spawns.
 //!
 //! `QosTier` is an internal process-runner parameter (not serialized over IPC).

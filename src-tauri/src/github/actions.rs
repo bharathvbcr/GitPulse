@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitHub Actions CI/CD: listing, dispatching, re-running and cancelling.
 //!
 //! Read-only context (runs, releases) lives in `super`; everything here is an

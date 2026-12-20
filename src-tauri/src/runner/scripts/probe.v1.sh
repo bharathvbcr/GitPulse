@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # GitPulse remote runner: probe v1.
 #
 # Sent on stdin to `sh -s`; takes no arguments. Read-only except that it makes

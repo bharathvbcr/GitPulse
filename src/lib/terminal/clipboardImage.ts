@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export const MAX_CLIPBOARD_IMAGE_BYTES = 16 * 1024 * 1024;
 
 export interface ClipboardItemLike {

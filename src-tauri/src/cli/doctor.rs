@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode doctor [--fix] [--json]` diagnostics and safe remediation.
 
 use crate::engine::process::{capture_command, find_external_tool_with};

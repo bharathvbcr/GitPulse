@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Saving text the app made (a theme file, a Pulse card, retained terminal
 //! output) to a file the person picks in the native save panel.
 //!

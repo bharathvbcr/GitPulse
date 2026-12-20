@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Rung C (ending a paused tree) and offers: a child of `relief_tests`, so it
 // shares that file's rigs and fakes.
 

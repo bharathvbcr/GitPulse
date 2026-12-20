@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Attacks on the `notify` stdin reader and the tool-call digest (W7-L3
 //! adversarial review). The old path is `parse_input`, the whole-document
 //! parse `notify` used before the change; the differential tests hold the new

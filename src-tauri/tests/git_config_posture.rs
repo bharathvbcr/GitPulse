@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitPulse writes no repository configuration, with one narrow, owner-approved
 //! exception: the user-clicked, previewed, gated tuning apply.
 //!

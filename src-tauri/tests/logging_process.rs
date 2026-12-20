@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Exercise OS stream failures outside libtest's stderr capture and panic hook.
 
 // The hermetic test environment: a per-process home, git config and trust

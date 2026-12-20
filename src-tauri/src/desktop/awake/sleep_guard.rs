@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Privileged `pmset` sleep/low-power guard and unprivileged IOKit `ScreenAwake`
 //! power assertions.
 //!

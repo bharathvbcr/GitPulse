@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Pure battery & thermal safety floor evaluator with Low Power Mode priority
 //! (`Thermal > Battery > Lid`) and hold-until-Nominal thermal hysteresis.
 

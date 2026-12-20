@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one reading of `tauri::generate_handler![..]` in `src/lib.rs`.
 //!
 //! `build.rs` turns the result into the app's ACL manifest, and

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of the response byte budget (card 10). Each test states
 //! the invariant it attacks; a failing one is a demonstrated defect.
 

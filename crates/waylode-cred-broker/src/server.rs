@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unix domain socket and inherited `socketpair` FD server for `waylode-cred-broker`.
 //!
 //! Binds a `0600` Unix domain socket inside a `0700` symlink-free runtime

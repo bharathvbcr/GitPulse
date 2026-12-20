@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The terminal host (`gitpulse-ptyd`) end to end: a real host process, real
 //! PTYs, real shells, and — for the cases the host exists for — a real "app"
 //! process that is SIGKILLed with its sessions open.

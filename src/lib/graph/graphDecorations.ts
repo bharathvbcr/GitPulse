@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What the graph says about a commit beyond its own row: the refs that point
  * at it, the merge its closing line descends to, and how many commits its

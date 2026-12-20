@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Spike ft-7450105d: what `git status` costs with git's own defaults against a
  * repository whose *user* has turned on `core.untrackedCache`, `core.fsmonitor`,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Running a Mavi agent on another machine through the system `ssh`.
 //!
 //! The agent's NDJSON channel is plain stdio, so SSH needs no daemon, port or

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { PlaneProbe, PlaneTask, PlaneTerminal, TaskProbe } from "../../../src/lib/agents/plane";
 import type { MenuAgentRequest, MenuState } from "../../../src/lib/desktop/menuState";
 import type { InsightsSnapshot } from "../../../src/lib/insights/types";

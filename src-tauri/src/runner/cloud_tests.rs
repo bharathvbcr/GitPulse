@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The AWS adapter against a fake `gitpulse-cloud` (`cloud_testdata/`), never a
 //! real AWS call.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes (W6-L2 reviewer) for `session_brief`'s "readable" branch
 //! and for LedgerStatus serde, against real snapshots. Each asserts what an
 //! honest brief must say.

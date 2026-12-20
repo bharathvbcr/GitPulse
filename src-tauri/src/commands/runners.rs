@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Remote runner & Cloud VM commands (100% Primary, zero sign-in/paywall).
 
 use super::*;

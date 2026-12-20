@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Work → Overview with the conflict editor folded in: the editor leads the
  * pane exactly when it has something to show, and Overview is always there.

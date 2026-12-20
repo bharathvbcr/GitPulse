@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native presentation only. Repository authorization remains in the guarded Git commands.
 use super::actions::{self, NativeAction};
 use serde::{Deserialize, Serialize};

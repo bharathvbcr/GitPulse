@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Conflict writes own a source snapshot, a private index and Git's index lock.
 //! Ordinary editor writes must not be used for this transaction: choosing text
 //! and staging a later filesystem read can otherwise stage somebody else's edit.

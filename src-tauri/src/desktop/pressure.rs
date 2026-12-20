@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The native surfaces of the pressure-relief supervisor: what the menu-bar
 //! status item shows and the one banner raised when a build is paused.
 //!

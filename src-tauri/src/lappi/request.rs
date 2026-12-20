@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one request GitPulse sends: `gitpulse.commit_type`.
 //!
 //! The shape is pinned by `docs/caller-contract.md` §4 in Lappi-decision. Task,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wire types for GitPulse's periodic Manvi system steward
  * (`src-tauri/src/tool_config.rs` and `src-tauri/src/harness/steward.rs`).

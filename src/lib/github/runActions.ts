@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure predicates and labels for the GitHub CI/CD actions in the GitHub
  * panel. Kept out of the component so the run-state vocabulary — which must

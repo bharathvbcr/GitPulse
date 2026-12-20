@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Contracts for the two surfaces agent launch defaults touch: the settings
  * pane that stores them and the terminal session that acts on one.

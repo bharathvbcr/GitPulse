@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 export function clamp01(n: number): number {
   if (n <= 0) return 0;
   if (n >= 1) return 1;

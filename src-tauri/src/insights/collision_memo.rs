@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The collision scan, remembered for a few seconds.
 //!
 //! `gitpulse-hook collision-guard` runs as a fresh process on every Edit and

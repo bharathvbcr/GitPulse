@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opaque cursor pagination for the four list operations that support it.
 //!
 //! [Pagination](https://modelcontextprotocol.io/specification/2026-07-28/server/utilities/pagination):

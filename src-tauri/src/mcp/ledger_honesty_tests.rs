@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The ledger tool, resource and change-context answers say how current they
 //! are. Kept out of `resources.rs` because it dispatches through
 //! `handle_tool_call`, which that file is forbidden to name.

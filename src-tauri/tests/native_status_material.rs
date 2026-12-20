@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Exercise the production status item and popover constructor on AppKit's real
 //! main thread. This checks the actual native objects — the effect view, and the
 //! `NSStatusItem` invariants that only a real status item can show (no menu

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A one-use cross-process mailbox from GitPulse to a Claude Code or Antigravity session.
 //!
 //! ## Layout

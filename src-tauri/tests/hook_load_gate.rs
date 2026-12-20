@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The load verdict in `command-gate`, at the real executable boundary.
 //!
 //! The unit tests in `src/hooks/load_gate_tests.rs` prove the decision over

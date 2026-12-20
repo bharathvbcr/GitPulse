@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * How a terminal's history scrolls: the options GitPulse sets on xterm for
  * wheel feel, the "scrolled back" test the Latest-output button uses, a

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! 100% sign-in-free GitHub Issues `TaskSource` backed by `gh issue list` +
 //! `crate::github::{discover_github_remote, probe_gh_cli, gh_unavailable_reason}`.
 

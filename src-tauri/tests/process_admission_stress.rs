@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Process admission under adversarial concurrency.
 //!
 //! The property under test is not "the gate returns the right answer" — the

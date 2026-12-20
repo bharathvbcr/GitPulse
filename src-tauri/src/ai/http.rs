@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A minimal HTTP/1.1 client for talking to a local model server.
 //!
 //! It is deliberately small and deliberately restricted to loopback. GitPulse's

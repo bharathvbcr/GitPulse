@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Inert admission: a repository whose own Git setup names no program to run.
 //!
 //! Git runs code a repository names: a hook in `.git/hooks`, a `core.fsmonitor`

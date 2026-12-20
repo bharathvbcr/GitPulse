@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Who ended a terminal session, and a durable record of every session's life.
 //!
 //! Two pieces live here because they answer one question ("who closed my

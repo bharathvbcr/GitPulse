@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Two engine behaviours corrected in the wrapper, each behind its own switch, each shown
 //! failing with the switch off:
 //!

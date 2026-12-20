@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 #[cfg(feature = "gui")]
 #[path = "build_support/app_commands.rs"]
 mod app_commands;

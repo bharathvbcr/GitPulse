@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describeError } from "../ui/copy/describeFailure";
 /**
  * The one subscription to the host's `workbench-changed` event.

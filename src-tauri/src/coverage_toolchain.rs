@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The coverage toolchain vocabulary, owned in one place.
 //!
 //! Two subsystems have to agree, exactly, about what coverage generation is

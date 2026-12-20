@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 set -euo pipefail
 
 # Build Rust FFI native libraries (`src-tauri/crates/waylode-protocol`) for Waylode Mobile:

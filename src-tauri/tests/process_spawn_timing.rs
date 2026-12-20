@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Isolated end-to-end timing contract for the production bounded-process seam.
 //!
 //! This lives in its own integration-test executable because the library suite

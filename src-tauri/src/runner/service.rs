@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The runner service: adding and probing runners, moving a repository's work
 //! to one, starting and reconnecting an agent session there, stopping it, and
 //! bringing the work back.

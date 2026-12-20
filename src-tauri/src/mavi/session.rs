@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One Mavi thread's agent process and everything the host keeps about it.
 //!
 //! Four threads per session, none of which can block a Tauri command:

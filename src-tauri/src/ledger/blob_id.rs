@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Git blob object ids computed in process.
 //!
 //! `git hash-object --stdin` of a byte string is the hash of

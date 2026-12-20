@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks of the HEAD and base lookup cache (ft-cd18575e). Every
 //! test compares the cached read to `git rev-parse` asked directly, after each
 //! move. `eager` removes the racy window so only the stamp itself is under

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Turn Kingfisher's envelope into the report the panel renders.
 //!
 //! Everything here is pure over its inputs — the Git listings arrive as a

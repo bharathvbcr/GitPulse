@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Folds Claude Code's stream-json lines (and the host's `mavi_*` markers) into
  * a {@link ThreadState}. Mutates the state it is given, so a Svelte `$state`

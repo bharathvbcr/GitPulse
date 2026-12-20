@@ -1,4 +1,6 @@
 #![no_main]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 //! Canonical JSON and signing-byte construction over arbitrary text. None of it
 //! may panic, and canonical output must be a fixed point of canonicalization.

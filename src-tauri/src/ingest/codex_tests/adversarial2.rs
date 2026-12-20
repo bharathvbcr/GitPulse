@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Round-2 adversarial review of lane W3-L5 (the round-1 fixes). Synthetic
 //! fixtures only. A failing test names a defect in the lane code; a passing
 //! one records a held invariant. Failing tests are meant to stay red.

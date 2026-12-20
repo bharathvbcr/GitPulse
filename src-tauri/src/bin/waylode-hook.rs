@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Waylode hook executable.
 //!
 //! One binary, dispatched by its first argument, reading the host's hook JSON
@@ -2139,9 +2142,12 @@ mod tests {
             remove_waylode_hooks_from_settings,
         };
 
+        /// One recorded CLI call: program, arguments, extra environment.
+        type RecordedCall = (String, Vec<String>, Vec<(String, String)>);
+
         struct RecordingRunner {
-            adds: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
-            removes: RefCell<Vec<(String, Vec<String>, Vec<(String, String)>)>>,
+            adds: RefCell<Vec<RecordedCall>>,
+            removes: RefCell<Vec<RecordedCall>>,
             registered_cmd: RefCell<Option<String>>,
         }
         impl CliRunner for RecordingRunner {

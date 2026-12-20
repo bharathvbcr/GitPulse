@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W5b adversary pass over the signal guard (ft-1d9f44d5, lane commit a87a100c).
 //!
 //! Every test here states a claim of the lane and fails when the claim is

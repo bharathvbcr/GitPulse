@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which sibling ledgers consolidation has already imported, and as of when.
 //!
 //! Consolidating the family's pre-family ledgers is a migration: it matters the

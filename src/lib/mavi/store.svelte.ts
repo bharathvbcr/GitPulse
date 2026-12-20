@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Mavi's page-side state: thread records, host summaries, and the timelines
  * of the threads opened in this run. One instance for the app.

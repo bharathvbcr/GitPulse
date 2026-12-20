@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Option A scoped child terminal orchestration (`MCP` + `gitpulse-hook term`).
 //!
 //! Security boundary:

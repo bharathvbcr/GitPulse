@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Idle Docker Desktop freeze rule for Keep Awake.
 //!
 //! Only allows freezing Docker Desktop when:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { isImeComposition } from "../keyboard/imeGuard";
 import { isPromptLauncher } from "./launchRequests";
 import type { LauncherKind } from "./tabs";

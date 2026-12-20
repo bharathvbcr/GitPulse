@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Local-only configuration, single-owner lock helpers (`wayloded-relay.lock`),
 //! and dynamic trusted-workspace discovery for `wayloded`.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OS-observed process creation identity, captured while the PTY still owns the
 //! unreaped child. A saved PID alone is never termination or ownership proof.
 //!

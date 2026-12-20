@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W3c adversary pass on the hook's half of the durable record of notify
 //! replies it stopped waiting for (ft-6d8ff969, item 4).
 //!

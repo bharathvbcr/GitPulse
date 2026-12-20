@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for the storage walkers (W6-L5, ft-eeb28bf6 review).
 //!
 //! Tests named `BREAK_*` are expected to FAIL on the reviewed tree: each one

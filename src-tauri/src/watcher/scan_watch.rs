@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Watches the app keeps on worktrees no tab watches, so the status cell can
 //! answer a scan of an unchanged worktree without reading it.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The scanner behind `tests/str_tail_slices.rs`: finds index expressions that
 //! cut a value by `len() - N`, the shape that panics on a multi-byte character.
 //!

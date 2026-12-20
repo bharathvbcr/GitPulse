@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Fail-closed persistence for Keep Awake session state (`<config>/awake/session.json`).
 //!
 //! # Security & Durability Invariants

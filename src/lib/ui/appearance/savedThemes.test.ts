@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { MAX_SAVED_THEMES, readSavedThemes, savedThemeKey, withSavedTheme, withoutSavedTheme } from "./savedThemes";
 import { THEME_SCHEMA_ID, validateTheme, type GitPulseTheme } from "./themeSchema";

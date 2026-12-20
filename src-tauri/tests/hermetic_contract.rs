@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hermetic test environment is only as good as its coverage: a suite that
 //! does not run in it reads the developer's git config, `~/.claude`, trust
 //! store and `tools.json`, and a raw `set_var` is a process-global write nothing

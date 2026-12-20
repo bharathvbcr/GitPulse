@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A child spawned through orchestration is shown by the view that adopts it
 //! (`attach_session`). A child that starts at a size other than the one it is
 //! shown at is resized on adoption, which sends it a `SIGWINCH` and has a

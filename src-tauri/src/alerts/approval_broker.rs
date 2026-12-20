@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Presence-gated universal Claude `PermissionRequest` approval broker and
 //! read-only human-issuance verification service (`approval-broker.sock`).
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Opt-in hardened `SSH_AUTH_SOCK` indirection with same-UID verification,
 //! `(dev, ino, mode, ctime, ctime_nsec)` TOCTOU fingerprinting, non-blocking
 //! socket probing, atomic temp-symlink + `rename` swap, and lease failover.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { derived, get } from "svelte/store";
 import type { DensityMode } from "../canvas/GraphRenderer";
 import { rowDensity, type Density } from "../ui/appearance/density";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded length-prefixed JSON wire protocol for `waylode-cred-broker`.
 //!
 //! Transport is strictly POSIX Unix domain sockets (`AF_UNIX`, `SOCK_STREAM`)

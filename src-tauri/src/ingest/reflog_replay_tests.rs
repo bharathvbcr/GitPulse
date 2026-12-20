@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CARD 27 (ft-9d043f74...4671), S6-08 and S6-10: what reflog replay records
 //! across passes, across a crash and across two processes. Each test names the
 //! acceptance criterion it holds. They use real Git, with the committer date

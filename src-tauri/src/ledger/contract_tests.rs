@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `contracts/event.schema.json` against what this crate actually serializes.
 //!
 //! GitPulse owns the ledger event contract, and nothing held the two together:

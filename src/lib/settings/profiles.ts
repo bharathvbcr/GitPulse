@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { isViewTab, VIEW_TABS, type ViewTab } from "../repos/persist";
 import type { GlobalSurfaceName } from "../features/catalog";
 import { reconcileDisabled } from "../features/clamp";

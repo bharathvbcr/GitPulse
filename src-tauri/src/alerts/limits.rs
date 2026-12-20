@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How fast one session, or the class of reports from outside any terminal,
 //! may report through the hook socket.
 //!

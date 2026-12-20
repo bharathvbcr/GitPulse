@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The one owner of "may GitPulse quit now?".
 //!
 //! Every way to quit reaches [`begin`]: the status menu's Quit item, the main

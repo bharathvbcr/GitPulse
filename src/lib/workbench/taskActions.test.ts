@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { deleteTask, task, WorkbenchError, type Task } from "./client";
 import { DEFERRED_DELETE_MS, TaskBatch, TASK_ACTION_TIMEOUT_MS, MAX_TASK_SELECTION, defer, describeTaskAction } from "./taskActions";

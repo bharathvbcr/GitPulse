@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The claim store under concurrent hook processes and at its compaction
 //! threshold. Each child process is this test binary re-run with an
 //! environment variable, because the hook is one process per edit and the lock
@@ -33,6 +36,7 @@ fn realistic(tag: &str, i: usize, ts: u64) -> FileClaim {
         cwd: Some(
             "/Users/someone/Code/devtools/GitPulse/.gitpulse/worktrees/b1106w9-claims".into(),
         ),
+        claimed_symbols: Vec::new(),
     }
 }
 

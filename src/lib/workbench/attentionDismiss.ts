@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Dismiss and restore for the Tasks inbox. The store owns what a dismissal means
  * (`attention.update`: Active and Unread leave dismissed notices out, All keeps

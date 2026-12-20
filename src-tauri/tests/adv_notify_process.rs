@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W7-L3 adversarial review: `gitpulse-hook notify` as a process, attacked on
 //! quiet exit, session-id shapes, slow and oversized writers, and per-call
 //! cost. `GITPULSE_TEST_HOOK` names a different binary to run against.

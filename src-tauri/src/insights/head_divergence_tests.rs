@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The snapshot's per-HEAD divergence read is cached by the immutable
 //! `(head, base)` pair: a steady-state snapshot spawns no `rev-list`, one moved
 //! HEAD costs exactly one, and a cold cache past the per-pass cap is reported

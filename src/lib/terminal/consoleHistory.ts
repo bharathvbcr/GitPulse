@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { TerminalRunResult } from "./runResult";
 export const CONSOLE_COMMAND_LIMIT = 64 * 1024;
 const encoder = new TextEncoder();

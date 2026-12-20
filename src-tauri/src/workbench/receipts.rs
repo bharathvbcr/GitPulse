@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A terminal run's receipts, and the ones storage refused to take.
 //!
 //! The native observer is the only witness to how a task terminal's process

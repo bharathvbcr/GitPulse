@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The listing half of cargo-nextest's custom-harness protocol, for a
 //! `harness = false` target that runs as one test, and libtest's name filter.
 //!

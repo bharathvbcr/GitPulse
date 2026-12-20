@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The resource profile: how much this machine can afford GitPulse to hold,
 //! derived once from what the sensor already measures.
 //!

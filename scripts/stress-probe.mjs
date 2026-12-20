@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Runs one harness/stress.html query in headless Chrome and prints the probe
 // result it records: `node scripts/stress-probe.mjs "<query>" [seconds]`.
 //

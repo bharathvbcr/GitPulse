@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The canonical owner of "what multi-step operation is this repository in the
 //! middle of, and how does the user get out of it".
 //!

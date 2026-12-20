@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { fileHistoryQuery, loadFileHistory, MAX_FILE_HISTORY, WHITESPACE_PATH_REASON } from "./fileHistory";
 

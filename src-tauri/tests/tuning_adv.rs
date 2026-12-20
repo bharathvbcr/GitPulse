@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the tuning advisor and its gated apply (card
 //! ft-6b68be32). Each test states the attack and the outcome it requires; the
 //! ones marked BREAKS fail on the lane as reviewed.

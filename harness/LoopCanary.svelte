@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   // SENSITIVITY CONTROL — deliberately reproduces the defect, so a "no loops
   // found" result from the stress harness can be distinguished from a harness

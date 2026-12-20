@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Size bounds on content the webview hands to a command.
 //!
 //! A buffer arrives as a JSON string and is then copied again on the Rust side

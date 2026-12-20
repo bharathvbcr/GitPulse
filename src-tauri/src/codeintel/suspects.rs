@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! "Which commits could have caused this?" — blame joined to the code graph.
 //!
 //! The order of operations is the whole argument. A blame-first tool reads a

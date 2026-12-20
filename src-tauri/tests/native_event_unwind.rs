@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Real Tao Objective-C callbacks must let AppKit exceptions reach their native catcher.
 //! Each case runs on a fresh process's main thread; a foreign-unwind abort cannot
 //! be caught by libtest, and AppKit requires the process main thread.

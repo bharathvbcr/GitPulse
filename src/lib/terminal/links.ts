@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Linkification for terminal output: which spans of a rendered line are
  * openable, and what opening them is allowed to mean.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `host-load.v1`: the snapshot the sampler publishes for every GitPulse
 //! process to read without asking the app.
 //!

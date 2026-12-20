@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The readings one sample carries, and the seam that produces them.
 //!
 //! Every reading is a [`Reading`]: a value, or the reason there is none. A

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A webview's content process died (WebKit crashed, ran out of memory, or was
 //! killed). The window is left blank until its page is loaded again.
 //!

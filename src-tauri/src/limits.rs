@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Process resource limits, raised once at startup.
 //!
 //! A GUI launch on macOS inherits launchd's soft `RLIMIT_NOFILE` of 256

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Centralized Waylode directory layout (`PathLayout`) with Linux XDG separation.
 //!
 //! Three distinct roots separate user configuration, durable mutable state, and
@@ -20,9 +23,12 @@
 //!      `$XDG_RUNTIME_DIR/waylode` (falling back to `<state_dir>/run` when
 //!      `XDG_RUNTIME_DIR` is unset/empty/relative).
 
-use crate::env_compat::{absolute_base, var_os_compat, xdg_base};
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+use crate::env_compat::xdg_base;
+use crate::env_compat::{absolute_base, var_os_compat};
 use sha2::{Digest as _, Sha256};
 use std::ffi::OsString;
+#[cfg(any(test, not(any(target_os = "macos", target_os = "windows"))))]
 use std::fs;
 use std::path::{Path, PathBuf};
 

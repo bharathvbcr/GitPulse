@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial attacks on the `msg_id` retry rule of `post_peer_message`: a reused id is the same
 //! message only when sender, recipient, kind, thread and body all match under the bus's own
 //! identity rules (trim only; no case folding, no Unicode normalisation).

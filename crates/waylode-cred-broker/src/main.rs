@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-cred-broker` — per-VM ephemeral in-memory credential broker.
 //!
 //! Reads a sealed JSON credential bundle once at startup from `--stdin` or

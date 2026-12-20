@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for `run_process_awaiting_background_budget` (ft-f815889e):
 //! the bounded wait of an agent's MCP read, its reserve, its cancellation, the
 //! write churn it adds to the shared record, and what it does to a Reactive

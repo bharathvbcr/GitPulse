@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Dual-read environment variable helpers for the GitPulse -> Waylode transition.
 //!
 //! New `WAYLODE_*` variables always take precedence over legacy `GITPULSE_*`

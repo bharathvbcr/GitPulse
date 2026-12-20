@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { expectedSignatureNames, signedInstallerNames } from "./check-release-assets.mjs";
 import {
@@ -533,5 +536,29 @@ describe("labs channel support", () => {
     run(g, { action: "withdraw", tag: "labs-0.2.6-labs.1", reason: "withdraw labs" });
     expect(g.channelVersion("labs")).toBe("0.2.6-beta.1");
     expect(g.channelVersion("nightly")).toBe("0.2.6-beta.1");
+  });
+});
+
+describe("dual-repository allowlist", () => {
+  it("supports dry-run manifest publishing for both bharathvbcr/GitPulse and bharathvbcr/GitPulse-labs and blocks unauthorized repos", () => {
+    const gPrimary = setup();
+    add(gPrimary, { version: "0.2.6" });
+    const primaryDry = run(gPrimary, { tag: "v0.2.6", repo: "bharathvbcr/GitPulse", dryRun: true });
+    expect(primaryDry.dryRun).toBe(true);
+    expect(primaryDry.plan.some((p) => p.channel === "stable" && p.write)).toBe(true);
+
+    const gLabs = setup();
+    add(gLabs, { version: "0.2.6-labs.1" });
+    const labsDry = run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/GitPulse-labs", dryRun: true });
+    expect(labsDry.dryRun).toBe(true);
+    expect(labsDry.plan.some((p) => p.channel === "labs" && p.write)).toBe(true);
+
+    // Unauthorized repository slugs must be rejected.
+    expect(() => run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "evil/GitPulse", dryRun: true })).toThrow(
+      /refusing to publish manifests/,
+    );
+    expect(() => run(gLabs, { tag: "labs-0.2.6-labs.1", repo: "bharathvbcr/other", dryRun: true })).toThrow(
+      /refusing to publish manifests/,
+    );
   });
 });

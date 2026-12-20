@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The Codex transcript source, end to end: synthetic rollouts (the structure
 //! of what Codex CLI 0.149.1 writes, with invented content) through the whole
 //! pass into a ledger. Nothing here reads a real `~/.codex` or `~/.claude`.

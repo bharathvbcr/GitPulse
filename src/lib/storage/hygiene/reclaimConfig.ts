@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { CleanerConfig, CloneBudget, ReclaimScopes } from "./globalTypes";
 
 /** The backend's defaults (policy version 2: worktree caches and agent scratch builds on, the rest off). The wire omits `scopes` and `clone_budget` while they sit at them, and omits `agent_scratch_builds` while it is on, so an explicit `false` is always present on the wire. A default is never a run's approval: no run uses a scope until a person has previewed the set. */

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Structural supernode coarsening for deep commit histories.
 //!
 //! Loading 100k commits materializes every row in JSON and across the IPC

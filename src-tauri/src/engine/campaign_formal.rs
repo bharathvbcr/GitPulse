@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Formal state-machine model, runtime invariant verifier, and read-only audit
 //! surface for multi-agent `GitPulse` worktree campaigns:
 //! 1. Hierarchical single-writer file/directory lease disjointness,

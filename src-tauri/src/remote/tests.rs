@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unit and integration tests for local-only `crate::remote::*` stubs,
 //! configuration loading, workspace discovery, and `codex_app_server`.
 

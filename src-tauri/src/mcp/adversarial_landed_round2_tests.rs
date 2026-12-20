@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review (round 2) of the `waylode_landed` MCP surface: argument
 //! validation at the trust boundary and what a hostile revision can do once it
 //! is let through.

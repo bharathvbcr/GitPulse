@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Branch churn that outlives the process that measured it.
 //!
 //! `branch_stats` measures each branch with a `diff --shortstat` against the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration coverage for the desktop shell's repository resolution.
 //!
 //! Most of `desktop/` needs a Tauri runtime, but `cmd_resolve_git_root` does

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Stopping the jobs of a terminal that is being closed.
 //!
 //! A close hangs up every process group of the terminal's session, gives them

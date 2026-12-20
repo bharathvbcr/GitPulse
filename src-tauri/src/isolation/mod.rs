@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Waylode Isolation Engine (Native / Contained / Container postures).
 //!
 //! Architecture overview: `docs/design/ISOLATION_TIERS.md`.

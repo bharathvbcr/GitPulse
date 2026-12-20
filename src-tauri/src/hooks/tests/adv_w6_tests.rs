@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W6-L1 adversarial review of the pre-edit collision guard (ft-9cfd5574).
 //!
 //! For a headless agent an Ask is a deny and a silent answer is a green light,

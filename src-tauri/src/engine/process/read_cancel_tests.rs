@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A read whose callers have all gone is stopped; a read with a caller left is
 //! not. Children are real processes the tests start themselves and address by
 //! the pid their script writes down; nothing is ever signalled by name.

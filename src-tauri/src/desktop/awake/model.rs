@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Domain models, configuration, persisted state, and IPC DTOs for the macOS
 //! lid-closed Keep Awake subsystem.
 

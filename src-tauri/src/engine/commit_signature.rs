@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Does a commit carry a signature, and does it verify?
 //!
 //! Two different questions with two different costs, kept apart on purpose.

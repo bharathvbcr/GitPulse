@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Long-lived background threads that report their own panics.
 //!
 //! The panic hook only logs, so a panic in a thread that nothing joins ended

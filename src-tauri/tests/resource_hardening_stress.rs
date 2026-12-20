@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial pressure on the resource bounds.
 //!
 //! Each test here tries to *defeat* a guard rather than confirm it: cuts placed

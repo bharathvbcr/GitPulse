@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure logic behind the crash dialog: what the report says, how it is trimmed
  * to fit a URL, and what may be posted.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { DiagnosticsStore } from "./diagnostics";
 
 /** A navigation whose view settles this late is reported; the responsiveness probe's lag threshold. */

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for ft-38ec498d (transcripts under every Claude config
 //! directory): what a pass does when a config directory vanishes, dangles, is
 //! spelled many ways, cannot be read, or is named oddly. A test left `#[ignore]`

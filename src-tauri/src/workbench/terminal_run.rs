@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::{
     announce, claude_hook, query, receipts, terminal_command, terminal_launch, WorkbenchError,
     WorkbenchState,

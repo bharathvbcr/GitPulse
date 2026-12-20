@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Fixes from the review of phase 1: each test here fails against the code
 // before its fix. A child of `relief_tests`, sharing its rigs and fakes.
 

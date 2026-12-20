@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Plan and apply against a temp HOME and a recording runner; the real `~` and
 //! the real agent CLIs are never touched.
 

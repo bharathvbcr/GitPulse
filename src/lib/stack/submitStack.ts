@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { BranchInfo } from "../branches/types";
 import type { PullRequestInfo } from "../github/types";
 import type { StackedBranchNode } from "./types";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native profile adapter. Manvi owns every schema, query and transaction.
 //! Data reads never start a model, watcher or execution lease holder. Resuming
 //! saved automatic work uses an explicit, bounded wake request to the Go host.

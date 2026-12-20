@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Upgrade-path cases for `client.rs`: a mock protocol-v4 host that answers Hello
 //! and Retire, and the legacy-directory probe. A separate file so the raw thread
 //! scan in `tests/supervised_threads.rs` sees it as test-only code.

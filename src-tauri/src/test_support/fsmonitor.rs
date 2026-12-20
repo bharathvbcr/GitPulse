@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Owner of git's built-in fsmonitor daemon for a test repository.
 //!
 //! `core.fsmonitor=true` makes every git command that reads the repository

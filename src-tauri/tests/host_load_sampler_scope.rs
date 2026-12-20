@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The host-load sampler runs only in the GitPulse app process.
 //!
 //! The ruling this pins: `gitpulsed`, the agent server and the hooks never

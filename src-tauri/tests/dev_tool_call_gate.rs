@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The agent hook's Bash gate, asked about the shell fallbacks agents reach for
 //! when MCP is unavailable: `dev tool call …` (DevCouncil) and
 //! `gitpulse-mcp call …` (GitPulse's own shell route). ft-a4bb9f73, criterion 1.

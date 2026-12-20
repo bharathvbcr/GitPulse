@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Path resolution and bounded read-only browsing for non-git folders in File Explorer.
 //!
 //! File Explorer can resolve an arbitrary user-pasted disk path (inside the active

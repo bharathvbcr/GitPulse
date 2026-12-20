@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `host-load-trace.v1`: a bounded ring of the last three hours of host load,
 //! written beside `host-load.v1` so that what the machine looked like before a
 //! crash survives the reboot.

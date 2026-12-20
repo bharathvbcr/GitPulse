@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Mavi: a chat-first surface for coding agents.
 //!
 //! Every other agent Waylode hosts is a terminal. Mavi runs Claude Code in

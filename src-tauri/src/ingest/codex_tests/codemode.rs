@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Code-mode rollouts read by the JavaScript grammar: what is recorded, what is
 //! counted and why, end to end. The attack suite of the old scanner lives in
 //! `adversarial` (p07, p09) and `adversarial2` (l01-l04).

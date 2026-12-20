@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The hand-off between Mavi and the terminal dock, with the dock, the
  * repository tabs and the Mavi store faked. What matters is the order: one

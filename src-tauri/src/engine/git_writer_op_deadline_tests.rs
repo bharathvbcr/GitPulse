@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The asker's deadline on an op snapshot: the app refuses to capture state
 //! once the asker has stopped waiting (no ref, no snapshotted row), keeps as a
 //! normal snapshot any state it captured in time, and ties its ledger rows to

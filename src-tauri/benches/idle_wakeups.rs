@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Idle wakeups per second of the GitPulse process, with N idle terminal
 //! sessions.
 //!

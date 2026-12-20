@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Linked worktrees nobody is using any more, reported with what removing each
 //! would free. Read-only: nothing here removes a worktree. Removal is a person's
 //! click through the existing guarded `cmd_remove_worktree`, or the cleaner's

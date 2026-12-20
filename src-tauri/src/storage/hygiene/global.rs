@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! App-wide policy, durable scheduling, bounded runs and shared UI state.
 //! No UI timer owns deletion; the native worker survives page changes.
 use super::{discovery, tree};

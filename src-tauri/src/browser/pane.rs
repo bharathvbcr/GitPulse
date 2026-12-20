@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! macOS hosting of browser panes: raw wry child webviews over the main
 //! window's content, keyed by session id and owned by the main thread. See the
 //! module docs in `browser/mod.rs` for why they are raw wry.

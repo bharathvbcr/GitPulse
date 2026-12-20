@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { deleteTask, explainError, getTask, newID, putTask, taskDraft, taskWrite, WorkbenchError, STATUSES, STATUS_LABELS, type Task, type TaskCard, type TaskDraft, type TaskStatus } from "./client";
 import { plural } from "../format";
 import { withDeadline } from "../async/deadline";

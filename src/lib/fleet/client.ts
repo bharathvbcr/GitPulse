@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Fleet grid's IPC seam, and the mapping from each view's own scan report
  * into the flat metric row the grid caches.

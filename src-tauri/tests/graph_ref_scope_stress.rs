@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial and scale tests for the graph's ref scope.
 //!
 //! `graph_ref_scope.rs` proves the intended behaviour on a realistic topology.

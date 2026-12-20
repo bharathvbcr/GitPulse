@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The ledger's connection lifecycle and write paths, attacked with real
 //! SQLite files, several connections and several processes.
 

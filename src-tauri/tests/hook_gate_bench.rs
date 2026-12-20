@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Benchmark: what the command gate costs per call, with and without the app.
 //!
 //! Ignored by default; it measures, it does not assert. Run it against a

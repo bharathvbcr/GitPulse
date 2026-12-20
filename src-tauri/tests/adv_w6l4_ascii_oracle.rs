@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! W6-L4 adversarial review (ft-181d43a9): for ASCII input the new
 //! `strip_suffix_ascii_ci` call sites must behave exactly like the slices they
 //! replaced. The oracles below are the OLD implementations, copied verbatim

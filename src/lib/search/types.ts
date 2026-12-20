@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** One matching line (Rust `engine::content_search::ContentMatch`). */
 export interface ContentMatch {
   path: string;

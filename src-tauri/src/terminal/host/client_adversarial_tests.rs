@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial cases for ft-67f95e2d item 8: `Host::knows` answered from the
 //! client's snapshot (`Inner.proxies`, `Inner.adopted`).
 //!

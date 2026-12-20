@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The status bar's notice that `git status` stopped answering. The poll that
  * raises it is covered in stores/__tests__/repoStore.statusPoll.test.ts and the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `runners.json`: the registry of the runners the person added and the
 //! sessions GitPulse started on them. It sits beside `cloud-vms.json` in the
 //! per-user config directory and holds nothing secret: SSH keys stay in

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The close guard counts a tab's live terminals under the store's own path
  * identity, not a second, platform-guessed one. A store told the volume is

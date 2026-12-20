@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for the "never record a pass for a check that did not
 //! happen" change: runner summaries, cargo scope shapes, and the verdict.
 

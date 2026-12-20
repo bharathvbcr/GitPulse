@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial filesystem scenarios for the coverage scanner: special files,
 //! permission walls, symlink escapes, boundary sizes, workspace floods, and
 //! concurrent hammering. Complements the parser-level corpus in

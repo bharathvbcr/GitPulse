@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { EffectiveIsolation } from "../isolation/types";
 import type { PolicyVerdict } from "../stores/harnessStore";
 

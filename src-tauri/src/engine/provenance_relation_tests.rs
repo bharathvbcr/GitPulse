@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `distance` is kept as measured and the relation to the base is additive.
 //! Real git, in temporary repositories.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-process repository status via `gix`, producing `git status --porcelain=v1 -u -z` bytes.
 //!
 //! `gix 0.90.0` does not talk to `fsmonitor--daemon`, avoiding Apple Git's

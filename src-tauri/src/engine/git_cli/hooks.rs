@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The budget for git subcommands that run repository hooks, and the cancel
 //! switch the UI holds while one is running.
 //!

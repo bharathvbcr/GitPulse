@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The runner service against a fake runner: a `fake-ssh` that runs the remote
 //! command as a folder-per-alias "machine", a fake tmux and a fake agent, with
 //! real git on both sides. No network, no real ssh and no real tmux (one test
