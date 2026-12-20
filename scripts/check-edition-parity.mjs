@@ -8,13 +8,17 @@
  *   1. `contracts/edition-boundary.schema.json` (and `contracts/public-boundary-denylist.json`)
  *      match their recorded SHA-256 in `contracts/CHECKSUMS` (and the spec copy).
  *   2. Every Labs-only path in `contracts/public-boundary-denylist.json` is absent.
- *   3. Rust `Tier::as_str` in `src-tauri/src/remote/config.rs` matches all wire tiers.
+ *   3. Static source scan confirms no proprietary Labs crate names, Tauri command IDs,
+ *      or internal Labs domains exist in Primary source directories.
+ *   4. Rust `Tier::as_str` in `src-tauri/src/remote/config.rs` matches all wire tiers.
  * - `--mode labs` (GitPulse-labs):
  *   1. `contracts/edition-boundary.schema.json` matches `contracts/CHECKSUMS` and spec copy.
  *   2. Rust `RelayCapability` and `Tier::as_str` match `edition-boundary.schema.json` 1-to-1.
  *   3. Rust `src-tauri/src/features/registry.rs` settings surfaces match `src/lib/features/client.ts`.
  *   4. Sibling `contracts/edition-boundary.schema.json` is byte-for-byte identical.
- *   5. Every differing shared `src/**\/*.svelte` component is in `contracts/svelte-parity-allowlist.json`
+ *   5. Every Labs-only path in `GitPulse-labs` is covered by `contracts/public-boundary-denylist.json`
+ *      with no stale entries.
+ *   6. Every differing shared `src/**\/*.svelte` component is in `contracts/svelte-parity-allowlist.json`
  *      with no stale allowlist entries.
  *
  * Pass `--require-sibling` in CI so a missing sibling checkout fails closed
@@ -344,6 +348,133 @@ export function checkLocalContractChecksum(repoRoot) {
   return { reader, verdict: "match", detail: `sha256 ${actualHash.slice(0, 12)}` };
 }
 
+const DENYLIST_IGNORED_DIRS = new Set([
+  ".git",
+  "node_modules",
+  "target",
+  "dist",
+  "build",
+  ".svelte-kit",
+  ".cache",
+  "coverage",
+  ".turbo",
+  ".next",
+  ".expo",
+  ".vite",
+  "test-results",
+  "playwright-report",
+  "__pycache__",
+  ".venv",
+]);
+
+const DENYLIST_IGNORED_FILES = new Set([".DS_Store", "Thumbs.db"]);
+
+const SYMBOL_SCAN_SOURCE_DIRS = ["src", path.join("src-tauri", "src"), "crates", path.join("src-tauri", "crates")];
+const SYMBOL_SCAN_MANIFESTS = ["Cargo.toml", path.join("src-tauri", "Cargo.toml")];
+const SYMBOL_SCAN_EXTENSIONS = new Set([".rs", ".ts", ".mts", ".js", ".mjs", ".svelte", ".toml"]);
+const SYMBOL_SCAN_SKIP_DIRS = new Set([...DENYLIST_IGNORED_DIRS, "fixtures", "testdata"]);
+
+/** @type {Array<{ category: string, pattern: RegExp }>} */
+export const LABS_SYMBOL_PATTERNS = [
+  // Proprietary Labs crate names (hyphenated Cargo names and Rust module paths)
+  { category: "labs-crate", pattern: /\bwaylode-mobile-ssh\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_mobile_ssh\b/ },
+  { category: "labs-crate", pattern: /\bwaylode-ptyd-client\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_ptyd_client\b/ },
+  { category: "labs-crate", pattern: /\bwaylode-ptyd-proto\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_ptyd_proto\b/ },
+  { category: "labs-crate", pattern: /\bwaylode-grant-panel\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_grant_panel\b/ },
+  { category: "labs-crate", pattern: /\bwaylode-session\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_session::/ },
+  { category: "labs-crate", pattern: /\bwaylode-term-render\b/ },
+  { category: "labs-crate", pattern: /\bwaylode_term_render\b/ },
+  // Proprietary Labs Tauri command identifiers
+  { category: "labs-tauri-cmd", pattern: /\bcmd_account_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_team_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_vault_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_email_(?:sync|source)[a-z0-9_]*\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_mobile_pair_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_connector_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_settings_sync_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_task_share_[a-z0-9_]+\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_features_list\b/ },
+  { category: "labs-tauri-cmd", pattern: /\bcmd_feature_set_[a-z0-9_]+\b/ },
+  {
+    category: "labs-tauri-cmd",
+    pattern: /\bcmd_sync_(?:status|setup_first_device|request_pairing|pairing_status|approve_pairing|reject_pairing|revoke_device|list_devices|rotate_key)\b/,
+  },
+  // Internal Labs domains
+  { category: "labs-domain", pattern: /\brelay\.waylode\.dev\b/ },
+  { category: "labs-domain", pattern: /\blabs\.waylode\.dev\b/ },
+  { category: "labs-domain", pattern: /\bcredits\.waylode\.dev\b/ },
+  { category: "labs-domain", pattern: /\bapi\.waylode\.dev\b/ },
+  { category: "labs-domain", pattern: /\bcloud\.waylode\.dev\b/ },
+  { category: "labs-domain", pattern: /\brelay\.lapi\.day\b/ },
+];
+
+/**
+ * Walks a repository root and collects POSIX-normalized relative file paths
+ * and ancestor directory paths, skipping build/VCS artifacts.
+ * @param {string} root
+ * @returns {{ files: Set<string>, dirs: Set<string> }}
+ */
+function walkRepoTree(root) {
+  /** @type {Set<string>} */
+  const files = new Set();
+  /** @type {Set<string>} */
+  const dirs = new Set();
+  /** @param {string} dir @param {string} relPrefix */
+  const walk = (dir, relPrefix) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      if (entry.isDirectory()) {
+        if (DENYLIST_IGNORED_DIRS.has(entry.name)) continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        walk(path.join(dir, entry.name), rel);
+      } else if (entry.isFile() || entry.isSymbolicLink()) {
+        if (DENYLIST_IGNORED_FILES.has(entry.name)) continue;
+        const rel = relPrefix ? `${relPrefix}/${entry.name}` : entry.name;
+        files.add(rel);
+        const parts = rel.split("/");
+        for (let i = 1; i < parts.length; i++) {
+          dirs.add(parts.slice(0, i).join("/"));
+        }
+      }
+    }
+  };
+  if (existsSync(root)) walk(root, "");
+  return { files, dirs };
+}
+
+/**
+ * Compares `labsRoot` against `primaryRoot` and returns the deterministic,
+ * sorted list of collapsed Labs-only paths (collapsing any directory that does
+ * not exist in `primaryRoot` to its shallowest Labs-only prefix).
+ * @param {string} labsRoot
+ * @param {string} primaryRoot
+ * @returns {string[]}
+ */
+export function computeLabsOnlyPaths(labsRoot, primaryRoot) {
+  const labs = walkRepoTree(labsRoot);
+  const primary = walkRepoTree(primaryRoot);
+  /** @type {Set<string>} */
+  const collapsed = new Set();
+  for (const rel of labs.files) {
+    if (primary.files.has(rel)) continue;
+    const parts = rel.split("/");
+    let chosen = rel;
+    for (let i = 1; i < parts.length; i++) {
+      const dir = parts.slice(0, i).join("/");
+      if (!primary.dirs.has(dir)) {
+        chosen = dir;
+        break;
+      }
+    }
+    collapsed.add(chosen);
+  }
+  return [...collapsed].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+}
+
 /**
  * Checks that none of the Labs-only paths listed in `contracts/public-boundary-denylist.json`
  * exist in `repoRoot`. Used in `--mode primary`.
@@ -379,6 +510,166 @@ export function checkPublicBoundaryDenylist(repoRoot) {
     };
   }
   return { reader, verdict: "match", detail: `${denied.length} denylisted Labs paths absent` };
+}
+
+/**
+ * Verifies in `--mode labs` that every Labs-only path in `repoRoot` (relative to
+ * `siblingRoot`) is covered by `contracts/public-boundary-denylist.json` and that
+ * the denylist contains no stale (nonexistent in Labs or present in Primary) entries.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Labs-only paths vs public-boundary-denylist.json";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  const denylistPath = path.join(repoRoot, DENYLIST_REL);
+  if (!existsSync(denylistPath)) {
+    return { reader, verdict: "unverifiable", detail: `${DENYLIST_REL} is missing` };
+  }
+  let doc;
+  try {
+    doc = JSON.parse(readFileSync(denylistPath, "utf8"));
+  } catch (err) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `invalid denylist JSON: ${err instanceof Error ? err.message : String(err)}`,
+    };
+  }
+  const denied = doc?.denied_paths;
+  if (!Array.isArray(denied) || denied.length === 0 || denied.some((p) => typeof p !== "string" || p.trim() === "")) {
+    return { reader, verdict: "unverifiable", detail: "denylist manifest missing non-empty 'denied_paths' array" };
+  }
+
+  const expected = computeLabsOnlyPaths(repoRoot, siblingRoot);
+  const uncovered = expected.filter(
+    (rel) => !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
+  );
+  /** @type {string[]} */
+  const stale = [];
+  const seen = new Set();
+  for (const entry of denied) {
+    if (seen.has(entry)) {
+      stale.push(`${entry} (duplicate)`);
+      continue;
+    }
+    seen.add(entry);
+    if (!existsSync(path.join(repoRoot, entry))) {
+      stale.push(`${entry} (missing in Labs)`);
+    } else if (existsSync(path.join(siblingRoot, entry))) {
+      stale.push(`${entry} (exists in Primary)`);
+    }
+  }
+
+  if (uncovered.length > 0 || stale.length > 0) {
+    /** @type {string[]} */
+    const parts = [];
+    if (uncovered.length > 0) {
+      parts.push(`unlisted Labs-only paths (${uncovered.length}): ${uncovered.slice(0, 5).join(", ")}`);
+    }
+    if (stale.length > 0) {
+      parts.push(`stale denylist entries (${stale.length}): ${stale.slice(0, 5).join(", ")}`);
+    }
+    return { reader, verdict: "stale", detail: parts.join("; ") };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 stale)`,
+  };
+}
+
+/**
+ * Narrow allowlist for Primary files that reference the retired
+ * `relay.waylode.dev` hostname solely to document or assert its absence.
+ * @param {string} rel
+ * @param {string} line
+ * @param {string} category
+ * @param {string} matched
+ * @returns {boolean}
+ */
+function isAllowlistedSymbolMatch(rel, line, category, matched) {
+  if (category === "labs-domain" && matched === "relay.waylode.dev") {
+    if (rel === "src-tauri/src/remote/config.rs" && /^\s*\/\//.test(line)) return true;
+    if (rel === "src-tauri/src/remote/tests.rs") return true;
+  }
+  return false;
+}
+
+/**
+ * Runs a static scan across Primary source directories (excluding contract schemas,
+ * specs, and test fixtures) for proprietary Labs crate names, Tauri command
+ * identifiers, and internal Labs domains. Used in `--mode primary`.
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function checkPrimaryLabsSymbolScan(repoRoot) {
+  const reader = "Primary source scan for Labs symbols";
+  /** @type {string[]} */
+  const filesToScan = [];
+  /** @param {string} dir */
+  const walk = (dir) => {
+    for (const entry of readdirSync(dir, { withFileTypes: true })) {
+      const full = path.join(dir, entry.name);
+      if (entry.isDirectory()) {
+        if (SYMBOL_SCAN_SKIP_DIRS.has(entry.name)) continue;
+        walk(full);
+      } else if (entry.isFile()) {
+        if (SYMBOL_SCAN_EXTENSIONS.has(path.extname(entry.name))) {
+          filesToScan.push(full);
+        }
+      }
+    }
+  };
+  for (const sub of SYMBOL_SCAN_SOURCE_DIRS) {
+    const start = path.join(repoRoot, sub);
+    if (existsSync(start)) walk(start);
+  }
+  for (const manifest of SYMBOL_SCAN_MANIFESTS) {
+    const full = path.join(repoRoot, manifest);
+    if (existsSync(full)) filesToScan.push(full);
+  }
+
+  /** @type {string[]} */
+  const findings = [];
+  for (const full of filesToScan.sort()) {
+    const rel = path.relative(repoRoot, full).split(path.sep).join("/");
+    const lines = readFileSync(full, "utf8").split(/\r?\n/);
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      for (const { category, pattern } of LABS_SYMBOL_PATTERNS) {
+        const match = pattern.exec(line);
+        if (match && !isAllowlistedSymbolMatch(rel, line, category, match[0])) {
+          findings.push(`${rel}:${i + 1} (${category}: ${match[0]})`);
+          break;
+        }
+      }
+    }
+  }
+
+  if (findings.length > 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `proprietary Labs symbol(s) found in Primary source (${findings.length}): ${findings.slice(0, 5).join(", ")}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `scanned ${filesToScan.length} source files (0 proprietary Labs symbols)`,
+  };
 }
 
 /**
@@ -819,6 +1110,7 @@ export function collect(opts = {}) {
     const rows = [
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
+      checkPrimaryLabsSymbolScan(repoRoot),
       checkRelayCapabilityParity(repoRoot, "primary"),
       checkLocalDcStoreSchemaVersion(repoRoot),
     ];
@@ -835,6 +1127,7 @@ export function collect(opts = {}) {
     checkFeatureSurfaceParity(repoRoot),
     checkLocalDcStoreSchemaVersion(repoRoot),
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
+    checkLabsDenylistCoverage(repoRoot, siblingRoot, { requireSibling }),
     checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
