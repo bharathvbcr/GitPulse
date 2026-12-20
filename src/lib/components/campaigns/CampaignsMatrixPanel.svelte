@@ -806,7 +806,7 @@
                             onclick={() => void handleSelectDiffFile(file.path)}
                           >
                             <span class="truncate">{file.path}</span>
-                            <span class="shrink-0 text-textMuted">{file.status}</span>
+                            <span class="shrink-0 text-textMuted">{file.status_code}</span>
                           </button>
                         {/each}
                       {:else}
