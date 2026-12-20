@@ -462,6 +462,11 @@ impl Registration {
             Plan::Narrow(layout) => layout.paths.clone(),
         };
         if state.mux_slot.is_some() {
+            // The shared stream covers the whole root, but only the split
+            // ancestors' kqueue says a new top-level entry appeared; without
+            // it a narrowed plan would never be recomputed.
+            #[cfg(target_os = "macos")]
+            self.sync_ancestors(state, &plan)?;
             self.forwarder.filter.skip().event();
             let previous = std::mem::replace(&mut state.plan, plan);
             state.registered = paths;
