@@ -1333,11 +1333,12 @@ pub fn decode_minisign_pubkey(pubkey_b64: &str) -> Result<([u8; 8], [u8; 32]), U
     Ok((key_id, key_bytes))
 }
 
+/// The key id, the Ed25519 key and the endpoints `parse_updater_config` returns.
+pub type UpdaterConfig = ([u8; 8], [u8; 32], Vec<String>);
+
 /// Decodes and validates `plugins.updater.pubkey` and `plugins.updater.endpoints`
 /// from a `tauri.conf.json` document.
-pub fn parse_updater_config(
-    tauri_conf_json: &str,
-) -> Result<([u8; 8], [u8; 32], Vec<String>), UpdaterError> {
+pub fn parse_updater_config(tauri_conf_json: &str) -> Result<UpdaterConfig, UpdaterError> {
     let conf: serde_json::Value = serde_json::from_str(tauri_conf_json)
         .map_err(|e| UpdaterError::InvalidManifestJson(format!("invalid tauri.conf.json: {e}")))?;
     let updater = conf
@@ -1601,7 +1602,7 @@ pub fn channel_manifest_url(channel: Channel) -> String {
 /// credentials, and a bounded body cap.
 fn fetch_signed_manifest_https(url: &str, timeout: Duration) -> Result<String, UpdaterError> {
     let validated_url = validate_https_url(url)?;
-    let tls = crate::remote::tunnel::relay_tls_client_config()
+    let tls = crate::tls::client_config()
         .map_err(|e| UpdaterError::FetchFailed(format!("TLS setup failed: {e}")))?;
     let client = reqwest::Client::builder()
         .use_preconfigured_tls(rustls::ClientConfig::clone(&tls))
@@ -2047,7 +2048,7 @@ mod tests {
         )
         .expect("read check-release-assets.mjs");
         assert!(
-            script.contains("checksums: `Waylode_${version}_SHA256SUMS.txt`"),
+            script.contains("const checksums = `Waylode_${version}_SHA256SUMS.txt`;"),
             "scripts/check-release-assets.mjs no longer names the checksum asset this way"
         );
         assert_eq!(

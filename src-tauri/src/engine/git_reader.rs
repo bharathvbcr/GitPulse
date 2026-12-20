@@ -2356,6 +2356,7 @@ impl GitReader {
         )
     }
 
+    #[cfg(test)]
     fn commit_details_capped(
         repo_path: &str,
         commit_id: &str,

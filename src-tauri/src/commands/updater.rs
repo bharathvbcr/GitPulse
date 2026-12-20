@@ -27,7 +27,8 @@ pub async fn cmd_updater_channel_status() -> Result<UpdaterChannelStatus, IpcErr
 #[tauri::command(async)]
 pub async fn cmd_updater_set_channel(channel: String) -> Result<UpdaterChannelStatus, IpcError> {
     off_thread(move || {
-        let parsed = ReleaseChannel::parse(&channel).map_err(|e| CommandError::from(e.to_string()))?;
+        let parsed =
+            ReleaseChannel::parse(&channel).map_err(|e| CommandError::from(e.to_string()))?;
         let entitlement = oss_entitlement_state();
         set_channel_with_entitlement(parsed, &entitlement)
             .map_err(|e| CommandError::from(e.to_string()))?;
@@ -93,7 +94,8 @@ pub async fn cmd_updater_readiness(
     workload: Option<BusyWorkloadSnapshot>,
 ) -> Result<UpdateReadiness, IpcError> {
     off_thread(move || {
-        let parsed = ReleaseChannel::parse(&channel).map_err(|e| CommandError::from(e.to_string()))?;
+        let parsed =
+            ReleaseChannel::parse(&channel).map_err(|e| CommandError::from(e.to_string()))?;
         let update = ValidatedUpdate {
             version,
             channel: parsed,
@@ -115,13 +117,11 @@ pub async fn cmd_updater_apply(
     workload: Option<BusyWorkloadSnapshot>,
 ) -> Result<ApplySwapOutcome, IpcError> {
     off_thread(move || {
-        let staging_dir =
-            default_staging_dir().map_err(|e| CommandError::from(e.to_string()))?;
+        let staging_dir = default_staging_dir().map_err(|e| CommandError::from(e.to_string()))?;
         let staged = load_staged_update(&staging_dir)
             .map_err(|e| CommandError::from(e.to_string()))?
             .ok_or_else(|| CommandError::from("no staged update found".to_string()))?;
-        let pubkey =
-            compiled_updater_pubkey().map_err(|e| CommandError::from(e.to_string()))?;
+        let pubkey = compiled_updater_pubkey().map_err(|e| CommandError::from(e.to_string()))?;
         let install_kind = InstallKind::from_install_method(detect_install_method());
         let target_path = match install_target {
             Some(p) => PathBuf::from(p),
@@ -154,8 +154,7 @@ pub async fn cmd_updater_apply(
 #[tauri::command(async)]
 pub async fn cmd_updater_rollback() -> Result<RollbackOutcome, IpcError> {
     off_thread(|| {
-        let staging_dir =
-            default_staging_dir().map_err(|e| CommandError::from(e.to_string()))?;
+        let staging_dir = default_staging_dir().map_err(|e| CommandError::from(e.to_string()))?;
         rollback_last_swap(&staging_dir).map_err(|e| CommandError::from(e.to_string()))
     })
     .await

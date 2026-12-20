@@ -426,7 +426,11 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let dir_mode = std::fs::metadata(&staging_dir).unwrap().permissions().mode() & 0o777;
+        let dir_mode = std::fs::metadata(&staging_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         let file_mode = std::fs::metadata(&staged.staged_path)
             .unwrap()
             .permissions()
@@ -475,7 +479,10 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             &PolicyLoadOutcome::Absent,
             |_| Ok(()),
         );
-        assert!(matches!(err, Err(UpdaterError::UnsupportedInstallMethod(_))));
+        assert!(matches!(
+            err,
+            Err(UpdaterError::UnsupportedInstallMethod(_))
+        ));
     }
 
     // 6. Enterprise policy updates_disabled fails closed.
@@ -552,7 +559,11 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mode = std::fs::metadata(&install_target).unwrap().permissions().mode() & 0o777;
+        let mode = std::fs::metadata(&install_target)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         assert_eq!(mode, 0o755);
     }
 
@@ -574,7 +585,13 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         &pubkey,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
-        |p| if p.is_dir() { Ok(()) } else { Err("not a bundle".into()) },
+        |p| {
+            if p.is_dir() {
+                Ok(())
+            } else {
+                Err("not a bundle".into())
+            }
+        },
     )
     .expect("macOS .app bundle swap must succeed");
     assert!(mac_out.gatekeeper_preserved);
