@@ -11,6 +11,7 @@
  */
 import { invoke as defaultInvoke } from "../ipc/invoke";
 import type { ReconciledPeer } from "../agents/inboxTypes";
+import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
 import { leafPaneIds, type SplitGroup } from "./splitTree";
 
 /** One group as the backend takes it: backend session ids in pane order. */
@@ -180,5 +181,56 @@ export function createSplitPublisher(opts: {
       timer = null;
       pending = null;
     },
+  };
+}
+
+/**
+ * Starts polling agent peers for a panel's split groups while the panel is visible.
+ * Hidden panels skip both the initial fetch and the 30-second adaptive timer so
+ * background tabs cause zero idle IPC wakeups, and fetch immediately when visible.
+ */
+export function startSplitPeersPolling(opts: {
+  visible: boolean;
+  repoPath: string | null;
+  groups: readonly SplitPublishGroup[];
+  fetchPeers: (
+    repoPath: string,
+  ) => Promise<{ peers: readonly (CountedPeer & Pick<ReconciledPeer, "peer_id">)[] }>;
+  onUpdate: (peerIds: Record<string, string[]>, reach: Record<string, number>) => void;
+  onClear: () => void;
+  scheduleTimer?: (callback: () => void, intervalMs: number) => () => void;
+  soonMs?: number;
+  intervalMs?: number;
+}): () => void {
+  const { visible, repoPath, groups, fetchPeers, onUpdate, onClear } = opts;
+  if (!repoPath || groups.length === 0) {
+    onClear();
+    return () => {};
+  }
+  if (!visible) {
+    return () => {};
+  }
+  let cancelled = false;
+  const load = () =>
+    fetchPeers(repoPath).then(
+      (snapshot) => {
+        if (cancelled) return;
+        const byTerminal = livePeerIdsByTerminal(snapshot.peers);
+        onUpdate(byTerminal, reachableAgentsByGroup(groups, byTerminal));
+      },
+      () => {
+        if (cancelled) return;
+        onClear();
+      },
+    );
+  // Peers register a moment after their pane starts: look again shortly, then now and then.
+  const soon = setTimeout(() => void load(), opts.soonMs ?? 1_500);
+  const schedule = opts.scheduleTimer ?? createAdaptiveTimer;
+  const stopEvery = schedule(() => void load(), opts.intervalMs ?? 30_000);
+  void load();
+  return () => {
+    cancelled = true;
+    clearTimeout(soon);
+    stopEvery();
   };
 }

@@ -885,14 +885,24 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     }
   }
 
-  async function probeAi(token: number): Promise<AiStatus | null> {
+  async function probeAi(
+    token: number,
+    options: { harness?: HarnessStatus | null; forceRefresh?: boolean } = {},
+  ): Promise<AiStatus | null> {
     const preferred = currentPreferred();
     update((s) => ({ ...s, isProbing: true }));
     try {
-      const ai = await invokeFn<AiStatus>("cmd_ai_status", {
+      const payload: Record<string, unknown> = {
         baseUrl: preferred?.base_url ?? null,
         model: preferred?.model ?? null,
-      });
+      };
+      if (options.harness !== undefined) {
+        payload.harness = options.harness;
+      }
+      if (options.forceRefresh !== undefined) {
+        payload.forceRefresh = options.forceRefresh;
+      }
+      const ai = await invokeFn<AiStatus>("cmd_ai_status", payload);
       if (token !== probeToken) return null;
       update((s) => ({
         ...s,
@@ -1094,9 +1104,11 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
     /** Handshakes the sidecar and sweeps for local model servers. */
     refresh: async () => {
       const token = ++probeToken;
+      let probedHarness: HarnessStatus | null = null;
       try {
         const harness = await invokeFn<HarnessStatus>("cmd_harness_status");
         if (token !== probeToken) return null;
+        probedHarness = harness;
         update((s) => ({ ...s, harness, error: null }));
       } catch (err: unknown) {
         if (token !== probeToken) return null;
@@ -1106,18 +1118,23 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
           error: statusFailure(err),
         }));
       }
-      return probeAi(token);
+      return probeAi(token, {
+        harness: probedHarness,
+        forceRefresh: true,
+      });
     },
 
-    refreshAi: () => probeAi(++probeToken),
+    refreshAi: () => probeAi(++probeToken, { forceRefresh: true }),
 
     /** Restarts the sidecar — the affordance after installing or updating MANVI. */
     reconnect: async () => {
       const token = ++probeToken;
+      let probedHarness: HarnessStatus | null = null;
       update((s) => ({ ...s, isProbing: true }));
       try {
         const harness = await invokeFn<HarnessStatus>("cmd_harness_reconnect");
         if (token !== probeToken) return null;
+        probedHarness = harness;
         update((s) => ({ ...s, harness, error: null }));
       } catch (err: unknown) {
         if (token !== probeToken) return null;
@@ -1127,7 +1144,10 @@ export function createHarnessStore(deps: HarnessStoreDeps = {}) {
           error: statusFailure(err),
         }));
       }
-      return probeAi(token);
+      return probeAi(token, {
+        harness: probedHarness,
+        forceRefresh: true,
+      });
     },
 
     /**

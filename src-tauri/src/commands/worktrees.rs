@@ -519,6 +519,10 @@ pub struct WorktreeMergeBatchOutcome {
     /// Reason merge-queue planning degraded to FIFO ordering for this lane, if any.
     #[serde(default)]
     pub plan_degraded_reason: Option<String>,
+    /// Parked ODB conflict proposal ref (`refs/gitpulse/proposals/...`) created when this
+    /// lane conflicted or failed auto-resolve, if any.
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -602,7 +606,30 @@ fn failed_batch_outcome(
         held_reason,
         plan_batch_index: None,
         plan_degraded_reason: None,
+        proposal_ref: None,
     }
+}
+
+/// Computes a read-only merge-queue plan (compatible batches, recommended merge
+/// order, and any DevMap degradation reason) for candidate lane targets without
+/// mutating repository refs.
+#[tauri::command(async)]
+pub async fn cmd_worktree_merge_queue_plan(
+    repo_path: String,
+    target_branch: Option<String>,
+    targets: Vec<String>,
+    budget_ms: Option<u64>,
+) -> Result<devmap_query::MergeQueuePlanReport, IpcError> {
+    off_thread(move || {
+        crate::engine::land_queue::plan_merge_queue_report(
+            &repo_path,
+            target_branch.as_deref(),
+            &targets,
+            Vec::new(),
+            budget_ms,
+        )
+    })
+    .await
 }
 
 /// Submits a batch of lane merges for a single target branch through
@@ -899,6 +926,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         held_reason: None,
                         plan_batch_index: None,
                         plan_degraded_reason: None,
+                        proposal_ref: None,
                     }
                 }
                 Err(err) => {
@@ -916,6 +944,7 @@ pub(crate) fn worktree_merge_batch_guarded(
             };
             outcome.plan_batch_index = plan_meta.batch_index;
             outcome.plan_degraded_reason = plan_meta.degraded_reason;
+            outcome.proposal_ref = plan_meta.proposal_ref;
             outcomes[idx] = Some(outcome);
         }
     }
@@ -2060,6 +2089,18 @@ mod tests {
         assert!(res.outcomes[1]
             .conflict_paths
             .contains(&"shared.txt".to_string()));
+        let expected_proposal_ref = crate::engine::land_proposals::proposal_ref_name(
+            "main",
+            res.outcomes[1].source_oid.as_deref().unwrap(),
+        )
+        .expect("proposal ref name");
+        assert_eq!(
+            res.outcomes[1].proposal_ref.as_deref(),
+            Some(expected_proposal_ref.as_str()),
+            "conflicting lane must propagate parked proposal_ref"
+        );
+        assert!(res.outcomes[0].proposal_ref.is_none());
+        assert!(res.outcomes[2].proposal_ref.is_none());
         assert!(
             res.outcomes[2].ok,
             "lane b should land: {:?}",
@@ -2279,5 +2320,50 @@ mod tests {
             "explicit verify_in_scratch=false on non-protected branch must land: {:?}",
             opt_out_res.outcomes[0]
         );
+    }
+
+    #[test]
+    fn cmd_worktree_merge_queue_plan_degrades_cleanly_without_devmap_and_leaves_refs_unchanged() {
+        let dir = tempfile::tempdir().expect("temp repo");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        std::fs::write(repo.join("base.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "base.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "lane/one"]);
+        std::fs::write(repo.join("one.txt"), "1\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "one.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "one"]);
+
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "-b", "lane/two"]);
+        std::fs::write(repo.join("two.txt"), "2\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "two.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-q", "-m", "two"]);
+        crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+        crate::test_support::trust_repo(repo);
+
+        let refs_before = crate::engine::git_cli::git_text(repo, &["for-each-ref"]).unwrap();
+        let report = tauri::async_runtime::block_on(cmd_worktree_merge_queue_plan(
+            repo.to_str().unwrap().to_string(),
+            Some("main".to_string()),
+            vec!["lane/one".to_string(), "lane/two".to_string()],
+            None,
+        ))
+        .expect("cmd_worktree_merge_queue_plan");
+        let refs_after = crate::engine::git_cli::git_text(repo, &["for-each-ref"]).unwrap();
+
+        assert_eq!(refs_before, refs_after, "planning must be read-only");
+        assert_eq!(report.status, "degraded");
+        assert_eq!(report.targets_requested, 2);
+        assert!(report
+            .degraded_reason
+            .as_deref()
+            .unwrap_or_default()
+            .contains("DevMap SQLite store is missing"));
+        assert!(report.has_conflicts.is_none());
     }
 }

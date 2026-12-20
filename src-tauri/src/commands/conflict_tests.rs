@@ -721,3 +721,111 @@ fn benchmark_bulk_resolve_20_files_and_mergetool_launch_5x() {
         launch_ms[0], launch_ms[2], launch_ms[4]
     );
 }
+
+#[test]
+fn cmd_list_conflict_proposals_lists_all_proposals_beyond_10_ref_inventory_cap() {
+    use crate::engine::land_proposals::{
+        create_proposal, CreateProposalRequest, ProposedFileInput,
+    };
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "shared.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+    let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    // Create two conflicting branches to park two proposals.
+    crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/one", &base_oid]);
+    std::fs::write(repo.join("shared.txt"), "one\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "shared.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-q", "-m", "one"]);
+    let one_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    crate::test_support::git_in(repo, &["checkout", "-q", "-b", "feat/two", &base_oid]);
+    std::fs::write(repo.join("shared.txt"), "two\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "shared.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-q", "-m", "two"]);
+    let two_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    crate::test_support::git_in(repo, &["checkout", "-q", "main"]);
+    std::fs::write(repo.join("shared.txt"), "main\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "shared.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-q", "-m", "main"]);
+    let main_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    crate::test_support::trust_repo(repo);
+
+    let p1 = create_proposal(
+        repo,
+        &CreateProposalRequest {
+            branch: "main".to_string(),
+            tip_oid: main_oid.clone(),
+            source_commit_oid: one_oid,
+            resolver: "land-queue".to_string(),
+            requested_by: "feat/one".to_string(),
+            files: vec![ProposedFileInput {
+                path: "shared.txt".to_string(),
+                mode: "100644".to_string(),
+                bytes: b"resolved-one\n".to_vec(),
+            }],
+            expected_old_oid: None,
+        },
+    )
+    .expect("proposal 1");
+
+    let p2 = create_proposal(
+        repo,
+        &CreateProposalRequest {
+            branch: "release".to_string(),
+            tip_oid: main_oid.clone(),
+            source_commit_oid: two_oid,
+            resolver: "mechanical".to_string(),
+            requested_by: "feat/two".to_string(),
+            files: vec![ProposedFileInput {
+                path: "shared.txt".to_string(),
+                mode: "100644".to_string(),
+                bytes: b"resolved-two\n".to_vec(),
+            }],
+            expected_old_oid: None,
+        },
+    )
+    .expect("proposal 2");
+
+    // Create 15 refs/gitpulse/turns/* refs so total refs/gitpulse/* exceeds the 10-ref inventory cap.
+    for i in 0..15 {
+        let ref_name = format!("refs/gitpulse/turns/turn-{i:02}");
+        crate::test_support::git_in(repo, &["update-ref", &ref_name, &main_oid]);
+    }
+
+    let repo_str = repo.to_str().unwrap().to_string();
+    let all = tauri::async_runtime::block_on(cmd_list_conflict_proposals(repo_str.clone(), None))
+        .expect("cmd_list_conflict_proposals all");
+    assert_eq!(all.skipped, 0);
+    let listed_refs: Vec<&str> = all.proposals.iter().map(|p| p.ref_name.as_str()).collect();
+    assert_eq!(listed_refs.len(), 2);
+    assert!(listed_refs.contains(&p1.ref_name.as_str()));
+    assert!(listed_refs.contains(&p2.ref_name.as_str()));
+
+    let main_only = tauri::async_runtime::block_on(cmd_list_conflict_proposals(
+        repo_str,
+        Some("main".to_string()),
+    ))
+    .expect("cmd_list_conflict_proposals filtered");
+    assert_eq!(main_only.proposals.len(), 1);
+    assert_eq!(main_only.proposals[0].ref_name, p1.ref_name);
+}

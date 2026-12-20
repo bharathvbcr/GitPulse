@@ -9238,62 +9238,6 @@ fn handle_worktree_merge_batch(a: WorktreeMergeBatchArgs) -> Result<Value, Strin
 }
 
 fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
-    let repo = crate::engine::git_cli::validate_repo_git_safe(&a.repo_path)
-        .map_err(CommandError::into_message)?;
-    let base_ref = match a
-        .target_branch
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        Some(name) => {
-            crate::engine::git_writer::validate_ref_name(name)
-                .map_err(CommandError::into_message)?;
-            Some(name.to_string())
-        }
-        None => crate::engine::git_reader::compute_default_base(&repo)
-            .checked()
-            .ok()
-            .and_then(|d| d.base.map(|(n, _)| n)),
-    };
-
-    let base_head_sha = base_ref
-        .as_deref()
-        .and_then(|b| {
-            crate::engine::git_cli::git_text(
-                &repo,
-                &["rev-parse", "--verify", &format!("{b}^{{commit}}")],
-            )
-            .ok()
-        })
-        .or_else(|| {
-            crate::engine::git_cli::git_text(&repo, &["rev-parse", "--verify", "HEAD"]).ok()
-        })
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty());
-
-    let db_path = crate::codeintel::devmap_db_path(&repo.to_string_lossy());
-    if !db_path.is_file() {
-        let report = devmap_query::MergeQueuePlanReport::degraded(
-            &a.targets,
-            base_head_sha,
-            "DevMap SQLite store is missing; run devmap index to enable semantic merge-queue planning",
-        );
-        return serde_json::to_value(report).map_err(|e| e.to_string());
-    }
-
-    let store = match devmap_store::Store::open_read_only(&db_path) {
-        Ok(store) => store,
-        Err(err) => {
-            let report = devmap_query::MergeQueuePlanReport::degraded(
-                &a.targets,
-                base_head_sha,
-                format!("DevMap store unavailable: {err}"),
-            );
-            return serde_json::to_value(report).map_err(|e| e.to_string());
-        }
-    };
-
     let external_conflicts = a
         .external_conflicts
         .unwrap_or_default()
@@ -9312,46 +9256,14 @@ fn handle_merge_queue_plan(a: MergeQueuePlanArgs) -> Result<Value, String> {
         })
         .collect();
 
-    let options = devmap_query::MergeQueuePlanOptions {
-        base_ref,
-        budget_ms: a.budget_ms.unwrap_or(2_000),
+    let report = crate::engine::land_queue::plan_merge_queue_report(
+        &a.repo_path,
+        a.target_branch.as_deref(),
+        &a.targets,
         external_conflicts,
-        ..devmap_query::MergeQueuePlanOptions::default()
-    };
-
-    let mut report = match devmap_query::plan_merge_queue(&repo, &store, &a.targets, &options) {
-        Ok(report) => report,
-        Err(err) => devmap_query::MergeQueuePlanReport::degraded(
-            &a.targets,
-            base_head_sha,
-            format!("merge-queue planning failed: {err}"),
-        ),
-    };
-    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
-        && options.external_conflicts.is_empty()
-    {
-        match crate::devmap::serve::plan_merge_queue_via_mcp(
-            &repo,
-            &a.targets,
-            options.base_ref.as_deref(),
-            options.limit,
-            options.max_targets,
-            std::time::Duration::from_millis(options.budget_ms),
-        ) {
-            Ok(remote_report) => {
-                report = remote_report;
-            }
-            Err(err) => {
-                let base_reason = report.degraded_reason.unwrap_or_else(|| {
-                    "semantic conflict detection requires tree-sitter parse support".to_string()
-                });
-                report.degraded_reason = Some(format!(
-                    "{base_reason}; devmap-serve MCP delegation failed ({})",
-                    err.into_message()
-                ));
-            }
-        }
-    }
+        a.budget_ms,
+    )
+    .map_err(CommandError::into_message)?;
     serde_json::to_value(report).map_err(|e| e.to_string())
 }
 

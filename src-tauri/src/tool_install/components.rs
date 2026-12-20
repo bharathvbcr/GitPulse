@@ -43,8 +43,10 @@ use super::ExternalTool;
 use crate::engine::process;
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, SystemTime};
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const PROBE_CAP: usize = 64 * 1024;
@@ -323,11 +325,33 @@ fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<Strin
     }
 }
 
-/// The `dcstore` the Manvi host should open the profile workbench through:
-/// located as the host would find it, and probed as the inventory probes it —
-/// its identity, and that it opens the workbench schema GitPulse's vendored
-/// store opens. `None` when no such binary is installed.
-pub(crate) fn verified_store_binary() -> Option<String> {
+/// Cached verification entry for `verified_store_binary()`, keyed by resolved
+/// path and validated against the file's `(mtime, len)` metadata tuple.
+#[derive(Debug, Clone)]
+struct VerifiedStoreCacheEntry {
+    modified: SystemTime,
+    len: u64,
+    verified_path: String,
+}
+
+const MAX_VERIFIED_STORE_CACHE_ENTRIES: usize = 32;
+
+static VERIFIED_STORE_CACHE: LazyLock<Mutex<HashMap<String, VerifiedStoreCacheEntry>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// Clears the in-process `verified_store_binary()` stat-keyed cache.
+///
+/// Exposed for tests and benchmarks that measure cold vs warm verification.
+pub fn clear_verified_store_binary_cache() {
+    if let Ok(mut cache) = VERIFIED_STORE_CACHE.lock() {
+        cache.clear();
+    }
+}
+
+/// Uncached `dcstore` verification: resolves and probes the binary every call.
+///
+/// Exposed for interleaved A/B benchmarks comparing against [`verified_store_binary`].
+pub fn verified_store_binary_uncached() -> Option<String> {
     let spec = catalogue().into_iter().find(|spec| spec.id == "dcstore")?;
     let status = probe(&spec);
     if status.installed {
@@ -335,6 +359,65 @@ pub(crate) fn verified_store_binary() -> Option<String> {
     } else {
         None
     }
+}
+
+/// The `dcstore` the Manvi host should open the profile workbench through:
+/// located as the host would find it, and probed as the inventory probes it —
+/// its identity, and that it opens the workbench schema GitPulse's vendored
+/// store opens. `None` when no such binary is installed.
+///
+/// Successful verifications are cached in-process keyed by
+/// `(resolved_path, file_mtime, file_len)`. Any change to the resolved path,
+/// modification time, or byte length — or a `stat` failure — re-runs the probe
+/// and preserves fail-closed behaviour.
+pub fn verified_store_binary() -> Option<String> {
+    let spec = catalogue().into_iter().find(|spec| spec.id == "dcstore")?;
+    let located_path = locate(&spec)?;
+
+    let stat_key = std::fs::metadata(&located_path)
+        .ok()
+        .and_then(|meta| meta.modified().ok().map(|modified| (modified, meta.len())));
+
+    if let Some((modified, len)) = stat_key {
+        if let Ok(cache) = VERIFIED_STORE_CACHE.lock() {
+            if let Some(entry) = cache.get(&located_path) {
+                if entry.modified == modified && entry.len == len {
+                    return Some(entry.verified_path.clone());
+                }
+            }
+        }
+    } else if let Ok(mut cache) = VERIFIED_STORE_CACHE.lock() {
+        // `stat` failed: drop any stale entry for this path and fall through
+        // to the live probe (which will fail closed).
+        cache.remove(&located_path);
+    }
+
+    let status = probe_located(&spec, Some(located_path.clone()));
+    if status.installed {
+        if let Some(verified_path) = status.path {
+            if let Some((modified, len)) = stat_key {
+                if let Ok(mut cache) = VERIFIED_STORE_CACHE.lock() {
+                    if cache.len() >= MAX_VERIFIED_STORE_CACHE_ENTRIES
+                        && !cache.contains_key(&located_path)
+                    {
+                        cache.clear();
+                    }
+                    cache.insert(
+                        located_path,
+                        VerifiedStoreCacheEntry {
+                            modified,
+                            len,
+                            verified_path: verified_path.clone(),
+                        },
+                    );
+                }
+            }
+            return Some(verified_path);
+        }
+    } else if let Ok(mut cache) = VERIFIED_STORE_CACHE.lock() {
+        cache.remove(&located_path);
+    }
+    None
 }
 
 fn probe(spec: &Spec<'_>) -> ComponentStatus {
@@ -1593,5 +1676,85 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn verified_store_binary_caches_by_path_mtime_len_and_fails_closed_on_replacement() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        clear_verified_store_binary_cache();
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let counter_path = dir.path().join("invocations.log");
+        let shim_path = dir.path().join("dcstore");
+
+        let valid_payload = serde_json::json!({
+            "id": "dcstore",
+            "version": "0.2.5",
+            "schema_version": EXPECTED_DCSTORE_SCHEMA_VERSION,
+            "workbench_schema": EXPECTED_DCSTORE_WORKBENCH_SCHEMA,
+        })
+        .to_string();
+
+        let write_shim = |payload: &str, extra_comment: &str| {
+            let script = format!(
+                "#!/bin/sh\n{extra_comment}printf 'x\\n' >> \"{}\"\nprintf '%s\\n' '{}'\n",
+                counter_path.display(),
+                payload
+            );
+            std::fs::write(&shim_path, script).expect("write shim");
+            let mut perms = std::fs::metadata(&shim_path).expect("meta").permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&shim_path, perms).expect("chmod");
+        };
+
+        let read_count = || -> usize {
+            std::fs::read_to_string(&counter_path)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        write_shim(&valid_payload, "");
+        let shim_str = shim_path.to_str().expect("utf8").to_string();
+        let _bind =
+            crate::test_support::env::bind_env(&serial).set("MANVI_STORE_BINARY", &shim_str);
+
+        // First call probes the shim; second call with unchanged metadata hits cache.
+        assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
+        assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
+        assert_eq!(
+            read_count(),
+            1,
+            "unchanged dcstore metadata must reuse cached verification without re-spawning"
+        );
+
+        // Mutating the binary (updating byte length / mtime) invalidates the cache.
+        write_shim(&valid_payload, "# metadata updated\n");
+        assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
+        assert_eq!(
+            read_count(),
+            2,
+            "updated dcstore metadata must trigger a fresh probe"
+        );
+
+        // Replacing with an incompatible schema binary must fail closed and evict cache.
+        let bad_payload = serde_json::json!({
+            "id": "dcstore",
+            "version": "0.1.0",
+            "schema_version": EXPECTED_DCSTORE_SCHEMA_VERSION,
+            "workbench_schema": EXPECTED_DCSTORE_WORKBENCH_SCHEMA + 99,
+        })
+        .to_string();
+        write_shim(&bad_payload, "# incompatible replacement\n");
+        assert_eq!(
+            verified_store_binary(),
+            None,
+            "incompatible dcstore binary must fail closed"
+        );
+        assert_eq!(read_count(), 3);
+
+        clear_verified_store_binary_cache();
     }
 }
