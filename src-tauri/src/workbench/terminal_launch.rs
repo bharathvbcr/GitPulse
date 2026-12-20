@@ -392,9 +392,15 @@ fn check_launch_preflight(
     let candidate_files =
         super::intake::declared_paths(&input.repo_path, &input.task_id, &description);
     let candidate_symbols = super::intake::declared_symbols(&input.repo_path, &input.task_id);
+    let Some(git_root) = crate::engine::git_cli::find_git_root(Path::new(&input.repo_path)) else {
+        // Non-git or missing paths are reported with `repository_unavailable`
+        // by `checkout()` right below.
+        return Ok(());
+    };
+    let git_root_str = git_root.to_string_lossy().into_owned();
     let req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: input.repo_path.clone(),
-        checkout_path: Some(input.repo_path.clone()),
+        repo_path: git_root_str.clone(),
+        checkout_path: Some(git_root_str),
         target_branch: None,
         candidate_files,
         candidate_symbols,
@@ -409,9 +415,20 @@ fn check_launch_preflight(
             crate::engine::agent_bus::format_preflight_refusal(&verdict),
         )),
         Ok(_) => Ok(()),
-        // Non-git or unavailable paths are already checked with specific
-        // repository_unavailable errors by `checkout()` right below.
-        Err(_) => Ok(()),
+        Err(err) => {
+            // Non-git, bare, missing, or corrupt-HEAD checkouts are still
+            // reported with `repository_unavailable` by `checkout()` right below.
+            if checkout(&input.repo_path).is_err() {
+                return Ok(());
+            }
+            Err(WorkbenchError::new(
+                "preflight_unavailable",
+                format!(
+                    "Launch preflight check failed: {}. Confirm override to launch anyway.",
+                    err.message()
+                ),
+            ))
+        }
     }
 }
 
@@ -1128,8 +1145,10 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
+        let mut blocked_req = prepare(&blocked_root);
+        blocked_req["override_conflicts"] = json!(true);
         let still = blocked_state
-            .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
+            .request("runs.prepare_terminal", &blocked_req.to_string())
             .unwrap();
         assert_eq!(still["item"]["state"], "prepared");
     }
@@ -2956,5 +2975,39 @@ mod tests {
             .request("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(replayed["item"]["id"], "run-override");
+    }
+
+    #[test]
+    fn prepare_kind_fails_closed_with_preflight_unavailable_when_preflight_errors_on_git_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // Corrupt `.git/gitpulse/lanes/claims.json` so `evaluate_launch_preflight`
+        // returns an Err on an otherwise valid, trusted Git checkout.
+        let lanes_dir = root.join(".git").join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        std::fs::write(lanes_dir.join("claims.json"), "{not-valid-json").unwrap();
+
+        // 1. Without override_conflicts, prepare_terminal fails closed with `preflight_unavailable`.
+        let mut req = prepare(&root);
+        req["id"] = json!("run-preflight-err");
+        req["request_id"] = json!("prepare-preflight-err");
+        let err = state
+            .request("runs.prepare_terminal", &req.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "preflight_unavailable", "{err:?}");
+
+        // 2. With override_conflicts = true, prepare_terminal proceeds.
+        req["id"] = json!("run-preflight-err-override");
+        req["request_id"] = json!("prepare-preflight-err-override");
+        req["override_conflicts"] = json!(true);
+        let run = state
+            .request("runs.prepare_terminal", &req.to_string())
+            .unwrap();
+        assert_eq!(run["item"]["state"], "prepared");
     }
 }

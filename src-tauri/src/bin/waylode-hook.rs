@@ -594,6 +594,9 @@ fn parse_term_cli_with(
             let mut isolate_worktree = None;
             let mut worktree_branch = None;
             let mut pool_id = None;
+            let mut force = None;
+            let mut claimed_files: Vec<String> = Vec::new();
+            let mut claimed_symbols: Vec<String> = Vec::new();
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -642,6 +645,18 @@ fn parse_term_cli_with(
                         worktree_branch = Some(next_flag_value(flag, inline, &mut iter)?)
                     }
                     "--pool-id" => pool_id = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--force" => {
+                        if inline.is_some() {
+                            return Err("--force takes no value".into());
+                        }
+                        force = Some(true);
+                    }
+                    "--claimed-file" => {
+                        claimed_files.push(next_flag_value(flag, inline, &mut iter)?);
+                    }
+                    "--claimed-symbol" => {
+                        claimed_symbols.push(next_flag_value(flag, inline, &mut iter)?);
+                    }
                     "--split" => {
                         if inline.is_some() {
                             return Err("--split takes no value (use --split or --no-split)".into());
@@ -704,6 +719,9 @@ fn parse_term_cli_with(
                 isolate_worktree,
                 worktree_branch,
                 pool_id,
+                force,
+                claimed_files: (!claimed_files.is_empty()).then_some(claimed_files),
+                claimed_symbols: (!claimed_symbols.is_empty()).then_some(claimed_symbols),
             }
         }
         "exec" => {
@@ -1306,7 +1324,11 @@ fn run_term_cli(args: &[String]) -> i32 {
                         return 1;
                     }
                 }
-                0
+                if value.get("refused").and_then(serde_json::Value::as_bool) == Some(true) {
+                    1
+                } else {
+                    0
+                }
             }
             Err(error) => {
                 emit_stderr(format!("waylode-hook term: {error}\n"));
@@ -1713,6 +1735,54 @@ mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
+            })
+        );
+
+        let spawn_with_preflight = parse_term_cli(
+            &vec_args(&[
+                "spawn",
+                "--launcher",
+                "claude",
+                "--claimed-file",
+                "src/main.rs",
+                "--claimed-file=src/lib.rs",
+                "--claimed-symbol",
+                "auth::verify",
+                "--force",
+            ]),
+            Some(REPO_ROOT),
+            Some("term-100-1"),
+            Some(SAMPLE_TOKEN),
+        )
+        .expect("spawn with preflight flags parse");
+        assert_eq!(
+            spawn_with_preflight,
+            TermCliOutcome::Call(OrchestrateCall::Spawn {
+                repo_path: REPO_ROOT.into(),
+                caller_session_id: Some("term-100-1".into()),
+                caller_token: Some(SAMPLE_TOKEN.into()),
+                external_caller_id: None,
+                launcher: Some("claude".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+                force: Some(true),
+                claimed_files: Some(vec!["src/main.rs".into(), "src/lib.rs".into()]),
+                claimed_symbols: Some(vec!["auth::verify".into()]),
             })
         );
 

@@ -745,8 +745,19 @@
     </div>
   {:else if preflightVerdict?.degraded}
     <p role="status" class="meta" data-testid="handoff-preflight-degraded">{preflightVerdict.summary}</p>
-  {:else if preflightStatus === "error" && preflightError}
-    <p role="status" class="meta" data-testid="handoff-preflight-error">Preflight conflict check was unavailable ({preflightError}).</p>
+  {:else if preflightStatus === "error"}
+    <div class="preflight-box" role="status" data-testid="handoff-preflight-error">
+      <p class="warn">Preflight conflict check failed{preflightError ? ` (${preflightError})` : ""}. Confirm override to launch anyway.</p>
+      <label class="ack">
+        <Checkbox
+          ariaLabel="Override unavailable preflight check for this run"
+          checked={overrideConflicts}
+          disabled={locked}
+          onchange={(next) => { overrideConflicts = next; }}
+        />
+        Override conflict check and run anyway
+      </label>
+    </div>
   {/if}
 
   {#if pending}

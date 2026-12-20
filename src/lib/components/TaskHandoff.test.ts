@@ -272,6 +272,8 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain("getLaunchPreflight");
     expect(form).toContain('data-testid="handoff-preflight-conflicts"');
     expect(form).toContain('data-testid="handoff-preflight-degraded"');
+    expect(form).toContain('data-testid="handoff-preflight-error"');
+    expect(form).toContain('ariaLabel="Override unavailable preflight check for this run"');
     expect(form).toContain("overrideConflicts");
     expect(form).toContain("override_conflicts");
   });

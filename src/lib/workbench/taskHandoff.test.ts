@@ -658,7 +658,7 @@ describe("handoffGate preflight conflicts", () => {
     expect(gate.ok).toBe(true);
   });
 
-  it("allows launch when preflight is clear or not yet loaded", () => {
+  it("allows launch when preflight is clear or idle", () => {
     expect(handoffGate({
       ...baseInput,
       preflight: { status: "ready", verdict: { ...blockedVerdict, blocked: false, summary: "", claim_hits: [] } },
@@ -666,8 +666,43 @@ describe("handoffGate preflight conflicts", () => {
     }).ok).toBe(true);
     expect(handoffGate({
       ...baseInput,
-      preflight: { status: "checking", verdict: null },
+      preflight: { status: "idle", verdict: null },
       overrideConflicts: false,
     }).ok).toBe(true);
+  });
+
+  it("blocks launch while preflight is still checking, even if overrideConflicts is set", () => {
+    const checking = handoffGate({
+      ...baseInput,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: false,
+    });
+    expect(checking.ok).toBe(false);
+    expect(checking.reason).toMatch(/checking/i);
+
+    const checkingWithOverride = handoffGate({
+      ...baseInput,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: true,
+    });
+    expect(checkingWithOverride.ok).toBe(false);
+  });
+
+  it("blocks launch on preflight error until overrideConflicts is explicitly confirmed", () => {
+    const blocked = handoffGate({
+      ...baseInput,
+      preflight: { status: "error", verdict: null, error: "git worktree list failed" },
+      overrideConflicts: false,
+    });
+    expect(blocked.ok).toBe(false);
+    expect(blocked.reason).toContain("git worktree list failed");
+    expect(blocked.reason).toMatch(/confirm override/i);
+
+    const allowed = handoffGate({
+      ...baseInput,
+      preflight: { status: "error", verdict: null, error: "git worktree list failed" },
+      overrideConflicts: true,
+    });
+    expect(allowed.ok).toBe(true);
   });
 });

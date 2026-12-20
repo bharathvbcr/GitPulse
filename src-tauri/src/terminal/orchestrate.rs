@@ -2228,6 +2228,12 @@ pub enum OrchestrateCall {
         worktree_branch: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         pool_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        force: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimed_files: Option<Vec<String>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        claimed_symbols: Option<Vec<String>>,
     },
     Exec {
         repo_path: String,
@@ -2603,6 +2609,8 @@ impl OrchestrateCall {
                 labels,
                 worktree_branch,
                 pool_id,
+                claimed_files,
+                claimed_symbols,
                 ..
             } => {
                 check_common(
@@ -2656,6 +2664,26 @@ impl OrchestrateCall {
                 }
                 if let Some(pid) = pool_id {
                     validate_pool_id(pid)?;
+                }
+                if let Some(files) = claimed_files {
+                    if files.len() > 256 {
+                        return Err("orchestrate claimed_files exceeds 256 entries".into());
+                    }
+                    for f in files {
+                        if f.len() > 1024 || f.contains('\0') {
+                            return Err("orchestrate claimed_files entry is invalid".into());
+                        }
+                    }
+                }
+                if let Some(symbols) = claimed_symbols {
+                    if symbols.len() > 256 {
+                        return Err("orchestrate claimed_symbols exceeds 256 entries".into());
+                    }
+                    for s in symbols {
+                        if s.len() > 512 || s.contains('\0') {
+                            return Err("orchestrate claimed_symbols entry is invalid".into());
+                        }
+                    }
                 }
                 if let Some(opts) = agent {
                     if opts.resume_conversation_id.is_some() && opts.resume_row_id.is_some() {
@@ -5042,6 +5070,9 @@ pub(crate) fn execute_with_shell_reads(
             isolate_worktree,
             worktree_branch,
             pool_id,
+            force,
+            claimed_files,
+            claimed_symbols,
         } => {
             let repo_buf = canonical_trusted_repo(&repo_path)?;
             let canonical_repo = repo_buf.to_string_lossy().into_owned();
@@ -5052,6 +5083,47 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
+            if !force.unwrap_or(false) {
+                let checkout_path = match cwd
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty() && *s != ".")
+                {
+                    Some(sub) => {
+                        let p = Path::new(sub);
+                        if p.is_absolute() {
+                            sub.to_string()
+                        } else {
+                            repo_buf.join(p).to_string_lossy().into_owned()
+                        }
+                    }
+                    None => canonical_repo.clone(),
+                };
+                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+                    repo_path: canonical_repo.clone(),
+                    checkout_path: Some(checkout_path),
+                    target_branch: worktree_branch.clone(),
+                    candidate_files: claimed_files.clone().unwrap_or_default(),
+                    candidate_symbols: claimed_symbols.clone().unwrap_or_default(),
+                    exclude_agent_id: None,
+                    exclude_session_id: caller_session_id.clone(),
+                    exclude_run_id: None,
+                    isolate_worktree: isolate_worktree.unwrap_or(false)
+                        || worktree_branch.is_some(),
+                };
+                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
+                    .map_err(crate::ipc_error::CommandError::into_message)?;
+                if verdict.blocked {
+                    return Ok(json!({
+                        "ok": false,
+                        "refused": true,
+                        "code": "preflight_conflict",
+                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "repo_path": canonical_repo,
+                        "preflight": verdict,
+                    }));
+                }
+            }
             let res = spawn_child_internal(
                 state,
                 ui,
@@ -6663,6 +6735,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("parent_a spawns child");
@@ -6800,6 +6875,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         );
         assert!(
@@ -6830,6 +6908,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("clean child spawn")["child_session_id"]
@@ -6949,6 +7030,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn child");
@@ -7138,6 +7222,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn child");
@@ -7272,6 +7359,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn child");
@@ -7665,6 +7755,9 @@ pub(crate) mod tests {
                     isolate_worktree: None,
                     worktree_branch: None,
                     pool_id: None,
+                    force: None,
+                    claimed_files: None,
+                    claimed_symbols: None,
                 },
             )
             .expect("spawn child within cap");
@@ -7695,6 +7788,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap_err();
@@ -7782,6 +7878,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn replacement in freed slot");
@@ -8143,6 +8242,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn child");
@@ -8194,6 +8296,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn child");
@@ -8557,6 +8662,9 @@ pub(crate) mod tests {
             isolate_worktree: None,
             worktree_branch: None,
             pool_id: None,
+            force: None,
+            claimed_files: None,
+            claimed_symbols: None,
         }
     }
 
@@ -9523,6 +9631,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap_err();
@@ -9581,6 +9692,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap_err();
@@ -9633,6 +9747,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .expect("spawn named child");
@@ -9882,6 +9999,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: Some("workers".into()),
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap();
@@ -9911,6 +10031,9 @@ pub(crate) mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: Some("workers".into()),
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap();
@@ -10228,6 +10351,9 @@ pub(crate) mod tests {
                 isolate_worktree: Some(true),
                 worktree_branch: Some(branch.into()),
                 pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
             },
         )
         .unwrap_err();
@@ -10351,6 +10477,152 @@ pub(crate) mod tests {
         assert_eq!(
             sandbox_flags, 1,
             "codex must not receive duplicate --sandbox flags: {final_args:?}"
+        );
+    }
+
+    #[test]
+    fn spawn_enforces_preflight_for_claimed_and_dirty_targets_unless_forced() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_str().unwrap();
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let parent_id = "term-98001-1";
+        let parent_token = state
+            .orchestration
+            .register_test_parent(parent_id, repo.path());
+
+        // Register an active claim on src/lib.rs.
+        crate::engine::agent_bus::register_or_update_lane(
+            repo_path,
+            "agent-holder",
+            "feat/holder",
+            None,
+            &[],
+            &["src/lib.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. Spawn claiming src/lib.rs without force refuses with preflight_conflict.
+        let refused = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo_path.into(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("blocked-claim".into()),
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+                force: None,
+                claimed_files: Some(vec!["src/lib.rs".into()]),
+                claimed_symbols: None,
+            },
+        )
+        .expect("preflight refusal returns structured JSON");
+        assert_eq!(refused["ok"], false, "{refused}");
+        assert_eq!(refused["refused"], true, "{refused}");
+        assert_eq!(refused["code"], "preflight_conflict", "{refused}");
+        assert_eq!(refused["preflight"]["blocked"], true, "{refused}");
+
+        // 2. Spawn with force=true proceeds past preflight and spawns the child.
+        let forced = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo_path.into(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(parent_token.clone()),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("forced-claim".into()),
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+                force: Some(true),
+                claimed_files: Some(vec!["src/lib.rs".into()]),
+                claimed_symbols: None,
+            },
+        )
+        .expect("forced spawn succeeds");
+        assert_eq!(forced["ok"], true, "{forced}");
+        assert!(forced["child_session_id"].as_str().is_some(), "{forced}");
+
+        // 3. Uncommitted dirty tracked file blocks an in-place spawn without force.
+        let tracked = repo.path().join("tracked.txt");
+        std::fs::write(&tracked, "initial\n").unwrap();
+        crate::engine::git_cli::git_text(repo.path(), &["add", "tracked.txt"]).unwrap();
+        crate::engine::git_cli::git_text(
+            repo.path(),
+            &[
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.com",
+                "commit",
+                "-m",
+                "init",
+            ],
+        )
+        .unwrap();
+        std::fs::write(&tracked, "dirty change\n").unwrap();
+        let dirty_refused = execute(
+            &state,
+            &ui,
+            OrchestrateCall::Spawn {
+                repo_path: repo_path.into(),
+                caller_session_id: Some(parent_id.into()),
+                caller_token: Some(parent_token),
+                external_caller_id: None,
+                launcher: Some("shell".into()),
+                cwd: None,
+                command: None,
+                prompt: None,
+                title: Some("blocked-dirty".into()),
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: Some(false),
+                worktree_branch: None,
+                pool_id: None,
+                force: None,
+                claimed_files: None,
+                claimed_symbols: None,
+            },
+        )
+        .expect("dirty refusal returns structured JSON");
+        assert_eq!(dirty_refused["ok"], false, "{dirty_refused}");
+        assert_eq!(dirty_refused["refused"], true, "{dirty_refused}");
+        assert_eq!(
+            dirty_refused["code"], "preflight_conflict",
+            "{dirty_refused}"
         );
     }
 }

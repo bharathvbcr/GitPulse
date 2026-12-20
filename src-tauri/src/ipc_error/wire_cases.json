@@ -54,5 +54,9 @@
     "kind": "editor_not_found",
     "message": "Cursor is not installed: no `cursor` command was found. Install it, or choose another editor in Settings.",
     "detail": { "editor": "cursor" }
+  },
+  {
+    "kind": "preflight_conflict",
+    "message": "Preflight blocked launch: 1 active claim overlap. Affected: src/main.rs. Held by: agent-a. Resolve conflicts or pass override to continue."
   }
 ]

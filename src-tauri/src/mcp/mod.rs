@@ -6229,9 +6229,42 @@ fn resolve_orchestrate_context_by(
     }
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_ORCHESTRATE_DISPATCH: std::cell::RefCell<
+        Option<Box<dyn Fn(crate::terminal::orchestrate::OrchestrateCall) -> Result<Value, String>>>,
+    > = std::cell::RefCell::new(None);
+}
+
+#[cfg(test)]
+fn with_test_orchestrate_dispatch<R>(
+    handler: impl Fn(crate::terminal::orchestrate::OrchestrateCall) -> Result<Value, String> + 'static,
+    f: impl FnOnce() -> R,
+) -> R {
+    struct Reset;
+    impl Drop for Reset {
+        fn drop(&mut self) {
+            TEST_ORCHESTRATE_DISPATCH.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+    TEST_ORCHESTRATE_DISPATCH.with(|slot| {
+        *slot.borrow_mut() = Some(Box::new(handler));
+    });
+    let _reset = Reset;
+    f()
+}
+
 fn ask_app_to_orchestrate(
     call: crate::terminal::orchestrate::OrchestrateCall,
 ) -> Result<Value, String> {
+    #[cfg(test)]
+    if let Some(res) =
+        TEST_ORCHESTRATE_DISPATCH.with(|slot| slot.borrow().as_ref().map(|f| f(call.clone())))
+    {
+        return res;
+    }
     #[cfg(target_os = "macos")]
     {
         static NEXT_REQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -7211,32 +7244,6 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
-            if !a.force.unwrap_or(false) {
-                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
-                    repo_path: repo_path.clone(),
-                    checkout_path: a.cwd.clone().or_else(|| Some(repo_path.clone())),
-                    target_branch: a.worktree_branch.clone(),
-                    candidate_files: a.claimed_files.clone().unwrap_or_default(),
-                    candidate_symbols: a.claimed_symbols.clone().unwrap_or_default(),
-                    exclude_agent_id: None,
-                    exclude_session_id: caller_session_id.clone(),
-                    exclude_run_id: None,
-                    isolate_worktree: a.isolate_worktree.unwrap_or(false)
-                        || a.worktree_branch.is_some(),
-                };
-                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
-                    .map_err(CommandError::into_message)?;
-                if verdict.blocked {
-                    return Ok(json!({
-                        "ok": false,
-                        "refused": true,
-                        "code": "preflight_conflict",
-                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
-                        "repo_path": repo_path,
-                        "preflight": verdict,
-                    }));
-                }
-            }
             let has_agent = a.model.is_some()
                 || a.mode.is_some()
                 || a.settings.is_some()
@@ -7268,6 +7275,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 isolate_worktree: a.isolate_worktree,
                 worktree_branch: a.worktree_branch,
                 pool_id: a.pool_id,
+                force: a.force,
+                claimed_files: a.claimed_files,
+                claimed_symbols: a.claimed_symbols,
             })
         }
         "waylode_terminal_exec" => {
@@ -20096,13 +20106,31 @@ mod deferral_retry_tests {
             "kickoff refusal must not create a worktree"
         );
 
-        // 2. waylode_terminal_spawn refuses before orchestrate dispatch when force is false.
-        let spawn_refused = handle_tool_call(
-            "waylode_terminal_spawn",
-            &json!({
-                "repo_path": repo_path,
-                "claimed_files": ["src/main.rs"],
-            }),
+        // 2. waylode_terminal_spawn enforces preflight once inside OrchestrateCall::Spawn.
+        let term_state = std::sync::Arc::new(crate::terminal::TerminalSessions::default());
+        let term_ui =
+            std::sync::Arc::new(crate::terminal::orchestrate::tests::TestUiSink::default());
+        let parent_id = "term-98002-1";
+        let parent_token = term_state
+            .orchestration
+            .register_test_parent(parent_id, repo.path());
+        let spawn_refused = with_test_orchestrate_dispatch(
+            {
+                let term_state = std::sync::Arc::clone(&term_state);
+                let term_ui = std::sync::Arc::clone(&term_ui);
+                move |call| crate::terminal::orchestrate::execute(&term_state, &*term_ui, call)
+            },
+            || {
+                handle_tool_call(
+                    "waylode_terminal_spawn",
+                    &json!({
+                        "repo_path": repo_path,
+                        "caller_session_id": parent_id,
+                        "caller_token": parent_token,
+                        "claimed_files": ["src/main.rs"],
+                    }),
+                )
+            },
         )
         .expect("terminal_spawn preflight refusal returns structured JSON");
         assert_eq!(spawn_refused["ok"], false, "{spawn_refused}");

@@ -729,6 +729,8 @@
    * instead of a sentence that points at the app the person is already in.
    */
   let trustNeeded = $state<string | null>(null);
+  let preflightBlocked = $state<string | null>(null);
+  let overrideConflictsOnce = false;
   let spawning = $state(false);
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
@@ -2102,6 +2104,8 @@
             input: JSON.stringify({ id: taskRunId, expected_revision: 1, rows, cols }),
             onOutput,
           }));
+          const overrideConflicts = overrideConflictsOnce;
+          overrideConflictsOnce = false;
           return withOutput((onOutput) => invoke<TerminalSpawned>("cmd_terminal_spawn", {
             repoPath: workPath, rows, cols,
             program: cfg.program, args: cfg.args,
@@ -2116,6 +2120,7 @@
             sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
             reopenRowId,
             purpose: purpose ?? null,
+            overrideConflicts,
             onOutput,
           }));
         },
@@ -2146,6 +2151,7 @@
           spawning = status === "starting";
           if (spawning) {
             trustNeeded = null;
+            preflightBlocked = null;
             withdrawOffer();
             osc7501Origin.onStatus(null);
             osc52Gate.discardHeld();
@@ -2311,6 +2317,7 @@
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
         trustRefused(path) { trustNeeded = path ?? repoPath; },
+        preflightRefused(message) { preflightBlocked = message; },
       },
     });
   }
@@ -2380,6 +2387,12 @@
   }
 
   export function restart() { void lifecycle?.restart(); }
+
+  /** Re-attempts the agent spawn once with `override_conflicts: true` after explicit confirmation. */
+  function overrideConflictsAndRestart() {
+    overrideConflictsOnce = true;
+    restart();
+  }
 
   /** Asks the person to trust the refused checkout, then starts again; a decline leaves the row as it was. */
   async function trustAndRestart() {
@@ -4089,6 +4102,13 @@
         {#if trustNeeded}
           <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-trust-repository" onclick={() => void trustAndRestart()}>
             Trust this repository
+          </button>
+        {:else if preflightBlocked}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-override-preflight" onclick={overrideConflictsAndRestart}>
+            Run anyway
+          </button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
+            <RotateCw size={12} /> {taskRunId ? "Reconnect run" : "Try again"}
           </button>
         {:else}
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>

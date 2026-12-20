@@ -290,6 +290,20 @@ export function handoffGate(input: {
     const override = launchModelOverride(input.settings, input.model);
     if (!override.ok) return { ok: false, reason: override.reason };
   }
+  if (input.preflight?.status === "checking") {
+    return {
+      ok: false,
+      reason: "Checking for active file and branch conflicts before launching…",
+    };
+  }
+  if (input.preflight?.status === "error" && !input.overrideConflicts) {
+    return {
+      ok: false,
+      reason: input.preflight.error
+        ? `Preflight conflict check failed (${input.preflight.error}). Confirm override to launch anyway.`
+        : "Preflight conflict check failed. Confirm override to launch anyway.",
+    };
+  }
   if (input.preflight?.verdict?.blocked && !input.overrideConflicts) {
     return {
       ok: false,

@@ -903,4 +903,47 @@ describe("a start the backend refuses because the repository is not trusted", ()
       owner.dispose(); await flush();
     }
   });
+
+  it("notifies preflightRefused when the backend blocks an agent spawn with preflight_conflict", async () => {
+    const registry = createSessionRegistry();
+    const detail = { code: "preflight_conflict", preflight: { blocked: true } };
+    const transport = {
+      spawn: vi.fn(async () => {
+        throw new IpcError("preflight_conflict", "Preflight blocked launch: 1 active claim overlap.", detail);
+      }),
+      write: vi.fn(async () => {}),
+      resize: vi.fn(async () => {}),
+      kill: vi.fn(async () => {}),
+      detach: vi.fn(async () => true),
+    };
+    const hooks = {
+      state: vi.fn(),
+      started: vi.fn(),
+      output: vi.fn(),
+      exit: vi.fn(),
+      reset: vi.fn(),
+      warning: vi.fn(),
+      trustRefused: vi.fn(),
+      preflightRefused: vi.fn(),
+    };
+    const owner = createSessionLifecycle({
+      key: "tab-p",
+      repoPath: "/repo",
+      label: "Claude",
+      registry,
+      transport,
+      hooks,
+      bus: {
+        prepare: async () => () => {},
+        pendingCount: () => 0,
+        openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }),
+        subscribe: () => () => {},
+      },
+    });
+    await owner.start();
+    expect(hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("Preflight blocked launch"));
+    expect(hooks.preflightRefused).toHaveBeenCalledWith("Preflight blocked launch: 1 active claim overlap.", detail);
+    expect(hooks.trustRefused).not.toHaveBeenCalled();
+    owner.dispose(); await flush();
+  });
 });

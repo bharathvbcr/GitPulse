@@ -8963,12 +8963,17 @@ pub fn evaluate_launch_preflight(
         || branch_divergence
             .as_ref()
             .is_some_and(|d| !d.merge_conflicts.is_empty());
-    let degraded =
-        report.truncated || report.worktrees_unscanned > 0 || !report.scan_errors.is_empty();
+    let unscoped_isolated =
+        req.isolate_worktree && candidate_files.is_empty() && candidate_symbols.is_empty();
+    let degraded = report.truncated
+        || report.worktrees_unscanned > 0
+        || !report.scan_errors.is_empty()
+        || unscoped_isolated;
 
     let summary = build_preflight_summary(
         blocked,
         degraded,
+        unscoped_isolated,
         &claim_hits,
         &dirty_hits,
         &semantic_hits,
@@ -9002,6 +9007,7 @@ pub fn evaluate_launch_preflight(
 fn build_preflight_summary(
     blocked: bool,
     degraded: bool,
+    unscoped_isolated: bool,
     claim_hits: &[PreflightClaimHit],
     dirty_hits: &[PreflightDirtyHit],
     semantic_hits: &[PreflightSemanticHit],
@@ -9011,6 +9017,9 @@ fn build_preflight_summary(
     holding_lanes: &[String],
 ) -> String {
     if !blocked {
+        if unscoped_isolated {
+            return "No blocking conflicts found, but preflight coverage was partial: file claim, dirty-worktree, and semantic checks were skipped because this isolated launch has no declared file or symbol scope.".to_string();
+        }
         if degraded {
             return "No blocking conflicts found, but preflight coverage was partial.".to_string();
         }
@@ -14889,6 +14898,64 @@ mod tests {
             .offending_paths
             .iter()
             .any(|p| p == "other.rs"));
+    }
+
+    #[test]
+    fn preflight_marks_unscoped_isolated_launch_as_degraded_with_partial_coverage_summary() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+
+        let verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: None,
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+
+        assert!(
+            !verdict.blocked,
+            "unscoped isolated launch must not block: {verdict:?}"
+        );
+        assert!(
+            verdict.ok,
+            "unscoped isolated launch remains ok=true: {verdict:?}"
+        );
+        assert!(
+            verdict.degraded,
+            "unscoped isolated launch must set degraded=true: {verdict:?}"
+        );
+        assert!(
+            verdict.summary.contains("partial")
+                && verdict.summary.contains("skipped")
+                && verdict.summary.contains("scope"),
+            "summary must explain partial coverage due to empty scope: {}",
+            verdict.summary
+        );
+
+        // Scoped isolated launch on a clean repo stays non-degraded.
+        let scoped = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: None,
+            candidate_files: vec!["src/unrelated.rs".to_string()],
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(!scoped.blocked, "{scoped:?}");
+        assert!(
+            !scoped.degraded,
+            "scoped isolated launch should not be degraded: {scoped:?}"
+        );
     }
 
     #[test]
