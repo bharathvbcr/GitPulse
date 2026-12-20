@@ -1167,7 +1167,7 @@ impl GenerationEdges {
 
     /// Build an in-memory zero-copy [`crate::csr::CsrGraphReader`] directly from this index.
     pub fn to_csr_reader(&self) -> anyhow::Result<crate::csr::CsrGraphReader> {
-        crate::csr::CsrGraphReader::from_bytes(self.to_csr_writer().build())
+        crate::csr::CsrGraphReader::from_bytes(self.to_csr_writer().build()?)
     }
 
     /// A one-direction view a bounded walk can consume.
@@ -1490,6 +1490,402 @@ impl GenerationEdges {
             empty: Vec::new(),
         })
     }
+
+    /// Fast path when no edges changed between `expected_prev_gen` and `new_gen`:
+    /// validates the compressed `DMES` snapshot header, rewrites only the 4-byte
+    /// `generation_id` field, and recompresses with a fresh zstd checksum.
+    /// Returns `(new_compressed_blob, confidence_mismatches)`.
+    pub fn patch_snapshot_header_generation(
+        compressed: &[u8],
+        expected_prev_gen: u32,
+        new_gen: u32,
+        expected_edge_count: usize,
+    ) -> Result<(Vec<u8>, usize), String> {
+        let declared = zstd::zstd_safe::get_frame_content_size(compressed)
+            .map_err(|_| "corrupt zstd frame header in edge snapshot".to_string())?
+            .ok_or_else(|| "edge snapshot zstd frame declares no content size".to_string())?;
+        let declared_len = usize::try_from(declared)
+            .map_err(|_| "edge snapshot declared size overflows usize".to_string())?;
+        if !(20..=MAX_EDGE_SNAPSHOT_BYTES).contains(&declared_len) {
+            return Err(format!(
+                "edge snapshot declared size {declared_len} is out of valid bounds"
+            ));
+        }
+        let mut decompressor = zstd::bulk::Decompressor::new()
+            .map_err(|err| format!("zstd decompressor init failed: {err}"))?;
+        let mut raw = decompressor
+            .decompress(compressed, declared_len)
+            .map_err(|err| format!("zstd snapshot decompress failed: {err}"))?;
+        if raw.len() != declared_len || raw.len() < 20 {
+            return Err(format!(
+                "edge snapshot decompressed to {} bytes, expected {declared_len}",
+                raw.len()
+            ));
+        }
+        if raw[0..4] != EDGE_SNAPSHOT_MAGIC {
+            return Err("invalid edge snapshot magic".to_string());
+        }
+        let format_version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
+        if format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported edge snapshot format version {format_version}"
+            ));
+        }
+        let prev_gen = u32::from_le_bytes(raw[8..12].try_into().unwrap());
+        if prev_gen != expected_prev_gen {
+            return Err(format!(
+                "edge snapshot generation {prev_gen} does not match expected {expected_prev_gen}"
+            ));
+        }
+        let edge_count = u32::from_le_bytes(raw[12..16].try_into().unwrap()) as usize;
+        if edge_count != expected_edge_count {
+            return Err(format!(
+                "edge snapshot edge_count {edge_count} does not match expected {expected_edge_count}"
+            ));
+        }
+        let confidence_mismatches = u32::from_le_bytes(raw[16..20].try_into().unwrap()) as usize;
+
+        raw[8..12].copy_from_slice(&new_gen.to_le_bytes());
+
+        let mut compressor = zstd::bulk::Compressor::new(crate::payload_codec::ZSTD_LEVEL)
+            .map_err(|err| format!("zstd compressor init failed: {err}"))?;
+        compressor
+            .include_checksum(true)
+            .map_err(|err| format!("zstd checksum enable failed: {err}"))?;
+        let recompressed = compressor
+            .compress(&raw)
+            .map_err(|err| format!("zstd snapshot recompress failed: {err}"))?;
+        Ok((recompressed, confidence_mismatches))
+    }
+
+    /// Incrementally patch this generation's edge snapshot by replacing all edges
+    /// whose `source_file` is in `affected_source_files`, removing all edges
+    /// touching `deleted_files` (as source or target), and merging in
+    /// `replacement_edges` in `EdgeOrder::ReadOrder`.
+    ///
+    /// Preserves the exact byte-for-byte string table ordering and `edge_read_order`
+    /// of a fresh [`GenerationEdgesBuilder::finish_with_stored_evidence`] build.
+    pub fn patch_files(
+        &self,
+        new_gen: u32,
+        affected_source_files: &std::collections::HashSet<&str>,
+        deleted_files: &std::collections::HashSet<&str>,
+        replacement_edges: &[PatchEdge<'_>],
+    ) -> Result<Self, String> {
+        let old_file_len = self.text.files.len();
+        let mut drop_source = vec![false; old_file_len];
+        let mut drop_target = vec![false; old_file_len];
+        for path in affected_source_files {
+            if let Ok(rank) = self.text.files.binary_search_by(|s| (**s).cmp(path)) {
+                drop_source[rank] = true;
+            }
+        }
+        for path in deleted_files {
+            if let Ok(rank) = self.text.files.binary_search_by(|s| (**s).cmp(path)) {
+                drop_source[rank] = true;
+                drop_target[rank] = true;
+            }
+        }
+
+        let mut used_files = vec![false; old_file_len];
+        let mut used_symbols = vec![false; self.text.symbols.len()];
+        let mut used_kinds = vec![false; self.text.kind_labels.len()];
+        let mut used_resolutions = vec![false; self.text.resolution_labels.len()];
+        let mut surviving_ids = Vec::with_capacity(self.len());
+
+        for id in 0..self.len() {
+            let sf = self.source_file[id] as usize;
+            let tf = self.target_file[id] as usize;
+            if drop_source[sf] || drop_target[tf] {
+                continue;
+            }
+            surviving_ids.push(id as u32);
+            used_files[sf] = true;
+            used_files[tf] = true;
+            used_symbols[self.source_symbol[id] as usize] = true;
+            used_symbols[self.target_symbol[id] as usize] = true;
+            used_kinds[self.kind[id] as usize] = true;
+            let res = self.resolution[id];
+            if res != NO_RESOLUTION {
+                used_resolutions[res as usize] = true;
+            }
+        }
+
+        let total_edges = surviving_ids.len().saturating_add(replacement_edges.len());
+        if total_edges > u32::MAX as usize {
+            return Err("patched edge count exceeds u32::MAX".to_string());
+        }
+
+        // Gather distinct strings introduced by replacement edges and validate
+        // all edge kinds and resolution labels up front.
+        let mut extra_files: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut extra_symbols: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut extra_kinds: std::collections::BTreeSet<&str> = std::collections::BTreeSet::new();
+        let mut extra_resolutions: std::collections::BTreeSet<&str> =
+            std::collections::BTreeSet::new();
+
+        for edge in replacement_edges {
+            let _ = edge_kind_from_stored(edge.kind_label).map_err(|err| err.to_string())?;
+            if let Some(res) = edge.resolution_label {
+                let _ = resolution_kind_from_stored(res).map_err(|err| err.to_string())?;
+                extra_resolutions.insert(res);
+            }
+            extra_files.insert(edge.source_file);
+            extra_files.insert(edge.target_file);
+            extra_symbols.insert(edge.source_symbol);
+            extra_symbols.insert(edge.target_symbol);
+            extra_kinds.insert(edge.kind_label);
+        }
+
+        let (files, file_remap) =
+            merge_sorted_string_table(&self.text.files, &used_files, extra_files);
+        let (symbols, symbol_remap) =
+            merge_sorted_string_table(&self.text.symbols, &used_symbols, extra_symbols);
+        let (kind_labels, kind_remap) =
+            merge_sorted_string_table(&self.text.kind_labels, &used_kinds, extra_kinds);
+        let (resolution_labels, res_remap) = merge_sorted_string_table(
+            &self.text.resolution_labels,
+            &used_resolutions,
+            extra_resolutions,
+        );
+
+        let mut kind_values = Vec::with_capacity(kind_labels.len());
+        for label in &kind_labels {
+            kind_values.push(edge_kind_from_stored(label).map_err(|err| err.to_string())?);
+        }
+        let mut stored_kinds = Vec::with_capacity(resolution_labels.len());
+        for label in &resolution_labels {
+            stored_kinds.push(resolution_kind_from_stored(label).map_err(|err| err.to_string())?);
+        }
+
+        #[derive(Clone, Copy)]
+        struct PatchRow {
+            confidence: f32,
+            source_file: u32,
+            target_file: u32,
+            source_symbol: u32,
+            target_symbol: u32,
+            kind: u32,
+            resolution: u32,
+        }
+
+        let lookup = |table: &[Arc<str>], needle: &str| -> u32 {
+            table
+                .binary_search_by(|s| (**s).cmp(needle))
+                .expect("merged string table contains every replacement string") as u32
+        };
+
+        let mut new_rows: Vec<PatchRow> = Vec::with_capacity(replacement_edges.len());
+        for edge in replacement_edges {
+            new_rows.push(PatchRow {
+                confidence: edge.confidence as f32,
+                source_file: lookup(&files, edge.source_file),
+                target_file: lookup(&files, edge.target_file),
+                source_symbol: lookup(&symbols, edge.source_symbol),
+                target_symbol: lookup(&symbols, edge.target_symbol),
+                kind: lookup(&kind_labels, edge.kind_label),
+                resolution: match edge.resolution_label {
+                    Some(label) => lookup(&resolution_labels, label),
+                    None => NO_RESOLUTION,
+                },
+            });
+        }
+
+        let cmp_row = |a: &PatchRow, b: &PatchRow| -> std::cmp::Ordering {
+            let res_a = if a.resolution == NO_RESOLUTION {
+                NO_RESOLUTION_ORDER
+            } else {
+                a.resolution + 1
+            };
+            let res_b = if b.resolution == NO_RESOLUTION {
+                NO_RESOLUTION_ORDER
+            } else {
+                b.resolution + 1
+            };
+            b.confidence
+                .total_cmp(&a.confidence)
+                .then_with(|| a.source_file.cmp(&b.source_file))
+                .then_with(|| a.target_file.cmp(&b.target_file))
+                .then_with(|| a.source_symbol.cmp(&b.source_symbol))
+                .then_with(|| a.target_symbol.cmp(&b.target_symbol))
+                .then_with(|| a.kind.cmp(&b.kind))
+                .then_with(|| res_a.cmp(&res_b))
+        };
+        new_rows.sort_unstable_by(cmp_row);
+
+        // Linear two-way merge: `surviving_ids` is already sorted in `edge_read_order`
+        // because all rank remaps are strictly monotonic on surviving entries.
+        let mut source_symbol = Vec::with_capacity(total_edges);
+        let mut target_symbol = Vec::with_capacity(total_edges);
+        let mut source_file = Vec::with_capacity(total_edges);
+        let mut target_file = Vec::with_capacity(total_edges);
+        let mut kind = Vec::with_capacity(total_edges);
+        let mut resolution = Vec::with_capacity(total_edges);
+        let mut confidence = Vec::with_capacity(total_edges);
+
+        let remap_surviving = |id: u32| -> PatchRow {
+            let idx = id as usize;
+            let old_res = self.resolution[idx];
+            PatchRow {
+                confidence: self.confidence[idx],
+                source_file: file_remap[self.source_file[idx] as usize],
+                target_file: file_remap[self.target_file[idx] as usize],
+                source_symbol: symbol_remap[self.source_symbol[idx] as usize],
+                target_symbol: symbol_remap[self.target_symbol[idx] as usize],
+                kind: kind_remap[self.kind[idx] as usize],
+                resolution: if old_res == NO_RESOLUTION {
+                    NO_RESOLUTION
+                } else {
+                    res_remap[old_res as usize]
+                },
+            }
+        };
+
+        let mut push_row = |row: PatchRow| {
+            source_symbol.push(row.source_symbol);
+            target_symbol.push(row.target_symbol);
+            source_file.push(row.source_file);
+            target_file.push(row.target_file);
+            kind.push(row.kind);
+            resolution.push(row.resolution);
+            confidence.push(row.confidence);
+        };
+
+        let mut i = 0usize;
+        let mut j = 0usize;
+        while i < surviving_ids.len() && j < new_rows.len() {
+            let left = remap_surviving(surviving_ids[i]);
+            let right = new_rows[j];
+            if cmp_row(&left, &right) != std::cmp::Ordering::Greater {
+                push_row(left);
+                i += 1;
+            } else {
+                push_row(right);
+                j += 1;
+            }
+        }
+        while i < surviving_ids.len() {
+            push_row(remap_surviving(surviving_ids[i]));
+            i += 1;
+        }
+        while j < new_rows.len() {
+            push_row(new_rows[j]);
+            j += 1;
+        }
+
+        let mut resolutions = Vec::with_capacity(total_edges);
+        let mut confidence_mismatches = 0usize;
+        for id in 0..total_edges {
+            let label = resolution[id];
+            let res = if label != NO_RESOLUTION {
+                let kind_val = stored_kinds[label as usize];
+                if confidence_millis(confidence[id]) != kind_val.confidence().to_millis() {
+                    confidence_mismatches += 1;
+                }
+                EdgeResolution {
+                    kind: kind_val,
+                    source: ResolutionSource::Stored,
+                }
+            } else {
+                EdgeResolution {
+                    kind: if source_file[id] == target_file[id] {
+                        StoredResolutionKind::SameFile
+                    } else {
+                        StoredResolutionKind::UniqueGlobal
+                    },
+                    source: ResolutionSource::Reconstructed,
+                }
+            };
+            resolutions.push(res);
+        }
+
+        let by_source_symbol = Adjacency::build(&source_symbol, symbols.len());
+        let by_target_symbol = Adjacency::build(&target_symbol, symbols.len());
+        let by_source_file = Adjacency::build(&source_file, files.len());
+        let by_target_file = Adjacency::build(&target_file, files.len());
+
+        let mut symbol_rank = HashMap::with_capacity(symbols.len());
+        for (rank, name) in symbols.iter().enumerate() {
+            symbol_rank.insert(Arc::clone(name), rank as u32);
+        }
+
+        Ok(GenerationEdges {
+            text: EdgeText {
+                symbols,
+                symbol_rank,
+                files,
+                kind_labels,
+                kind_values,
+                resolution_labels,
+            },
+            source_symbol,
+            target_symbol,
+            source_file,
+            target_file,
+            kind,
+            resolution,
+            confidence,
+            resolutions,
+            confidence_mismatches,
+            analysis: None,
+            generation: Some(new_gen),
+            by_source_symbol,
+            by_target_symbol,
+            by_source_file,
+            by_target_file,
+            empty: Vec::new(),
+        })
+    }
+}
+
+/// Borrowed replacement edge passed to [`GenerationEdges::patch_files`].
+pub struct PatchEdge<'a> {
+    pub source_file: &'a str,
+    pub target_file: &'a str,
+    pub source_symbol: &'a str,
+    pub target_symbol: &'a str,
+    pub kind_label: &'a str,
+    pub confidence: f64,
+    pub resolution_label: Option<&'a str>,
+}
+
+/// Merge surviving entries of a byte-sorted string table `old` (selected by
+/// `used`) with a byte-sorted set `extra`, returning the merged byte-sorted
+/// table and an `old_rank -> new_rank` mapping for every used entry.
+fn merge_sorted_string_table(
+    old: &[Arc<str>],
+    used: &[bool],
+    extra: std::collections::BTreeSet<&str>,
+) -> (Vec<Arc<str>>, Vec<u32>) {
+    let mut merged: Vec<Arc<str>> = Vec::with_capacity(old.len().saturating_add(extra.len()));
+    let mut remap: Vec<u32> = vec![u32::MAX; old.len()];
+    let mut extra_iter = extra.into_iter().peekable();
+
+    for (old_idx, s) in old.iter().enumerate() {
+        if !used[old_idx] {
+            continue;
+        }
+        while let Some(&ex) = extra_iter.peek() {
+            match ex.cmp(&**s) {
+                std::cmp::Ordering::Less => {
+                    merged.push(Arc::from(ex));
+                    extra_iter.next();
+                }
+                std::cmp::Ordering::Equal => {
+                    extra_iter.next();
+                    break;
+                }
+                std::cmp::Ordering::Greater => break,
+            }
+        }
+        let new_rank = merged.len() as u32;
+        remap[old_idx] = new_rank;
+        merged.push(Arc::clone(s));
+    }
+    for ex in extra_iter {
+        merged.push(Arc::from(ex));
+    }
+    (merged, remap)
 }
 
 fn write_string_table(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), String> {
@@ -1888,5 +2284,156 @@ mod tests {
 
         // Truncated inner payload
         assert!(GenerationEdges::decode_snapshot(&recompress(&raw[..16]), 9, None).is_err());
+    }
+
+    #[test]
+    fn patch_snapshot_header_generation_matches_full_reencode() {
+        let mut builder = GenerationEdgesBuilder::with_capacity(4);
+        let f_a = builder.intern_file("src/a.py");
+        let f_b = builder.intern_file("src/b.py");
+        builder
+            .push_ranked(f_a, f_b, "a::f", "b::g", "Calls", 0.9, Some("UniqueGlobal"))
+            .unwrap();
+        builder
+            .push_ranked(f_b, f_b, "b::g", "b::h", "Calls", 0.5, Some("SameFile"))
+            .unwrap();
+        let gen1 = builder
+            .finish_with_stored_evidence(None, EdgeOrder::ReadOrder)
+            .expect("finish");
+        let blob1 = gen1.encode_snapshot(1).expect("encode gen1");
+        let expected_blob2 = gen1.encode_snapshot(2).expect("encode gen2");
+
+        let (patched_blob2, mismatches) =
+            GenerationEdges::patch_snapshot_header_generation(&blob1, 1, 2, gen1.len())
+                .expect("header patch");
+        assert_eq!(mismatches, gen1.confidence_mismatches());
+        assert_eq!(patched_blob2, expected_blob2);
+
+        let decoded = GenerationEdges::decode_snapshot(&patched_blob2, 2, None).expect("decode");
+        assert_eq!(decoded.generation(), Some(2));
+        assert_eq!(decoded.len(), 2);
+
+        // Wrong expected previous generation or edge count must fail.
+        assert!(GenerationEdges::patch_snapshot_header_generation(&blob1, 99, 2, 2).is_err());
+        assert!(GenerationEdges::patch_snapshot_header_generation(&blob1, 1, 2, 99).is_err());
+    }
+
+    #[test]
+    fn patch_files_matches_full_builder_byte_for_byte() {
+        // Initial generation: 3 files, mixed confidences, duplicate edges, NO_RESOLUTION.
+        let mut b1 = GenerationEdgesBuilder::with_capacity(8);
+        let fa = b1.intern_file("src/a.rs");
+        let fb = b1.intern_file("src/b.rs");
+        let fc = b1.intern_file("src/c.rs");
+        let initial_edges = [
+            (
+                fa,
+                fb,
+                "a::run",
+                "b::helper",
+                "Calls",
+                1.0_f64,
+                Some("SameFile"),
+            ),
+            (
+                fa,
+                fc,
+                "a::run",
+                "c::gone",
+                "Calls",
+                0.85,
+                Some("UniqueGlobal"),
+            ),
+            (fb, fb, "b::helper", "b::inner", "Calls", 0.9, None),
+            (fb, fb, "b::helper", "b::inner", "Calls", 0.9, None),
+            (
+                fb,
+                fc,
+                "b::helper",
+                "c::gone",
+                "Imports",
+                0.7,
+                Some("ImportScoped"),
+            ),
+            (
+                fc,
+                fb,
+                "c::gone",
+                "b::helper",
+                "References",
+                0.5,
+                Some("Dispatch"),
+            ),
+        ];
+        for (sf, tf, ss, ts, kind, conf, res) in initial_edges {
+            b1.push_ranked(sf, tf, ss, ts, kind, conf, res).unwrap();
+        }
+        let gen1 = b1
+            .finish_with_stored_evidence(None, EdgeOrder::ReadOrder)
+            .expect("gen1");
+
+        // Gen 2: edit src/a.rs (replace its edges, introduce src/d.rs & new kind),
+        // delete src/c.rs (drops edges from AND to src/c.rs, pruning c::gone & Dispatch & Imports).
+        let affected = std::collections::HashSet::from(["src/a.rs"]);
+        let deleted = std::collections::HashSet::from(["src/c.rs"]);
+        let replacements = vec![
+            PatchEdge {
+                source_file: "src/a.rs",
+                target_file: "src/d.rs",
+                source_symbol: "a::run",
+                target_symbol: "d::fresh",
+                kind_label: "Calls",
+                confidence: 0.95,
+                resolution_label: Some("UniqueGlobal"),
+            },
+            PatchEdge {
+                source_file: "src/a.rs",
+                target_file: "src/a.rs",
+                source_symbol: "a::run",
+                target_symbol: "a::local",
+                kind_label: "Contains",
+                confidence: 0.9,
+                resolution_label: None,
+            },
+        ];
+
+        let patched = gen1
+            .patch_files(2, &affected, &deleted, &replacements)
+            .expect("patch_files");
+        let patched_blob = patched.encode_snapshot(2).expect("encode patched");
+
+        // Build the exact same Gen 2 graph from scratch with GenerationEdgesBuilder.
+        let mut b2 = GenerationEdgesBuilder::with_capacity(8);
+        let fa2 = b2.intern_file("src/a.rs");
+        let fb2 = b2.intern_file("src/b.rs");
+        let fd2 = b2.intern_file("src/d.rs");
+        b2.push_ranked(fb2, fb2, "b::helper", "b::inner", "Calls", 0.9, None)
+            .unwrap();
+        b2.push_ranked(fb2, fb2, "b::helper", "b::inner", "Calls", 0.9, None)
+            .unwrap();
+        b2.push_ranked(
+            fa2,
+            fd2,
+            "a::run",
+            "d::fresh",
+            "Calls",
+            0.95,
+            Some("UniqueGlobal"),
+        )
+        .unwrap();
+        b2.push_ranked(fa2, fa2, "a::run", "a::local", "Contains", 0.9, None)
+            .unwrap();
+        let rebuilt = b2
+            .finish_with_stored_evidence(None, EdgeOrder::ReadOrder)
+            .expect("gen2 rebuilt");
+        let rebuilt_blob = rebuilt.encode_snapshot(2).expect("encode rebuilt");
+
+        assert_eq!(
+            patched_blob, rebuilt_blob,
+            "patched snapshot must be byte-for-byte identical to full rebuild"
+        );
+        let decoded = GenerationEdges::decode_snapshot(&patched_blob, 2, None).expect("decode");
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded.generation(), Some(2));
     }
 }

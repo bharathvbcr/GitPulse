@@ -11,7 +11,12 @@ import { functionBody } from "../stores/sourceScan";
 
 const mockRepo = vi.hoisted(() => ({
   currentPath: null as string | null,
+  currentBranch: null as string | null,
   isBare: false,
+  isLoading: false,
+  error: null as string | null,
+  hasHydrated: true,
+  statusUnavailableSince: null as number | null,
   probeFailed: false,
   conflicted: false,
 }));
@@ -28,34 +33,54 @@ vi.mock("../stores/repoStore", async (importOriginal) => {
     mockRepo.conflicted
       ? [{ ...({} as RepoState["statuses"][number]), path: "a.txt", is_conflicted: true }]
       : [];
+  const merge = (value: RepoState): RepoState =>
+    ({
+      ...value,
+      currentPath: mockRepo.currentPath,
+      currentBranch: mockRepo.currentBranch,
+      isBare: mockRepo.isBare,
+      isLoading: mockRepo.isLoading,
+      error: mockRepo.error,
+      hasHydrated: mockRepo.hasHydrated,
+      statusUnavailableSince: mockRepo.statusUnavailableSince,
+      statuses: statuses(),
+      conflictedCount: mockRepo.conflicted ? 1 : 0,
+      operation: {
+        probeFailed: mockRepo.probeFailed,
+        operation: null,
+      },
+    }) as RepoState;
+  const viewState = () => real.deriveRepoStatusViewState(merge({} as RepoState));
   return {
     ...real,
     currentRepoPath: fieldStore(() => mockRepo.currentPath),
+    repoStatusViewState: fieldStore(viewState),
     repoStore: {
       ...real.repoStore,
       currentPath: fieldStore(() => mockRepo.currentPath),
+      isLoading: fieldStore(() => mockRepo.isLoading),
+      statusUnavailableSince: fieldStore(() => mockRepo.statusUnavailableSince),
       statuses: fieldStore(statuses),
       conflictedCount: fieldStore(() => (mockRepo.conflicted ? 1 : 0)),
+      repoStatusViewState: fieldStore(viewState),
       subscribe: (run: (value: RepoState) => void) =>
-        real.repoStore.subscribe((value) =>
-          run({
-            ...value,
-            currentPath: mockRepo.currentPath,
-            isBare: mockRepo.isBare,
-            statuses: statuses(),
-            conflictedCount: mockRepo.conflicted ? 1 : 0,
-            operation: {
-              probeFailed: mockRepo.probeFailed,
-              operation: null,
-            },
-          } as RepoState),
-        ),
+        real.repoStore.subscribe((value) => run(merge(value))),
     },
   };
 });
 
 afterEach(() => {
-  Object.assign(mockRepo, { currentPath: null, isBare: false, probeFailed: false, conflicted: false });
+  Object.assign(mockRepo, {
+    currentPath: null,
+    currentBranch: null,
+    isBare: false,
+    isLoading: false,
+    error: null,
+    hasHydrated: true,
+    statusUnavailableSince: null,
+    probeFailed: false,
+    conflicted: false,
+  });
 });
 
 const source = readFileSync(
@@ -443,5 +468,84 @@ describe("WorkView's lazily loaded disclosures", () => {
     expect(source).toContain("onclick={() => activityAttempt++}>Try again</button>");
     expect(source).toContain("{#key cleanupAttempt}");
     expect(source).toContain("{#key activityAttempt}");
+  });
+});
+
+describe("WorkView repoStatusViewState guards", () => {
+  it("renders Status stale with a refresh button instead of working tree clean when status polls stall", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/stale",
+      currentBranch: "main",
+      hasHydrated: true,
+      statusUnavailableSince: 1_700_000_000_000,
+    });
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-stale"');
+    expect(body).toContain("Status stale");
+    expect(body).toContain("Refresh");
+    expect(body).not.toContain("working tree clean");
+    expect(source).toContain("onclick={() => void repoStore.refresh()}");
+  });
+
+  it("renders Status unavailable with Try again instead of working tree clean on error", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/error",
+      currentBranch: "main",
+      error: "git status failed",
+      hasHydrated: false,
+    });
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-error"');
+    expect(body).toContain("Status unavailable");
+    expect(body).toContain("Try again");
+    expect(body).not.toContain("working tree clean");
+  });
+
+  it("renders Status loading instead of working tree clean while loading", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/loading",
+      currentBranch: "main",
+      isLoading: true,
+      hasHydrated: false,
+    });
+    const { body } = render(WorkView);
+    expect(body).toContain('data-testid="work-status-loading"');
+    expect(body).toContain("Status loading");
+    expect(body).not.toContain("working tree clean");
+  });
+
+  it("enforces error > loading > stale precedence via repoStatusViewState", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/precedence",
+      currentBranch: "main",
+      error: "boom",
+      isLoading: true,
+      hasHydrated: true,
+      statusUnavailableSince: 12345,
+    });
+    const errBody = render(WorkView).body;
+    expect(errBody).toContain('data-testid="work-status-error"');
+    expect(errBody).not.toContain('data-testid="work-status-loading"');
+    expect(errBody).not.toContain('data-testid="work-status-stale"');
+
+    mockRepo.error = null;
+    const loadBody = render(WorkView).body;
+    expect(loadBody).toContain('data-testid="work-status-loading"');
+    expect(loadBody).not.toContain('data-testid="work-status-stale"');
+
+    expect((source.match(/onclick=\{\(\) => void repoStore\.refresh\(\)\}/g) ?? []).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("renders working tree clean when hydrated, healthy, and empty", () => {
+    Object.assign(mockRepo, {
+      currentPath: "/r/clean",
+      currentBranch: "main",
+      hasHydrated: true,
+    });
+    const { body } = render(WorkView);
+    expect(body).toContain("working tree clean");
+    expect(body).not.toContain('data-testid="work-status-error"');
+    expect(body).not.toContain('data-testid="work-status-loading"');
+    expect(body).not.toContain('data-testid="work-status-stale"');
   });
 });

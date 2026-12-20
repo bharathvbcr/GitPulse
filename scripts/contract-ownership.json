@@ -1,0 +1,181 @@
+{
+  "schema_version": 1,
+  "note": "Single-owner contract and protocol ownership map across DevCouncil, Manvi, and GitPulse. Each entry declares exactly one canonical owner and every downstream consumer copy that must match it byte for byte.",
+  "contracts": [
+    {
+      "id": "serve.ops.schema.json",
+      "owner": {
+        "repo": "Manvi",
+        "path": "contracts/serve.ops.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "GitPulse",
+          "path": "packages/shared-contracts/serve.ops.schema.json",
+          "reader": "Waylode copy of Manvi's serve contract"
+        }
+      ]
+    },
+    {
+      "id": "devmap.mcp.schema.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/devmap.mcp.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/devmap.mcp.schema.json",
+          "reader": "Manvi copy of DevCouncil devmap.mcp.schema.json"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/devmap.mcp.schema.json",
+          "reader": "Waylode copy of DevCouncil devmap.mcp.schema.json"
+        }
+      ]
+    },
+    {
+      "id": "protocols/isolation/v1.schema.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "protocols/isolation/v1.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "GitPulse",
+          "path": "src-tauri/src/isolation/v1.schema.json",
+          "reader": "Waylode copy of DevCouncil protocols/isolation/v1.schema.json"
+        }
+      ]
+    },
+    {
+      "id": "protocols/test-paths/v1.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "protocols/test-paths/v1.json"
+      },
+      "consumers": [
+        {
+          "repo": "GitPulse",
+          "path": "protocols/test-paths/v1.json",
+          "reader": "Waylode copy of DevCouncil protocols/test-paths/v1.json"
+        }
+      ]
+    },
+    {
+      "id": "README.md",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/README.md"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/README.md",
+          "reader": "Manvi copy of DevCouncil contracts/README.md"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/README.md",
+          "reader": "Waylode copy of DevCouncil contracts/README.md"
+        }
+      ]
+    },
+    {
+      "id": "verdict.schema.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/verdict.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/verdict.schema.json",
+          "reader": "Manvi copy of DevCouncil verdict.schema.json"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/verdict.schema.json",
+          "reader": "Waylode copy of DevCouncil verdict.schema.json"
+        }
+      ]
+    },
+    {
+      "id": "verdict.cases.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/verdict.cases.json"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/verdict.cases.json",
+          "reader": "Manvi copy of DevCouncil verdict.cases.json"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/verdict.cases.json",
+          "reader": "Waylode copy of DevCouncil verdict.cases.json"
+        }
+      ]
+    },
+    {
+      "id": "event.schema.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/event.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/event.schema.json",
+          "reader": "Manvi copy of DevCouncil event.schema.json"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/event.schema.json",
+          "reader": "Waylode copy of DevCouncil event.schema.json"
+        }
+      ]
+    },
+    {
+      "id": "lease.schema.md",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/lease.schema.md"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/lease.schema.md",
+          "reader": "Manvi copy of DevCouncil lease.schema.md"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/lease.schema.md",
+          "reader": "Waylode copy of DevCouncil lease.schema.md"
+        }
+      ]
+    },
+    {
+      "id": "dcgrep.schema.json",
+      "owner": {
+        "repo": "DevCouncil",
+        "path": "backend/contracts/dcgrep.schema.json"
+      },
+      "consumers": [
+        {
+          "repo": "Manvi",
+          "path": "contracts/dcgrep.schema.json",
+          "reader": "Manvi copy of DevCouncil dcgrep.schema.json"
+        },
+        {
+          "repo": "GitPulse",
+          "path": "contracts/dcgrep.schema.json",
+          "reader": "Waylode copy of DevCouncil dcgrep.schema.json"
+        }
+      ]
+    }
+  ]
+}

@@ -250,6 +250,10 @@ const fn default_true() -> bool {
     true
 }
 
+const fn is_false(v: &bool) -> bool {
+    !*v
+}
+
 pub const DEFAULT_MEMORY_MIB: u64 = 4096;
 pub const DEFAULT_CPUS: u32 = 4;
 pub const DEFAULT_PIDS_LIMIT: u32 = 512;
@@ -339,6 +343,10 @@ pub struct IsolationPolicy {
     pub allow_devcontainer: bool,
     #[serde(default, alias = "allow_break_glass_devcontainer")]
     pub break_glass_devcontainer: bool,
+    /// Opt-in host-mediated Git signing broker for sandboxed/container lanes.
+    /// Defaults to `false` (fail-closed: no signing broker, no extra sandbox socket rules).
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped_git_signing: bool,
 }
 
 /// Effective isolation state resolved for a running or planned session.
@@ -390,13 +398,25 @@ pub struct IsolationSpawnSpec {
     pub egress_proxy_addr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub degraded_reason: Option<String>,
+    /// True only after Linux `slirp4netns` isolation has been configured and verified
+    /// for a `WaylodeBwrap` allowlist session.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub slirp4netns_verified: bool,
+    /// Opt-in flag enabling the per-lane host Git signing broker.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub scoped_git_signing: bool,
+    /// Validated per-lane signing broker endpoint (`unix:///...` or `tcp://127.0.0.1:<port>`)
+    /// populated by the host spawn path when `scoped_git_signing` is enabled.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_broker_endpoint: Option<String>,
 }
 
 /// Why an `Allowlist` session's egress is not restricted to its allowed
 /// domains: the proxy filters only programs that choose to use it, so the
 /// allowlist holds only where something blocks every other connection.
 const EGRESS_OPEN_CONTAINER: &str = "Network allowlist not enforced: the container's oci default bridge network lets a program connect directly, around the egress proxy.";
-const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox cuts network access only for deny-all, so a program can connect directly, around the egress proxy.";
+const EGRESS_OPEN_BWRAP: &str = "Network allowlist not enforced: the Linux sandbox requires configured and verified slirp4netns isolation so a program cannot connect directly around the egress proxy.";
+const EGRESS_OPEN_BWRAP_NO_PROXY_PORT: &str = "Network allowlist not enforced: the Linux sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_NO_PROXY_PORT: &str = "Network allowlist not enforced: the macOS sandbox has no egress proxy port to confine connections to.";
 const EGRESS_OPEN_UNCONFINED: &str = "Network allowlist not enforced: nothing in this session blocks connections that go around the egress proxy.";
 
@@ -435,7 +455,20 @@ impl IsolationSpawnSpec {
                 .and_then(proxy_port)
                 .is_none()
                 .then_some(EGRESS_OPEN_NO_PROXY_PORT),
-            SandboxOwner::WaylodeBwrap => Some(EGRESS_OPEN_BWRAP),
+            SandboxOwner::WaylodeBwrap => {
+                if !self.slirp4netns_verified {
+                    Some(EGRESS_OPEN_BWRAP)
+                } else if self
+                    .egress_proxy_addr
+                    .as_deref()
+                    .and_then(proxy_port)
+                    .is_none()
+                {
+                    Some(EGRESS_OPEN_BWRAP_NO_PROXY_PORT)
+                } else {
+                    None
+                }
+            }
             _ if self.posture == IsolationPosture::Container => Some(EGRESS_OPEN_CONTAINER),
             SandboxOwner::ProviderClaude => None,
             _ => Some(EGRESS_OPEN_UNCONFINED),
@@ -1338,6 +1371,9 @@ mod tests {
             provider: Some("shell".into()),
             egress_proxy_addr: Some("127.0.0.1:49999".into()),
             degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         };
         let eff = spec.effective();
         assert_eq!(eff.egress_mode, EgressMode::Open);
@@ -1375,7 +1411,42 @@ mod tests {
             provider: None,
             egress_proxy_addr: proxy.map(str::to_owned),
             degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         }
+    }
+
+    #[test]
+    fn bwrap_allowlist_is_enforced_only_when_slirp4netns_is_verified_with_proxy_port() {
+        let mut spec = egress_spec(
+            SandboxOwner::WaylodeBwrap,
+            IsolationPosture::Contained,
+            EgressMode::Allowlist,
+            Some("127.0.0.1:4555"),
+        );
+        // Unverified slirp4netns stays Open.
+        assert_eq!(spec.effective().egress_mode, EgressMode::Open);
+        assert!(spec
+            .effective()
+            .degraded_reason
+            .unwrap_or_default()
+            .contains("slirp4netns"));
+
+        // Verified slirp4netns with a valid proxy port reports enforced Allowlist.
+        spec.slirp4netns_verified = true;
+        let eff = spec.effective();
+        assert_eq!(eff.egress_mode, EgressMode::Allowlist);
+        assert_eq!(eff.degraded_reason, None);
+
+        // Verified slirp4netns without a proxy port still degrades to Open.
+        spec.egress_proxy_addr = None;
+        let eff_no_port = spec.effective();
+        assert_eq!(eff_no_port.egress_mode, EgressMode::Open);
+        assert!(eff_no_port
+            .degraded_reason
+            .unwrap_or_default()
+            .contains("no egress proxy port"));
     }
 
     /// O1: an `Allowlist` is reported only where connections that go around

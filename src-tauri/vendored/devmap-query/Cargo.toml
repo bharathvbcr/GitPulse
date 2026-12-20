@@ -41,6 +41,10 @@ required-features = ["parse"]
 name = "query_work_is_bounded_by_the_answer"
 required-features = ["parse"]
 
+[[test]]
+name = "streaming_snapshots_and_keyed_attribution_parity"
+required-features = ["parse"]
+
 [dependencies]
 devmap-extract = { path = "../devmap-extract", default-features = false }
 # The one is_test_path; a path dependency inside this workspace, already
@@ -109,3 +113,9 @@ name = "query_bench"
 required-features = ["parse"]
 
 # Builds its generations from extracted source.
+
+# Not `[lints] workspace = true`: stacked.rs calls platform APIs and its allocation tests install a counting GlobalAlloc, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"

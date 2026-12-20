@@ -8,6 +8,7 @@ use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
 };
+use crate::engine::provenance::{write_session_note, SessionEpisodeNote};
 use crate::ipc_error::CommandError;
 use crate::leak_scan::range::{guard_push as guard_pushed_secrets, PushRefs};
 use crate::leak_scan::staged::guard_commit as guard_staged_secrets;
@@ -1073,6 +1074,88 @@ pub struct RebaseStep {
     pub action: RebaseActionKind,
 }
 
+/// One commit in `onto..HEAD` eligible for interactive rebase planning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RebaseRangeCommit {
+    pub id: String,
+    pub summary: String,
+}
+
+/// Verified session context for an agent-initiated commit.
+///
+/// Passed to [`GitWriter::commit_with_session`],
+/// [`GitWriter::quick_commit_with_session`], or
+/// [`GitWriter::commit_files_with_session`] so Waylode records a deterministic
+/// [`SessionEpisodeNote`] under `refs/notes/gitpulse/sessions` immediately
+/// after the commit lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommitSessionContext {
+    pub session_id: String,
+    pub actor_kind: String,
+    pub transcript_path: Option<String>,
+    pub summary: Option<String>,
+}
+
+impl CommitSessionContext {
+    /// Creates a verified session context for an agent commit.
+    pub fn new(session_id: impl Into<String>, actor_kind: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            actor_kind: actor_kind.into(),
+            transcript_path: None,
+            summary: None,
+        }
+    }
+
+    /// Converts this context into a recorded [`SessionEpisodeNote`], returning
+    /// `None` if `session_id` is empty or whitespace-only.
+    fn to_note(&self) -> Option<SessionEpisodeNote> {
+        let session_id = self.session_id.trim();
+        if session_id.is_empty() {
+            return None;
+        }
+        let actor_kind = self.actor_kind.trim();
+        let actor_kind = if actor_kind.is_empty() {
+            "agent"
+        } else {
+            actor_kind
+        };
+        let created_at = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .ok()
+            .and_then(|d| i64::try_from(d.as_secs()).ok())
+            .unwrap_or_default();
+        Some(SessionEpisodeNote {
+            session_id: session_id.to_string(),
+            actor_kind: actor_kind.to_string(),
+            transcript_path: self.transcript_path.clone(),
+            created_at,
+            summary: self.summary.clone(),
+            attribution: Some("recorded".to_string()),
+            window_ms: None,
+        })
+    }
+}
+
+/// Records a deterministic session note for `commit_sha` under the shared
+/// repository mutation lock so parallel worktrees do not contend on
+/// `refs/notes/gitpulse/sessions.lock`.
+fn record_commit_session_note(
+    repo: &Path,
+    commit_sha: &str,
+    session: Option<&CommitSessionContext>,
+) -> Result<(), CommandError> {
+    let Some(note) = session.and_then(CommitSessionContext::to_note) else {
+        return Ok(());
+    };
+    let repo_str = repo.to_string_lossy();
+    let _repo_lock = repo_mutation_lock(repo);
+    let _guard = _repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    write_session_note(&repo_str, commit_sha, &note)
+}
+
 pub struct GitWriter;
 
 impl GitWriter {
@@ -1915,7 +1998,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::commit_with_policy(repo_path, message, amend, SecretPolicy::Enforce)
+        Self::commit_with_session(repo_path, message, amend, SecretPolicy::Enforce, None)
     }
 
     /// [`Self::commit`] with the secret gate's policy named. The staged
@@ -1927,17 +2010,44 @@ Unset the local override with `git config --local --unset-all user.name` and \
         amend: bool,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::commit_with_session(repo_path, message, amend, secrets, None)
+    }
+
+    /// [`Self::commit_with_policy`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn commit_with_session(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() && !(amend && message.is_empty()) {
             return Err("Commit message must not be empty".into());
         }
         Self::require_identity(&repo)?;
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        guard_staged_secrets(&repo, &[], secrets)?;
-        Self::commit_inner(&repo, message, amend)
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            guard_staged_secrets(&repo, &[], secrets)?;
+            let output = Self::commit_inner(&repo, message, amend)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
+        }
+        Ok(output)
     }
 
     fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
@@ -1969,7 +2079,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_policy(repo_path, message, SecretPolicy::Enforce)
+        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, None)
     }
 
     /// [`Self::quick_commit`] with the secret gate's policy named. The scan
@@ -1980,15 +2090,41 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         secrets: SecretPolicy,
     ) -> Result<String, CommandError> {
+        Self::quick_commit_with_session(repo_path, message, secrets, None)
+    }
+
+    /// [`Self::quick_commit_with_policy`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn quick_commit_with_session(
+        repo_path: &str,
+        message: &str,
+        secrets: SecretPolicy,
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::quick_commit_inner(&repo, message, secrets)
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let output = Self::quick_commit_inner(&repo, message, secrets)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
+        }
+        Ok(output)
     }
 
     fn quick_commit_inner(
@@ -2020,45 +2156,71 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         files: &[String],
     ) -> Result<String, CommandError> {
+        Self::commit_files_with_session(repo_path, message, files, None)
+    }
+
+    /// [`Self::commit_files`] with an optional verified session context.
+    ///
+    /// When `session` carries a non-blank `session_id`, attaches a deterministic
+    /// `SessionEpisodeNote` to the newly created `HEAD` commit under
+    /// `refs/notes/gitpulse/sessions`.
+    pub fn commit_files_with_session(
+        repo_path: &str,
+        message: &str,
+        files: &[String],
+        session: Option<&CommitSessionContext>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         if message.trim().is_empty() {
             return Err("Commit message must not be empty".into());
         }
         let paths = literal_paths(&repo, files)?;
         Self::require_commit_identity(&repo)?;
-        let _wt_lock = worktree_mutation_lock(&repo);
-        let _guard = _wt_lock
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        Self::refuse_if_parked(&repo, "commit selected files")?;
-        let mut input = Vec::new();
-        for path in &paths {
-            input.extend_from_slice(path.as_bytes());
-            input.push(0);
+        let (output, commit_sha) = {
+            let _wt_lock = worktree_mutation_lock(&repo);
+            let _guard = _wt_lock
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            Self::refuse_if_parked(&repo, "commit selected files")?;
+            let mut input = Vec::new();
+            for path in &paths {
+                input.extend_from_slice(path.as_bytes());
+                input.push(0);
+            }
+            git_with_stdin(
+                &repo,
+                &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
+                &input,
+            )?;
+            // `--only` commits these paths and nothing else staged, so the scan
+            // reads exactly these paths: the same `:(literal)` strings the commit
+            // is handed, so the two cannot match different files. Programmatic
+            // callers have no person to override a refusal.
+            guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
+            let output = git_with_stdin(
+                &repo,
+                &[
+                    "commit",
+                    "--only",
+                    "-m",
+                    message,
+                    "--pathspec-from-file=-",
+                    "--pathspec-file-nul",
+                ],
+                &input,
+            )
+            .map(crate::engine::process::text_from_bytes)?;
+            let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
+                Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
+            } else {
+                None
+            };
+            (output, sha)
+        };
+        if let Some(sha) = commit_sha.as_deref() {
+            record_commit_session_note(&repo, sha, session)?;
         }
-        git_with_stdin(
-            &repo,
-            &["add", "--pathspec-from-file=-", "--pathspec-file-nul"],
-            &input,
-        )?;
-        // `--only` commits these paths and nothing else staged, so the scan
-        // reads exactly these paths: the same `:(literal)` strings the commit
-        // is handed, so the two cannot match different files. Programmatic
-        // callers have no person to override a refusal.
-        guard_staged_secrets(&repo, &paths, SecretPolicy::Enforce)?;
-        git_with_stdin(
-            &repo,
-            &[
-                "commit",
-                "--only",
-                "-m",
-                message,
-                "--pathspec-from-file=-",
-                "--pathspec-file-nul",
-            ],
-            &input,
-        )
-        .map(crate::engine::process::text_from_bytes)
+        Ok(output)
     }
 
     /// The one argv [`Self::checkout_branch`] runs for `branch_name`, with the
@@ -4149,6 +4311,79 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
     }
 
+    /// Builds the exact `git restore` argv for restoring `file_path` from
+    /// `commit_id` (or its first parent `<commit_id>^` when `parent` is true).
+    ///
+    /// Shared by `cmd_restore_file_from_commit` (for command-gate judging) and
+    /// [`Self::restore_file_from_commit`] (for execution) so the judged line
+    /// and the spawned line cannot drift.
+    pub fn restore_file_from_commit_argv(
+        commit_id: &str,
+        file_path: &str,
+        parent: bool,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_oid(commit_id)?;
+        if file_path.is_empty() || file_path.contains('\0') {
+            return Err("Invalid file path".into());
+        }
+        let source = if parent {
+            format!("{commit_id}^")
+        } else {
+            commit_id.to_string()
+        };
+        let spec = format!(":(literal){file_path}");
+        Ok(vec![
+            "git".to_string(),
+            "restore".to_string(),
+            "--source".to_string(),
+            source,
+            "--".to_string(),
+            spec,
+        ])
+    }
+
+    /// Restores a single file's working-tree content from `commit_id` (or from
+    /// `<commit_id>^` when `parent` is true, allowing recovery of files deleted
+    /// in `commit_id`).
+    ///
+    /// Leaves the index untouched unless the user stages the restored file.
+    /// Acquires `worktree_mutation_lock` before `repo_mutation_lock` to respect
+    /// the canonical [`LockTier`] order.
+    pub fn restore_file_from_commit(
+        repo_path: &str,
+        commit_id: &str,
+        file_path: &str,
+        parent: bool,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        validate_oid(commit_id)?;
+        let _dest = sandbox_join(&repo, file_path)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if parent {
+            let parent_ref = format!("{commit_id}^");
+            if git_text(&repo, &["rev-parse", "--verify", "--quiet", &parent_ref]).is_err() {
+                let commit_ref = format!("{commit_id}^{{commit}}");
+                if git_text(&repo, &["rev-parse", "--verify", "--quiet", &commit_ref]).is_ok() {
+                    return Err(format!(
+                        "Commit '{commit_id}' is a root commit and has no parent version to restore"
+                    )
+                    .into());
+                }
+                return Err(format!("Cannot resolve parent of commit '{commit_id}'").into());
+            }
+        }
+        let argv = Self::restore_file_from_commit_argv(commit_id, file_path, parent)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Ok(())
+    }
+
     pub fn stash_save(repo_path: &str, message: Option<&str>) -> Result<String, CommandError> {
         Self::stash_save_with(repo_path, message, StashSaveOptions::default())
     }
@@ -4468,48 +4703,82 @@ fn partial_clone_message(clone_err: &str, leftover: &Path, removal: std::io::Res
     }
 }
 
+/// Reads the linear commit range `onto..head` in oldest-first order, enforcing
+/// the same ceiling ([`MAX_REPLAY_COMMITS`]) and merge-commit refusal for both
+/// rebase planning ([`list_rebase_commits`]) and execution
+/// ([`require_plan_covers_range`]) so the two cannot drift.
+pub(crate) fn read_rebase_range(
+    repo: &std::path::Path,
+    onto: &str,
+    head: &str,
+) -> Result<Vec<RebaseRangeCommit>, CommandError> {
+    let listing = git_text(
+        repo,
+        &[
+            "log",
+            "--reverse",
+            &format!("--max-count={}", MAX_REPLAY_COMMITS + 1),
+            "--format=%H%x00%P%x00%s",
+            &format!("{onto}..{head}"),
+        ],
+    )?;
+    let mut commits = Vec::new();
+    for line in listing.lines() {
+        if line.is_empty() {
+            continue;
+        }
+        let mut fields = line.splitn(3, '\0');
+        let Some(oid) = fields.next() else { continue };
+        let parents = fields.next().unwrap_or("");
+        let summary = fields.next().unwrap_or("");
+        if parents.split_whitespace().nth(1).is_some() {
+            return Err(format!(
+                "Rebase refused: {onto}..HEAD contains the merge commit {oid}, which a replay cannot carry"
+            )
+            .into());
+        }
+        commits.push(RebaseRangeCommit {
+            id: oid.to_string(),
+            summary: summary.to_string(),
+        });
+    }
+    if commits.len() > MAX_REPLAY_COMMITS {
+        return Err(format!(
+            "Rebase refused: {onto}..HEAD holds more than {MAX_REPLAY_COMMITS} commits"
+        )
+        .into());
+    }
+    Ok(commits)
+}
+
+/// Lists the linear commits in `onto_commit..HEAD` in oldest-first order for
+/// interactive rebase planning. Read-only: validates the repository and
+/// revision, rejects merge commits, and enforces [`MAX_REPLAY_COMMITS`].
+pub fn list_rebase_commits(
+    repo_path: &str,
+    onto_commit: &str,
+) -> Result<Vec<RebaseRangeCommit>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    validate_oid_or_revision(onto_commit)?;
+    let head = git_text(&repo, &["rev-parse", "--verify", "HEAD"])?
+        .trim()
+        .to_string();
+    read_rebase_range(&repo, onto_commit, &head)
+}
+
 /// Refuses a rebase plan that is not a permutation of `onto..head`: every
 /// commit of the range exactly once, nothing else. Steps may be abbreviated
 /// oids or any revision naming a commit; they are resolved before comparing.
-///
-/// The range is read with at most [`MAX_REPLAY_COMMITS`] + 1 entries, the same
-/// ceiling a cherry-pick or revert replay has, and a longer one is refused
-/// rather than truncated. A merge commit in the range is refused too: the replay
-/// is cherry-pick based and cannot carry one, and refusing here leaves the
-/// branch and the working tree untouched.
 fn require_plan_covers_range(
     repo: &std::path::Path,
     onto: &str,
     head: &str,
     steps: &[RebaseStep],
 ) -> Result<(), CommandError> {
-    let listing = git_text(
-        repo,
-        &[
-            "rev-list",
-            "--parents",
-            &format!("--max-count={}", MAX_REPLAY_COMMITS + 1),
-            &format!("{onto}..{head}"),
-        ],
-    )?;
-    let mut range = std::collections::HashSet::new();
-    for line in listing.lines() {
-        let mut fields = line.split_whitespace();
-        let Some(oid) = fields.next() else { continue };
-        if fields.nth(1).is_some() {
-            return Err(format!(
-                "Rebase refused: {onto}..HEAD contains the merge commit {oid}, which a replay cannot carry"
-            )
-            .into());
-        }
-        range.insert(oid.to_string());
-    }
-    if range.len() > MAX_REPLAY_COMMITS {
-        return Err(format!(
-            "Rebase refused: {onto}..HEAD holds more than {MAX_REPLAY_COMMITS} commits"
-        )
-        .into());
-    }
+    let range: std::collections::HashSet<String> = read_rebase_range(repo, onto, head)?
+        .into_iter()
+        .map(|commit| commit.id)
+        .collect();
     if steps.len() != range.len() {
         return Err(format!(
             "Rebase plan covers {} commit(s) but {onto}..HEAD holds {}; refusing a plan that would drop or add commits",
@@ -8323,6 +8592,145 @@ mod tests {
         );
     }
 
+    #[test]
+    fn restore_file_from_commit_restores_modified_file_without_touching_index() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let c1 = write_commit(&dir, "tracked.txt", "v1\n", "v1");
+        let _c2 = write_commit(&dir, "tracked.txt", "v2\n", "v2");
+
+        // Stage an unrelated file so we can verify the index is left untouched.
+        std::fs::write(dir.path().join("staged.txt"), "staged\n").unwrap();
+        let out = std::process::Command::new("git")
+            .args(["add", "--", "staged.txt"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git add");
+        assert!(out.status.success());
+
+        GitWriter::restore_file_from_commit(root, &c1, "tracked.txt", false)
+            .expect("restoring tracked.txt from c1 should succeed");
+
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("tracked.txt")).unwrap(),
+            "v1\n",
+            "working-tree content must match c1"
+        );
+        // Verify tracked.txt was NOT staged and staged.txt remains staged.
+        let cached = git_text(dir.path(), &["diff", "--cached", "--name-only"]).unwrap();
+        assert_eq!(cached.trim(), "staged.txt");
+    }
+
+    #[test]
+    fn restore_file_from_commit_recovers_deleted_file_from_parent() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let _c1 = write_commit(&dir, "doomed.txt", "precious\n", "add doomed");
+
+        // Delete doomed.txt in c2.
+        let rm = std::process::Command::new("git")
+            .args(["rm", "--", "doomed.txt"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git rm");
+        assert!(rm.status.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "commit",
+                "-m",
+                "delete doomed",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("git commit");
+        assert!(commit.status.success());
+        let c2 = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert!(!dir.path().join("doomed.txt").exists());
+
+        // Restoring at c2 fails because doomed.txt is absent there.
+        assert!(GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", false).is_err());
+
+        // Restoring from c2^ (parent: true) recovers doomed.txt.
+        GitWriter::restore_file_from_commit(root, &c2, "doomed.txt", true)
+            .expect("restoring deleted file with parent=true should succeed");
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("doomed.txt")).unwrap(),
+            "precious\n"
+        );
+    }
+
+    #[test]
+    fn restore_file_from_commit_rejects_root_commit_parent_restore() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let root_oid = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let err = GitWriter::restore_file_from_commit(root, &root_oid, "tracked.txt", true)
+            .expect_err("root commit has no parent");
+        assert!(
+            format!("{err:?}").contains("root commit"),
+            "expected clear root-commit error, got: {err:?}"
+        );
+    }
+
+    #[test]
+    fn restore_file_from_commit_rejects_invalid_oid_and_escaping_paths() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let head = git_text(dir.path(), &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        for bad_oid in ["", "--source=HEAD", "HEAD;rm -rf /", "not-hex!"] {
+            assert!(
+                GitWriter::restore_file_from_commit_argv(bad_oid, "tracked.txt", false).is_err(),
+                "argv builder must reject invalid oid {bad_oid:?}"
+            );
+            assert!(
+                GitWriter::restore_file_from_commit(root, bad_oid, "tracked.txt", false).is_err(),
+                "writer must reject invalid oid {bad_oid:?}"
+            );
+        }
+
+        for bad_path in ["../escape.txt", "/etc/passwd", ".git/config", ""] {
+            assert!(
+                GitWriter::restore_file_from_commit(root, &head, bad_path, false).is_err(),
+                "writer must reject escaping/invalid path {bad_path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn restore_file_from_commit_treats_glob_metacharacters_literally() {
+        let dir = init_repo_with_commit();
+        let root = dir.path().to_str().unwrap();
+        let c1 = write_commit(&dir, "a.txt", "a-v1\n", "a v1");
+        let _c2 = write_commit(&dir, "a.txt", "a-v2\n", "a v2");
+
+        // A wildcard pathspec must NOT expand to match a.txt.
+        let result = GitWriter::restore_file_from_commit(root, &c1, "*.txt", false);
+        assert!(
+            result.is_err(),
+            "wildcard pathspec must be treated literally and fail when no file named '*.txt' exists"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("a.txt")).unwrap(),
+            "a-v2\n",
+            "a.txt must remain untouched"
+        );
+    }
+
     fn write_commit(dir: &tempfile::TempDir, file: &str, content: &str, msg: &str) -> String {
         std::fs::write(dir.path().join(file), content).unwrap();
         let output = std::process::Command::new("git")
@@ -9293,6 +9701,85 @@ mod tests {
         assert_eq!(head_oid(&dir), tip, "HEAD must not move");
         let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
         assert_eq!(branch.trim(), "feature");
+    }
+
+    #[test]
+    fn list_rebase_commits_returns_linear_ranges_oldest_first() {
+        for count in [0usize, 1, 5, 20] {
+            let (dir, base, expected_oids) = feature_ahead_of_main(count);
+            let listed = list_rebase_commits(dir.path().to_str().unwrap(), "main")
+                .expect("linear range should succeed");
+            assert_eq!(listed.len(), count, "expected {count} commits");
+            let actual_oids: Vec<String> = listed.iter().map(|c| c.id.clone()).collect();
+            assert_eq!(actual_oids, expected_oids, "oldest-first order for {count}");
+            for (i, commit) in listed.iter().enumerate() {
+                assert_eq!(commit.summary, format!("feature {i:02}"));
+            }
+
+            // Shared helper called with explicit OID matches branch-name listing.
+            let head = head_oid(&dir);
+            let direct = read_rebase_range(dir.path(), &base, &head)
+                .expect("read_rebase_range should match");
+            assert_eq!(direct, listed);
+        }
+    }
+
+    #[test]
+    fn list_rebase_commits_refuses_merge_commit_in_range() {
+        let (dir, base, _commits) = feature_ahead_of_main(2);
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "-b", "side", &base]);
+        write_commit(&dir, "side.txt", "s\n", "side work");
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "feature"]);
+        crate::test_support::git_in(
+            dir.path(),
+            &[
+                "-c",
+                "user.name=t",
+                "-c",
+                "user.email=t@t",
+                "merge",
+                "-q",
+                "--no-ff",
+                "-m",
+                "merge side",
+                "side",
+            ],
+        );
+
+        let err = list_rebase_commits(dir.path().to_str().unwrap(), &base)
+            .expect_err("a merge commit in onto..HEAD must be refused");
+        assert!(err.message().contains("merge"), "{}", err.message());
+    }
+
+    #[test]
+    fn list_rebase_commits_refuses_range_exceeding_max_replay_commits() {
+        let (dir, base, _commits) = feature_ahead_of_main(MAX_REPLAY_COMMITS + 1);
+        let err = list_rebase_commits(dir.path().to_str().unwrap(), &base)
+            .expect_err("a range exceeding MAX_REPLAY_COMMITS must be refused");
+        assert!(
+            err.message().contains(&MAX_REPLAY_COMMITS.to_string()),
+            "{}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn list_rebase_commits_rejects_invalid_and_unknown_revisions() {
+        let (dir, _base, _commits) = feature_ahead_of_main(2);
+        let repo = dir.path().to_str().unwrap();
+
+        assert!(
+            list_rebase_commits(repo, "does-not-exist-branch").is_err(),
+            "unknown revision must fail"
+        );
+        assert!(
+            list_rebase_commits(repo, "--all").is_err(),
+            "option-like revision must be rejected by validate_oid_or_revision"
+        );
+        assert!(
+            list_rebase_commits(repo, "main..HEAD").is_err(),
+            "range syntax must be rejected by validate_oid_or_revision"
+        );
     }
 
     #[test]

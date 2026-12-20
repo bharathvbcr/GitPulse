@@ -31,7 +31,8 @@ export type RemoteChange =
   | { kind: "remove"; name: string }
   | { kind: "rename"; name: string; new_name: string }
   | { kind: "seturl"; name: string; url: string; push: boolean; drop_credentials?: boolean }
-  | { kind: "prune"; name: string };
+  | { kind: "prune"; name: string }
+  | { kind: "clearpushurl"; name: string };
 
 /** Wire shape of `cmd_list_remotes`. A bare array could not say when the cap cut remotes. */
 export interface RemoteList {
@@ -159,7 +160,12 @@ export function validateRemoteUrl(url: string): string | null {
  * consequential of the three and the least obviously dangerous.
  */
 export function isDestructiveRemoteChange(change: RemoteChange): boolean {
-  return change.kind === "remove" || change.kind === "prune" || change.kind === "seturl";
+  return (
+    change.kind === "remove" ||
+    change.kind === "prune" ||
+    change.kind === "seturl" ||
+    change.kind === "clearpushurl"
+  );
 }
 
 /** What the change will do, for the confirmation body. */
@@ -177,6 +183,8 @@ export function remoteChangeConsequence(change: RemoteChange): string {
         : `Every future fetch from '${change.name}' will come from this URL instead. Pushes follow it too unless a separate push URL is set.`;
     case "prune":
       return `Deletes remote-tracking branches under '${change.name}' whose upstream branch no longer exists. Local branches are untouched.`;
+    case "clearpushurl":
+      return `Removes the separate push URL for '${change.name}'. Every future push will follow the fetch URL instead.`;
   }
 }
 

@@ -4,6 +4,9 @@
   import { themeStore, type ThemePreference } from "../stores/themeStore";
   import { interfaceStore, type StatusBarWidgetId } from "../stores/interfaceStore";
   import LazyMount from "./LazyMount.svelte";
+  import ExtensionSlot from "./ExtensionSlot.svelte";
+  import { extensionSlotRegistry } from "../ui/extensionSlots";
+  const extensionSettingsSections = extensionSlotRegistry.settingsSections;
   import { REGISTERED_VIEWS } from "../views/viewRegistry";
   import type { GlobalSurfaceName } from "../features/catalog";
   import {
@@ -15,6 +18,8 @@
   import { trapFocus } from "../ui/focusTrap";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
   import Checkbox from "./Checkbox.svelte";
+  import TurnCheckpointsSetting from "./TurnCheckpointsSetting.svelte";
+  import ClaimGuardSettings from "./ClaimGuardSettings.svelte";
   import { LAYERS } from "../ui/layers";
   import {
     Settings,
@@ -98,7 +103,7 @@
   import { appleIntelligenceStatus, appleReady, type AppleIntelligenceStatus } from "../ai/appleIntelligence";
   import { VIEW_NAV } from "../views/viewNav";
   import type { GraphWidthMode } from "../graph/graphLayout";
-  import type { RefScope } from "../graph/refScope";
+  import type { GraphRefCap, LinearRunCollapseMode, RefScope } from "../graph/refScope";
   import type { StatusBarMode } from "../ui/statusBarMode";
   import type { DiagnosticsButtonMode } from "../ui/diagnosticsButton";
   import type { HeaderLabelMode } from "../ui/headerLabels";
@@ -132,6 +137,7 @@
   import SessionAlertSettings from "./SessionAlertSettings.svelte";
   import AgentDefaultsSettings from "./AgentDefaultsSettings.svelte";
   import IsolationSettingsSection from "./IsolationSettingsSection.svelte";
+  import LappiSettings from "./LappiSettings.svelte";
   import HostLoadSetting from "./HostLoadSetting.svelte";
   import IdleMemorySetting from "./IdleMemorySetting.svelte";
   import HostLoadInputSetting from "./HostLoadInputSetting.svelte";
@@ -167,10 +173,12 @@
   let {
     isOpen = false,
     requestedSection = null,
+    requestedSetting = null,
     onClose,
   }: {
     isOpen?: boolean;
     requestedSection?: SettingsSectionId | null;
+    requestedSetting?: string | null;
     onClose?: () => void;
   } = $props();
 
@@ -198,10 +206,11 @@
 
   $effect(() => {
     const onOpenSettings = (event: Event) => {
-      const section = (event as CustomEvent<{ section?: unknown }>).detail?.section;
+      const detail = (event as CustomEvent<{ section?: unknown; setting?: unknown }>).detail;
+      const section = detail?.section;
       if (!isSettingsSectionId(section)) return;
-      query = "";
-      activeSection = section;
+      const setting = typeof detail?.setting === "string" && detail.setting.length > 0 ? detail.setting : null;
+      void openDestination(section, setting);
     };
     window.addEventListener("waylode:open-settings", onOpenSettings);
     return () => window.removeEventListener("waylode:open-settings", onOpenSettings);
@@ -209,9 +218,10 @@
 
   $effect(() => {
     if (isOpen && requestedSection && isSettingsSectionId(requestedSection)) {
+      const section = requestedSection;
+      const setting = typeof requestedSetting === "string" && requestedSetting.length > 0 ? requestedSetting : null;
       untrack(() => {
-        query = "";
-        activeSection = requestedSection;
+        void openDestination(section, setting);
       });
     }
   });
@@ -470,6 +480,39 @@
     // The card carries tabindex="-1", so it can take the focus.
     const card = document.getElementById(manviSectionId(id));
     if (card) revealCard(card);
+  }
+
+  /**
+   * The card holding a specific `data-setting` row within `section`. Looked up
+   * via `dataset.setting` rather than an attribute selector so arbitrary deep-link
+   * values cannot throw, and stopping at the panel so the dialog's own `gp-card`
+   * is never returned.
+   */
+  function settingCard(section: SettingsSectionId, setting: string): HTMLElement | null {
+    const panelEl = document.getElementById(`settings-panel-${section}`);
+    if (!panelEl) return null;
+    const row = Array.from(panelEl.querySelectorAll<HTMLElement>("[data-setting]")).find(
+      (el) => el.dataset.setting === setting,
+    );
+    if (!row) return null;
+    const card = row.closest<HTMLElement>(".gp-card");
+    return card && card !== panelEl && panelEl.contains(card) ? card : row;
+  }
+
+  /**
+   * Switches to `section` and, when a `setting` target is provided, reveals and
+   * focuses its card after the panel renders.
+   */
+  async function openDestination(section: SettingsSectionId, setting?: string | null) {
+    query = "";
+    activeSection = section;
+    if (!setting) return;
+    await tick();
+    if (!isOpen || activeSection !== section) return;
+    const card = settingCard(section, setting);
+    if (!card) return;
+    if (!card.hasAttribute("tabindex")) card.tabIndex = -1;
+    revealCard(card);
   }
 
   /**
@@ -860,6 +903,51 @@
       label: "All refs",
       title:
         "Also walk custom namespaces (agent checkpoints, prefetch mirrors, CI pull refs); they are labelled by their full ref path",
+    },
+  ];
+
+  const REF_CAP_OPTIONS: readonly { value: GraphRefCap; label: string; title: string }[] = [
+    {
+      value: "auto",
+      label: "Auto",
+      title: "Automatically cap at 32 most-recently-active branches/remotes when a repository exceeds 50 refs",
+    },
+    {
+      value: "32",
+      label: "32",
+      title: "Keep HEAD, mainline, pinned refs, and up to 32 most-recently-active branches/remotes",
+    },
+    {
+      value: "64",
+      label: "64",
+      title: "Keep HEAD, mainline, pinned refs, and up to 64 most-recently-active branches/remotes",
+    },
+    {
+      value: "unlimited",
+      label: "Unlimited",
+      title: "Walk and draw every branch and remote ref with no cap",
+    },
+  ];
+
+  const LINEAR_RUN_COLLAPSE_OPTIONS: readonly {
+    value: LinearRunCollapseMode;
+    label: string;
+    title: string;
+  }[] = [
+    {
+      value: "auto",
+      label: "Auto",
+      title: "Collapse unlabelled single-parent linear runs automatically when history exceeds 5,000 commits",
+    },
+    {
+      value: "on",
+      label: "Always",
+      title: "Always collapse unlabelled single-parent linear runs into expandable summary rows",
+    },
+    {
+      value: "off",
+      label: "Off",
+      title: "Render every commit row individually without collapsing linear runs",
     },
   ];
 
@@ -1530,7 +1618,7 @@
                 </div>
               {:else if entry.id === "graph"}
                 <div class="flex flex-col gap-4">
-                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope"])}>
+                  <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"])}>
                     <h3 class="gp-label">Graph</h3>
                   <div data-setting="graph-width" hidden={!shown("graph-width")}>
                     <div class="text-textPrimary text-meta font-medium mb-2">Width</div>
@@ -1555,6 +1643,33 @@
                       branches nothing in the UI can name. They are left out by default,
                       and whatever is left out is named above the graph rather than
                       silently dropped.
+                    </p>
+                  </div>
+                  <div data-setting="ref-cap" hidden={!shown("ref-cap")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Branch &amp; remote cap</div>
+                    <SettingSegment
+                      ariaLabel="Branch and remote cap"
+                      options={REF_CAP_OPTIONS}
+                      value={$interfaceStore.graphRefCap}
+                      onselect={(cap) => interfaceStore.setGraphRefCap(cap)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      In repositories with many worktrees or branches, bounding the walked
+                      refs keeps lane width readable while always keeping HEAD, the default
+                      mainline branch, and pinned refs.
+                    </p>
+                  </div>
+                  <div data-setting="linear-run-collapse" hidden={!shown("linear-run-collapse")}>
+                    <div class="text-textPrimary text-meta font-medium mb-2">Collapse linear runs</div>
+                    <SettingSegment
+                      ariaLabel="Collapse linear runs"
+                      options={LINEAR_RUN_COLLAPSE_OPTIONS}
+                      value={$interfaceStore.graphCollapseLinearRuns}
+                      onselect={(mode) => interfaceStore.setGraphCollapseLinearRuns(mode)}
+                    />
+                    <p class="text-textMuted text-micro mt-1.5">
+                      Collapses unlabelled straight-line commit runs into expandable summary
+                      rows to reduce payload size and decode time on large histories.
                     </p>
                   </div>
                   </section>
@@ -1743,6 +1858,15 @@
                     />
                   </div>
                 </section>
+                <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["turn-checkpoints", "claim-guards"])}>
+                  <h3 class="gp-label">Agent safety and checkpoints</h3>
+                  <div data-setting="turn-checkpoints" hidden={!shown("turn-checkpoints")}>
+                    <TurnCheckpointsSetting active={isOpen && activeSection === "agents"} />
+                  </div>
+                  <div data-setting="claim-guards" hidden={!shown("claim-guards")}>
+                    <ClaimGuardSettings active={isOpen && activeSection === "agents"} />
+                  </div>
+                </section>
                 <section class="gp-card p-4 flex flex-col gap-4" hidden={!any(["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"])}>
                   <h3 class="gp-label">Sessions and limits</h3>
                   <div data-setting="agent-live-runs" hidden={!shown("agent-live-runs")}>
@@ -1880,6 +2004,11 @@
                     >
                       Refresh
                     </button>
+                  </div>
+                </section>
+                <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["lappi"])}>
+                  <div data-setting="lappi" hidden={!shown("lappi")}>
+                    <LappiSettings active={isOpen && activeSection === "agents"} />
                   </div>
                 </section>
                 <section class="gp-card p-4 flex flex-col gap-3" hidden={!any(["host-load"])}>
@@ -2279,6 +2408,21 @@
                   {/if}
                 </section>
               {/if}
+              <ExtensionSlot slot="settings:section-content" props={{ sectionId: entry.id, searchQuery: query }} />
+            </div>
+          {/each}
+          {#each $extensionSettingsSections as extSection (extSection.id)}
+            <div
+              id="settings-panel-ext-{extSection.id}"
+              role="tabpanel"
+              data-waylode-extension-section={extSection.id}
+              hidden={noMatches}
+            >
+              <LazyMount
+                load={extSection.load}
+                name={extSection.label}
+                props={{ active: isOpen, searchQuery: query }}
+              />
             </div>
           {/each}
         </div>
@@ -2297,7 +2441,10 @@
           <RotateCcw size={11} />
           <span>Restore defaults</span>
         </button>
-        <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        <div class="flex items-center gap-2">
+          <ExtensionSlot slot="settings:section-footer" props={{ sectionId: activeSection }} />
+          <button onclick={onClose} class="gp-btn" data-size="sm">Done</button>
+        </div>
       </div>
     </div>
   </div>

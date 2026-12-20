@@ -22,6 +22,7 @@
     Undo2,
     Hash,
     RotateCcw,
+    UnfoldVertical,
   } from "@lucide/svelte";
   import { copyText } from "../desktop/clipboard";
   import { toastStore } from "../stores/toastStore";
@@ -50,6 +51,7 @@
     onFocusRow,
     onBlurRow,
     suspect = null,
+    onExpandRun,
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
@@ -83,12 +85,13 @@
      * and window), and it goes when that answer does.
      */
     suspect?: SuspectMark | null;
+    /** Called when the user clicks to expand a collapsed linear run on this row. */
+    onExpandRun?: (runId: string) => void;
   } = $props();
 
   let isCopied = $state(false);
   let isMenuOpen = $state(false);
   let menuAnchor = $state<{ x: number; y: number }>({ x: 0, y: 0 });
-  let menuEl = $state<HTMLDivElement | undefined>();
 
   /**
    * Placement and dismissal, from the shared popover owner.
@@ -100,13 +103,12 @@
    * the menu. The estimate is the size the menu used to be *assumed* to have;
    * the owner now measures the real one and re-clamps, so a menu whose items
    * make it taller than 280px can no longer paint off the bottom edge.
-   *
-   * Escape stays with `handleMenuKeydown`, which the menu element owns.
    */
   const dismissal = $derived({
     anchor: { kind: "point" as const, x: menuAnchor.x, y: menuAnchor.y },
     estimate: { width: 200, height: 280 },
-    dismiss: { pointer: "click" as const, escape: "none" as const },
+    dismiss: { pointer: "click" as const, escape: "capture" as const },
+    menuKeyboard: true,
     onDismiss: closeMenu,
   });
 
@@ -188,13 +190,6 @@
     }
   }
 
-  function handleMenuKeydown(e: KeyboardEvent) {
-    if (e.key === "Escape") {
-      e.preventDefault();
-      closeMenu();
-    }
-  }
-
   function handleKeydown(e: KeyboardEvent) {
     if (e.key === "ContextMenu" || (e.key === "F10" && e.shiftKey)) {
       e.preventDefault();
@@ -220,14 +215,6 @@
     if (!(el instanceof HTMLElement)) return;
     onFocusRow?.(el, isKeyboardFocus(el));
   }
-
-  $effect(() => {
-    if (!isMenuOpen) return;
-    const focusTimer = setTimeout(() => {
-      menuEl?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
-    }, 0);
-    return () => clearTimeout(focusTimer);
-  });
 
   let conventional = $derived(getConventionalType(row.summary || ""));
 
@@ -262,21 +249,37 @@
   aria-expanded={isMenuOpen}
   class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
-  <!-- Short SHA with interactive Copy Button -->
-  <button
-    type="button"
-    onclick={handleCopySha}
-    class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
-    title="Click to copy full SHA ({row.id})"
-    aria-label="Copy full SHA {row.id}"
-  >
-    <span>{row.id.substring(0, 7)}</span>
-    {#if isCopied}
-      <Check size={11} class="text-ok shrink-0" />
-    {:else}
-      <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
-    {/if}
-  </button>
+  <!-- Short SHA with interactive Copy Button, or Supernode expand pill -->
+  {#if row.supernode}
+    <span
+      class="shrink-0 flex items-center {isCompact ? 'w-16' : 'w-20'}"
+      data-supernode-pill
+      title="Expand {row.supernode.commit_count} collapsed commits"
+    >
+      <span
+        class="gp-chip font-mono font-semibold"
+        data-tone="accent"
+        data-kind="count"
+      >
+        +{row.supernode.commit_count}
+      </span>
+    </span>
+  {:else}
+    <button
+      type="button"
+      onclick={handleCopySha}
+      class="font-mono text-accent hover:underline focus-visible:underline shrink-0 tracking-tight flex items-center gap-1 group/sha {isCompact ? 'text-micro w-16' : 'text-meta w-20'}"
+      title="Click to copy full SHA ({row.id})"
+      aria-label="Copy full SHA {row.id}"
+    >
+      <span>{row.id.substring(0, 7)}</span>
+      {#if isCopied}
+        <Check size={11} class="text-ok shrink-0" />
+      {:else}
+        <Copy size={10} class="opacity-0 group-hover/sha:opacity-100 group-focus-within/sha:opacity-100 text-textMuted transition-opacity shrink-0" />
+      {/if}
+    </button>
+  {/if}
 
   <!-- Commit Summary, Badges & Ref Pills.
        The chips hold their width and the summary takes what is left: the
@@ -286,6 +289,16 @@
        quarter): a long ref name ellipsizes (see refChipFit), and a chip that
        still does not fit leaves the row whole (see data-row-refs). -->
   <div class="flex min-w-0 flex-1 items-center gap-2 overflow-hidden">
+    {#if row.supernode}
+      <span
+        class="gp-chip shrink-0 font-medium"
+        data-tone="accent"
+        title="Click to expand {row.supernode.commit_count} commits ({row.supernode.head_commit_id.slice(0, 7)}..{row.supernode.tail_commit_id.slice(0, 7)})"
+      >
+        {row.supernode.kind === "merged_side_branch" ? "collapsed branch" : "collapsed run"}
+      </span>
+    {/if}
+
     {#if conventional}
       <span class="gp-chip shrink-0 font-semibold" data-tone={conventional.tone}>
         {conventional.type}
@@ -388,6 +401,23 @@
       </span>
     {/if}
 
+    {#if row.collapsed_run}
+      <button
+        type="button"
+        class="gp-chip shrink-0 font-mono cursor-pointer hover:brightness-110"
+        data-tone="info"
+        data-collapsed-run={row.collapsed_run.start_id}
+        title="Expand {row.collapsed_run.count} collapsed linear commits ({row.collapsed_run.start_id.slice(0, 7)}..{row.collapsed_run.end_id.slice(0, 7)})"
+        onclick={(e) => {
+          e.stopPropagation();
+          if (row.collapsed_run) onExpandRun?.(row.collapsed_run.start_id);
+        }}
+      >
+        <UnfoldVertical size={10} class="shrink-0" />
+        <span>+{row.collapsed_run.count} linear</span>
+      </button>
+    {/if}
+
     <span class="min-w-[25%] flex-1 basis-0 truncate select-text" title={row.summary || undefined}>{row.summary || "No commit message"}</span>
 
     {#if mergeTarget}
@@ -429,15 +459,14 @@
 <!-- Context Menu -->
 {#if isMenuOpen}
   <div
-    bind:this={menuEl}
     use:portal={"body"}
     use:popover={dismissal} out:popoverExit
     class="fixed min-w-48 gp-menu gp-pop text-xs text-textPrimary focus:outline-hidden shadow-float"
     style="z-index: {LAYERS.MENU};"
     role="menu"
+    aria-label="Commit actions"
     aria-orientation="vertical"
     tabindex="-1"
-    onkeydown={handleMenuKeydown}
   >
     <button
       role="menuitem"

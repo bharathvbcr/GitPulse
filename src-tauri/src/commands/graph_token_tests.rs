@@ -29,6 +29,9 @@ fn page(root: &str, max: usize, known: Option<&str>) -> Result<CommitGraphPayloa
         None,
         None,
         known.map(str::to_string),
+        None,
+        None,
+        None,
     )
 }
 
@@ -91,6 +94,9 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(!other_query.unchanged, "query");
@@ -102,12 +108,45 @@ fn a_graph_token_does_not_answer_for_a_state_or_view_it_was_not_issued_for() {
             None,
             None,
             Some(token.clone()),
+            None,
+            None,
+            None,
         )
         .unwrap();
         assert!(
             !revision.unchanged && revision.graph_token.is_none(),
             "revision"
         );
+
+        let toggled_coarsen = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            Some(token.clone()),
+            Some(CoarsenMode::Off),
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(!toggled_coarsen.unchanged, "coarsen_mode change");
+
+        let expanded_span = commit_graph_page(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            None,
+            Some(token.clone()),
+            None,
+            Some(vec!["span:lin:0000000000000001".to_string()]),
+            None,
+        )
+        .unwrap();
+        assert!(!expanded_span.unchanged, "expanded_span_ids change");
 
         crate::test_support::git_in(repo.path(), &["commit", "--allow-empty", "-m", "feat: 3"]);
         let moved = page(&root, 100, Some(&token)).unwrap();
@@ -230,7 +269,7 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         let holder = graph_token_repo();
         let root = holder.path().to_string_lossy().into_owned();
         let token = page(&root, 100, None).unwrap().graph_token.unwrap();
-        let view = view_key(&root, 100, None, RefScope::Named);
+        let view = view_key(&root, 100, None, RefScope::Named, CoarsenMode::Auto, &[]);
         let stamp = graph_stamp(&root, RefScope::Named).expect("a settled stamp");
 
         assert!(token_may_hold(&token, view, stamp), "the state it names");
@@ -289,9 +328,9 @@ fn a_stale_token_is_turned_away_before_the_probes_and_does_the_work_of_no_token(
         );
         for (side, asks) in [("stale token", stale_asks), ("no token", none_asks)] {
             for (what, asks) in [("HEAD's branch", asks[0]), ("the configuration", asks[1])] {
-                assert!(
-                    (1..=2).contains(&asks),
-                    "{side}: {what} is asked by two threads, so one or two children, not {asks}"
+                assert_eq!(
+                    asks, 0,
+                    "{side}: {what} runs in-process via gix_pool, so 0 git children, not {asks}"
                 );
             }
         }
@@ -580,6 +619,9 @@ fn a_filtered_view_is_never_answered_refs_only() {
                 None,
                 None,
                 known.map(str::to_string),
+                None,
+                None,
+                None,
             )
             .unwrap()
         };
@@ -631,5 +673,103 @@ fn a_token_in_the_old_48_character_format_is_refused() {
         let answer = page(&root, 100, Some(&old)).unwrap();
         assert!(!answer.unchanged && !answer.window_unchanged);
         assert!(!answer.rows.is_empty());
+    });
+}
+
+/// Ref-cap and linear-run collapse parameters are part of `view_key`: changing
+/// `max_refs`, `pinned_refs`, `collapse_linear_runs`, or `expanded_runs` must
+/// invalidate the token and return a fresh page.
+#[test]
+fn ref_cap_and_linear_collapse_options_invalidate_graph_token() {
+    crate::engine::ref_cache::eager(|| {
+        let repo = window_repo(12);
+        let root = repo.path().to_string_lossy().into_owned();
+
+        let base = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            None,
+            None,
+            None,
+            Some(true),
+            None,
+        )
+        .expect("collapsed page");
+        let token = base.graph_token.clone().expect("settled token");
+        assert!(
+            base.rows.iter().any(|r| r.collapsed_run.is_some()),
+            "linear chain in window_repo(12) should collapse when explicitly enabled"
+        );
+        assert!(
+            base.notices.iter().any(|n| n.contains("unlabelled linear")),
+            "collapsed notice must be emitted: {:?}",
+            base.notices
+        );
+
+        // Changing `max_refs` invalidates the token.
+        let capped = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token.clone()),
+            Some(32),
+            None,
+            Some(true),
+            None,
+        )
+        .expect("capped page");
+        assert!(!capped.unchanged, "changing max_refs must invalidate token");
+
+        // Changing `collapse_linear_runs` invalidates the token and restores full rows.
+        let uncollapsed = commit_graph_page_with_options(
+            root.clone(),
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token.clone()),
+            None,
+            None,
+            Some(false),
+            None,
+        )
+        .expect("uncollapsed page");
+        assert!(
+            !uncollapsed.unchanged,
+            "toggling collapse_linear_runs must invalidate token"
+        );
+        assert_eq!(uncollapsed.rows.len(), 12);
+        assert!(uncollapsed.rows.iter().all(|r| r.collapsed_run.is_none()));
+
+        // Expanding a collapsed run invalidates the token and expands those rows.
+        let run_id = base
+            .rows
+            .iter()
+            .find_map(|r| r.collapsed_run.as_ref().map(|m| m.start_id.clone()))
+            .expect("collapsed run id");
+        let expanded = commit_graph_page_with_options(
+            root,
+            100,
+            None,
+            None,
+            None,
+            Some(RefScope::Named),
+            Some(token),
+            None,
+            None,
+            Some(true),
+            Some(vec![run_id]),
+        )
+        .expect("expanded page");
+        assert!(!expanded.unchanged, "expanding a run must invalidate token");
+        assert_eq!(expanded.rows.len(), 12);
     });
 }

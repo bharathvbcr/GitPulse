@@ -471,7 +471,7 @@ fn wait_clamps_timeout_wakes_on_filesystem_write_and_enforces_slot_ceiling() {
     );
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
     use crate::desktop::instance::{claim, Claim, Request};
@@ -1593,7 +1593,7 @@ fn a_wait_reports_has_more_and_dropped_before_seq_like_the_inbox() {
 
 /// Fills the target's mailbox, then sends once more while a fake desktop owner answers
 /// `reply`, and returns that last send's result.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn send_into_full_mailbox_with_desktop_reply(
     sid: &str,
     reply: serde_json::Value,
@@ -1631,7 +1631,7 @@ fn send_into_full_mailbox_with_desktop_reply(
     sent
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_desktop_answer_that_rests_on_the_mailbox_cannot_hide_a_failed_deposit() {
     let sent = send_into_full_mailbox_with_desktop_reply(
@@ -1641,7 +1641,7 @@ fn a_desktop_answer_that_rests_on_the_mailbox_cannot_hide_a_failed_deposit() {
     assert_eq!(sent["delivery_outcome"], "bus_only", "{sent}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_desktop_answer_through_a_managed_run_stands_when_the_mailbox_is_full() {
     let sent = send_into_full_mailbox_with_desktop_reply(
@@ -1651,7 +1651,7 @@ fn a_desktop_answer_through_a_managed_run_stands_when_the_mailbox_is_full() {
     assert_eq!(sent["delivery_outcome"], "woken_immediately", "{sent}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_desktop_answer_with_no_channel_is_treated_as_resting_on_the_mailbox() {
     let sent = send_into_full_mailbox_with_desktop_reply(
@@ -2110,7 +2110,7 @@ fn a_reply_through_in_reply_to_cannot_raise_the_ceiling_of_an_unthreaded_row() {
 
 /// Sends the same message twice while a fake desktop owner answers `reply` and counts its
 /// calls. Returns (calls, first send, retry).
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn retry_under_fake_desktop(
     sid: &str,
     reply: Result<serde_json::Value, String>,
@@ -2119,7 +2119,7 @@ fn retry_under_fake_desktop(
 }
 
 /// [`retry_under_fake_desktop`] that runs `between` (given the repo path) after the first send.
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 fn retry_under_fake_desktop_between(
     sid: &str,
     reply: Result<serde_json::Value, String>,
@@ -2158,7 +2158,7 @@ fn retry_under_fake_desktop_between(
     )
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn an_exact_retry_after_a_successful_desktop_delivery_does_not_deliver_again() {
     let (calls, first, retry) = retry_under_fake_desktop(
@@ -2174,7 +2174,7 @@ fn an_exact_retry_after_a_successful_desktop_delivery_does_not_deliver_again() {
     assert_eq!(retry["replayed"], true, "{retry}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_new_row_reusing_an_evicted_msg_id_does_not_replay_the_old_rows_delivery() {
     let (calls, first, retry) = retry_under_fake_desktop_between(
@@ -2197,7 +2197,7 @@ fn a_new_row_reusing_an_evicted_msg_id_does_not_replay_the_old_rows_delivery() {
     assert_eq!(retry["replayed"], false, "{retry}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn an_exact_retry_after_a_failed_desktop_delivery_delivers_again() {
     let (calls, _first, _retry) = retry_under_fake_desktop(
@@ -3141,7 +3141,7 @@ fn a_dormant_ide_conversation_is_hidden_counted_and_never_fanned_out_to() {
     assert_eq!(pending_for(dormant), 1, "{direct}");
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(unix)]
 #[test]
 fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
     use crate::desktop::instance::{claim, Claim};
@@ -3173,6 +3173,103 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
     )
     .expect("kickoff with spawn=terminal");
     assert_eq!(res["spawn_outcome"], "queued_for_hook_boundary", "{res}");
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[cfg(unix)]
+#[test]
+fn unix_agent_deliver_wakes_live_desktop_owner_and_falls_back_to_mailbox_when_absent() {
+    use crate::desktop::instance::{claim, Claim, Request};
+    let (_dir, repo) = trusted_git_repo();
+    let sid = "99999999-9999-4999-8999-999999999988";
+    register_inbox_peer(&repo, sid, "unix-peer");
+
+    let profile = tempfile::Builder::new()
+        .prefix("gpux")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    // 1. No desktop owner running -> reach_desktop_agent_deliver returns None and send falls back to mailbox.
+    let no_owner = super::a2a::reach_desktop_agent_deliver(
+        &repo,
+        "unix-peer",
+        "msg-no-owner",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    assert!(
+        no_owner.is_none(),
+        "without a running desktop socket owner, reach_desktop_agent_deliver must return None"
+    );
+    let fallback_send = send_json(
+        &repo,
+        json!({
+            "from_peer": "claude:lead",
+            "to_peer": "unix-peer",
+            "body": "mailbox fallback when no desktop owner is running",
+            "msg_id": "unix-fallback-1",
+        }),
+    )
+    .expect("mailbox fallback send");
+    assert_eq!(
+        fallback_send["mailbox"]["deposited"], true,
+        "{fallback_send}"
+    );
+    assert_eq!(
+        fallback_send["delivery_outcome"], "queued_for_hook_boundary",
+        "{fallback_send}"
+    );
+
+    // 2. Claim desktop owner Unix socket -> reach_desktop_agent_deliver delivers Request::AgentDeliver.
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary unix socket"),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<Request>::new()));
+    let seen_sink = std::sync::Arc::clone(&seen);
+    owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
+        seen_sink.lock().unwrap().push(req.clone());
+        Ok(json!({
+            "ok": true,
+            "delivery_outcome": "woken_immediately",
+            "channel": "managed",
+        }))
+    }));
+
+    let live_send = send_json(
+        &repo,
+        json!({
+            "from_peer": "claude:lead",
+            "to_peer": "unix-peer",
+            "body": "live wake over unix socket",
+            "msg_id": "unix-live-1",
+        }),
+    )
+    .expect("live unix wake send");
+    assert_eq!(
+        live_send["delivery_outcome"], "woken_immediately",
+        "{live_send}"
+    );
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1, "desktop owner must receive AgentDeliver");
+    match &captured[0] {
+        Request::AgentDeliver {
+            repo: got_repo,
+            msg_id,
+            ..
+        } => {
+            assert_eq!(got_repo, &repo);
+            assert_eq!(msg_id, "unix-live-1");
+        }
+        other => panic!("unexpected request: {other:?}"),
+    }
 
     drop(owner);
     crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
@@ -3802,4 +3899,114 @@ fn a_forged_environment_session_id_cannot_claim_or_send_as_a_peer() {
         }),
     )
     .expect("the owner sends as itself");
+}
+
+#[cfg(unix)]
+#[test]
+fn reach_desktop_agent_deliver_delivers_live_wake_over_unix_socket() {
+    use crate::desktop::instance::{claim, Claim, Request};
+
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpdl")
+        .tempdir()
+        .expect("short socket tempdir");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    let owner = match claim(profile.path(), Duration::from_secs(2)) {
+        Claim::Primary(owner) => owner,
+        _ => panic!("test must claim primary socket"),
+    };
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen_sink = std::sync::Arc::clone(&seen);
+    owner.attach_agent_deliver(std::sync::Arc::new(move |req| {
+        seen_sink.lock().unwrap().push(req.clone());
+        Ok(json!({
+            "ok": true,
+            "delivery_outcome": "woken_immediately",
+            "channel": "managed",
+        }))
+    }));
+
+    let result = reach_desktop_agent_deliver(
+        &repo,
+        "claude:worker-linux",
+        "msg-cross-unix-1",
+        None,
+        None,
+        None,
+        None,
+        None,
+    );
+    let reply = result
+        .expect("reach_desktop_agent_deliver must return Some on unix when owner is live")
+        .expect("agent_deliver RPC must succeed");
+    assert_eq!(reply["ok"], true);
+    assert_eq!(reply["delivery_outcome"], "woken_immediately");
+    assert_eq!(reply["channel"], "managed");
+
+    let captured = seen.lock().unwrap();
+    assert_eq!(captured.len(), 1);
+    match &captured[0] {
+        Request::AgentDeliver {
+            repo: got_repo,
+            peer_id,
+            msg_id,
+            ..
+        } => {
+            assert_eq!(got_repo, &repo);
+            assert_eq!(peer_id, "claude:worker-linux");
+            assert_eq!(msg_id, "msg-cross-unix-1");
+        }
+        other => panic!("expected Request::AgentDeliver, got {other:?}"),
+    }
+
+    drop(owner);
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
+}
+
+#[test]
+fn deliver_agent_or_mailbox_fallback_deposits_to_mailbox_when_no_desktop_owner_running() {
+    let (_dir, repo) = trusted_git_repo();
+    let profile = tempfile::Builder::new()
+        .prefix("gpmb")
+        .tempdir()
+        .expect("temp profile");
+    let mb_root = tempfile::tempdir().expect("temp mailbox root");
+    let mb_dir = mb_root.path().join("agent-mailbox");
+    crate::browser::TEST_PROFILE
+        .with(|slot| *slot.borrow_mut() = Some(profile.path().to_path_buf()));
+
+    let sid = "77777777-7777-4777-8777-777777777771";
+    let provenance = EnvelopeProvenance::PeerAgent {
+        msg_id: "msg-fallback-1".to_string(),
+        from_peer: "waylode:radar".to_string(),
+        provider: "waylode".to_string(),
+        branch: "main".to_string(),
+        thread_key: "collision-advisory".to_string(),
+        hop: 0,
+        max_hops: agent_bus::DEFAULT_MAX_HOPS,
+        truncated_in_bus: false,
+        repo_root: repo.clone(),
+    };
+    let outcome = deliver_agent_or_mailbox_fallback(
+        &repo,
+        "claude:fallback-peer",
+        "msg-fallback-1",
+        Some(sid),
+        "Collision advisory: sibling lane editing src/lib.rs",
+        provenance,
+        Some(&mb_dir),
+    );
+    assert!(outcome.mailbox_deposited);
+    assert_eq!(outcome.channel, "mailbox_fallback");
+    assert_eq!(outcome.delivery_outcome, "queued_for_hook_boundary");
+
+    let mb = Mailbox::new(mb_dir);
+    assert!(mb
+        .has_unclaimed(sid)
+        .expect("mailbox should report pending fallback message"));
+
+    crate::browser::TEST_PROFILE.with(|slot| *slot.borrow_mut() = None);
 }

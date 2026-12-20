@@ -745,7 +745,9 @@ fn agent_reference_body(map: &Value, map_rel: &str, graph_rel: &str, store_rel: 
         GITPULSE_STEP.to_string(),
         String::new(),
         "Workflow for agents:".to_string(),
-        format!("1. Run `devmap paths --json` and `devmap status --json` first. Generated state is per-worktree and is not copied by Git. Read `{map_rel}` when present; if its location differs in this checkout, use the resolved `repo_map` path. If the store or map is missing, run `devmap build --manifest` from this worktree's root, then check status again. Never copy a sibling worktree's database."),
+        format!(
+            "1. {QUERY_PREFLIGHT_RULE} Read `{map_rel}` when present; if its location differs in this checkout, use the resolved `repo_map` path."
+        ),
         "2. Use the `files` list to resolve module ownership and nearby siblings.".to_string(),
         "3. Use `subsystems` for subsystem-level navigation.".to_string(),
         "4. In `subsystems`, use `entry_points` for verified executable entry roots, \
@@ -832,6 +834,18 @@ break before it is written."
     lines.join("\n")
 }
 
+/// Shared pre-flight guidance for `agent_reference_body` and `cursor_rule_text`.
+///
+/// Agents query directly first instead of paying for a ~27 KB `devmap status --json`
+/// dump on every session; `devmap status --summary` (< 2 KiB) handles quick checks,
+/// and `devmap paths --json` / `devmap status --json` stay on demand.
+pub const QUERY_PREFLIGHT_RULE: &str = "Query directly first with `--root <absolute repo path>`. \
+Use `devmap status --summary` (< 2 KiB) for quick index checks, and run `devmap paths --json` \
+(when resolving an unfamiliar checkout's `repo_map` path) or `devmap status --json` (~27 KB) only \
+on demand when diagnosing a missing, stale, or partially parsed index. Generated state is \
+per-worktree and is not copied by Git; if the store or map is missing, run `devmap build \
+--manifest` from this worktree's root (never copy a sibling worktree's database).";
+
 /// How an agent records a question DevMap could not answer, in every guide.
 ///
 /// One source for the agent guide and the Cursor rule: the Cursor copy once
@@ -861,7 +875,7 @@ alwaysApply: true\n\
 \n\
 {waylode}\n\
 \n\
-Use `{map_rel}` as the primary file index for this workspace. Run `devmap paths --json` and `devmap status --json` before relying on graph answers. Generated state is per-worktree and is not copied by Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root.\n\
+Use `{map_rel}` as the primary file index for this workspace. {preflight}\n\
 \n\
 Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
@@ -871,6 +885,7 @@ Before editing a symbol, run impact analysis. Before committing, review the diff
 \n\
 {rules}\n",
         map_rel = map_rel,
+        preflight = QUERY_PREFLIGHT_RULE,
         waylode = WAYLODE_STEP,
         recommended_mcp = manifest_recommended_mcp_list(),
         core_caveat = manifest_core_profile_caveat(),
@@ -2935,8 +2950,8 @@ mod tests {
         assert_eq!(manifest.schema_version, 1);
         assert_eq!(
             manifest.tools.len(),
-            38,
-            "manifest must declare all 38 tools"
+            39,
+            "manifest must declare all 39 tools"
         );
 
         let core_count = manifest

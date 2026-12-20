@@ -27,17 +27,14 @@ use crate::ipc_error::CommandError;
 pub async fn cmd_check_app_update(
     include_betas: Option<bool>,
     manual: Option<bool>,
-) -> crate::updates::UpdateCheck {
-    let channel = crate::updates::Channel::from_include_betas(include_betas.unwrap_or(false));
+) -> crate::desktop::updater::UpdateCheck {
+    let channel = match include_betas {
+        Some(true) => crate::desktop::updater::ReleaseChannel::OssBeta,
+        Some(false) | None => crate::desktop::updater::load_channel()
+            .unwrap_or(crate::desktop::updater::ReleaseChannel::OssStable),
+    };
     let manual = manual.unwrap_or(false);
-    off_thread(move || {
-        Ok(crate::updates::check_for_update_with_options(
-            channel, manual,
-        ))
-    })
-    .await
-    .map_err(|e| e.message)
-    .unwrap_or_else(|err| crate::updates::UpdateCheck::failed_on(channel, err))
+    crate::desktop::updater::check_channel_manifest_async(channel, manual).await
 }
 
 /// MCP 2.0 / Agent Plugins 1.0 installer facts: binary path, plugin manifests, tool catalog.
@@ -51,15 +48,21 @@ pub async fn cmd_mcp_info() -> Result<crate::insights::McpInfo, IpcError> {
 /// What connecting an installed agent to the GitPulse MCP server would do.
 /// Read-only: it stats `~/.local/bin` and asks each agent CLI `mcp get`.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_plan() -> Result<crate::agent_connect::ConnectPlan, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::plan_for_this_app())).await
+pub async fn cmd_agent_connect_plan(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectPlan, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::plan_for_this_app_with_options(&opts))).await
 }
 
 /// Applies the connect plan after the user confirmed the one shown. Rebuilds
 /// the plan itself, so only what is true now is written.
 #[tauri::command(async)]
-pub async fn cmd_agent_connect_apply() -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
-    off_thread(|| Ok(crate::agent_connect::apply_for_this_app())).await
+pub async fn cmd_agent_connect_apply(
+    options: Option<crate::agent_connect::ConnectOptions>,
+) -> Result<crate::agent_connect::ConnectOutcome, IpcError> {
+    let opts = options.unwrap_or_default();
+    off_thread(move || Ok(crate::agent_connect::apply_for_this_app_with_options(&opts))).await
 }
 
 /// Probe whether `devmap` / `manvi` are installed, which path answered, and
@@ -264,6 +267,34 @@ pub async fn cmd_session_alerts_save(
     .await
 }
 
+/// The Lappi switches, socket availability, and what recording has done this process.
+///
+/// Backed by [`crate::lappi::backend::ProductionLappiBackend`] so desktop settings
+/// read/write `tool_config.rs` and live `lappi::view()` store status directly.
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings() -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(|| {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .load()
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_lappi_settings_save(
+    settings: crate::tool_config::LappiSettings,
+) -> Result<crate::lappi::LappiView, IpcError> {
+    off_thread(move || {
+        use crate::lappi::backend::{LappiBackend as _, ProductionLappiBackend};
+        ProductionLappiBackend::new()
+            .save(settings)
+            .map_err(CommandError::plain)
+    })
+    .await
+}
+
 /// Host load as this app sees it: the sensor state with the last-known
 /// pressure and its age, the readings, and — when this process writes the
 /// snapshot — its sessions, launched trees, memguard and orphans
@@ -300,7 +331,7 @@ pub async fn cmd_host_load_leases(
         #[cfg(not(unix))]
         let misses = Err("build leases are not supported on this platform".to_string());
         Ok(crate::sysload::lease::status(
-            crate::tool_config::default_config_dir().as_deref(),
+            crate::path_layout::state_dir().as_deref(),
             &crate::tool_config::host_load_leases(),
             &load,
             misses,
@@ -498,6 +529,94 @@ pub async fn cmd_idle_memory_settings_save(
 ) -> Result<crate::tool_config::IdleMemorySettings, IpcError> {
     off_thread(move || {
         crate::tool_config::save_idle_memory_settings(settings).map_err(CommandError::from)
+    })
+    .await
+}
+
+/// Turn checkpoint settings payload exposed to Settings and TurnCheckpointsPanel.
+///
+/// `supported` reports whether automatic hook-driven turn checkpoint capture is
+/// available on this host (`cfg!(target_os = "macos")`) so non-macOS builds can
+/// explain why the toggle is disabled without hiding the preference.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnCheckpointSettingsView {
+    pub enabled: bool,
+    pub supported: bool,
+}
+
+impl TurnCheckpointSettingsView {
+    fn from_stored(stored: crate::tool_config::TurnCheckpointSettings) -> Self {
+        Self {
+            enabled: stored.enabled,
+            supported: cfg!(target_os = "macos"),
+        }
+    }
+}
+
+/// Current turn checkpoint settings and host capture support.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings() -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(|| {
+        Ok(TurnCheckpointSettingsView::from_stored(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
+/// Persists `turn_checkpoints.enabled` in `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_turn_checkpoint_settings_save(
+    enabled: bool,
+) -> Result<TurnCheckpointSettingsView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_turn_checkpoint_settings(
+            crate::tool_config::TurnCheckpointSettings { enabled },
+        )
+        .map_err(CommandError::from)?;
+        Ok(TurnCheckpointSettingsView::from_stored(
+            crate::tool_config::turn_checkpoint_settings(),
+        ))
+    })
+    .await
+}
+
+/// Explicit claim-guard modes exposed to Settings.
+///
+/// Always serializes both fields even when they match the default `ask`, while
+/// leaving `ToolConfig`'s `skip_serializing_if` attributes untouched on disk.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClaimGuardSettingsView {
+    pub shared_checkout_guard: crate::tool_config::SharedCheckoutGuardMode,
+    pub cross_worktree_claim_guard: crate::tool_config::SharedCheckoutGuardMode,
+}
+
+/// Current shared-checkout and cross-worktree claim-guard modes.
+#[tauri::command(async)]
+pub async fn cmd_claim_guard_settings() -> Result<ClaimGuardSettingsView, IpcError> {
+    off_thread(|| {
+        Ok(ClaimGuardSettingsView {
+            shared_checkout_guard: crate::tool_config::shared_checkout_guard(),
+            cross_worktree_claim_guard: crate::tool_config::cross_worktree_claim_guard(),
+        })
+    })
+    .await
+}
+
+/// Persists `shared_checkout_guard` and `cross_worktree_claim_guard` to `tools.json`.
+#[tauri::command(async)]
+pub async fn cmd_claim_guard_settings_save(
+    settings: ClaimGuardSettingsView,
+) -> Result<ClaimGuardSettingsView, IpcError> {
+    off_thread(move || {
+        crate::tool_config::set_shared_checkout_guard(settings.shared_checkout_guard)
+            .map_err(CommandError::from)?;
+        crate::tool_config::set_cross_worktree_claim_guard(settings.cross_worktree_claim_guard)
+            .map_err(CommandError::from)?;
+        Ok(ClaimGuardSettingsView {
+            shared_checkout_guard: crate::tool_config::shared_checkout_guard(),
+            cross_worktree_claim_guard: crate::tool_config::cross_worktree_claim_guard(),
+        })
     })
     .await
 }
@@ -787,4 +906,110 @@ pub async fn cmd_cleaner_run(
 pub async fn cmd_cleaner_cancel() -> Result<crate::storage::hygiene::global::CleanerState, IpcError>
 {
     off_thread(|| crate::storage::hygiene::global::service()?.cancel()).await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tool_config::SharedCheckoutGuardMode;
+
+    fn with_temp_tool_config(f: impl FnOnce(&std::path::Path)) {
+        let serial = crate::test_support::env::env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let path = dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &path)
+            .invalidating(crate::tool_config::invalidate_cache);
+        f(&path);
+    }
+
+    #[test]
+    fn turn_checkpoint_settings_commands_round_trip_and_preserve_default_skip_serializing() {
+        with_temp_tool_config(|path| {
+            let initial = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+                .expect("initial read");
+            assert!(!initial.enabled);
+            assert_eq!(initial.supported, cfg!(target_os = "macos"));
+
+            let enabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(true))
+                .expect("save enabled=true");
+            assert!(enabled.enabled);
+            assert_eq!(enabled.supported, cfg!(target_os = "macos"));
+
+            let reread = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings())
+                .expect("reread enabled=true");
+            assert!(reread.enabled);
+
+            let disk_enabled: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
+                    .expect("parse tools.json");
+            assert_eq!(disk_enabled["turn_checkpoints"]["enabled"], true);
+
+            let disabled = tauri::async_runtime::block_on(cmd_turn_checkpoint_settings_save(false))
+                .expect("save enabled=false");
+            assert!(!disabled.enabled);
+
+            // `ToolConfig.turn_checkpoints` keeps `skip_serializing_if = is_default`.
+            let disk_disabled: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
+                    .expect("parse tools.json");
+            assert!(disk_disabled.get("turn_checkpoints").is_none());
+        });
+    }
+
+    #[test]
+    fn claim_guard_settings_commands_round_trip_and_always_return_explicit_defaults() {
+        with_temp_tool_config(|path| {
+            let initial =
+                tauri::async_runtime::block_on(cmd_claim_guard_settings()).expect("initial read");
+            assert_eq!(initial.shared_checkout_guard, SharedCheckoutGuardMode::Ask);
+            assert_eq!(
+                initial.cross_worktree_claim_guard,
+                SharedCheckoutGuardMode::Ask
+            );
+            let serialized = serde_json::to_value(initial).expect("serialize view");
+            assert_eq!(serialized["shared_checkout_guard"], "ask");
+            assert_eq!(serialized["cross_worktree_claim_guard"], "ask");
+
+            let saved = tauri::async_runtime::block_on(cmd_claim_guard_settings_save(
+                ClaimGuardSettingsView {
+                    shared_checkout_guard: SharedCheckoutGuardMode::Enforce,
+                    cross_worktree_claim_guard: SharedCheckoutGuardMode::Off,
+                },
+            ))
+            .expect("save claim guards");
+            assert_eq!(
+                saved.shared_checkout_guard,
+                SharedCheckoutGuardMode::Enforce
+            );
+            assert_eq!(
+                saved.cross_worktree_claim_guard,
+                SharedCheckoutGuardMode::Off
+            );
+
+            let reread =
+                tauri::async_runtime::block_on(cmd_claim_guard_settings()).expect("reread");
+            assert_eq!(reread, saved);
+
+            let reset = tauri::async_runtime::block_on(cmd_claim_guard_settings_save(
+                ClaimGuardSettingsView {
+                    shared_checkout_guard: SharedCheckoutGuardMode::Ask,
+                    cross_worktree_claim_guard: SharedCheckoutGuardMode::Ask,
+                },
+            ))
+            .expect("reset to default ask");
+            assert_eq!(reset.shared_checkout_guard, SharedCheckoutGuardMode::Ask);
+            assert_eq!(
+                reset.cross_worktree_claim_guard,
+                SharedCheckoutGuardMode::Ask
+            );
+
+            // `ToolConfig` still omits default `ask` fields on disk.
+            let disk_reset: serde_json::Value =
+                serde_json::from_str(&std::fs::read_to_string(path).expect("read tools.json"))
+                    .expect("parse tools.json");
+            assert!(disk_reset.get("shared_checkout_guard").is_none());
+            assert!(disk_reset.get("cross_worktree_claim_guard").is_none());
+        });
+    }
 }

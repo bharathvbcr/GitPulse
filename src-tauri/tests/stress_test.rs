@@ -187,7 +187,7 @@ fn test_100k_commit_graph_stress_and_throughput() {
 
     let start = Instant::now();
     let mut solver = LaneSolver::new(12);
-    let visual_rows = solver.solve(&commits);
+    let visual_rows = solver.solve(commits.to_vec());
     let duration = start.elapsed();
 
     assert_eq!(visual_rows.len(), 100_000);
@@ -243,7 +243,7 @@ fn test_extreme_octopus_merge_20_parents() {
         summary: "Initial commit".to_string(),
     });
 
-    let visual_rows = solver.solve(&commits);
+    let visual_rows = solver.solve(commits.to_vec());
     assert_eq!(visual_rows.len(), 22);
     assert_eq!(visual_rows[0].connections.len(), 20);
 }
@@ -317,7 +317,7 @@ fn test_extended_lanes_density_over_64() {
         summary: "Root commit".to_string(),
     });
 
-    let visual_rows = solver.solve(&commits);
+    let visual_rows = solver.solve(commits.to_vec());
     assert_eq!(visual_rows.len(), 72);
 
     // All 70 parents of mega_merge get discrete columns: the solver has no
@@ -794,7 +794,7 @@ fn test_corrupt_dag_cycle_and_disconnected_subgraphs() {
         },
     ];
 
-    let rows = solver.solve(&cyclic_commits);
+    let rows = solver.solve(cyclic_commits.to_vec());
     assert_eq!(rows.len(), 2);
     assert!(!rows[0].connections.is_empty());
 }

@@ -13,9 +13,10 @@ import { APP_VERSION } from "../diagnostics/diagnostics";
 import { invoke } from "../ipc/invoke";
 import { interfaceStore } from "../stores/interfaceStore";
 import { describeError } from "../ui/copy/describeFailure";
+import { REPOSITORY_URL, updateCheckInFlight } from "./repoUrl";
 
 /** Upstream repository URL shared by update links and Help menu links. */
-export const REPOSITORY_URL = "https://github.com/bharathvbcr/GitPulse";
+export { REPOSITORY_URL, updateCheckInFlight };
 
 /** Generic GitHub Releases page offered even when a check fails. */
 export const RELEASES_URL = `${REPOSITORY_URL}/releases`;
@@ -289,8 +290,6 @@ const defaultInvoker: UpdateInvoker = (_command, args) =>
  * result rather than a thrown error, so no caller can accidentally render a
  * transport failure as "up to date".
  */
-export const updateCheckInFlight = writable(false);
-
 /** Most recent update check result (background, menu, or manual). */
 export const lastUpdateCheck = writable<UpdateCheck | null>(null);
 

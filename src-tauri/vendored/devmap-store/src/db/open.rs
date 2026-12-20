@@ -1,6 +1,6 @@
 use super::{
     refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait, CONNECTION_SETUP,
+    WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -312,7 +312,8 @@ impl Store {
         // schema this reader cannot use is refused before any connection can
         // create `-wal`/`-shm`.
         Self::admit_store_for_read(path)?;
-        let setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         // The `Store` returned here is held by long-lived readers (the MCP
@@ -386,7 +387,26 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Diagnostics from the most recent `save_generation_*` call on this handle.
+    pub fn last_persist_stats(&self) -> Option<crate::db::PersistFastPathStats> {
+        self.last_persist_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hint to the next `save_generation_*` call that the caller's resolution
+    /// pass reused cached blobs for all unaffected files, so digest computation
+    /// can be scoped to affected and deleted files after verifying global live
+    /// row counts. Consumed and reset automatically by `save_generation_*`.
+    pub fn set_trust_affected_resolution_scope(&self, trust: bool) {
+        self.trust_affected_resolution_scope
+            .store(trust, std::sync::atomic::Ordering::Release);
     }
 
     /// The file path this store was opened from, or `None` for an in-memory store.
@@ -518,7 +538,8 @@ impl Store {
         // waited on under.
         let _creation_lock = Self::lock_creation_and_sweep(path)?;
         // Held to the end of this open; see `CONNECTION_SETUP`.
-        let _setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let _setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut conn = Connection::open(path)?;
@@ -608,6 +629,8 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1307,11 +1330,11 @@ impl Store {
                         );
                     }
                     if std::time::Instant::now() >= deadline {
-                        let owner = Self::writer_lock_holder(lock_path);
-                        anyhow::bail!(
-                            "another devmap writer holds {lock_path:?} (pid {owner}); \
-                             waited {wait:?}. Wait for it to finish, or stop that process."
-                        );
+                        return Err(anyhow::Error::new(super::WriterLockHeld {
+                            lock_path: lock_path.to_path_buf(),
+                            holder_pid: Self::writer_lock_holder(lock_path),
+                            waited: wait,
+                        }));
                     }
                     std::thread::sleep(poll);
                 }
@@ -1477,7 +1500,8 @@ impl Store {
             }
         }
 
-        let setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         #[cfg(unix)]
@@ -1518,6 +1542,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1547,6 +1573,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

@@ -11,6 +11,7 @@ import {
   installActionsWithoutTool,
   hasWorkflowLevelPermissions,
   interpret,
+  parseWorkflowYaml,
   pipedDownloads,
   unpinnedActions,
   workflowFiles,
@@ -366,6 +367,14 @@ describe("check:workflows", () => {
       if (name === "rust-test-windows") {
         expect(job!.slice(install, schema)).toContain('cygpath -w "$root/bin"');
       }
+      const manviCheckout = job!.indexOf("- name: Check out Manvi at MANVI_REV");
+      const smoke = job!.indexOf("- name: Sidecar Rung 3 compatibility smoke check");
+      expect(smoke, `${name} runs Rung 3 compatibility smoke check`).toBeGreaterThan(manviCheckout);
+      expect(nextest, `${name} runs nextest after Rung 3 smoke check`).toBeGreaterThan(smoke);
+      const smokeBlock = job!.slice(smoke, nextest);
+      expect(smokeBlock, `${name} smoke check invokes check-sidecar-smoke.mjs`).toContain("node scripts/check-sidecar-smoke.mjs");
+      expect(smokeBlock, `${name} smoke check scans pinned manvi/go.mod`).toContain("--manvi-go-mod");
+      expect(smokeBlock, `${name} smoke check verifies DevCouncil schema manifest`).toContain("--schema-manifest");
     }
   });
 
@@ -507,17 +516,35 @@ describe("check:workflows", () => {
     expect(write).toBeGreaterThan(verdict);
   });
 
-  it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, package.json, and Containerfile.linux-test", () => {
+  it("keeps DEVMAP_REV, MANVI_REV, NEXTEST_VERSION, TAURI_DRIVER_VERSION, BUN_VERSION, and Node major identical across workflows, manifests, package.json, and Containerfile.linux-test", () => {
     const readWf = (name: string) =>
       readFileSync(fileURLToPath(new URL(`../.github/workflows/${name}`, import.meta.url)), "utf8");
     const containerfile = readFileSync(fileURLToPath(new URL("../Containerfile.linux-test", import.meta.url)), "utf8");
     const pkg = JSON.parse(readFileSync(fileURLToPath(new URL("../package.json", import.meta.url)), "utf8")) as {
       packageManager?: string;
     };
+    const vendor = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../src-tauri/vendored/VENDOR.json", import.meta.url)), "utf8"),
+    ) as {
+      crates: { name: string; origin: { repo: string; commit: string } }[];
+    };
+    const sidecarPins = JSON.parse(
+      readFileSync(fileURLToPath(new URL("../sidecar-pins.json", import.meta.url)), "utf8"),
+    ) as {
+      manvi_rev?: string;
+    };
+
+    const vendoredDevmapCommits = new Set(
+      vendor.crates.filter((c) => c.origin.repo === "devcouncil" && c.name.startsWith("devmap-")).map((c) => c.origin.commit),
+    );
+    expect(vendoredDevmapCommits.size, "VENDOR.json devmap-* crates must agree on one DevCouncil commit").toBe(1);
+    const [manifestDevmapRev] = vendoredDevmapCommits;
+    expect(manifestDevmapRev, "VENDOR.json devmap commit must be 40-char lowercase hex").toMatch(/^[0-9a-f]{40}$/);
+    expect(sidecarPins.manvi_rev, "sidecar-pins.json manvi_rev must be 40-char lowercase hex").toMatch(/^[0-9a-f]{40}$/);
 
     const files = ["ci.yml", "coverage.yml", "test-parallel.yml", "release.yml"];
-    const devmapPins = new Set<string>();
-    const manviPins = new Set<string>();
+    const devmapPins = new Set<string>([manifestDevmapRev]);
+    const manviPins = new Set<string>([sidecarPins.manvi_rev!]);
     for (const file of files) {
       const text = readWf(file);
       const devmap = /^ {2}DEVMAP_REV: ([0-9a-f]{40})$/m.exec(text)?.[1];
@@ -1276,5 +1303,29 @@ describe("check:workflows release-gate rule: a trusted check must not be able to
     const changed = text.replace("if: github.event_name == 'workflow_dispatch'", "if: github.event_name == 'workflow_dispatch'\n    continue-on-error: true");
     const findings = gateFindings({ "ci.yml": changed }, RELEASE_GATE_ALLOWLIST);
     expect(findings.some((f) => f.includes('job "arm-bundle"') && f.includes("continue-on-error"))).toBe(true);
+  });
+
+  it("exposes manvi-compat.yml with the seven Manvi consumer-gate inputs, correlation_id run-name, and SHA-256 verification", () => {
+    const dir = fileURLToPath(new URL("../.github/workflows", import.meta.url));
+    const text = readFileSync(path.join(dir, "manvi-compat.yml"), "utf8");
+    const root = parseWorkflowYaml(text);
+    expect(root instanceof Map).toBe(true);
+    const onNode = (root as Map<string, unknown>).get("on") as Map<string, unknown>;
+    const dispatch = onNode.get("workflow_dispatch") as Map<string, unknown>;
+    const inputs = dispatch.get("inputs") as Map<string, unknown>;
+    expect([...inputs.keys()].sort()).toEqual([
+      "correlation_id",
+      "manvi_artifact_name",
+      "manvi_binary_sha256",
+      "manvi_binary_url",
+      "manvi_repo",
+      "manvi_run_id",
+      "manvi_sha",
+    ]);
+    const runName = (root as Map<string, { value: string }>).get("run-name")?.value ?? "";
+    expect(runName).toContain("inputs.correlation_id");
+    expect(text).toContain("sha256sum -c -");
+    expect(workflowPolicyFindings(dir)).toEqual([]);
+    expect(workflowsMissingPermissions(dir)).toEqual([]);
   });
 });

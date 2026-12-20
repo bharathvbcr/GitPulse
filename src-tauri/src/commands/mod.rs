@@ -16,9 +16,9 @@ use crate::engine::git_reader::{
     ResetPreview,
 };
 use crate::engine::git_writer::{
-    reworded_message, validate_oid_or_revision, validate_ref_name, AutoFetchOutcome, CloneOptions,
-    CloneProgress, GitIdentity, IdentityScope, IndexAction, MergeMode, RebaseStep,
-    StashSaveOptions,
+    list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
+    AutoFetchOutcome, CloneOptions, CloneProgress, GitIdentity, IdentityScope, IndexAction,
+    MergeMode, RebaseRangeCommit, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
@@ -34,8 +34,7 @@ use crate::github::{
     DependabotReport, GitHubContext, IssueBody,
 };
 use crate::graph::{
-    mainline_chain_ids, simplify_history_reporting, LaneSolver, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, RefScope, VisualCommitRow,
+    CoarsenMode, CoarsenOptions, RawCommitNode, RefDecoration, RefScope, DEFAULT_COARSEN_THRESHOLD,
 };
 use crate::ipc_error::CommandError;
 use crate::ipc_error::IpcError;
@@ -49,6 +48,7 @@ mod analysis;
 mod app;
 pub(crate) mod assist;
 mod audit;
+pub mod boot;
 mod commit_graph;
 mod conflict;
 mod export;
@@ -57,6 +57,7 @@ mod history;
 mod inspect;
 mod intel;
 mod isolation;
+mod keybindings;
 mod knowledge;
 mod ledger_adopt;
 mod lfs;
@@ -69,12 +70,14 @@ mod repo;
 mod runners;
 mod staging;
 mod terminals;
+mod updater;
 mod worktrees;
 
 pub use analysis::*;
 pub use app::*;
 pub use assist::*;
 pub use audit::*;
+pub use boot::*;
 pub use commit_graph::*;
 pub use conflict::*;
 pub use export::*;
@@ -83,6 +86,7 @@ pub use history::*;
 pub use inspect::*;
 pub use intel::*;
 pub use isolation::*;
+pub use keybindings::*;
 pub use knowledge::*;
 pub use ledger_adopt::*;
 pub use lfs::*;
@@ -94,6 +98,7 @@ pub use repo::*;
 pub use runners::*;
 pub use staging::*;
 pub use terminals::*;
+pub use updater::*;
 pub use worktrees::*;
 
 /// Runs a blocking body on Tauri's blocking thread pool instead of an async

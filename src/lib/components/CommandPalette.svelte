@@ -14,6 +14,8 @@
   import { isImeComposition } from "../keyboard/imeGuard";
   import { shellOwnsKey } from "../keyboard/terminalFocus";
   import { hostPlatform } from "../stores/platformStore";
+  import { isMacOS } from "../platform";
+  import { keymapStore } from "../stores/keymapStore";
   import { platformChord, shortcutTextLabel } from "../ui/platformCopy";
   import { checkoutNameFor, highlightMatches } from "../branches/groupBranches";
   import LanguageLogo from "./LanguageLogo.svelte";
@@ -25,6 +27,7 @@
   import { activeModPaletteCommands, modStore } from "../mods/modStore";
   import { PALETTE_MODES, PAGE_SIZE, MAX_QUERY_LENGTH, modeLandsOnRepositoryPage, parsePaletteQuery, rankItems, readFrecency, recordFrecency, actionFailure, type PaletteItem, type PaletteMode, type Frecency, type PaletteStorage } from "../palette/model";
   import { emptySearch, scheduleSearch, workspaceRoot } from "../palette/search";
+  import { consumePaletteOpenSignal } from "../palette/openRequest";
 
   /**
    * The view bar's search field shows this same palette inline, as a results
@@ -44,7 +47,13 @@
     onactive?: (id: string | undefined) => void;
   }
 
-  let { openSignal = 0, onClone, onRebase, dropdown = null }: { openSignal?: number; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
+  let {
+    openSignal = 0,
+    initialQuery = "",
+    onClone,
+    onRebase,
+    dropdown = null,
+  }: { openSignal?: number; initialQuery?: string; dropdown?: DropdownHost | null } & PaletteHostActions = $props();
   /** Ids differ per presentation: the inline card and the ⌘K dialog can both be on screen. */
   const idp = untrack(() => (dropdown ? "page-palette" : "palette"));
   const listboxId = untrack(() => (dropdown ? "page-palette-listbox" : "command-palette-listbox"));
@@ -229,11 +238,17 @@
     return isPromptOpen() || Boolean(document.querySelector('[aria-modal="true"]:not([data-command-palette])'));
   }
 
-  function requestOpen() {
+  function requestOpen(eventOrQuery?: Event | string) {
     if (modalOccupied()) return;
     openEpoch += 1;
     history = readFrecency(storage());
-    dialogQuery = ""; page = 0; highlighted = 0; actionError = null; actionNotice = null;
+    const initial =
+      typeof eventOrQuery === "string"
+        ? eventOrQuery
+        : typeof (eventOrQuery as CustomEvent<{ initialQuery?: string }> | undefined)?.detail?.initialQuery === "string"
+          ? (eventOrQuery as CustomEvent<{ initialQuery?: string }>).detail.initialQuery!
+          : "";
+    dialogQuery = initial; page = 0; highlighted = 0; actionError = null; actionNotice = null;
     dialogOpen = true;
     inputEl?.focus();
   }
@@ -257,7 +272,10 @@
     // Inline, the card answers only keys typed in the field it hangs from;
     // ⌘K stays the dialog's, and every other key is the page's.
     if (dropdown && event.target !== dropdown.input) return;
-    if (!dropdown && (event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === "k") {
+    const paletteHit = !dropdown
+      ? keymapStore.resolveGlobal(event, { isInput: false, mac: isMacOS() })
+      : null;
+    if (paletteHit?.kind === "action" && paletteHit.action === "palette.open") {
       // Ctrl+K typed into a terminal is readline's kill-line, not the palette.
       if (shellOwnsKey(event)) return;
       if (modalOccupied()) return;
@@ -283,9 +301,10 @@
   }
 
   $effect(() => {
-    if (openSignal > servedSignal) {
-      servedSignal = openSignal;
-      untrack(requestOpen);
+    const next = consumePaletteOpenSignal(openSignal, servedSignal, initialQuery);
+    if (next.shouldOpen) {
+      servedSignal = next.servedSignal;
+      untrack(() => requestOpen(next.initialQuery));
     }
   });
   // Inline, each opening is a fresh session, as `requestOpen` is for the

@@ -8,6 +8,9 @@
   import { themeStore } from "../stores/themeStore";
   import { densityStore } from "../stores/densityStore";
   import { interfaceStore } from "../stores/interfaceStore";
+  import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
+  import { isMacOS } from "../platform";
+  import { isSurfaceShortcutVisible } from "../ui/shortcutGuards";
   import { avatarUrlFor, githubAvatarsVersion, requestAuthorAvatars } from "../authors/githubAvatars";
   import { avatarImage, onAvatarImagesLoaded } from "../authors/avatarImages";
   import {
@@ -204,7 +207,7 @@
   // stable columns (the solver's interval allocation keeps width equal to
   // peak concurrent occupancy), so the gutter genuinely reaches every
   // branch — transient holes included — and never shifts under a hover.
-  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows));
+  let laneAreaWidth = $derived(renderer.measureWidth(filteredRows, $graphStore.maxLane));
   let graphLayout = $derived(
     resolveGraphLayout({
       measuredLaneWidth: laneAreaWidth,
@@ -332,7 +335,7 @@
 
   let refsByCommit = $derived(buildRefsByCommit($graphStore.refs, $repoStore.tags));
 
-  let totalCommits = $derived(filteredRows.length);
+  let totalCommits = $derived($graphStore.totalRows || filteredRows.length);
 
   /**
    * True when a reload for a NEW query, branch or scope failed: the rows on
@@ -366,7 +369,20 @@
   });
   let startIndex = $derived(commitWindow.start);
   let endIndex = $derived(commitWindow.end);
-  let visibleRows = $derived(filteredRows.slice(startIndex, endIndex));
+  let sliceStart = $derived($graphStore.sliceStart);
+  let visibleStartIndex = $derived(
+    sliceStart === 0 && filteredRows.length >= totalCommits
+      ? startIndex
+      : Math.max(startIndex, sliceStart),
+  );
+  let visibleRows = $derived.by(() => {
+    if (sliceStart === 0 && filteredRows.length >= totalCommits) {
+      return filteredRows.slice(startIndex, endIndex);
+    }
+    const localStart = Math.max(0, visibleStartIndex - sliceStart);
+    const localEnd = Math.max(localStart, Math.min(filteredRows.length, endIndex - sliceStart));
+    return filteredRows.slice(localStart, localEnd);
+  });
 
   /**
    * The loaded GitHub picture for a row's author, or null for the initials
@@ -390,7 +406,8 @@
       // are excluded here on purpose — paintGraphFrame draws them whole in the
       // live overlay, since a span beyond the primed lookback cannot be baked
       // into a tile without a mid-edge seam clip.
-      const range = primedRowRange(req.firstRow, req.rowCount, filteredRows.length);
+      const total = $graphStore.totalRows || filteredRows.length;
+      const range = primedRowRange(req.firstRow, req.rowCount, total);
       renderer.render(
         req.ctx,
         filteredRows,
@@ -405,6 +422,9 @@
           showAvatars,
           avatarX: avatarCenterX,
           avatarImageFor,
+          crossingEdges: $graphStore.crossingEdges,
+          rowOffset: $graphStore.sliceStart,
+          totalRows: total,
         },
         null,
       );
@@ -487,6 +507,9 @@
       showAvatars,
       avatarX: avatarCenterX,
       avatarImageFor,
+      crossingEdges: $graphStore.crossingEdges,
+      rowOffset: $graphStore.sliceStart,
+      totalRows: totalCommits,
     });
   }
 
@@ -556,6 +579,7 @@
       endIndex,
       scrollTop,
       showAvatars ? avatarCenterX : null,
+      $graphStore.sliceStart,
     );
   }
 
@@ -593,6 +617,21 @@
     graphPanning = false;
   }
 
+  function activateRow(row: VisualCommitRow) {
+    if (row.supernode) {
+      const path = $repoStore.currentPath;
+      if (!path) return;
+      void graphStore.expandSpan(
+        path,
+        row.supernode.span_id,
+        $filterStore.searchQuery,
+        $filterStore.selectedBranch,
+      );
+      return;
+    }
+    repoStore.selectHistoryCommit(row.id);
+  }
+
   function handleCanvasClick(e: MouseEvent) {
     if (suppressGraphClick) {
       suppressGraphClick = false;
@@ -600,8 +639,9 @@
     }
     // Connector hits attribute to the commit that owns the descent, so
     // clicking anywhere along a branch's closing line selects that commit.
+    // Supernode pill hits expand the collapsed span in-place.
     const hit = hitAt(e.clientX, e.clientY);
-    if (hit) repoStore.selectHistoryCommit(hit.row.id);
+    if (hit) activateRow(hit.row);
   }
 
   /**
@@ -724,7 +764,17 @@
 
   const selectedCommitId = $derived($repoStore.selectedCommitId);
   $effect(() => {
+    const handle = $graphStore.graphHandle;
+    const path = $currentRepoPath;
+    if (!handle || !path) return;
+    const count = Math.max(1, endIndex - startIndex);
+    void graphStore.requestViewportRange(startIndex, count, path);
+  });
+
+  $effect(() => {
     filteredRows;
+    sliceStart;
+    $graphStore.crossingEdges;
     startIndex;
     endIndex;
     containerHeight;
@@ -770,6 +820,63 @@
       });
     }
     schedulePaint();
+  });
+
+  function stepCommitSelection(delta: 1 | -1): boolean {
+    if (filteredRows.length === 0) return false;
+    const activeId = selectedCommitId ?? $graphStore.selectedCommit?.id ?? null;
+    const currentIndex = activeId ? filteredRows.findIndex((r) => r.id === activeId) : -1;
+    const nextIndex =
+      currentIndex === -1
+        ? delta > 0
+          ? 0
+          : filteredRows.length - 1
+        : Math.max(0, Math.min(filteredRows.length - 1, currentIndex + delta));
+    const nextRow = filteredRows[nextIndex];
+    if (!nextRow) return false;
+    repoStore.selectHistoryCommit(nextRow.id);
+    if (scrollEl) {
+      const targetTop = nextIndex * rowHeight;
+      if (targetTop < scrollEl.scrollTop || targetTop + rowHeight > scrollEl.scrollTop + containerHeight) {
+        scrollEl.scrollTop = Math.max(0, targetTop - Math.floor(containerHeight / 3));
+      }
+    }
+    return true;
+  }
+
+  $effect(() => {
+    if (typeof window === "undefined") return;
+    const onKeymapAction = (rawEvent: Event) => {
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
+      if (action === "git.graph_next" && stepCommitSelection(1)) {
+        rawEvent.preventDefault();
+      } else if (action === "git.graph_prev" && stepCommitSelection(-1)) {
+        rawEvent.preventDefault();
+      }
+    };
+    const onKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      const macos = isMacOS();
+      if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
+      const target = event.target as HTMLElement | null;
+      const tag = target?.tagName;
+      if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      const hit = keymapStore.resolve(event, "view:history", macos);
+      if (hit?.kind === "action") {
+        if (hit.action === "git.graph_next" && stepCommitSelection(1)) {
+          event.preventDefault();
+        } else if (hit.action === "git.graph_prev" && stepCommitSelection(-1)) {
+          event.preventDefault();
+        }
+      }
+    };
+    window.addEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+    window.addEventListener("keydown", onKeydown);
+    return () => {
+      window.removeEventListener(KEYMAP_ACTION_EVENT, onKeymapAction);
+      window.removeEventListener("keydown", onKeydown);
+    };
   });
 
   // The reconciler that keeps this list's selection and the diff's in
@@ -1020,7 +1127,7 @@
     <div style="height: {totalCommits * rowHeight}px; width: 100%; position: relative;">
       <div
         class="gp-gpu {previousFilterShown ? 'opacity-60' : ''}"
-        style="transform: translate3d(0, {startIndex * rowHeight}px, 0); width: 100%;"
+        style="transform: translate3d(0, {visibleStartIndex * rowHeight}px, 0); width: 100%;"
       >
         {#each visibleRows as row (row.id)}
           <CommitRow
@@ -1033,8 +1140,12 @@
             onFocusRow={(element, keyboardVisible) =>
               handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
-            onSelect={() => repoStore.selectHistoryCommit(row.id)}
+            onSelect={() => activateRow(row)}
             suspect={suspectByCommit.get(row.id) ?? null}
+            onExpandRun={(runId) => {
+              const path = $repoStore.currentPath;
+              if (path) void graphStore.expandLinearRun(path, runId);
+            }}
           />
         {/each}
       </div>

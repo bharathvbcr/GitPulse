@@ -1516,6 +1516,20 @@ fn generate_commit_message_with(
     }
 }
 
+/// Returns the verified `Assisted-by:` trailer value when the user has opted
+/// in via `tool_config::commit_trailer_settings()`, or `None` when disabled.
+fn configured_assisted_by_trailer(model: &str) -> Option<String> {
+    if !crate::tool_config::commit_trailer_settings().assisted_by {
+        return None;
+    }
+    let model = model.trim();
+    if model.is_empty() {
+        Some("Waylode".to_string())
+    } else {
+        Some(format!("Waylode ({model})"))
+    }
+}
+
 /// Phrases the message with the model the route names, falling back to the
 /// message already written from the patch when it cannot.
 fn finish_with_model(
@@ -1541,7 +1555,12 @@ fn finish_with_model(
     });
     match outcome {
         Ok(mut generation) => {
-            match commit_brief::guard_local_message(&generation.text, draft) {
+            let trailer = configured_assisted_by_trailer(&generation.model);
+            match commit_brief::guard_local_message_with_trailer(
+                &generation.text,
+                draft,
+                trailer.as_deref(),
+            ) {
                 Ok(guarded) => {
                     generation.text = guarded.text;
                     if guarded.dropped_lines > 0 {
@@ -1552,14 +1571,18 @@ fn finish_with_model(
                     }
                 }
                 Err(why) => {
-                    generation.text = draft.message.clone();
+                    generation.text = commit_brief::append_assisted_by_trailer(
+                        &draft.message,
+                        trailer.as_deref(),
+                    );
                     generation.warnings.push(format!(
                         "The model reply was not used ({why}). The message was written from the patch."
                     ));
                 }
             }
             if generation.text.trim().is_empty() {
-                generation.text = draft.message.clone();
+                generation.text =
+                    commit_brief::append_assisted_by_trailer(&draft.message, trailer.as_deref());
                 generation.warnings.push(
                     "The model returned an empty commit message. The message was written from the patch."
                         .into(),
@@ -1598,7 +1621,10 @@ fn finish_on_device(draft: &commit_brief::CommitDraft, started: Instant) -> AiGe
             ) {
                 Ok(subject) => {
                     let mut generation = generation_from_patch(draft, started, None);
-                    generation.text = commit_brief::assemble(&subject, &draft.body);
+                    let assembled = commit_brief::assemble(&subject, &draft.body);
+                    let trailer = configured_assisted_by_trailer("apple-intelligence");
+                    generation.text =
+                        commit_brief::append_assisted_by_trailer(&assembled, trailer.as_deref());
                     generation.model = "apple-intelligence".to_string();
                     generation.base_url = "on-device".to_string();
                     generation.context_window = apple::ON_DEVICE_CONTEXT_TOKENS;
@@ -1641,8 +1667,9 @@ fn generation_from_patch(
         warnings.push(extra.to_string());
     }
     let bytes = i64::try_from(draft.patch_bytes).unwrap_or(i64::MAX);
+    let trailer = configured_assisted_by_trailer("gitpulse");
     AiGeneration {
-        text: draft.message.clone(),
+        text: commit_brief::append_assisted_by_trailer(&draft.message, trailer.as_deref()),
         reasoning: String::new(),
         model: "gitpulse".to_string(),
         base_url: String::new(),

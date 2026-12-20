@@ -39,8 +39,9 @@ pub use coverage::{
     GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
-    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord,
-    FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
+    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHashEntry,
+    CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
+    IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
@@ -48,14 +49,17 @@ pub use db::{
     DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts,
     KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
     PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
-    SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
-    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
-    StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
-    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness,
+    ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus,
+    StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
+    StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
+    StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
+    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
+    WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
     UNAVAILABLE_HEAD,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use db::{count_query_reads, QueryReadCounts};
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
@@ -65,7 +69,8 @@ pub use edge_index::{
 #[cfg(feature = "parse")]
 pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
-    extract_tree_cached, extract_tree_cached_with_report,
+    extract_selective_for_generation, extract_tree_cached, extract_tree_cached_with_report,
+    load_cached_extractions_by_hash,
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;

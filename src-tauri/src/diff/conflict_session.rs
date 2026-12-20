@@ -425,7 +425,7 @@ fn snapshot_inner(repo: &Path, file: &str) -> Result<(ConflictSnapshot, Worktree
     ))
 }
 
-fn conflict_marker_size(repo: &Path, file: &str) -> Result<usize, CommandError> {
+pub(crate) fn conflict_marker_size(repo: &Path, file: &str) -> Result<usize, CommandError> {
     let raw = git(
         repo,
         &["check-attr", "-z", "conflict-marker-size", "--", file],
@@ -1077,6 +1077,7 @@ pub struct ProposalSessionFile {
 pub struct ProposalSessionSnapshot {
     pub repo_path: String,
     pub proposal_ref: String,
+    pub target_branch: Option<String>,
     pub proposal_commit_oid: String,
     pub tip_oid: String,
     pub source_commit_oid: String,
@@ -1301,9 +1302,28 @@ pub fn load_proposal_for_session(
         });
     }
 
+    let target_branch = git_text(
+        &repo,
+        &["for-each-ref", "--format=%(refname:short)", "refs/heads/"],
+    )
+    .ok()
+    .and_then(|raw| {
+        raw.lines().find_map(|branch| {
+            let branch = branch.trim();
+            if branch.is_empty() {
+                return None;
+            }
+            land_proposals::branch_proposal_hash(branch)
+                .ok()
+                .filter(|h| h == &pkg.summary.branch_hash)
+                .map(|_| branch.to_string())
+        })
+    });
+
     Ok(ProposalSessionSnapshot {
         repo_path: repo.to_string_lossy().into_owned(),
         proposal_ref: pkg.summary.ref_name,
+        target_branch,
         proposal_commit_oid: pkg.summary.proposal_commit_oid,
         tip_oid: pkg.summary.tip_oid,
         source_commit_oid: pkg.summary.source_commit_oid,
@@ -2372,6 +2392,122 @@ mod tests {
         assert_eq!(fs::read(repo.join(".git/index")).unwrap(), index_before);
 
         assert!(drop_proposal(&repo, "main", &feat_oid).unwrap());
+    }
+
+    #[test]
+    fn mechanical_proposal_loads_marker_free_and_builds_resolved_tree_via_accept_proposal() {
+        use crate::engine::land_proposals::{
+            create_proposal, inspect_merge_conflicts_quarantined, mechanical_resolver,
+            CreateProposalRequest, ProposedFileInput, MECHANICAL_RESOLVER_ID,
+        };
+
+        let temp = tempfile::TempDir::new().unwrap();
+        let repo = crate::engine::process::canonicalize_plain(temp.path()).unwrap();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+        crate::test_support::git_in(&repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(&repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(&repo, &["config", "commit.gpgsign", "false"]);
+        crate::test_support::trust_repo(&repo);
+
+        fs::create_dir_all(repo.join("src")).unwrap();
+        fs::write(
+            repo.join("src/index.ts"),
+            "import { base } from './base';\n\nexport const ready = true;\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "base"]);
+
+        crate::test_support::git_in(&repo, &["checkout", "-b", "feat"]);
+        fs::write(
+            repo.join("src/index.ts"),
+            "import { base } from './base';\nimport { feat } from './feat';\n\nexport const ready = true;\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "feat"]);
+        let feat_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(&repo, &["checkout", "main"]);
+        fs::write(
+            repo.join("src/index.ts"),
+            "import { base } from './base';\nimport { mainFn } from './main';\n\nexport const ready = true;\n",
+        )
+        .unwrap();
+        crate::test_support::git_in(&repo, &["add", "."]);
+        crate::test_support::git_in(&repo, &["commit", "-m", "main"]);
+        let tip_oid = git_text(&repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let index_before = fs::read(repo.join(".git/index")).unwrap();
+        let inspection = inspect_merge_conflicts_quarantined(&repo, &tip_oid, &feat_oid).unwrap();
+        assert_eq!(inspection.conflicts.len(), 1);
+        let resolved =
+            mechanical_resolver::try_resolve_mechanical_conflict(&repo, &inspection.conflicts[0])
+                .expect("import block conflict should mechanically resolve");
+
+        let summary = create_proposal(
+            &repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: tip_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: MECHANICAL_RESOLVER_ID.to_string(),
+                requested_by: "feat".to_string(),
+                files: vec![ProposedFileInput {
+                    path: "src/index.ts".to_string(),
+                    mode: resolved.mode,
+                    bytes: resolved.bytes,
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .unwrap();
+
+        let repo_str = repo.to_str().unwrap();
+        let session = load_proposal_for_session(repo_str, &summary.ref_name).unwrap();
+        assert_eq!(session.resolver, MECHANICAL_RESOLVER_ID);
+        assert_eq!(session.files.len(), 1);
+        assert!(session.files[0].proposed_marker_free);
+
+        let tree = build_resolved_proposal_tree(
+            repo_str,
+            &BuildProposalTreeRequest {
+                proposal_ref: summary.ref_name.clone(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                target_tip_oid: None,
+                resolutions: vec![ProposalFileResolution {
+                    file_path: "src/index.ts".to_string(),
+                    revision: Some(session.files[0].snapshot.revision.clone()),
+                    choice: ProposalResolutionChoice::AcceptProposal,
+                }],
+            },
+        )
+        .unwrap();
+
+        let blob = git_text(
+            &repo,
+            &[
+                "cat-file",
+                "blob",
+                &format!("{}:src/index.ts", tree.tree_oid),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            blob,
+            "import { base } from './base';\nimport { feat } from './feat';\nimport { mainFn } from './main';\n\nexport const ready = true;\n"
+        );
+        assert_eq!(
+            fs::read(repo.join(".git/index")).unwrap(),
+            index_before,
+            "proposal loading and tree building must not mutate .git/index"
+        );
     }
 }
 

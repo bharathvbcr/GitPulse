@@ -41,6 +41,15 @@ export const SPEC_CONTRACT_REL = path.join(
 export const CHECKSUMS_REL = path.join("contracts", "CHECKSUMS");
 export const ALLOWLIST_REL = path.join("contracts", "svelte-parity-allowlist.json");
 export const DENYLIST_REL = path.join("contracts", "public-boundary-denylist.json");
+export const DC_STORE_CARGO_REL = path.join("src-tauri", "vendored", "dc-store", "Cargo.toml");
+export const DC_STORE_WORKBENCH_REL = path.join(
+  "src-tauri",
+  "vendored",
+  "dc-store",
+  "src",
+  "workbench",
+  "mod.rs",
+);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -392,7 +401,9 @@ export function checkRelayCapabilityParity(repoRoot) {
     return { reader, verdict: "unverifiable", detail: err instanceof Error ? err.message : String(err) };
   }
   const rustConfigSource = readFileSync(configPath, "utf8");
-  const capabilitiesGenPath = path.join(repoRoot, "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const labsCapabilitiesGenPath = path.join(repoRoot, "labs", "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const legacyCapabilitiesGenPath = path.join(repoRoot, "src-tauri", "src", "remote", "capabilities_gen.rs");
+  const capabilitiesGenPath = existsSync(labsCapabilitiesGenPath) ? labsCapabilitiesGenPath : legacyCapabilitiesGenPath;
   const rustSource = existsSync(capabilitiesGenPath)
     ? `${readFileSync(capabilitiesGenPath, "utf8")}\n${rustConfigSource}`
     : rustConfigSource;
@@ -450,8 +461,12 @@ export function checkRelayCapabilityParity(repoRoot) {
  */
 export function checkFeatureSurfaceParity(repoRoot) {
   const reader = "Rust features/registry.rs vs TS features/client.ts";
-  const rustPath = path.join(repoRoot, "src-tauri", "src", "features", "registry.rs");
-  const tsPath = path.join(repoRoot, "src", "lib", "features", "client.ts");
+  const labsRustPath = path.join(repoRoot, "labs", "src-tauri", "src", "features", "registry.rs");
+  const legacyRustPath = path.join(repoRoot, "src-tauri", "src", "features", "registry.rs");
+  const rustPath = existsSync(labsRustPath) ? labsRustPath : legacyRustPath;
+  const labsTsPath = path.join(repoRoot, "labs", "src", "lib", "features", "client.ts");
+  const legacyTsPath = path.join(repoRoot, "src", "lib", "features", "client.ts");
+  const tsPath = existsSync(labsTsPath) ? labsTsPath : legacyTsPath;
   if (!existsSync(rustPath) || !existsSync(tsPath)) {
     return { reader, verdict: "absent", detail: "features registry or client not present" };
   }
@@ -548,9 +563,13 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
     return { reader, verdict: "unverifiable", detail: "allowlist manifest missing 'allowlist' object" };
   }
   const allowed = new Set(Object.keys(allowlistObj));
-  const ourFiles = new Set(listSvelteFiles(repoRoot));
-  const theirFiles = new Set(listSvelteFiles(siblingRoot));
+  // Shared Svelte parity inspects only non-labs/ components under src/.
+  // Labs-only Svelte components live under the top-level labs/ namespace and
+  // are excluded here; any Labs-only .svelte file left under src/ fails.
+  const ourFiles = new Set(listSvelteFiles(repoRoot).filter((f) => !f.startsWith("labs/")));
+  const theirFiles = new Set(listSvelteFiles(siblingRoot).filter((f) => !f.startsWith("labs/")));
   const shared = [...ourFiles].filter((f) => theirFiles.has(f)).sort();
+  const labsOnlyOutside = [...ourFiles].filter((f) => !theirFiles.has(f)).sort();
 
   /** @type {string[]} */
   const differing = [];
@@ -561,9 +580,12 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
   }
   const unallowlisted = differing.filter((f) => !allowed.has(f));
   const staleAllowlist = [...allowed].filter((f) => !differing.includes(f));
-  if (unallowlisted.length > 0 || staleAllowlist.length > 0) {
+  if (labsOnlyOutside.length > 0 || unallowlisted.length > 0 || staleAllowlist.length > 0) {
     /** @type {string[]} */
     const parts = [];
+    if (labsOnlyOutside.length > 0) {
+      parts.push(`Labs-only Svelte files outside labs/ (${labsOnlyOutside.length}): ${labsOnlyOutside.slice(0, 5).join(", ")}`);
+    }
     if (unallowlisted.length > 0) {
       parts.push(`unallowlisted diffs (${unallowlisted.length}): ${unallowlisted.slice(0, 5).join(", ")}`);
     }
@@ -576,6 +598,146 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
     reader,
     verdict: "match",
     detail: `${shared.length} shared Svelte components (${differing.length} approved divergences, 0 unallowlisted)`,
+  };
+}
+
+/**
+ * Compares two `major.minor.patch` semver strings.
+ * @param {string} a
+ * @param {string} b
+ * @returns {number}
+ */
+function compareSemver(a, b) {
+  const pa = a.split(".").map((n) => Number.parseInt(n, 10));
+  const pb = b.split(".").map((n) => Number.parseInt(n, 10));
+  for (let i = 0; i < 3; i++) {
+    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return 0;
+}
+
+/**
+ * Reads vendored `dc-store` Cargo.toml `version` and `WORKBENCH_SCHEMA`.
+ * @param {string} repoRoot
+ * @returns {{ present: false } | { present: true, version: string | null, workbenchSchema: number | null }}
+ */
+export function readDcStoreInfo(repoRoot) {
+  const cargoPath = path.join(repoRoot, DC_STORE_CARGO_REL);
+  const workbenchPath = path.join(repoRoot, DC_STORE_WORKBENCH_REL);
+  if (!existsSync(cargoPath) && !existsSync(workbenchPath)) {
+    return { present: false };
+  }
+  let version = null;
+  if (existsSync(cargoPath)) {
+    const cargoText = readFileSync(cargoPath, "utf8");
+    const pkgSection = cargoText.match(/\[package\][\s\S]*?(?=\n\[|$)/)?.[0] ?? cargoText;
+    const versionMatch = pkgSection.match(/^\s*version\s*=\s*"(\d+\.\d+\.\d+)"/m);
+    if (versionMatch) version = versionMatch[1];
+  }
+  let workbenchSchema = null;
+  if (existsSync(workbenchPath)) {
+    const wbText = withoutComments(readFileSync(workbenchPath, "utf8"));
+    const schemaMatch = wbText.match(/\bpub\s+const\s+WORKBENCH_SCHEMA\s*:\s*i64\s*=\s*(\d+)\s*;/);
+    if (schemaMatch) workbenchSchema = Number.parseInt(schemaMatch[1], 10);
+  }
+  return { present: true, version, workbenchSchema };
+}
+
+/**
+ * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances.
+ * Schema 17 shipped as `0.2.5`; schema 19+ must be at least `0.2.6`.
+ * @param {string} repoRoot
+ * @returns {Row}
+ */
+export function checkLocalDcStoreSchemaVersion(repoRoot) {
+  const reader = "Vendored dc-store schema vs Cargo.toml version";
+  const info = readDcStoreInfo(repoRoot);
+  if (!info.present) {
+    return { reader, verdict: "absent", detail: "vendored dc-store not present" };
+  }
+  if (!info.version || info.workbenchSchema === null) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `could not read dc-store version (${info.version ?? "missing"}) or WORKBENCH_SCHEMA (${info.workbenchSchema ?? "missing"})`,
+    };
+  }
+  if (info.workbenchSchema >= 19 && compareSemver(info.version, "0.2.6") < 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.6 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}`,
+  };
+}
+
+/**
+ * Verifies OSS and Labs agree on vendored `dc-store` `WORKBENCH_SCHEMA` and crate version,
+ * preventing unversioned schema drift across editions.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling dc-store WORKBENCH_SCHEMA & version";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  const ours = readDcStoreInfo(repoRoot);
+  const theirs = readDcStoreInfo(siblingRoot);
+  if (!ours.present || !theirs.present) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "vendored dc-store missing in one checkout",
+    };
+  }
+  if (!ours.version || ours.workbenchSchema === null || !theirs.version || theirs.workbenchSchema === null) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "could not parse dc-store version or WORKBENCH_SCHEMA in one checkout",
+    };
+  }
+  if (ours.workbenchSchema !== theirs.workbenchSchema) {
+    if (ours.version === theirs.version) {
+      return {
+        reader,
+        verdict: "stale",
+        detail: `unversioned dc-store schema drift: WORKBENCH_SCHEMA ${ours.workbenchSchema} vs ${theirs.workbenchSchema} while both declare version ${ours.version}`,
+      };
+    }
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA mismatch: ${ours.workbenchSchema} (v${ours.version}) vs ${theirs.workbenchSchema} (v${theirs.version})`,
+    };
+  }
+  if (ours.version !== theirs.version) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `dc-store Cargo.toml version mismatch for WORKBENCH_SCHEMA=${ours.workbenchSchema}: ${ours.version} vs ${theirs.version}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `WORKBENCH_SCHEMA=${ours.workbenchSchema}, dc-store v${ours.version} matches sibling`,
   };
 }
 
@@ -644,9 +806,11 @@ export function collect(opts = {}) {
       checkLocalContractChecksum(repoRoot),
       checkPublicBoundaryDenylist(repoRoot),
       checkRelayCapabilityParity(repoRoot),
+      checkLocalDcStoreSchemaVersion(repoRoot),
     ];
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -655,7 +819,9 @@ export function collect(opts = {}) {
     checkLocalContractChecksum(repoRoot),
     checkRelayCapabilityParity(repoRoot),
     checkFeatureSurfaceParity(repoRoot),
+    checkLocalDcStoreSchemaVersion(repoRoot),
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };

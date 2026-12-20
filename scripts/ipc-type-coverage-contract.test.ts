@@ -110,6 +110,13 @@ const UNCHECKED = new Map<string, { reason: string; orphanCommand?: string }>([
   ["RepoMapLoad", { reason: "repo map panel load; pending CONTRACTS row" }],
   ["SearchHit", { reason: "MarkDev / vault search hit; pending CONTRACTS row" }],
   ["ReflinkResult", { reason: "worktree CoW clone result; mirrored in src/lib/branches/types.ts" }],
+  [
+    "Response",
+    {
+      reason:
+        "tauri::ipc::Response raw binary frame (`GPBG` v1) returned by cmd_get_commit_graph; encoded by src-tauri/src/graph/binary.rs and decoded by decodeCommitGraphBinary in src/lib/graph/binaryGraph.ts, pinned field-for-field by src/lib/graph/__tests__/binaryGraph.parity.test.ts and CommitGraphPayload CONTRACTS",
+    },
+  ],
   ["SyntaxHighlightSpan", { reason: "syntax highlight IPC; pending CONTRACTS row" }],
   ["ToolConfigView", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],
   ["ToolsStatus", { reason: "mirrored in src/lib/tools/externalTools.ts — pending CONTRACTS row" }],

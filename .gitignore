@@ -420,6 +420,7 @@ blob-report/
 *.pid.lock
 *.sock
 *.tgz
+!contracts/packages/*.tgz
 *.stackdump
 *.pdb
 
@@ -442,3 +443,5 @@ blob-report/
 /docs/assets/waylode-social-banner.png
 # Exported agent session transcripts
 /transcript-*.txt
+
+src-tauri/crates/target/

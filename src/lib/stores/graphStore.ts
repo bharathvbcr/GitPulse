@@ -9,7 +9,21 @@ import {
   nextLoadLimit,
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
-import { isRefScope, type RefScope } from "../graph/refScope";
+import {
+  decodeCommitGraphBinary,
+  getBinaryRowsSignature,
+  isBinaryCommitGraph,
+} from "../graph/binaryGraph";
+import {
+  isGraphRefCap,
+  isLinearRunCollapseMode,
+  isRefScope,
+  linearRunCollapseToArg,
+  refCapToArg,
+  type GraphRefCap,
+  type LinearRunCollapseMode,
+  type RefScope,
+} from "../graph/refScope";
 import { interfaceStore } from "./interfaceStore";
 import type { CommitSignatureCheck } from "../pulse/types";
 import { COMPACT_BUDGETS } from "../resourceBudgets";
@@ -173,6 +187,31 @@ export interface RefDecoration {
   remote?: string;
 }
 
+/**
+ * An edge whose child sits above a viewport slice (`child_row < start_row`)
+ * and whose target lands inside or crosses past the slice (`target_row >= start_row`).
+ */
+export interface CrossingEdge {
+  child_row: number;
+  target_row: number;
+  from_lane: number;
+  to_lane: number;
+  color_index: number;
+  is_merge: boolean;
+}
+
+/** Wire payload returned by `cmd_get_commit_graph_slice`. */
+export interface CommitGraphSlice {
+  handle: string;
+  start_row: number;
+  total_rows: number;
+  max_lane: number;
+  rows: VisualCommitRow[];
+  boundary_active_lanes: number[];
+  boundary_active_lane_colors: number[];
+  crossing_edges: CrossingEdge[];
+}
+
 export interface CommitGraphPayload {
   rows: VisualCommitRow[];
   head_id: string | null;
@@ -231,6 +270,12 @@ export interface CommitGraphPayload {
    * `rows` is empty. The window is recognised as identical, never patched.
    */
   window_unchanged?: boolean;
+  /** Backend solved-graph session handle when viewport windowing is active. */
+  handle?: string;
+  /** Total solved rows in the cached backend session when viewport windowing is active. */
+  total_rows?: number;
+  /** Highest occupied lane across the full solved graph, for stable gutter sizing. */
+  max_lane?: number;
 }
 
 /**
@@ -249,6 +294,8 @@ export interface GraphErrorRequest {
   /** True when it was for a new query, branch or scope, not a reload of the shown view. */
   refining: boolean;
 }
+
+export type CoarsenMode = "auto" | "on" | "off";
 
 export interface GraphState {
   rows: VisualCommitRow[];
@@ -282,6 +329,70 @@ export interface GraphState {
   mainlineId: string | null;
   /** Ref the mainline is anchored on, for labelling; null when unnamed. */
   mainlineName: string | null;
+  /** Backend session handle when server-side viewport windowing is active. */
+  graphHandle: string | null;
+  /** Total solved rows in the backend window (equals `rows.length` when not windowed). */
+  totalRows: number;
+  /** Highest occupied lane across the full solved graph. */
+  maxLane: number;
+  /** Start index of the active contiguous slice in `rows` (0 for full payloads). */
+  sliceStart: number;
+  /** Crossing edges entering the active slice from rows above `sliceStart`. */
+  crossingEdges: CrossingEdge[];
+  /** Bounded sparse client-side row cache indexed by absolute row index. */
+  rowWindow: ReadonlyMap<number, VisualCommitRow>;
+  /** Active coarsening mode for this repository (`auto` | `on` | `off`). */
+  coarsenMode: CoarsenMode;
+  /** Span IDs explicitly expanded by the user in this repository view. */
+  expandedSpanIds: string[];
+}
+
+/** Initial viewport slice rows requested from `cmd_get_commit_graph`. */
+export const INITIAL_VIEWPORT_ROWS = 250;
+/** Rows prefetched above and below the visible viewport on scroll. */
+const SLICE_OVERSCAN_ROWS = 64;
+/** Maximum rows retained in the client-side sparse window per repository. */
+const SPARSE_WINDOW_MAX_ROWS = 1_200;
+
+function isSessionEvictedError(err: unknown): boolean {
+  const msg = formatErrorRaw(err).toLowerCase();
+  return (
+    msg.includes("evicted") ||
+    msg.includes("handle") && msg.includes("not found") ||
+    msg.includes("expired")
+  );
+}
+
+function maxLaneOfRows(rows: readonly VisualCommitRow[]): number {
+  let max = 0;
+  for (const row of rows) {
+    if (Number.isFinite(row.lane) && row.lane > max) max = row.lane;
+    if (Array.isArray(row.active_lanes)) {
+      for (const l of row.active_lanes) {
+        if (Number.isFinite(l) && l > max) max = l;
+      }
+    }
+  }
+  return max;
+}
+
+function buildRowWindow(startRow: number, rows: readonly VisualCommitRow[]): Map<number, VisualCommitRow> {
+  const map = new Map<number, VisualCommitRow>();
+  for (let i = 0; i < rows.length; i++) {
+    map.set(startRow + i, rows[i]);
+  }
+  return map;
+}
+
+function pruneRowWindow(window: Map<number, VisualCommitRow>, anchorRow: number): void {
+  if (window.size <= SPARSE_WINDOW_MAX_ROWS) return;
+  const excess = window.size - SPARSE_WINDOW_MAX_ROWS;
+  const ranked = Array.from(window.keys()).sort(
+    (a, b) => Math.abs(b - anchorRow) - Math.abs(a - anchorRow),
+  );
+  for (let i = 0; i < excess; i++) {
+    window.delete(ranked[i]);
+  }
 }
 
 /**
@@ -305,6 +416,7 @@ interface CachedGraph {
   refs: RefDecoration[];
   headId: string | null;
   selectedCommit: VisualCommitRow | null;
+  selectedCommitParentIndex: number | null;
   selectedCommitDetails: SelectedCommitDetails | null;
   selectedCommitDetailsStatus: CommitDetailsStatus;
   selectedCommitDetailsError: string | null;
@@ -316,7 +428,13 @@ interface CachedGraph {
    * under `all`, so a scope change must invalidate rather than reuse.
    */
   refScope: RefScope;
+  refCap: GraphRefCap;
+  collapseLinearRuns: LinearRunCollapseMode;
+  expandedRunsKey: string;
+  pinnedRefsKey: string;
   maxCommits: number;
+  coarsenMode: CoarsenMode;
+  expandedSpanIds: string[];
   hasMore: boolean;
   warnings: string[];
   notices: string[];
@@ -337,6 +455,12 @@ interface CachedGraph {
    * reload of the exact same view (query, scope, window) may send it.
    */
   graphToken: string | null;
+  graphHandle: string | null;
+  totalRows: number;
+  maxLane: number;
+  sliceStart: number;
+  crossingEdges: CrossingEdge[];
+  rowWindow: Map<number, VisualCommitRow>;
 }
 /**
  * Stand-in row for a selected commit the graph walk does not draw. It has no
@@ -386,6 +510,14 @@ function emptyVisible(
     notices: [],
     mainlineId: null,
     mainlineName: null,
+    graphHandle: null,
+    totalRows: 0,
+    maxLane: 0,
+    sliceStart: 0,
+    crossingEdges: [],
+    rowWindow: new Map<number, VisualCommitRow>(),
+    coarsenMode: "auto",
+    expandedSpanIds: [],
   };
 }
 
@@ -415,6 +547,10 @@ function rowSignature(row: SignatureRow): string {
     row.is_merge ? "1" : "0",
     row.is_root ? "1" : "0",
     row.is_mainline ? "1" : "0",
+    row.collapsed_run ? `${row.collapsed_run.start_id}:${row.collapsed_run.count}` : "",
+    row.supernode
+      ? `${row.supernode.span_id}#${row.supernode.commit_count}#${row.supernode.kind}`
+      : "",
   ].join("|");
 }
 
@@ -451,6 +587,8 @@ export function graphPayloadSignature(payload: {
 
 /** The part of {@link graphPayloadSignature} that walks the rows. */
 function graphRowsSignature(rows: readonly SignatureRow[]): string {
+  const precomputed = getBinaryRowsSignature(rows);
+  if (precomputed !== null) return precomputed;
   return rows.map(rowSignature).join(";");
 }
 
@@ -504,10 +642,19 @@ export function createGraphStore(
      * to reset query and branch.
      */
     refScope?: () => RefScope;
+    refCap?: () => GraphRefCap;
+    collapseLinearRuns?: () => LinearRunCollapseMode;
     /** How many repositories keep their rows; see {@link GRAPH_CACHE_LIMIT}. */
     cacheLimit?: number;
   } = {}
 ) {
+  const coarsenModes = new Map<string, CoarsenMode>();
+  const expandedSpansByRepo = new Map<string, string[]>();
+  const coarsenModeFor = (path: string): CoarsenMode => coarsenModes.get(path) ?? "auto";
+  const expandedSpansFor = (path: string): string[] => expandedSpansByRepo.get(path) ?? [];
+  const sameSpanList = (a: readonly string[], b: readonly string[]): boolean =>
+    a.length === b.length && a.every((v, i) => v === b[i]);
+
   let cacheLimit = Math.max(1, Math.floor(deps.cacheLimit ?? GRAPH_CACHE_LIMIT));
   const invokeFn = deps.invoke ?? (invoke as InvokeFn);
   // Normalized at the seam: a persisted preference is user data, and the IPC
@@ -515,11 +662,26 @@ export function createGraphStore(
   // deserialize. An unrecognized scope degrades to the named set rather than
   // failing the whole graph load.
   const readRefScope = deps.refScope ?? (() => get(interfaceStore).graphRefScope);
+  const readRefCap = deps.refCap ?? (() => get(interfaceStore).graphRefCap);
+  const readCollapseLinearRuns =
+    deps.collapseLinearRuns ?? (() => get(interfaceStore).graphCollapseLinearRuns);
   const refScopeOf = (override?: RefScope): RefScope => {
     if (isRefScope(override)) return override;
     const stored = readRefScope();
     return isRefScope(stored) ? stored : "named";
   };
+  const refCapOf = (override?: GraphRefCap): GraphRefCap => {
+    if (isGraphRefCap(override)) return override;
+    const stored = readRefCap();
+    return isGraphRefCap(stored) ? stored : "auto";
+  };
+  const collapseModeOf = (override?: LinearRunCollapseMode): LinearRunCollapseMode => {
+    if (isLinearRunCollapseMode(override)) return override;
+    const stored = readCollapseLinearRuns();
+    return isLinearRunCollapseMode(stored) ? stored : "auto";
+  };
+  const expandedRunsByRepo = new Map<string, Set<string>>();
+  const pinnedRefsByRepo = new Map<string, Set<string>>();
   // Injectable so tests can observe breadcrumbs; the app-wide ring is the
   // default sink, same pattern as the invoke seam above.
   const reportFailure =
@@ -556,6 +718,11 @@ export function createGraphStore(
    * caller left (unless the newer load joined it).
    */
   const loads = new Map<string, AbortController>();
+  /** In-flight viewport slice request per repository, aborted when a newer scroll lands. */
+  const sliceLoads = new Map<string, AbortController>();
+  /** Monotonic per-repo sequence for viewport slice requests. */
+  const sliceSeqs = new Map<string, number>();
+  let sliceSeqSource = 0;
   /**
    * The warning set last written to diagnostics, per repository.
    *
@@ -681,7 +848,8 @@ export function createGraphStore(
     repoPath: string,
     token: number,
     commitId: string,
-    seq?: number
+    seq?: number,
+    parentIndex: number | null = null
   ) {
     const stillWanted = () =>
       isCurrent(repoPath, token) && (seq === undefined || selectionCurrent(repoPath, seq));
@@ -708,6 +876,7 @@ export function createGraphStore(
       const details = await invokeFn<CommitDetails>("cmd_get_commit_details", {
         repoPath,
         commitId,
+        ...(parentIndex != null && parentIndex > 1 ? { parentIndex } : {}),
       });
       if (!stillWanted()) return;
       record({
@@ -802,6 +971,12 @@ export function createGraphStore(
           notices: cached.notices,
           mainlineId: cached.mainlineId,
           mainlineName: cached.mainlineName,
+          graphHandle: cached.graphHandle,
+          totalRows: cached.totalRows,
+          maxLane: cached.maxLane,
+          sliceStart: cached.sliceStart,
+          crossingEdges: cached.crossingEdges,
+          rowWindow: cached.rowWindow,
           error: null,
           errorRequest: null,
           isLoading: false,
@@ -846,11 +1021,19 @@ export function createGraphStore(
         });
       }
       cache.clear();
+      for (const ctrl of sliceLoads.values()) ctrl.abort();
+      sliceLoads.clear();
+      sliceSeqs.clear();
       if (visiblePath !== null) {
         const path = visiblePath;
         update((s) => ({
           ...s,
           rows: [],
+          graphHandle: null,
+          totalRows: 0,
+          sliceStart: 0,
+          crossingEdges: [],
+          rowWindow: new Map<number, VisualCommitRow>(),
           isLoading: false,
           visiblePath: path,
         }));
@@ -862,6 +1045,10 @@ export function createGraphStore(
       cache.delete(path);
       shed.delete(path);
       pinned.delete(path);
+      expandedRunsByRepo.delete(path);
+      pinnedRefsByRepo.delete(path);
+      coarsenModes.delete(path);
+      expandedSpansByRepo.delete(path);
       // Prune the ordering maps too: entries for closed repos would otherwise
       // grow without bound. A missing entry orphans every outstanding token
       // for this path (undefined === token is false), which is exactly what
@@ -871,6 +1058,9 @@ export function createGraphStore(
       selections.delete(path);
       loads.get(path)?.abort();
       loads.delete(path);
+      sliceLoads.get(path)?.abort();
+      sliceLoads.delete(path);
+      sliceSeqs.delete(path);
       warnedSignatures.delete(path);
       if (visiblePath === path) {
         visiblePath = null;
@@ -886,24 +1076,50 @@ export function createGraphStore(
       repoPath: string,
       query = "",
       revision: string | null = null,
-      opts: { forceLimit?: number; refScope?: RefScope; withoutToken?: boolean } = {}
+      opts: {
+        forceLimit?: number;
+        refScope?: RefScope;
+        refCap?: GraphRefCap;
+        collapseLinearRuns?: LinearRunCollapseMode;
+        withoutToken?: boolean;
+        coarsenMode?: CoarsenMode;
+        expandedSpanIds?: string[];
+      } = {}
     ): Promise<void> => {
       if (!repoPath) return;
       query = normalizeGraphQuery(query);
       const token = bump(repoPath);
       const max = opts.forceLimit ?? limitFor(repoPath);
+      const coarsenMode = opts.coarsenMode ?? coarsenModeFor(repoPath);
+      const expandedSpanIds = opts.expandedSpanIds
+        ? [...new Set(opts.expandedSpanIds)].sort()
+        : expandedSpansFor(repoPath);
+      coarsenModes.set(repoPath, coarsenMode);
+      expandedSpansByRepo.set(repoPath, expandedSpanIds);
       // Stale-while-revalidate: a background reload of the SAME view must
       // not flash the progress bar over the cached rows. A blank slate, or
       // rows that answer a different query or branch than the one asked
       // for, shows the loading state: the user just typed a filter and
       // must see it working, not a silent row swap half a second later.
       const refScope = refScopeOf(opts.refScope);
+      const refCap = refCapOf(opts.refCap);
+      const collapseLinearRuns = collapseModeOf(opts.collapseLinearRuns);
+      const expandedRunsList = Array.from(expandedRunsByRepo.get(repoPath) ?? []).sort();
+      const pinnedRefsList = Array.from(pinnedRefsByRepo.get(repoPath) ?? []).sort();
+      const expandedRunsKey = expandedRunsList.join(",");
+      const pinnedRefsKey = pinnedRefsList.join(",");
       const cached = cache.get(repoPath);
       const refining =
         cached !== undefined &&
         (cached.query !== query ||
           cached.revision !== revision ||
-          cached.refScope !== refScope);
+          cached.refScope !== refScope ||
+          cached.refCap !== refCap ||
+          cached.collapseLinearRuns !== collapseLinearRuns ||
+          cached.expandedRunsKey !== expandedRunsKey ||
+          cached.pinnedRefsKey !== pinnedRefsKey ||
+          cached.coarsenMode !== coarsenMode ||
+          !sameSpanList(cached.expandedSpanIds, expandedSpanIds));
       if ((!cached || refining) && visiblePath === repoPath) {
         update((s) => ({
           ...s,
@@ -911,11 +1127,15 @@ export function createGraphStore(
           error: null,
           errorRequest: null,
           visiblePath: repoPath,
+          coarsenMode,
+          expandedSpanIds,
         }));
       }
       const controller = new AbortController();
       const olderLoad = loads.get(repoPath);
       loads.set(repoPath, controller);
+      sliceLoads.get(repoPath)?.abort();
+      sliceLoads.delete(repoPath);
       // The token vouches for the page held, so it is offered only for a
       // reload of that very page: same query, branch, scope and window. A
       // "load more" raises the window and so never sends one.
@@ -927,19 +1147,33 @@ export function createGraphStore(
         !revision
           ? cached.graphToken
           : null;
+      const invokeArgs: Record<string, unknown> = {
+        repoPath,
+        maxCommits: max,
+        query: query || null,
+        revision: revision || null,
+        refScope,
+        knownToken,
+        viewportRows: INITIAL_VIEWPORT_ROWS,
+      };
+      if (coarsenMode !== "auto") {
+        invokeArgs.coarsenMode = coarsenMode;
+      }
+      if (expandedSpanIds.length > 0) {
+        invokeArgs.expandedSpanIds = expandedSpanIds;
+      }
+      const maxRefsArg = refCapToArg(refCap);
+      if (maxRefsArg !== null) invokeArgs.maxRefs = maxRefsArg;
+      if (pinnedRefsList.length > 0) invokeArgs.pinnedRefs = pinnedRefsList;
+      const collapseArg = linearRunCollapseToArg(collapseLinearRuns);
+      if (collapseArg !== null) invokeArgs.collapseLinearRuns = collapseArg;
+      if (expandedRunsList.length > 0) invokeArgs.expandedRuns = expandedRunsList;
       try {
-        let pending: Promise<CommitGraphPayload>;
+        let pending: Promise<CommitGraphPayload | ArrayBuffer | Uint8Array>;
         try {
-          pending = invokeFn<CommitGraphPayload>(
+          pending = invokeFn<CommitGraphPayload | ArrayBuffer | Uint8Array>(
             "cmd_get_commit_graph",
-            {
-              repoPath,
-              maxCommits: max,
-              query: query || null,
-              revision: revision || null,
-              refScope,
-              knownToken,
-            },
+            invokeArgs,
             { signal: controller.signal },
           );
         } finally {
@@ -948,8 +1182,11 @@ export function createGraphStore(
           // only when nobody else waits for it.
           olderLoad?.abort();
         }
-        const payload = await pending;
+        const rawPayload = await pending;
         if (!isCurrent(repoPath, token)) return;
+        const payload = isBinaryCommitGraph(rawPayload)
+          ? decodeCommitGraphBinary(rawPayload)
+          : rawPayload;
         decodeCounters.answers += 1;
         decodeCounters.rowsDecoded += payload.rows?.length ?? 0;
         decodeCounters.refsDecoded += payload.refs?.length ?? 0;
@@ -1010,7 +1247,13 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
-            previous.maxCommits === max
+            previous.refCap === refCap &&
+            previous.collapseLinearRuns === collapseLinearRuns &&
+            previous.expandedRunsKey === expandedRunsKey &&
+            previous.pinnedRefsKey === pinnedRefsKey &&
+            previous.maxCommits === max &&
+            previous.coarsenMode === coarsenMode &&
+            sameSpanList(previous.expandedSpanIds, expandedSpanIds)
           ) {
             const refs = payload.refs ?? [];
             const notices = payload.notices ?? [];
@@ -1024,6 +1267,7 @@ export function createGraphStore(
             // later reload whose fingerprint returned to the old one be
             // answered unchanged while these refs stayed on screen.
             previous.graphToken = payload.graph_token ?? null;
+            if (payload.handle) previous.graphHandle = payload.handle;
             touch(repoPath, previous);
             previous.signature = graphSignatureFrom(
               {
@@ -1065,8 +1309,15 @@ export function createGraphStore(
             previous.query === query &&
             previous.revision === revision &&
             previous.refScope === refScope &&
-            previous.maxCommits === max
+            previous.refCap === refCap &&
+            previous.collapseLinearRuns === collapseLinearRuns &&
+            previous.expandedRunsKey === expandedRunsKey &&
+            previous.pinnedRefsKey === pinnedRefsKey &&
+            previous.maxCommits === max &&
+            previous.coarsenMode === coarsenMode &&
+            sameSpanList(previous.expandedSpanIds, expandedSpanIds)
           ) {
+            if (payload.handle) previous.graphHandle = payload.handle;
             settleVisible(repoPath);
             return;
           }
@@ -1081,6 +1332,10 @@ export function createGraphStore(
           previous.query === query &&
           previous.revision === revision &&
           previous.refScope === refScope &&
+          previous.refCap === refCap &&
+          previous.collapseLinearRuns === collapseLinearRuns &&
+          previous.expandedRunsKey === expandedRunsKey &&
+          previous.pinnedRefsKey === pinnedRefsKey &&
           previous.maxCommits === max &&
           previous.signature === signature
         ) {
@@ -1088,6 +1343,23 @@ export function createGraphStore(
           // downstream caches (canvas strips) survive untouched. The state
           // moved without moving the page, so the token is the new one.
           previous.graphToken = payload.graph_token ?? null;
+          previous.coarsenMode = coarsenMode;
+          previous.expandedSpanIds = expandedSpanIds;
+          if (payload.handle && payload.handle !== previous.graphHandle) {
+            previous.graphHandle = payload.handle;
+            if (visiblePath === repoPath) {
+              update((s) => ({
+                ...s,
+                graphHandle: previous.graphHandle,
+                coarsenMode: previous.coarsenMode,
+                expandedSpanIds: previous.expandedSpanIds,
+                isLoading: false,
+                error: null,
+                errorRequest: null,
+              }));
+              return;
+            }
+          }
           settleVisible(repoPath);
           return;
         }
@@ -1115,19 +1387,33 @@ export function createGraphStore(
           previous.selectedCommitDetails?.id === selectedCommit.id
             ? previous.selectedCommitDetails
             : null;
+        const graphHandle = payload.handle ?? null;
+        const totalRows = payload.total_rows ?? payload.rows.length;
+        const maxLane = payload.max_lane ?? maxLaneOfRows(payload.rows);
+        const rowWindow = buildRowWindow(0, payload.rows);
         const next: CachedGraph = {
           rows: payload.rows,
           commits: payload.rows,
           refs: payload.refs ?? [],
           headId: payload.head_id,
           selectedCommit,
+          selectedCommitParentIndex:
+            previous && selectedCommit && previous.selectedCommit?.id === selectedCommit.id
+              ? previous.selectedCommitParentIndex
+              : null,
           selectedCommitDetails: keepDetails,
           selectedCommitDetailsStatus: keepDetails ? "ready" : "idle",
           selectedCommitDetailsError: null,
           query,
           revision,
           refScope,
+          refCap,
+          collapseLinearRuns,
+          expandedRunsKey,
+          pinnedRefsKey,
           maxCommits: max,
+          coarsenMode,
+          expandedSpanIds,
           hasMore: payload.has_more === true,
           warnings: payload.warnings ?? [],
           notices: payload.notices ?? [],
@@ -1136,6 +1422,12 @@ export function createGraphStore(
           signature,
           rowsSignature,
           graphToken: payload.graph_token ?? null,
+          graphHandle,
+          totalRows,
+          maxLane,
+          sliceStart: 0,
+          crossingEdges: [],
+          rowWindow,
         };
         shed.delete(repoPath);
         touch(repoPath, next);
@@ -1157,6 +1449,14 @@ export function createGraphStore(
             notices: next.notices,
             mainlineId: next.mainlineId,
             mainlineName: next.mainlineName,
+            graphHandle: next.graphHandle,
+            totalRows: next.totalRows,
+            maxLane: next.maxLane,
+            sliceStart: next.sliceStart,
+            crossingEdges: next.crossingEdges,
+            rowWindow: next.rowWindow,
+            coarsenMode: next.coarsenMode,
+            expandedSpanIds: next.expandedSpanIds,
             error: null,
             errorRequest: null,
             isLoading: false,
@@ -1176,7 +1476,7 @@ export function createGraphStore(
         // graph-load below.
 
         if (selectedCommit) {
-          await fetchDetails(repoPath, token, selectedCommit.id);
+          await fetchDetails(repoPath, token, selectedCommit.id, undefined, next.selectedCommitParentIndex);
         }
       } catch (err: unknown) {
         if (!isCurrent(repoPath, token)) return;
@@ -1206,6 +1506,119 @@ export function createGraphStore(
         }
       }
     },
+    /**
+     * Ensures the sparse client-side row window covers `[startRow, startRow + count)`
+     * plus adjacent overscan rows. Cancels stale slice requests via `AbortController`,
+     * prunes distant rows to stay O(viewport), and transparently re-opens the backend
+     * session if its cached handle was evicted.
+     */
+    requestViewportRange: async (
+      startRow: number,
+      count: number,
+      repoPath?: string,
+      _retried = false,
+    ): Promise<void> => {
+      const path = repoPath ?? visiblePath;
+      if (!path) return;
+      const cached = cache.get(path);
+      if (!cached || !cached.graphHandle || cached.totalRows === 0) return;
+
+      const safeStart = Math.max(0, Math.min(Math.floor(startRow), cached.totalRows - 1));
+      const safeCount = Math.max(1, Math.floor(count));
+      const desiredStart = Math.max(0, safeStart - SLICE_OVERSCAN_ROWS);
+      const desiredEnd = Math.min(
+        cached.totalRows,
+        Math.max(safeStart + safeCount + SLICE_OVERSCAN_ROWS, desiredStart + INITIAL_VIEWPORT_ROWS),
+      );
+      const desiredCount = Math.max(1, desiredEnd - desiredStart);
+
+      // Skip IPC if every row in the desired overscan band is already in the sparse window
+      // and the active slice covers the visible band.
+      let allPresent = true;
+      for (let i = desiredStart; i < desiredEnd; i++) {
+        if (!cached.rowWindow.has(i)) {
+          allPresent = false;
+          break;
+        }
+      }
+      if (
+        allPresent &&
+        safeStart >= cached.sliceStart &&
+        safeStart + safeCount <= cached.sliceStart + cached.rows.length
+      ) {
+        return;
+      }
+
+      const seq = ++sliceSeqSource;
+      sliceSeqs.set(path, seq);
+      const token = generations.get(path) ?? 0;
+      const controller = new AbortController();
+      const prevSlice = sliceLoads.get(path);
+      sliceLoads.set(path, controller);
+      prevSlice?.abort();
+
+      try {
+        const slice = await invokeFn<CommitGraphSlice>(
+          "cmd_get_commit_graph_slice",
+          {
+            handle: cached.graphHandle,
+            startRow: desiredStart,
+            count: desiredCount,
+          },
+          { signal: controller.signal },
+        );
+        if (controller.signal.aborted) return;
+        if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        const current = cache.get(path);
+        if (!current) return;
+
+        for (let i = 0; i < slice.rows.length; i++) {
+          current.rowWindow.set(slice.start_row + i, slice.rows[i]);
+        }
+        pruneRowWindow(current.rowWindow, safeStart + Math.floor(safeCount / 2));
+
+        current.rows = slice.rows;
+        current.commits = slice.rows;
+        current.sliceStart = slice.start_row;
+        current.totalRows = slice.total_rows;
+        current.maxLane = slice.max_lane;
+        current.crossingEdges = slice.crossing_edges ?? [];
+
+        if (visiblePath === path) {
+          update((s) => ({
+            ...s,
+            rows: current.rows,
+            commits: current.commits,
+            graphHandle: current.graphHandle,
+            totalRows: current.totalRows,
+            maxLane: current.maxLane,
+            sliceStart: current.sliceStart,
+            crossingEdges: current.crossingEdges,
+            rowWindow: new Map(current.rowWindow),
+          }));
+        }
+      } catch (err: unknown) {
+        if (controller.signal.aborted) return;
+        if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        if (!_retried && isSessionEvictedError(err)) {
+          // Backend evicted this handle: transparently re-open the session and retry the slice.
+          const current = cache.get(path);
+          if (!current) return;
+          await api.loadGraph(path, current.query, current.revision, {
+            forceLimit: current.maxCommits,
+            refScope: current.refScope,
+            withoutToken: true,
+          });
+          await api.requestViewportRange(safeStart, safeCount, path, true);
+          return;
+        }
+        reportFailure("graph-slice", `${path}: ${formatErrorRaw(err)}`);
+      } finally {
+        if (sliceLoads.get(path) === controller) {
+          sliceLoads.delete(path);
+        }
+      }
+    },
     /** Raises the page ceiling for a repository and reloads. */
     loadMore: async (repoPath: string, query = "", revision: string | null = null) => {
       const current = limitFor(repoPath);
@@ -1213,6 +1626,67 @@ export function createGraphStore(
       if (next === null || !repoPath) return false;
       await api.loadGraph(repoPath, query, revision, { forceLimit: next });
       return true;
+    },
+    /** Expands a collapsed linear run in-place and reloads the current graph view. */
+    expandLinearRun: async (repoPath: string, runId: string) => {
+      if (!repoPath || !runId) return;
+      let setForRepo = expandedRunsByRepo.get(repoPath);
+      if (!setForRepo) {
+        setForRepo = new Set<string>();
+        expandedRunsByRepo.set(repoPath, setForRepo);
+      }
+      if (setForRepo.has(runId)) return;
+      setForRepo.add(runId);
+      const cached = cache.get(repoPath);
+      await api.loadGraph(repoPath, cached?.query ?? "", cached?.revision ?? null, {
+        withoutToken: true,
+      });
+    },
+    /** Pins a ref name so bounded ref-scope always includes it, and reloads. */
+    pinRef: async (repoPath: string, refName: string) => {
+      if (!repoPath || !refName) return;
+      let setForRepo = pinnedRefsByRepo.get(repoPath);
+      if (!setForRepo) {
+        setForRepo = new Set<string>();
+        pinnedRefsByRepo.set(repoPath, setForRepo);
+      }
+      if (setForRepo.has(refName)) return;
+      setForRepo.add(refName);
+      const cached = cache.get(repoPath);
+      await api.loadGraph(repoPath, cached?.query ?? "", cached?.revision ?? null, {
+        withoutToken: true,
+      });
+    },
+    /** Expands a collapsed supernode span on demand by re-solving the window in Rust. */
+    expandSpan: async (
+      repoPath: string,
+      spanId: string,
+      query = "",
+      revision: string | null = null,
+    ) => {
+      if (!repoPath || !spanId) return;
+      const current = expandedSpansFor(repoPath);
+      if (current.includes(spanId)) return;
+      const nextSpans = [...current, spanId].sort();
+      await api.loadGraph(repoPath, query, revision, {
+        expandedSpanIds: nextSpans,
+        withoutToken: true,
+      });
+    },
+    /** Switches coarsening mode (`auto` | `on` | `off`) and reloads the window. */
+    setCoarsenMode: async (
+      repoPath: string,
+      mode: CoarsenMode,
+      query = "",
+      revision: string | null = null,
+    ) => {
+      if (!repoPath) return;
+      if (coarsenModeFor(repoPath) === mode) return;
+      await api.loadGraph(repoPath, query, revision, {
+        coarsenMode: mode,
+        expandedSpanIds: mode === "off" ? [] : expandedSpansFor(repoPath),
+        withoutToken: true,
+      });
     },
     /** Selects a drawn row, as a click on the graph does. Clears any pin. */
     selectCommit: (commit: VisualCommitRow, repoPath?: string) => select(commit, repoPath, false),
@@ -1222,9 +1696,31 @@ export function createGraphStore(
      */
     retryDetails: (repoPath?: string) => {
       const path = repoPath ?? visiblePath;
-      const commit = (path ? cache.get(path)?.selectedCommit : undefined) ?? latestState?.selectedCommit ?? null;
+      const cached = path ? cache.get(path) : undefined;
+      const commit = cached?.selectedCommit ?? latestState?.selectedCommit ?? null;
       if (!commit) return Promise.resolve();
-      return select(commit, repoPath, path !== null && pinned.get(path) === commit.id);
+      const parentIndex = cached?.selectedCommit?.id === commit.id ? cached.selectedCommitParentIndex : null;
+      return select(commit, repoPath, path !== null && pinned.get(path) === commit.id, parentIndex);
+    },
+    /**
+     * Reloads the selected commit's details (file list and churn totals)
+     * against the chosen 1-based merge parent index.
+     */
+    reloadDetailsForParent: async (
+      commitId: string,
+      parentIndex: number | null,
+      repoPath?: string
+    ) => {
+      const path = repoPath ?? visiblePath;
+      if (!path || !commitId) return;
+      const normalized = parentIndex != null && parentIndex > 1 ? parentIndex : null;
+      const cached = cache.get(path);
+      if (cached && cached.selectedCommit?.id === commitId) {
+        cached.selectedCommitParentIndex = normalized;
+      }
+      const token = generations.get(path) ?? 0;
+      const seq = selectionSeq(path);
+      await fetchDetails(path, token, commitId, seq, normalized);
     },
     /**
      * Selects a commit by id, whether or not the loaded rows draw it.
@@ -1249,30 +1745,39 @@ export function createGraphStore(
     },
   };
 
-  async function select(commit: VisualCommitRow, repoPath: string | undefined, pin: boolean) {
+  async function select(
+    commit: VisualCommitRow,
+    repoPath: string | undefined,
+    pin: boolean,
+    parentIndex: number | null = null
+  ) {
     const path = repoPath ?? visiblePath;
     if (path) {
       if (pin) pinned.set(path, commit.id);
       else pinned.delete(path);
     }
+    const normalizedParent = parentIndex != null && parentIndex > 1 ? parentIndex : null;
     // The status describes the selected commit, so it cannot outlive a
     // change of selection: only details already held for this commit keep
     // their verdict, anything else starts over (the fetch below says "loading").
     update((s) => ({
       ...s,
       selectedCommit: commit,
-      ...(commit && s.selectedCommitDetails?.id === commit.id
+      ...(commit && s.selectedCommitDetails?.id === commit.id && normalizedParent === null
         ? {}
         : { selectedCommitDetailsStatus: "idle" as const, selectedCommitDetailsError: null }),
     }));
     if (path && visiblePath === path) {
       const cached = cache.get(path);
-      if (cached) cached.selectedCommit = commit;
+      if (cached) {
+        cached.selectedCommit = commit;
+        cached.selectedCommitParentIndex = normalizedParent;
+      }
     }
     if (path && commit) {
       const token = generations.get(path) ?? 0;
       const seq = selectionSeq(path);
-      await fetchDetails(path, token, commit.id, seq);
+      await fetchDetails(path, token, commit.id, seq, normalizedParent);
     }
   }
 

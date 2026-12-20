@@ -20,7 +20,7 @@ use config::{
     acquire_relay_lock, discover_trusted_repositories, evaluate_relay_gate, EffectiveRelayConfig,
     KeychainStatus, RemoteControlConfig, EXIT_CODE_FREE_OR_DISABLED,
 };
-use revocations::{PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
+use revocations::{BrokerTrustAnchor, PlatformTrustAnchor, TrustAnchorError, TrustAnchorProvider};
 use serde::Serialize;
 use std::path::Path;
 use tunnel::{now_unix_ms, now_unix_secs, write_remote_approval_state, RemoteApprovalState};
@@ -75,6 +75,11 @@ pub fn run_relay_mode(
         };
 
     // Production trust anchor ONLY — never falls back to an in-memory anchor!
+    #[cfg(unix)]
+    if crate::cred_broker::is_configured() {
+        let broker_trust = BrokerTrustAnchor::new(&effective.keychain_access_group);
+        return run_relay_with_trust_anchor(config_dir, once, &effective, &broker_trust);
+    }
     let platform_trust = PlatformTrustAnchor::new(&effective.keychain_access_group);
     run_relay_with_trust_anchor(config_dir, once, &effective, &platform_trust)
 }

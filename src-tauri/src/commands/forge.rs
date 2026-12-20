@@ -198,6 +198,82 @@ pub async fn cmd_github_pr_diff(
     off_thread(move || crate::github::fetch_pull_request_diff(&repo_path, number)).await
 }
 
+/// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
+/// Read-only and ungated, with explicit `available: false` unavailable states.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_check_annotations(
+    repo_path: String,
+    check_run_id: u64,
+) -> crate::github::CheckRunAnnotationsReport {
+    off_thread(move || {
+        Ok::<_, String>(crate::github::fetch_check_run_annotations(
+            &repo_path,
+            check_run_id,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| crate::github::CheckRunAnnotationsReport {
+        available: false,
+        check_run_id,
+        annotations: Vec::new(),
+        truncated: false,
+        error: Some(e),
+    })
+}
+
+/// Local-first pull request preflight verification: checks working-tree
+/// cleanliness, `ci_local` git-native verification note, quarantined
+/// `git merge-tree` dry run against base, and failing GitHub checks.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_preflight(
+    repo_path: String,
+    number: Option<u64>,
+    base_ref: Option<String>,
+) -> Result<crate::github::pr_preflight::PrPreflightReport, IpcError> {
+    off_thread(move || {
+        crate::github::pr_preflight::preflight_pull_request(&repo_path, number, base_ref.as_deref())
+    })
+    .await
+}
+
+/// Cross-PR conflict detection and DevMap topological merge ordering across
+/// open pull requests. Uses per-call staging refs and quarantined `merge-tree`.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_order(
+    repo_path: String,
+    pr_numbers: Option<Vec<u64>>,
+) -> Result<crate::github::pr_order::PrOrderReport, IpcError> {
+    off_thread(move || {
+        crate::github::pr_order::order_pull_requests(&repo_path, pr_numbers.as_deref())
+    })
+    .await
+}
+
+/// Deterministic local-first PR and worktree triage (zero network calls).
+///
+/// Combines local Git diff scope, cross-worktree collision risk, and DevMap
+/// blast radius, optionally consulting the local `qd` Unix socket when the
+/// user enabled `ask_on_pr_triage` in Lappi settings.
+#[tauri::command(async)]
+pub async fn cmd_lappi_pr_triage(
+    repo_path: String,
+    base_ref: Option<String>,
+    head_ref: Option<String>,
+    paths: Option<Vec<String>>,
+) -> Result<crate::lappi::pr_triage::PrTriageReport, IpcError> {
+    off_thread(move || {
+        let req = crate::lappi::pr_triage::PrTriageRequest {
+            base_ref: base_ref.as_deref(),
+            head_ref: head_ref.as_deref(),
+            paths: paths.as_deref(),
+        };
+        crate::lappi::pr_triage::triage_pr(&repo_path, &req)
+    })
+    .await
+}
+
 /// Creates, reviews or merges a pull request through gh. Each is published
 /// on GitHub, so the frontend confirms first. The argv is built once, judged,
 /// and that same argv is what runs.
@@ -214,6 +290,17 @@ pub async fn cmd_github_pr_action(
             _ => None,
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
+        if let crate::github::PrAction::Merge {
+            number,
+            ref head_oid,
+            override_preflight,
+            ..
+        } = action
+        {
+            if !override_preflight {
+                crate::github::pr_preflight::verify_merge_preflight(&repo_path, number, head_oid)?;
+            }
+        }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;

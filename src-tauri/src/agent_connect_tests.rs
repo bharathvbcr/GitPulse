@@ -5,9 +5,11 @@ use super::*;
 use std::cell::RefCell;
 
 type Call = (String, Vec<String>);
+type EnvCall = (String, Vec<String>, Vec<(String, String)>);
 
 struct FakeRunner {
     calls: RefCell<Vec<Call>>,
+    env_calls: RefCell<Vec<EnvCall>>,
     /// Answers `get` calls: (agent program, server_name, success, output).
     get: RefCell<Vec<(String, String, bool, String)>>,
     /// Answers `<program> mcp list` calls: (agent program, success, output).
@@ -24,6 +26,7 @@ impl FakeRunner {
     fn new(get: Vec<(&str, bool, &str)>) -> Self {
         FakeRunner {
             calls: RefCell::new(Vec::new()),
+            env_calls: RefCell::new(Vec::new()),
             get: RefCell::new(
                 get.into_iter()
                     .map(|(p, s, o)| (p.to_string(), SERVER_NAME.to_string(), s, o.to_string()))
@@ -79,9 +82,26 @@ impl FakeRunner {
 
 impl CliRunner for FakeRunner {
     fn run(&self, program: &str, args: &[String]) -> Result<CliRun, String> {
+        self.run_with_env(program, args, &[])
+    }
+
+    fn run_with_env(
+        &self,
+        program: &str,
+        args: &[String],
+        env_overrides: &[(&str, &std::ffi::OsStr)],
+    ) -> Result<CliRun, String> {
         self.calls
             .borrow_mut()
             .push((program.to_string(), args.to_vec()));
+        self.env_calls.borrow_mut().push((
+            program.to_string(),
+            args.to_vec(),
+            env_overrides
+                .iter()
+                .map(|(k, v)| ((*k).to_string(), v.to_string_lossy().into_owned()))
+                .collect(),
+        ));
         if args.first().map(String::as_str) == Some("plugin") {
             if args.get(1).map(String::as_str) == Some("validate") {
                 let (success, output) = self.validate.borrow().clone();
@@ -188,7 +208,24 @@ fn env<'a>(
         hook: Ok(fx.bundle.join("waylode-hook")),
         find_tool: find,
         runner,
+        command_mode: CommandMode::Absolute,
+        path_env: Some(fx.home.join(".local/bin").into_os_string()),
+        allow_missing_path: false,
+        agents_filter: None,
+        claude_profiles: Vec::new(),
+        include_plugins: false,
+        plugin_operation: None,
     }
+}
+
+fn portable_env<'a>(
+    fx: &Fixture,
+    runner: &'a dyn CliRunner,
+    find: &'a dyn Fn(&str) -> Option<String>,
+) -> ConnectEnv<'a> {
+    let mut e = env(fx, runner, find);
+    e.command_mode = CommandMode::Portable;
+    e
 }
 
 fn both(name: &str) -> Option<String> {
@@ -1350,5 +1387,254 @@ fn foreign_dangling_symlink_is_blocked_and_apply_link_rechecks_target() {
     assert_eq!(
         std::fs::read_link(&stale_waylode).unwrap(),
         fx.bundle.join("waylode-hook")
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_mode_writes_bare_waylode_mcp_across_all_four_hosts() {
+    let fx = fixture();
+    std::fs::create_dir_all(fx.home.join(".cursor")).unwrap();
+    let agy_cfg = fx.home.join(".gemini/config");
+    std::fs::create_dir_all(&agy_cfg).unwrap();
+
+    let runner = FakeRunner::new(vec![
+        ("/fake/bin/claude", false, NOT_FOUND),
+        ("/fake/bin/codex", false, NOT_FOUND),
+    ]);
+    let e = portable_env(&fx, &runner, &both);
+    let outcome = apply(&e);
+    assert!(
+        outcome.results.iter().all(|r| r.ok),
+        "all actions should succeed: {:?}",
+        outcome.results
+    );
+
+    // Claude and Codex received bare `waylode-mcp` (zero host paths).
+    let adds = runner.adds();
+    assert_eq!(adds.len(), 2, "{adds:?}");
+    for (_, args) in &adds {
+        assert_eq!(
+            args.last().map(String::as_str),
+            Some(BARE_MCP_COMMAND),
+            "expected bare waylode-mcp in {args:?}"
+        );
+    }
+
+    // Cursor mcp.json has bare `waylode-mcp`.
+    let cursor_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert_eq!(
+        cursor_json["mcpServers"]["waylode"]["command"],
+        "waylode-mcp"
+    );
+
+    // Antigravity mcp_config.json has bare `waylode-mcp`.
+    let agy_json: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(agy_cfg.join("mcp_config.json")).unwrap())
+            .unwrap();
+    assert_eq!(agy_json["mcpServers"]["waylode"]["command"], "waylode-mcp");
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_mode_blocks_when_local_bin_missing_or_shadowed_and_allows_override() {
+    let fx = fixture();
+    let runner = FakeRunner::new(vec![
+        ("/fake/bin/claude", false, NOT_FOUND),
+        ("/fake/bin/codex", false, NOT_FOUND),
+    ]);
+
+    // Missing ~/.local/bin on PATH blocks portable registration with remediation hints.
+    let mut missing = portable_env(&fx, &runner, &both);
+    missing.path_env = Some(std::ffi::OsString::from("/usr/bin:/bin"));
+    let plan = build_plan(&missing);
+    let probe = plan.path_probe.as_ref().expect("path_probe");
+    assert_eq!(probe.status, PathProbeStatus::Missing);
+    assert!(!probe.remediation_commands.is_empty());
+    assert_eq!(
+        action(&plan, "register:claude").state,
+        ConnectActionState::Blocked
+    );
+    assert_eq!(
+        action(&plan, "register:codex").state,
+        ConnectActionState::Blocked
+    );
+
+    // Shadowed by an earlier directory on PATH containing a different waylode-mcp.
+    let shadow_dir = fx._dir.path().join("shadow-bin");
+    std::fs::create_dir_all(&shadow_dir).unwrap();
+    std::fs::write(shadow_dir.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+    let mut shadowed = portable_env(&fx, &runner, &both);
+    shadowed.path_env =
+        Some(std::env::join_paths([shadow_dir.as_path(), &fx.home.join(".local/bin")]).unwrap());
+    let plan_shadow = build_plan(&shadowed);
+    let probe_shadow = plan_shadow.path_probe.as_ref().expect("path_probe");
+    assert_eq!(probe_shadow.status, PathProbeStatus::Shadowed);
+    assert_eq!(
+        action(&plan_shadow, "register:claude").state,
+        ConnectActionState::Blocked
+    );
+
+    // --allow-missing-path unblocks registration.
+    missing.allow_missing_path = true;
+    let plan_override = build_plan(&missing);
+    assert_eq!(
+        action(&plan_override, "register:claude").state,
+        ConnectActionState::Todo
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn portable_mode_migrates_legacy_absolute_registration_to_bare_waylode_mcp() {
+    let fx = fixture();
+    let mcp = fx.bundle.join("waylode-mcp");
+    let claude_get = format!(
+        "waylode:\n  Scope: User config\n  Command: {}\n",
+        mcp.display()
+    );
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", true, &claude_get)]);
+    let only_claude = |name: &str| (name == "claude").then(|| "/fake/bin/claude".to_string());
+    let e = portable_env(&fx, &runner, &only_claude);
+
+    let plan = build_plan(&e);
+    let reg = action(&plan, "register:claude");
+    assert_eq!(reg.state, ConnectActionState::Todo);
+    assert!(reg.detail.contains("Migrates"), "{}", reg.detail);
+
+    let outcome = apply(&e);
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "register:claude")
+            .unwrap()
+            .ok
+    );
+    // Should have removed the legacy absolute entry and re-added bare `waylode-mcp`.
+    let removes = runner.removes();
+    assert_eq!(removes.len(), 1, "{removes:?}");
+    let adds = runner.adds();
+    assert_eq!(adds.len(), 1, "{adds:?}");
+    assert_eq!(adds[0].1.last().map(String::as_str), Some("waylode-mcp"));
+}
+
+#[cfg(unix)]
+#[test]
+fn claude_multi_profile_passes_explicit_claude_config_dir_per_profile() {
+    let fx = fixture();
+    let prof_a = fx.home.join(".claude-work");
+    let prof_b = fx.home.join(".claude-personal");
+    std::fs::create_dir_all(&prof_a).unwrap();
+    std::fs::create_dir_all(&prof_b).unwrap();
+
+    let runner = FakeRunner::new(vec![("/fake/bin/claude", false, NOT_FOUND)]);
+    let only_claude = |name: &str| (name == "claude").then(|| "/fake/bin/claude".to_string());
+    let mut e = portable_env(&fx, &runner, &only_claude);
+    e.claude_profiles = vec![Some(prof_a.clone()), Some(prof_b.clone())];
+
+    let plan = build_plan(&e);
+    let id_a = format!("register:claude:{}", prof_a.display());
+    let id_b = format!("register:claude:{}", prof_b.display());
+    assert_eq!(action(&plan, &id_a).state, ConnectActionState::Todo);
+    assert_eq!(action(&plan, &id_b).state, ConnectActionState::Todo);
+
+    let outcome = apply(&e);
+    assert!(
+        outcome.results.iter().all(|r| r.ok),
+        "{:?}",
+        outcome.results
+    );
+
+    let add_envs: Vec<String> = runner
+        .env_calls
+        .borrow()
+        .iter()
+        .filter(|(_, args, _)| args.get(1).map(String::as_str) == Some("add"))
+        .filter_map(|(_, _, envs)| {
+            envs.iter()
+                .find(|(k, _)| k == "CLAUDE_CONFIG_DIR")
+                .map(|(_, v)| v.clone())
+        })
+        .collect();
+    assert_eq!(
+        add_envs,
+        vec![
+            prof_a.to_string_lossy().into_owned(),
+            prof_b.to_string_lossy().into_owned()
+        ]
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn uninstall_removes_waylode_registrations_and_symlinks_but_preserves_foreign_entries() {
+    let fx = fixture();
+    std::fs::create_dir_all(fx.home.join(".cursor")).unwrap();
+    std::fs::write(
+        fx.home.join(".cursor/mcp.json"),
+        r#"{"mcpServers":{"waylode":{"command":"waylode-mcp"},"other":{"command":"/usr/local/bin/other"}}}"#,
+    )
+    .unwrap();
+    let bin_dir = fx.home.join(".local/bin");
+    std::fs::create_dir_all(&bin_dir).unwrap();
+    std::os::unix::fs::symlink(fx.bundle.join("waylode-mcp"), bin_dir.join("waylode-mcp")).unwrap();
+    // Foreign symlink must be preserved.
+    std::os::unix::fs::symlink("/usr/local/bin/custom-tool", bin_dir.join("waylode-hook")).unwrap();
+
+    let runner = FakeRunner::new(vec![(
+        "/fake/bin/claude",
+        true,
+        "waylode:\n  Scope: User config\n  Command: waylode-mcp\n",
+    )]);
+    let only_claude = |name: &str| (name == "claude").then(|| "/fake/bin/claude".to_string());
+    let e = portable_env(&fx, &runner, &only_claude);
+
+    let outcome = apply_uninstall(&e);
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "uninstall:cursor")
+            .unwrap()
+            .ok
+    );
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "uninstall:claude")
+            .unwrap()
+            .ok
+    );
+    assert!(
+        outcome
+            .results
+            .iter()
+            .find(|r| r.id == "unlink:waylode-mcp")
+            .unwrap()
+            .ok
+    );
+    // Foreign symlink was blocked (left untouched).
+    assert!(
+        !outcome
+            .results
+            .iter()
+            .find(|r| r.id == "unlink:waylode-hook")
+            .unwrap()
+            .ok
+    );
+    assert!(bin_dir.join("waylode-hook").symlink_metadata().is_ok());
+    assert!(bin_dir.join("waylode-mcp").symlink_metadata().is_err());
+
+    let cursor_after: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(fx.home.join(".cursor/mcp.json")).unwrap())
+            .unwrap();
+    assert!(cursor_after["mcpServers"].get("waylode").is_none());
+    assert_eq!(
+        cursor_after["mcpServers"]["other"]["command"],
+        "/usr/local/bin/other"
     );
 }

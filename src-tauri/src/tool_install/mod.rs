@@ -1,16 +1,20 @@
 //! In-app install / update of the `devmap` and `manvi` CLIs.
 //!
-//! Four-rung ladder (best available first):
-//! 1. Already on PATH / saved config
-//! 2. Prebuilt GitHub release (checksum-verified; mismatch refuses)
-//! 3. `cargo install --git` / `go install …@latest` (toolchain, no checkout)
-//! 4. Build from a local checkout (sibling or saved source root)
+//! Three-rung ladder (best available first):
+//! 1. Already on PATH / saved config / explicit env override
+//! 2. Prebuilt GitHub release pinned in `waylode-dist-manifest.json` (SHA-256 verified; mismatch refuses)
+//! 3. Build from a local checkout (sibling or saved source root)
 //!
 //! Precedence for resolution: env → saved config → sibling (source) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
+pub mod compat;
 pub mod components;
 pub mod release;
+
+#[cfg(test)]
+#[path = "../../build_support/sidecar_pins.rs"]
+mod build_sidecar_pins;
 
 use crate::engine::git_cli;
 use crate::engine::process::{self, BoundedRun};
@@ -30,14 +34,6 @@ pub const PUBLIC_DEVMAP_REPO: &str = "https://github.com/bharathvbcr/DevCouncil"
 pub const PUBLIC_MANVI_REPO: &str = "https://github.com/bharathvbcr/Manvi";
 pub const PUBLIC_DEVMAP_GIT: &str = "https://github.com/bharathvbcr/DevCouncil.git";
 pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
-/// Commits the remote installs build, as 40-hex SHAs rather than tags or
-/// `latest`: a tag can be moved and `@latest` follows whatever was pushed
-/// last, while a SHA names one tree. Bump them together with the version
-/// Waylode is qualified against, never to "whatever is newest".
-pub const PUBLIC_DEVMAP_REV: &str = "5266e2c5e76f68af2d48f415d596c378f3d62d9a";
-pub const MANVI_GO_REV: &str = "785d9883bc0ee594626dad3584ddd2127b7878ea";
-pub const MANVI_GO_INSTALL: &str =
-    "github.com/bharathvbcr/Manvi/manvi/cmd/manvi@785d9883bc0ee594626dad3584ddd2127b7878ea";
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -146,7 +142,6 @@ pub enum ToolLookup {
 pub enum InstallRung {
     AlreadyOnPath,
     PrebuiltRelease,
-    ToolchainRemote,
     LocalCheckout,
 }
 
@@ -163,38 +158,39 @@ struct AnalysisCrateSpec {
     id: &'static str,
     subdir: &'static str,
     alt_subdir: Option<&'static str>,
-    package: &'static str,
     bin: Option<&'static str>,
 }
 
-const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 4] = [
+const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 5] = [
     AnalysisCrateSpec {
         id: "devmap",
         subdir: "rust/devmap-cli",
         alt_subdir: Some("crates/devmap-cli"),
-        package: "devmap-cli",
         bin: None,
     },
     AnalysisCrateSpec {
         id: "dcstore",
         subdir: "rust/dc-store",
         alt_subdir: None,
-        package: "dc-store",
         bin: Some("dcstore"),
     },
     AnalysisCrateSpec {
         id: "dcverify",
         subdir: "rust/dc-verify",
         alt_subdir: None,
-        package: "dc-verify",
         bin: Some("dcverify"),
     },
     AnalysisCrateSpec {
         id: "dcgrep",
         subdir: "rust/dc-grep",
         alt_subdir: None,
-        package: "dc-grep",
         bin: Some("dcgrep"),
+    },
+    AnalysisCrateSpec {
+        id: "dcredact",
+        subdir: "rust/dc-redact-cli",
+        alt_subdir: None,
+        bin: Some("dcredact"),
     },
 ];
 
@@ -303,6 +299,16 @@ pub struct VerifyReport {
     pub manvi_protocol: Option<i64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub manvi_posture: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_contract_package_version: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_contract_manifest_digest: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub contract_compatibility_warning: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -627,32 +633,6 @@ fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
     }
 }
 
-/// Arguments after the program for the pinned remote install. One owner for
-/// both the command that runs and the one shown to the user.
-fn remote_install_args(tool: ExternalTool) -> Vec<&'static str> {
-    match tool {
-        ExternalTool::Devmap => vec![
-            "install",
-            "--git",
-            PUBLIC_DEVMAP_GIT,
-            "--rev",
-            PUBLIC_DEVMAP_REV,
-            "--locked",
-            "--force",
-            "devmap-cli",
-        ],
-        ExternalTool::Manvi => vec!["install", MANVI_GO_INSTALL],
-    }
-}
-
-fn remote_install_command(tool: ExternalTool) -> String {
-    let program = match tool {
-        ExternalTool::Devmap => "cargo",
-        ExternalTool::Manvi => "go",
-    };
-    format!("{program} {}", remote_install_args(tool).join(" "))
-}
-
 pub(crate) fn probe_version(path: &str, tool: ExternalTool) -> Option<String> {
     let mut cmd = Command::new(path);
     match tool {
@@ -797,37 +777,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         },
     });
 
-    // Rung 3 — toolchain remote
-    let (toolchain_ok, toolchain_block) = match tool {
-        ExternalTool::Devmap => match process::find_external_tool("cargo") {
-            Some(_) => (true, None),
-            None => (
-                false,
-                Some("cargo is not installed (needed for cargo install --git)".into()),
-            ),
-        },
-        ExternalTool::Manvi => match process::find_external_tool("go") {
-            Some(_) => (true, None),
-            None => (
-                false,
-                Some("go is not installed (needed for go install @latest)".into()),
-            ),
-        },
-    };
-    rungs.push(RungStatus {
-        rung: InstallRung::ToolchainRemote,
-        available: toolchain_ok,
-        block: toolchain_block,
-        command: Some(remote_install_command(tool)),
-        cost: match tool {
-            // Phase 0 measured: cargo install --git succeeded in 83s; cold
-            // release build 77s. Keep the UI honest rather than "several minutes".
-            ExternalTool::Devmap => "~1–2 min (measured cargo --git ~83s)".into(),
-            ExternalTool::Manvi => "under a minute typically".into(),
-        },
-    });
-
-    // Rung 4 — local checkout
+    // Local checkout build (Rung 4)
     let source = resolve_source_root(tool).ok();
     let target = source
         .as_ref()
@@ -1345,27 +1295,8 @@ fn install_inner(
             }
         }
         InstallRung::PrebuiltRelease => install_prebuilt_rung(tool),
-        InstallRung::ToolchainRemote => install_toolchain_remote(tool),
         InstallRung::LocalCheckout => install_from_checkout(tool),
     }
-}
-
-fn analysis_remote_args(spec: &AnalysisCrateSpec) -> Vec<&'static str> {
-    let mut args = vec![
-        "install",
-        "--git",
-        PUBLIC_DEVMAP_GIT,
-        "--rev",
-        PUBLIC_DEVMAP_REV,
-        "--locked",
-        "--force",
-    ];
-    if let Some(bin) = spec.bin {
-        args.push("--bin");
-        args.push(bin);
-    }
-    args.push(spec.package);
-    args
 }
 
 fn analysis_checkout_targets(
@@ -1474,8 +1405,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     let mut all_stdout = String::new();
     let mut all_stderr = String::new();
     let mut skip_devmap = false;
-    let mut build_rung = rung;
-    let mut source_used: Option<String> = None;
+    let build_rung = InstallRung::LocalCheckout;
 
     if rung == InstallRung::PrebuiltRelease {
         emit_progress(
@@ -1489,18 +1419,6 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
         commands.push(prebuilt.command);
         skip_devmap = true;
-        build_rung = assessment
-            .rungs
-            .iter()
-            .find(|r| {
-                r.available
-                    && matches!(
-                        r.rung,
-                        InstallRung::ToolchainRemote | InstallRung::LocalCheckout
-                    )
-            })
-            .map(|r| r.rung)
-            .unwrap_or(InstallRung::ToolchainRemote);
     }
 
     let cargo = match process::find_external_tool("cargo") {
@@ -1517,7 +1435,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 false,
                 None,
                 Some(if skip_devmap {
-                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep".into()
+                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep from a local checkout".into()
                 } else {
                     "cargo is not installed".into()
                 }),
@@ -1525,66 +1443,40 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
     };
 
-    let checkout_targets = if build_rung == InstallRung::LocalCheckout {
-        let root = match resolve_source_root(ExternalTool::Devmap) {
-            Ok(r) => r,
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    None,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    cancelled(),
-                    None,
-                    Some(reason),
-                );
-            }
-        };
-        source_used = Some(root.display().to_string());
-        match analysis_checkout_targets(&root) {
-            Ok(targets) => Some(targets),
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    source_used,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    cancelled(),
-                    None,
-                    Some(reason),
-                );
-            }
+    let root = match resolve_source_root(ExternalTool::Devmap) {
+        Ok(r) => r,
+        Err(reason) => {
+            return analysis_outcome_error(
+                Some(build_rung),
+                None,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                cancelled(),
+                None,
+                Some(reason),
+            );
         }
-    } else {
-        None
     };
-
-    let work_dir = if build_rung != InstallRung::LocalCheckout {
-        match release::install_work_dir() {
-            Ok(dir) => Some(dir),
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    source_used,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    false,
-                    None,
-                    Some(reason),
-                );
-            }
+    let source_used = Some(root.display().to_string());
+    let checkout_targets = match analysis_checkout_targets(&root) {
+        Ok(targets) => targets,
+        Err(reason) => {
+            return analysis_outcome_error(
+                Some(build_rung),
+                source_used,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                cancelled(),
+                None,
+                Some(reason),
+            );
         }
-    } else {
-        None
     };
 
     let total = DEVCOUNCIL_ANALYSIS_CRATES.len();
@@ -1612,29 +1504,20 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
             Some(build_rung),
         );
 
+        let crate_dir = &checkout_targets[idx].1;
+        let crate_path = crate_dir.display().to_string();
         let mut cmd = Command::new(&cargo);
-        let cmd_text = if let Some(targets) = &checkout_targets {
-            let crate_dir = &targets[idx].1;
-            let crate_path = crate_dir.display().to_string();
-            cmd.args(["install", "--path"]);
-            cmd.arg(&crate_path);
-            if let Some(bin) = spec.bin {
-                cmd.args(["--bin", bin]);
-            }
-            cmd.args(["--locked", "--force"]);
-            cmd.current_dir(crate_dir);
-            if let Some(bin) = spec.bin {
-                format!("cargo install --path {crate_path} --bin {bin} --locked --force")
-            } else {
-                format!("cargo install --path {crate_path} --locked --force")
-            }
+        cmd.args(["install", "--path"]);
+        cmd.arg(&crate_path);
+        if let Some(bin) = spec.bin {
+            cmd.args(["--bin", bin]);
+        }
+        cmd.args(["--locked", "--force"]);
+        cmd.current_dir(crate_dir);
+        let cmd_text = if let Some(bin) = spec.bin {
+            format!("cargo install --path {crate_path} --bin {bin} --locked --force")
         } else {
-            let args = analysis_remote_args(spec);
-            cmd.args(&args);
-            if let Some(dir) = &work_dir {
-                cmd.current_dir(dir);
-            }
-            format!("cargo {}", args.join(" "))
+            format!("cargo install --path {crate_path} --locked --force")
         };
         commands.push(cmd_text);
 
@@ -1663,18 +1546,13 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
             InstallRun::Failed(err) => {
                 let was_timeout = process::is_run_timeout(err.message());
                 let kind = reason_kind_of(&err);
-                let failed_source = if let Some(targets) = &checkout_targets {
-                    let crate_dir = &targets[idx].1;
-                    if crate::repository_trust::refused(err.message()) {
-                        Some(
-                            git_cli::find_git_root(crate_dir)
-                                .unwrap_or_else(|| crate_dir.clone())
-                                .display()
-                                .to_string(),
-                        )
-                    } else {
-                        source_used
-                    }
+                let failed_source = if crate::repository_trust::refused(err.message()) {
+                    Some(
+                        git_cli::find_git_root(crate_dir)
+                            .unwrap_or_else(|| crate_dir.clone())
+                            .display()
+                            .to_string(),
+                    )
                 } else {
                     source_used
                 };
@@ -1860,189 +1738,6 @@ fn install_prebuilt_rung(tool: ExternalTool) -> InstallOutcome {
             reason: Some(reason.into_message()),
             rung: Some(InstallRung::PrebuiltRelease),
         },
-    }
-}
-
-fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
-    let command = remote_install_command(tool);
-    if cancelled() {
-        return InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            cancelled: true,
-            reason: Some("cancelled before start".into()),
-            rung: Some(InstallRung::ToolchainRemote),
-            reason_kind: None,
-        };
-    }
-    let mut cmd = match tool {
-        ExternalTool::Devmap => {
-            let cargo = match process::find_external_tool("cargo") {
-                Some(c) => c,
-                None => {
-                    return InstallOutcome {
-                        tool,
-                        ok: false,
-                        binary: None,
-                        lookup: None,
-                        version: None,
-                        source_used: None,
-                        command,
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                        cancelled: false,
-                        reason: Some("cargo is not installed".into()),
-                        rung: Some(InstallRung::ToolchainRemote),
-                        reason_kind: None,
-                    };
-                }
-            };
-            let mut cmd = Command::new(&cargo);
-            cmd.args(remote_install_args(ExternalTool::Devmap));
-            cmd
-        }
-        ExternalTool::Manvi => {
-            let go = match process::find_external_tool("go") {
-                Some(g) => g,
-                None => {
-                    return InstallOutcome {
-                        tool,
-                        ok: false,
-                        binary: None,
-                        lookup: None,
-                        version: None,
-                        source_used: None,
-                        command,
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                        cancelled: false,
-                        reason: Some("go is not installed".into()),
-                        rung: Some(InstallRung::ToolchainRemote),
-                        reason_kind: None,
-                    };
-                }
-            };
-            let mut cmd = Command::new(&go);
-            cmd.args(remote_install_args(ExternalTool::Manvi));
-            cmd
-        }
-    };
-    // A fixed, empty directory of our own: `cargo` reads `.cargo/config.toml`
-    // from every ancestor of its cwd and `go` reads `go.work`/`go.mod`, so
-    // inheriting whatever directory GitPulse was launched from would let a
-    // file there redirect the install to another source or toolchain.
-    match release::install_work_dir() {
-        Ok(dir) => {
-            cmd.current_dir(dir);
-        }
-        Err(reason) => {
-            return InstallOutcome {
-                tool,
-                ok: false,
-                binary: None,
-                lookup: None,
-                version: None,
-                source_used: None,
-                command,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                cancelled: false,
-                reason: Some(reason),
-                rung: Some(InstallRung::ToolchainRemote),
-                reason_kind: None,
-            };
-        }
-    }
-    let label = match tool {
-        ExternalTool::Devmap => "cargo install --git --rev",
-        ExternalTool::Manvi => "go install @<commit>",
-    };
-    match run_cancellable_install(&mut cmd, label, tool, Some(InstallRung::ToolchainRemote)) {
-        InstallRun::Cancelled { stdout, stderr } => InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout,
-            stderr,
-            timed_out: false,
-            cancelled: true,
-            reason: Some("cancelled".into()),
-            rung: Some(InstallRung::ToolchainRemote),
-            reason_kind: None,
-        },
-        InstallRun::Failed(err) => InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: err.message().to_string(),
-            timed_out: process::is_run_timeout(err.message()),
-            cancelled: cancelled(),
-            reason_kind: reason_kind_of(&err),
-            reason: Some(err.into_message()),
-            rung: Some(InstallRung::ToolchainRemote),
-        },
-        InstallRun::Finished(run) => {
-            let stdout = bytes_to_string(run.stdout);
-            let stderr = bytes_to_string(run.stderr);
-            if !run.success {
-                return InstallOutcome {
-                    tool,
-                    ok: false,
-                    binary: None,
-                    lookup: None,
-                    version: None,
-                    source_used: None,
-                    command,
-                    exit_code: Some(run.status_code),
-                    stdout,
-                    stderr,
-                    timed_out: false,
-                    cancelled: false,
-                    reason: Some(format!(
-                        "{} remote install exited {}",
-                        tool.as_str(),
-                        run.status_code
-                    )),
-                    rung: Some(InstallRung::ToolchainRemote),
-                    reason_kind: None,
-                };
-            }
-            finish_ok(
-                tool,
-                InstallRung::ToolchainRemote,
-                command,
-                None,
-                stdout,
-                stderr,
-                Some(run.status_code),
-            )
-        }
     }
 }
 
@@ -2458,18 +2153,164 @@ pub fn verify_connected(tool: ExternalTool) -> VerifyReport {
     }
 }
 
+/// Expected `@bharathvbcr/shared-contracts` version and canonical SHA-256
+/// digest for this Waylode build.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ExpectedContractManifest {
+    version: String,
+    digest: String,
+}
+
+/// Resolves the expected shared contracts manifest locally without network
+/// access: prefers a bundled `contracts/manifest.json` shipped beside the
+/// desktop binary (portable archive / Tauri resource), falling back to the
+/// compile-time embedded constants from `packages/shared-contracts/manifest.json`.
+fn expected_contract_manifest() -> ExpectedContractManifest {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            for candidate in [
+                dir.join("contracts/manifest.json"),
+                dir.join("../Resources/contracts/manifest.json"),
+                dir.join("resources/contracts/manifest.json"),
+            ] {
+                if let Some(parsed) = read_local_contract_manifest(&candidate) {
+                    return parsed;
+                }
+            }
+        }
+    }
+    ExpectedContractManifest {
+        version: env!("WAYLODE_CONTRACT_PACKAGE_VERSION").to_string(),
+        digest: env!("WAYLODE_CONTRACT_MANIFEST_DIGEST").to_string(),
+    }
+}
+
+fn read_local_contract_manifest(path: &Path) -> Option<ExpectedContractManifest> {
+    let raw = std::fs::read_to_string(path).ok()?;
+    let doc: serde_json::Value = serde_json::from_str(&raw).ok()?;
+    let version = doc
+        .get("version")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())?
+        .to_string();
+    let digest = doc
+        .get("digest")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))?
+        .to_string();
+    Some(ExpectedContractManifest { version, digest })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContractCheck {
+    Match,
+    LegacyWarning(String),
+    Mismatch(String),
+}
+
+fn short_digest(d: &str) -> &str {
+    d.get(..12).unwrap_or(d)
+}
+
+fn strict_contracts_enabled() -> bool {
+    std::env::var("WAYLODE_STRICT_CONTRACTS")
+        .ok()
+        .is_some_and(|v| matches!(v.trim(), "1" | "true" | "TRUE" | "yes" | "YES"))
+}
+
+/// Validates a tool's reported `(contract_package_version, contract_manifest_digest)`
+/// against Waylode's expected contract bundle.
+///
+/// - Exact match on both version and digest -> `Match`.
+/// - Any reported version or digest that disagrees -> `Mismatch` (hard block).
+/// - Partial metadata (only one of version/digest) -> `Mismatch` (hard block).
+/// - Legacy binary omitting both fields -> `LegacyWarning` during the staged
+///   migration window, or `Mismatch` when `strict` is enabled.
+fn evaluate_contract_compatibility(
+    tool_name: &str,
+    expected: &ExpectedContractManifest,
+    actual_version: Option<&str>,
+    actual_digest: Option<&str>,
+    strict: bool,
+) -> ContractCheck {
+    fn norm(opt: Option<&str>) -> Option<&str> {
+        opt.map(str::trim).filter(|s| !s.is_empty())
+    }
+    match (norm(actual_version), norm(actual_digest)) {
+        (Some(ver), Some(dig)) => {
+            if ver == expected.version && dig == expected.digest {
+                ContractCheck::Match
+            } else {
+                ContractCheck::Mismatch(format!(
+                    "incompatible {tool_name} contract bundle: expected @bharathvbcr/shared-contracts {} ({}), got {} ({}); upgrade {tool_name} to match Waylode",
+                    expected.version,
+                    short_digest(&expected.digest),
+                    ver,
+                    short_digest(dig),
+                ))
+            }
+        }
+        (Some(ver), None) => ContractCheck::Mismatch(format!(
+            "incompatible {tool_name} contract bundle: expected @bharathvbcr/shared-contracts {} ({}), got version {} without manifest digest; upgrade {tool_name} to match Waylode",
+            expected.version,
+            short_digest(&expected.digest),
+            ver,
+        )),
+        (None, Some(dig)) => ContractCheck::Mismatch(format!(
+            "incompatible {tool_name} contract bundle: expected @bharathvbcr/shared-contracts {} ({}), got digest {} without package version; upgrade {tool_name} to match Waylode",
+            expected.version,
+            short_digest(&expected.digest),
+            short_digest(dig),
+        )),
+        (None, None) => {
+            if strict {
+                ContractCheck::Mismatch(format!(
+                    "incompatible {tool_name} contract bundle: expected @bharathvbcr/shared-contracts {} ({}), got legacy binary with no contract metadata; upgrade {tool_name}",
+                    expected.version,
+                    short_digest(&expected.digest),
+                ))
+            } else {
+                ContractCheck::LegacyWarning(format!(
+                    "legacy {tool_name} build omits contract_package_version/contract_manifest_digest (expected {} / {}); accepted during staged migration — upgrade {tool_name}",
+                    expected.version,
+                    short_digest(&expected.digest),
+                ))
+            }
+        }
+    }
+}
+
 /// Fields GitPulse needs from `devmap doctor --json`.
 ///
 /// Contract (DevCouncil `doctor_report`): `schema_version` (on disk, may be
 /// null), `expected_schema_version` (what the binary speaks),
-/// `code_graph_schema_version`, plus `linked_grammar_count` / `store_path` /
-/// `version` which hosts may ignore.
+/// `code_graph_schema_version`, `contract_package_version`,
+/// `contract_manifest_digest`, plus the full `protocols/schema-versions/v1.json`
+/// format vector (`extraction_schema_version`, `resolution_reuse_epoch`,
+/// `stack_lease_format`, `csr_graph_version`, `dc_store`, `workbench_schema`),
+/// plus `linked_grammar_count` / `store_path` / `version` which hosts may ignore.
 struct DoctorSchemas {
     /// Binary's declared store schema — primary handshake value.
+    #[allow(dead_code)]
     expected_schema_version: Option<i32>,
     /// On-disk store schema when a sqlite exists; null otherwise.
+    #[allow(dead_code)]
     schema_version: Option<i32>,
+    #[allow(dead_code)]
     code_graph_schema_version: Option<u32>,
+    contract_package_version: Option<String>,
+    contract_manifest_digest: Option<String>,
+    csr_graph_version: Option<u32>,
+    extraction_schema_version: Option<String>,
+    resolution_reuse_epoch: Option<String>,
+    #[cfg(test)]
+    stack_lease_format: Option<u32>,
+    #[cfg(test)]
+    dc_store: Option<u32>,
+    #[cfg(test)]
+    workbench_schema: Option<i64>,
 }
 
 fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
@@ -2484,6 +2325,13 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
             })
         })
     };
+    #[cfg(test)]
+    let i64_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k)
+                .and_then(|x| if x.is_null() { None } else { x.as_i64() })
+        })
+    };
     let u32_field = |keys: &[&str]| {
         keys.iter().find_map(|k| {
             v.get(*k).and_then(|x| {
@@ -2491,6 +2339,29 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
                     None
                 } else {
                     x.as_u64().and_then(|n| u32::try_from(n).ok())
+                }
+            })
+        })
+    };
+    let str_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k)
+                .and_then(|x| x.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+    };
+    let string_or_int_field = |keys: &[&str]| {
+        keys.iter().find_map(|k| {
+            v.get(*k).and_then(|x| {
+                if x.is_null() {
+                    None
+                } else if let Some(s) = x.as_str() {
+                    let trimmed = s.trim();
+                    (!trimmed.is_empty()).then(|| trimmed.to_string())
+                } else {
+                    x.as_i64().map(|n| n.to_string())
                 }
             })
         })
@@ -2505,7 +2376,85 @@ fn parse_doctor_json(v: &serde_json::Value) -> DoctorSchemas {
         ]),
         schema_version: i32_field(&["schema_version"]),
         code_graph_schema_version: u32_field(&["code_graph_schema_version", "code_graph_schema"]),
+        contract_package_version: str_field(&["contract_package_version"]),
+        contract_manifest_digest: str_field(&["contract_manifest_digest"]),
+        csr_graph_version: u32_field(&["csr_graph_version"]),
+        extraction_schema_version: string_or_int_field(&["extraction_schema_version"]),
+        resolution_reuse_epoch: string_or_int_field(&["resolution_reuse_epoch"]),
+        #[cfg(test)]
+        stack_lease_format: u32_field(&["stack_lease_format"]),
+        #[cfg(test)]
+        dc_store: u32_field(&["dc_store"]),
+        #[cfg(test)]
+        workbench_schema: i64_field(&["workbench_schema"]),
     }
+}
+
+/// Verifies every required format field from `devmap doctor --json` against
+/// Waylode's vendored DevCouncil crate constants. Fails closed on any mismatch
+/// or missing field so an out-of-sync `devmap` cannot slip past store-only
+/// verification.
+#[cfg(test)]
+fn check_doctor_format_vector(parsed: &DoctorSchemas) -> Vec<String> {
+    let expected_store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+    let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+    let expected_extract = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    let expected_reuse = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+    let expected_lease = devmap_query::stacked::STACK_FORMAT_VERSION;
+    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
+    let expected_dc_store = dc_store::SCHEMA_VERSION;
+    let expected_workbench = dc_store::workbench::WORKBENCH_SCHEMA;
+
+    let mut mismatches = Vec::new();
+    if parsed.expected_schema_version != Some(expected_store) {
+        mismatches.push(format!(
+            "expected_schema_version {:?} ≠ vendored {expected_store}",
+            parsed.expected_schema_version
+        ));
+    }
+    if parsed.code_graph_schema_version != Some(expected_cg) {
+        mismatches.push(format!(
+            "code_graph_schema_version {:?} ≠ vendored {expected_cg}",
+            parsed.code_graph_schema_version
+        ));
+    }
+    if parsed.extraction_schema_version.as_deref() != Some(expected_extract) {
+        mismatches.push(format!(
+            "extraction_schema_version {:?} ≠ vendored {expected_extract:?}",
+            parsed.extraction_schema_version
+        ));
+    }
+    if parsed.resolution_reuse_epoch.as_deref() != Some(expected_reuse) {
+        mismatches.push(format!(
+            "resolution_reuse_epoch {:?} ≠ vendored {expected_reuse:?}",
+            parsed.resolution_reuse_epoch
+        ));
+    }
+    if parsed.stack_lease_format != Some(expected_lease) {
+        mismatches.push(format!(
+            "stack_lease_format {:?} ≠ vendored {expected_lease}",
+            parsed.stack_lease_format
+        ));
+    }
+    if parsed.csr_graph_version != Some(expected_csr) {
+        mismatches.push(format!(
+            "csr_graph_version {:?} ≠ vendored {expected_csr}",
+            parsed.csr_graph_version
+        ));
+    }
+    if parsed.dc_store != Some(expected_dc_store) {
+        mismatches.push(format!(
+            "dc_store {:?} ≠ vendored {expected_dc_store}",
+            parsed.dc_store
+        ));
+    }
+    if parsed.workbench_schema != Some(expected_workbench) {
+        mismatches.push(format!(
+            "workbench_schema {:?} ≠ vendored {expected_workbench}",
+            parsed.workbench_schema
+        ));
+    }
+    mismatches
 }
 
 /// `Some("too old for this Waylode: writes schema N, needs ≥ M")` when a
@@ -2522,6 +2471,11 @@ fn devmap_too_old(spoken: Option<i32>) -> Option<String> {
 fn verify_devmap() -> VerifyReport {
     let expected_store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
     let expected_cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+    let expected_contract = expected_contract_manifest();
+    let strict = strict_contracts_enabled();
+    let expected_csr = devmap_store::csr::DC_GRAPH_VERSION;
+    let expected_extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+    let expected_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
     let binary = match crate::devmap::cli::resolve_binary() {
         Ok(r) => r.path,
         Err(e) => {
@@ -2536,13 +2490,165 @@ fn verify_devmap() -> VerifyReport {
                 expected_code_graph_schema: Some(expected_cg),
                 manvi_protocol: None,
                 manvi_posture: None,
+                contract_package_version: None,
+                expected_contract_package_version: Some(expected_contract.version),
+                contract_manifest_digest: None,
+                expected_contract_manifest_digest: Some(expected_contract.digest),
+                contract_compatibility_warning: None,
             };
         }
     };
 
+    // Prefer the shared DevCouncil compatibility verifier (`dc-compat`) when
+    // installed or configured, failing closed if the verifier or devmap binary
+    // is stale or mixed-schema, then validate the binary's shared-contracts
+    // version and manifest digest locally. When `dc-compat` is not installed,
+    // fall back to our direct fail-closed `devmap doctor --json` handshake
+    // enforcing all five canonical schema fields plus shared-contracts metadata.
+    if compat::is_available() {
+        return match compat::verify_binary("devmap", &binary) {
+            Ok(res) => {
+                let spoken = res
+                    .reported
+                    .get("expected_schema_version")
+                    .and_then(serde_json::Value::as_i64)
+                    .and_then(|n| i32::try_from(n).ok());
+                let cg = res
+                    .reported
+                    .get("code_graph_schema_version")
+                    .and_then(serde_json::Value::as_u64)
+                    .and_then(|n| u32::try_from(n).ok());
+                let mut reported_version = res
+                    .reported
+                    .get("contract_package_version")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let mut reported_digest = res
+                    .reported
+                    .get("contract_manifest_digest")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+
+                // If dc-compat did not forward contract metadata in `reported`,
+                // probe `devmap doctor --json` directly so we still enforce
+                // local contract compatibility.
+                if res.ok && reported_version.is_none() && reported_digest.is_none() {
+                    let mut cmd = Command::new(&binary);
+                    cmd.args(["doctor", "--json"]);
+                    cmd.current_dir(std::env::temp_dir());
+                    if let Ok(run) = process::run_bounded_capped(
+                        cmd,
+                        "devmap doctor",
+                        Duration::from_secs(10),
+                        None,
+                        256 * 1024,
+                    ) {
+                        if run.success
+                            && run.incomplete.is_none()
+                            && run.stderr_incomplete.is_none()
+                        {
+                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout)
+                            {
+                                let parsed = parse_doctor_json(&v);
+                                reported_version = parsed.contract_package_version;
+                                reported_digest = parsed.contract_manifest_digest;
+                            }
+                        }
+                    }
+                }
+
+                let contract_check = evaluate_contract_compatibility(
+                    "devmap",
+                    &expected_contract,
+                    reported_version.as_deref(),
+                    reported_digest.as_deref(),
+                    strict,
+                );
+                let base_err = || {
+                    if let Some(reason) = devmap_too_old(spoken) {
+                        format!("{reason}; {}", compat::format_diagnostics(&res))
+                    } else {
+                        compat::format_diagnostics(&res)
+                    }
+                };
+                let (ok, detail, warning) = match (&contract_check, res.ok) {
+                    (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
+                    (ContractCheck::Mismatch(reason), false) => {
+                        (false, format!("{}; {reason}", base_err()), None)
+                    }
+                    (ContractCheck::Match, true) => (
+                        true,
+                        format!(
+                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}, contracts {} ({})",
+                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                            expected_contract.version,
+                            short_digest(&expected_contract.digest),
+                        ),
+                        None,
+                    ),
+                    (ContractCheck::LegacyWarning(warn), true) => (
+                        true,
+                        format!(
+                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {} (warning: {warn})",
+                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
+                        ),
+                        Some(warn.clone()),
+                    ),
+                    (_, false) => {
+                        let warn = match contract_check {
+                            ContractCheck::LegacyWarning(w) => Some(w),
+                            _ => None,
+                        };
+                        (false, base_err(), warn)
+                    }
+                };
+                VerifyReport {
+                    tool: ExternalTool::Devmap,
+                    ok,
+                    binary: Some(binary),
+                    detail,
+                    store_schema: spoken,
+                    expected_store_schema: Some(expected_store),
+                    code_graph_schema: cg,
+                    expected_code_graph_schema: Some(expected_cg),
+                    manvi_protocol: None,
+                    manvi_posture: None,
+                    contract_package_version: reported_version,
+                    expected_contract_package_version: Some(expected_contract.version),
+                    contract_manifest_digest: reported_digest,
+                    expected_contract_manifest_digest: Some(expected_contract.digest),
+                    contract_compatibility_warning: warning,
+                }
+            }
+            Err(err) => VerifyReport {
+                tool: ExternalTool::Devmap,
+                ok: false,
+                binary: Some(binary),
+                detail: err,
+                store_schema: None,
+                expected_store_schema: Some(expected_store),
+                code_graph_schema: None,
+                expected_code_graph_schema: Some(expected_cg),
+                manvi_protocol: None,
+                manvi_posture: None,
+                contract_package_version: None,
+                expected_contract_package_version: Some(expected_contract.version),
+                contract_manifest_digest: None,
+                expected_contract_manifest_digest: Some(expected_contract.digest),
+                contract_compatibility_warning: None,
+            },
+        };
+    }
+
     // Prefer `devmap doctor --json` over scraping `--version` prose.
+    // Run in temp_dir so the probe never creates or mutates workspace state.
     let mut cmd = Command::new(&binary);
     cmd.args(["doctor", "--json"]);
+    cmd.current_dir(std::env::temp_dir());
     if let Ok(run) = process::run_bounded_capped(
         cmd,
         "devmap doctor",
@@ -2553,35 +2659,102 @@ fn verify_devmap() -> VerifyReport {
         if run.success && run.incomplete.is_none() && run.stderr_incomplete.is_none() {
             if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout) {
                 let parsed = parse_doctor_json(&v);
-                // Handshake the binary's declared schema against the vendored
-                // constant — not on-disk `schema_version`, which is null with
-                // no store and can belong to a different repo's cwd.
+                // Handshake every declared schema field against vendored
+                // constants — never pass on `expected_schema_version` alone.
                 let spoken = parsed.expected_schema_version;
-                let ok = spoken == Some(expected_store);
                 let cg = parsed.code_graph_schema_version;
+                let csr = parsed.csr_graph_version;
+                let extraction = parsed.extraction_schema_version.as_deref();
+                let epoch = parsed.resolution_reuse_epoch.as_deref();
+
+                let mut mismatches: Vec<String> = Vec::new();
+                if spoken != Some(expected_store) {
+                    mismatches.push(format!(
+                        "expected_schema_version={spoken:?} (expected {expected_store})"
+                    ));
+                }
+                if cg != Some(expected_cg) {
+                    mismatches.push(format!(
+                        "code_graph_schema_version={cg:?} (expected {expected_cg})"
+                    ));
+                }
+                if csr != Some(expected_csr) {
+                    mismatches.push(format!(
+                        "csr_graph_version={csr:?} (expected {expected_csr})"
+                    ));
+                }
+                if extraction != Some(expected_extraction) {
+                    mismatches.push(format!(
+                        "extraction_schema_version={extraction:?} (expected {expected_extraction:?})"
+                    ));
+                }
+                if epoch != Some(expected_epoch) {
+                    mismatches.push(format!(
+                        "resolution_reuse_epoch={epoch:?} (expected {expected_epoch:?})"
+                    ));
+                }
+                let contract_check = evaluate_contract_compatibility(
+                    "devmap",
+                    &expected_contract,
+                    parsed.contract_package_version.as_deref(),
+                    parsed.contract_manifest_digest.as_deref(),
+                    strict,
+                );
+                let base_err = || {
+                    if let Some(reason) = devmap_too_old(spoken) {
+                        format!("{reason} ({binary}: {})", mismatches.join("; "))
+                    } else {
+                        format!(
+                            "`{binary}` schema handshake failed: {}; update devmap to match Waylode",
+                            mismatches.join("; ")
+                        )
+                    }
+                };
+                let (ok, detail, warning) = match (&contract_check, mismatches.is_empty()) {
+                    (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
+                    (ContractCheck::Mismatch(reason), false) => {
+                        (false, format!("{}; {reason}", base_err()), None)
+                    }
+                    (ContractCheck::Match, true) => (
+                        true,
+                        format!(
+                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {expected_cg}, csr_graph_version {expected_csr}, extraction_schema_version {expected_extraction}, resolution_reuse_epoch {expected_epoch}, contracts {} ({})",
+                            expected_contract.version,
+                            short_digest(&expected_contract.digest),
+                        ),
+                        None,
+                    ),
+                    (ContractCheck::LegacyWarning(warn), true) => (
+                        true,
+                        format!(
+                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {expected_cg}, csr_graph_version {expected_csr}, extraction_schema_version {expected_extraction}, resolution_reuse_epoch {expected_epoch} (warning: {warn})"
+                        ),
+                        Some(warn.clone()),
+                    ),
+                    (_, false) => {
+                        let warn = match contract_check {
+                            ContractCheck::LegacyWarning(w) => Some(w),
+                            _ => None,
+                        };
+                        (false, base_err(), warn)
+                    }
+                };
                 return VerifyReport {
                     tool: ExternalTool::Devmap,
                     ok,
                     binary: Some(binary),
-                    detail: if ok {
-                        format!(
-                            "doctor ok — expected_schema_version {expected_store}, code_graph_schema_version {}",
-                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into())
-                        )
-                    } else if let Some(reason) = devmap_too_old(spoken) {
-                        reason
-                    } else {
-                        format!(
-                            "doctor expected_schema_version {:?} ≠ vendored {expected_store}",
-                            spoken
-                        )
-                    },
+                    detail,
                     store_schema: spoken.or(parsed.schema_version),
                     expected_store_schema: Some(expected_store),
                     code_graph_schema: cg,
                     expected_code_graph_schema: Some(expected_cg),
                     manvi_protocol: None,
                     manvi_posture: None,
+                    contract_package_version: parsed.contract_package_version,
+                    expected_contract_package_version: Some(expected_contract.version),
+                    contract_manifest_digest: parsed.contract_manifest_digest,
+                    expected_contract_manifest_digest: Some(expected_contract.digest),
+                    contract_compatibility_warning: warning,
                 };
             }
         }
@@ -2589,6 +2762,7 @@ fn verify_devmap() -> VerifyReport {
 
     let mut cmd = Command::new(&binary);
     cmd.arg("--version");
+    cmd.current_dir(std::env::temp_dir());
     let run = match process::run_bounded_capped(
         cmd,
         "devmap --version",
@@ -2609,6 +2783,11 @@ fn verify_devmap() -> VerifyReport {
                 expected_code_graph_schema: Some(expected_cg),
                 manvi_protocol: None,
                 manvi_posture: None,
+                contract_package_version: None,
+                expected_contract_package_version: Some(expected_contract.version),
+                contract_manifest_digest: None,
+                expected_contract_manifest_digest: Some(expected_contract.digest),
+                contract_compatibility_warning: None,
             };
         }
     };
@@ -2618,35 +2797,35 @@ fn verify_devmap() -> VerifyReport {
         String::from_utf8_lossy(&run.stderr)
     );
     let store = scrape_schema(&text, "store schema");
-    let ok = run.success
-        && run.incomplete.is_none()
-        && run.stderr_incomplete.is_none()
-        && store == Some(expected_store);
+    let detail = if let Some(reason) = devmap_too_old(store) {
+        reason
+    } else {
+        format!(
+            "`{binary}` did not answer `devmap doctor --json` with full schema handshake (expected expected_schema_version={expected_store}, code_graph_schema_version={expected_cg}, csr_graph_version={expected_csr}, extraction_schema_version={expected_extraction:?}, resolution_reuse_epoch={expected_epoch:?}); --version output: {}",
+            text.lines()
+                .next()
+                .unwrap_or("")
+                .chars()
+                .take(160)
+                .collect::<String>()
+        )
+    };
     VerifyReport {
         tool: ExternalTool::Devmap,
-        ok,
+        ok: false,
         binary: Some(binary),
-        detail: if ok {
-            format!("version handshake ok — store schema {expected_store}")
-        } else if let Some(reason) = devmap_too_old(store) {
-            reason
-        } else {
-            format!(
-                "version text did not confirm store schema {expected_store}: {}",
-                text.lines()
-                    .next()
-                    .unwrap_or("")
-                    .chars()
-                    .take(160)
-                    .collect::<String>()
-            )
-        },
+        detail,
         store_schema: store,
         expected_store_schema: Some(expected_store),
         code_graph_schema: scrape_schema_u32(&text, "code graph schema"),
         expected_code_graph_schema: Some(expected_cg),
         manvi_protocol: None,
         manvi_posture: None,
+        contract_package_version: None,
+        expected_contract_package_version: Some(expected_contract.version),
+        contract_manifest_digest: None,
+        expected_contract_manifest_digest: Some(expected_contract.digest),
+        contract_compatibility_warning: None,
     }
 }
 
@@ -2668,24 +2847,84 @@ fn scrape_schema_u32(text: &str, label: &str) -> Option<u32> {
 }
 
 fn verify_manvi() -> VerifyReport {
+    let expected_contract = expected_contract_manifest();
+    let strict = strict_contracts_enabled();
     match crate::harness::sidecar::handshake() {
-        Ok((binary, hello)) => VerifyReport {
-            tool: ExternalTool::Manvi,
-            ok: true,
-            binary: Some(binary),
-            detail: format!(
-                "hello ok — protocol {}, posture {}, {} ops",
-                hello.protocol,
-                hello.posture,
-                hello.ops.len()
-            ),
-            store_schema: None,
-            expected_store_schema: None,
-            code_graph_schema: None,
-            expected_code_graph_schema: None,
-            manvi_protocol: Some(hello.protocol),
-            manvi_posture: Some(hello.posture),
-        },
+        Ok((binary, hello)) => {
+            use crate::harness::protocol::{ContractDigestStatus, COMPILED_CONTRACT_DIGEST};
+            let (ok, detail, warning) = match hello.contract_digest_status(COMPILED_CONTRACT_DIGEST)
+            {
+                ContractDigestStatus::Mismatch { expected, actual } => (
+                    false,
+                    format!(
+                        "contract digest mismatch: manvi advertised {actual}, Waylode expects {expected}; upgrade manvi or rebuild Waylode"
+                    ),
+                    None,
+                ),
+                digest_status => {
+                    let contract_check = evaluate_contract_compatibility(
+                        "manvi",
+                        &expected_contract,
+                        hello.contract_package_version.as_deref(),
+                        hello.contract_manifest_digest.as_deref(),
+                        strict,
+                    );
+                    match contract_check {
+                        ContractCheck::Match => (
+                            true,
+                            match digest_status {
+                                ContractDigestStatus::Matched => format!(
+                                    "hello ok — protocol {}, posture {}, {} ops, contract_digest {}, contracts {} ({})",
+                                    hello.protocol,
+                                    hello.posture,
+                                    hello.ops.len(),
+                                    &COMPILED_CONTRACT_DIGEST[..12],
+                                    expected_contract.version,
+                                    short_digest(&expected_contract.digest),
+                                ),
+                                _ => format!(
+                                    "hello ok — protocol {}, posture {}, {} ops, contracts {} ({})",
+                                    hello.protocol,
+                                    hello.posture,
+                                    hello.ops.len(),
+                                    expected_contract.version,
+                                    short_digest(&expected_contract.digest),
+                                ),
+                            },
+                            None,
+                        ),
+                        ContractCheck::LegacyWarning(warn) => (
+                            true,
+                            format!(
+                                "hello ok — protocol {}, posture {}, {} ops (warning: {warn})",
+                                hello.protocol,
+                                hello.posture,
+                                hello.ops.len(),
+                            ),
+                            Some(warn),
+                        ),
+                        ContractCheck::Mismatch(reason) => (false, reason, None),
+                    }
+                }
+            };
+            VerifyReport {
+                tool: ExternalTool::Manvi,
+                ok,
+                binary: Some(binary),
+                detail,
+                store_schema: None,
+                expected_store_schema: None,
+                code_graph_schema: None,
+                expected_code_graph_schema: None,
+                manvi_protocol: Some(hello.protocol),
+                manvi_posture: Some(hello.posture),
+                contract_package_version: hello.contract_package_version,
+                expected_contract_package_version: Some(expected_contract.version),
+                contract_manifest_digest: hello.contract_manifest_digest,
+                expected_contract_manifest_digest: Some(expected_contract.digest),
+                contract_compatibility_warning: warning,
+            }
+        }
         Err(e) => VerifyReport {
             tool: ExternalTool::Manvi,
             ok: false,
@@ -2697,6 +2936,11 @@ fn verify_manvi() -> VerifyReport {
             expected_code_graph_schema: None,
             manvi_protocol: None,
             manvi_posture: None,
+            contract_package_version: None,
+            expected_contract_package_version: Some(expected_contract.version),
+            contract_manifest_digest: None,
+            expected_contract_manifest_digest: Some(expected_contract.digest),
+            contract_compatibility_warning: None,
         },
     }
 }
@@ -2967,36 +3211,96 @@ mod tests {
     }
 
     #[test]
-    fn remote_commands_use_public_urls() {
-        let cmd = remote_install_command(ExternalTool::Devmap);
-        assert!(cmd.contains(PUBLIC_DEVMAP_GIT));
-        assert!(cmd.contains("devmap-cli"));
-        let cmd = remote_install_command(ExternalTool::Manvi);
-        assert!(cmd.contains(MANVI_GO_INSTALL));
-        assert!(!MANVI_GO_INSTALL.ends_with("@latest"));
+    fn ladder_omits_remote_source_build_rung_and_points_to_local_checkout() {
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            let ladder = assess_ladder_for_status(tool);
+            let rungs: Vec<InstallRung> = ladder.rungs.iter().map(|r| r.rung).collect();
+            assert_eq!(
+                rungs,
+                vec![
+                    InstallRung::AlreadyOnPath,
+                    InstallRung::PrebuiltRelease,
+                    InstallRung::LocalCheckout,
+                ]
+            );
+            for r in &ladder.rungs {
+                if let Some(cmd) = &r.command {
+                    assert!(!cmd.contains("cargo install --git"), "{cmd}");
+                    assert!(!cmd.starts_with("go install "), "{cmd}");
+                }
+            }
+        }
     }
 
-    /// Remote installs name one commit: no `latest`, no branch, no tag that
-    /// can move.
     #[test]
-    fn remote_installs_are_pinned_to_a_full_commit() {
-        for rev in [PUBLIC_DEVMAP_REV, MANVI_GO_REV] {
-            assert_eq!(rev.len(), 40, "{rev}");
-            assert!(
-                rev.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
-                "{rev}"
-            );
-        }
-        let devmap = remote_install_args(ExternalTool::Devmap);
-        let at = devmap.iter().position(|a| *a == "--rev").expect("--rev");
-        assert_eq!(devmap[at + 1], PUBLIC_DEVMAP_REV);
-        assert!(devmap.contains(&"--locked"));
-        let manvi = remote_install_args(ExternalTool::Manvi);
+    fn sidecar_pin_env_vars_match_vendor_and_shared_manifests() {
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let vendor_json =
+            fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
+        let sidecar_pins_json = fs::read_to_string(manifest_dir.join("../sidecar-pins.json"))
+            .expect("sidecar-pins.json");
+
         assert_eq!(
-            manvi.last().copied(),
-            Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
+            env!("WAYLODE_DEVMAP_REV"),
+            build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
         );
-        assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
+        let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
+        assert_eq!(env!("WAYLODE_MANVI_REV"), expected_manvi);
+        assert_eq!(
+            env!("WAYLODE_MANVI_GO_INSTALL"),
+            build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
+        );
+    }
+
+    #[test]
+    fn sidecar_pin_parser_rejects_missing_malformed_or_mismatched_shas() {
+        let sha_a = "a".repeat(40);
+        let sha_b = "b".repeat(40);
+
+        // Missing or non-40-hex manvi_rev fails.
+        assert!(build_sidecar_pins::extract_manvi_rev("{}").is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "main"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(r#"{"manvi_rev": "5260fa88"}"#).is_err());
+        assert!(build_sidecar_pins::extract_manvi_rev(&format!(
+            r#"{{"manvi_rev": "{}"}}"#,
+            "A".repeat(40)
+        ))
+        .is_err());
+        assert_eq!(
+            build_sidecar_pins::extract_manvi_rev(&format!(r#"{{"manvi_rev": "{sha_a}"}}"#))
+                .unwrap(),
+            sha_a
+        );
+
+        // VENDOR.json with matching devmap-* commits succeeds.
+        let matching_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}}
+              ]
+            }}"#
+        );
+        assert_eq!(
+            build_sidecar_pins::extract_devmap_rev(&matching_vendor).unwrap(),
+            sha_a
+        );
+
+        // Disagreement across devmap-* crates fails.
+        let mismatched_vendor = format!(
+            r#"{{
+              "crates": [
+                {{"name": "devmap-store", "origin": {{"repo": "devcouncil", "commit": "{sha_a}"}}}},
+                {{"name": "devmap-query", "origin": {{"repo": "devcouncil", "commit": "{sha_b}"}}}}
+              ]
+            }}"#
+        );
+        assert!(build_sidecar_pins::extract_devmap_rev(&mismatched_vendor).is_err());
+
+        // Missing devmap-* entry or short SHA fails.
+        assert!(build_sidecar_pins::extract_devmap_rev(r#"{"crates": []}"#).is_err());
+        let short_sha_vendor = r#"{"crates": [{"name": "devmap-store", "origin": {"repo": "devcouncil", "commit": "a123c9ee"}}]}"#;
+        assert!(build_sidecar_pins::extract_devmap_rev(short_sha_vendor).is_err());
     }
 
     #[test]
@@ -3024,6 +3328,46 @@ mod tests {
         let parsed = parse_doctor_json(&with_disk);
         assert_eq!(parsed.schema_version, Some(19));
         assert_eq!(parsed.expected_schema_version, Some(19));
+    }
+
+    #[test]
+    fn doctor_format_vector_passes_when_all_fields_match_and_fails_closed_on_any_drift() {
+        let matching = serde_json::json!({
+            "schema_version": null,
+            "expected_schema_version": crate::codeintel::SUPPORTED_STORE_SCHEMA,
+            "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+            "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+            "stack_lease_format": devmap_query::stacked::STACK_FORMAT_VERSION,
+            "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
+            "dc_store": dc_store::SCHEMA_VERSION,
+            "workbench_schema": dc_store::workbench::WORKBENCH_SCHEMA,
+        });
+        assert!(
+            check_doctor_format_vector(&parse_doctor_json(&matching)).is_empty(),
+            "matching full format vector should pass"
+        );
+
+        let mut csr_drift = matching.clone();
+        csr_drift["csr_graph_version"] = serde_json::json!(999);
+        let csr_errs = check_doctor_format_vector(&parse_doctor_json(&csr_drift));
+        assert!(
+            csr_errs.iter().any(|e| e.contains("csr_graph_version")),
+            "expected csr_graph_version mismatch, got {csr_errs:?}"
+        );
+
+        let mut missing_epoch = matching.clone();
+        missing_epoch
+            .as_object_mut()
+            .unwrap()
+            .remove("resolution_reuse_epoch");
+        let epoch_errs = check_doctor_format_vector(&parse_doctor_json(&missing_epoch));
+        assert!(
+            epoch_errs
+                .iter()
+                .any(|e| e.contains("resolution_reuse_epoch")),
+            "missing resolution_reuse_epoch must fail closed, got {epoch_errs:?}"
+        );
     }
 
     #[test]
@@ -3325,13 +3669,6 @@ mod tests {
                 cost: "seconds".into(),
             },
             RungStatus {
-                rung: InstallRung::ToolchainRemote,
-                available: true,
-                block: None,
-                command: Some("cargo install --git …".into()),
-                cost: "minutes".into(),
-            },
-            RungStatus {
                 rung: InstallRung::LocalCheckout,
                 available: true,
                 block: None,
@@ -3341,7 +3678,7 @@ mod tests {
         ];
         assert_eq!(
             select_rung_for_test(&rungs),
-            Some(InstallRung::ToolchainRemote)
+            Some(InstallRung::LocalCheckout)
         );
     }
 
@@ -3506,11 +3843,39 @@ doctor) echo '{"schema_version":null,"expected_schema_version":22,"code_graph_sc
 *) echo 'devmap 0.2.3 (store schema 22)';;
 esac"#,
         );
+        let compat_bin = dir.path().join("dc-compat-stub");
+        std::fs::write(
+            &compat_bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
+  exit 0
+fi
+printf '{{"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"{}","ok":false,"status":"incompatible","expected":{{"expected_schema_version":30,"code_graph_schema_version":5}},"reported":{{"expected_schema_version":22,"code_graph_schema_version":2}},"mismatches":[{{"field":"expected_schema_version","expected":30,"reported":22}}],"missing_fields":[],"detail":"devmap expected_schema_version mismatch: expected 30, reported 22","remediation":"Upgrade devmap."}}]}}\n'
+exit 0
+"#,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                binary,
+            ),
+        )
+        .unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&compat_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&compat_bin, perms).unwrap();
+        }
         let cfg = dir.path().join("tools.json");
         let serial = crate::test_support::env::env_serial();
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
             .set("GITPULSE_DEVMAP_BIN", &binary)
+            .set(compat::ENV_COMPAT_BINARY, &compat_bin)
             .invalidating(crate::tool_config::invalidate_cache)
             .invalidating(|| tool_capability::invalidate(ExternalTool::Devmap));
         let outcome = finish_ok(
@@ -3541,33 +3906,271 @@ esac"#,
     }
 
     #[test]
+    #[cfg(unix)]
+    fn verify_devmap_validates_all_five_canonical_schema_fields() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let store = crate::codeintel::SUPPORTED_STORE_SCHEMA;
+        let cg = devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
+        let csr = devmap_store::csr::DC_GRAPH_VERSION;
+        let extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
+        let epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+
+        let run_stub = |json_payload: &str| {
+            let dir = TempDir::new().unwrap();
+            let binary = audit_binary(
+                dir.path(),
+                &format!("printf '%s\\n' '{}'", json_payload.replace('\'', "'\\''")),
+            );
+            let bound = crate::devmap::cli::bind_test_binary(binary);
+            let report = verify_devmap();
+            drop(bound);
+            report
+        };
+
+        // 1. Full matching payload passes.
+        let full = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+            "csr_graph_version": csr,
+            "extraction_schema_version": extraction,
+            "resolution_reuse_epoch": epoch,
+        })
+        .to_string();
+        let ok_report = run_stub(&full);
+        assert!(ok_report.ok, "full schema payload must pass: {ok_report:?}");
+
+        // 2. Missing CSR / extraction / epoch fields (legacy doctor JSON) must fail closed.
+        let legacy = serde_json::json!({
+            "expected_schema_version": store,
+            "code_graph_schema_version": cg,
+        })
+        .to_string();
+        let legacy_report = run_stub(&legacy);
+        assert!(
+            !legacy_report.ok,
+            "legacy doctor payload missing CSR/extraction/epoch must fail: {legacy_report:?}"
+        );
+        assert!(legacy_report.detail.contains("csr_graph_version"));
+        assert!(legacy_report.detail.contains("extraction_schema_version"));
+        assert!(legacy_report.detail.contains("resolution_reuse_epoch"));
+
+        // 3. Mixed-schema: store & code_graph match, but each individual format field diverges.
+        let mixed_cases = [
+            (
+                "code_graph_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg + 1,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "csr_graph_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr.saturating_sub(1),
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "extraction_schema_version",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": "0",
+                    "resolution_reuse_epoch": epoch,
+                }),
+            ),
+            (
+                "resolution_reuse_epoch",
+                serde_json::json!({
+                    "expected_schema_version": store,
+                    "code_graph_schema_version": cg,
+                    "csr_graph_version": csr,
+                    "extraction_schema_version": extraction,
+                    "resolution_reuse_epoch": "0",
+                }),
+            ),
+        ];
+        for (field, payload) in mixed_cases {
+            let report = run_stub(&payload.to_string());
+            assert!(
+                !report.ok,
+                "mixed-schema payload diverging on {field} must fail: {report:?}"
+            );
+            assert!(
+                report.detail.contains(field),
+                "detail must name mismatched field {field}: {}",
+                report.detail
+            );
+        }
+    }
+
+    #[test]
     fn public_urls_are_constants() {
         assert!(PUBLIC_DEVMAP_REPO.contains("DevCouncil"));
         assert!(PUBLIC_MANVI_REPO.contains("Manvi"));
     }
 
     #[test]
-    fn analysis_remote_args_pin_rev_and_explicit_bins() {
-        let rendered: Vec<(String, String)> = DEVCOUNCIL_ANALYSIS_CRATES
-            .iter()
-            .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
-            .collect();
-        assert_eq!(rendered.len(), 4);
-        for (id, cmd) in &rendered {
-            assert!(cmd.contains("--rev"), "{id}: {cmd}");
-            assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
-            assert!(cmd.contains("--locked"), "{id}: {cmd}");
-            assert!(cmd.contains("--force"), "{id}: {cmd}");
+    fn contract_compatibility_enforces_exact_match_and_staged_legacy_warning() {
+        let expected = ExpectedContractManifest {
+            version: "1.0.0".into(),
+            digest: "a".repeat(64),
+        };
+        assert_eq!(
+            evaluate_contract_compatibility(
+                "devmap",
+                &expected,
+                Some("1.0.0"),
+                Some(&"a".repeat(64)),
+                false,
+            ),
+            ContractCheck::Match
+        );
+
+        match evaluate_contract_compatibility(
+            "devmap",
+            &expected,
+            Some("0.9.0"),
+            Some(&"a".repeat(64)),
+            false,
+        ) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(msg.contains("1.0.0"), "missing expected version: {msg}");
+                assert!(msg.contains("0.9.0"), "missing actual version: {msg}");
+            }
+            other => panic!("expected mismatch, got {other:?}"),
         }
-        assert!(rendered[1].1.contains("--bin dcstore dc-store"));
-        assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
-        assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
+
+        match evaluate_contract_compatibility(
+            "manvi",
+            &expected,
+            Some("1.0.0"),
+            Some(&"b".repeat(64)),
+            false,
+        ) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(
+                    msg.contains("aaaaaaaaaaaa"),
+                    "missing expected digest: {msg}"
+                );
+                assert!(msg.contains("bbbbbbbbbbbb"), "missing actual digest: {msg}");
+            }
+            other => panic!("expected digest mismatch, got {other:?}"),
+        }
+
+        match evaluate_contract_compatibility("manvi", &expected, None, None, false) {
+            ContractCheck::LegacyWarning(msg) => {
+                assert!(msg.contains("staged migration"), "{msg}");
+            }
+            other => panic!("expected legacy warning, got {other:?}"),
+        }
+
+        match evaluate_contract_compatibility("manvi", &expected, None, None, true) {
+            ContractCheck::Mismatch(msg) => {
+                assert!(msg.contains("1.0.0"), "{msg}");
+            }
+            other => panic!("expected strict mismatch for legacy binary, got {other:?}"),
+        }
     }
 
     #[test]
-    fn analysis_checkout_targets_require_all_four_crates() {
+    #[cfg(unix)]
+    fn verify_devmap_blocks_incompatible_contract_version_and_accepts_match() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let expected = expected_contract_manifest();
+        let dir = TempDir::new().unwrap();
+        let compat_bin = dir.path().join("dc-compat-stub");
+        std::fs::write(
+            &compat_bin,
+            format!(
+                r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
+  exit 0
+fi
+cat >/dev/null
+printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"/tmp/devmap","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n'
+"#,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                compat::COMPAT_PROTOCOL_VERSION,
+                compat::COMPAT_MANIFEST_DIGEST,
+                crate::codeintel::SUPPORTED_STORE_SCHEMA,
+            ),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = std::fs::metadata(&compat_bin).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&compat_bin, perms).unwrap();
+        }
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set(compat::ENV_COMPAT_BINARY, &compat_bin);
+
+        let mismatch_bin = audit_binary(
+            dir.path(),
+            &format!(
+                r#"printf '{{"expected_schema_version":{},"code_graph_schema_version":2,"contract_package_version":"0.1.0","contract_manifest_digest":"{}"}}\n'"#,
+                crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                expected.digest,
+            ),
+        );
+        let bound = crate::devmap::cli::bind_test_binary(mismatch_bin);
+        let report = verify_devmap();
+        drop(bound);
+        assert!(
+            !report.ok,
+            "mismatched contract version must be blocked: {report:?}"
+        );
+        assert!(
+            report.detail.contains(&expected.version),
+            "{}",
+            report.detail
+        );
+        assert!(report.detail.contains("0.1.0"), "{}", report.detail);
+        assert_eq!(report.contract_package_version.as_deref(), Some("0.1.0"));
+        assert_eq!(
+            report.expected_contract_package_version.as_deref(),
+            Some(expected.version.as_str())
+        );
+
+        let match_bin = audit_binary(
+            dir.path(),
+            &format!(
+                r#"printf '{{"expected_schema_version":{},"code_graph_schema_version":2,"contract_package_version":"{}","contract_manifest_digest":"{}"}}\n'"#,
+                crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                expected.version,
+                expected.digest,
+            ),
+        );
+        let bound = crate::devmap::cli::bind_test_binary(match_bin);
+        let ok_report = verify_devmap();
+        drop(bound);
+        assert!(
+            ok_report.ok,
+            "matching contract version must pass: {ok_report:?}"
+        );
+        assert!(ok_report.contract_compatibility_warning.is_none());
+    }
+
+    #[test]
+    fn analysis_checkout_targets_require_all_five_crates() {
         let tmp = TempDir::new().unwrap();
-        for sub in ["rust/devmap-cli", "rust/dc-verify", "rust/dc-grep"] {
+        for sub in [
+            "rust/devmap-cli",
+            "rust/dc-verify",
+            "rust/dc-grep",
+            "rust/dc-redact-cli",
+        ] {
             let dir = tmp.path().join(sub);
             fs::create_dir_all(&dir).unwrap();
             fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
@@ -3579,7 +4182,7 @@ esac"#,
         fs::create_dir_all(&store).unwrap();
         fs::write(store.join("Cargo.toml"), "[package]\nname=\"dc-store\"\n").unwrap();
         let targets = analysis_checkout_targets(tmp.path()).unwrap();
-        assert_eq!(targets.len(), 4);
+        assert_eq!(targets.len(), 5);
     }
 
     #[test]

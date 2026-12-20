@@ -666,6 +666,9 @@ struct SessionEntry {
     isolation_posture: crate::isolation::policy::IsolationPosture,
     container_lane: Option<Arc<ContainerLaneGuard>>,
     os_sandbox_proxy: Option<Arc<ProxyThreadGuard>>,
+    #[cfg(target_os = "linux")]
+    os_sandbox_slirp: Option<Arc<crate::isolation::os_sandbox::Slirp4netnsGuard>>,
+    os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>>,
     /// [`clock_ms`] when the reader last got output from the child: the
     /// session's own clock for "this terminal has been quiet for".
     last_output_ms: Arc<AtomicU64>,
@@ -702,6 +705,7 @@ struct ContainerLaneState {
     isolated_git: crate::isolation::git_boundary::IsolatedGitLane,
     lane_root: std::path::PathBuf,
     proxy_shutdown: Option<std::sync::mpsc::Sender<()>>,
+    signing_broker_shutdown: Option<std::sync::mpsc::Sender<()>>,
     preserve_on_drop: bool,
 }
 
@@ -794,6 +798,9 @@ impl ContainerLaneGuard {
         if let Some(ref tx) = state.proxy_shutdown {
             let _ = tx.send(());
         }
+        if let Some(ref tx) = state.signing_broker_shutdown {
+            let _ = tx.send(());
+        }
         finalize_container_lane_git(&mut state);
     }
 }
@@ -807,6 +814,175 @@ impl Drop for ContainerLaneGuard {
 struct EgressProxyThread {
     addr: String,
     shutdown: std::sync::mpsc::Sender<()>,
+}
+
+struct SigningBrokerThread {
+    endpoint: String,
+    format: crate::isolation::git_signing_broker::SigningFormat,
+    shutdown: std::sync::mpsc::Sender<()>,
+}
+
+fn spawn_signing_broker_thread(
+    config: crate::isolation::git_signing_broker::SigningBrokerConfig,
+    unix_socket_path: Option<std::path::PathBuf>,
+) -> Result<SigningBrokerThread, String> {
+    let format = config.signer.format();
+    let (ready_tx, ready_rx) = std::sync::mpsc::channel::<Result<String, String>>();
+    let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+    crate::supervisor::spawn_one_of_many(
+        "isolation-git-signing-broker",
+        "isolation git signing broker",
+        move || {
+            let rt = match tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                Ok(rt) => rt,
+                Err(e) => {
+                    let _ =
+                        ready_tx.send(Err(format!("failed to build signing broker runtime: {e}")));
+                    return;
+                }
+            };
+            rt.block_on(async move {
+                let started = match unix_socket_path {
+                    #[cfg(unix)]
+                    Some(ref sock_path) => {
+                        crate::isolation::git_signing_broker::start_signing_broker_unix(
+                            sock_path, config,
+                        )
+                        .await
+                    }
+                    #[cfg(not(unix))]
+                    Some(_) => {
+                        Err("Unix socket signing broker unsupported on this platform".to_owned())
+                    }
+                    None => {
+                        crate::isolation::git_signing_broker::start_signing_broker_tcp(config).await
+                    }
+                };
+                match started {
+                    Ok((handle, server)) => {
+                        let endpoint = handle.endpoint.clone();
+                        let _ = ready_tx.send(Ok(endpoint));
+                        let stop = tokio::task::spawn_blocking(move || {
+                            let _ = stop_rx.recv();
+                        });
+                        tokio::select! {
+                            () = server.serve() => {}
+                            _ = stop => {}
+                        }
+                        handle.shutdown();
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                    }
+                }
+            });
+        },
+    )
+    .map_err(|e| format!("failed to spawn git signing broker thread: {e}"))?;
+
+    let endpoint = ready_rx
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .map_err(|_| "git signing broker startup timed out".to_owned())??;
+    Ok(SigningBrokerThread {
+        endpoint,
+        format,
+        shutdown: stop_tx,
+    })
+}
+
+fn resolve_signing_helper_binary() -> Result<std::path::PathBuf, String> {
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let sibling = dir.join(if cfg!(windows) {
+                "waylode-hook.exe"
+            } else {
+                "waylode-hook"
+            });
+            if sibling.is_file() {
+                return Ok(sibling);
+            }
+        }
+    }
+    Err("Fail-closed: waylode-hook binary not found for scoped git signing helper".to_owned())
+}
+
+fn write_container_signing_helper(dir: &std::path::Path) -> Result<std::path::PathBuf, String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create container signing helper dir: {e}"))?;
+    let helper = dir.join("waylode-git-sign");
+    let script = r#"#!/usr/bin/env python3
+import base64, json, os, socket, sys
+
+ep = os.environ.get("WAYLODE_SIGNING_BROKER", "").strip()
+tok = os.environ.get("WAYLODE_SIGNING_TOKEN", "").strip()
+fmt = os.environ.get("WAYLODE_SIGNING_FORMAT", "").strip().lower()
+if not ep or not tok:
+    sys.stderr.write("waylode-git-sign: scoped signing broker is not configured\n")
+    sys.exit(1)
+
+if fmt == "ssh" or "-Y" in sys.argv[1:]:
+    fmt = "ssh"
+    buf_path = sys.argv[-1]
+    with open(buf_path, "rb") as f:
+        payload = f.read()
+else:
+    fmt = "openpgp"
+    buf_path = None
+    payload = sys.stdin.buffer.read()
+
+req = (json.dumps({
+    "token": tok,
+    "format": fmt,
+    "payload_b64": base64.b64encode(payload).decode("ascii"),
+}) + "\n").encode("utf-8")
+
+if ep.startswith("unix://"):
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(15.0)
+    s.connect(ep[len("unix://"):])
+else:
+    hostport = ep[len("tcp://"):] if ep.startswith("tcp://") else ep
+    host, port = hostport.rsplit(":", 1)
+    s = socket.create_connection((host, int(port)), timeout=15.0)
+
+s.sendall(req)
+data = b""
+while not data.endswith(b"\n"):
+    chunk = s.recv(65536)
+    if not chunk:
+        break
+    data += chunk
+s.close()
+
+resp = json.loads(data.decode("utf-8"))
+if not resp.get("ok"):
+    sys.stderr.write("waylode-git-sign: " + str(resp.get("error", "rejected")) + "\n")
+    sys.exit(1)
+
+sig = base64.b64decode(resp["signature_b64"])
+if fmt == "ssh":
+    with open(buf_path + ".sig", "wb") as f:
+        f.write(sig)
+else:
+    status_b64 = resp.get("status_b64")
+    if status_b64:
+        sys.stderr.buffer.write(base64.b64decode(status_b64))
+    else:
+        sys.stderr.write("[GNUPG:] SIG_CREATED \n")
+    sys.stdout.buffer.write(sig)
+"#;
+    std::fs::write(&helper, script)
+        .map_err(|e| format!("failed to write container signing helper: {e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .map_err(|e| format!("failed to chmod container signing helper: {e}"))?;
+    }
+    Ok(helper)
 }
 
 fn spawn_egress_proxy_thread(
@@ -941,6 +1117,7 @@ fn scrub_inherited_credential_env(
     }
 }
 
+#[cfg(all(test, target_os = "macos"))]
 fn prepare_os_sandbox_pty_command(
     resolved_program: &str,
     is_default_shell: bool,
@@ -950,6 +1127,31 @@ fn prepare_os_sandbox_pty_command(
     spec: &crate::isolation::policy::IsolationSpawnSpec,
     proxy_url_override: Option<&str>,
 ) -> Result<CommandBuilder, String> {
+    prepare_os_sandbox_pty_command_with_fds(
+        resolved_program,
+        is_default_shell,
+        args,
+        env,
+        cwd,
+        spec,
+        proxy_url_override,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn prepare_os_sandbox_pty_command_with_fds(
+    resolved_program: &str,
+    is_default_shell: bool,
+    args: Option<&[String]>,
+    env: Option<&HashMap<String, String>>,
+    cwd: &std::path::Path,
+    spec: &crate::isolation::policy::IsolationSpawnSpec,
+    proxy_url_override: Option<&str>,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
+) -> Result<CommandBuilder, String> {
     let mut inner_args = Vec::new();
     if is_default_shell {
         if let Some(flag) = login_flag(resolved_program) {
@@ -958,7 +1160,13 @@ fn prepare_os_sandbox_pty_command(
     }
     inner_args.extend(args.unwrap_or_default().iter().cloned());
 
-    let wrapped = crate::isolation::os_sandbox::wrap_command(resolved_program, &inner_args, spec)?;
+    let wrapped = crate::isolation::os_sandbox::wrap_command_with_fds(
+        resolved_program,
+        &inner_args,
+        spec,
+        info_fd,
+        block_fd,
+    )?;
     let mut cmd = build_pty_command(
         &wrapped.program,
         false,
@@ -2162,6 +2370,248 @@ impl Drop for SessionSlot {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&self.id);
+        unregister_active_session_cwd(&self.id);
+    }
+}
+
+/// Process-wide map of active PTY session IDs to their canonicalized working
+/// repository roots. Checked by `cow_clone` LRU eviction so an active agent
+/// session's worktree `target/` directory is never evicted mid-flight.
+static ACTIVE_SESSION_CWDS: std::sync::OnceLock<Mutex<HashMap<String, std::path::PathBuf>>> =
+    std::sync::OnceLock::new();
+
+fn active_session_cwds() -> &'static Mutex<HashMap<String, std::path::PathBuf>> {
+    ACTIVE_SESSION_CWDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn register_active_session_cwd(session_id: &str, root: &std::path::Path) {
+    let canonical =
+        crate::engine::process::canonicalize_plain(root).unwrap_or_else(|_| root.to_path_buf());
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert(session_id.to_owned(), canonical);
+}
+
+fn unregister_active_session_cwd(session_id: &str) {
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .remove(session_id);
+}
+
+/// Returns `true` if any active PTY session in this process is rooted at or
+/// inside `worktree`.
+pub(crate) fn has_active_session_in(worktree: &std::path::Path) -> bool {
+    let canonical = crate::engine::process::canonicalize_plain(worktree)
+        .unwrap_or_else(|_| worktree.to_path_buf());
+    active_session_cwds()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .values()
+        .any(|cwd| cwd == &canonical || cwd.starts_with(&canonical) || canonical.starts_with(cwd))
+}
+
+#[cfg(test)]
+pub(crate) struct ActiveSessionCwdGuard {
+    id: String,
+}
+
+#[cfg(test)]
+impl ActiveSessionCwdGuard {
+    pub(crate) fn new(worktree: &std::path::Path) -> Self {
+        let id = format!(
+            "test-active-session-{}",
+            SESSION_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        register_active_session_cwd(&id, worktree);
+        Self { id }
+    }
+}
+
+#[cfg(test)]
+impl Drop for ActiveSessionCwdGuard {
+    fn drop(&mut self) {
+        unregister_active_session_cwd(&self.id);
+    }
+}
+
+/// Logged once per process when `waylode-rustc` is not installed so missing
+/// compiler-cache binaries never spam logs or block agent shell launch.
+static MISSING_WAYLODE_RUSTC_LOGGED: AtomicBool = AtomicBool::new(false);
+
+/// Finds `exe_name` beside `start`, or in the profile directory a cargo test
+/// or bench binary lives under (`target/<profile>/deps/` or
+/// `target/<profile>/build/<pkg>/<hash>/out/`). Mirrors
+/// `waylode-worktree/src/build_cache.rs::find_uplifted_bin`.
+fn find_uplifted_waylode_rustc(
+    start: &std::path::Path,
+    exe_name: &str,
+) -> Option<std::path::PathBuf> {
+    let direct = start.join(exe_name);
+    if direct.is_file() {
+        return Some(direct);
+    }
+    let parent = start.parent()?;
+    let in_parent = parent.join(exe_name);
+    if in_parent.is_file() {
+        return Some(in_parent);
+    }
+    if start.file_name().and_then(|n| n.to_str()) == Some("out") {
+        if let Some(profile) = start.ancestors().nth(4).filter(|_| {
+            start.ancestors().nth(3).and_then(|p| p.file_name()) == Some("build".as_ref())
+        }) {
+            let in_profile = profile.join(exe_name);
+            if in_profile.is_file() {
+                return Some(in_profile);
+            }
+        }
+    }
+    None
+}
+
+/// Locates the `waylode-rustc` compiler wrapper binary via `WAYLODE_RUSTC_BIN`
+/// / `GITPULSE_RUSTC_BIN`, beside the current executable, or on `PATH`.
+pub(crate) fn resolve_waylode_rustc_bin() -> Option<std::path::PathBuf> {
+    if let Some(explicit) = crate::env_compat::var_compat("WAYLODE_RUSTC_BIN", "GITPULSE_RUSTC_BIN")
+    {
+        let p = std::path::PathBuf::from(explicit.trim());
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    let exe_names: &[&str] = if cfg!(windows) {
+        &["waylode-rustc.exe", "gitpulse-rustc.exe"]
+    } else {
+        &["waylode-rustc", "gitpulse-rustc"]
+    };
+    if let Ok(cur_exe) = std::env::current_exe() {
+        if let Some(dir) = cur_exe.parent() {
+            for exe_name in exe_names {
+                if let Some(found) = find_uplifted_waylode_rustc(dir, exe_name) {
+                    return Some(found);
+                }
+            }
+        }
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            for exe_name in exe_names {
+                let candidate = dir.join(exe_name);
+                if candidate.is_file() {
+                    return Some(candidate);
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Reports whether automatic `waylode-rustc` shell cache wiring is available on
+/// this host for diagnostics (`StorageHygieneSummary` and `CacheReport`).
+pub(crate) fn cache_wiring_status() -> &'static str {
+    if resolve_waylode_rustc_bin().is_some() {
+        "active"
+    } else {
+        "unavailable"
+    }
+}
+
+/// Resolves `<git-common-dir>/gitpulse/build-cache` for a repository or worktree.
+fn resolve_repo_build_cache_dir(repo: &std::path::Path) -> Option<std::path::PathBuf> {
+    let common_dir = crate::engine::git_cli::resolve_git_common_dir(repo).ok()?;
+    Some(common_dir.join("gitpulse").join("build-cache"))
+}
+
+/// Computes the shared build-cache environment variables to inject into an
+/// agent PTY shell, preserving any explicit overrides already present in
+/// `env_lookup`.
+///
+/// - Injects `RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`,
+///   `WAYLODE_WORKTREE_ROOT`, and `CARGO_INCREMENTAL=0` when `waylode_rustc`
+///   is available and the user has not set explicit overrides.
+/// - Injects `PNPM_STORE_DIR` and `UV_CACHE_DIR` when resolved and not
+///   already overridden by the user.
+fn agent_build_cache_env<'a>(
+    env_lookup: impl Fn(&str) -> Option<String>,
+    repo_root: &std::path::Path,
+    waylode_rustc: Option<&std::path::Path>,
+    build_cache_dir: Option<&std::path::Path>,
+    pnpm_store_dir: Option<&std::path::Path>,
+    uv_cache_dir: Option<&std::path::Path>,
+) -> Vec<(&'a str, String)> {
+    let is_set = |key: &str| {
+        env_lookup(key)
+            .map(|v| !v.trim().is_empty())
+            .unwrap_or(false)
+    };
+    let mut pairs: Vec<(&'a str, String)> = Vec::new();
+
+    if let Some(wrapper) = waylode_rustc {
+        if !is_set("RUSTC_WRAPPER") {
+            pairs.push(("RUSTC_WRAPPER", wrapper.to_string_lossy().into_owned()));
+            if !is_set("CARGO_INCREMENTAL") {
+                pairs.push(("CARGO_INCREMENTAL", "0".to_owned()));
+            }
+        }
+        if !is_set("WAYLODE_BUILD_CACHE_DIR") && !is_set("GITPULSE_BUILD_CACHE_DIR") {
+            if let Some(cache_dir) = build_cache_dir {
+                pairs.push((
+                    "WAYLODE_BUILD_CACHE_DIR",
+                    cache_dir.to_string_lossy().into_owned(),
+                ));
+            }
+        }
+        if !is_set("WAYLODE_WORKTREE_ROOT") && !is_set("GITPULSE_WORKTREE_ROOT") {
+            pairs.push((
+                "WAYLODE_WORKTREE_ROOT",
+                repo_root.to_string_lossy().into_owned(),
+            ));
+        }
+    } else if !MISSING_WAYLODE_RUSTC_LOGGED.swap(true, Ordering::Relaxed) {
+        log::info!(
+            target: "terminal",
+            "waylode-rustc binary not found; skipping RUSTC_WRAPPER injection for agent shells"
+        );
+    }
+
+    if !is_set("PNPM_STORE_DIR") {
+        if let Some(dir) = pnpm_store_dir {
+            pairs.push(("PNPM_STORE_DIR", dir.to_string_lossy().into_owned()));
+        }
+    }
+    if !is_set("UV_CACHE_DIR") {
+        if let Some(dir) = uv_cache_dir {
+            pairs.push(("UV_CACHE_DIR", dir.to_string_lossy().into_owned()));
+        }
+    }
+
+    pairs
+}
+
+/// Applies shared build-cache environment variables to an agent PTY command
+/// without clobbering any explicit host or caller overrides.
+fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+    let waylode_rustc = resolve_waylode_rustc_bin();
+    let build_cache_dir = waylode_rustc
+        .as_ref()
+        .and_then(|_| resolve_repo_build_cache_dir(repo));
+    let pnpm_store_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("pnpm");
+    let uv_cache_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("uv");
+    let pairs = agent_build_cache_env(
+        |key| {
+            cmd.get_env(key)
+                .map(|v| v.to_string_lossy().into_owned())
+                .or_else(|| std::env::var(key).ok())
+        },
+        repo,
+        waylode_rustc.as_deref(),
+        build_cache_dir.as_deref(),
+        pnpm_store_dir.as_deref(),
+        uv_cache_dir.as_deref(),
+    );
+    for (name, value) in pairs {
+        cmd.env(name, value);
     }
 }
 
@@ -5178,8 +5628,16 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         });
     let mut container_lane: Option<Arc<ContainerLaneGuard>> = None;
     let mut os_sandbox_proxy: Option<Arc<ProxyThreadGuard>> = None;
+    #[cfg(target_os = "linux")]
+    let mut os_sandbox_slirp: Option<Arc<crate::isolation::os_sandbox::Slirp4netnsGuard>> = None;
+    #[cfg(target_os = "linux")]
+    let mut slirp_pending: Option<(
+        crate::isolation::os_sandbox::BwrapSlirpPipes,
+        crate::isolation::policy::IsolationSpawnSpec,
+    )> = None;
+    let mut os_sandbox_signing_broker: Option<Arc<ProxyThreadGuard>> = None;
     // Judged from the spec as launched: the OS sandbox branch replaces it once
-    // it knows the proxy it started.
+    // it knows the proxy it started (and on Linux, after slirp4netns is verified).
     let mut effective_isolation = isolation
         .as_ref()
         .map(crate::isolation::policy::IsolationSpawnSpec::effective);
@@ -5203,8 +5661,62 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 effective_spec.egress_proxy_addr = Some(proxy.addr);
                 os_sandbox_proxy = Some(Arc::new(ProxyThreadGuard::new(proxy.shutdown)));
             }
+            let mut signing_env: Vec<(String, String)> = Vec::new();
+            if effective_spec.scoped_git_signing {
+                let lane_id = effective_spec
+                    .lane_id
+                    .clone()
+                    .unwrap_or_else(|| session_id.clone());
+                let signing_token = crate::terminal::orchestrate::mint_session_token()?;
+                let host_signer =
+                    crate::isolation::git_signing_broker::HostSigner::from_host_git_config(&repo)
+                        .map_err(CommandError::plain)?;
+                let helper_bin = resolve_signing_helper_binary().map_err(CommandError::plain)?;
+                let signing_dir = crate::isolation::git_boundary::default_container_lane_root(
+                    &format!("sign-{lane_id}"),
+                );
+                let wrapper_path =
+                    crate::isolation::git_signing_broker::write_lane_signing_wrapper(
+                        &signing_dir,
+                        &helper_bin,
+                    )
+                    .map_err(CommandError::plain)?;
+                let sock_path = signing_dir.join("broker.sock");
+                let broker = spawn_signing_broker_thread(
+                    crate::isolation::git_signing_broker::SigningBrokerConfig {
+                        lane_id,
+                        lane_repo_dir: Some(repo.clone()),
+                        auth_token: signing_token.clone(),
+                        signer: host_signer,
+                        audit: crate::isolation::effective::global_signing_audit_log().clone(),
+                    },
+                    Some(sock_path),
+                )
+                .map_err(CommandError::plain)?;
+                effective_spec.signing_broker_endpoint = Some(broker.endpoint.clone());
+                signing_env = crate::isolation::git_signing_broker::signing_lane_env(
+                    &broker.endpoint,
+                    &signing_token,
+                    broker.format,
+                    &wrapper_path,
+                );
+                os_sandbox_signing_broker = Some(Arc::new(ProxyThreadGuard::new(broker.shutdown)));
+            }
             effective_isolation = Some(effective_spec.effective());
-            prepare_os_sandbox_pty_command(
+            #[cfg(target_os = "linux")]
+            let (info_fd, block_fd) =
+                if crate::isolation::os_sandbox::requires_slirp4netns(&effective_spec) {
+                    let pipes = crate::isolation::os_sandbox::BwrapSlirpPipes::new()
+                        .map_err(CommandError::plain)?;
+                    let fds = (Some(pipes.info_write_fd()), Some(pipes.block_read_fd()));
+                    slirp_pending = Some((pipes, effective_spec.clone()));
+                    fds
+                } else {
+                    (None, None)
+                };
+            #[cfg(not(target_os = "linux"))]
+            let (info_fd, block_fd) = (None, None);
+            let mut sandbox_cmd = prepare_os_sandbox_pty_command_with_fds(
                 &resolved,
                 is_default_shell,
                 args.as_deref(),
@@ -5212,8 +5724,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 &start,
                 &effective_spec,
                 proxy_url_override.as_deref(),
+                info_fd,
+                block_fd,
             )
-            .map_err(CommandError::plain)?
+            .map_err(CommandError::plain)?;
+            for (k, v) in signing_env {
+                sandbox_cmd.env(k, v);
+            }
+            sandbox_cmd
         } else if spec.posture == crate::isolation::policy::IsolationPosture::Container {
             let audit = crate::isolation::devcontainer::audit_devcontainer_in_repo(&repo, true)
                 .map_err(CommandError::plain)?;
@@ -5281,8 +5799,10 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 });
 
             let mut proxy_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
+            let mut signing_broker_shutdown: Option<std::sync::mpsc::Sender<()>> = None;
             let mut egress_proxy_addr = spec.egress_proxy_addr.clone();
             let mut container_env: HashMap<String, String> = HashMap::new();
+            let mut extra_ro_mounts: Vec<String> = Vec::new();
             if spec.starts_egress_proxy() {
                 let secrets = collect_proxy_secrets(&spec.egress, env.as_ref());
                 let proxy_auth_token = crate::terminal::orchestrate::mint_session_token()
@@ -5313,6 +5833,70 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 egress_proxy_addr = Some(proxy.addr);
                 proxy_shutdown = Some(proxy.shutdown);
             }
+            for (k, v) in isolated_git.git_identity_env() {
+                container_env.entry(k).or_insert(v);
+            }
+            if spec.scoped_git_signing {
+                let signing_token = crate::terminal::orchestrate::mint_session_token()
+                    .inspect_err(|_| {
+                        if let Some(ref tx) = proxy_shutdown {
+                            let _ = tx.send(());
+                        }
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                    })?;
+                let host_signer =
+                    match crate::isolation::git_signing_broker::HostSigner::from_host_git_config(
+                        &repo,
+                    ) {
+                        Ok(s) => s,
+                        Err(err) => {
+                            if let Some(tx) = proxy_shutdown {
+                                let _ = tx.send(());
+                            }
+                            let _ = std::fs::remove_dir_all(&lane_root);
+                            return Err(CommandError::plain(err));
+                        }
+                    };
+                let signing_dir = lane_root.join("signing");
+                if let Err(err) = write_container_signing_helper(&signing_dir) {
+                    if let Some(tx) = proxy_shutdown {
+                        let _ = tx.send(());
+                    }
+                    let _ = std::fs::remove_dir_all(&lane_root);
+                    return Err(CommandError::plain(err));
+                }
+                let broker = match spawn_signing_broker_thread(
+                    crate::isolation::git_signing_broker::SigningBrokerConfig {
+                        lane_id: lane_id.clone(),
+                        lane_repo_dir: Some(isolated_git.clone_dir.clone()),
+                        auth_token: signing_token.clone(),
+                        signer: host_signer,
+                        audit: crate::isolation::effective::global_signing_audit_log().clone(),
+                    },
+                    None,
+                ) {
+                    Ok(b) => b,
+                    Err(err) => {
+                        if let Some(tx) = proxy_shutdown {
+                            let _ = tx.send(());
+                        }
+                        let _ = std::fs::remove_dir_all(&lane_root);
+                        return Err(CommandError::plain(err));
+                    }
+                };
+                let container_endpoint =
+                    broker.endpoint.replace("127.0.0.1", "host.docker.internal");
+                extra_ro_mounts.push(format!("{}:/run/waylode-signing:ro", signing_dir.display()));
+                for (k, v) in crate::isolation::git_signing_broker::signing_lane_env(
+                    &container_endpoint,
+                    &signing_token,
+                    broker.format,
+                    std::path::Path::new("/run/waylode-signing/waylode-git-sign"),
+                ) {
+                    container_env.insert(k, v);
+                }
+                signing_broker_shutdown = Some(broker.shutdown);
+            }
 
             if let Err(err) =
                 backend.start_lane(&crate::isolation::backend::ContainerLaunchConfig {
@@ -5327,11 +5911,14 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                     egress_proxy_addr,
                     env: container_env,
                     command: vec!["sleep".to_owned(), "infinity".to_owned()],
-                    extra_ro_mounts: Vec::new(),
+                    extra_ro_mounts,
                     use_linux_named_caches: true,
                 })
             {
                 if let Some(tx) = proxy_shutdown {
+                    let _ = tx.send(());
+                }
+                if let Some(tx) = signing_broker_shutdown {
                     let _ = tx.send(());
                 }
                 let _ = std::fs::remove_dir_all(&lane_root);
@@ -5343,6 +5930,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 isolated_git,
                 lane_root,
                 proxy_shutdown,
+                signing_broker_shutdown,
                 preserve_on_drop: false,
             })));
             let cli = backend.kind().cli_binary().unwrap_or("docker");
@@ -5481,7 +6069,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         };
         #[cfg(not(unix))]
         let enabled = false;
-        let config = crate::tool_config::default_config_dir();
+        let config = crate::path_layout::state_dir();
         for (name, value) in
             crate::sysload::lease::launch_env(config.as_deref(), existing.as_deref(), enabled)
         {
@@ -5490,6 +6078,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                 None => cmd.env_remove(name),
             }
         }
+    }
+    if launcher_kind(&resolved).is_some() || run_id.is_some() {
+        inject_agent_build_cache_env(&mut cmd, &repo);
     }
     if let Some(observer) = &observer {
         observer.before_spawn(&session_id)?;
@@ -5510,11 +6101,27 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     // set in two non-atomic `fcntl` calls.
     let spawn_result =
         crate::repository_trust::require_unsubstitutable_dir(&repo).and_then(|_anchored| {
-            crate::procguard::with_inheritance_lock(|| pair.slave.spawn_command(cmd))
-                .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
-                .map_err(CommandError::from)
+            crate::procguard::with_inheritance_lock(|| {
+                #[cfg(target_os = "linux")]
+                if let Some((ref pipes, _)) = slirp_pending {
+                    if let Err(err) = pipes.make_child_ends_inheritable() {
+                        return Err(CommandError::plain(err));
+                    }
+                }
+                let res = pair
+                    .slave
+                    .spawn_command(cmd)
+                    .map_err(|error| format!("Failed to spawn process '{shell}': {error}"))
+                    .map_err(CommandError::from);
+                #[cfg(target_os = "linux")]
+                if let Some((ref mut pipes, _)) = slirp_pending {
+                    pipes.close_child_ends();
+                }
+                res
+            })
         });
-    let child = match spawn_result {
+    #[cfg(target_os = "linux")]
+    let mut child = match spawn_result {
         Ok(child) => child,
         Err(reason) => {
             if let Some(ref lane) = container_lane {
@@ -5529,6 +6136,57 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             return Err(reason);
         }
     };
+    #[cfg(not(target_os = "linux"))]
+    let child = match spawn_result {
+        Ok(child) => child,
+        Err(reason) => {
+            if let Some(ref lane) = container_lane {
+                lane.stop();
+            }
+            if let Some(ref proxy) = os_sandbox_proxy {
+                proxy.stop();
+            }
+            if let Some(ref broker) = os_sandbox_signing_broker {
+                broker.stop();
+            }
+            if let Some(observer) = &observer {
+                observer.spawn_failed(&session_id, reason.message());
+            }
+            return Err(reason);
+        }
+    };
+    #[cfg(target_os = "linux")]
+    if let Some((pipes, mut pending_spec)) = slirp_pending.take() {
+        let proxy_addr = pending_spec
+            .egress_proxy_addr
+            .as_deref()
+            .unwrap_or_default();
+        match crate::isolation::os_sandbox::attach_slirp4netns(
+            pipes,
+            proxy_addr,
+            crate::isolation::os_sandbox::DEFAULT_SLIRP4NETNS_TIMEOUT,
+        ) {
+            Ok(guard) => {
+                os_sandbox_slirp = Some(Arc::new(guard));
+                pending_spec.slirp4netns_verified = true;
+                effective_isolation = Some(pending_spec.effective());
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                if let Some(ref proxy) = os_sandbox_proxy {
+                    proxy.stop();
+                }
+                if let Some(ref broker) = os_sandbox_signing_broker {
+                    broker.stop();
+                }
+                if let Some(observer) = &observer {
+                    observer.spawn_failed(&session_id, &err);
+                }
+                return Err(CommandError::plain(err));
+            }
+        }
+    }
     // Read now, while the child cannot have been reaped: what a task run
     // records its start with, here or, through the host's reply, in the app.
     let identity = process_identity(child.process_id());
@@ -5617,6 +6275,9 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         isolation_posture,
         container_lane: container_lane.clone(),
         os_sandbox_proxy: os_sandbox_proxy.clone(),
+        #[cfg(target_os = "linux")]
+        os_sandbox_slirp: os_sandbox_slirp.clone(),
+        os_sandbox_signing_broker: os_sandbox_signing_broker.clone(),
         last_output_ms: last_output_ms.clone(),
     };
 
@@ -5633,12 +6294,20 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if let Some(ref lane) = container_lane {
                 lane.stop();
             }
+            #[cfg(target_os = "linux")]
+            if let Some(ref slirp) = os_sandbox_slirp {
+                slirp.stop();
+            }
             if let Some(ref proxy) = os_sandbox_proxy {
                 proxy.stop();
+            }
+            if let Some(ref broker) = os_sandbox_signing_broker {
+                broker.stop();
             }
             return Err(format!("Terminal session '{session_id}' already exists").into());
         }
         guard.insert(session_id.clone(), entry);
+        register_active_session_cwd(&session_id, &repo);
     }
 
     // Reader thread: streams output to the session's view through its output sink.
@@ -6233,8 +6902,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
                         if let Some(lane) = entry.container_lane {
                             lane.stop();
                         }
+                        #[cfg(target_os = "linux")]
+                        if let Some(slirp) = entry.os_sandbox_slirp {
+                            slirp.stop();
+                        }
                         if let Some(proxy) = entry.os_sandbox_proxy {
                             proxy.stop();
+                        }
+                        if let Some(broker) = entry.os_sandbox_signing_broker {
+                            broker.stop();
                         }
                     }
                     thread_orchestration.mark_ended(&sid_for_exit, payload.exit_code);
@@ -6264,8 +6940,15 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
             if let Some(lane) = entry.container_lane {
                 lane.stop();
             }
+            #[cfg(target_os = "linux")]
+            if let Some(slirp) = entry.os_sandbox_slirp {
+                slirp.stop();
+            }
             if let Some(proxy) = entry.os_sandbox_proxy {
                 proxy.stop();
+            }
+            if let Some(broker) = entry.os_sandbox_signing_broker {
+                broker.stop();
             }
         }
         dead.store(true, Ordering::SeqCst);
@@ -9040,6 +9723,9 @@ mod tests {
             provider: None,
             egress_proxy_addr: None,
             degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         }
     }
 
@@ -14820,6 +15506,9 @@ mod tests {
                 provider: Some("grok".into()),
                 egress_proxy_addr: (mode == EgressMode::Allowlist).then(|| "127.0.0.1:4555".into()),
                 degraded_reason: None,
+                slirp4netns_verified: false,
+                scoped_git_signing: false,
+                signing_broker_endpoint: None,
             };
 
             let proxy_override =
@@ -14939,6 +15628,9 @@ mod tests {
             provider: Some("grok".into()),
             egress_proxy_addr: Some("127.0.0.1:4555".into()),
             degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
         };
         let cmd = super::prepare_os_sandbox_pty_command(
             "/bin/sh",
@@ -15072,6 +15764,7 @@ mod tests {
             isolated_git: dirty_git,
             lane_root: dirty_lane_root.clone(),
             proxy_shutdown: None,
+            signing_broker_shutdown: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut dirty_state);
@@ -15095,11 +15788,228 @@ mod tests {
             isolated_git: clean_git,
             lane_root: clean_lane_root.clone(),
             proxy_shutdown: None,
+            signing_broker_shutdown: None,
             preserve_on_drop: false,
         };
         super::finalize_container_lane_git(&mut clean_state);
         assert!(!clean_state.preserve_on_drop);
         drop(clean_state);
         assert!(!clean_lane_root.exists());
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn dropping_slirp4netns_guard_terminates_sidecar_without_orphan() {
+        use crate::isolation::os_sandbox::{
+            attach_slirp4netns, wrap_command_with_fds, BwrapSlirpPipes,
+            DEFAULT_SLIRP4NETNS_TIMEOUT, LINUX_BWRAP, LINUX_SLIRP4NETNS,
+        };
+        use crate::isolation::policy::{
+            EgressMode, EgressPolicy, IsolationPosture, IsolationSpawnSpec, SandboxOwner,
+        };
+
+        if !std::path::Path::new(LINUX_BWRAP).is_file()
+            || !std::path::Path::new(LINUX_SLIRP4NETNS).is_file()
+        {
+            return;
+        }
+
+        let dummy_proxy = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let proxy_addr = dummy_proxy.local_addr().unwrap().to_string();
+        let tmp = tempfile::tempdir().unwrap();
+        let spec = IsolationSpawnSpec {
+            posture: IsolationPosture::Contained,
+            owner: SandboxOwner::WaylodeBwrap,
+            runtime: Default::default(),
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.example.com".into()],
+                ..Default::default()
+            },
+            limits: Default::default(),
+            repo_root: Some(tmp.path().to_string_lossy().into_owned()),
+            git_common_dir: None,
+            deny_read: vec![],
+            deny_write: vec![],
+            allow_write: vec![tmp.path().to_string_lossy().into_owned()],
+            claude_settings_json: None,
+            devcontainer_path: None,
+            lane_id: None,
+            provider: Some("grok".into()),
+            egress_proxy_addr: Some(proxy_addr.clone()),
+            degraded_reason: None,
+            slirp4netns_verified: false,
+            scoped_git_signing: false,
+            signing_broker_endpoint: None,
+        };
+
+        let mut pipes = BwrapSlirpPipes::new().unwrap();
+        let wrapped = wrap_command_with_fds(
+            "/bin/sleep",
+            &["30".to_owned()],
+            &spec,
+            Some(pipes.info_write_fd()),
+            Some(pipes.block_read_fd()),
+        )
+        .unwrap();
+        let mut cmd = std::process::Command::new(&wrapped.program);
+        cmd.args(&wrapped.args)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null());
+        let mut bwrap_child = crate::procguard::with_inheritance_lock(|| {
+            pipes.make_child_ends_inheritable().unwrap();
+            // Already serialized under procguard::with_inheritance_lock.
+            #[allow(clippy::disallowed_methods)]
+            let res = cmd.spawn();
+            pipes.close_child_ends();
+            res
+        })
+        .unwrap();
+
+        let guard = attach_slirp4netns(pipes, &proxy_addr, DEFAULT_SLIRP4NETNS_TIMEOUT).unwrap();
+        let slirp_pid = guard.child_pid();
+
+        // Sidecar must be alive before guard drop.
+        assert_eq!(
+            unsafe { libc::kill(slirp_pid as libc::pid_t, 0) },
+            0,
+            "slirp4netns pid {slirp_pid} should be alive while guard is held"
+        );
+
+        // Dropping the guard must terminate and reap slirp4netns cleanly.
+        drop(guard);
+        let rc = unsafe { libc::kill(slirp_pid as libc::pid_t, 0) };
+        let err = std::io::Error::last_os_error();
+        assert!(
+            rc != 0 && err.raw_os_error() == Some(libc::ESRCH),
+            "slirp4netns pid {slirp_pid} must not remain after guard drop (rc={rc}, err={err})"
+        );
+
+        let _ = bwrap_child.kill();
+        let _ = bwrap_child.wait();
+    }
+
+    #[test]
+    fn agent_build_cache_env_injects_defaults_and_respects_user_overrides() {
+        let repo = std::path::Path::new("/tmp/wt-repo");
+        let wrapper = std::path::Path::new("/opt/bin/waylode-rustc");
+        let build_cache = std::path::Path::new("/tmp/repo/.git/gitpulse/build-cache");
+        let pnpm_store = std::path::Path::new("/home/dev/.local/share/pnpm/store");
+        let uv_cache = std::path::Path::new("/home/dev/.cache/uv");
+
+        // 1. Defaults injected when no overrides exist and waylode-rustc is present.
+        let injected: HashMap<&str, String> = super::agent_build_cache_env(
+            |_| None,
+            repo,
+            Some(wrapper),
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert_eq!(
+            injected.get("RUSTC_WRAPPER").map(String::as_str),
+            Some("/opt/bin/waylode-rustc")
+        );
+        assert_eq!(
+            injected.get("CARGO_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            injected.get("WAYLODE_BUILD_CACHE_DIR").map(String::as_str),
+            Some("/tmp/repo/.git/gitpulse/build-cache")
+        );
+        assert_eq!(
+            injected.get("WAYLODE_WORKTREE_ROOT").map(String::as_str),
+            Some("/tmp/wt-repo")
+        );
+        assert_eq!(
+            injected.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/home/dev/.local/share/pnpm/store")
+        );
+        assert_eq!(
+            injected.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/home/dev/.cache/uv")
+        );
+
+        // 2. Explicit user overrides are preserved (including RUSTC_WRAPPER,
+        //    PNPM_STORE_DIR, UV_CACHE_DIR, and CARGO_INCREMENTAL).
+        let overrides: HashMap<&str, &str> = HashMap::from([
+            ("RUSTC_WRAPPER", "/usr/local/bin/sccache"),
+            ("PNPM_STORE_DIR", "/custom/pnpm"),
+            ("UV_CACHE_DIR", "/custom/uv"),
+        ]);
+        let with_overrides: HashMap<&str, String> = super::agent_build_cache_env(
+            |k| overrides.get(k).map(|v| (*v).to_owned()),
+            repo,
+            Some(wrapper),
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert!(!with_overrides.contains_key("RUSTC_WRAPPER"));
+        assert!(!with_overrides.contains_key("CARGO_INCREMENTAL"));
+        assert!(!with_overrides.contains_key("PNPM_STORE_DIR"));
+        assert!(!with_overrides.contains_key("UV_CACHE_DIR"));
+        assert_eq!(
+            with_overrides
+                .get("WAYLODE_BUILD_CACHE_DIR")
+                .map(String::as_str),
+            Some("/tmp/repo/.git/gitpulse/build-cache")
+        );
+        assert_eq!(
+            with_overrides
+                .get("WAYLODE_WORKTREE_ROOT")
+                .map(String::as_str),
+            Some("/tmp/wt-repo")
+        );
+
+        // 3. Missing waylode-rustc skips RUSTC_WRAPPER and CARGO_INCREMENTAL
+        //    cleanly while still wiring pnpm and uv shared caches.
+        let without_wrapper: HashMap<&str, String> = super::agent_build_cache_env(
+            |_| None,
+            repo,
+            None,
+            Some(build_cache),
+            Some(pnpm_store),
+            Some(uv_cache),
+        )
+        .into_iter()
+        .collect();
+        assert!(!without_wrapper.contains_key("RUSTC_WRAPPER"));
+        assert!(!without_wrapper.contains_key("CARGO_INCREMENTAL"));
+        assert!(!without_wrapper.contains_key("WAYLODE_BUILD_CACHE_DIR"));
+        assert_eq!(
+            without_wrapper.get("PNPM_STORE_DIR").map(String::as_str),
+            Some("/home/dev/.local/share/pnpm/store")
+        );
+        assert_eq!(
+            without_wrapper.get("UV_CACHE_DIR").map(String::as_str),
+            Some("/home/dev/.cache/uv")
+        );
+    }
+
+    #[test]
+    fn inject_agent_build_cache_env_applies_to_command_builder() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        crate::test_support::git_in(&repo, &["init"]);
+        let mut cmd = CommandBuilder::new("sh");
+        cmd.env("PNPM_STORE_DIR", "/user/custom/pnpm");
+        super::inject_agent_build_cache_env(&mut cmd, &repo);
+        assert_eq!(
+            cmd.get_env("PNPM_STORE_DIR").and_then(|v| v.to_str()),
+            Some("/user/custom/pnpm"),
+            "explicit user PNPM_STORE_DIR must be preserved"
+        );
+        assert!(
+            cmd.get_env("UV_CACHE_DIR").is_some(),
+            "UV_CACHE_DIR should be wired by default"
+        );
     }
 }

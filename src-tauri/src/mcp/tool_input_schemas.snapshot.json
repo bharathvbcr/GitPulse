@@ -96,6 +96,39 @@
     ],
     "type": "object"
   },
+  "devmap_blast": {
+    "additionalProperties": false,
+    "properties": {
+      "at": {
+        "description": "An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "depth": {
+        "description": "Maximum traversal depth (default 3). A walk stopped by this cap sets walk_incomplete.",
+        "maximum": 64,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "since": {
+        "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both. (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "devmap_clones": {
     "additionalProperties": false,
     "properties": {
@@ -1642,6 +1675,10 @@
   "waylode_change_context": {
     "additionalProperties": false,
     "properties": {
+      "include_blast": {
+        "description": "When true, compute a bounded DevMap symbol blast summary and index freshness status for this worktree (default false; omitted or false runs zero DevMap queries)",
+        "type": "boolean"
+      },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
         "maxLength": 4096,
@@ -1914,7 +1951,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2371,6 +2408,10 @@
         "maxItems": 64,
         "type": "array"
       },
+      "force": {
+        "description": "Override the 3-layer preflight conflict gate when true (default false refuses on conflict without mutating worktrees or task state)",
+        "type": "boolean"
+      },
       "from_agent": {
         "description": "Orchestrator or sender agent identifier (at most 128 bytes, UTF-8)",
         "maxLength": 128,
@@ -2449,18 +2490,19 @@
     "additionalProperties": false,
     "properties": {
       "action": {
-        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, or 'drop' a proposal ref via CAS",
+        "description": "Action to perform: 'list' proposals, 'read' a proposal package, 'decide' auto-land eligibility, 'drop' a proposal ref via CAS, or 'land' a verified resolved proposal via CAS",
         "enum": [
           "list",
           "read",
           "decide",
-          "drop"
+          "drop",
+          "land"
         ],
         "maxLength": 32,
         "type": "string"
       },
       "branch": {
-        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop) (at most 256 bytes, UTF-8)",
+        "description": "Optional branch filter (for list) or branch name (with source_oid for read/drop, or fallback target_branch for land) (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2471,8 +2513,26 @@
         "minLength": 1,
         "type": "string"
       },
+      "commit_message": {
+        "description": "Optional commit message subject for action 'land' (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_proposal_commit_oid": {
+        "description": "Optional expected proposal commit OID for CAS check on action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "expected_target_tip_oid": {
+        "description": "Optional expected target branch tip OID for CAS check on action 'land' (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
       "held": {
-        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' (default false)",
+        "description": "Whether any conflicted file has a hold/disagreement for action 'decide' or 'land' (default false)",
         "type": "boolean"
       },
       "include_blobs": {
@@ -2494,7 +2554,7 @@
         "type": "boolean"
       },
       "ref_name": {
-        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop (at most 256 bytes, UTF-8)",
+        "description": "Exact proposal ref (refs/gitpulse/proposals/<hash16>/<oid>) for read/drop/land (at most 256 bytes, UTF-8)",
         "maxLength": 256,
         "minLength": 1,
         "type": "string"
@@ -2505,8 +2565,76 @@
         "minLength": 1,
         "type": "string"
       },
+      "requested_by": {
+        "description": "Optional Requested-By trailer value for the landed commit on action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "resolutions": {
+        "description": "Optional per-file resolution choices for action 'land' when building the resolved tree",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "choice": {
+              "description": "Resolution choice: 'accept_proposal', 'ours', or 'theirs'",
+              "enum": [
+                "accept_proposal",
+                "ours",
+                "theirs"
+              ],
+              "maxLength": 32,
+              "type": "string"
+            },
+            "file_path": {
+              "description": "Repo-relative conflicted file path (at most 1024 bytes, UTF-8)",
+              "maxLength": 1024,
+              "minLength": 1,
+              "type": "string"
+            },
+            "hold_reason": {
+              "description": "Optional non-empty hold reason; any held file blocks landing (at most 512 bytes, UTF-8)",
+              "maxLength": 512,
+              "minLength": 1,
+              "type": "string"
+            },
+            "revision": {
+              "description": "Optional optimistic-concurrency file revision from proposal snapshot (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "file_path",
+            "choice"
+          ],
+          "type": "object"
+        },
+        "maxItems": 512,
+        "minItems": 1,
+        "type": "array"
+      },
+      "resolver": {
+        "description": "Optional Resolver trailer value for the landed commit on action 'land' (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
       "source_oid": {
-        "description": "40-character commit OID for read/drop when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "description": "40-character commit OID for read/drop/land when ref_name is omitted (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target branch to land into for action 'land' (falls back to branch when omitted) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "tree_oid": {
+        "description": "Pre-built resolved Git tree OID (40/64-char lowercase hex) for action 'land' (at most 64 bytes, UTF-8)",
         "maxLength": 64,
         "minLength": 1,
         "type": "string"
@@ -2688,6 +2816,87 @@
     ],
     "type": "object"
   },
+  "waylode_merge_queue_plan": {
+    "additionalProperties": false,
+    "properties": {
+      "budget_ms": {
+        "description": "Wall-clock planning budget in milliseconds (default 2000, max 15000)",
+        "maximum": 15000,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "external_conflicts": {
+        "description": "Optional external conflict pairs (e.g. from git merge-tree) to incorporate into the conflict matrix",
+        "items": {
+          "additionalProperties": false,
+          "properties": {
+            "paths": {
+              "description": "Optional conflicting repo-relative file paths (each item at most 512 bytes, UTF-8)",
+              "items": {
+                "maxLength": 512,
+                "type": "string"
+              },
+              "maxItems": 128,
+              "type": "array"
+            },
+            "source": {
+              "description": "Optional conflict source label (default 'git_merge_tree') (at most 128 bytes, UTF-8)",
+              "maxLength": 128,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target_a": {
+              "description": "First conflicting target (branch, commit, or worktree path) (at most 4096 bytes, UTF-8)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            },
+            "target_b": {
+              "description": "Second conflicting target (branch, commit, or worktree path) (at most 4096 bytes, UTF-8)",
+              "maxLength": 4096,
+              "minLength": 1,
+              "type": "string"
+            }
+          },
+          "required": [
+            "target_a",
+            "target_b"
+          ],
+          "type": "object"
+        },
+        "maxItems": 128,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "target_branch": {
+        "description": "Target base branch or ref to plan against (defaults to repository default base branch) (at most 256 bytes, UTF-8)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      },
+      "targets": {
+        "description": "Candidate targets (branches, commits, or worktree paths) to order and partition into conflict-free batches (1 to 32 targets) (each item at most 4096 bytes, UTF-8)",
+        "items": {
+          "maxLength": 4096,
+          "minLength": 1,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "minItems": 1,
+        "type": "array"
+      }
+    },
+    "required": [
+      "repo_path",
+      "targets"
+    ],
+    "type": "object"
+  },
   "waylode_merge_tasks": {
     "additionalProperties": false,
     "properties": {
@@ -2752,6 +2961,260 @@
       "into_task_id",
       "sources",
       "reason"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_checks": {
+    "additionalProperties": false,
+    "properties": {
+      "include_annotations": {
+        "description": "Fetch Check Run annotations via gh api for failing checks (default false)",
+        "type": "boolean"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_create": {
+    "additionalProperties": false,
+    "properties": {
+      "base": {
+        "description": "Target base branch on GitHub (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "body": {
+        "description": "Pull request description body (at most 65536 characters)",
+        "maxLength": 65536,
+        "type": "string"
+      },
+      "draft": {
+        "description": "Create as a draft pull request (default false)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "title": {
+        "description": "Pull request title (at most 256 characters)",
+        "maxLength": 256,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "title",
+      "base"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_list": {
+    "additionalProperties": false,
+    "properties": {
+      "limit": {
+        "description": "Maximum number of pull requests to return (1..=50, default 30)",
+        "maximum": 50,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "state": {
+        "description": "Pull request state filter (default 'open')",
+        "enum": [
+          "open",
+          "closed",
+          "merged",
+          "all"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_merge": {
+    "additionalProperties": false,
+    "properties": {
+      "delete_branch": {
+        "description": "Delete the head branch after merging (default false)",
+        "type": "boolean"
+      },
+      "head_oid": {
+        "description": "Full 40- or 64-character hex head commit SHA to pin via --match-head-commit (at most 64 bytes, UTF-8)",
+        "maxLength": 64,
+        "minLength": 40,
+        "type": "string"
+      },
+      "method": {
+        "description": "Merge strategy: 'squash' (default), 'merge', or 'rebase'",
+        "enum": [
+          "squash",
+          "merge",
+          "rebase"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "override_preflight": {
+        "description": "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
+        "type": "boolean"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number",
+      "head_oid"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_order": {
+    "additionalProperties": false,
+    "properties": {
+      "pr_numbers": {
+        "description": "Optional subset of open pull request numbers as decimal strings to analyze (each item at most 32 bytes, UTF-8)",
+        "items": {
+          "maxLength": 32,
+          "type": "string"
+        },
+        "maxItems": 32,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_preflight": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional target base branch override (defaults to the PR base branch or repository default branch) (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "number": {
+        "description": "Optional open pull request number; omit to preflight the current local branch before creating a PR",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_review": {
+    "additionalProperties": false,
+    "properties": {
+      "body": {
+        "description": "Review comment body (required for 'comment' and 'request_changes') (at most 65536 characters)",
+        "maxLength": 65536,
+        "type": "string"
+      },
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "verdict": {
+        "description": "Review verdict: 'approve', 'request_changes', or 'comment'",
+        "enum": [
+          "approve",
+          "request_changes",
+          "comment"
+        ],
+        "maxLength": 32,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number",
+      "verdict"
+    ],
+    "type": "object"
+  },
+  "waylode_pr_view": {
+    "additionalProperties": false,
+    "properties": {
+      "number": {
+        "description": "Pull request number",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "number"
     ],
     "type": "object"
   },
@@ -3340,6 +3803,24 @@
         "minLength": 1,
         "type": "string"
       },
+      "claimed_files": {
+        "description": "Optional pre-edit file paths this spawned session intends to touch (checked by preflight gate) (each item at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "claimed_symbols": {
+        "description": "Optional symbols this spawned session intends to touch (checked by preflight gate) (each item at most 256 bytes, UTF-8)",
+        "items": {
+          "maxLength": 256,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
       "cols": {
         "description": "Initial PTY width in columns (default 100)",
         "maximum": 1000,
@@ -3357,6 +3838,10 @@
         "maxLength": 1024,
         "minLength": 1,
         "type": "string"
+      },
+      "force": {
+        "description": "Override the 3-layer preflight conflict gate when true (default false refuses on conflict)",
+        "type": "boolean"
       },
       "isolate_worktree": {
         "type": "boolean"
@@ -3908,7 +4393,7 @@
               "type": "boolean"
             },
             "verify_in_scratch": {
-              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. The check can take as long as the repository's gate (default false)",
+              "description": "Check the candidate out in a pooled scratch worktree and run the repository's CI steps against it before advancing target_branch. A failing check, or one with no steps to run, refuses the landing; a passing one records it as verified and advances refs/gitpulse/green. Passing false is refused on protected branches. The check can take as long as the repository's gate (default true)",
               "type": "boolean"
             },
             "worktree_path": {

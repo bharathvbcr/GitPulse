@@ -1,4 +1,5 @@
 import { writable } from "svelte/store";
+import { keymapStore } from "./keymapStore";
 import { createDeferredWrite, flushOnPageHide } from "../async/deferredWrite";
 import {
   clampTerminalFontSize,
@@ -14,7 +15,14 @@ import {
   type GraphWidthMode,
 } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
-import { isRefScope, type RefScope } from "../graph/refScope";
+import {
+  isGraphRefCap,
+  isLinearRunCollapseMode,
+  isRefScope,
+  type GraphRefCap,
+  type LinearRunCollapseMode,
+  type RefScope,
+} from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -193,6 +201,10 @@ export interface InterfacePrefs extends AppearancePrefs {
    * deliberately park history in a custom namespace.
    */
   graphRefScope: RefScope;
+  /** Bounded ref-scope preset for repositories with 50+ branches or worktrees. */
+  graphRefCap: GraphRefCap;
+  /** Whether unlabelled linear commit chains collapse into expandable summary rows. */
+  graphCollapseLinearRuns: LinearRunCollapseMode;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -513,8 +525,6 @@ export interface InterfacePrefs extends AppearancePrefs {
   zenMode: boolean;
   /** Per-widget visibility toggles on the bottom StatusBar. */
   statusBarWidgets: Record<StatusBarWidgetId, boolean>;
-  /** User keybinding overrides keyed by action id (`action -> chord`). */
-  keymapOverrides: Record<string, string>;
   /** Active workspace preset/profile id, or null when customized freely. */
   activeProfileId: string | null;
   /** User-saved portable workspace profiles (`waylode-profile/1`). */
@@ -685,6 +695,8 @@ const DEFAULTS: InterfacePrefs = {
   showGithubAvatars: true,
   graphWidthMode: "balanced",
   graphRefScope: "named",
+  graphRefCap: "auto",
+  graphCollapseLinearRuns: "auto",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -750,7 +762,6 @@ const DEFAULTS: InterfacePrefs = {
   terminalDockPosition: "bottom",
   zenMode: false,
   statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
-  keymapOverrides: {},
   activeProfileId: null,
   savedProfiles: [],
 };
@@ -761,6 +772,7 @@ const RETIRED_PREF_KEYS = new Set<string>([
   "showWalkthroughButton",
   "showHeaderActionLabels",
   "fleetOpen",
+  "keymapOverrides",
 ]);
 const UNSAFE_OBJECT_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 const MAX_PRESERVED_UNKNOWN_KEYS = 64;
@@ -796,7 +808,6 @@ function freshDefaults(): InterfacePrefs {
     viewOrder: [...VIEW_TABS],
     hiddenSurfaces: [],
     statusBarWidgets: { ...DEFAULT_STATUS_BAR_WIDGETS },
-    keymapOverrides: {},
     savedProfiles: [],
     fleetHiddenColumns: [...DEFAULTS.fleetHiddenColumns],
     agentsHiddenColumns: [...DEFAULTS.agentsHiddenColumns],
@@ -892,6 +903,10 @@ function readPrefs(): InterfacePrefs {
       preservedUnknownKeys[key] = value;
       keptUnknown += 1;
     }
+    const legacyOverrides = sanitizeKeymapOverrides(parsed.keymapOverrides);
+    if (Object.keys(legacyOverrides).length > 0) {
+      keymapStore.migrateLegacyOverrides(legacyOverrides);
+    }
     return {
       ...sanitizeAppearance({
         ...parsed,
@@ -932,6 +947,12 @@ function readPrefs(): InterfacePrefs {
       graphRefScope: isRefScope(parsed.graphRefScope)
         ? parsed.graphRefScope
         : DEFAULTS.graphRefScope,
+      graphRefCap: isGraphRefCap(parsed.graphRefCap)
+        ? parsed.graphRefCap
+        : DEFAULTS.graphRefCap,
+      graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
+        ? parsed.graphCollapseLinearRuns
+        : DEFAULTS.graphCollapseLinearRuns,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1053,7 +1074,6 @@ function readPrefs(): InterfacePrefs {
       terminalDockPosition: parsed.terminalDockPosition === "right" ? "right" : "bottom",
       zenMode: parsed.zenMode === true,
       statusBarWidgets: sanitizeStatusBarWidgets(parsed.statusBarWidgets),
-      keymapOverrides: sanitizeKeymapOverrides(parsed.keymapOverrides),
       activeProfileId:
         typeof parsed.activeProfileId === "string" && parsed.activeProfileId.length > 0
           ? parsed.activeProfileId
@@ -1236,6 +1256,9 @@ function createInterfaceStore() {
     setShowGithubAvatars: (show: boolean) => patch({ showGithubAvatars: show }),
     setGraphWidthMode: (mode: GraphWidthMode) => patch({ graphWidthMode: mode }),
     setGraphRefScope: (scope: RefScope) => patch({ graphRefScope: scope }),
+    setGraphRefCap: (cap: GraphRefCap) => patch({ graphRefCap: cap }),
+    setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
+      patch({ graphCollapseLinearRuns: mode }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),
@@ -1451,17 +1474,6 @@ function createInterfaceStore() {
       patch((prefs) => ({
         statusBarWidgets: { ...prefs.statusBarWidgets, [id]: shown },
       })),
-    setKeymapOverride: (actionId: string, chord: string | null) =>
-      patch((prefs) => {
-        const next = { ...prefs.keymapOverrides };
-        if (chord === null || chord === "") {
-          delete next[actionId];
-        } else {
-          next[actionId] = chord;
-        }
-        return { keymapOverrides: next };
-      }),
-    resetKeymapOverrides: () => patch({ keymapOverrides: {} }),
     setActiveProfile: (activeProfileId: string | null) => patch({ activeProfileId }),
     saveProfile: (profile: SavedInterfaceProfile) =>
       patch((prefs) => {

@@ -89,7 +89,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
   { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
+  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
@@ -100,6 +100,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
   {
     section: "agents",
+    label: "Agent safety and checkpoints",
+    settings: ["turn-checkpoints", "claim-guards"],
+  },
+  {
+    section: "agents",
     label: "Sessions and limits",
     settings: ["agent-live-runs", "terminal-sessions", "keep-terminals", "agent-shell-reads"],
   },
@@ -108,7 +113,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "agents", label: "Custom launchers", settings: ["custom-launchers"] },
   { section: "agents", label: "Import and support", settings: ["workspace-importer", "diagnostics-bundle", "crash-reports"] },
   { section: "agents", label: "Manvi", settings: ["manvi-policy", "local-model-servers", "manvi-steward"] },
-  { section: "agents", label: "On-device models", settings: ["apple-intelligence"] },
+  { section: "agents", label: "On-device models", settings: ["apple-intelligence", "lappi"] },
   {
     section: "agents",
     label: "Host load",
