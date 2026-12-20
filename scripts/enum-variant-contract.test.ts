@@ -373,15 +373,19 @@ const NO_TS_MIRROR = new Map<string, string>([
   ],
   [
     "WatchdogError",
-    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
   ],
   [
-    "WatchdogAlertKind",
-    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+    "WatchdogFindingKind",
+    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
   ],
   [
     "WatchdogSeverity",
-    "the Study 008 research prototype (engine/research_drift_watchdog), compiled only with the research-drift-watchdog Cargo feature, gated behind WAYLODE_RESEARCH_DRIFT_WATCHDOG=1 and wired to no IPC command, MCP tool or frontend",
+    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
+  ],
+  [
+    "PushTrigger",
+    "the Study 008 consolidated research prototype (engine/research_watchdog), compiled only with the research-watchdog Cargo feature and gated behind WAYLODE_RESEARCH_WATCHDOG=1",
   ],
   [
     "PackEntryKind",

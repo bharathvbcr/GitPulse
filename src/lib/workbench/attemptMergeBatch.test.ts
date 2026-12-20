@@ -229,4 +229,33 @@ describe("mergeVerifiedAttemptBatch", () => {
     expect(invoke.mock.calls.map((c) => c[0])).toContain("cmd_worktree_merge_teardown");
     expect(invoke.mock.calls.map((c) => c[0])).not.toContain("cmd_worktree_merge_batch");
   });
+
+  it("invokes cmd_worktree_merge_queue_plan via planWorktreeMergeQueue", async () => {
+    const { planWorktreeMergeQueue } = await import("./attemptWorktree");
+    const mockPlan = {
+      status: "clean",
+      verified: true,
+      csr_graph_available: true,
+      csr_generation: 1,
+      base_head_sha: "abc123",
+      degraded_reason: null,
+      has_conflicts: false,
+      targets_requested: 2,
+      targets_analyzed: 2,
+      targets: [],
+      recommended_order: ["lane/a", "lane/b"],
+      compatible_batches: [
+        { batch_index: 0, targets: ["lane/a", "lane/b"], max_risk_score: 0, total_risk_score: 0 },
+      ],
+    };
+    invoke.mockResolvedValueOnce(mockPlan);
+    const report = await planWorktreeMergeQueue("/work/repo", "main", ["lane/a", "lane/b"]);
+    expect(report).toEqual(mockPlan);
+    expect(invoke).toHaveBeenCalledWith("cmd_worktree_merge_queue_plan", {
+      repoPath: "/work/repo",
+      targetBranch: "main",
+      targets: ["lane/a", "lane/b"],
+      budgetMs: null,
+    });
+  });
 });

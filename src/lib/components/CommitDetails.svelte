@@ -24,6 +24,7 @@
     Bug,
     GitBranchPlus,
     RotateCcw,
+    Tag,
     Undo2,
   } from "@lucide/svelte";
   import {
@@ -400,6 +401,13 @@
   // The label comes from the separate one-commit verification the store runs
   // after the details land: the details themselves carry no verdict, so
   // `signature_check` is `undefined` while that runs and `null` if it failed.
+  const tagSignatures = repoStore.tagSignatures;
+  const verifyingTags = repoStore.verifyingTags;
+  let commitTags = $derived(
+    currentCommitId
+      ? $repoStore.tags.filter((t) => t.commit_id === currentCommitId)
+      : [],
+  );
 </script>
 
 {#if selectedCommit}
@@ -511,6 +519,32 @@
           {/if}
           {sig.text}
         </span>
+        {#each commitTags as tag (tag.name)}
+          {@const tagCheck = $tagSignatures[tag.name]}
+          {@const tagVerifying = Boolean($verifyingTags[tag.name])}
+          {@const tagSig = signatureLabel(tagCheck, tagVerifying)}
+          <button
+            type="button"
+            class="gp-chip inline-flex items-center gap-1 {tagSig.ok ? 'text-ok' : 'text-textMuted'}"
+            data-testid="commit-tag-signature"
+            data-tag-name={tag.name}
+            title={tagCheck
+              ? `${tag.name}: ${tagSig.text}${tagCheck.signer ? ` (${tagCheck.signer})` : ""}${tagCheck.key ? ` · ${tagCheck.key}` : ""} — click to re-verify`
+              : `Verify signature for tag ${tag.name}`}
+            onclick={() => void repoStore.verifyTagSignature(tag.name)}
+          >
+            <Tag size={11} />
+            <span class="font-mono">{tag.name}</span>
+            {#if tagCheck !== undefined || tagVerifying}
+              {#if tagSig.ok}
+                <ShieldCheck size={11} />
+              {:else}
+                <ShieldAlert size={11} />
+              {/if}
+              <span>{tagSig.text}</span>
+            {/if}
+          </button>
+        {/each}
         <FreshnessBadge freshness={provenance} />
         <!-- What can be done to this commit, whichever list selected it. HEAD
              moves used to carry these on every row; they are the same two

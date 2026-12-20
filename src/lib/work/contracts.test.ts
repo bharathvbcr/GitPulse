@@ -182,4 +182,58 @@ describe("validateWorkResponse", () => {
       }),
     ).toThrow("cmd_github_context: invalid response");
   });
+
+  const validSnapshot = () => ({
+    tasks: { ok: true, value: { available: true, error: "", leases: [] }, error: null },
+    worktrees: { ok: true, value: [{ path: "/tmp/repo", name: "main", branch: "main", is_bare: false }], error: null },
+    operations: {
+      ok: true,
+      value: { by_path: { "/tmp/repo": null }, failed: 0, first_error: null, total_candidates: 1, probed: 1, truncated: false },
+      error: null,
+    },
+    bindings: {
+      ok: true,
+      value: { by_path: { "/tmp/repo": "TASK-1" }, failed: 0, first_error: null, total_worktrees: 1, looked_up: 1, truncated: false },
+      error: null,
+    },
+    scopes: {
+      ok: true,
+      value: { items: [{ id: "TASK-1", title: "Snapshot" }], total_task_ids: 1, requested: 1, truncated: false },
+      error: null,
+    },
+    ledger: { ok: true, value: [], error: null },
+    grants: { ok: true, value: { available: true, error: "", grants: [] }, error: null },
+    truncation: {
+      operations_truncated: false,
+      operations_probed: 1,
+      operations_total: 1,
+      bindings_truncated: false,
+      bindings_looked_up: 1,
+      bindings_total: 1,
+      titles_truncated: false,
+      titles_loaded: 1,
+      titles_total: 1,
+      ledger_limit: 500,
+    },
+  });
+
+  it("accepts a valid cmd_work_snapshot payload", () => {
+    expect(() => validateWorkResponse("cmd_work_snapshot", validSnapshot())).not.toThrow();
+  });
+
+  it("accepts a degraded cmd_work_snapshot payload where one facet failed", () => {
+    const snap = validSnapshot();
+    snap.tasks = { ok: false, value: null as never, error: "database is locked" as never };
+    expect(() => validateWorkResponse("cmd_work_snapshot", snap)).not.toThrow();
+  });
+
+  it("rejects malformed cmd_work_snapshot payloads with command-scoped error", () => {
+    expect(() => validateWorkResponse("cmd_work_snapshot", null)).toThrow("cmd_work_snapshot: invalid response");
+    const badOp = validSnapshot();
+    (badOp.operations.value.by_path as Record<string, unknown>)["/tmp/repo"] = { kind: "Unknown", conflicted_total: 0 };
+    expect(() => validateWorkResponse("cmd_work_snapshot", badOp)).toThrow("cmd_work_snapshot: invalid response");
+    const badTrunc = validSnapshot();
+    (badTrunc.truncation as Record<string, unknown>).ledger_limit = -1;
+    expect(() => validateWorkResponse("cmd_work_snapshot", badTrunc)).toThrow("cmd_work_snapshot: invalid response");
+  });
 });

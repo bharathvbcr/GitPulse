@@ -3,6 +3,7 @@
 
 use super::common_dir_hub::{CommonDirHub, CommonDirSubscription, RefInterest, SubscriberPriority};
 use super::filter::{EventFilter, ROOT_WATCH_MODE};
+use super::multiplexer::WorktreeWatchMultiplexer;
 use super::scope::{self, EntryKind, Plan, WatchScope};
 use super::{IgnoreRules, SCAN_COALESCE};
 use crate::supervisor::lock_or_recover;
@@ -54,6 +55,10 @@ impl Forwarder {
         if self.filter.admit(&res) {
             forward_event(&self.tx, &self.overflow, res);
         }
+    }
+
+    pub(crate) fn shares_filter(&self, other: &Arc<EventFilter>) -> bool {
+        Arc::ptr_eq(&self.filter, other)
     }
 }
 
@@ -110,6 +115,10 @@ struct Target {
 
 struct State {
     watcher: Option<RecommendedWatcher>,
+    /// Shared multiplexed worktree slot when this watch is routed through
+    /// [`WorktreeWatchMultiplexer`] instead of owning a dedicated per-tab
+    /// native watcher. Detached on [`Registration::shutdown`].
+    mux_slot: Option<(Arc<WorktreeWatchMultiplexer>, String)>,
     /// Shared `<common_dir>` subscription for linked worktrees (`common != git_dir`).
     /// Dropped on shutdown so the hub tears down the shared watcher when the last
     /// worktree unsubscribes.
@@ -334,6 +343,7 @@ impl Registration {
             refresh_lock: Mutex::new(()),
             state: Mutex::new(State {
                 watcher: None,
+                mux_slot: None,
                 common_sub,
                 plan: Plan::Whole(None),
                 registered: Vec::new(),
@@ -372,6 +382,65 @@ impl Registration {
         Ok(registration)
     }
 
+    /// Starts a registration backed by [`WorktreeWatchMultiplexer`] and
+    /// [`CommonDirHub`] rather than a dedicated per-tab `RecommendedWatcher`.
+    fn start_multiplexed(
+        target: Target,
+        forwarder: Arc<Forwarder>,
+        lifetime: Sender<()>,
+        scope: WatchScope,
+        common_sub: Option<CommonDirSubscription>,
+        mux_slot: Option<(Arc<WorktreeWatchMultiplexer>, String)>,
+    ) -> Result<Arc<Self>, String> {
+        let filter = Arc::clone(&forwarder.filter);
+        let mut rules = Arc::new(IgnoreRules::builtin());
+        let mut initial_rules = None;
+        let mut plan = Plan::Whole(None);
+        if scope == WatchScope::Narrow && target.narrowable {
+            if let Some(root) = &target.root {
+                let loaded = Arc::new(IgnoreRules::load(root));
+                filter.publish_rules(Arc::clone(&loaded));
+                plan = scope::plan(root, &target.git_dir, target.common.as_deref(), &loaded);
+                initial_rules = Some(Arc::clone(&loaded));
+                rules = loaded;
+            }
+        }
+        let planned_from = initial_rules.clone();
+        let registration = Arc::new_cyclic(|me| Registration {
+            me: me.clone(),
+            target,
+            forwarder,
+            lifetime: Mutex::new(Some(lifetime)),
+            refresh_lock: Mutex::new(()),
+            state: Mutex::new(State {
+                watcher: None,
+                mux_slot,
+                common_sub,
+                plan: Plan::Whole(None),
+                registered: Vec::new(),
+                requested: scope,
+                permanent: false,
+                last: None,
+                pending: false,
+                rules,
+                planned_from,
+                initial_rules,
+                logged_reason: None,
+                degradation: None,
+                shut: false,
+                #[cfg(target_os = "macos")]
+                ancestors: None,
+            }),
+            reregistrations: AtomicU64::new(0),
+        });
+        {
+            let mut state = lock_or_recover(&registration.state);
+            registration.swap_in(&mut state, plan, false)?;
+        }
+        filter.bind(&registration);
+        Ok(registration)
+    }
+
     fn describe(&self) -> String {
         self.target
             .root
@@ -392,6 +461,27 @@ impl Registration {
             Plan::Whole(_) => self.whole_paths(),
             Plan::Narrow(layout) => layout.paths.clone(),
         };
+        if state.mux_slot.is_some() {
+            // The shared stream covers the whole root, but only the split
+            // ancestors' kqueue says a new top-level entry appeared; without
+            // it a narrowed plan would never be recomputed.
+            #[cfg(target_os = "macos")]
+            self.sync_ancestors(state, &plan)?;
+            self.forwarder.filter.skip().event();
+            let previous = std::mem::replace(&mut state.plan, plan);
+            state.registered = paths;
+            state.pending = false;
+            self.forwarder
+                .filter
+                .set_excluded(state.plan.excluded().to_vec());
+            self.note_reason(state);
+            if announce {
+                state.last = Some(Instant::now());
+                self.reregistrations.fetch_add(1, Ordering::AcqRel);
+                self.announce(&previous, &state.plan);
+            }
+            return Ok(());
+        }
         #[cfg(target_os = "macos")]
         self.sync_ancestors(state, &plan)?;
         let BuiltWatcher {
@@ -725,13 +815,14 @@ impl Registration {
     /// more than half a second for the kqueue thread.
     pub(crate) fn shutdown(&self) -> bool {
         let mut released = false;
-        let ancestors = {
+        let (ancestors, mux_slot) = {
             let mut state = lock_or_recover(&self.state);
             state.shut = true;
             // Before the watcher is dropped: its callbacks hold the other
             // clones, and the loss of the last one is the shutdown receipt.
             drop(lock_or_recover(&self.lifetime).take());
             drop(state.common_sub.take());
+            let mux_slot = state.mux_slot.take();
             if let Some(watcher) = state.watcher.take() {
                 drop(watcher);
                 released = true;
@@ -740,8 +831,11 @@ impl Registration {
             let ancestors = state.ancestors.take();
             #[cfg(not(target_os = "macos"))]
             let ancestors = None::<()>;
-            ancestors
+            (ancestors, mux_slot)
         };
+        if let Some((mux, key)) = mux_slot {
+            mux.unregister_tab_worktree(&key);
+        }
         #[cfg(target_os = "macos")]
         if let Some(mut ancestors) = ancestors {
             ancestors.stop();
@@ -792,7 +886,13 @@ impl Registration {
 
     /// Current degradation diagnostic state, if the watch hit an OS ceiling.
     pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
-        lock_or_recover(&self.state).degradation.clone()
+        let state = lock_or_recover(&self.state);
+        if let Some(diag) = &state.degradation {
+            return Some(diag.clone());
+        }
+        let mux_slot = state.mux_slot.clone();
+        drop(state);
+        mux_slot.and_then(|(mux, key)| mux.degradation_for(&key))
     }
 
     /// Records explicit diagnostic state when an `inotify` watch-limit error
@@ -958,8 +1058,125 @@ impl RepoFileWatcher {
         )
     }
 
+    /// Routes a UI tab watch through `mux` (sharing native streams across
+    /// sibling worktrees) and `CommonDirHub` (preserving ref filtering and
+    /// coalescing) instead of allocating a dedicated per-tab native watcher.
+    pub(crate) fn watch_repo_multiplexed(
+        mux: &Arc<WorktreeWatchMultiplexer>,
+        git_dir: &Path,
+        worktree_root: Option<&Path>,
+        common_dir: Option<&Path>,
+        scope: WatchScope,
+        priority: SubscriberPriority,
+    ) -> Result<Self, String> {
+        if !git_dir.exists() {
+            return Err(format!(
+                "Git directory does not exist: {}",
+                git_dir.display()
+            ));
+        }
+        if let Some(root) = worktree_root {
+            if !root.exists() {
+                return Err(format!(
+                    "Repository work tree does not exist: {}",
+                    root.display()
+                ));
+            }
+        }
+
+        let (tx, rx) = sync_channel(EVENT_QUEUE_CAPACITY);
+        let wake = tx.clone();
+        let overflow = Arc::new(AtomicBool::new(false));
+        let (lifetime, retired) = channel::<()>();
+
+        let mut internal_roots = vec![git_dir.to_path_buf()];
+        let separate_common = common_dir.filter(|common| *common != git_dir && common.exists());
+        if let Some(common) = common_dir {
+            if !internal_roots.iter().any(|root| root == common) {
+                internal_roots.push(common.to_path_buf());
+            }
+        }
+        let root = worktree_root.filter(|root| *root != git_dir);
+        let is_linked_worktree = separate_common.is_some();
+        let interest =
+            RefInterest::from_git_dirs(git_dir, common_dir.or(Some(git_dir)), !is_linked_worktree);
+        let root_mode = if root.is_some() {
+            RecursiveMode::Recursive
+        } else {
+            ROOT_WATCH_MODE
+        };
+        let filter = EventFilter::new_with_common(
+            root,
+            internal_roots,
+            common_dir.or(Some(git_dir)),
+            interest,
+            root_mode,
+        );
+        let forwarder = Arc::new(Forwarder {
+            tx,
+            overflow: Arc::clone(&overflow),
+            filter: Arc::clone(&filter),
+        });
+        let common_target = common_dir.filter(|d| d.exists()).or(Some(git_dir));
+        let common_sub = match common_target {
+            Some(common) => Some(CommonDirHub::global().subscribe_with_priority(
+                common,
+                &forwarder,
+                filter.ref_interest(),
+                priority,
+            )?),
+            None => None,
+        };
+        let mux_slot = match root {
+            Some(wt_root) => {
+                let key = mux.register_tab_worktree(
+                    wt_root,
+                    Arc::clone(&filter),
+                    Arc::downgrade(&forwarder),
+                )?;
+                Some((Arc::clone(mux), key))
+            }
+            None => None,
+        };
+        let target = Target {
+            git_dir: git_dir.to_path_buf(),
+            common: None,
+            root: root.map(Path::to_path_buf),
+            root_mode,
+            narrowable: cfg!(target_os = "macos")
+                && root_mode == RecursiveMode::Recursive
+                && root.is_some(),
+        };
+        let registration = match Registration::start_multiplexed(
+            target,
+            forwarder,
+            lifetime,
+            scope,
+            common_sub,
+            mux_slot.clone(),
+        ) {
+            Ok(reg) => reg,
+            Err(err) => {
+                if let Some((mux, key)) = mux_slot {
+                    mux.unregister_tab_worktree(&key);
+                }
+                return Err(err);
+            }
+        };
+
+        Ok(Self {
+            registration,
+            retired,
+            receiver: rx,
+            overflow,
+            wake,
+            filter,
+        })
+    }
+
     /// [`Self::watch_repo_scoped`] with an explicit [`SubscriberPriority`] for
     /// shared `<common_dir>` event routing.
+    #[allow(dead_code)]
     pub(crate) fn watch_repo_scoped_with_priority(
         git_dir: &Path,
         worktree_root: Option<&Path>,

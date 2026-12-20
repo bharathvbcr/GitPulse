@@ -11,20 +11,26 @@ name: Benchmarks
 # measured code, and a flaky required check is worse than none. A separate
 # workflow so a red result here is its own check, as deep-checks.yml is.
 #
-# Seeding a baseline: a runner class with no committed baseline does not fail
-# the job and does not compare. Smoke still has to pass. The `bench-<runner>`
-# artifact is that run's measurements. Commit one with:
+# Seeding a baseline: a missing baseline fails the job unless an explicit
+# `workflow_dispatch` run sets `bootstrap_baseline=true`. In bootstrap mode,
+# smoke still has to pass and the `bench-<os>` artifact holds that run's
+# measurements. Commit one with:
 #   node scripts/bench-compare.mjs --results <unzipped dir> \
 #        --write-baseline src-tauri/benches/baselines/<runner>.json
 # After that file exists, this job fails on a work-counter change or a
-# regression. Invoking bench-compare without a baseline still exits 2; only
-# this workflow treats "no file yet" as bootstrap.
+# regression. Invoking bench-compare without a baseline still exits 2.
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
     - cron: "37 5 * * *"
   # Run by hand on a branch, so a fix is verified before its PR exists.
   workflow_dispatch:
+    inputs:
+      bootstrap_baseline:
+        description: "Allow a missing baseline file to exit 0 for initial seeding"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -36,16 +42,22 @@ permissions:
 
 jobs:
   benches:
-    name: Benches, smoke (${{ matrix.os }})
+    name: Benches, smoke (${{ matrix.os }} / ${{ matrix.runner_class }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        include:
+          - os: ubuntu-latest
+            runner_class: linux-x86_64
+            baseline: src-tauri/benches/baselines/linux-x86_64.json
+          - os: macos-latest
+            runner_class: macos-latest
+            baseline: src-tauri/benches/baselines/macos-latest.json
     env:
       # The baseline is keyed on this: times are only compared within a class.
-      GITPULSE_BENCH_RUNNER_CLASS: ${{ matrix.os }}
+      GITPULSE_BENCH_RUNNER_CLASS: ${{ matrix.runner_class }}
       GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
     steps:
       - name: Checkout Repository
@@ -117,35 +129,46 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
+          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench probe_and_mcp_pool repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
 
       - name: Run extended real-repo and idle-soak benchmarks (smoke)
         shell: bash
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR/extended"
-          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench idle_trim_soak -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/idle_trim_soak.json" || true
-          WAYLODE_BENCH_FETCH_100K=1 cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench real_repo_commit_graph -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/real_repo_commit_graph.json" || true
+          failed=0
+          echo "::group::cargo bench --bench idle_trim_soak"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench idle_trim_soak -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/idle_trim_soak.json" || failed=1
+          echo "::endgroup::"
+          echo "::group::cargo bench --bench real_repo_commit_graph"
+          WAYLODE_BENCH_FETCH_100K=1 cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench real_repo_commit_graph -- --smoke --json "$GITPULSE_BENCH_JSON_DIR/extended/real_repo_commit_graph.json" || failed=1
+          echo "::endgroup::"
+          exit "$failed"
 
       - name: Upload bench reports
         if: always()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: bench-${{ matrix.os }}
-          path: bench-results/*.json
+          path: bench-results/**/*.json
           if-no-files-found: error
 
-      # No committed baseline yet: the artifact from the step above is the
-      # measurement. Comparing would exit 2 (bench-compare refuses to call a
-      # missing file a pass). Say so and let smoke stand. A committed baseline
-      # is compared, and a regression fails the job.
+      # Every matrix entry maps to a committed baseline. A missing baseline
+      # fails the job unless an explicit workflow_dispatch run enables
+      # bootstrap_baseline=true for initial seeding.
       - name: Compare against the committed baseline
         shell: bash
+        env:
+          BOOTSTRAP_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true }}
         run: |
           set -euo pipefail
-          baseline="src-tauri/benches/baselines/${{ matrix.os }}.json"
+          baseline="${{ matrix.baseline }}"
           if [[ ! -f "$baseline" ]]; then
-            echo "::notice title=Bench baseline not committed::No ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
-            exit 0
+            if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
+              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Smoke passed and the bench-${{ matrix.os }} artifact holds this run's measurements. Nothing was compared. Commit a baseline with: node scripts/bench-compare.mjs --results <unzipped artifact> --write-baseline ${baseline}"
+              exit 0
+            fi
+            echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
+            exit 1
           fi
           node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"

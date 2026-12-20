@@ -37,22 +37,16 @@ pub fn normalize_rel_path(raw: &str) -> Result<String, String> {
 /// Returns `true` if `normalized_path` falls inside `raw_scope` (exact file match
 /// or directory prefix match on a `/` boundary).
 pub fn path_within_scope(normalized_path: &str, raw_scope: &str) -> bool {
-    let is_dir_hint = raw_scope.trim().ends_with('/');
-    let Ok(scope) = normalize_rel_path(raw_scope) else {
+    let trimmed = raw_scope.trim();
+    if trimmed == "." || trimmed == "*" {
+        return true;
+    }
+    let Ok(scope) = normalize_rel_path(trimmed) else {
         return false;
     };
     if normalized_path == scope {
         return true;
     }
-    if is_dir_hint || !scope.contains('.') {
-        let prefix_match = normalized_path
-            .strip_prefix(&scope)
-            .is_some_and(|rest| rest.starts_with('/'));
-        if prefix_match {
-            return true;
-        }
-    }
-    // Even if a directory name contains a dot (e.g. `.github`), allow prefix match on `/`.
     normalized_path
         .strip_prefix(&scope)
         .is_some_and(|rest| rest.starts_with('/'))
@@ -64,19 +58,25 @@ pub fn path_within_scope(normalized_path: &str, raw_scope: &str) -> bool {
 /// - If `sparse_cone` is non-empty, every touched file must match at least one cone entry.
 /// - If `lease_scopes` is non-empty, every touched file must match at least one lease entry.
 /// - Invalid/traversal paths touched under any constraint are always reported as out-of-scope.
-pub fn find_out_of_scope_paths(
-    touched_files: &[String],
+pub fn find_out_of_scope_paths<'a, I>(
+    touched_files: I,
     sparse_cone: &[String],
     lease_scopes: &[String],
-) -> Vec<String> {
-    if touched_files.is_empty() || (sparse_cone.is_empty() && lease_scopes.is_empty()) {
+) -> Vec<String>
+where
+    I: IntoIterator<Item = &'a str>,
+{
+    if sparse_cone.is_empty() && lease_scopes.is_empty() {
         return Vec::new();
     }
 
     let mut out = BTreeSet::new();
     for raw in touched_files {
         let Ok(norm) = normalize_rel_path(raw) else {
-            out.insert(raw.trim().to_string());
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                out.insert(trimmed.to_string());
+            }
             continue;
         };
         let in_cone =

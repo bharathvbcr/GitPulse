@@ -64,6 +64,54 @@ pub fn cmd_preview_conflict(document: ConflictDocument) -> Result<String, IpcErr
     ConflictResolver::render_preview(&document).map_err(IpcError::from)
 }
 
+#[tauri::command(async)]
+pub async fn cmd_get_mergetool_config(
+    repo_path: String,
+) -> Result<crate::engine::git_writer::MergetoolConfig, IpcError> {
+    off_thread(move || GitWriter::get_mergetool_config(&repo_path)).await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_launch_mergetool(
+    repo_path: String,
+    file_path: String,
+) -> Result<Guarded<String>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let policy = guard(
+            &repo_path,
+            &["git", "mergetool", "--no-prompt", "--", &file_path],
+        )?;
+        let output = GitWriter::launch_mergetool(&repo_path, &file_path)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
+#[tauri::command(async)]
+pub async fn cmd_bulk_resolve_conflicts(
+    repo_path: String,
+    paths: Vec<String>,
+    side: crate::engine::git_writer::BulkResolveSide,
+) -> Result<Guarded<crate::engine::git_writer::BulkResolveConflictsOutcome>, IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        let side_flag = match side {
+            crate::engine::git_writer::BulkResolveSide::Ours => "--ours",
+            crate::engine::git_writer::BulkResolveSide::Theirs => "--theirs",
+        };
+        let mut argv: Vec<&str> = Vec::with_capacity(paths.len() + 4);
+        argv.extend(["git", "checkout", side_flag, "--"]);
+        for path in &paths {
+            argv.push(path.as_str());
+        }
+        let policy = guard(&repo_path, &argv)?;
+        let output = GitWriter::bulk_resolve_conflicts(&repo_path, &paths, side)?;
+        Ok(Guarded { policy, output })
+    })
+    .await
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ProposalResolutionChoiceInput {
     AcceptProposal,
@@ -92,6 +140,24 @@ pub struct BuildProposalTreeInput {
     pub expected_proposal_commit_oid: Option<String>,
     pub target_tip_oid: Option<String>,
     pub resolutions: Vec<ProposalFileResolutionInput>,
+}
+
+/// Lists all valid parked ODB conflict proposals under `refs/gitpulse/proposals/`
+/// (or scoped to `branch`), sorted newest first without diagnostic inventory truncation.
+#[tauri::command(async)]
+pub async fn cmd_list_conflict_proposals(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<crate::engine::land_proposals::ProposalListReport, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let branch_filter = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = branch_filter {
+            validate_ref_name(name)?;
+        }
+        crate::engine::land_proposals::list_proposals_report(&repo, branch_filter)
+    })
+    .await
 }
 
 #[tauri::command(async)]

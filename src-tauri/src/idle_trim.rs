@@ -126,9 +126,92 @@ pub fn trim_os_allocator() -> bool {
     }
 }
 
+/// Returns the current live resident/physical memory footprint of this process
+/// in bytes so hibernation trims can measure actual memory reclamation.
+///
+/// * **Linux**: reads `/proc/self/statm` resident pages multiplied by
+///   `sysconf(_SC_PAGESIZE)`.
+/// * **macOS**: queries `libc::proc_pid_rusage` (`RUSAGE_INFO_V4`) for
+///   `ri_phys_footprint`, which drops when pages are freed or released via
+///   `malloc_zone_pressure_relief` (unlike `getrusage().ru_maxrss`, which is a
+///   monotonic high-water mark).
+pub fn current_rss_bytes() -> u64 {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let pages: u64 = statm
+                .split_whitespace()
+                .nth(1)
+                .and_then(|s| s.parse().ok())
+                .unwrap_or(0);
+            // SAFETY: `sysconf(_SC_PAGESIZE)` is a thread-safe POSIX query.
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) }.max(4096) as u64;
+            return pages.saturating_mul(page_size);
+        }
+        0
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let mut info = std::mem::MaybeUninit::<libc::rusage_info_v4>::zeroed();
+        // SAFETY: `info` is an owned `rusage_info_v4` buffer matching
+        // `RUSAGE_INFO_V4` for the current process ID.
+        let rc = unsafe {
+            libc::proc_pid_rusage(
+                std::process::id() as i32,
+                libc::RUSAGE_INFO_V4,
+                info.as_mut_ptr().cast(),
+            )
+        };
+        if rc == 0 {
+            // SAFETY: `proc_pid_rusage` succeeded and initialized `info`.
+            let info = unsafe { info.assume_init() };
+            return info.ri_phys_footprint;
+        }
+        0
+    }
+    #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
+    {
+        let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+        let rc = unsafe { libc::getrusage(libc::RUSAGE_SELF, &mut usage) };
+        if rc == 0 {
+            return (usage.ru_maxrss as u64).saturating_mul(1024);
+        }
+        0
+    }
+    #[cfg(not(unix))]
+    {
+        0
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn current_rss_bytes_decreases_after_dropping_large_buffer() {
+        const ALLOC_BYTES: usize = 32 * 1024 * 1024;
+        let mut buf = vec![0u8; ALLOC_BYTES];
+        // Touch every page so the kernel backs the allocation with resident
+        // physical memory before sampling.
+        for chunk in buf.chunks_mut(4096) {
+            chunk[0] = 0x5a;
+        }
+        std::hint::black_box(&buf);
+        let rss_peak = current_rss_bytes();
+        assert!(rss_peak > 0, "expected non-zero peak RSS");
+
+        drop(buf);
+        let _ = trim_os_allocator();
+
+        let rss_after = current_rss_bytes();
+        assert!(rss_after > 0, "expected non-zero post-drop RSS");
+        assert!(
+            rss_after < rss_peak,
+            "expected live RSS to decrease after dropping {ALLOC_BYTES}-byte buffer (peak={rss_peak}, after={rss_after}); monotonic ru_maxrss would never drop"
+        );
+    }
 
     #[test]
     fn idle_trim_report_serializes_expected_fields() {

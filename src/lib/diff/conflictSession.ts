@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { invoke } from "../ipc/invoke";
+import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { ConflictDocument, ConflictResolutionChoice } from "./conflict";
@@ -91,6 +92,34 @@ export interface ResolvedProposalLandOutcome {
   proposes: boolean;
 }
 
+export interface ProposalSummary {
+  ref_name: string;
+  branch_hash: string;
+  source_commit_oid: string;
+  proposal_commit_oid: string;
+  tree_oid: string;
+  tip_oid: string;
+  committer_unix: number;
+  resolver: string;
+  requested_by: string;
+}
+
+export interface ProposalListReport {
+  proposals: ProposalSummary[];
+  skipped: number;
+}
+
+/** Lists all valid parked ODB conflict proposals newest first without diagnostic inventory truncation. */
+export async function listConflictProposals(
+  repoPath: string,
+  branch?: string | null,
+): Promise<ProposalListReport> {
+  return invoke<ProposalListReport>("cmd_list_conflict_proposals", {
+    repoPath,
+    branch: branch ?? null,
+  });
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,
@@ -111,6 +140,47 @@ export async function landResolvedProposal(
   request: LandResolvedProposalInput,
 ): Promise<ResolvedProposalLandOutcome> {
   return invoke<ResolvedProposalLandOutcome>("cmd_land_resolved_proposal", { repoPath, request });
+}
+
+export interface MergetoolConfig {
+  configured: boolean;
+  tool: string | null;
+}
+
+export type BulkResolveSide = "Ours" | "Theirs";
+
+export interface BulkResolveFileError {
+  path: string;
+  error: string;
+}
+
+export interface BulkResolveConflictsOutcome {
+  op_snapshot_ref: string;
+  resolved: string[];
+  failed: BulkResolveFileError[];
+}
+
+export async function getMergetoolConfig(repoPath: string): Promise<MergetoolConfig> {
+  return invoke<MergetoolConfig>("cmd_get_mergetool_config", { repoPath });
+}
+
+export async function launchMergetool(
+  repoPath: string,
+  filePath: string,
+): Promise<Guarded<string>> {
+  return invoke<Guarded<string>>("cmd_launch_mergetool", { repoPath, filePath });
+}
+
+export async function bulkResolveConflicts(
+  repoPath: string,
+  paths: string[],
+  side: BulkResolveSide,
+): Promise<Guarded<BulkResolveConflictsOutcome>> {
+  return invoke<Guarded<BulkResolveConflictsOutcome>>("cmd_bulk_resolve_conflicts", {
+    repoPath,
+    paths,
+    side,
+  });
 }
 
 export interface ConflictStage {

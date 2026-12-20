@@ -35,5 +35,14 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("candidate-score-rationale");
     expect(source).toContain("Promote Winner");
     expect(source).toContain("computeCampaignDagLayers");
+    expect(source).toContain("cancelBestOfNRace");
+    expect(source).toContain("getBestOfNCandidateCompareFiles");
+    expect(source).toContain("getBestOfNCandidateCompareDiff");
+    expect(source).toContain("cancel-race-btn");
+    expect(source).toContain("inspect-candidate-diff-btn");
+    expect(source).toContain("candidate-diff-drawer");
+    expect(source).toContain("candidate-diff-file-list");
+    expect(source).toContain("candidate-diff-patch");
+    expect(source).toContain("Cancel Race");
   });
 });

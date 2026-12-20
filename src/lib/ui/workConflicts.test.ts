@@ -12,10 +12,13 @@ import {
   conflictDraftProbe,
   conflictsFocusRequest,
   conflictsPanelOpen,
+  conflictsProposalRequest,
+  openConflictProposal,
   openConflicts,
   requestConflictsFocus,
   setConflictsPanelOpen,
   takeConflictsFocus,
+  takeConflictsProposalRef,
   takeConflictsReveal,
 } from "./workConflicts";
 
@@ -26,6 +29,7 @@ describe("the conflict editor's door", () => {
   beforeEach(() => {
     takeConflictsFocus();
     takeConflictsReveal();
+    takeConflictsProposalRef();
     setConflictsPanelOpen(false);
   });
   afterEach(() => {
@@ -110,5 +114,32 @@ describe("the conflict editor's door", () => {
     expect(effect.indexOf("takeConflictsFocus();")).toBeGreaterThan(-1);
     expect(effect.indexOf("takeConflictsFocus();")).toBeLessThan(effect.indexOf("if (!showEditor) return;"));
     expect(pane).toMatch(/<section id=\{WORK_CONFLICTS_ID\} tabindex="-1"/);
+  });
+
+  it("carries a proposalRef through openConflictProposal and clears it once taken", () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const ref = "refs/gitpulse/proposals/0123456789abcdef/deadbeef";
+    openConflictProposal(ref);
+    expect(navigate).toHaveBeenCalledWith("work", "overview");
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(get(conflictsProposalRequest)).toBe(ref);
+    expect(takeConflictsReveal()).toBe(true);
+    // Passive focus request while pending must not clobber the proposal handoff.
+    requestConflictsFocus();
+    expect(get(conflictsProposalRequest)).toBe(ref);
+    expect(takeConflictsProposalRef()).toBe(ref);
+    expect(takeConflictsProposalRef()).toBeNull();
+    expect(get(conflictsProposalRequest)).toBeNull();
+  });
+
+  it("ignores whatever a click handler passes to openConflicts", () => {
+    vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    // Doors bind `onclick={openConflicts}`, so the DOM event arrives as the
+    // first argument; it must never be read as a proposal handoff.
+    const asHandler = openConflicts as unknown as (event: unknown) => void;
+    asHandler({ type: "click", proposalRef: "refs/gitpulse/proposals/from-event" });
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(get(conflictsProposalRequest)).toBeNull();
+    expect(takeConflictsProposalRef()).toBeNull();
   });
 });

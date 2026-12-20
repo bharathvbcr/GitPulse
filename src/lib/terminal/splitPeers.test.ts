@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { describe, expect, it, vi } from "vitest";
-import { createSplitPublisher, isPlainId, livePeerIdsByTerminal, messageSplitAgent, newPanelKey, reachableAgentsByGroup, splitPublishPayload } from "./splitPeers";
+import { createSplitPublisher, isPlainId, livePeerIdsByTerminal, messageSplitAgent, newPanelKey, reachableAgentsByGroup, splitPublishPayload, startSplitPeersPolling } from "./splitPeers";
 import type { SplitBranch, SplitGroup, SplitNode } from "./splitTree";
 
 /** A right-leaning chain of branches over `panes`, in order. */
@@ -108,6 +108,65 @@ describe("createSplitPublisher", () => {
       publisher.dispose();
       await vi.advanceTimersByTimeAsync(20);
       expect(invoke).toHaveBeenCalledTimes(2);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
+describe("startSplitPeersPolling", () => {
+  it("invokes fetchPeers zero times across 60s when hidden and fetches immediately when visible turns true", async () => {
+    vi.useFakeTimers();
+    try {
+      const fetchPeers = vi.fn().mockResolvedValue({
+        peers: [{ peer_id: "claude-1", terminal_session_id: "term-1", liveness: "live" }],
+      });
+      const onUpdate = vi.fn();
+      const onClear = vi.fn();
+      const groups = [{ groupId: "g1", members: ["term-1", "term-2"] }];
+      const scheduleTimer = (cb: () => void, ms: number) => {
+        const id = setInterval(cb, ms);
+        return () => clearInterval(id);
+      };
+
+      // Hidden panel: 0 fetches across 60 seconds.
+      const stopHidden = startSplitPeersPolling({
+        visible: false,
+        repoPath: "/repo",
+        groups,
+        fetchPeers,
+        onUpdate,
+        onClear,
+        scheduleTimer,
+      });
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchPeers).toHaveBeenCalledTimes(0);
+      stopHidden();
+
+      // Turning visible fetches immediately, again at 1.5s, and on the 30s interval.
+      const stopVisible = startSplitPeersPolling({
+        visible: true,
+        repoPath: "/repo",
+        groups,
+        fetchPeers,
+        onUpdate,
+        onClear,
+        scheduleTimer,
+      });
+      expect(fetchPeers).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(onUpdate).toHaveBeenCalledWith({ "term-1": ["claude-1"] }, { g1: 1 });
+
+      await vi.advanceTimersByTimeAsync(1_500);
+      expect(fetchPeers).toHaveBeenCalledTimes(2);
+
+      await vi.advanceTimersByTimeAsync(28_500);
+      expect(fetchPeers).toHaveBeenCalledTimes(3);
+
+      // Hiding again stops all future timers.
+      stopVisible();
+      await vi.advanceTimersByTimeAsync(60_000);
+      expect(fetchPeers).toHaveBeenCalledTimes(3);
     } finally {
       vi.useRealTimers();
     }
