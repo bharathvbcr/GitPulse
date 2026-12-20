@@ -227,6 +227,18 @@ describe("the CLI", () => {
     expect(() => loadResults(empty)).toThrow(/not valid JSON/);
   });
 
+  it("loads reports from nested extended/ subdirectories alongside top-level reports", async () => {
+    const { results } = await workspace([report("graph_diff", { a: {} })]);
+    const extendedDir = path.join(results, "extended");
+    await mkdir(extendedDir);
+    await writeFile(
+      path.join(extendedDir, "idle_trim_soak.json"),
+      JSON.stringify(report("idle_trim_soak", { post_hibernation: { counters: { tabs: 6 } } })),
+    );
+    const loaded = loadResults(results);
+    expect(Object.keys(loaded).sort()).toEqual(["graph_diff", "idle_trim_soak"]);
+  });
+
   it("exits 2 on a bad command line", async () => {
     expect((await run([])).code).toBe(2);
     expect((await run(["--results", "x", "--baseline", "a", "--write-baseline", "b"])).code).toBe(2);

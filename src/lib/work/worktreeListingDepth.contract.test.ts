@@ -62,8 +62,6 @@ describe("worktree listing depth", () => {
       "App.svelte": ["dirty"],
       // Renders diff stats, divergence and dev-server routes per row.
       "lib/components/WorktreesPanel.svelte": ["full"],
-      // Dirty counts only.
-      "lib/work/load.ts": ["dirty"],
       // Branch, head and the dirty counts single-lane and batched merges are judged on.
       "lib/workbench/attemptWorktree.ts": ["dirty", "dirty"],
       // The attempt's head, and the main checkout's dirty count a wave merges and launches on.

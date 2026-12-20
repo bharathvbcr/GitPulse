@@ -6,14 +6,22 @@ use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CommitFilter {
+    /// `author:` query token. When executed through `cmd_get_commit_graph`
+    /// (`commit_graph_page_full`), this predicate is pushed down into
+    /// `git log --author=...` via `HistoryWalkFilter` and cleared on the
+    /// post-filter copy (`CommitFilter::for_post_filter`) so older commits
+    /// past `max_commits` are never truncated before author matching.
+    /// Direct callers of [`CommitFilter::matches_commit`] that do not perform
+    /// a pushdown walk still evaluate `author` in memory.
     pub author: Option<String>,
     /// `path:` query token. Deliberately NOT consulted by
     /// [`CommitFilter::matches_commit`]: its only caller
     /// (`cmd_get_commit_graph`) hands it to the history walk itself
-    /// (`GitReader::read_commit_history_paged`), so git limits the log to that
-    /// path AND rewrites each survivor's parents to its nearest surviving
-    /// ancestors — connectivity a per-commit check here could never restore.
-    /// The rows reaching this filter are therefore already path-limited.
+    /// (`GitReader::read_commit_history_paged_with_refs`), so git limits the
+    /// log to that path AND rewrites each survivor's parents to its nearest
+    /// surviving ancestors — connectivity a per-commit check here could never
+    /// restore. The rows reaching this filter are therefore already
+    /// path-limited.
     pub path: Option<String>,
     pub sha: Option<String>,
     pub commit_type: Option<String>,
@@ -22,16 +30,98 @@ pub struct CommitFilter {
     /// Pulse and the Graph filter by *local* calendar day, which this process
     /// cannot reconstruct without the user's timezone.
     pub date: Option<String>,
+    /// `since:` date/refspec lower bound pushed to `git log --since=<val>`.
+    #[serde(default)]
+    pub since: Option<String>,
+    /// `until:` date/refspec upper bound pushed to `git log --until=<val>`.
+    #[serde(default)]
+    pub until: Option<String>,
+    /// `grep:` commit-message search pattern pushed to `git log --grep=<val>`.
+    #[serde(default)]
+    pub grep: Option<String>,
+    /// `grep-regex` flag: use `--extended-regexp` instead of `--fixed-strings`.
+    #[serde(default)]
+    pub grep_regex: bool,
+    /// `grep-case` flag: omit `--regexp-ignore-case` for case-sensitive matching.
+    /// Note: Git applies `--regexp-ignore-case` to both `--grep` and `--author`,
+    /// so enabling `grep-case` also makes `--author` matching case-sensitive.
+    #[serde(default)]
+    pub grep_case_sensitive: bool,
+    /// `invert-grep` flag: pass `--invert-grep` when `grep` is present.
+    #[serde(default)]
+    pub invert_grep: bool,
+    /// `no-merges` flag: pass `--no-merges` to `git log`.
+    #[serde(default)]
+    pub no_merges: bool,
+    /// `first-parent` flag: pass `--first-parent` to `git log`.
+    #[serde(default)]
+    pub first_parent: bool,
+    /// `-S:` or `S:` string pickaxe pushed to `git log -S<val>`.
+    #[serde(default)]
+    pub pickaxe_string: Option<String>,
+    /// `-G:` or `G:` regex pickaxe pushed to `git log -G<val>`.
+    #[serde(default)]
+    pub pickaxe_regex: Option<String>,
     pub text: String,
 }
 
+/// Splits a filter query on whitespace while keeping quoted segments intact
+/// (e.g. `author:"Jane Doe"`, `grep:"auth token"`, `-S:"foo bar"`).
+///
+/// Quotes are stripped from the resulting token so prefix parsing sees the
+/// unquoted value directly. Inside double quotes, `\"` and `\\` unescape to
+/// literal `"` and `\`. Unclosed quotes consume the rest of the query safely.
+pub fn tokenize_query(query: &str) -> Vec<String> {
+    let mut tokens = Vec::new();
+    let mut current = String::new();
+    let mut in_quote: Option<char> = None;
+    let mut chars = query.chars().peekable();
+
+    while let Some(ch) = chars.next() {
+        match in_quote {
+            Some(q) => {
+                if q == '"' && ch == '\\' {
+                    if let Some(&next) = chars.peek() {
+                        if next == '"' || next == '\\' {
+                            current.push(chars.next().unwrap());
+                            continue;
+                        }
+                    }
+                    current.push(ch);
+                } else if ch == q {
+                    in_quote = None;
+                } else {
+                    current.push(ch);
+                }
+            }
+            None => {
+                if ch.is_whitespace() {
+                    if !current.is_empty() {
+                        tokens.push(std::mem::take(&mut current));
+                    }
+                } else if ch == '"' || ch == '\'' {
+                    in_quote = Some(ch);
+                } else {
+                    current.push(ch);
+                }
+            }
+        }
+    }
+
+    if !current.is_empty() {
+        tokens.push(current);
+    }
+    tokens
+}
+
 impl CommitFilter {
-    /// Parses queries such as `author:alice path:src/ feat: sha:abc123 oauth`.
+    /// Parses queries such as
+    /// `author:"Jane Doe" path:src/ grep:"auth token" grep-regex -S:"foo bar" feat: sha:abc123 oauth`.
     pub fn parse(query: &str) -> Self {
         let mut filter = CommitFilter::default();
         let mut free = Vec::new();
 
-        for token in query.split_whitespace() {
+        for token in tokenize_query(query) {
             if let Some(value) = token.strip_prefix("author:") {
                 if !value.is_empty() {
                     filter.author = Some(value.to_lowercase());
@@ -52,6 +142,42 @@ impl CommitFilter {
                 if !value.is_empty() {
                     filter.date = Some(value.to_string());
                 }
+            } else if let Some(value) = token.strip_prefix("since:") {
+                if !value.is_empty() {
+                    filter.since = Some(value.to_string());
+                }
+            } else if let Some(value) = token.strip_prefix("until:") {
+                if !value.is_empty() {
+                    filter.until = Some(value.to_string());
+                }
+            } else if let Some(value) = token.strip_prefix("grep:") {
+                if !value.is_empty() {
+                    filter.grep = Some(value.to_string());
+                }
+            } else if let Some(value) = token
+                .strip_prefix("-S:")
+                .or_else(|| token.strip_prefix("S:"))
+            {
+                if !value.is_empty() {
+                    filter.pickaxe_string = Some(value.to_string());
+                }
+            } else if let Some(value) = token
+                .strip_prefix("-G:")
+                .or_else(|| token.strip_prefix("G:"))
+            {
+                if !value.is_empty() {
+                    filter.pickaxe_regex = Some(value.to_string());
+                }
+            } else if token == "grep-regex" {
+                filter.grep_regex = true;
+            } else if token == "grep-case" {
+                filter.grep_case_sensitive = true;
+            } else if token == "invert-grep" {
+                filter.invert_grep = true;
+            } else if token == "no-merges" {
+                filter.no_merges = true;
+            } else if token == "first-parent" {
+                filter.first_parent = true;
             } else if token.ends_with(':') {
                 let kind = token.trim_end_matches(':').to_lowercase();
                 if matches!(
@@ -68,10 +194,10 @@ impl CommitFilter {
                 ) {
                     filter.commit_type = Some(kind);
                 } else {
-                    free.push(token.to_string());
+                    free.push(token);
                 }
             } else {
-                free.push(token.to_string());
+                free.push(token);
             }
         }
 
@@ -85,10 +211,53 @@ impl CommitFilter {
             && self.sha.is_none()
             && self.commit_type.is_none()
             && self.date.is_none()
+            && self.since.is_none()
+            && self.until.is_none()
+            && self.grep.is_none()
+            && !self.grep_regex
+            && !self.grep_case_sensitive
+            && !self.invert_grep
+            && !self.no_merges
+            && !self.first_parent
+            && self.pickaxe_string.is_none()
+            && self.pickaxe_regex.is_none()
             && self.text.is_empty()
     }
 
+    /// Returns a copy of this filter containing only the predicates that still
+    /// need in-memory evaluation after `git log` pushdown (`sha`,
+    /// `commit_type`, `date`, and free `text`).
+    ///
+    /// Pushdown-handled fields (`author`, `path`, `since`, `until`, `grep`,
+    /// grep mode flags, `no_merges`, `first_parent`, and `-S`/`-G` pickaxe)
+    /// are cleared so [`crate::graph::assemble_commit_graph_full`] does not
+    /// redundantly re-filter or re-simplify commits already selected by Git.
+    pub fn for_post_filter(&self) -> Self {
+        Self {
+            author: None,
+            path: None,
+            sha: self.sha.clone(),
+            commit_type: self.commit_type.clone(),
+            date: self.date.clone(),
+            since: None,
+            until: None,
+            grep: None,
+            grep_regex: false,
+            grep_case_sensitive: false,
+            invert_grep: false,
+            no_merges: false,
+            first_parent: false,
+            pickaxe_string: None,
+            pickaxe_regex: None,
+            text: self.text.clone(),
+        }
+    }
+
     pub fn matches_commit(&self, commit: &RawCommitNode) -> bool {
+        // When `author` was pushed to `git log`, `commit_graph_page_full`
+        // passes `filter.for_post_filter()` (where `author` is `None`),
+        // skipping this in-memory check. Direct callers without a git walk
+        // still evaluate `author` here.
         if let Some(ref author) = self.author {
             let hay = format!(
                 "{} {}",
@@ -186,5 +355,71 @@ mod tests {
         let filter = CommitFilter::parse("alice oauth");
         assert!(filter.matches_commit(&commit("feat: oauth flow", "Alice", "aaa111")));
         assert!(!filter.matches_commit(&commit("feat: oauth flow", "Bob", "aaa111")));
+    }
+
+    #[test]
+    fn test_parse_quoted_author_grep_modes_and_pickaxe() {
+        let filter = CommitFilter::parse(
+            r#"author:"Jane Doe" grep:"Auth Token" grep-regex grep-case invert-grep since:2026-01-01 until:"2026-06-30" no-merges first-parent -S:"foo bar" -G:"fn\s+login" path:"src/auth/" fix: extra"#,
+        );
+        assert_eq!(filter.author.as_deref(), Some("jane doe"));
+        assert_eq!(filter.grep.as_deref(), Some("Auth Token"));
+        assert!(filter.grep_regex);
+        assert!(filter.grep_case_sensitive);
+        assert!(filter.invert_grep);
+        assert_eq!(filter.since.as_deref(), Some("2026-01-01"));
+        assert_eq!(filter.until.as_deref(), Some("2026-06-30"));
+        assert!(filter.no_merges);
+        assert!(filter.first_parent);
+        assert_eq!(filter.pickaxe_string.as_deref(), Some("foo bar"));
+        assert_eq!(filter.pickaxe_regex.as_deref(), Some(r"fn\s+login"));
+        assert_eq!(filter.path.as_deref(), Some("src/auth/"));
+        assert_eq!(filter.commit_type.as_deref(), Some("fix"));
+        assert_eq!(filter.text, "extra");
+        assert!(!filter.is_empty());
+    }
+
+    #[test]
+    fn test_parse_short_pickaxe_aliases_and_empty_rejection() {
+        let filter = CommitFilter::parse("S:needle G:pat.* -S: -G:");
+        assert_eq!(filter.pickaxe_string.as_deref(), Some("needle"));
+        assert_eq!(filter.pickaxe_regex.as_deref(), Some("pat.*"));
+        assert!(filter.text.is_empty());
+
+        let empty_pickaxe = CommitFilter::parse("-S: -G: S: G: grep: author:");
+        assert!(empty_pickaxe.is_empty());
+    }
+
+    #[test]
+    fn test_is_empty_and_for_post_filter() {
+        for q in [
+            "since:2026-01-01",
+            "until:2026-02-01",
+            "grep:oauth",
+            "grep-regex",
+            "grep-case",
+            "invert-grep",
+            "no-merges",
+            "first-parent",
+            "-S:needle",
+            "-G:pat",
+        ] {
+            let f = CommitFilter::parse(q);
+            assert!(!f.is_empty(), "expected non-empty filter for `{q}`");
+            assert!(
+                f.for_post_filter().is_empty(),
+                "pushdown-only query `{q}` should leave empty post-filter"
+            );
+        }
+
+        let mixed = CommitFilter::parse("author:alice grep:auth sha:abc123 feat: oauth");
+        let post = mixed.for_post_filter();
+        assert!(post.author.is_none());
+        assert!(post.grep.is_none());
+        assert_eq!(post.sha.as_deref(), Some("abc123"));
+        assert_eq!(post.commit_type.as_deref(), Some("feat"));
+        assert_eq!(post.text, "oauth");
+        // Post-filter skips author matching because git log already applied --author.
+        assert!(post.matches_commit(&commit("feat: oauth flow", "Bob", "abc12345")));
     }
 }

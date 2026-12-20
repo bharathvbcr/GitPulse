@@ -785,7 +785,8 @@ pub(super) fn commit_graph_page_full(
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
-        let path_filter = filter.path.clone();
+        let walk_filter = crate::engine::HistoryWalkFilter::from_commit_filter(&filter);
+        let post_filter = filter.for_post_filter();
         // History is the long pole; HEAD and ref decorations are independent of
         // it, so they run concurrently instead of serializing three walks behind
         // one another on a large repository.
@@ -873,7 +874,7 @@ pub(super) fn commit_graph_page_full(
                 skip.unwrap_or(0),
                 fetch_limit,
                 revision.as_deref(),
-                path_filter.as_deref(),
+                &walk_filter,
                 ref_scope,
                 walk_refs,
             )
@@ -1213,7 +1214,7 @@ pub(super) fn commit_graph_page_full(
         let mut payload = assemble_commit_graph_full(
             raw_commits,
             max_commits,
-            &filter,
+            &post_filter,
             refs,
             default_branch.as_deref(),
             head_id,
@@ -1463,4 +1464,83 @@ pub(super) fn stack_hierarchy(
         unresolved_branches,
         walk_incomplete: cut_short && unresolved_branches > 0,
     })
+}
+
+#[cfg(test)]
+mod pushdown_tests {
+    use super::*;
+    use crate::procguard::LockedSpawn;
+    use std::process::Command;
+
+    fn run_git(dir: &Path, args: &[&str]) {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .output_locked()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[test]
+    fn commit_graph_page_full_pushes_author_beyond_max_commits() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        run_git(dir.path(), &["init", "-q", "-b", "main"]);
+        run_git(dir.path(), &["config", "user.name", "Current Dev"]);
+        run_git(dir.path(), &["config", "user.email", "current@example.com"]);
+        run_git(dir.path(), &["config", "commit.gpgsign", "false"]);
+
+        // 30 commits total; legacy-dev committed at index 5 (depth 25 from HEAD).
+        for n in 0..30 {
+            let author = if n == 5 {
+                "legacy-dev <legacy-dev@example.com>"
+            } else {
+                "Current Dev <current@example.com>"
+            };
+            run_git(
+                dir.path(),
+                &[
+                    "commit",
+                    "--allow-empty",
+                    "--author",
+                    author,
+                    "-m",
+                    &format!("commit {n}"),
+                ],
+            );
+        }
+
+        let repo_path = dir
+            .path()
+            .canonicalize()
+            .expect("canonicalize")
+            .to_string_lossy()
+            .into_owned();
+
+        let payload = commit_graph_page_full(
+            repo_path,
+            10,
+            Some("author:legacy-dev".to_string()),
+            None,
+            None,
+            Some(RefScope::Named),
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+            None,
+        )
+        .expect("commit_graph_page_full should succeed");
+
+        assert_eq!(payload.rows.len(), 1);
+        assert_eq!(payload.rows[0].author_name, "legacy-dev");
+        assert_eq!(payload.rows[0].summary, "commit 5");
+        assert!(!payload.has_more);
+    }
 }

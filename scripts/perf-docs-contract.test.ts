@@ -17,6 +17,32 @@ describe("performance docs contract", () => {
     expect(result.code, result.message).toBe(0);
   });
 
+  it("labels every commit-graph-summary row with explicit smoke (N=3) or full mode across tracked docs", () => {
+    const docs = ["README.md", "docs/FEATURES.md", "docs/PERFORMANCE.md"];
+    for (const rel of docs) {
+      const content = readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const blockMatch =
+        /<!--\s*perf-table:start\s+(?:commit-graph-summary|committed-baselines)\s*-->\r?\n([\s\S]*?)<!--\s*perf-table:end\s*-->/.exec(
+          content,
+        );
+      expect(blockMatch, `${rel} missing generated perf-table block`).toBeTruthy();
+      const block = blockMatch![1];
+      expect(block, `${rel} commit-graph-summary header missing Mode column`).toContain(
+        "| Host class | Mode | Commit | Bench | Row | min-of-N | Counters |",
+      );
+      const summaryLines = block
+        .split("\n")
+        .filter((line) => line.startsWith("| `") && line.includes("`graph_") || (line.startsWith("| `") && line.includes("`commit_graph_history`")));
+      expect(summaryLines.length, `${rel} has no commit-graph-summary rows`).toBeGreaterThan(0);
+      for (const row of summaryLines) {
+        const cols = row.split("|").map((c) => c.trim()).filter(Boolean);
+        expect(cols[1], `${rel} row missing smoke/full mode label: ${row}`).toMatch(
+          /^(?:smoke \(N=\d+\)|full \(N=\d+\))$/,
+        );
+      }
+    }
+  });
+
   it("preserves the superseded pre-fix historical record in docs/PERFORMANCE.md", () => {
     const perf = readFileSync(path.join(REPO_ROOT, "docs", "PERFORMANCE.md"), "utf8");
     expect(perf).toContain("### Pre-fix baseline (`a92e40fb`, loaded host), superseded");

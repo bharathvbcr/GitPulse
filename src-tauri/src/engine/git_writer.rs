@@ -2001,19 +2001,29 @@ Unset the local override with `git config --local --unset-all user.name` and \
     }
 
     pub fn commit(repo_path: &str, message: &str, amend: bool) -> Result<String, CommandError> {
-        Self::commit_with_session(repo_path, message, amend, SecretPolicy::Enforce, None)
+        Self::commit_with_session(
+            repo_path,
+            message,
+            amend,
+            SecretPolicy::Enforce,
+            false,
+            None,
+        )
     }
 
-    /// [`Self::commit`] with the secret gate's policy named. The staged
-    /// changes are scanned under the mutation lock, so the index that was
-    /// scanned is the index this process commits; a refusal leaves it as it was.
+    /// [`Self::commit`] with the secret gate's policy and hook-bypass flag named.
+    /// The staged changes are scanned under the mutation lock, so the index that
+    /// was scanned is the index this process commits; a refusal leaves it as it
+    /// was. `no_verify` only passes `--no-verify` to `git commit` and never
+    /// bypasses [`SecretPolicy::Enforce`].
     pub fn commit_with_policy(
         repo_path: &str,
         message: &str,
         amend: bool,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
-        Self::commit_with_session(repo_path, message, amend, secrets, None)
+        Self::commit_with_session(repo_path, message, amend, secrets, no_verify, None)
     }
 
     /// [`Self::commit_with_policy`] with an optional verified session context.
@@ -2026,6 +2036,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         amend: bool,
         secrets: SecretPolicy,
+        no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -2039,7 +2050,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard_staged_secrets(&repo, &[], secrets)?;
-            let output = Self::commit_inner(&repo, message, amend)?;
+            let output = Self::commit_inner(&repo, message, amend, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2053,7 +2064,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(output)
     }
 
-    fn commit_inner(repo: &Path, message: &str, amend: bool) -> Result<String, CommandError> {
+    fn commit_inner(
+        repo: &Path,
+        message: &str,
+        amend: bool,
+        no_verify: bool,
+    ) -> Result<String, CommandError> {
         Self::refuse_fixture_identity(repo, amend)?;
         let mut args = vec!["commit"];
         if amend && message.is_empty() {
@@ -2065,6 +2081,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             if amend {
                 args.push("--amend");
             }
+        }
+        if no_verify {
+            args.push("--no-verify");
         }
         git_text(repo, &args)
     }
@@ -2082,18 +2101,20 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// silently marked resolved. Ignored untracked files stay untracked —
     /// `git add --all` does not force them.
     pub fn quick_commit(repo_path: &str, message: &str) -> Result<String, CommandError> {
-        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, None)
+        Self::quick_commit_with_session(repo_path, message, SecretPolicy::Enforce, false, None)
     }
 
-    /// [`Self::quick_commit`] with the secret gate's policy named. The scan
-    /// runs after `add --all`, so it reads what the commit will record. A
-    /// refusal leaves those files staged and nothing committed.
+    /// [`Self::quick_commit`] with the secret gate's policy and hook-bypass flag
+    /// named. The scan runs after `add --all`, so it reads what the commit will
+    /// record. A refusal leaves those files staged and nothing committed, even
+    /// when `no_verify` is true.
     pub fn quick_commit_with_policy(
         repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
-        Self::quick_commit_with_session(repo_path, message, secrets, None)
+        Self::quick_commit_with_session(repo_path, message, secrets, no_verify, None)
     }
 
     /// [`Self::quick_commit_with_policy`] with an optional verified session context.
@@ -2105,6 +2126,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
@@ -2116,7 +2138,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             let _guard = _wt_lock
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let output = Self::quick_commit_inner(&repo, message, secrets)?;
+            let output = Self::quick_commit_inner(&repo, message, secrets, no_verify)?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2134,6 +2156,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo: &Path,
         message: &str,
         secrets: SecretPolicy,
+        no_verify: bool,
     ) -> Result<String, CommandError> {
         Self::require_commit_identity(repo)?;
         let unmerged = git_text(repo, &["ls-files", "--unmerged"])?;
@@ -2142,7 +2165,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false)
+        Self::commit_inner(repo, message, false, no_verify)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -2462,19 +2485,55 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
-    /// Git's argv for creating a tag (annotated when `message` is given),
+    /// Validates a GPG/SSH signing key identifier passed to `git tag -u <keyid>`.
+    /// Rejects empty strings, leading `-` (flag injection), NUL bytes, and ASCII
+    /// control characters before building argv.
+    pub(crate) fn validate_signing_key(key: &str) -> Result<(), CommandError> {
+        if key.is_empty() || key.trim().is_empty() {
+            return Err("Signing key cannot be empty".into());
+        }
+        if key.starts_with('-') {
+            return Err("Signing key cannot start with '-'".into());
+        }
+        if key.bytes().any(|b| b == 0 || b < 0x20 || b == 0x7f) {
+            return Err("Signing key contains invalid control characters".into());
+        }
+        Ok(())
+    }
+
+    /// Git's argv for creating a tag (lightweight, annotated, or signed),
     /// validated like [`Self::create_branch_argv`].
     pub fn create_tag_argv(
         tag_name: &str,
         commit_id: Option<&str>,
         message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
     ) -> Result<Vec<String>, CommandError> {
         validate_short_ref_name(tag_name)?;
         if let Some(cid) = commit_id {
             validate_oid(cid)?;
         }
+        if let Some(key) = signing_key {
+            Self::validate_signing_key(key)?;
+        }
         let mut argv: Vec<String> = vec!["git".into(), "tag".into()];
-        if let Some(msg) = message {
+        if sign || signing_key.is_some() {
+            let msg = message
+                .filter(|m| !m.trim().is_empty())
+                .ok_or_else(|| CommandError::from("Signed tags require a non-empty tag message"))?;
+            if let Some(key) = signing_key {
+                argv.extend([
+                    "-u".into(),
+                    key.into(),
+                    tag_name.into(),
+                    "-m".into(),
+                    msg.into(),
+                ]);
+            } else {
+                argv.extend(["-s".into(), tag_name.into(), "-m".into(), msg.into()]);
+            }
+        } else if let Some(msg) = message {
             argv.extend(["-a".into(), tag_name.into(), "-m".into(), msg.into()]);
         } else {
             argv.push(tag_name.into());
@@ -3033,7 +3092,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true)?;
+                        Self::commit_inner(&repo, "", true, false)?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -3055,7 +3114,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true)?;
+                        Self::commit_inner(&repo, &message, true, false)?;
                     }
                 }
             }
@@ -4247,15 +4306,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
         tag_name: &str,
         commit_id: Option<&str>,
         message: Option<&str>,
+        sign: bool,
+        signing_key: Option<&str>,
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _repo_lock = repo_mutation_lock(&repo);
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let argv = Self::create_tag_argv(tag_name, commit_id, message)?;
-        // An annotated tag records the configured identity as its tagger.
-        if message.is_some() {
+        let argv = Self::create_tag_argv(tag_name, commit_id, message, sign, signing_key)?;
+        // An annotated or signed tag records the configured identity as its tagger.
+        if message.is_some() || sign || signing_key.is_some() {
             Self::refuse_fixture_identity(&repo, false)?;
         }
         git_text(&repo, &Self::argv_refs(&argv)[1..])?;
@@ -5231,6 +5292,166 @@ fn config_get_exact(repo: &Path, name: &str) -> Result<Option<String>, CommandEr
     config_get_outcome(name, git_captured(repo, &["config", "--get", name])?)
 }
 
+/// Configured external `merge.tool` status for a repository.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MergetoolConfig {
+    pub configured: bool,
+    pub tool: Option<String>,
+}
+
+/// Side to keep when bulk-resolving conflicted paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum BulkResolveSide {
+    Ours,
+    Theirs,
+}
+
+/// Per-file failure recorded during a bulk conflict resolution batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkResolveFileError {
+    pub path: String,
+    pub error: String,
+}
+
+/// Structured summary of a bulk conflict resolution batch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BulkResolveConflictsOutcome {
+    pub op_snapshot_ref: String,
+    pub resolved: Vec<String>,
+    pub failed: Vec<BulkResolveFileError>,
+}
+
+/// Parses `git ls-files -u -z` output into a map from normalized relative path
+/// to the set of present unmerged index stages (`1` = base, `2` = ours, `3` = theirs).
+fn parse_unmerged_stages(raw: &str) -> HashMap<String, HashSet<u8>> {
+    let mut map: HashMap<String, HashSet<u8>> = HashMap::new();
+    for record in raw.split('\0') {
+        if record.is_empty() {
+            continue;
+        }
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let Some(stage_str) = meta.split_whitespace().nth(2) else {
+            continue;
+        };
+        if let Ok(stage) = stage_str.parse::<u8>() {
+            map.entry(path.to_string()).or_default().insert(stage);
+        }
+    }
+    map
+}
+
+impl GitWriter {
+    /// Reads `merge.tool` for the repository and returns the tool name and configured status.
+    pub fn get_mergetool_config(repo_path: &str) -> Result<MergetoolConfig, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let raw = config_get_exact(&repo, "merge.tool")?;
+        let tool = raw.and_then(|value| {
+            let trimmed = value.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_string())
+        });
+        Ok(MergetoolConfig {
+            configured: tool.is_some(),
+            tool,
+        })
+    }
+
+    /// Validates `repo_path` and `file_path`, verifies `merge.tool` is configured,
+    /// and spawns `git mergetool --no-prompt -- <file_path>` detached without blocking.
+    pub fn launch_mergetool(repo_path: &str, file_path: &str) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        if file_path.trim().is_empty() {
+            return Err("File path must not be empty".into());
+        }
+        sandbox_join(&repo, file_path)?;
+        let cfg = Self::get_mergetool_config(repo_path)?;
+        let Some(tool) = cfg.tool else {
+            return Err(
+                "No external merge tool is configured. Configure one with: git config merge.tool <tool>"
+                    .into(),
+            );
+        };
+        crate::engine::git_cli::git_spawn_detached(
+            &repo,
+            &["mergetool", "--no-prompt", "--", file_path],
+        )?;
+        Ok(tool)
+    }
+
+    /// Resolves multiple conflicted files as `Ours` or `Theirs` under `worktree_mutation_lock`.
+    /// Records one pre-operation undo snapshot before mutating any file, handles delete/modify
+    /// conflicts via stage inspection (`git rm -f` when the chosen side deleted the path), and
+    /// collects per-file successes and failures without aborting valid paths.
+    pub fn bulk_resolve_conflicts(
+        repo_path: &str,
+        paths: &[String],
+        side: BulkResolveSide,
+    ) -> Result<BulkResolveConflictsOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let literal = literal_paths(&repo, paths)?;
+        let wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = wt_lock.lock().map_err(|_| {
+            CommandError::from(
+                "A previous repository mutation panicked; restart Waylode before resolving",
+            )
+        })?;
+
+        let (side_flag, target_stage, side_label) = match side {
+            BulkResolveSide::Ours => ("--ours", 2u8, "ours"),
+            BulkResolveSide::Theirs => ("--theirs", 3u8, "theirs"),
+        };
+
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("bulk-resolve-conflicts ({side_label})"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+
+        let ls_raw = git_text(&repo, &["ls-files", "-u", "-z"])?;
+        let stages_by_path = parse_unmerged_stages(&ls_raw);
+
+        let mut resolved = Vec::new();
+        let mut failed = Vec::new();
+
+        for literal_path in &literal {
+            let raw_path = literal_path
+                .strip_prefix(":(literal)")
+                .unwrap_or(literal_path.as_str());
+            let Some(stages) = stages_by_path.get(raw_path) else {
+                failed.push(BulkResolveFileError {
+                    path: raw_path.to_string(),
+                    error: "File is not in a conflicted (unmerged) state".to_string(),
+                });
+                continue;
+            };
+
+            let step_result = if stages.contains(&target_stage) {
+                git_text(&repo, &["checkout", side_flag, "--", literal_path])
+                    .and_then(|_| git_text(&repo, &["add", "--", literal_path]))
+            } else {
+                git_text(&repo, &["rm", "-f", "--", literal_path])
+            };
+
+            match step_result {
+                Ok(_) => resolved.push(raw_path.to_string()),
+                Err(err) => failed.push(BulkResolveFileError {
+                    path: raw_path.to_string(),
+                    error: err.message().to_string(),
+                }),
+            }
+        }
+
+        Ok(BulkResolveConflictsOutcome {
+            op_snapshot_ref: op_snapshot.op_ref,
+            resolved,
+            failed,
+        })
+    }
+}
+
 /// Whether a branch publishes somewhere by its own configuration.
 #[derive(Debug, PartialEq, Eq)]
 enum BranchUpstream {
@@ -5549,7 +5770,7 @@ pub fn validate_agent_ref_name(name: &str) -> Result<(), CommandError> {
 
 /// Validates an unqualified branch/tag name where Git will prepend
 /// `refs/heads/` or `refs/tags/`, preventing `refs/heads/refs/...` DWIM decoys.
-fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
+pub(crate) fn validate_short_ref_name(name: &str) -> Result<(), CommandError> {
     validate_agent_ref_name(name)?;
     if name == "refs"
         || name.starts_with("refs/")
@@ -6632,7 +6853,20 @@ impl GitWriter {
         let head_ref = read_head_symbolic_ref(&repo)?;
         let head_oid = read_head_oid(&repo)?;
         let live_refs = read_heads_and_tags(&repo)?;
-        let stash_oid = crate::engine::stash::stash_create_in(&repo)?;
+        let stash_oid = match crate::engine::stash::stash_create_in(&repo) {
+            Ok(oid) => oid,
+            Err(err) => {
+                let lower = err.message().to_ascii_lowercase();
+                if lower.contains("unmerged")
+                    || lower.contains("needs merge")
+                    || lower.contains("cannot save the current index state")
+                {
+                    None
+                } else {
+                    return Err(err);
+                }
+            }
+        };
         let tree_oid = resolve_snapshot_tree_oid(&repo, head_oid.as_deref())?;
         let absent_oid = repo_absent_oid(&repo, head_oid.as_deref(), &live_refs)?;
 
@@ -7776,7 +8010,14 @@ mod tests {
         assert_refused(
             dir.path(),
             "annotated tag",
-            GitWriter::create_tag(repo, "v9.9.9", None, Some("release")).map(|()| String::new()),
+            GitWriter::create_tag(repo, "v9.9.9", None, Some("release"), false, None)
+                .map(|()| String::new()),
+        );
+        assert_refused(
+            dir.path(),
+            "signed tag",
+            GitWriter::create_tag(repo, "v9.9.10", None, Some("signed release"), true, None)
+                .map(|()| String::new()),
         );
         assert_refused(
             dir.path(),
@@ -7815,7 +8056,8 @@ mod tests {
     fn writers_that_record_no_identity_still_run_under_a_fixture_config() {
         let (dir, side) = guarded_checkout_with_a_fixture_identity();
         let repo = dir.path().to_str().unwrap();
-        GitWriter::create_tag(repo, "light", None, None).expect("a lightweight tag has no tagger");
+        GitWriter::create_tag(repo, "light", None, None, false, None)
+            .expect("a lightweight tag has no tagger");
         GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
@@ -7923,7 +8165,7 @@ mod tests {
         assert!(GitWriter::create_branch_argv("refs/gitpulse/ops/1", None).is_err());
         assert!(GitWriter::delete_branch_argv("refs/gitpulse/ops/1", true).is_err());
         assert!(GitWriter::create_branch_argv("refs/heads/main", None).is_err());
-        assert!(GitWriter::create_tag_argv("refs/heads/main", None, None).is_err());
+        assert!(GitWriter::create_tag_argv("refs/heads/main", None, None, false, None).is_err());
         assert!(GitWriter::delete_tag_argv("refs/gitpulse/ops/1").is_err());
         assert!(GitWriter::create_branch_argv(&"b".repeat(1025), None).is_err());
         assert!(GitWriter::push_tag_argv("origin", "refs/heads/v1").is_err());
@@ -7937,6 +8179,134 @@ mod tests {
             &mut |_| Ok(())
         )
         .is_err());
+    }
+
+    #[test]
+    fn create_tag_argv_supports_signing_flags_and_rejects_injection() {
+        let oid = "a".repeat(40);
+
+        // Unsigned lightweight and annotated stay unchanged.
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.0.0", None, None, false, None).unwrap(),
+            vec!["git", "tag", "v1.0.0"]
+        );
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.0.0", Some(&oid), Some("Release v1.0.0"), false, None)
+                .unwrap(),
+            vec!["git", "tag", "-a", "v1.0.0", "-m", "Release v1.0.0", &oid]
+        );
+
+        // Signed with default key (-s).
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.1.0", None, Some("Signed release"), true, None).unwrap(),
+            vec!["git", "tag", "-s", "v1.1.0", "-m", "Signed release"]
+        );
+
+        // Signed with explicit key (-u <keyid>).
+        assert_eq!(
+            GitWriter::create_tag_argv(
+                "v1.2.0",
+                Some(&oid),
+                Some("Keyed release"),
+                true,
+                Some("DEADBEEF12345678")
+            )
+            .unwrap(),
+            vec![
+                "git",
+                "tag",
+                "-u",
+                "DEADBEEF12345678",
+                "v1.2.0",
+                "-m",
+                "Keyed release",
+                &oid
+            ]
+        );
+
+        // Explicit signing key implies signing even if sign=false.
+        assert_eq!(
+            GitWriter::create_tag_argv("v1.3.0", None, Some("Keyed"), false, Some("KEY123"))
+                .unwrap(),
+            vec!["git", "tag", "-u", "KEY123", "v1.3.0", "-m", "Keyed"]
+        );
+
+        // Signed tags require a non-empty message.
+        assert!(GitWriter::create_tag_argv("v1.4.0", None, None, true, None).is_err());
+        assert!(GitWriter::create_tag_argv("v1.4.0", None, Some("   "), true, None).is_err());
+
+        // Reject empty, flag-injection, NUL, and control-char signing keys.
+        for bad_key in [
+            "",
+            "   ",
+            "-f",
+            "--force",
+            "key\0id",
+            "key\nid",
+            "key\rid",
+            "key\x1bid",
+        ] {
+            assert!(
+                GitWriter::create_tag_argv("v1.5.0", None, Some("msg"), true, Some(bad_key))
+                    .is_err(),
+                "expected bad signing_key {bad_key:?} to be rejected"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn create_tag_creates_ssh_signed_tag_via_git_config() {
+        use crate::procguard::LockedSpawn;
+        let repo = init_repo_with_commit();
+        let path = repo_path(&repo);
+        let key_dir = tempfile::tempdir().unwrap();
+        let key_path = key_dir.path().join("id_ed25519");
+        let status = std::process::Command::new("ssh-keygen")
+            .args([
+                "-q",
+                "-t",
+                "ed25519",
+                "-N",
+                "",
+                "-f",
+                key_path.to_str().unwrap(),
+            ])
+            .status_locked()
+            .expect("ssh-keygen should be available");
+        assert!(status.success(), "ssh-keygen failed");
+        let pub_key_path = key_dir.path().join("id_ed25519.pub");
+
+        git_ok(repo.path(), &["config", "gpg.format", "ssh"]);
+        git_ok(
+            repo.path(),
+            &["config", "user.signingkey", pub_key_path.to_str().unwrap()],
+        );
+
+        // Default signed tag (-s) using repo's gpg.format=ssh and user.signingkey.
+        GitWriter::create_tag(&path, "v2.0.0", None, Some("SSH signed v2.0.0"), true, None)
+            .expect("SSH signed tag should succeed");
+        let raw_s = git_stdout(repo.path(), &["cat-file", "-p", "refs/tags/v2.0.0"]);
+        assert!(
+            raw_s.contains("-----BEGIN SSH SIGNATURE-----"),
+            "expected SSH signature armor in tag object: {raw_s}"
+        );
+
+        // Explicit key signed tag (-u <pub_key_path>).
+        GitWriter::create_tag(
+            &path,
+            "v2.0.1",
+            None,
+            Some("SSH signed v2.0.1"),
+            true,
+            Some(pub_key_path.to_str().unwrap()),
+        )
+        .expect("SSH signed tag with explicit key should succeed");
+        let raw_u = git_stdout(repo.path(), &["cat-file", "-p", "refs/tags/v2.0.1"]);
+        assert!(
+            raw_u.contains("-----BEGIN SSH SIGNATURE-----"),
+            "expected SSH signature armor in explicit-key tag object: {raw_u}"
+        );
     }
 
     /// Every row is `(name, git accepts it)`. A name is refused here when git
@@ -10891,6 +11261,106 @@ mod tests {
             err = err.message()
         );
         assert_eq!(head_oid(&dir), before);
+    }
+
+    /// `--no-verify` bypasses a failing pre-commit hook for both staged commits
+    /// and quick commits, while `SecretPolicy::Enforce` still blocks staged
+    /// secrets regardless of `no_verify`.
+    #[test]
+    fn no_verify_bypasses_failing_pre_commit_hook_but_still_enforces_secret_scan() {
+        let dir = init_repo_with_commit();
+        install_hook(dir.path(), "pre-commit", "echo 'hook refused' >&2\nexit 1");
+
+        // 1. Staged commit fails when no_verify is false, succeeds when true.
+        std::fs::write(dir.path().join("tracked.txt"), "staged change\n").unwrap();
+        git_in(dir.path(), &["add", "tracked.txt"]);
+        let before = head_oid(&dir);
+        let err = GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: blocked by hook",
+            false,
+            SecretPolicy::Enforce,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("hook refused"),
+            "expected pre-commit hook failure, got: {}",
+            err.message()
+        );
+        assert_eq!(head_oid(&dir), before);
+
+        GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: bypass hook",
+            false,
+            SecretPolicy::Enforce,
+            true,
+        )
+        .expect("commit_with_policy with no_verify=true should bypass pre-commit hook");
+        let after_staged = head_oid(&dir);
+        assert_ne!(after_staged, before);
+
+        // 2. Quick commit fails when no_verify is false, succeeds when true.
+        std::fs::write(dir.path().join("tracked.txt"), "quick change\n").unwrap();
+        let err = GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick blocked by hook",
+            SecretPolicy::Enforce,
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            err.message().contains("hook refused"),
+            "expected pre-commit hook failure on quick commit, got: {}",
+            err.message()
+        );
+        assert_eq!(head_oid(&dir), after_staged);
+
+        GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick bypass hook",
+            SecretPolicy::Enforce,
+            true,
+        )
+        .expect("quick_commit_with_policy with no_verify=true should bypass pre-commit hook");
+        let after_quick = head_oid(&dir);
+        assert_ne!(after_quick, after_staged);
+
+        // 3. SecretPolicy::Enforce still blocks staged secrets even when no_verify is true.
+        let synthetic_token = format!("{}_{}", "ghp", "0123456789abcdef0123456789abcdef0123");
+        std::fs::write(
+            dir.path().join("secret.env"),
+            format!("TOKEN={synthetic_token}\n"),
+        )
+        .unwrap();
+        git_in(dir.path(), &["add", "secret.env"]);
+        let secret_err = GitWriter::commit_with_policy(
+            &repo_path(&dir),
+            "feat: should still block secret",
+            false,
+            SecretPolicy::Enforce,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            secret_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert_eq!(head_oid(&dir), after_quick);
+
+        let quick_secret_err = GitWriter::quick_commit_with_policy(
+            &repo_path(&dir),
+            "feat: quick should still block secret",
+            SecretPolicy::Enforce,
+            true,
+        )
+        .unwrap_err();
+        assert_eq!(
+            quick_secret_err.kind(),
+            crate::ipc_error::IpcErrorKind::SecretScanBlocked
+        );
+        assert_eq!(head_oid(&dir), after_quick);
     }
 
     /// The user can stop a slow hook from the UI; the commit does not land

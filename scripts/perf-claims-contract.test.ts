@@ -117,17 +117,50 @@ describe("published performance claims match committed baselines", () => {
     },
   );
 
+/** Extract numeric ms values paired with a pipeline stage (assemble/assembly, serialize, decode). */
+function extractStageClaims(text: string, stage: "assemble" | "serialize" | "decode"): number[] {
+  const prose = stripGeneratedPerfTables(text);
+  const stagePattern = stage === "assemble" ? "(?:to\\s+assemble|window\\s+assembly|assembly|assemble)" : stage;
+  const pattern = new RegExp(
+    String.raw`(?:~|about\s+)?\`?(\d+(?:\.\d+)?)\s*ms\`?\s+${stagePattern}\b`,
+    "gi",
+  );
+  const values: number[] = [];
+  for (const match of prose.matchAll(pattern)) {
+    const value = Number(match[1]);
+    if (Number.isFinite(value)) values.push(value);
+  }
+  return values;
+}
+
   it.each(PERF_CLAIM_DOCS)(
-    "%s discloses separate git walk, 28.20 ms serialize, and 137.45 ms decode costs",
+    "%s discloses separate git walk, assemble, serialize, and decode costs matching local-macos-aarch64.json",
     (doc) => {
       const text = read(doc);
       expect(text, `${doc} must disclose separate git walk cost`).toMatch(/git\s+walk/i);
-      expect(text, `${doc} must disclose 28.20 ms serialize cost`).toMatch(
-        /\`?28\.20\s*ms\`?\s+serialize/i,
-      );
-      expect(text, `${doc} must disclose 137.45 ms decode cost`).toMatch(
-        /\`?137\.45\s*ms\`?\s+decode/i,
-      );
+
+      const expectedAssemble = baselineMs("graph_window", "assemble 100k");
+      const expectedSerialize = baselineMs("graph_window", "serialize 100k");
+      const expectedDecode = baselineMs("graph_window", "decode 100k");
+
+      const stages: Array<["assemble" | "serialize" | "decode", number]> = [
+        ["assemble", expectedAssemble],
+        ["serialize", expectedSerialize],
+        ["decode", expectedDecode],
+      ];
+      for (const [stage, expected] of stages) {
+        const claims = extractStageClaims(text, stage);
+        expect(
+          claims.length,
+          `${doc} must cite the 100k ${stage} baseline (~${expected.toFixed(2)} ms)`,
+        ).toBeGreaterThan(0);
+        for (const value of claims) {
+          expect(
+            Math.abs(value - expected),
+            `${doc} cites ${value} ms ${stage}; baseline is ${expected.toFixed(2)} ms`,
+          ).toBeLessThanOrEqual(TOLERANCE_MS);
+        }
+      }
     },
   );
 

@@ -77,6 +77,14 @@ describe("CommitDetails", () => {
     expect(source).not.toContain('"Unsigned"');
   });
 
+  it("renders tag signature badges for tags on the selected commit and verifies on demand", () => {
+    expect(source).toContain("const tagSignatures = repoStore.tagSignatures;");
+    expect(source).toContain("const verifyingTags = repoStore.verifyingTags;");
+    expect(source).toContain('data-testid="commit-tag-signature"');
+    expect(source).toContain("signatureLabel(tagCheck, tagVerifying)");
+    expect(source).toContain("repoStore.verifyTagSignature(tag.name)");
+  });
+
   it("renders the cut-output notice and marks partial totals from the shared summary", () => {
     expect(source).toContain("summarizeCommitFiles(details)");
     expect(source).toContain('data-testid="commit-files-note"');
