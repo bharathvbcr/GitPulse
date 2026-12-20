@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { popover, restoreFocusTo, type PopoverOptions } from "./popover";
+import { popover, popoverExit, restoreFocusTo, type PopoverOptions } from "./popover";
 
 /**
  * A window that remembers exactly which listeners are attached, on which
@@ -572,5 +572,306 @@ describe("popover outside a browser", () => {
     const handle = popover(fakeNode(), { anchor: { kind: "point", x: 1, y: 2 }, dismiss: { resize: true } });
     expect(() => handle.update({})).not.toThrow();
     expect(() => handle.destroy()).not.toThrow();
+  });
+});
+
+describe("popover menuKeyboard mode", () => {
+  interface FakeMenuItem {
+    nodeType: 1;
+    role: "menuitem" | "menuitemradio";
+    disabled?: boolean;
+    ariaDisabled?: boolean;
+    focus: ReturnType<typeof vi.fn>;
+    contains: (other: unknown) => boolean;
+  }
+
+  function makeMenuItem(
+    role: "menuitem" | "menuitemradio" = "menuitem",
+    opts: { disabled?: boolean; ariaDisabled?: boolean } = {},
+  ): FakeMenuItem {
+    const item: FakeMenuItem = {
+      nodeType: 1,
+      role,
+      disabled: opts.disabled,
+      ariaDisabled: opts.ariaDisabled,
+      focus: vi.fn(),
+      contains: (other: unknown) => other === item,
+    };
+    return item;
+  }
+
+  function fakeMenuNode(getItems: () => FakeMenuItem[]) {
+    let active: unknown = null;
+    vi.stubGlobal("document", {
+      get activeElement() {
+        return active;
+      },
+    });
+    const containerFocus = vi.fn(() => {
+      active = node;
+    });
+    const style: Record<string, string> = {};
+    const node = {
+      nodeType: 1,
+      offsetWidth: 180,
+      offsetHeight: 120,
+      style,
+      tabIndex: 0,
+      hasAttribute: () => false,
+      contains: (other: unknown) => other === node || getItems().includes(other as FakeMenuItem),
+      closest: () => null,
+      focus: containerFocus,
+      querySelectorAll: (selector: string) => {
+        expect(selector).toContain('[role="menuitem"]:not(:disabled):not([aria-disabled="true"])');
+        expect(selector).toContain('[role="menuitemradio"]:not(:disabled):not([aria-disabled="true"])');
+        return getItems().filter((item) => !item.disabled && !item.ariaDisabled);
+      },
+    } as unknown as HTMLElement & { focus: ReturnType<typeof vi.fn>; tabIndex: number };
+
+    const bindFocus = (item: FakeMenuItem) => {
+      item.focus.mockImplementation(() => {
+        active = item;
+      });
+      return item;
+    };
+
+    return {
+      node,
+      bindFocus,
+      setActive: (el: unknown) => {
+        active = el;
+      },
+      getActive: () => active,
+    };
+  }
+
+  function keyEvent(key: string, extra: Record<string, unknown> = {}) {
+    const preventDefault = vi.fn();
+    const stopPropagation = vi.fn();
+    return {
+      event: { key, preventDefault, stopPropagation, ...extra },
+      preventDefault,
+      stopPropagation,
+    };
+  }
+
+  it("focuses the first enabled item on open, skipping disabled and aria-disabled items", () => {
+    fakeWindow();
+    const disabled = makeMenuItem("menuitem", { disabled: true });
+    const ariaDisabled = makeMenuItem("menuitemradio", { ariaDisabled: true });
+    const firstEnabled = makeMenuItem("menuitemradio");
+    const secondEnabled = makeMenuItem("menuitem");
+    const items = [disabled, ariaDisabled, firstEnabled, secondEnabled];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const handle = popover(menu.node, { menuKeyboard: true });
+    expect(disabled.focus).not.toHaveBeenCalled();
+    expect(ariaDisabled.focus).not.toHaveBeenCalled();
+    expect(firstEnabled.focus).toHaveBeenCalledTimes(1);
+    expect(menu.getActive()).toBe(firstEnabled);
+    handle.destroy();
+  });
+
+  it("falls back to focusing the menu container when all items are disabled", () => {
+    fakeWindow();
+    const items = [
+      makeMenuItem("menuitem", { disabled: true }),
+      makeMenuItem("menuitemradio", { ariaDisabled: true }),
+    ];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const handle = popover(menu.node, { menuKeyboard: true });
+    expect(menu.node.tabIndex).toBe(-1);
+    expect(menu.node.focus).toHaveBeenCalledTimes(1);
+    expect(menu.getActive()).toBe(menu.node);
+    handle.destroy();
+  });
+
+  it("wraps ArrowDown and ArrowUp across live enabled items and supports Home/End", () => {
+    const win = fakeWindow();
+    const a = makeMenuItem("menuitem");
+    const disabled = makeMenuItem("menuitem", { disabled: true });
+    const b = makeMenuItem("menuitemradio");
+    const c = makeMenuItem("menuitem");
+    let items = [a, disabled, b, c];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const handle = popover(menu.node, { menuKeyboard: true });
+    expect(menu.getActive()).toBe(a);
+
+    // ArrowDown skips disabled -> b -> c -> wraps to a
+    const down1 = keyEvent("ArrowDown");
+    win.dispatch("keydown", down1.event, true);
+    expect(down1.preventDefault).toHaveBeenCalledTimes(1);
+    expect(down1.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(menu.getActive()).toBe(b);
+
+    win.dispatch("keydown", keyEvent("ArrowDown").event, true);
+    expect(menu.getActive()).toBe(c);
+
+    win.dispatch("keydown", keyEvent("ArrowDown").event, true);
+    expect(menu.getActive()).toBe(a);
+
+    // ArrowUp wraps from first to last
+    win.dispatch("keydown", keyEvent("ArrowUp").event, true);
+    expect(menu.getActive()).toBe(c);
+
+    // Home and End jump directly to first and last enabled items
+    win.dispatch("keydown", keyEvent("Home").event, true);
+    expect(menu.getActive()).toBe(a);
+
+    // Dynamically enable an item at the end to verify live querying
+    const d = menu.bindFocus(makeMenuItem("menuitem"));
+    items = [a, disabled, b, c, d];
+    win.dispatch("keydown", keyEvent("End").event, true);
+    expect(menu.getActive()).toBe(d);
+
+    handle.destroy();
+  });
+
+  it("does not intercept Arrow, Home, or End keys when event.target is an interactive form control", () => {
+    const win = fakeWindow();
+    const a = makeMenuItem("menuitem");
+    const b = makeMenuItem("menuitem");
+    const items = [a, b];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const handle = popover(menu.node, { menuKeyboard: true });
+    a.focus.mockClear();
+    b.focus.mockClear();
+
+    const controls = [
+      { nodeType: 1, tagName: "SELECT" },
+      { nodeType: 1, tagName: "INPUT" },
+      { nodeType: 1, tagName: "TEXTAREA" },
+      { nodeType: 1, tagName: "DIV", isContentEditable: true },
+    ];
+
+    for (const target of controls) {
+      for (const key of ["ArrowDown", "ArrowUp", "Home", "End"]) {
+        const ev = keyEvent(key, { target });
+        win.dispatch("keydown", ev.event, true);
+        expect(ev.preventDefault).not.toHaveBeenCalled();
+        expect(ev.stopPropagation).not.toHaveBeenCalled();
+      }
+    }
+    expect(a.focus).not.toHaveBeenCalled();
+    expect(b.focus).not.toHaveBeenCalled();
+    handle.destroy();
+  });
+
+  it("dismisses on Escape and restores focus via restoreFocusTo and onEscape", () => {
+    const win = fakeWindow();
+    const items = [makeMenuItem("menuitem")];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const openerFocus = vi.fn();
+    const opener = { isConnected: true, focus: openerFocus } as unknown as HTMLElement;
+    const onDismiss = vi.fn();
+    const onEscape = vi.fn();
+
+    const handle = popover(menu.node, {
+      menuKeyboard: {
+        restoreFocusTo: () => opener,
+        onEscape,
+      },
+      onDismiss,
+    });
+
+    const esc = keyEvent("Escape");
+    win.dispatch("keydown", esc.event, true);
+    expect(esc.preventDefault).toHaveBeenCalledTimes(1);
+    expect(esc.stopPropagation).toHaveBeenCalledTimes(1);
+    expect(onDismiss).toHaveBeenCalledWith("escape");
+    expect(openerFocus).toHaveBeenCalledTimes(1);
+    expect(onEscape).toHaveBeenCalledTimes(1);
+    handle.destroy();
+  });
+
+  it("respects focusOnOpen: false and preserves default popover behavior when menuKeyboard is omitted", () => {
+    const win = fakeWindow();
+    const a = makeMenuItem("menuitem");
+    const b = makeMenuItem("menuitem");
+    const items = [a, b];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const noAutoFocus = popover(menu.node, { menuKeyboard: { focusOnOpen: false } });
+    expect(a.focus).not.toHaveBeenCalled();
+    noAutoFocus.destroy();
+
+    const plain = popover(menu.node, { dismiss: { escape: "capture" } });
+    const down = keyEvent("ArrowDown");
+    win.dispatch("keydown", down.event, true);
+    expect(down.preventDefault).not.toHaveBeenCalled();
+    expect(a.focus).not.toHaveBeenCalled();
+    plain.destroy();
+  });
+
+  it("stops intercepting keys as soon as popoverExit or outrostart begins, before destroy() runs", () => {
+    const win = fakeWindow();
+    const a = makeMenuItem("menuitem");
+    const b = makeMenuItem("menuitem");
+    const items = [a, b];
+    const menu = fakeMenuNode(() => items);
+    items.forEach(menu.bindFocus);
+
+    const nodeListeners = new Map<string, EventListener[]>();
+    (menu.node as unknown as { addEventListener: (t: string, h: EventListener) => void }).addEventListener = (
+      type,
+      handler,
+    ) => {
+      nodeListeners.set(type, [...(nodeListeners.get(type) ?? []), handler]);
+    };
+    (menu.node as unknown as { removeEventListener: (t: string, h: EventListener) => void }).removeEventListener = (
+      type,
+      handler,
+    ) => {
+      nodeListeners.set(
+        type,
+        (nodeListeners.get(type) ?? []).filter((h) => h !== handler),
+      );
+    };
+
+    const onDismiss = vi.fn();
+    const handle = popover(menu.node, { menuKeyboard: true, onDismiss });
+    a.focus.mockClear();
+    b.focus.mockClear();
+
+    // Starting the exit transition deactivates listeners immediately while the node is still mounted.
+    popoverExit(menu.node);
+
+    const downWhileExiting = keyEvent("ArrowDown");
+    win.dispatch("keydown", downWhileExiting.event, true);
+    expect(downWhileExiting.preventDefault).not.toHaveBeenCalled();
+    expect(downWhileExiting.stopPropagation).not.toHaveBeenCalled();
+    expect(b.focus).not.toHaveBeenCalled();
+
+    const escWhileExiting = keyEvent("Escape");
+    win.dispatch("keydown", escWhileExiting.event, true);
+    expect(escWhileExiting.preventDefault).not.toHaveBeenCalled();
+    expect(onDismiss).not.toHaveBeenCalled();
+
+    // If Svelte aborts the outro and re-opens the same node, introstart re-enables keyboard handling.
+    for (const h of nodeListeners.get("introstart") ?? []) h({} as Event);
+    const downAfterReopen = keyEvent("ArrowDown");
+    win.dispatch("keydown", downAfterReopen.event, true);
+    expect(downAfterReopen.preventDefault).toHaveBeenCalledTimes(1);
+    expect(b.focus).toHaveBeenCalledTimes(1);
+
+    // Custom outro transitions also deactivate via the standard Svelte outrostart event.
+    for (const h of nodeListeners.get("outrostart") ?? []) h({} as Event);
+    a.focus.mockClear();
+    const downAfterOutroEvent = keyEvent("ArrowDown");
+    win.dispatch("keydown", downAfterOutroEvent.event, true);
+    expect(downAfterOutroEvent.preventDefault).not.toHaveBeenCalled();
+    expect(a.focus).not.toHaveBeenCalled();
+
+    handle.destroy();
   });
 });

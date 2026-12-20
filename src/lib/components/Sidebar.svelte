@@ -52,14 +52,14 @@
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
-  import BranchList from "./BranchList.svelte";
   import CommitComposer from "./CommitComposer.svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
-  import WorktreesPanel from "./WorktreesPanel.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
+  import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
+  import { loadBranchList, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -117,6 +117,8 @@
 
   let overlay = $derived($panelModes.sidebar === "overlay");
   let collapsed = $derived($layoutStore.collapsed);
+  const statusViewState = repoStore.repoStatusViewState;
+  const isLoadingStore = repoStore.isLoading;
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -613,7 +615,71 @@
         </div>
 
         <div class="space-y-1">
-          {#if dirtyCount === 0}
+          {#if $statusViewState === "error"}
+            <div class="flex items-center justify-between gap-2 text-danger" role="status" data-testid="sidebar-pulse-error">
+              <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">Status unavailable</span>
+              </span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Try again
+              </button>
+            </div>
+          {:else if $statusViewState === "loading"}
+            <div class="flex items-center gap-1.5 text-faint" role="status" data-testid="sidebar-pulse-loading">
+              <span>Loading status…</span>
+            </div>
+          {:else if $statusViewState === "stale"}
+            <div class="flex items-center justify-between gap-2 text-warn" role="status" data-testid="sidebar-pulse-stale">
+              <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">Status stale</span>
+              </span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Refresh
+              </button>
+            </div>
+            {#if dirtyCount > 0}
+              <div class="flex items-center justify-between gap-1.5 min-w-0 w-full">
+                <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
+                  <span
+                    class="font-mono text-meta shrink-0"
+                    title="Total added / deleted lines across all changed files"
+                  >
+                    <span class="text-ok">+{totalAdditions}</span>
+                    <span class="text-danger">−{totalDeletions}</span>
+                  </span>
+                  <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
+                    {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}
+                  </span>
+                  {#if conflictedCount > 0}
+                    <span
+                      class="ml-auto flex items-center gap-1 shrink-0 text-micro font-mono font-semibold px-1 py-0 rounded-full bg-warn/15 text-warn border border-warn/35"
+                      title={`${conflictedCount} file${conflictedCount === 1 ? "" : "s"} with merge conflicts`}
+                    >
+                      <AlertTriangle size={10} class="shrink-0" />
+                      {conflictedCount} conflict{conflictedCount === 1 ? "" : "s"}
+                    </span>
+                  {/if}
+                </button>
+                <AgentCommitMenu compact={true} align="right" />
+              </div>
+            {/if}
+          {:else if dirtyCount === 0}
             <div class="flex items-center gap-1.5 text-faint" title="No uncommitted changes">
               <CheckCircle2 size={12} class="text-ok/80 shrink-0" />
               <span>Working tree clean</span>
@@ -724,11 +790,11 @@
       <TrustExtensionBanner />
 
       <div class="gp-sidebar-branches">
-        <BranchList />
+        <LazyMount load={loadBranchList} name="Branches" />
       </div>
 
       <div bind:this={worktreesSection}>
-        <WorktreesPanel />
+        <LazyMount load={loadWorktreesPanel} name="Worktrees" />
       </div>
 
       <!-- Shared file filter -->
@@ -781,9 +847,13 @@
         </div>
         {#if !sections.staged}
           {#if filteredStaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
-            </div>
+            {#if $statusViewState === "loading" || $statusViewState === "error" || $statusViewState === "stale"}
+              {@render statusNotice("staged")}
+            {:else}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
+              </div>
+            {/if}
           {:else}
             <div style="height: {listHeight(filteredStaged.length)}px">
               <VirtualList
@@ -869,9 +939,13 @@
         </div>
         {#if !sections.unstaged}
           {#if filteredUnstaged.length === 0}
-            <div class="text-meta text-faint px-2 py-1.5 italic">
-              {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
-            </div>
+            {#if $statusViewState === "loading" || $statusViewState === "error" || $statusViewState === "stale"}
+              {@render statusNotice("unstaged")}
+            {:else}
+              <div class="text-meta text-faint px-2 py-1.5 italic">
+                {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
+              </div>
+            {/if}
           {:else}
             <div style="height: {listHeight(filteredUnstaged.length)}px">
               <VirtualList
@@ -967,6 +1041,48 @@
         {/if}
       </div>
     {/if}
+{/snippet}
+
+{#snippet statusNotice(section: "staged" | "unstaged")}
+  {#if $statusViewState === "loading"}
+    <div class="text-meta text-faint px-2 py-1.5 italic" role="status" data-testid="sidebar-{section}-loading">
+      Loading status…
+    </div>
+  {:else if $statusViewState === "error"}
+    <div class="flex items-center justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="status" data-testid="sidebar-{section}-error">
+      <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+        <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+        <span class="truncate">Status unavailable</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        onclick={() => void repoStore.refresh()}
+        disabled={$isLoadingStore}
+        aria-busy={$isLoadingStore ? "true" : undefined}
+      >
+        Try again
+      </button>
+    </div>
+  {:else if $statusViewState === "stale"}
+    <div class="flex items-center justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-{section}-stale">
+      <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+        <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+        <span class="truncate">Status stale</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        onclick={() => void repoStore.refresh()}
+        disabled={$isLoadingStore}
+        aria-busy={$isLoadingStore ? "true" : undefined}
+      >
+        Refresh
+      </button>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet rail()}

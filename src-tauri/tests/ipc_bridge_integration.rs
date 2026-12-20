@@ -120,9 +120,15 @@ fn invoke_from(
     // get_ipc_response returns Result<InvokeResponseBody, serde_json::Value>:
     // the success and error channels are already distinct here, which is the
     // property these tests care about.
-    response.map(|body| {
-        body.deserialize::<serde_json::Value>()
-            .expect("response deserializes to JSON")
+    response.map(|body| match body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) if bytes.starts_with(b"GPBG") => {
+            let payload = waylode_lib::commands::decode_commit_graph_payload(&bytes)
+                .expect("binary GPBG response decodes cleanly");
+            serde_json::to_value(payload).expect("decoded payload converts to JSON")
+        }
+        other => other
+            .deserialize::<serde_json::Value>()
+            .expect("response deserializes to JSON"),
     })
 }
 

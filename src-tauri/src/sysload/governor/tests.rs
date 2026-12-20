@@ -867,58 +867,68 @@ fn launch(report: &GovernorReport, sessions: u32, token: &mut bool) -> Result<Ad
 }
 
 #[test]
-fn the_session_caps_default_to_36_48_and_24() {
+fn the_session_caps_default_to_96_128_and_48() {
     let caps = HostLoadSessions::default();
     assert_eq!(
         (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
-        (36, 48, 24)
+        (96, 128, 48)
     );
 }
 
 #[test]
-fn thirty_six_sessions_warn_and_forty_eight_refuse_a_new_launch() {
+fn fifty_and_hundred_sessions_admit_under_normal_load_while_128_refuses() {
     let report = clear_report();
     let mut none = false;
-    let below = launch(&report, 35, &mut none).unwrap();
+    let at_50 = launch(&report, 50, &mut none).unwrap();
+    assert_eq!(at_50.warning, None);
+    let below = launch(&report, 95, &mut none).unwrap();
     assert_eq!(below.warning, None);
-    let warned = launch(&report, 36, &mut none).unwrap();
+    let warned = launch(&report, 96, &mut none).unwrap();
     assert!(
         warned
             .warning
             .as_deref()
-            .is_some_and(|w| w.contains("36 live agent sessions")),
+            .is_some_and(|w| w.contains("96 live agent sessions")),
         "{warned:?}"
     );
-    assert!(launch(&report, 47, &mut none).is_ok());
+    let at_100 = launch(&report, 100, &mut none).unwrap();
+    assert!(
+        at_100
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("100 live agent sessions")),
+        "{at_100:?}"
+    );
+    assert!(launch(&report, 127, &mut none).is_ok());
 
-    let refused = launch(&report, 48, &mut none).unwrap_err();
+    let refused = launch(&report, 128, &mut none).unwrap_err();
     assert_eq!(refused.verdict.reason, Reason::SessionCap);
     assert!(!refused.verdict.admit);
     let message = refused.message();
-    assert!(message.contains("48 live agent sessions"), "{message}");
-    assert!(message.contains("limit of 48"), "{message}");
+    assert!(message.contains("128 live agent sessions"), "{message}");
+    assert!(message.contains("limit of 128"), "{message}");
     assert!(message.contains("Admit anyway"), "{message}");
 }
 
 #[test]
-fn more_than_24_sessions_are_refused_once_memory_is_elevated() {
+fn more_than_48_sessions_are_refused_once_memory_is_elevated() {
     let elevated = elevated_report();
     let mut none = false;
-    assert!(launch(&elevated, 24, &mut none).is_ok());
-    let refused = launch(&elevated, 25, &mut none).unwrap_err();
+    assert!(launch(&elevated, 48, &mut none).is_ok());
+    let refused = launch(&elevated, 49, &mut none).unwrap_err();
     let message = refused.message();
-    assert!(message.contains("25 live agent sessions"), "{message}");
-    assert!(message.contains("above 24"), "{message}");
+    assert!(message.contains("49 live agent sessions"), "{message}");
+    assert!(message.contains("above 48"), "{message}");
     assert!(message.contains("memory"), "{message}");
-    // The same 25 on a healthy host are not refused.
-    assert!(launch(&clear_report(), 25, &mut none).is_ok());
+    // The same 49 on a healthy host are not refused.
+    assert!(launch(&clear_report(), 49, &mut none).is_ok());
 }
 
 #[test]
 fn a_persons_session_override_admits_exactly_one_launch() {
     let report = clear_report();
     let mut token = true;
-    let first = launch(&report, 50, &mut token).unwrap();
+    let first = launch(&report, 130, &mut token).unwrap();
     assert!(first.overridden);
     assert!(
         first
@@ -929,7 +939,7 @@ fn a_persons_session_override_admits_exactly_one_launch() {
     );
     assert!(!token, "the override was consumed");
     assert!(
-        launch(&report, 50, &mut token).is_err(),
+        launch(&report, 130, &mut token).is_err(),
         "the next launch is refused again"
     );
 }
@@ -1098,7 +1108,7 @@ fn the_session_override_does_not_admit_what_pressure_refuses_and_pressure_overri
     let report = governor.report(t);
     assert!(report.override_remaining_s.is_some());
     let mut none = false;
-    assert!(launch(&report, 60, &mut none).is_err());
+    assert!(launch(&report, 140, &mut none).is_err());
 }
 
 #[test]
@@ -1144,25 +1154,215 @@ fn a_dead_sensor_still_admits_and_the_session_cap_still_applies() {
         "fail open on the sensor, as before"
     );
     assert!(
-        launch(&report, 48, &mut none).is_err(),
+        launch(&report, 128, &mut none).is_err(),
         "the count is read by the process scan, not the sensor"
     );
     assert!(
-        launch(&report, 30, &mut none).is_ok(),
+        launch(&report, 60, &mut none).is_ok(),
         "no memory reading, so no memory-tier rule"
     );
 }
 
 #[test]
 fn stored_session_caps_keep_defaults_for_what_is_missing_or_unusable() {
-    let caps = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 60}));
+    let caps = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 160}));
     assert_eq!(
         (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
-        (36, 60, 24)
+        (96, 160, 48)
     );
     let bad = HostLoadSessions::from_stored(serde_json::json!({"warn_at": "many", "refuse_at": 0}));
     assert_eq!(bad, HostLoadSessions::default());
     let crossed =
-        HostLoadSessions::from_stored(serde_json::json!({"warn_at": 90, "refuse_at": 40}));
+        HostLoadSessions::from_stored(serde_json::json!({"warn_at": 190, "refuse_at": 40}));
     assert!(crossed.warn_at <= crossed.refuse_at, "{crossed:?}");
+    // Custom lower caps enforce stricter limits for smaller laptops.
+    let small_laptop = HostLoadSessions::from_stored(serde_json::json!({
+        "warn_at": 16,
+        "refuse_at": 24,
+        "elevated_refuse_above": 12
+    }));
+    let report = clear_report();
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &report,
+        &SessionReading::Count(24),
+        &small_laptop,
+        &mut |_, _| false,
+    )
+    .is_err());
+}
+
+#[test]
+fn dynamic_telemetry_ceilings_admit_50_and_100_sessions_on_high_memory_hosts() {
+    use crate::sysload::{derive_profile, ProfileChoice};
+    use crate::tool_config::{resolve_host_load_sessions, MAX_DYNAMIC_SESSION_REFUSE_AT};
+
+    const GIB: u64 = 1 << 30;
+    let workstation = derive_profile(Reading::Value(64 * GIB), Some(16), ProfileChoice::Auto);
+    let caps = resolve_host_load_sessions(&HostLoadSessions::default(), &workstation);
+    assert_eq!(
+        (caps.warn_at, caps.refuse_at, caps.elevated_refuse_above),
+        (96, MAX_DYNAMIC_SESSION_REFUSE_AT, 64)
+    );
+
+    let clear = clear_report();
+    let elevated = elevated_report();
+    let mut none = false;
+
+    // High-memory workstation admits 50 (no warning) and 100 (warning) sessions,
+    // and still enforces the 128 hard ceiling and the 64 elevated-pressure cap.
+    let at_50 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(50),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect("64 GiB host should admit 50 sessions");
+    assert_eq!(at_50.warning, None);
+
+    let at_100 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(100),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect("64 GiB host should admit 100 sessions");
+    assert!(
+        at_100
+            .warning
+            .as_deref()
+            .is_some_and(|w| w.contains("100 live agent sessions")),
+        "{at_100:?}"
+    );
+
+    let at_128 = admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(128),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .expect_err("128 sessions must be refused at the dynamic ceiling");
+    assert_eq!(at_128.verdict.reason, Reason::SessionCap);
+
+    // Under elevated memory pressure, >64 sessions are refused immediately.
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(64),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .is_ok());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(65),
+        &caps,
+        &mut |_, _| std::mem::take(&mut none),
+    )
+    .is_err());
+
+    // Even a 256 GiB / 64-core host is clamped at 128.
+    let huge = derive_profile(Reading::Value(256 * GIB), Some(64), ProfileChoice::Auto);
+    let huge_caps = HostLoadSessions::for_profile(&huge);
+    assert_eq!(huge_caps.refuse_at, MAX_DYNAMIC_SESSION_REFUSE_AT);
+}
+
+#[test]
+fn dynamic_telemetry_ceilings_stay_conservative_on_compact_standard_low_cpu_and_unreadable_hosts() {
+    use crate::sysload::{derive_profile, ProfileChoice};
+    use crate::tool_config::resolve_host_load_sessions;
+
+    const GIB: u64 = 1 << 30;
+    let clear = clear_report();
+    let elevated = elevated_report();
+
+    // Compact 8 GiB laptop: refuse at 16, elevated refuse above 8.
+    let compact = derive_profile(Reading::Value(8 * GIB), Some(8), ProfileChoice::Auto);
+    let compact_caps = HostLoadSessions::for_profile(&compact);
+    assert_eq!(
+        (
+            compact_caps.warn_at,
+            compact_caps.refuse_at,
+            compact_caps.elevated_refuse_above
+        ),
+        (12, 16, 8)
+    );
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(16),
+        &compact_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &elevated,
+        &SessionReading::Count(9),
+        &compact_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // Standard 16 GiB laptop: refuse at 32, elevated refuse above 16.
+    let standard = derive_profile(Reading::Value(16 * GIB), Some(8), ProfileChoice::Auto);
+    let standard_caps = HostLoadSessions::for_profile(&standard);
+    assert_eq!(
+        (
+            standard_caps.warn_at,
+            standard_caps.refuse_at,
+            standard_caps.elevated_refuse_above
+        ),
+        (24, 32, 16)
+    );
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(50),
+        &standard_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // 64 GiB host with only 4 logical cores is bounded by cores * 8 = 32.
+    let low_cpu = derive_profile(Reading::Value(64 * GIB), Some(4), ProfileChoice::Auto);
+    let low_cpu_caps = HostLoadSessions::for_profile(&low_cpu);
+    assert_eq!(low_cpu_caps.refuse_at, 32);
+
+    // Unreadable physical memory fails closed to conservative default (36 / 48 / 24).
+    let unreadable = derive_profile(
+        Reading::Unavailable(crate::sysload::Why::Failed),
+        Some(16),
+        ProfileChoice::Auto,
+    );
+    let unreadable_caps = HostLoadSessions::for_profile(&unreadable);
+    assert_eq!(unreadable_caps, HostLoadSessions::conservative_fallback());
+    assert!(admit_with_sessions(
+        Site::CheckoutProbe,
+        "/repo",
+        &clear,
+        &SessionReading::Count(48),
+        &unreadable_caps,
+        &mut |_, _| false,
+    )
+    .is_err());
+
+    // Explicit user override in tools.json takes precedence over host telemetry.
+    let workstation = derive_profile(Reading::Value(64 * GIB), Some(16), ProfileChoice::Auto);
+    let user_override = HostLoadSessions::from_stored(serde_json::json!({"refuse_at": 60}));
+    let resolved = resolve_host_load_sessions(&user_override, &workstation);
+    assert_eq!(resolved, user_override);
 }

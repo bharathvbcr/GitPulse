@@ -27,6 +27,7 @@
 mod common;
 
 use common::{interleave, Case, Report, Sample};
+use std::time::Instant;
 use waylode_lib::diff::word_diff::{compute_word_diff, DiffChunkKind};
 use waylode_lib::graph::{LaneSolver, RawCommitNode};
 
@@ -93,7 +94,36 @@ fn merge_heavy(cycles: usize) -> Vec<RawCommitNode> {
 
 fn solve_case<'a>(name: &str, commits: &'a [RawCommitNode]) -> Case<'a> {
     Case::new(name, move || {
-        let rows = LaneSolver::new(12).solve(commits);
+        let owned = commits.to_vec();
+        let started = Instant::now();
+        let rows = LaneSolver::new(12).solve(owned);
+        let elapsed = started.elapsed();
+        let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
+        let merges = rows.iter().filter(|r| r.is_merge).count();
+        let width = rows
+            .iter()
+            .flat_map(|r| r.active_lanes.iter().copied())
+            .max()
+            .map_or(0, |lane| u64::from(lane) + 1);
+        std::hint::black_box(&rows);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", rows.len() as u64)
+            .counter("connections", connections as u64)
+            .counter("merges", merges as u64)
+            .counter("width", width)
+    })
+}
+
+fn solve_owned_case<'a>(name: &str, commits: &'a [RawCommitNode], runs: usize) -> Case<'a> {
+    let pool = std::cell::RefCell::new(
+        (0..runs)
+            .map(|_| commits.to_vec())
+            .collect::<Vec<Vec<RawCommitNode>>>(),
+    );
+    Case::new(name, move || {
+        let owned = pool.borrow_mut().pop().unwrap_or_else(|| commits.to_vec());
+        let rows = LaneSolver::new(12).solve(owned);
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         let merges = rows.iter().filter(|r| r.is_merge).count();
         let width = rows
@@ -152,12 +182,22 @@ fn main() {
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();
-    let large: Vec<Case> = fixtures[2..]
+    let large_samples = opts.samples(7);
+    let large_warmup = opts.warmup(1);
+    let large_runs = large_samples + large_warmup;
+    let mut large: Vec<Case> = fixtures[2..]
         .iter()
         .map(|(name, commits)| solve_case(&format!("lane_solver {name}"), commits))
         .collect();
+    for (name, commits) in &fixtures[2..] {
+        large.push(solve_owned_case(
+            &format!("lane_solver owned {name}"),
+            commits,
+            large_runs,
+        ));
+    }
     let small_rows = interleave(small, opts.samples(30), opts.warmup(2));
-    let large_rows = interleave(large, opts.samples(7), opts.warmup(1));
+    let large_rows = interleave(large, large_samples, large_warmup);
 
     report.note(
         "fixtures are generated in-process (no repository): word-diff lines of ~100/10k/60k chars \

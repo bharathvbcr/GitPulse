@@ -1167,7 +1167,7 @@ impl GenerationEdges {
 
     /// Build an in-memory zero-copy [`crate::csr::CsrGraphReader`] directly from this index.
     pub fn to_csr_reader(&self) -> anyhow::Result<crate::csr::CsrGraphReader> {
-        crate::csr::CsrGraphReader::from_bytes(self.to_csr_writer().build())
+        crate::csr::CsrGraphReader::from_bytes(self.to_csr_writer().build()?)
     }
 
     /// A one-direction view a bounded walk can consume.

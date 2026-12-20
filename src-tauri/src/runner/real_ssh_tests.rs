@@ -681,6 +681,7 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
         git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
         tmux: "tmux".into(),
+        waylode_ptyd: None,
         claude: Some(format!("{home}/p7-test/bin/claude")),
         codex: None,
         login_path: "/usr/local/bin:/usr/bin:/bin".into(),

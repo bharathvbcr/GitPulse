@@ -70,7 +70,7 @@ const SKILL_WRAP_UP: &str = include_str!("../../../plugins/waylode/skills/wrap-u
 
 /// Producer marker proving Waylode created `<gemini_config>/plugins/waylode`.
 pub(crate) const PRODUCER_MARKER: &str = ".waylode-managed";
-const PRODUCER_MARKER_BODY: &str = "managed_by=waylode\nschema=agent-plugins-1.0.0\n";
+pub(crate) const PRODUCER_MARKER_BODY: &str = "managed_by=waylode\nschema=agent-plugins-1.0.0\n";
 pub(crate) const LEGACY_PRODUCER_MARKER: &str = ".gitpulse-managed";
 
 /// Antigravity runs a plugin's skill as a bare `/<skill-name>`, with no plugin
@@ -218,7 +218,7 @@ pub fn runtime_capabilities(
 }
 
 /// Installed directory name, then the bundled `SKILL.md` it is written from.
-const SKILLS: [(&str, &str); 12] = [
+pub(crate) const SKILLS: [(&str, &str); 12] = [
     ("waylode-a2a", SKILL_A2A),
     ("waylode-collisions", SKILL_COLLISIONS),
     ("waylode-commit-and-merge", SKILL_COMMIT_AND_MERGE),
@@ -233,7 +233,7 @@ const SKILLS: [(&str, &str); 12] = [
     ("waylode-wrap-up", SKILL_WRAP_UP),
 ];
 
-const SKILL_SUBFILES: [(&str, &str, &str); 3] = [
+pub(crate) const SKILL_SUBFILES: [(&str, &str, &str); 3] = [
     (
         "waylode-merge-train",
         "failset/go.mod",
@@ -347,7 +347,7 @@ fn resolve_helper_binary(
     )
 }
 
-fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
+pub(crate) fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -376,7 +376,7 @@ fn ensure_non_symlink_dir(path: &Path) -> Result<(), String> {
     }
 }
 
-fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
+pub(crate) fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
     let mut cur = Some(path);
     while let Some(dir) = cur {
         if dir.as_os_str().is_empty() {
@@ -404,7 +404,11 @@ fn check_existing_ancestors_no_symlink(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
-fn write_regular_file(path: &Path, contents: &[u8], executable: bool) -> Result<(), String> {
+pub(crate) fn write_regular_file(
+    path: &Path,
+    contents: &[u8],
+    executable: bool,
+) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -581,7 +585,7 @@ fn verify_owned_or_absent_with(plugin_dir: &Path, marker_name: &str) -> Result<b
     }
 }
 
-fn verify_owned_or_absent(plugin_dir: &Path) -> Result<bool, String> {
+pub(crate) fn verify_owned_or_absent(plugin_dir: &Path) -> Result<bool, String> {
     verify_owned_or_absent_with(plugin_dir, PRODUCER_MARKER)
 }
 
@@ -600,7 +604,7 @@ pub(crate) fn skill_reference(provider: &str, skill: &str) -> String {
 /// `name:` becomes the installed directory name, and every `waylode:<skill>`
 /// reference to a bundled skill becomes its Antigravity name, so the copy
 /// names skills the way Antigravity runs them.
-fn for_antigravity(installed: &str, body: &str) -> String {
+pub(crate) fn for_antigravity(installed: &str, body: &str) -> String {
     let mut out = String::with_capacity(body.len() + 64);
     let mut renamed = false;
     for line in body.split_inclusive('\n') {
@@ -662,7 +666,7 @@ fn remove_managed_bundle(plugin_dir: &Path, marker_name: &str) -> Result<(), Str
     remove_dir_tree_no_follow(plugin_dir)
 }
 
-fn remove_managed_plugin(plugin_dir: &Path) -> Result<(), String> {
+pub(crate) fn remove_managed_plugin(plugin_dir: &Path) -> Result<(), String> {
     remove_managed_bundle(plugin_dir, PRODUCER_MARKER)
 }
 
@@ -1165,11 +1169,12 @@ mod tests {
         let hooks_json: Value =
             serde_json::from_str(&std::fs::read_to_string(plugin_dir.join("hooks.json")).unwrap())
                 .unwrap();
-        // No pre-tool gate: Antigravity IDE 2.32.1 denied every call such a
-        // hook answered without `"decision":"allow"`, `{}` included.
+        let pre_tool_cmd = hooks_json["waylode"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
         assert!(
-            hooks_json["waylode"].get("PreToolUse").is_none(),
-            "Antigravity must get no PreToolUse hook: {hooks_json}"
+            pre_tool_cmd.contains("--host=agy collision-guard"),
+            "Antigravity must register PreToolUse collision-guard: {hooks_json}"
         );
         let quote_end = if cfg!(windows) { "\"" } else { "'" };
         // The hook commands name the wrapper by its absolute path, spelled
@@ -1394,12 +1399,12 @@ mod tests {
     }
 
     #[test]
-    fn antigravity_plugin_hooks_define_expected_lifecycle_without_pre_tool_use() {
+    fn antigravity_plugin_hooks_define_expected_lifecycle_with_pre_tool_use_collision_guard() {
         let embedded: Value = serde_json::from_str(HOOKS_JSON).unwrap();
         let root = embedded["waylode"].as_object().expect("waylode object");
         assert!(
-            !root.contains_key("PreToolUse"),
-            "Antigravity hooks.json must not register PreToolUse"
+            root.contains_key("PreToolUse"),
+            "Antigravity hooks.json must register PreToolUse collision-guard"
         );
         let mut commands = Vec::new();
         for (event, entries) in root {
@@ -1432,6 +1437,10 @@ mod tests {
                 (
                     "PreInvocation".into(),
                     "waylode-hook --host=agy peer-inbox".into()
+                ),
+                (
+                    "PreToolUse".into(),
+                    "waylode-hook --host=agy collision-guard".into()
                 ),
                 (
                     "SessionStart".into(),
@@ -1628,7 +1637,13 @@ mod tests {
             Path::new(r"C:\Users\dev\.gemini\config\plugins\waylode\bin\waylode-hook.cmd");
         let rewritten = rewrite_agy_hooks_for(HOOKS_JSON, wrapper_hook, true).unwrap();
         let parsed: Value = serde_json::from_str(&rewritten).unwrap();
-        assert!(parsed["waylode"].get("PreToolUse").is_none());
+        let pre_tool_cmd = parsed["waylode"]["PreToolUse"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        assert!(
+            pre_tool_cmd.contains(r#"waylode-hook.cmd" --host=agy collision-guard"#),
+            "{pre_tool_cmd}"
+        );
         let session_cmd = parsed["waylode"]["SessionStart"][0]["command"]
             .as_str()
             .unwrap();

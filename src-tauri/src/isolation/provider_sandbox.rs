@@ -496,6 +496,8 @@ pub fn resolve_contained_strategy(
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
                     slirp4netns_verified: false,
+                    scoped_git_signing: policy.scoped_git_signing,
+                    signing_broker_endpoint: None,
                 },
             })
         }
@@ -538,6 +540,8 @@ pub fn resolve_contained_strategy(
                     egress_proxy_addr: None,
                     degraded_reason: degraded,
                     slirp4netns_verified: false,
+                    scoped_git_signing: policy.scoped_git_signing,
+                    signing_broker_endpoint: None,
                 },
             })
         }
@@ -580,6 +584,8 @@ pub fn resolve_contained_strategy(
                     egress_proxy_addr: None,
                     degraded_reason: None,
                     slirp4netns_verified: false,
+                    scoped_git_signing: policy.scoped_git_signing,
+                    signing_broker_endpoint: None,
                 },
             })
         }
@@ -615,6 +621,8 @@ pub fn resolve_contained_strategy(
                     egress_proxy_addr: None,
                     degraded_reason: None,
                     slirp4netns_verified: false,
+                    scoped_git_signing: policy.scoped_git_signing,
+                    signing_broker_endpoint: None,
                 },
             })
         }

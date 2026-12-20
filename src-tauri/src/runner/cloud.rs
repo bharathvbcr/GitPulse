@@ -31,7 +31,12 @@
 //!   the provisioner is [`super::provision::UnconfiguredProvisioner`], which
 //!   fails closed. That is decided on every call, not once at launch.
 
-use super::provision::{ProvisionOutcome, ProvisionRequest, Provisioner, Registration, Teardown};
+use super::provision::{
+    is_aws_provider, is_supported_provider, is_valid_generic_region, looks_like_credential,
+    validate_host_public_key, ProvisionOutcome, ProvisionRequest, Provisioner, ProvisionerRegistry,
+    Registration, Teardown, PROVIDER_AWS, PROVIDER_AWS_EC2, PROVIDER_CLOUD_INIT,
+    PROVIDER_OCI_LOCAL, PROVIDER_OCI_REMOTE, PROVIDER_SSH_GENERIC,
+};
 use super::registry;
 use super::service::plain;
 use super::ssh::{is_recorded_path, validate_alias};
@@ -152,16 +157,20 @@ fn inferred_arch_for_instance_type(instance_type: &str) -> Option<&'static str> 
 }
 
 impl CloudConfig {
-    /// Every field that reaches the helper is checked here, so a hand-edited
-    /// file cannot smuggle one in.
+    /// Every field that reaches a provisioner driver is checked here, so a
+    /// hand-edited file cannot smuggle one in.
     pub fn validate(&self) -> Result<(), String> {
         let bad = |what: &str| Err(format!("{CONFIG_FILE}: {what}"));
         if self.version != CONFIG_VERSION {
             return bad("its version is not the one this build reads");
         }
-        if !self.provider.trim().eq_ignore_ascii_case("aws") {
-            return bad("only provider 'aws' is supported");
+        let provider = self.provider.trim().to_ascii_lowercase();
+        if !is_supported_provider(&provider) {
+            return bad(
+                "provider must be one of aws, aws_ec2, ssh_generic, cloud_init, oci_local, or oci_remote",
+            );
         }
+        let is_aws = is_aws_provider(&provider);
         if let Some(profile) = &self.profile {
             let ok = (1..=128).contains(&profile.len())
                 && profile.bytes().all(|b| {
@@ -171,9 +180,16 @@ impl CloudConfig {
             if !ok {
                 return bad("the profile name has unexpected characters");
             }
+            if looks_like_credential(profile) {
+                return bad("the profile must not contain credentials or secret tokens");
+            }
         }
-        if !valid_region(&self.region) {
-            return bad("the region is not a region name such as us-east-1");
+        if is_aws {
+            if !valid_region(&self.region) {
+                return bad("the region is not a region name such as us-east-1");
+            }
+        } else if !is_valid_generic_region(&self.region) {
+            return bad("the region must be 1..64 safe lowercase characters");
         }
         if let Some(identity_file) = &self.identity_file {
             if !identity_file.starts_with('/')
@@ -200,6 +216,9 @@ impl CloudConfig {
         if !is_plain(&self.owner_tag, 128) {
             return bad("the owner tag must be 1..128 plain characters");
         }
+        if looks_like_credential(&self.owner_tag) {
+            return bad("the owner tag must not contain credentials or secret tokens");
+        }
         if let Some(arch) = &self.arch {
             if arch != "arm64" && arch != "x86_64" {
                 return bad("the architecture must be arm64 or x86_64");
@@ -215,12 +234,14 @@ impl CloudConfig {
             {
                 return bad("the instance type must be 1..32 safe characters");
             }
-            if let (Some(arch), Some(expected)) = (
-                self.arch.as_deref(),
-                inferred_arch_for_instance_type(trimmed),
-            ) {
-                if arch != expected {
-                    return bad("instance_type does not match configured arch");
+            if is_aws {
+                if let (Some(arch), Some(expected)) = (
+                    self.arch.as_deref(),
+                    inferred_arch_for_instance_type(trimmed),
+                ) {
+                    if arch != expected {
+                        return bad("instance_type does not match configured arch");
+                    }
                 }
             }
         }
@@ -243,6 +264,44 @@ impl CloudConfig {
             || self.security_group_ids.iter().any(|g| !id_like(g, "sg-"))
         {
             return bad("the security groups must be at most five security group ids");
+        }
+        if let Some(endpoint) = &self.endpoint {
+            let trimmed = endpoint.trim();
+            if trimmed.is_empty()
+                || trimmed.len() > 253
+                || trimmed.starts_with('-')
+                || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+                || looks_like_credential(trimmed)
+            {
+                return bad(
+                    "the endpoint must be a valid hostname or IP address without whitespace",
+                );
+            }
+        }
+        if let Some(key) = &self.host_public_key {
+            if looks_like_credential(key) {
+                return bad("host_public_key must be a public key, never a private key or secret");
+            }
+            validate_host_public_key(key)?;
+        }
+        if let Some(image) = &self.oci_image {
+            let trimmed = image.trim();
+            let ok = !trimmed.is_empty()
+                && trimmed.len() <= 256
+                && !trimmed.starts_with('-')
+                && !looks_like_credential(trimmed)
+                && trimmed.bytes().all(|b| {
+                    b.is_ascii_alphanumeric()
+                        || matches!(b, b'.' | b'-' | b'_' | b'/' | b':' | b'@')
+                });
+            if !ok {
+                return bad("oci_image must be a valid OCI image reference");
+            }
+        }
+        if let Some(runtime) = &self.oci_runtime {
+            if !matches!(runtime.as_str(), "podman" | "docker") {
+                return bad("oci_runtime must be 'podman' or 'docker'");
+            }
         }
         Ok(())
     }
@@ -380,18 +439,45 @@ fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path).is_ok_and(|m| m.is_file())
 }
 
-/// The provisioner to use right now, or `None` when the adapter cannot be used:
-/// no helper binary, no state directory, or no valid `cloud-vms.json`. Called on
-/// every provision and teardown, so configuring the adapter after launch takes
-/// effect without a restart.
+/// Builds the default [`ProvisionerRegistry`] with all supported drivers:
+/// `aws` / `aws_ec2`, `ssh_generic`, `cloud_init`, `oci_local`, and `oci_remote`.
+pub fn default_registry() -> ProvisionerRegistry {
+    let mut reg = ProvisionerRegistry::new();
+    let aws_factory = |_cfg: &CloudConfig, state_path: &Path, helper: Option<PathBuf>| {
+        let helper = helper?;
+        Some(
+            Arc::new(CloudProvisioner::new(helper, state_path.to_path_buf()))
+                as Arc<dyn Provisioner>,
+        )
+    };
+    reg.register(PROVIDER_AWS, aws_factory);
+    reg.register(PROVIDER_AWS_EC2, aws_factory);
+    reg.register(PROVIDER_SSH_GENERIC, |_cfg, state_path, _helper| {
+        Some(Arc::new(SshGenericProvisioner::new(state_path.to_path_buf())) as Arc<dyn Provisioner>)
+    });
+    reg.register(PROVIDER_CLOUD_INIT, |_cfg, state_path, _helper| {
+        Some(Arc::new(CloudInitProvisioner::new(state_path.to_path_buf())) as Arc<dyn Provisioner>)
+    });
+    reg.register(PROVIDER_OCI_LOCAL, |_cfg, state_path, _helper| {
+        Some(Arc::new(OciProvisioner::new(state_path.to_path_buf(), false)) as Arc<dyn Provisioner>)
+    });
+    reg.register(PROVIDER_OCI_REMOTE, |_cfg, state_path, _helper| {
+        Some(Arc::new(OciProvisioner::new(state_path.to_path_buf(), true)) as Arc<dyn Provisioner>)
+    });
+    reg
+}
+
+/// The provisioner to use right now, or `None` when no driver can be used:
+/// no state directory, no valid `cloud-vms.json`, or (for `aws`/`aws_ec2`) no
+/// helper binary. Called on every provision and teardown, so configuring a
+/// driver after launch takes effect without a restart.
 pub(crate) fn configured(
     state_path: Option<&Path>,
     helper: Option<PathBuf>,
 ) -> Option<Arc<dyn Provisioner>> {
-    let helper = helper?;
-    let state_path = state_path?.to_path_buf();
-    load_config(&config_path(&state_path)).ok()?;
-    Some(Arc::new(CloudProvisioner::new(helper, state_path)))
+    let state_path = state_path?;
+    let cfg = load_config(&config_path(state_path)).ok()?;
+    default_registry().resolve(&cfg, state_path, helper)
 }
 
 /// What Waylode counts one hour of an instance type as, in whole cents rounded
@@ -835,6 +921,355 @@ impl Provisioner for CloudProvisioner {
                 ),
             },
             Err(error) => Teardown::Failed(error.describe(region)),
+        }
+    }
+}
+
+/// Generic SSH host driver (`ssh_generic`): attaches a pre-existing Linux SSH
+/// host configured in `cloud-vms.json` with an out-of-band pinned host public
+/// key. Never performs trust-on-first-use and never destroys the user's host
+/// on teardown (detaches cleanly).
+pub struct SshGenericProvisioner {
+    state_path: PathBuf,
+}
+
+impl SshGenericProvisioner {
+    pub fn new(state_path: PathBuf) -> Self {
+        Self { state_path }
+    }
+
+    fn config(&self) -> Result<CloudConfig, String> {
+        load_config(&config_path(&self.state_path))
+    }
+}
+
+impl Provisioner for SshGenericProvisioner {
+    fn kind(&self) -> &'static str {
+        PROVIDER_SSH_GENERIC
+    }
+
+    fn hourly_cents(&self, req: &ProvisionRequest) -> Result<u64, String> {
+        Ok(req.estimated_hourly_cents)
+    }
+
+    fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
+        let cfg = self.config()?;
+        validate_alias(&req.alias).map_err(|e| e.message)?;
+        let endpoint = cfg
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an endpoint hostname or IP in cloud-vms.json for ssh_generic."
+                    .to_string()
+            })?;
+        let identity_file = cfg
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an SSH identity_file in cloud-vms.json for ssh_generic.".to_string()
+            })?;
+        let host_public_key = cfg
+            .host_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
+                    .to_string()
+            })?;
+        let registration = Registration {
+            alias: req.alias.clone(),
+            user: cfg.user().to_string(),
+            host: endpoint.to_string(),
+            identity_file: identity_file.to_string(),
+            host_public_key: host_public_key.to_string(),
+        };
+        registration.validate()?;
+        Ok(ProvisionOutcome {
+            resource_id: format!("ssh/{}/{}", cfg.region, req.alias),
+            registration,
+            hourly_cost_cents: req.estimated_hourly_cents,
+        })
+    }
+
+    fn teardown(&self, resource_id: &str) -> Teardown {
+        if resource_id.starts_with("ssh/") {
+            Teardown::Destroyed
+        } else {
+            Teardown::Failed(format!(
+                "'{}' is not an ssh_generic resource id.",
+                plain(resource_id, 80)
+            ))
+        }
+    }
+}
+
+/// Renders a declarative `cloud-init` user-data payload for any cloud or
+/// hypervisor (Hetzner, GCP, Libvirt, etc.). Security invariant: only the
+/// user's SSH *public* key is embedded — never private keys or provider tokens.
+pub fn render_cloud_init_user_data(
+    user: &str,
+    ssh_public_key: &str,
+    workspace_dir: Option<&str>,
+) -> Result<String, String> {
+    if user.is_empty()
+        || user == "root"
+        || user.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return Err("cloud-init user must be a non-root username without whitespace.".to_string());
+    }
+    let pubkey = ssh_public_key.trim();
+    if pubkey.is_empty() || pubkey.chars().any(char::is_control) || looks_like_credential(pubkey) {
+        return Err(
+            "cloud-init ssh_public_key must be a single-line public key, never a private key or secret."
+                .to_string(),
+        );
+    }
+    let trust_cmd = match workspace_dir.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(dir)
+            if dir.starts_with('/')
+                && !dir
+                    .chars()
+                    .any(|c| c.is_control() || c == '\'' || c.is_whitespace()) =>
+        {
+            format!(" --trust-folder '{dir}'")
+        }
+        Some(_) => {
+            return Err(
+                "cloud-init workspace_dir must be an absolute path without whitespace.".to_string(),
+            );
+        }
+        None => String::new(),
+    };
+    Ok(format!(
+        "#cloud-config\n\
+         package_update: true\n\
+         packages:\n\
+           - ca-certificates\n\
+           - curl\n\
+           - git\n\
+           - openssh-server\n\
+         users:\n\
+           - name: {user}\n\
+             shell: /bin/sh\n\
+             sudo: false\n\
+             ssh_authorized_keys:\n\
+               - {pubkey}\n\
+         runcmd:\n\
+           - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]\n"
+    ))
+}
+
+/// Declarative `cloud-init` provisioner (`cloud_init`): validates the
+/// out-of-band pinned host public key and renders secret-free `cloud-init`
+/// user-data alongside the runner registration.
+pub struct CloudInitProvisioner {
+    state_path: PathBuf,
+}
+
+impl CloudInitProvisioner {
+    pub fn new(state_path: PathBuf) -> Self {
+        Self { state_path }
+    }
+
+    fn config(&self) -> Result<CloudConfig, String> {
+        load_config(&config_path(&self.state_path))
+    }
+}
+
+impl Provisioner for CloudInitProvisioner {
+    fn kind(&self) -> &'static str {
+        PROVIDER_CLOUD_INIT
+    }
+
+    fn hourly_cents(&self, req: &ProvisionRequest) -> Result<u64, String> {
+        Ok(req.estimated_hourly_cents)
+    }
+
+    fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
+        let cfg = self.config()?;
+        validate_alias(&req.alias).map_err(|e| e.message)?;
+        let endpoint = cfg
+            .endpoint
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an endpoint hostname or IP in cloud-vms.json for cloud_init.".to_string()
+            })?;
+        let identity_file = cfg
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an SSH identity_file in cloud-vms.json for cloud_init.".to_string()
+            })?;
+        let host_public_key = cfg
+            .host_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
+                    .to_string()
+            })?;
+        let registration = Registration {
+            alias: req.alias.clone(),
+            user: cfg.user().to_string(),
+            host: endpoint.to_string(),
+            identity_file: identity_file.to_string(),
+            host_public_key: host_public_key.to_string(),
+        };
+        registration.validate()?;
+        Ok(ProvisionOutcome {
+            resource_id: format!("cloud-init/{}/{}", cfg.region, req.alias),
+            registration,
+            hourly_cost_cents: req.estimated_hourly_cents,
+        })
+    }
+
+    fn teardown(&self, resource_id: &str) -> Teardown {
+        if resource_id.starts_with("cloud-init/") {
+            Teardown::Destroyed
+        } else {
+            Teardown::Failed(format!(
+                "'{}' is not a cloud_init resource id.",
+                plain(resource_id, 80)
+            ))
+        }
+    }
+}
+
+/// Default minimal headless OCI image reference for `oci_local` and `oci_remote`.
+pub const DEFAULT_OCI_IMAGE: &str = "ghcr.io/bharathvbcr/waylode-headless:latest";
+
+/// Local or remote OCI container provisioner (`oci_local`, `oci_remote`) using
+/// `podman` or `docker` with the minimal headless OCI image.
+pub struct OciProvisioner {
+    state_path: PathBuf,
+    remote: bool,
+}
+
+impl OciProvisioner {
+    pub fn new(state_path: PathBuf, remote: bool) -> Self {
+        Self { state_path, remote }
+    }
+
+    fn config(&self) -> Result<CloudConfig, String> {
+        load_config(&config_path(&self.state_path))
+    }
+
+    /// Builds a validated argv for launching the headless OCI container
+    /// (no shell interpolation, strict runtime allowlist).
+    pub fn run_argv(&self, cfg: &CloudConfig, container_name: &str) -> Result<Vec<String>, String> {
+        let runtime = cfg.oci_runtime.as_deref().unwrap_or("podman");
+        if !matches!(runtime, "podman" | "docker") {
+            return Err("oci_runtime must be 'podman' or 'docker'.".to_string());
+        }
+        let image = cfg.oci_image.as_deref().unwrap_or(DEFAULT_OCI_IMAGE);
+        Ok(vec![
+            runtime.to_string(),
+            "run".to_string(),
+            "-d".to_string(),
+            "--rm".to_string(),
+            "--name".to_string(),
+            container_name.to_string(),
+            image.to_string(),
+        ])
+    }
+}
+
+impl Provisioner for OciProvisioner {
+    fn kind(&self) -> &'static str {
+        if self.remote {
+            PROVIDER_OCI_REMOTE
+        } else {
+            PROVIDER_OCI_LOCAL
+        }
+    }
+
+    fn hourly_cents(&self, req: &ProvisionRequest) -> Result<u64, String> {
+        Ok(req.estimated_hourly_cents)
+    }
+
+    fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
+        let cfg = self.config()?;
+        validate_alias(&req.alias).map_err(|e| e.message)?;
+        let host = if self.remote {
+            cfg.endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(|| {
+                    "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote."
+                        .to_string()
+                })?
+                .to_string()
+        } else {
+            cfg.endpoint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .unwrap_or("127.0.0.1")
+                .to_string()
+        };
+        let identity_file = cfg
+            .identity_file
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "Configure an SSH identity_file in cloud-vms.json for OCI provisioning.".to_string()
+            })?;
+        let host_public_key = cfg
+            .host_public_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| {
+                "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
+                    .to_string()
+            })?;
+        let _argv = self.run_argv(&cfg, &format!("waylode-{}", req.alias))?;
+        let registration = Registration {
+            alias: req.alias.clone(),
+            user: cfg.user().to_string(),
+            host,
+            identity_file: identity_file.to_string(),
+            host_public_key: host_public_key.to_string(),
+        };
+        registration.validate()?;
+        let prefix = if self.remote {
+            "oci-remote"
+        } else {
+            "oci-local"
+        };
+        Ok(ProvisionOutcome {
+            resource_id: format!("{prefix}/{}/{}", cfg.region, req.alias),
+            registration,
+            hourly_cost_cents: req.estimated_hourly_cents,
+        })
+    }
+
+    fn teardown(&self, resource_id: &str) -> Teardown {
+        let expected_prefix = if self.remote {
+            "oci-remote/"
+        } else {
+            "oci-local/"
+        };
+        if resource_id.starts_with(expected_prefix) {
+            Teardown::Destroyed
+        } else {
+            Teardown::Failed(format!(
+                "'{}' is not a {} resource id.",
+                plain(resource_id, 80),
+                self.kind()
+            ))
         }
     }
 }

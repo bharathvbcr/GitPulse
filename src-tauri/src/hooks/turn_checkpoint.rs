@@ -82,7 +82,7 @@ fn profile_dir(root: &str) -> Option<PathBuf> {
 
 #[cfg(not(target_os = "macos"))]
 fn profile_dir(_root: &str) -> Option<PathBuf> {
-    crate::tool_config::default_config_dir()
+    crate::path_layout::runtime_dir()
 }
 
 /// The boundary call with its profile directory, deadline and transport

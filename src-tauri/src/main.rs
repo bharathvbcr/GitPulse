@@ -1,6 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-mod cli;
+use waylode_lib::cli;
 
 /// Usage text for `--help` / `-h`. Without this the flag falls through to
 /// `waylode_lib::run()`, whose single-instance handoff raises the running
@@ -15,6 +15,7 @@ SUBCOMMANDS:\n\
     doctor [--fix] [--json]           Check binaries, stale MCP PIDs, duplicates, and sandbox\n\
     open <path>                       Open a repository in the desktop app\n\
     worktree <args...>                Delegate to the waylode-worktree engine\n\
+    workspace <pack|unpack|export|import|rebind>  Pack/unpack or export/import/rebind offline workspaces\n\
 \n\
 COMPANION TOOLS:\n\
 The MCP and hook tools also exist as standalone binaries: `waylode-mcp` (tools,\n\

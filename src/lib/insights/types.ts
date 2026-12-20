@@ -329,13 +329,99 @@ export interface ActiveChanges {
   churn_overflowed: boolean;
 }
 
+export interface CodeintelBlastImpactedSymbol {
+  qualified_name: string;
+  file_path: string;
+  distance: number;
+  confidence: number;
+}
+
+export interface CodeintelBlastTest {
+  path: string;
+  distance: number;
+}
+
+export interface CodeintelBlastUnattributed {
+  path: string;
+  start_line: number;
+  end_line: number | null;
+  reason_kind: string;
+  reason: string;
+  nearest_symbol?: string;
+  lines_away?: number;
+}
+
+export interface ChangeImpactSummary {
+  change: string;
+  complete: boolean;
+  truncated: boolean;
+  depth: number;
+  seed_count: number;
+  impacted_symbols_total: number;
+  impacted_files_count: number;
+  unattributed_count: number;
+  impacted: CodeintelBlastImpactedSymbol[];
+  affected_tests: CodeintelBlastTest[];
+  unattributed: CodeintelBlastUnattributed[];
+  walk_incomplete?: string;
+  indexed_head?: string;
+  stacked_overlay: boolean;
+}
+
 /**
- * Five independent probes, each reporting whether it ran.
+ * Six independent probes, each reporting whether it ran.
  *
  * Only `changes` used to carry an `ok`; the other four failed into empty
  * values, so a context read against an unreachable repository was
  * indistinguishable from a clean one with nothing bound to it.
  */
+export interface ChangeContextBlastFreshness {
+  available: boolean;
+  is_fresh: boolean | null;
+  source_freshness: boolean | null;
+  analyzer_freshness: boolean | null;
+  pending_count: number | null;
+  generation_id: number | null;
+  freshness_reason?: string | null;
+  reason?: string | null;
+}
+
+export interface ChangeContextBlastImpactedSymbol {
+  qualified_name: string;
+  file_path: string;
+  distance: number;
+  confidence: number;
+}
+
+export interface ChangeContextBlastUnattributed {
+  path: string;
+  start_line: number;
+  end_line: number | null;
+  reason_kind: string;
+  reason: string;
+  nearest_symbol?: string | null;
+  lines_away?: number | null;
+}
+
+export interface ChangeContextBlastTest {
+  path: string;
+  distance: number;
+}
+
+export interface ChangeContextBlast {
+  change: string;
+  complete: boolean;
+  truncated: boolean;
+  seeds_count: number;
+  impacted_count: number;
+  unattributed_count: number;
+  impacted: ChangeContextBlastImpactedSymbol[];
+  unattributed: ChangeContextBlastUnattributed[];
+  affected_tests: ChangeContextBlastTest[];
+  walk_incomplete?: string | null;
+  freshness: ChangeContextBlastFreshness;
+}
+
 export interface ChangeContext {
   repo_path: string;
   worktree: WorktreeSummary;
@@ -356,6 +442,16 @@ export interface ChangeContext {
    * within `stale_after_secs`, or when freshness could not be read.
    */
   ledger_freshness: Freshness;
+  /** Bounded DevMap blast impact summary, or null when the probe could not run. */
+  impact: ChangeImpactSummary | null;
+  impact_ok: boolean;
+  impact_error: string;
+  /** Opt-in bounded DevMap blast summary; omitted unless `include_blast: true`. */
+  blast?: ChangeContextBlast;
+  /** Whether the opt-in blast probe ran cleanly; omitted unless `include_blast: true`. */
+  blast_ok?: boolean;
+  /** Error reason when `blast_ok` is false; omitted otherwise. */
+  blast_error?: string;
 }
 
 export interface McpToolInfo {
@@ -416,11 +512,13 @@ export interface MergeConflicts {
   worktrees: number;
   pairs_total: number;
   pairs_checked: number;
+  /** Distinct-HEAD pairs proven path-disjoint from a verified common base and skipped before ODB merge-tree. */
+  disjoint_skipped: number;
   same_head_pairs: number;
   clean: number;
   conflict: number;
   unknown: number;
-  /** True when `pairs_checked < pairs_total`: the counts are a floor. */
+  /** True when `pairs_checked + disjoint_skipped < pairs_total`: the counts are a floor. */
   truncated: boolean;
   items: PairVerdict[];
 }

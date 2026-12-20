@@ -534,14 +534,14 @@ describe("the package's executables are installable", () => {
     }
   });
 
-  it("pins the five [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
+  it("pins the six [[bin]] names the release bundles must hold, and every executable the manifests spawn is one", () => {
     // release.yml's verify step requires exactly these names inside each
     // installer (check-release-assets.mjs reads them from this same manifest),
     // so a binary a plugin spawns that is not a [[bin]] would never ship, and a
     // new [[bin]] becomes required in every bundle the moment it is declared.
     const cargo = readFileSync(path.join(ROOT, "src-tauri", "Cargo.toml"), "utf8");
     const bins = declaredBinaryNames(cargo);
-    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded"]);
+    expect([...bins].sort()).toEqual(["waylode", "waylode-hook", "waylode-mcp", "waylode-ptyd", "wayloded", "wl"]);
     for (const bin of spawnedExecutables()) {
       expect(bins, `a manifest spawns ${bin}, which no [[bin]] builds`).toContain(bin);
     }
@@ -1143,25 +1143,18 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
 
   function validateAgyHooks(candidate: Record<string, Record<string, AgyEntry[]>>) {
     expect(Object.keys(candidate)).toEqual(["waylode"]);
-    // No PreToolUse: Antigravity IDE 2.32.1 denied every call a pre-tool hook
-    // answered without `"decision":"allow"` (`{}` included), so the collision
-    // guard and command gate blocked every edit and command. Answering `allow`
-    // would override the user's own approval settings.
-    expect(
-      Object.keys(candidate.waylode),
-      "Antigravity must not get a PreToolUse hook",
-    ).not.toContain("PreToolUse");
     expect(Object.keys(candidate.waylode).sort()).toEqual([
       "PostInvocation",
       "PostToolUse",
       "PreInvocation",
+      "PreToolUse",
       "SessionStart",
       "Stop",
     ]);
     expect(implemented.size).toBeGreaterThan(0);
     expect(notifyEvents.size).toBeGreaterThan(0);
 
-    const groupedEvents = new Set(["PostToolUse"]);
+    const groupedEvents = new Set(["PreToolUse", "PostToolUse"]);
     const routes: Array<string> = [];
 
     for (const [event, entries] of Object.entries(candidate.waylode)) {
@@ -1173,7 +1166,11 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
           );
           expect(Array.isArray(item.hooks), `${event} must use grouped hooks wrapper`).toBe(true);
           expect(typeof item.matcher, `${event} group must declare a matcher`).toBe("string");
-          expect(String(item.matcher)).toBe("*");
+          if (event === "PostToolUse") {
+            expect(String(item.matcher)).toBe("*");
+          } else {
+            expect(String(item.matcher)).toContain("edit_file");
+          }
         } else {
           expect(item.hooks, `${event} is a flat lifecycle event in agy`).toBeUndefined();
           expect(item.matcher, `${event} ignores matchers in agy`).toBeUndefined();
@@ -1235,6 +1232,7 @@ describe("Unified Waylode Antigravity surface (plugins/waylode/hooks.json & mcp_
     expect(routes).toEqual([
       "SessionStart||waylode-hook --host=agy session-brief",
       "SessionStart||waylode-hook --host=agy peer-inbox",
+      "PreToolUse|^(write_file|write_to_file|edit_file|replace_file_content|multi_edit|multi_replace_file_content|notebook_edit)$|waylode-hook --host=agy collision-guard",
       "PostToolUse|*|waylode-hook --host=agy notify tool_finished",
       "PreInvocation||waylode-hook --host=agy peer-inbox",
       "PostInvocation||waylode-hook --host=agy peer-inbox",
