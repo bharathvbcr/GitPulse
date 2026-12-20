@@ -59,11 +59,11 @@ export const PRIMARY_REQUIRED_OSS_LICENSE_FILES = Object.freeze([
   "LICENSE-MIT",
   "LICENSE-APACHE",
 ]);
-export const DC_STORE_CARGO_REL = path.join("src-tauri", "vendored", "dc-store", "Cargo.toml");
+export const DC_STORE_DIR_REL = path.join("src-tauri", "vendored", "dc-store");
+export const CORE_DC_STORE_DIR_REL = path.join("core", "src-tauri", "vendored", "dc-store");
+export const DC_STORE_CARGO_REL = path.join(DC_STORE_DIR_REL, "Cargo.toml");
 export const DC_STORE_WORKBENCH_REL = path.join(
-  "src-tauri",
-  "vendored",
-  "dc-store",
+  DC_STORE_DIR_REL,
   "src",
   "workbench",
   "mod.rs",
@@ -1112,16 +1112,111 @@ function compareSemver(a, b) {
 }
 
 /**
- * Reads vendored `dc-store` Cargo.toml `version` and `WORKBENCH_SCHEMA`.
+ * Returns true if `.gitmodules` in `repoRoot` declares the `core` submodule.
  * @param {string} repoRoot
- * @returns {{ present: false } | { present: true, version: string | null, workbenchSchema: number | null }}
+ * @returns {boolean}
+ */
+function hasCoreSubmoduleDeclaration(repoRoot) {
+  const gitmodulesPath = path.join(repoRoot, ".gitmodules");
+  if (!existsSync(gitmodulesPath)) return false;
+  return /\[submodule\s+"core"\]/.test(readFileSync(gitmodulesPath, "utf8"));
+}
+
+/**
+ * Resolves the `dc-store` crate directory in `repoRoot`, checking
+ * `src-tauri/vendored/dc-store` first and falling back to
+ * `core/src-tauri/vendored/dc-store` (for Labs consuming `dc-store` via the
+ * `core` submodule).
+ * @param {string} repoRoot
+ * @returns {{ present: boolean, dir: string | null, source: "vendored" | "core-submodule" | null, coreSubmoduleUninitialized: boolean }}
+ */
+export function resolveDcStoreDir(repoRoot) {
+  const vendoredDir = path.join(repoRoot, DC_STORE_DIR_REL);
+  if (
+    existsSync(path.join(vendoredDir, "Cargo.toml")) ||
+    existsSync(path.join(vendoredDir, "src", "workbench", "mod.rs"))
+  ) {
+    return { present: true, dir: vendoredDir, source: "vendored", coreSubmoduleUninitialized: false };
+  }
+  const coreDir = path.join(repoRoot, CORE_DC_STORE_DIR_REL);
+  if (
+    existsSync(path.join(coreDir, "Cargo.toml")) ||
+    existsSync(path.join(coreDir, "src", "workbench", "mod.rs"))
+  ) {
+    return { present: true, dir: coreDir, source: "core-submodule", coreSubmoduleUninitialized: false };
+  }
+  if (hasCoreSubmoduleDeclaration(repoRoot)) {
+    return { present: false, dir: coreDir, source: "core-submodule", coreSubmoduleUninitialized: true };
+  }
+  return { present: false, dir: null, source: null, coreSubmoduleUninitialized: false };
+}
+
+/**
+ * Hashes every file under `dir` (skipping build artifacts and VCS metadata)
+ * into a POSIX-relative-path -> sha256 map.
+ * @param {string} dir
+ * @returns {Map<string, string>}
+ */
+function hashDirectoryTree(dir) {
+  /** @type {Map<string, string>} */
+  const hashes = new Map();
+  /** @param {string} current @param {string} prefix */
+  const walk = (current, prefix) => {
+    for (const entry of readdirSync(current, { withFileTypes: true })) {
+      if (entry.name === "target" || entry.name === ".git" || entry.name === ".DS_Store") continue;
+      const abs = path.join(current, entry.name);
+      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) {
+        walk(abs, rel);
+      } else if (entry.isFile()) {
+        hashes.set(rel, sha256Hex(readFileSync(abs)));
+      }
+    }
+  };
+  walk(dir, "");
+  return hashes;
+}
+
+/**
+ * Returns sorted relative paths that differ, are added, or are missing between
+ * two `dc-store` directories.
+ * @param {string} dirA
+ * @param {string} dirB
+ * @returns {string[]}
+ */
+function diffDirectoryTrees(dirA, dirB) {
+  if (path.resolve(dirA) === path.resolve(dirB)) return [];
+  const hashesA = hashDirectoryTree(dirA);
+  const hashesB = hashDirectoryTree(dirB);
+  const allKeys = new Set([...hashesA.keys(), ...hashesB.keys()]);
+  const differing = [];
+  for (const key of allKeys) {
+    if (hashesA.get(key) !== hashesB.get(key)) {
+      differing.push(key);
+    }
+  }
+  return differing.sort();
+}
+
+/**
+ * Reads `dc-store` Cargo.toml `version`, `SCHEMA_VERSION`, and `WORKBENCH_SCHEMA`
+ * from either `src-tauri/vendored/dc-store` or `core/src-tauri/vendored/dc-store`.
+ * @param {string} repoRoot
+ * @returns {{ present: false, coreSubmoduleUninitialized: boolean, dir: string | null, source: "vendored" | "core-submodule" | null } | { present: true, coreSubmoduleUninitialized: false, dir: string, source: "vendored" | "core-submodule", version: string | null, schemaVersion: number | null, workbenchSchema: number | null }}
  */
 export function readDcStoreInfo(repoRoot) {
-  const cargoPath = path.join(repoRoot, DC_STORE_CARGO_REL);
-  const workbenchPath = path.join(repoRoot, DC_STORE_WORKBENCH_REL);
-  if (!existsSync(cargoPath) && !existsSync(workbenchPath)) {
-    return { present: false };
+  const resolved = resolveDcStoreDir(repoRoot);
+  if (!resolved.present || !resolved.dir || !resolved.source) {
+    return {
+      present: false,
+      coreSubmoduleUninitialized: resolved.coreSubmoduleUninitialized,
+      dir: resolved.dir,
+      source: resolved.source,
+    };
   }
+  const cargoPath = path.join(resolved.dir, "Cargo.toml");
+  const libPath = path.join(resolved.dir, "src", "lib.rs");
+  const workbenchPath = path.join(resolved.dir, "src", "workbench", "mod.rs");
   let version = null;
   if (existsSync(cargoPath)) {
     const cargoText = readFileSync(cargoPath, "utf8");
@@ -1129,24 +1224,46 @@ export function readDcStoreInfo(repoRoot) {
     const versionMatch = pkgSection.match(/^\s*version\s*=\s*"(\d+\.\d+\.\d+)"/m);
     if (versionMatch) version = versionMatch[1];
   }
+  let schemaVersion = null;
+  if (existsSync(libPath)) {
+    const libText = withoutComments(readFileSync(libPath, "utf8"));
+    const schemaMatch = libText.match(/\bpub\s+const\s+SCHEMA_VERSION\s*:\s*u32\s*=\s*(\d+)\s*;/);
+    if (schemaMatch) schemaVersion = Number.parseInt(schemaMatch[1], 10);
+  }
   let workbenchSchema = null;
   if (existsSync(workbenchPath)) {
     const wbText = withoutComments(readFileSync(workbenchPath, "utf8"));
     const schemaMatch = wbText.match(/\bpub\s+const\s+WORKBENCH_SCHEMA\s*:\s*i64\s*=\s*(\d+)\s*;/);
     if (schemaMatch) workbenchSchema = Number.parseInt(schemaMatch[1], 10);
   }
-  return { present: true, version, workbenchSchema };
+  return {
+    present: true,
+    coreSubmoduleUninitialized: false,
+    dir: resolved.dir,
+    source: resolved.source,
+    version,
+    schemaVersion,
+    workbenchSchema,
+  };
 }
 
 /**
- * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances.
- * Schema 17 shipped as `0.2.5`; schema 19+ must be at least `0.2.6`.
+ * Verifies local `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances,
+ * and fails closed if the `core` submodule is declared but uninitialized.
+ * Schema 17 shipped as `0.2.5`; schema 19+ requires `>= 0.2.6`; schema 20+ requires `>= 0.2.7`.
  * @param {string} repoRoot
  * @returns {Row}
  */
 export function checkLocalDcStoreSchemaVersion(repoRoot) {
   const reader = "Vendored dc-store schema vs Cargo.toml version";
   const info = readDcStoreInfo(repoRoot);
+  if (info.coreSubmoduleUninitialized) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "core submodule is uninitialized (missing core/src-tauri/vendored/dc-store; run: git submodule update --init core)",
+    };
+  }
   if (!info.present) {
     return { reader, verdict: "absent", detail: "vendored dc-store not present" };
   }
@@ -1157,6 +1274,13 @@ export function checkLocalDcStoreSchemaVersion(repoRoot) {
       detail: `could not read dc-store version (${info.version ?? "missing"}) or WORKBENCH_SCHEMA (${info.workbenchSchema ?? "missing"})`,
     };
   }
+  if (info.workbenchSchema >= 20 && compareSemver(info.version, "0.2.7") < 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.7 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
+    };
+  }
   if (info.workbenchSchema >= 19 && compareSemver(info.version, "0.2.6") < 0) {
     return {
       reader,
@@ -1164,16 +1288,18 @@ export function checkLocalDcStoreSchemaVersion(repoRoot) {
       detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.6 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
     };
   }
+  const sourceNote = info.source === "core-submodule" ? " via core submodule" : "";
   return {
     reader,
     verdict: "match",
-    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}`,
+    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}${sourceNote}`,
   };
 }
 
 /**
- * Verifies OSS and Labs agree on vendored `dc-store` `WORKBENCH_SCHEMA` and crate version,
- * preventing unversioned schema drift across editions.
+ * Verifies OSS and Labs agree on `dc-store` `SCHEMA_VERSION`, `WORKBENCH_SCHEMA`,
+ * crate version, and exact file contents, failing closed when the `core` submodule
+ * is uninitialized or points to a different `dc-store` tree than the sibling checkout.
  * @param {string} repoRoot
  * @param {string | null} siblingRoot
  * @param {{ requireSibling?: boolean }} [opts]
@@ -1193,6 +1319,13 @@ export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
   }
   const ours = readDcStoreInfo(repoRoot);
   const theirs = readDcStoreInfo(siblingRoot);
+  if (ours.coreSubmoduleUninitialized || theirs.coreSubmoduleUninitialized) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: "core submodule is uninitialized (missing core/src-tauri/vendored/dc-store; run: git submodule update --init core)",
+    };
+  }
   if (!ours.present || !theirs.present) {
     return {
       reader,
@@ -1221,11 +1354,28 @@ export function checkSiblingDcStoreParity(repoRoot, siblingRoot, opts = {}) {
       detail: `WORKBENCH_SCHEMA mismatch: ${ours.workbenchSchema} (v${ours.version}) vs ${theirs.workbenchSchema} (v${theirs.version})`,
     };
   }
+  if (ours.schemaVersion !== null && theirs.schemaVersion !== null && ours.schemaVersion !== theirs.schemaVersion) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `dc-store SCHEMA_VERSION mismatch: ${ours.schemaVersion} vs ${theirs.schemaVersion}`,
+    };
+  }
   if (ours.version !== theirs.version) {
     return {
       reader,
       verdict: "stale",
       detail: `dc-store Cargo.toml version mismatch for WORKBENCH_SCHEMA=${ours.workbenchSchema}: ${ours.version} vs ${theirs.version}`,
+    };
+  }
+  const differing = diffDirectoryTrees(ours.dir, theirs.dir);
+  if (differing.length > 0) {
+    const sample = differing.slice(0, 8).join(", ");
+    const extra = differing.length > 8 ? ` (+${differing.length - 8} more)` : "";
+    return {
+      reader,
+      verdict: "stale",
+      detail: `dc-store tree drift (${differing.length} differing file(s) despite matching v${ours.version} / WORKBENCH_SCHEMA=${ours.workbenchSchema}): ${sample}${extra}`,
     };
   }
   return {

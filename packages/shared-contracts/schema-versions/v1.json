@@ -13,8 +13,8 @@
     "csr_graph_version": 2
   },
   "dc_store": {
-    "schema_version": 11,
-    "workbench_schema": 19
+    "schema_version": 12,
+    "workbench_schema": 20
   },
   "dc_verify": {
     "schema_version": 2,

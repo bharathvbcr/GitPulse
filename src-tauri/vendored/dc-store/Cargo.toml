@@ -1,12 +1,20 @@
 [package]
 name = "dc-store"
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 license = "MIT OR Apache-2.0"
 description = "DevCouncil state store: tasks and the lease that makes concurrent building safe"
 
+[features]
+default = ["cli"]
+cli = ["dep:dc-proc"]
+
+[[bin]]
+name = "dcstore"
+required-features = ["cli"]
+
 [dependencies]
-dc-proc = { path = "../dc-proc" }
+dc-proc = { path = "../dc-proc", optional = true }
 # "bundled" compiles SQLite from source, which keeps the store independent of
 # whatever libsqlite3 the host has. Pinned with the kernel at workspace level
 # so this crate and `devmap-store` do not carry two SQLite builds.

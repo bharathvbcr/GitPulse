@@ -505,5 +505,39 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const verMismatch = checkSiblingDcStoreParity(oss, labs);
     expect(verMismatch.verdict).toBe("stale");
     expect(verMismatch.detail).toContain("version mismatch");
+
+    // Schema 20 requires dc-store >= 0.2.7.
+    seed(oss, "0.2.6", 20);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("stale");
+    seed(oss, "0.2.7", 20);
+    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("match");
+
+    // File-level drift with matching versions and schemas must fail closed.
+    const coreLabs = makeTempDir("dcstore-core-labs-");
+    writeFile(coreLabs, ".gitmodules", '[submodule "core"]\n\tpath = core\n');
+    // Uninitialized core submodule fails closed in both local and sibling checks.
+    const uninitLocal = checkLocalDcStoreSchemaVersion(coreLabs);
+    expect(uninitLocal.verdict).toBe("unverifiable");
+    expect(uninitLocal.detail).toContain("core submodule is uninitialized");
+    const uninitSibling = checkSiblingDcStoreParity(coreLabs, oss);
+    expect(uninitSibling.verdict).toBe("unverifiable");
+    expect(uninitSibling.detail).toContain("core submodule is uninitialized");
+
+    // Populating core/src-tauri/vendored/dc-store matches when trees are identical.
+    writeFile(coreLabs, "core/src-tauri/vendored/dc-store/Cargo.toml", `[package]\nname = "dc-store"\nversion = "0.2.7"\n`);
+    writeFile(
+      coreLabs,
+      "core/src-tauri/vendored/dc-store/src/workbench/mod.rs",
+      `pub const WORKBENCH_SCHEMA: i64 = 20;\n`,
+    );
+    expect(checkLocalDcStoreSchemaVersion(coreLabs).verdict).toBe("match");
+    expect(checkSiblingDcStoreParity(coreLabs, oss).verdict).toBe("match");
+
+    // Mutating a single source file inside core's dc-store triggers tree drift.
+    writeFile(coreLabs, "core/src-tauri/vendored/dc-store/src/schema.rs", "// drifted\n");
+    const fileDrift = checkSiblingDcStoreParity(coreLabs, oss);
+    expect(fileDrift.verdict).toBe("stale");
+    expect(fileDrift.detail).toContain("dc-store tree drift");
+    expect(fileDrift.detail).toContain("src/schema.rs");
   });
 });

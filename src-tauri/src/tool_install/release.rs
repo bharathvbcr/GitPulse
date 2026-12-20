@@ -959,7 +959,7 @@ pub fn resolve_with_fallback(
 ///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 3.
 /// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 19, and the profile migrates
+///   build's profile is dc-store 12 / workbench 20, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
 ///
 /// END GENERATED: gitpulse-release-rs-compat

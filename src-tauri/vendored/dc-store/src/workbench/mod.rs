@@ -43,7 +43,7 @@ const SCHEMA: &str = include_str!("schema.sql");
 /// version is refused, so every host sharing a profile must be built at the
 /// same one; `dcstore --version` reports it so a host can check that before
 /// handing a profile to a store it did not build.
-pub const WORKBENCH_SCHEMA: i64 = 19;
+pub const WORKBENCH_SCHEMA: i64 = 20;
 const MAX_INTEGER: i64 = 9_007_199_254_740_990;
 // Reserve envelope/cursor space within a 2 MiB response. The collector stops
 // fetching rows at this bound, including for full revision and event documents.
@@ -1029,6 +1029,14 @@ fn migrate_step(conn: &Connection, from: i64) -> Result<()> {
             // appends atomically. No table changes; older hosts do not know
             // these event kinds and must refuse this profile.
             conn.execute("UPDATE work_meta SET version=19 WHERE id=1", [])?;
+        }
+        19 => {
+            // Task scopes gain `planned_symbols` in `workbench/scope.rs` and
+            // `planned_symbols_json` on `task_scope_appends`. No workbench
+            // table changes; older hosts that reject `planned_symbols` with
+            // `invalid_scope` or omit it when rewriting item bodies must refuse
+            // this profile.
+            conn.execute("UPDATE work_meta SET version=20 WHERE id=1", [])?;
         }
         other => {
             return Err(Error {

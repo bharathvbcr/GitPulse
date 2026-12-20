@@ -58,7 +58,11 @@ pub use tasks::{ReadyMode, ReadyTask};
 /// moved anyway: a host that verifies `llm_review` against a dcstore that
 /// cannot record or list reviews must be refused at the health check, not fail
 /// later on an "unknown command" that reads like a store outage.
-pub const SCHEMA_VERSION: u32 = 11;
+///
+/// 12 added `planned_symbols_json` on `task_scope_appends` so symbol-level
+/// scope widening persists alongside planned files, commands, and tests. Older
+/// hosts that do not read or preserve symbol scopes must fail closed.
+pub const SCHEMA_VERSION: u32 = 12;
 
 /// The ceiling on one task's agent-appended scope.
 ///
@@ -1990,7 +1994,7 @@ mod tests {
 
     #[test]
     fn test_schema_version() {
-        assert_eq!(SCHEMA_VERSION, 11);
+        assert_eq!(SCHEMA_VERSION, 12);
     }
 
     const REVIEW: &str = r#"{"schema":1,"reviewers":[]}"#;
