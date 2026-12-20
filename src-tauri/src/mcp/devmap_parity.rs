@@ -132,15 +132,6 @@ tool_args! {
     }
 }
 
-tool_args! {
-    pub(super) struct BlastArgs {
-        repo_path: String = repo_spec(),
-        since: Option<String> = path_spec("The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both."),
-        at: Option<String> = path_spec("An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both."),
-        depth: Option<u32> = depth_spec(),
-    }
-}
-
 // The path, language and kind narrowing `search` and `explore` share. The plural
 // lists and the single-value spellings are the standalone server's, and both are
 // read: a single value is one more entry of its list.
@@ -240,6 +231,15 @@ tool_args! {
         min_confidence: Option<f32> = confidence_spec(),
         paths: Option<Vec<String>> = paths_spec(),
         languages: Option<Vec<String>> = languages_spec(),
+    }
+}
+
+tool_args! {
+    pub(super) struct BlastArgs {
+        repo_path: String = repo_spec(),
+        since: Option<String> = path_spec("The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both."),
+        at: Option<String> = path_spec("An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. Give this or `since`, never both."),
+        depth: Option<u32> = depth_spec(),
     }
 }
 

@@ -2,6 +2,9 @@
 #[path = "build_support/app_commands.rs"]
 mod app_commands;
 
+#[path = "build_support/dist_manifest.rs"]
+mod dist_manifest;
+
 #[path = "build_support/sidecar_pins.rs"]
 mod sidecar_pins;
 
@@ -10,6 +13,7 @@ fn main() {
     emit_serve_contract_digest();
     emit_sidecar_pins();
     emit_build_id();
+    dist_manifest::validate_embedded_dist_manifest();
     embed_test_manifest();
     compile_apple_intelligence();
     build_tauri();
