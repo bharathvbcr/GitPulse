@@ -12,10 +12,12 @@ import {
   conflictDraftProbe,
   conflictsFocusRequest,
   conflictsPanelOpen,
+  conflictsProposalRequest,
   openConflicts,
   requestConflictsFocus,
   setConflictsPanelOpen,
   takeConflictsFocus,
+  takeConflictsProposalRef,
   takeConflictsReveal,
 } from "./workConflicts";
 
@@ -26,6 +28,7 @@ describe("the conflict editor's door", () => {
   beforeEach(() => {
     takeConflictsFocus();
     takeConflictsReveal();
+    takeConflictsProposalRef();
     setConflictsPanelOpen(false);
   });
   afterEach(() => {
@@ -110,5 +113,21 @@ describe("the conflict editor's door", () => {
     expect(effect.indexOf("takeConflictsFocus();")).toBeGreaterThan(-1);
     expect(effect.indexOf("takeConflictsFocus();")).toBeLessThan(effect.indexOf("if (!showEditor) return;"));
     expect(pane).toMatch(/<section id=\{WORK_CONFLICTS_ID\} tabindex="-1"/);
+  });
+
+  it("carries an optional proposalRef through openConflicts and clears it once taken", () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const ref = "refs/gitpulse/proposals/0123456789abcdef/deadbeef";
+    openConflicts({ proposalRef: ref });
+    expect(navigate).toHaveBeenCalledWith("work", "overview");
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(get(conflictsProposalRequest)).toBe(ref);
+    expect(takeConflictsReveal()).toBe(true);
+    // Passive focus request while pending must not clobber the proposal handoff.
+    requestConflictsFocus();
+    expect(get(conflictsProposalRequest)).toBe(ref);
+    expect(takeConflictsProposalRef()).toBe(ref);
+    expect(takeConflictsProposalRef()).toBeNull();
+    expect(get(conflictsProposalRequest)).toBeNull();
   });
 });

@@ -142,6 +142,24 @@ pub struct BuildProposalTreeInput {
     pub resolutions: Vec<ProposalFileResolutionInput>,
 }
 
+/// Lists all valid parked ODB conflict proposals under `refs/gitpulse/proposals/`
+/// (or scoped to `branch`), sorted newest first without diagnostic inventory truncation.
+#[tauri::command(async)]
+pub async fn cmd_list_conflict_proposals(
+    repo_path: String,
+    branch: Option<String>,
+) -> Result<crate::engine::land_proposals::ProposalListReport, IpcError> {
+    off_thread(move || {
+        let repo = crate::engine::git_cli::validate_repo(&repo_path)?;
+        let branch_filter = branch.as_deref().map(str::trim).filter(|s| !s.is_empty());
+        if let Some(name) = branch_filter {
+            validate_ref_name(name)?;
+        }
+        crate::engine::land_proposals::list_proposals_report(&repo, branch_filter)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_load_conflict_proposal(
     repo_path: String,

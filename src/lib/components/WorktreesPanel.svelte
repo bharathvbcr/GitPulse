@@ -52,7 +52,12 @@
     eligibleLandWorktrees,
     stepReviewQueue,
   } from "../worktrees/reviewQueue";
-  import type { WorktreeMergeBatchResult } from "../workbench/attemptWorktree";
+  import {
+    planWorktreeMergeQueue,
+    type MergeQueuePlanReport,
+    type WorktreeMergeBatchResult,
+  } from "../workbench/attemptWorktree";
+  import { openConflicts } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
@@ -176,6 +181,10 @@
   let batchBusy = $state(false);
   let batchConfirm = $state(false);
   let batchResult = $state<WorktreeMergeBatchResult | null>(null);
+  let batchPlan = $state<MergeQueuePlanReport | null>(null);
+  let batchPlanBusy = $state(false);
+  let batchPlanError = $state<string | null>(null);
+  let batchPlanGuard: AsyncGuard | null = null;
   let inflight: AsyncGuard | null = null;
 
   const dirtyQueue = $derived(dirtyReviewQueue(worktrees));
@@ -211,6 +220,7 @@
       // A load that outlives its repo/generation must not apply: the next
       // effect run (or unmount) cancels it here, and load() re-checks below.
       inflight?.cancel();
+      batchPlanGuard?.cancel();
       // Disarm any pending removal confirm; it must not leak across repos.
       if (confirmTimer !== null) clearTimeout(confirmTimer);
       confirmTimer = null;
@@ -278,6 +288,10 @@
       batchConfirm = false;
       batchBusy = false;
       batchResult = null;
+      batchPlanGuard?.cancel();
+      batchPlan = null;
+      batchPlanBusy = false;
+      batchPlanError = null;
     },
   );
 
@@ -863,21 +877,61 @@
     }
   }
 
+  function clearBatchPlan() {
+    batchPlanGuard?.cancel();
+    batchPlanGuard = null;
+    batchPlan = null;
+    batchPlanBusy = false;
+    batchPlanError = null;
+  }
+
   function toggleBatchSelect(path: string, checked: boolean) {
     const next = new Set(batchSelected);
     if (checked) next.add(path);
     else next.delete(path);
     batchSelected = next;
     batchConfirm = false;
+    clearBatchPlan();
+  }
+
+  async function previewBatchPlan() {
+    if (batchBusy || batchSelected.size === 0) return;
+    const repo = $repoStore.currentPath;
+    if (!repo) return;
+    const lanes = buildBatchMergeLanes(worktrees, batchSelected, { verifyInScratch: batchVerifyInScratch });
+    const targets = lanes.map((lane) => lane.branch);
+    if (targets.length === 0) return;
+    const epoch = tabScope.epoch;
+    batchPlanGuard?.cancel();
+    const guard = createAsyncGuard();
+    batchPlanGuard = guard;
+    batchPlanBusy = true;
+    batchPlanError = null;
+    try {
+      const report = await planWorktreeMergeQueue(repo, null, targets);
+      if (!guard.isLive() || !tabScope.isCurrent(epoch) || $repoStore.currentPath !== repo) return;
+      batchPlan = report;
+    } catch (err: unknown) {
+      if (!guard.isLive() || !tabScope.isCurrent(epoch) || $repoStore.currentPath !== repo) return;
+      batchPlan = null;
+      batchPlanError = reportPanelError("worktrees", err);
+    } finally {
+      if (guard.isLive() && tabScope.isCurrent(epoch)) batchPlanBusy = false;
+    }
   }
 
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
       batchConfirm = true;
+      if (batchPlan === null && !batchPlanBusy) {
+        void previewBatchPlan();
+      }
       return;
     }
     batchConfirm = false;
+    batchPlanGuard?.cancel();
+    batchPlanBusy = false;
     const target = repoStore.captureTarget();
     if (!target) return;
     const epoch = tabScope.epoch;
@@ -918,6 +972,7 @@
       }
       if (tabScope.isCurrent(epoch)) {
         batchSelected = new Set();
+        clearBatchPlan();
         await load();
       }
     } catch (err: unknown) {
@@ -1152,28 +1207,42 @@
               if (batchSelected.size === eligibleLand.length) batchSelected = new Set();
               else batchSelected = new Set(eligibleLand.map((w) => w.path));
               batchConfirm = false;
+              clearBatchPlan();
             }}
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="gp-btn px-1.5! text-micro"
+              data-size="sm"
+              data-variant="ghost"
+              disabled={batchBusy || batchPlanBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-plan-btn"
+              onclick={() => void previewBatchPlan()}
+            >
+              {batchPlanBusy ? "Planning…" : "Preview plan"}
+            </button>
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy
+                  ? "Landing…"
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
@@ -1187,6 +1256,52 @@
             onchange={(next) => (batchRemoveWorktrees = next)}
           />
         </div>
+        {#if batchPlanBusy || batchPlanError || batchPlan}
+          <div class="space-y-1 mt-1 rounded-md border border-edgeSoft p-1.5 text-micro" data-testid="worktrees-land-queue-plan">
+            {#if batchPlanBusy}
+              <p class="text-textMuted" role="status">Planning merge order…</p>
+            {:else if batchPlanError}
+              <p class="text-danger" role="alert">{batchPlanError}</p>
+            {:else if batchPlan}
+              <div class="flex flex-wrap items-center justify-between gap-1">
+                <span class="font-medium">Merge plan</span>
+                <span
+                  class={batchPlan.has_conflicts === true
+                    ? "text-danger"
+                    : batchPlan.has_conflicts === false
+                      ? "text-ok"
+                      : "text-warn"}
+                  data-testid="worktrees-plan-status"
+                >
+                  {batchPlan.has_conflicts === true
+                    ? "Conflicts predicted"
+                    : batchPlan.has_conflicts === false
+                      ? "Clean plan"
+                      : "FIFO fallback"}
+                </span>
+              </div>
+              {#if batchPlan.degraded_reason}
+                <p class="text-warn" role="status" data-testid="worktrees-plan-degraded">
+                  {batchPlan.degraded_reason}
+                </p>
+              {/if}
+              {#if batchPlan.recommended_order.length > 0}
+                <div class="font-mono text-textMuted" data-testid="worktrees-plan-order">
+                  Order: {batchPlan.recommended_order.join(" → ")}
+                </div>
+              {/if}
+              {#if batchPlan.compatible_batches.length > 0}
+                <div class="space-y-0.5" data-testid="worktrees-plan-batches">
+                  {#each batchPlan.compatible_batches as batch (batch.batch_index)}
+                    <div class="font-mono text-textMuted">
+                      Batch {batch.batch_index + 1}: {batch.targets.join(", ")}
+                    </div>
+                  {/each}
+                </div>
+              {/if}
+            {/if}
+          </div>
+        {/if}
         {#if batchConfirm}
           <p class="text-warn" role="status">
             Click Confirm Land once more to batch-merge {batchSelected.size} selected branch{batchSelected.size === 1 ? "" : "es"}.
@@ -1195,13 +1310,43 @@
       {/if}
       {#if batchResult}
         <div class="space-y-0.5 mt-1 pt-1" data-testid="worktrees-land-queue-result">
+          <div class="flex flex-wrap items-center justify-between gap-1 text-micro text-textMuted" data-testid="worktrees-batch-plan-status">
+            <span>{batchResult.plan_applied ? "Planned order applied" : "FIFO order"}</span>
+            {#if batchResult.plan_degraded_reason}
+              <span class="text-warn" data-testid="worktrees-batch-plan-degraded">{batchResult.plan_degraded_reason}</span>
+            {/if}
+          </div>
           {#each batchResult.outcomes as out (out.branch)}
-            <div class="flex items-center justify-between gap-1 font-mono">
-              <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+            <div class="flex flex-wrap items-center justify-between gap-1 font-mono">
+              <span class="flex items-center gap-1 min-w-0">
+                <span class="truncate">{out.branch}</span>
+                {#if out.plan_batch_index !== undefined && out.plan_batch_index !== null}
+                  <span class="text-micro text-textMuted shrink-0" data-testid="worktrees-outcome-batch-index">
+                    B{out.plan_batch_index + 1}
+                  </span>
+                {/if}
+              </span>
+              <span class="flex items-center gap-1.5 shrink-0">
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+                {#if !out.ok && out.proposal_ref}
+                  <button
+                    type="button"
+                    class="gp-btn px-1.5! text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                    data-testid="worktrees-resolve-proposal-btn"
+                    onclick={() => openConflicts({ proposalRef: out.proposal_ref })}
+                  >
+                    Resolve proposal
+                  </button>
+                {/if}
               </span>
             </div>
+            {#if out.plan_degraded_reason && out.plan_degraded_reason !== batchResult.plan_degraded_reason}
+              <div class="text-micro text-warn">{out.plan_degraded_reason}</div>
+            {/if}
           {/each}
         </div>
       {/if}
