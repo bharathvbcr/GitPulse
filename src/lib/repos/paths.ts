@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { disambiguateSuffixes } from "../codeintel/codeMap";
+import { disambiguateSuffixes } from "../codeintel/pathLabels";
 
 export interface PathIdentityOptions {
   caseInsensitive: boolean;

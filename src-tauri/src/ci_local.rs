@@ -2492,50 +2492,6 @@ fn working_tree_is_dirty(repo: &Path) -> Result<bool, CommandError> {
     Ok(!out.trim().is_empty())
 }
 
-/// Computes a stable fingerprint of the local CI runner configuration for `repo`
-/// so tree-OID verification cache entries are scoped to the active runner setup.
-pub(crate) fn runner_fingerprint(repo: &Path) -> String {
-    use sha2::{Digest, Sha256};
-
-    let mut hasher = Sha256::new();
-    hasher.update(b"ci_local:v1\0");
-    hasher.update(if nextest_installed() {
-        b"nextest=1\0".as_slice()
-    } else {
-        b"nextest=0\0".as_slice()
-    });
-    let ci_toml = repo.join(".waylode").join("ci.toml");
-    if let Ok(bytes) = std::fs::read(&ci_toml) {
-        hasher.update(b"ci.toml:");
-        hasher.update(&bytes);
-        hasher.update(b"\0");
-    } else {
-        hasher.update(b"ci.toml:none\0");
-    }
-    for manifest in [
-        "package.json",
-        "Cargo.toml",
-        "src-tauri/Cargo.toml",
-        "go.mod",
-        "pyproject.toml",
-        "pytest.ini",
-    ] {
-        hasher.update(manifest.as_bytes());
-        hasher.update(if repo.join(manifest).exists() {
-            b"=1\0".as_slice()
-        } else {
-            b"=0\0".as_slice()
-        });
-    }
-    let digest = hasher.finalize();
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write as _;
-        let _ = write!(&mut hex, "{byte:02x}");
-    }
-    hex
-}
-
 /// The commit, tree OID, and cleanliness of the checkout a run is about to test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestedTree {
@@ -3801,9 +3757,10 @@ mod verification_note_tests {
             "VerificationNote.tree_oid must match HEAD^{{tree}}"
         );
 
-        let fp_before = runner_fingerprint(dir.path());
+        // The fingerprint the land queue keys its tree cache by.
+        let fp_before = compute_runner_fingerprint(dir.path(), None);
         assert_eq!(fp_before.len(), 64);
-        assert_eq!(fp_before, runner_fingerprint(dir.path()));
+        assert_eq!(fp_before, compute_runner_fingerprint(dir.path(), None));
 
         let waylode_dir = dir.path().join(".waylode");
         std::fs::create_dir_all(&waylode_dir).unwrap();
@@ -3812,10 +3769,11 @@ mod verification_note_tests {
             "nextest = false\n[[step]]\nname = \"Check\"\nprogram = \"cargo\"\nargs = [\"check\"]\n",
         )
         .unwrap();
-        let fp_after = runner_fingerprint(dir.path());
+        crate::test_support::trust_repo(dir.path());
+        let fp_after = compute_runner_fingerprint(dir.path(), None);
         assert_ne!(
             fp_before, fp_after,
-            "runner_fingerprint must change when .waylode/ci.toml changes"
+            "the runner fingerprint must change when .waylode/ci.toml changes"
         );
     }
 

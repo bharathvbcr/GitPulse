@@ -913,8 +913,6 @@ pub struct LandQueueRegistry {
     parallel_bisect_runs: std::sync::atomic::AtomicUsize,
     #[cfg(test)]
     speculative_lookahead_runs: std::sync::atomic::AtomicUsize,
-    #[cfg(test)]
-    speculative_lookahead_discards: std::sync::atomic::AtomicUsize,
 }
 
 impl LandQueueRegistry {
@@ -951,8 +949,6 @@ impl LandQueueRegistry {
             parallel_bisect_runs: std::sync::atomic::AtomicUsize::new(0),
             #[cfg(test)]
             speculative_lookahead_runs: std::sync::atomic::AtomicUsize::new(0),
-            #[cfg(test)]
-            speculative_lookahead_discards: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -1035,11 +1031,6 @@ impl LandQueueRegistry {
     #[cfg(test)]
     pub(crate) fn speculative_lookahead_runs(&self) -> usize {
         self.speculative_lookahead_runs.load(Ordering::Acquire)
-    }
-
-    #[cfg(test)]
-    pub(crate) fn speculative_lookahead_discards(&self) -> usize {
-        self.speculative_lookahead_discards.load(Ordering::Acquire)
     }
 
     #[cfg(test)]
@@ -1754,9 +1745,6 @@ impl LandQueueRegistry {
         };
 
         if is_invalidated(true) {
-            #[cfg(test)]
-            self.speculative_lookahead_discards
-                .fetch_add(1, Ordering::AcqRel);
             return;
         }
 
@@ -1778,9 +1766,6 @@ impl LandQueueRegistry {
 
         if attempt.members.is_empty() || is_invalidated(true) {
             drop(attempt.quarantine);
-            #[cfg(test)]
-            self.speculative_lookahead_discards
-                .fetch_add(1, Ordering::AcqRel);
             return;
         }
 
@@ -1797,9 +1782,6 @@ impl LandQueueRegistry {
         };
 
         if is_invalidated(true) {
-            #[cfg(test)]
-            self.speculative_lookahead_discards
-                .fetch_add(1, Ordering::AcqRel);
             return;
         }
 
@@ -1850,9 +1832,6 @@ impl LandQueueRegistry {
             self.config.scratch_pool_capacity,
         ) {
             if is_invalidated(true) {
-                #[cfg(test)]
-                self.speculative_lookahead_discards
-                    .fetch_add(1, Ordering::AcqRel);
                 return;
             }
             if report.verified {
@@ -3773,7 +3752,6 @@ impl LandQueueRegistry {
             VerifyFailed {
                 attempt: AttemptState,
                 err: LandError,
-                is_solo_fallback: bool,
             },
         }
 
@@ -3868,11 +3846,7 @@ impl LandQueueRegistry {
                         return HalfProbe {
                             indices: active,
                             canceled,
-                            outcome: HalfOutcome::VerifyFailed {
-                                attempt,
-                                err,
-                                is_solo_fallback,
-                            },
+                            outcome: HalfOutcome::VerifyFailed { attempt, err },
                         };
                     }
                 }
@@ -3923,11 +3897,7 @@ impl LandQueueRegistry {
                     return HalfProbe {
                         indices: active,
                         canceled,
-                        outcome: HalfOutcome::VerifyFailed {
-                            attempt,
-                            err,
-                            is_solo_fallback,
-                        },
+                        outcome: HalfOutcome::VerifyFailed { attempt, err },
                     };
                 }
             }
@@ -4355,7 +4325,7 @@ impl LandQueueRegistry {
                             });
                         }
                     }
-                    HalfOutcome::VerifyFailed { attempt, err, .. } => {
+                    HalfOutcome::VerifyFailed { attempt, err } => {
                         handle_failed_half(
                             &probe.indices,
                             attempt,

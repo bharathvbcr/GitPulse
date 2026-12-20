@@ -16,7 +16,11 @@
  * Nothing under `assets/code-map/src/page` (the DOM shell of the standalone
  * page) or `assets/code-map/tests` (DevCouncil's bun suite) is imported or
  * type-checked from here. App code imports from this file, never from the
- * vendored path, so a package move is a one-file change.
+ * vendored path, so a package move is a one-file change. The one exception
+ * is `./pathLabels`, the startup-safe slice (label disambiguation alone):
+ * code on the first frame imports that instead, because importing this file
+ * eagerly pulls the renderer into the startup bundle. It names the vendored
+ * path too, so a package move is a two-file change.
  */
 
 import { getLanguageIconColor } from "../language/languageLogos";
@@ -56,7 +60,7 @@ export {
   type LaidOutNode,
   type TruncationLegend,
 } from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/graphPayload";
-export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/labelDisambiguation";
+export * from "./pathLabels";
 export * from "../../../src-tauri/vendored/devmap-query/assets/code-map/src/nodeLabel";
 export {
   DEFAULT_CODE_GRAPH_THEME,

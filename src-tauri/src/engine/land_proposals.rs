@@ -4200,7 +4200,7 @@ mod tests {
         for h in handles {
             h.join().expect("worker thread must not panic");
         }
-        assert!(shared.len() >= 8 * 32 + 1);
+        assert!(shared.len() > 8 * 32);
     }
 
     #[test]

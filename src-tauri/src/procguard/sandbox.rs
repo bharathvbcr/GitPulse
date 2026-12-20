@@ -16,10 +16,10 @@
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
-use std::time::{Duration, Instant, UNIX_EPOCH};
+use std::time::{Duration, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
@@ -121,6 +121,8 @@ fn is_executable_file(path: &Path) -> bool {
 
 const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
 const LIVE_PROBE_MAX_OUTPUT_BYTES: usize = 4096;
+/// The only `PATH` a live launcher probe sees.
+const LIVE_PROBE_PATH: &str = "/usr/bin:/bin";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum LiveProbeKind {
@@ -213,88 +215,87 @@ fn format_linux_probe_failure(launcher: &str, path: &Path, detail: &str) -> Stri
     }
 }
 
-fn read_bounded_stream<R: std::io::Read>(mut reader: R, limit: usize) -> Vec<u8> {
-    let mut buf = Vec::new();
-    let mut chunk = [0u8; 512];
-    while buf.len() < limit {
-        let want = (limit - buf.len()).min(chunk.len());
-        match reader.read(&mut chunk[..want]) {
-            Ok(0) => break,
-            Ok(n) => buf.extend_from_slice(&chunk[..n]),
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    buf
+/// Why a live launcher probe did not pass.
+#[derive(Debug)]
+struct LauncherProbeError {
+    message: String,
+    /// The spawn gate deferred the probe (host under load, or no process slot
+    /// in time): it says nothing about the launcher, so it must not be cached
+    /// as the launcher's verdict.
+    transient: bool,
 }
 
+/// A launcher probe that could not run, or ran out of time. The gate's
+/// deferral is recognised by the kind it is typed with, not by its words:
+/// the label in that text is the launcher's absolute path, which the
+/// text matcher `is_deferred_under_load` deliberately refuses as a label.
+fn launcher_spawn_failure(
+    launcher: &str,
+    path: &Path,
+    err: &crate::ipc_error::CommandError,
+) -> LauncherProbeError {
+    let message = err.message();
+    LauncherProbeError {
+        transient: err.origin() == Some(crate::ipc_error::IpcErrorKind::DeferredUnderLoad)
+            || crate::engine::process::is_slot_wait_timeout(message),
+        message: format_linux_probe_failure(launcher, path, message),
+    }
+}
+
+/// Runs `path args...` once through the gated seam
+/// ([`crate::engine::process::capture_command_scrubbed`]): a hard timeout, both
+/// pipes drained while the child runs (a launcher that floods stdout cannot
+/// wedge on a full pipe), and the spawn budget and inheritance lock every
+/// production child takes. The child gets the scrubbed allowlist environment
+/// (home, user, temp, locale, proxy and CA variables, plus the git pins every
+/// capture sets) with `PATH` pinned to the system directories, so the user's
+/// shell profile and credential variables never reach the probe.
 fn run_bounded_launcher_probe(
     launcher: &str,
     path: &Path,
     args: &[String],
     timeout: Duration,
-) -> Result<(), String> {
-    let mut child = Command::new(path)
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format_linux_probe_failure(launcher, path, &e.to_string()))?;
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return Err(format_linux_probe_failure(
-                        launcher,
-                        path,
-                        &format!("timed out after {}s", timeout.as_secs()),
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(10));
-            }
-            Err(e) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format_linux_probe_failure(launcher, path, &e.to_string()));
-            }
-        }
-    };
-
-    if status.success() {
+) -> Result<(), LauncherProbeError> {
+    let program = path.to_string_lossy();
+    let arg_refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let out = crate::engine::process::capture_command_scrubbed(
+        &program,
+        &arg_refs,
+        None,
+        timeout,
+        &[],
+        Some(std::ffi::OsStr::new(LIVE_PROBE_PATH)),
+        None,
+        crate::engine::process::PathSource::Explicit,
+        &[],
+    )
+    .map_err(|e| launcher_spawn_failure(launcher, path, &e))?;
+    if out.success {
         return Ok(());
     }
-
-    let mut combined = Vec::new();
-    if let Some(stderr) = child.stderr.take() {
-        combined.extend_from_slice(&read_bounded_stream(stderr, LIVE_PROBE_MAX_OUTPUT_BYTES));
-    }
-    if combined.len() < LIVE_PROBE_MAX_OUTPUT_BYTES {
-        if let Some(stdout) = child.stdout.take() {
-            let rem = LIVE_PROBE_MAX_OUTPUT_BYTES - combined.len();
-            combined.extend_from_slice(&read_bounded_stream(stdout, rem));
-        }
-    }
+    let mut combined = out.stderr;
+    combined.truncate(LIVE_PROBE_MAX_OUTPUT_BYTES);
+    let rem = LIVE_PROBE_MAX_OUTPUT_BYTES - combined.len();
+    combined.extend_from_slice(&out.stdout[..out.stdout.len().min(rem)]);
     let detail = String::from_utf8_lossy(&combined);
-    let fallback = format!("exit status {status}");
+    let fallback = format!("exit status {}", out.status_code);
     let msg = if detail.trim().is_empty() {
         fallback.as_str()
     } else {
         detail.as_ref()
     };
-    Err(format_linux_probe_failure(launcher, path, msg))
+    Err(LauncherProbeError {
+        message: format_linux_probe_failure(launcher, path, msg),
+        transient: false,
+    })
 }
 
+/// Runs `probe_fn` once per binary (path plus metadata fingerprint) and
+/// remembers its verdict, except a transient failure, which the next caller
+/// retries.
 fn cached_live_probe<F>(kind: LiveProbeKind, path: &Path, probe_fn: F) -> Result<(), String>
 where
-    F: FnOnce(&Path) -> Result<(), String>,
+    F: FnOnce(&Path) -> Result<(), LauncherProbeError>,
 {
     let fp = binary_metadata_fingerprint(path)?;
     let key = (kind, path.to_path_buf(), fp);
@@ -303,9 +304,14 @@ where
             return cached.clone();
         }
     }
-    let result = probe_fn(path);
-    if let Ok(mut guard) = probe_cache().lock() {
-        guard.insert(key, result.clone());
+    let (result, cacheable) = match probe_fn(path) {
+        Ok(()) => (Ok(()), true),
+        Err(err) => (Err(err.message), !err.transient),
+    };
+    if cacheable {
+        if let Ok(mut guard) = probe_cache().lock() {
+            guard.insert(key, result.clone());
+        }
     }
     result
 }
@@ -837,6 +843,137 @@ mod tests {
     // `probe_sandbox_support`), so no profile is ever built on Windows, and the
     // builders' `Path::is_absolute` check rightly refuses `/workspace/repo`
     // there.
+
+    /// Writes an executable stand-in for a sandbox launcher.
+    #[cfg(unix)]
+    fn fake_launcher(dir: &Path, name: &str, body: &str) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt as _;
+        let path = dir.join(name);
+        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    /// A launcher that fills its stdout pipe before failing is reported at
+    /// once, with what it said, instead of wedging on the full pipe until the
+    /// probe's timeout (the probe used to read the pipes only after exit), and a
+    /// user-namespace refusal still carries the AppArmor remediation.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_drains_a_flooding_launcher_and_reports_its_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        // 256 KiB on stdout, several times any pipe buffer, then a failure.
+        let flood = fake_launcher(
+            dir.path(),
+            "bwrap-flood",
+            "i=0; while [ $i -lt 4096 ]; do printf '%064d\\n' 0; i=$((i+1)); done; exit 3",
+        );
+        let started = std::time::Instant::now();
+        let err = run_bounded_launcher_probe("bwrap", &flood, &[], Duration::from_secs(5))
+            .expect_err("a launcher that exits 3 fails the probe");
+        assert!(!err.transient, "a launcher's own failure is its verdict");
+        let err = err.message;
+        assert!(
+            started.elapsed() < Duration::from_secs(4),
+            "the probe waited for its timeout instead of draining: {err}"
+        );
+        assert!(!err.contains("timed out"), "{err}");
+        assert!(err.contains("live probe failed"), "{err}");
+
+        let refused = fake_launcher(
+            dir.path(),
+            "bwrap-userns",
+            "echo 'bwrap: setting up uid map: Permission denied' >&2; exit 1",
+        );
+        let err = run_bounded_launcher_probe("bwrap", &refused, &[], Duration::from_secs(5))
+            .expect_err("a refused user namespace fails the probe")
+            .message;
+        assert!(err.contains("setting up uid map"), "{err}");
+        assert!(err.contains("AppArmor"), "{err}");
+
+        let ok = fake_launcher(dir.path(), "bwrap-ok", "exit 0");
+        run_bounded_launcher_probe("bwrap", &ok, &[], Duration::from_secs(5))
+            .expect("a launcher that exits 0 passes the probe");
+    }
+
+    /// The probe child sees the scrubbed allowlist environment with the
+    /// pinned system PATH, not the process's own variables.
+    #[cfg(unix)]
+    #[test]
+    fn live_probe_runs_the_launcher_in_the_scrubbed_environment() {
+        assert!(
+            std::env::var_os("CARGO_PKG_NAME").is_some(),
+            "cargo sets CARGO_PKG_NAME for the test process; the check below needs it"
+        );
+        let dir = tempfile::tempdir().unwrap();
+        let dump = fake_launcher(dir.path(), "bwrap-env", "env >&2; exit 1");
+        let err = run_bounded_launcher_probe("bwrap", &dump, &[], Duration::from_secs(5))
+            .expect_err("the dumping launcher exits 1")
+            .message;
+        assert!(err.contains("PATH=/usr/bin:/bin"), "{err}");
+        assert!(!err.contains("CARGO_PKG_NAME="), "{err}");
+    }
+
+    /// A launcher's verdict is remembered per binary, but a failure the spawn
+    /// gate caused (deferred under load) is retried by the next caller rather
+    /// than reported as the launcher's verdict until restart.
+    #[test]
+    fn live_probe_cache_keeps_verdicts_and_retries_transient_failures() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("bwrap");
+        std::fs::write(&bin, b"stand-in").unwrap();
+
+        let deferred = cached_live_probe(LiveProbeKind::Bwrap, &bin, |_| {
+            Err(LauncherProbeError {
+                message: "deferred".into(),
+                transient: true,
+            })
+        });
+        assert_eq!(deferred, Err("deferred".into()));
+        assert_eq!(
+            cached_live_probe(LiveProbeKind::Bwrap, &bin, |_| Ok(())),
+            Ok(()),
+            "a transient failure must not be cached"
+        );
+
+        let pasta = dir.path().join("pasta");
+        std::fs::write(&pasta, b"stand-in").unwrap();
+        let refused = cached_live_probe(LiveProbeKind::Pasta, &pasta, |_| {
+            Err(LauncherProbeError {
+                message: "refused".into(),
+                transient: false,
+            })
+        });
+        assert_eq!(refused, Err("refused".into()));
+        assert_eq!(
+            cached_live_probe(LiveProbeKind::Pasta, &pasta, |_| Ok(())),
+            Err("refused".into()),
+            "a launcher's own failure is its cached verdict"
+        );
+    }
+
+    /// The spawn gate's deferral of a probe is labelled with the launcher's
+    /// absolute path, so it must be recognised by its type: matched as text,
+    /// the path label would make it look like the launcher's own verdict.
+    #[test]
+    fn a_gate_deferral_of_a_launcher_probe_is_transient() {
+        let bwrap = Path::new("/usr/bin/bwrap");
+        let deferred = crate::engine::process::deferred_under_load_error(
+            "/usr/bin/bwrap",
+            Duration::from_millis(250),
+            "background work is shed while memory is under pressure",
+        );
+        let err = launcher_spawn_failure("bwrap", bwrap, &deferred);
+        assert!(err.transient, "{}", err.message);
+        assert!(
+            err.message.contains("deferred under load"),
+            "{}",
+            err.message
+        );
+
+        let missing = crate::ipc_error::CommandError::plain("No such file or directory");
+        assert!(!launcher_spawn_failure("bwrap", bwrap, &missing).transient);
+    }
 
     #[cfg(unix)]
     #[test]
