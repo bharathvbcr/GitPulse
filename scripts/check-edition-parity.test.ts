@@ -305,19 +305,49 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(denied).not.toContain("src-tauri/src/commands/labs.rs");
     const isCovered = (rel: string) => denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`));
     for (const sample of [
-      "crates/waylode-mobile-ssh",
-      "crates/waylode-ptyd-client",
-      "crates/waylode-ptyd-proto",
-      "src-tauri/src/team",
-      "src-tauri/src/vault",
-      "src-tauri/src/commands/vault.rs",
-      "src-tauri/src/commands/mobile_pair.rs",
-      "src-tauri/src/remote/session_relay.rs",
-      "src/lib/team",
-      "src/lib/components/PhonePairingCard.svelte",
+      "labs/crates/waylode-mobile-ssh",
+      "labs/crates/waylode-ptyd-client",
+      "labs/crates/waylode-ptyd-proto",
+      "labs/src-tauri/src/team",
+      "labs/src-tauri/src/vault",
+      "labs/src-tauri/src/commands/vault.rs",
+      "labs/src-tauri/src/commands/mobile_pair.rs",
+      "labs/src-tauri/src/remote/session_relay.rs",
+      "labs/src-tauri/src/remote/tunnel.rs",
+      "labs/src/lib/team",
+      "labs/src/lib/components/PhonePairingCard.svelte",
+      "LICENSES/LicenseRef-Waylode-Proprietary.txt",
     ]) {
       expect(isCovered(sample), `expected ${sample} to be covered by denylist`).toBe(true);
     }
+  });
+
+  it("fails closed when a new Labs-only source file or crate is placed outside labs/ even if listed in denylist", () => {
+    const primary = makeTempDir("iso-primary-");
+    const labs = makeTempDir("iso-labs-");
+    writeFile(primary, "src-tauri/src/remote/config.rs", "pub struct Config;\n");
+    writeFile(primary, "src-tauri/src/commands/mod.rs", "pub mod shared;\n");
+    writeFile(primary, "crates/waylode-worktree/Cargo.toml", '[package]\nname = "waylode-worktree"\n');
+    writeFile(labs, "src-tauri/src/remote/config.rs", "pub struct Config;\n");
+    writeFile(labs, "src-tauri/src/commands/mod.rs", "pub mod shared;\n");
+    writeFile(labs, "crates/waylode-worktree/Cargo.toml", '[package]\nname = "waylode-worktree"\n');
+    writeFile(labs, "labs/src-tauri/src/remote/tunnel.rs", "// properly isolated\n");
+    writeFile(labs, "src-tauri/src/remote/leaked_remote.rs", "// should live under labs/\n");
+    writeFile(labs, "crates/waylode-secret-crate/Cargo.toml", '[package]\nname = "waylode-secret-crate"\n');
+    writeFile(
+      labs,
+      "contracts/public-boundary-denylist.json",
+      JSON.stringify({
+        schema_version: 1,
+        denied_paths: ["crates/waylode-secret-crate", "labs", "src-tauri/src/remote/leaked_remote.rs"],
+      }),
+    );
+
+    const row = checkLabsDenylistCoverage(labs, primary, { requireSibling: true });
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("Labs-only source files outside labs/");
+    expect(row.detail).toContain("src-tauri/src/remote/leaked_remote.rs");
+    expect(row.detail).toContain("crates/waylode-secret-crate");
   });
 
   it("fails checkPrimaryLabsSymbolScan on leaked Labs crates, Tauri commands, and internal domains while ignoring fixtures", () => {
