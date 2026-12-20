@@ -2854,6 +2854,49 @@ describe("repoStore diff selection", () => {
     expect(outcome.error).toContain("conflict");
     expect(get(store).error).toContain("conflict");
   });
+
+  it("forwards noVerify to cmd_commit and cmd_quick_commit and labels empty amend as amend (--no-edit)", async () => {
+    const calls: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const invoke = makeInvoke({
+      cmd_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_commit", args });
+        return undefined as never;
+      },
+      cmd_quick_commit: async (_cmd, args) => {
+        calls.push({ cmd: "cmd_quick_commit", args });
+        return undefined as never;
+      },
+    });
+    const { store } = makeStore(invoke);
+    await store.openRepo("/r/noverify");
+
+    const amendRes = await store.commit("", true, false, true);
+    expect(amendRes.ok).toBe(true);
+    const quickRes = await store.quickCommit("feat: skip", false, true);
+    expect(quickRes.ok).toBe(true);
+
+    expect(calls).toEqual([
+      {
+        cmd: "cmd_commit",
+        args: {
+          repoPath: "/r/noverify",
+          message: "",
+          amend: true,
+          allowSecrets: false,
+          noVerify: true,
+        },
+      },
+      {
+        cmd: "cmd_quick_commit",
+        args: {
+          repoPath: "/r/noverify",
+          message: "feat: skip",
+          allowSecrets: false,
+          noVerify: true,
+        },
+      },
+    ]);
+  });
 });
 
 describe("repoStore snapshot hydration ordering", () => {

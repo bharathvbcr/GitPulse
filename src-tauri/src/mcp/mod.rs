@@ -9727,7 +9727,7 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
     let output = if stage_all && !amend {
         crate::harness::guard_command(wt_str, &["git", "add", "--all"])?;
         crate::harness::guard_command(wt_str, &["git", "commit", "-m", &a.message])?;
-        crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, secret_policy)
+        crate::engine::GitWriter::quick_commit_with_policy(wt_str, &a.message, secret_policy, false)
             .map_err(CommandError::into_message)?
     } else {
         if stage_all {
@@ -9750,8 +9750,14 @@ fn handle_worktree_commit(a: WorktreeCommitArgs) -> Result<Value, String> {
             commit_argv.push("--amend");
         }
         crate::harness::guard_command(wt_str, &commit_argv)?;
-        crate::engine::GitWriter::commit_with_policy(wt_str, &a.message, amend, secret_policy)
-            .map_err(CommandError::into_message)?
+        crate::engine::GitWriter::commit_with_policy(
+            wt_str,
+            &a.message,
+            amend,
+            secret_policy,
+            false,
+        )
+        .map_err(CommandError::into_message)?
     };
 
     let commit_sha = crate::engine::git_cli::git_text(&family.worktree, &["rev-parse", "HEAD"])

@@ -38,6 +38,7 @@ export const loadWorktreesPanel: MountLoader = () => import("./WorktreesPanel.sv
 export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte");
 export const loadRepoTabBarMenus: MountLoader = () => import("./RepoTabBarMenus.svelte");
 export const loadRepoGroupPicker: MountLoader = () => import("./RepoGroupPicker.svelte");
+export const loadCoAuthorsPopover: MountLoader = () => import("./CoAuthorsPopover.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is
