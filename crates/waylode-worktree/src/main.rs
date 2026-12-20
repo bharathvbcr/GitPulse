@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Standalone worktree & branch orchestrator, DevMap delta overlay compiler,
 //! and lock-free multi-agent coordination CLI for GitPulse.
 //!

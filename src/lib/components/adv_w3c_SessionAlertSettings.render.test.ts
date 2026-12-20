@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * W3c adversary pass: render the REAL settings panel template with the hook
  * record's fields populated, which the lane's own test says is unreachable

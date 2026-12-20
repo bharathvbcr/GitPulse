@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of `LedgerEvent::bounded`, `bound_verdict_json` and
 //! `bound_evidence_json` (task ft-541eafaf). A passing test is a regression
 //! pin; an `#[ignore = "break: ..."]` test demonstrates a defect and is meant

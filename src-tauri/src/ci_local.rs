@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CI:local — run the repository's own CI pipeline on this machine.
 //!
 //! Mirrors `.github/workflows/ci.yml` step-for-step for the ecosystems a
@@ -2489,6 +2492,50 @@ fn working_tree_is_dirty(repo: &Path) -> Result<bool, CommandError> {
     Ok(!out.trim().is_empty())
 }
 
+/// Computes a stable fingerprint of the local CI runner configuration for `repo`
+/// so tree-OID verification cache entries are scoped to the active runner setup.
+pub(crate) fn runner_fingerprint(repo: &Path) -> String {
+    use sha2::{Digest, Sha256};
+
+    let mut hasher = Sha256::new();
+    hasher.update(b"ci_local:v1\0");
+    hasher.update(if nextest_installed() {
+        b"nextest=1\0".as_slice()
+    } else {
+        b"nextest=0\0".as_slice()
+    });
+    let ci_toml = repo.join(".waylode").join("ci.toml");
+    if let Ok(bytes) = std::fs::read(&ci_toml) {
+        hasher.update(b"ci.toml:");
+        hasher.update(&bytes);
+        hasher.update(b"\0");
+    } else {
+        hasher.update(b"ci.toml:none\0");
+    }
+    for manifest in [
+        "package.json",
+        "Cargo.toml",
+        "src-tauri/Cargo.toml",
+        "go.mod",
+        "pyproject.toml",
+        "pytest.ini",
+    ] {
+        hasher.update(manifest.as_bytes());
+        hasher.update(if repo.join(manifest).exists() {
+            b"=1\0".as_slice()
+        } else {
+            b"=0\0".as_slice()
+        });
+    }
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(digest.len() * 2);
+    for byte in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{byte:02x}");
+    }
+    hex
+}
+
 /// The commit, tree OID, and cleanliness of the checkout a run is about to test.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TestedTree {
@@ -3725,6 +3772,51 @@ mod verification_note_tests {
         .expect("read")
         .expect("a note was written");
         assert_eq!(note.task_id.as_deref(), Some("task-7"));
+    }
+
+    #[test]
+    fn record_verification_populates_tree_oid_and_runner_fingerprint_tracks_ci_config() {
+        let dir = repo();
+        let expected_tree =
+            crate::engine::git_cli::git_text(dir.path(), &["rev-parse", "--verify", "HEAD^{tree}"])
+                .expect("HEAD^{tree}")
+                .trim()
+                .to_string();
+
+        let tested = TestedTree::capture(dir.path()).expect("capture tested tree");
+        assert_eq!(tested.tree_oid, expected_tree);
+
+        let r = report(&[("Clippy", "passed")]);
+        let (commit, reason) = record_verification(dir.path(), &r, &Ok(tested));
+        assert_eq!(reason, "");
+        let note = crate::engine::provenance::read_verification_note(
+            dir.path().to_str().unwrap(),
+            &commit,
+        )
+        .expect("read")
+        .expect("a note was written");
+        assert_eq!(
+            note.tree_oid.as_deref(),
+            Some(expected_tree.as_str()),
+            "VerificationNote.tree_oid must match HEAD^{{tree}}"
+        );
+
+        let fp_before = runner_fingerprint(dir.path());
+        assert_eq!(fp_before.len(), 64);
+        assert_eq!(fp_before, runner_fingerprint(dir.path()));
+
+        let waylode_dir = dir.path().join(".waylode");
+        std::fs::create_dir_all(&waylode_dir).unwrap();
+        std::fs::write(
+            waylode_dir.join("ci.toml"),
+            "nextest = false\n[[step]]\nname = \"Check\"\nprogram = \"cargo\"\nargs = [\"check\"]\n",
+        )
+        .unwrap();
+        let fp_after = runner_fingerprint(dir.path());
+        assert_ne!(
+            fp_before, fp_after,
+            "runner_fingerprint must change when .waylode/ci.toml changes"
+        );
     }
 
     /// A signal describes a commit. A run that was not recorded (dirty tree,

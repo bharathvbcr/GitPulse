@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for the scratch-directory lifecycle and the bounded keep of
 //! a silent child that hosts runs (child module of `sidecar`).
 

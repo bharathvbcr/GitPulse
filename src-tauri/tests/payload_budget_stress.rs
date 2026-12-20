@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Payload budgets under repository-scale content.
 //!
 //! Regression: a single commit that rewrote a 400k-line file produced a

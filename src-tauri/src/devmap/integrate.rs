@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Register DevMap with an agent host for one repository — previewed first.
 //!
 //! This is the other half of [`super::init`], and the halves are split on

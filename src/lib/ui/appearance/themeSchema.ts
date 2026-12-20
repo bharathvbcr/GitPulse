@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Validator and exporter for the `gitpulse-theme/1` file format
  * (DESIGN_LANGUAGE.md section 11).

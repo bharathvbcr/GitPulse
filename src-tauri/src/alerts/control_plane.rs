@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unified single-owner control-plane service trait (`ControlPlaneService`)
 //! behind `control-plane.lock` (Opus R4).
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The evidence gate on an agent's `done`: one failing-first test per way a
 //! claim can lack evidence, plus the paths that must keep working.
 

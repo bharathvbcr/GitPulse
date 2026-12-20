@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bounded LRU cache of solved commit-graph sessions for server-side viewport windowing.
 //!
 //! Large repositories (30k–100k+ commits) solve once in Rust and retain the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which repository a ledger belongs to, when its path no longer says.
 //!
 //! Every row names the repository path it was written under, and the foreign

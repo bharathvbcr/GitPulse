@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Multiplexed native worktree watcher hub.
 //!
 //! Watching 50+ sibling worktrees individually opens 50+ native streams (and

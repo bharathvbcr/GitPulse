@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Durable record of peer-inbox wakes aimed at hosted `agy` terminal tabs.
 //!
 //! `serve_agent_deliver` used to hand the tab one transient `app.emit`. A

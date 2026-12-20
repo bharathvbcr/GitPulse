@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Synchronized-update handling (a flag, expired only through stop_sync), the
 //! byte counters, and the listener's drop-replies rule.
 

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The dock closes on a pointerdown outside it, except on its own trigger. The
  * trigger is now the terminal pill in the view bar's second row, so the

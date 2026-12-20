@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How current a ledger read is, and what the last catch-up covered.
 //!
 //! A ledger answer with no time on it reads as "this is everything". Nothing

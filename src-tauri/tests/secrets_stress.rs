@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Stress and adversarial coverage for the secrets scan (Insights → Health → Secrets).
 //!
 //! Every test drives `scan_with_binary` — the production path past PATH lookup

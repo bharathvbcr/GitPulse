@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Trusted folders: one approval for every repository inside a folder.
 // Mirrors `repository_trust::folder`.
 

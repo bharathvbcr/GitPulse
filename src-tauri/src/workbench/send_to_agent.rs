@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `runs.send_to_agent`: a person's confirmed message, put back into the agent
 //! that did the work.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Behaviour checks for CoverageViewer's run, copy, selection and honesty paths.
 //
 // These replaced a test file that read CoverageViewer.svelte and asserted

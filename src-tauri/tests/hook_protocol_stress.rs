@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Attack the `gitpulse-hook` protocol surface at the real executable boundary.
 //!
 //! The unit tests in `src/hooks/mod.rs` prove the decisions are right over

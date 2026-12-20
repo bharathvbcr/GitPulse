@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   /**
    * What of DevCouncil is installed, and whether the copy that is installed is

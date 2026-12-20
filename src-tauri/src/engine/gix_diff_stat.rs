@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-process `git diff HEAD --shortstat` via `gix` and `gix-diff`.
 //!
 //! Eliminates per-worktree `git diff HEAD --shortstat` subprocess spawns when

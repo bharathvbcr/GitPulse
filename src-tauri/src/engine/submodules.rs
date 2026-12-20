@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Submodules: what a repository embeds, and whether those embeds are usable.
 //!
 //! GitPulse previously knew submodules existed only as disk usage — the

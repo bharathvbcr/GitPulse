@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Is a directory's group one that only this user can be in?
 //!
 //! Ubuntu and most Linux distributions give every account a group of its own

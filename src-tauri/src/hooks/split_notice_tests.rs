@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::*;
 
 fn peer(id: &str, terminal: &str, session: &str, alive: bool) -> NoticePeer {

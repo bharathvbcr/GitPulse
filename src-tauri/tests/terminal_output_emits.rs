@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! How many `terminal-output` events a session's output costs, against real PTYs.
 //!
 //! Every event is one script evaluated in the webview on the process main

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One lightweight status window. The main webview remains the workspace owner.
 use super::actions::NativeAction;
 use super::{menu_state, DesktopState, MenuState};

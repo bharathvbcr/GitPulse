@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What `gitpulse-hook notify` costs per call at 0 B, 100 KiB and 4 MiB of
 //! stdin: it leaves stdin alone when it has nothing to say and reads only the
 //! fields it uses.

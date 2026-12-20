@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The logical-line extractor against the app's current one (vt100 0.18.1,
 //! `extract_parser_logical_lines`, orchestrate.rs:3465-3504), with every difference classed.
 //!

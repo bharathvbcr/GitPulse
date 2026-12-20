@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes of the ledger `object` cap (card 10). A failing test is a
 //! demonstrated defect; a passing one is kept as a regression pin.
 

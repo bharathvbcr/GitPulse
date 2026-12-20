@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Host load: what this machine is carrying right now, measured in one place
 //! and published for every GitPulse process to read.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { IpcError } from "../ipc/invoke";
 import { createMutationRunner, MUTATION_NOT_TRUSTED, type MutationRunnerDeps } from "./mutationRunner";

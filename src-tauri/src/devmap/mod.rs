@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Shell out to the installed `devmap` CLI for operations Waylode cannot do
 //! in-process, and read the consumer `repo_map.json` navigator artifact.
 //!

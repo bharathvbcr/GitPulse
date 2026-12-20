@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Post-first-paint boot wiring, loaded dynamically from `App.svelte`
  * (matching `src/lib/mods/boot.ts`) so idle shedding, resource-budget

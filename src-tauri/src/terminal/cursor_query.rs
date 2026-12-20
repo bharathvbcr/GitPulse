@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The program's cursor-position request (DSR 6, `ESC [ 6 n`), and who answers it.
 //!
 //! A terminal answers `ESC [ 6 n` with where its cursor is (`ESC [ row ; col R`).

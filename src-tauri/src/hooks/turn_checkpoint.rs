@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The hooks' side of turn checkpoints (`engine::turn_checkpoint`): at the two
 //! turn boundaries, ask the running app to take one.
 //!

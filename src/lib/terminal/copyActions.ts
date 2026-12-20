@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure terminal copy utilities: trailing-whitespace normalization,
  * drag-coalesced select-to-copy controller, write-only OSC 52 parsing, and

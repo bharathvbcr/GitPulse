@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Cryptographic primitives for `waylode-protocol`:
 //! - **Noise `IK`** (`Noise_IK_25519_ChaChaPoly_SHA256`) authenticated E2EE tunnel
 //!   with `DeviceCertificate` static X25519 key pinning, `host_epoch` prologue binding,

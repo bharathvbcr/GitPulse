@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { createHostedClaudeStore, createResumers } from "./hostedClaude";
 import type { TranscriptAnswer } from "./transcripts";
 

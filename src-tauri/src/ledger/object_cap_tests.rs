@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `object` is capped where an event is appended, after redaction, and the
 //! cut is recorded inside `detail_json` rather than in a new field.
 

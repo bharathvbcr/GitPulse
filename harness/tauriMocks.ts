@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** What a page's `Channel` looks like to the fixture standing in for the host. */
 interface OutputChannel {
   onmessage: (message: ArrayBuffer | string) => void;

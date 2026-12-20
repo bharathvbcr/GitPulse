@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The caller contract, attacked from the outside: a fake agent on a real Unix
 //! socket for every outcome and every way a reply can go wrong, the admission
 //! rule, the record writer's caps and permissions, and the records themselves
@@ -1481,11 +1484,12 @@ fn pr_triage_returns_deterministic_local_diff_and_worktree_collisions_without_da
     let repo = dir.path().join("repo");
     std::fs::create_dir_all(&repo).expect("create repo dir");
 
+    use crate::procguard::LockedSpawn as _;
     let run = |cwd: &Path, args: &[&str]| {
         let out = std::process::Command::new("git")
             .current_dir(cwd)
             .args(args)
-            .output()
+            .output_locked()
             .unwrap_or_else(|err| panic!("spawn git {args:?} failed: {err}"));
         assert!(
             out.status.success(),

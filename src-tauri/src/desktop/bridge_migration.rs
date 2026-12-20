@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Bridge release migration handoff for core `GitPulse`.
 //!
 //! Writes an atomic `0600` receipt at `~/.config/waylode/migration-state.json`
@@ -9,6 +12,8 @@
 //! - source signing mode (`ad-hoc` vs `developer-id`) and a handoff notice
 //!   directing users to the Developer ID signed unified `Waylode` release.
 
+#[cfg(target_os = "macos")]
+use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -223,7 +228,7 @@ pub fn detect_signing_mode() -> &'static str {
                 .args(["-dv", "--verbose=2"])
                 .arg(&exe)
                 .stdin(std::process::Stdio::null())
-                .output()
+                .output_locked()
             {
                 let combined = format!(
                     "{}\n{}",
@@ -346,7 +351,7 @@ fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
         let out = std::process::Command::new("/usr/bin/security")
             .args(["find-generic-password", "-s", service])
             .stdin(std::process::Stdio::null())
-            .output();
+            .output_locked();
         match out {
             Ok(output) if output.status.success() => KeychainProbeOutcome::Readable,
             Ok(output) => {

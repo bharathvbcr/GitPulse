@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One-time carry-over of WebView data keyed by the bundle identifier, from
 //! legacy GitPulse identifiers (`dev.vbcr.gitpulse`, `com.gitpulse.desktop`) to
 //! [`SHIPPED_IDENTIFIER`].

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A stand-in for the repoStore members `attemptWorktree` acts through, for its
  * tests. Each wrapper does what `runMutating` does at its edges and nothing

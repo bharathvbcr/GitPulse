@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Multi-repo workspace registry for open GitPulse tabs.
 //!
 //! Wraps [`devmap_query::workspace`] so open repository tabs are recorded in

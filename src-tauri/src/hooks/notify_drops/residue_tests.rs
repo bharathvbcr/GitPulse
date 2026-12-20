@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Residues of the drop record that wave 3 accepted rather than fixed
 //! (ft-f70ee2bb items 1 and 2): a record that already exists keeps the mode it
 //! was made with, and the "lower bound" note outlived the window it was about.

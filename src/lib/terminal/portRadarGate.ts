@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * When the port radar (`cmd_terminal_listening_ports`, a full process-table
  * scan in the backend) is worth asking.

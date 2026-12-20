@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode status [--repo <path>] [--json]` implementation.
 
 use crate::procguard::sandbox::{probe_sandbox_support, SandboxSupport};

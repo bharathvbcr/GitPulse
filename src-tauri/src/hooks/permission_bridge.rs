@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `waylode-hook permission-bridge`: presence-gated universal Claude Code
 //! `PermissionRequest` approval bridge (Opus P0-1, P0-2, P0-3, P0-4, P1).
 //!

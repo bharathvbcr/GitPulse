@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * MarkDev markdown client: render via Rust (`cmd_markdown_render`), which
  * runs MarkDev's own HTML renderer.

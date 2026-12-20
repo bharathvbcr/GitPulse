@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The process-wide admission default, in a process of its own: setting it in
 //! the unit-test binary would reclassify every other test's spawns. The same
 //! holds for the shared spawn budget opt-in, which the unit-test build cannot

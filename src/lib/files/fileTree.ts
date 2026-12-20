@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Working-tree file explorer data: build once per repo snapshot, flatten per
  * render. Pure TypeScript so the 100k-path scale contract is testable in

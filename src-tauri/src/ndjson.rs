@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Newline-delimited JSON framing, bounded.
 //!
 //! Two places in this codebase read NDJSON off a pipe they do not control: the

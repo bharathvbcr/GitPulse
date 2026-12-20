@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! PTY query reply forwarding (DSR, DA1/DA2, OSC 10/11/12 color, CSI 14t/16t/18t size)
 //! and `OSC 7700` frame-probe handling compatible with `scripts/tui-redraw-bench.mjs`.
 //!

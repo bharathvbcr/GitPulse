@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Adaptive timer: runs a callback on a cadence that stretches under load and
  * stops while the page is in the background.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! No long-lived background thread starts outside `supervisor`.
 //!
 //! A raw `std::thread` start that nothing joins loses its panic: the hook logs

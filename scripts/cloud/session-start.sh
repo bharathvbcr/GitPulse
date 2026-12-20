@@ -1,4 +1,7 @@
 #!/usr/bin/env bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Claude Code SessionStart hook for cloud / remote sessions. Never downloads or
 # installs anything (scripts/cloud/setup.sh does that, before the session).
 # Silent unless CLAUDE_CODE_REMOTE=true or WAYLODE_SESSION_BOOTSTRAP=1

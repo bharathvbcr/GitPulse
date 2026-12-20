@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `desktop` without the window shell (`--no-default-features`, spec 004 T-25).
 //!
 //! `desktop/mod.rs` is the Tauri shell: menus, tray, window events, the exit

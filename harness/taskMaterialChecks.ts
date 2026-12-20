@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { isMacOS } from "../src/lib/platform";
 
 export async function checkTaskMaterials(errors: string[]): Promise<{ name: string; pass: true }[]> {

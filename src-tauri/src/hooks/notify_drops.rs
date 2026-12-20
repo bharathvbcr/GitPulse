@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `notify` reports whose reply missed its bound.
 //!
 //! A hook the host is waiting on cannot wait for a socket that is not

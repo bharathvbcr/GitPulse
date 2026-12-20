@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Process-wide capability cache for optional CLIs.
 //!
 //! Caches both positive and negative answers. A tool that will never be found

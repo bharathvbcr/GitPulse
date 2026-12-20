@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What to call the checkout a terminal or a task attempt runs in: the
  * repository, and which of its checkouts.

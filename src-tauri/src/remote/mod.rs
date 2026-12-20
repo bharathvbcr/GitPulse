@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Local-only remote control boundary and stub entrypoint for `wayloded --relay`.
 //!
 //! Public open-source `GitPulse` (Waylode Primary) contains no hosted relay

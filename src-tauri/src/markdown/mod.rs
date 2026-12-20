@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Markdown for GitPulse surfaces, through MarkDev's renderer.
 //!
 //! Rendering is MarkDev's own (`markdev-html`) — the pipeline its export

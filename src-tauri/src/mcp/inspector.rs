@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live MCP Call Inspector bounded ring buffer.
 //!
 //! Records recent `waylode-mcp` tool invocations in a fixed-capacity (512-entry)

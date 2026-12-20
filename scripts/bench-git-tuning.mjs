@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * ft-6b68be32: what repository tuning buys, to set the thresholds below which
  * the Health panel offers nothing (src-tauri/src/storage/repo_tuning.rs).

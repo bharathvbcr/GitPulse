@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Command failset reads the log of a repository's full gate and answers one
 // question for a merge train: which failures did the batch add that the base
 // it was merged onto did not already have?

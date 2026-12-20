@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A trace sink that blocks until released: what a flush that stalls on the
 //! disk looks like to the feed, without touching the disk.
 use super::{TraceOpener, TraceRecord, TraceSink, TraceWriter};

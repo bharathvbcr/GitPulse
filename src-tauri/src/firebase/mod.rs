@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Firebase App Hosting deployment state for the opened repository.
 //!
 //! Answers one question — "which commits of this repository are deployed, and

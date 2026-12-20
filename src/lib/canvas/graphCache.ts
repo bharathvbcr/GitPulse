@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { backingStoreSize, tuneGpu2dContext } from "./gpuContext";
 import type { GraphTheme } from "./GraphRenderer";
 

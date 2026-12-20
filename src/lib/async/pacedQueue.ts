@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Optional work follows the visible repository; closed keys are forgotten. */
 export interface BackgroundScope {
   activeKey: string | null;

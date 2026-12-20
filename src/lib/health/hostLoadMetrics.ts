@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Presentation models and live sparkline geometry for the status bar host-load
  * strip and its expandable live metrics popover.

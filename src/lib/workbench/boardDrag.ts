@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { STATUSES, type TaskCard, type TaskStatus } from "./client";
 
 /** Pointer movement (px²) before a press becomes a card drag. */

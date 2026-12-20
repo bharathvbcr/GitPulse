@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { Task } from "./client";
 
 export const task: Task = { id: "t1", revision: 4, updated_at: 1, title: "Ship exporter", description: "d", acceptance_criteria: ["Existing"], kind: "feature", status: "backlog", priority: 2, severity: null,

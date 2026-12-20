@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What rendered Markdown may do when it is clicked, and the DOM pass that
  * makes a rendered body safe to embed in the app's own document.

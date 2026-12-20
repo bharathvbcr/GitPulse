@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Fixtures shared by the integration-test crates.
 //!
 //! Each file under `tests/` is its own crate, so a helper used by several of

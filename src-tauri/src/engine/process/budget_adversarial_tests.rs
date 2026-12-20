@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of lane L3 (ft-da85cd5599b713d7a7f5910da2133d70, budget
 //! side): skipped denial writes must never mint, the probe must still find a
 //! record that stopped taking writes, the nap-until-due waiter must stay fair,

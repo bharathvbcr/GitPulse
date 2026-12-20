@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Probe: which `.git` spellings does this filesystem resolve to the real
 //! `.git`? Decides whether the unicode cases in
 //! `adversarial_write_primitives` are attacks or just odd directory names.

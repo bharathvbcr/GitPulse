@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Whether a modal dialog is already on screen, so a global shortcut that would
  * open another one should stand down. Two modals at one z-index fight for

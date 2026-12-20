@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { asksForReader as sharedAsksForReader, setSignalledAsksForReader } from "../terminal/sessionActivity";
 import { afterEach, describe, expect, it } from "vitest";
 import { ACTIVE_WINDOW_MS, GLANCE_RANK, agentGlance, asksForReader, attemptStage, attemptTerminalView, attemptUrgency, checkoutChanges, monitorAttempt, mostUrgent, orderMonitored, pendingRequests, releasedNote, requestsLine, shortSpan, taskAgentSummaries, waitingLabel, type AttemptSession, type MonitorContext } from "./taskSessions";

@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** One owner for remote release identity, CI provenance, and draft finalization. */
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";

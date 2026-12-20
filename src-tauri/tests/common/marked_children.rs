@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Child processes a test starts and marks, so a signal guard can be measured
 //! against the real process table without ever signalling anything else.
 //!

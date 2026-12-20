@@ -1,4 +1,6 @@
 #![cfg(unix)]
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
 
 mod common;
 
@@ -135,7 +137,7 @@ fn broker_client_serves_claude_and_forge_tokens_and_fails_closed_when_stopped() 
             .map(String::as_str),
         Some("sk-ant-api03-BrokerIntegration0123456789")
     );
-    assert_eq!(client.exists_claude_key("api_key").unwrap(), true);
+    assert!(client.exists_claude_key("api_key").unwrap());
     assert_eq!(
         client
             .fetch_forge_token("dev.vbcr.waylode.github", "octocat")

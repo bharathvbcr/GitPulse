@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for the on-disk worktree family cache (ft-da85cd55 AC2).
 //!
 //! Every test asserts what a fresh `git worktree list` would decide; a test

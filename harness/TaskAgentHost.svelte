@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import TaskAgentPanel from "../src/lib/components/TaskAgentPanel.svelte";
   import TerminalDock from "../src/lib/components/TerminalDock.svelte";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Forwarding contract. vte's `Handler` gives every method a no-op default, so
 //! a method the wrapper forgets would silently drop behaviour. This test reads
 //! the `Handler` trait from the vte source that Cargo.lock resolves and checks

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Privileged sudoers probing and auditable install / safe uninstall snippets.
 //!
 //! Waylode never executes `sudo` interactively or silently edits `/etc/sudoers.d`.

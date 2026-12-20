@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native notifications for Mavi threads.
 //!
 //! A thread is an agent session like a terminal tab's, so it reaches the

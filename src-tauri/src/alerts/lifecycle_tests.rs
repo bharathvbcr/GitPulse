@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the intake tells its host about a session's lifecycle: a change of
 //! state is told once, and a report that repeats the state is not told at all,
 //! so a tool-call-per-report hook (`PostToolUse`) does not become a row per call.

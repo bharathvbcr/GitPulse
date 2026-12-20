@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Coded refusals and errors for remote runners (100% Primary / sign-in-free).
 
 use crate::ipc_error::CommandError;

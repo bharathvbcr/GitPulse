@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A2A termination and notice behavior through the real hook entry points, in process.
 //!
 //! Two auto-replying peers (one Claude, one Antigravity) answer every message they are shown.

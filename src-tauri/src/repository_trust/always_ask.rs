@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! "Always ask": a person's revoke, remembered.
 //!
 //! Revoking a repository removes its approvals, and that alone would leave it

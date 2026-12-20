@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic out-of-cone and out-of-lease scope-drift checker for Study 008.
 
 use std::collections::BTreeSet;

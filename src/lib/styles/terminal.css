@@ -1,3 +1,6 @@
+/* SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram */
+/* SPDX-License-Identifier: MIT OR Apache-2.0 */
+
 /* xterm.css hard-codes `background-color: #000` on its viewport, with the note
    "On OS X this is required in order for the scroll bar to appear fully
    opaque". That is a black slab under a translucent terminal, and it is the

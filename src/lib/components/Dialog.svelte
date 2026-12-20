@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts" module>
   import type { TransitionConfig } from "svelte/transition";
   import { motionDuration, type MediaMatch } from "../motion/easing";

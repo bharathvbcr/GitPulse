@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { clamp01 } from "../motion/easing";
 import { getBranchColor } from "./Palette";
 import type { Appearance } from "../ui/color/derive";

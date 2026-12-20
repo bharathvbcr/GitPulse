@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial verification of `ContendedLine` interval math `[s, e + 1]` in `entity_collision.rs`.
 //! Tests boundary conditions: adjacent, touching, overlapping, point insertions,
 //! asymmetric orders, multi-party intersections, and differential fuzzing against a naive oracle.

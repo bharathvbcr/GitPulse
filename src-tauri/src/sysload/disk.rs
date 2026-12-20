@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Free space on the volume a path lives on, and what a launch is told when
 //! there is not enough of it.
 //!

@@ -1,4 +1,7 @@
 #!/bin/sh
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Waylode remote runner: what a folder is, for an approval's change detector (v1).
 #
 # Sent on stdin to `sh -s -- <path>`; `-` names the login's home folder. Prints

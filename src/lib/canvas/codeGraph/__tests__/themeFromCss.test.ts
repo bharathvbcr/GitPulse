@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CODE_GRAPH_THEME } from "../../../codeintel/codeMap";
 import { codeGraphThemeFromTokens } from "../themeFromCss";

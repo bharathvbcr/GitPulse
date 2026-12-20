@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Real Windows WebView2/Win32 runtime smoke test, parallel to `gtk_runtime.rs`.
 //! Windows CI runs this against the installed Microsoft Edge WebView2 Runtime.
 //! A missing WebView2 Runtime is a failure; the macOS/Linux branches are inapplicable.

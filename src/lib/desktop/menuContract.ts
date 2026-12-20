@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { MenuAgentRequest, MenuLabel, MenuState } from "./menuState";
 import { REGISTERED_VIEWS } from "../views/viewRegistry";
 

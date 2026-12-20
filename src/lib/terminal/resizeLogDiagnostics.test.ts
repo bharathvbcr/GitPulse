@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it, vi } from "vitest";
 import { FORWARD_FLUSH_MS } from "../diagnostics/forward";
 import { createResizeLog, terminalResizeLog } from "./resizeLog";

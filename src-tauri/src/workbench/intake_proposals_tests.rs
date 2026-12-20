@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Reviewing Manvi's proposals: filing is idempotent and keeps the board's
 //! related-task protection, applying is revisioned, and a sidecar that is down
 //! or answers partially is shown as exactly that.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Zero-copy content-addressed compiler cache for parallel agent worktrees.
 //!
 //! When an anchor build holds `<target>/<profile>/.cargo-lock`, Copy-on-Write

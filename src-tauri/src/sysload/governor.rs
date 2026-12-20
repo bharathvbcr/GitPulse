@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The load governor's one verdict, and the two thin callers built on it.
 //!
 //! The sensor ([`super::sampler`]) measures and publishes. This module is the

@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { hostPlatform } from "../stores/platformStore";
   import { KEY_ACTION_CATALOG, canonicalAction, chordToKeyTokens, keymapStore } from "../stores/keymapStore";

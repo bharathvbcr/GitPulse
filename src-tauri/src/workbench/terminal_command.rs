@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Provider arguments and one temporary source file for an explicitly requested
 //! terminal attempt. User task text never becomes shell syntax or an argv blob.
 

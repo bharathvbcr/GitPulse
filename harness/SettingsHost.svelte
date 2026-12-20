@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import SettingsModal from "../src/lib/components/SettingsModal.svelte";
   // App mounts this once; panels that confirm through askConfirm render nothing without it.

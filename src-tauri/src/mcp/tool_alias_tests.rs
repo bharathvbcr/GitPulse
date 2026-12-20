@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse_*` is accepted as a legacy alias of every listed `waylode_*` tool
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same

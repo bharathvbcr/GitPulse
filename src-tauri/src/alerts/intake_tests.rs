@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The producers' side of the worker: ordering by `seq`, the room reserved for
 //! hook reports, and the order book's tombstones.
 //!

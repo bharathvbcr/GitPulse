@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Where the owner reads the terminal resize log without a new IPC command:
  * the clipboard (the palette action "Mark terminal flicker") and the durable

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The string catalogue: every user-visible string of an extracted subsystem,
  * keyed by `area.name`. English is the source locale and the fallback for any

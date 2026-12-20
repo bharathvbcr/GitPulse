@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { AGENT_CONTEXT_CLIP_NOTE, boundAgentPrompt, safeText } from "../terminal/agentPromptText";
 
 /**

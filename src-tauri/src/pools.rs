@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The sizes of the process's two shared thread pools, set once at startup.
 //!
 //! Both pools used to take their defaults, which are "one worker per logical

@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Digest-verified loader and integrity verifier for pinned contract packages
  * under `contracts/packages/contracts.lock.json`.

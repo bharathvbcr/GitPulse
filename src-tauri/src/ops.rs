@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! High-signal repository operations used by the MANVI Ops surface.
 //!
 //! Read-only planning lives here; mutations continue through `GitWriter` and

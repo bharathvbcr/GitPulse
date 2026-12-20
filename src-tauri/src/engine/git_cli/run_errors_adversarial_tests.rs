@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of the shared lock-retry, unborn-HEAD and `RunError`
 //! classifiers (task ft-b4eb6688). Tests marked `#[ignore = "break: ..."]` are
 //! known regressions or wrong answers in the implementation under review; they

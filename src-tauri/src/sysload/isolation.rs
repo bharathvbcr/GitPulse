@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Container lane memory budget calculation under host memory pressure.
 
 use crate::isolation::policy::{recommend_container_limits, ResourceLimits};

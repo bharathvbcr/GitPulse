@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Feature-detected frontend transport adapter for the Stage 2 GPUI + `wry`
  * shell (`crates/waylode-gpui-shell`).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The command gate judges a *string*, the executor runs an *argv*.
 //!
 //! `render_command` is the seam between them. If its quoting is imperfect, the

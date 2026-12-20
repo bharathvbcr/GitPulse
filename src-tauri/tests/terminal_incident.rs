@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Four real PTY sessions killed from outside within 100 ms are one incident,
 //! and the app side is cleaned up afterwards.
 //!

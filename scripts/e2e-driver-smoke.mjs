@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Real-binary Tauri WebDriver (`tauri-driver`) E2E smoke + screenshot suite
  * for Linux (X11/Xvfb and headless Wayland/Weston) and Windows (WebView2).

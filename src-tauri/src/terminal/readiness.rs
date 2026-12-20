@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a PTY reader sleeps on while its session is idle.
 //!
 //! The reader used to poll the master for 100 ms and ask `waitpid` whether the

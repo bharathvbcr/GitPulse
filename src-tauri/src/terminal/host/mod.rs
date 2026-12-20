@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The terminal host: PTYs held by a process of their own, `gitpulse-ptyd`,
 //! so that a GitPulse app that quits or dies takes no terminal with it.
 //!

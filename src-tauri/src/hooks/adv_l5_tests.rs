@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial checks on lane L5's drop count (ft-878db72b), written by a
 //! reviewer who did not write it. A failing test here is a claim that is false.
 //!

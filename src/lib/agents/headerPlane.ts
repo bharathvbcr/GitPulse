@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Agents plane as the header reads it: one projection shared by the view
  * bar's Agents pill and every repository tab's attention mark.

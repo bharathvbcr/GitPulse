@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Open repositories are bounded by what the workspace persists, not by the
  * native watch table: watches are pooled by recency (`repos/watchPool.ts`),

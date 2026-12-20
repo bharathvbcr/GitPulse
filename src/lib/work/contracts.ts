@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Validate the fields Overview consumes at the IPC boundary. */
 const MAX_RECORDS = 10_000;
 const MAX_TEXT = 65_536;

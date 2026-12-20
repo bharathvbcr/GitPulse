@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A report for a session the terminal registry does not hold is refused at
 //! the socket, with its own reason, and counted.
 use super::*;

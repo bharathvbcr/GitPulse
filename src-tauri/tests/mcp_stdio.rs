@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Agents attach to `gitpulse-mcp` over newline-delimited JSON-RPC on stdio.
 //!
 //! Library unit tests call `mcp::process_request` in-process. That cannot

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `set_modified` reaches a directory and a file, and the new time reads back.
 //! On Windows the plain `File::open(..).set_times(..)` it replaces is
 //! `Access is denied` for both; the Windows run is the check that matters, and

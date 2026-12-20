@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial empirical stress suite for Milestone 1:
 //! 1. `gitpulse_add_task` with subtasks, deep lineage, and sibling subtask word collision.
 //! 2. Agent bus & inbox edge cases (empty strings, large payloads, non-existent threads).

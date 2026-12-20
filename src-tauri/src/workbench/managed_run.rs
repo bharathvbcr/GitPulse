@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Native authority for managed coding sessions. The renderer supplies only a
 //! saved attempt identity; checkout and process evidence come from this host.
 
@@ -92,7 +95,9 @@ pub(crate) fn prepare_params(
     if let Some(n) = max_continuations.filter(|n| *n > 0) {
         params["max_continuations"] = json!(n);
     }
-    if let Some(policy) = isolation {
+    if let Some(policy) =
+        isolation.filter(|p| p.posture != crate::isolation::policy::IsolationPosture::Native)
+    {
         params["isolation"] = json!(policy);
     }
     params
@@ -2171,13 +2176,232 @@ rl.on("line", (line) => {
     }
 
     #[test]
+    fn managed_launch_delegates_isolation_and_verifies_receipt_fail_closed() {
+        use crate::isolation::policy::{
+            ContainerRuntimeKind, EffectiveIsolation, EgressMode, EgressPolicy, IsolationPolicy,
+            IsolationPosture, ResourceLimits, SandboxOwner,
+        };
+
+        // 1. prepare_params omits "isolation" for Native, includes it for Contained/Container.
+        let native = IsolationPolicy::default();
+        assert!(prepare_params("run", None, Some(&native))
+            .get("isolation")
+            .is_none());
+        let contained = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            egress: EgressPolicy {
+                mode: EgressMode::Allowlist,
+                allowed_domains: vec!["api.openai.com".into()],
+                ..EgressPolicy::default()
+            },
+            ..IsolationPolicy::default()
+        };
+        let params = prepare_params("run", None, Some(&contained));
+        assert_eq!(params["isolation"]["posture"], "contained");
+        assert_eq!(params["isolation"]["egress"]["mode"], "allowlist");
+
+        // 2. Contained and Container succeed when Manvi returns a valid matching receipt.
+        for (policy, receipt) in [
+            (
+                contained.clone(),
+                EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                },
+            ),
+            (
+                IsolationPolicy {
+                    posture: IsolationPosture::Container,
+                    egress: EgressPolicy {
+                        mode: EgressMode::DenyAll,
+                        ..EgressPolicy::default()
+                    },
+                    ..IsolationPolicy::default()
+                },
+                EffectiveIsolation {
+                    owner: SandboxOwner::OciContainer,
+                    posture: IsolationPosture::Container,
+                    runtime: ContainerRuntimeKind::Docker,
+                    egress_mode: EgressMode::DenyAll,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                },
+            ),
+        ] {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _root) = prepared_attempt(dir.path(), "codex");
+            let pid = std::process::id();
+            let birth = process_birth::read(pid).unwrap();
+            let mut saw_isolation = false;
+            let result = launch_with_policy(
+                &state,
+                r#"{"id":"run"}"#,
+                Ok(policy.clone()),
+                |op, params| match op {
+                    "work.runs.managed.prepare" => {
+                        saw_isolation = params.get("isolation").is_some();
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.claim",
+                                &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                            )
+                        })?;
+                        Ok(json!({
+                            "protocol_version": 2,
+                            "id": "run",
+                            "owner_id": "owner",
+                            "session_id": "session",
+                            "process_id": pid,
+                            "phase": "awaiting_activation",
+                            "effective_isolation": receipt,
+                        }))
+                    }
+                    "work.runs.managed.activate" => {
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.started",
+                                &json!({"id":"run","request_id":"started","expected_revision":2,"owner_id":"owner","session_id":"session","process_id":pid,"process_start":birth}).to_string(),
+                            )
+                        })?;
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("unexpected op {other}"),
+                },
+                |_| Ok(birth.clone()),
+            )
+            .expect("matching receipt must succeed");
+            assert!(saw_isolation);
+            assert_eq!(result["item"]["state"], "running");
+        }
+
+        // 3. Fail closed (and stop prepared process) on missing, degraded, owner=none, weaker posture, or weaker egress.
+        let bad_cases: Vec<(&str, IsolationPolicy, Option<EffectiveIsolation>, &str)> = vec![
+            (
+                "missing_receipt",
+                contained.clone(),
+                None,
+                "isolation_unverified",
+            ),
+            (
+                "degraded_receipt",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: Some("fallback".into()),
+                }),
+                "isolation_degraded",
+            ),
+            (
+                "owner_none",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::None,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Allowlist,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+                "isolation_unverified",
+            ),
+            (
+                "weaker_posture",
+                IsolationPolicy {
+                    posture: IsolationPosture::Container,
+                    ..IsolationPolicy::default()
+                },
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Open,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+                "isolation_downgraded",
+            ),
+            (
+                "weaker_egress",
+                contained.clone(),
+                Some(EffectiveIsolation {
+                    owner: SandboxOwner::ProviderCodex,
+                    posture: IsolationPosture::Contained,
+                    runtime: ContainerRuntimeKind::Auto,
+                    egress_mode: EgressMode::Open,
+                    limits: ResourceLimits::default(),
+                    degraded_reason: None,
+                }),
+                "isolation_egress_weakened",
+            ),
+        ];
+        for (label, policy, receipt, expected_code) in bad_cases {
+            let dir = tempfile::tempdir().unwrap();
+            let (state, _root) = prepared_attempt(dir.path(), "codex");
+            let pid = std::process::id();
+            let mut stopped = false;
+            let err = launch_with_policy(
+                &state,
+                r#"{"id":"run"}"#,
+                Ok(policy),
+                |op, _| match op {
+                    "work.runs.managed.prepare" => {
+                        state.with_store(|store| {
+                            query(
+                                store,
+                                "runs.claim",
+                                &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                            )
+                        })?;
+                        let mut reply = json!({
+                            "protocol_version": 2,
+                            "id": "run",
+                            "owner_id": "owner",
+                            "session_id": "session",
+                            "process_id": pid,
+                            "phase": "awaiting_activation",
+                        });
+                        if let Some(ref eff) = receipt {
+                            reply["effective_isolation"] = json!(eff);
+                        }
+                        Ok(reply)
+                    }
+                    "work.runs.managed.stop" => {
+                        stopped = true;
+                        Ok(json!({"ok": true}))
+                    }
+                    other => panic!("{label}: unexpected op {other}"),
+                },
+                |_| panic!("{label}: must not observe process on invalid receipt"),
+            )
+            .expect_err(label);
+            assert_eq!(err.code, expected_code, "{label}: {}", err.message);
+            assert!(
+                stopped,
+                "{label}: must stop prepared process when receipt fails closed"
+            );
+        }
+    }
+
+    #[test]
     fn launch_with_policy_delegates_contained_isolation_and_verifies_receipt() {
         use crate::isolation::policy::{EgressMode, IsolationPolicy, IsolationPosture};
 
         let dir = tempfile::tempdir().unwrap();
         let (state, _root) = prepared_attempt(dir.path(), "claude");
-        let mut policy = IsolationPolicy::default();
-        policy.posture = IsolationPosture::Contained;
+        let mut policy = IsolationPolicy {
+            posture: IsolationPosture::Contained,
+            ..IsolationPolicy::default()
+        };
         policy.egress.mode = EgressMode::DenyAll;
 
         let mut saw_isolation = None;
@@ -2288,8 +2512,10 @@ rl.on("line", (line) => {
         for (label, receipt, expected_code) in cases {
             let dir = tempfile::tempdir().unwrap();
             let (state, _root) = prepared_attempt(dir.path(), "claude");
-            let mut policy = IsolationPolicy::default();
-            policy.posture = IsolationPosture::Contained;
+            let mut policy = IsolationPolicy {
+                posture: IsolationPosture::Contained,
+                ..IsolationPolicy::default()
+            };
             policy.egress.mode = EgressMode::DenyAll;
 
             let mut stopped = false;

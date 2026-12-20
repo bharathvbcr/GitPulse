@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //  Apple Intelligence bridge for GitPulse.
 //
 //  GitPulse is Rust; Apple's Foundation Models framework is Swift-only. This

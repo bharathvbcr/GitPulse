@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The read-only commit-graph detector, run against graphs real git wrote.
 //!
 //! Each state the Health hint distinguishes is built with git itself, then read

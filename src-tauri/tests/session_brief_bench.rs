@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Benchmark: `gitpulse-hook session-brief` wall time and `git` child counts,
 //! before vs after asking the running app first over the collision-guard
 //! mailbox.

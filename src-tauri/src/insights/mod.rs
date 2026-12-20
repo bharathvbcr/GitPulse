@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Read-only repository insights for agents and the Work view.
 //!
 //! Assembles worktrees, agent sessions, working-tree changes, and overlapping

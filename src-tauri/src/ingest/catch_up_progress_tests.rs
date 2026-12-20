@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Why the ledger's catch-up never finished on a repository with two dozen
 //! worktrees: one five-second budget for the address, the reflogs and the
 //! transcripts, retried every ten seconds for ever, from the reactive class.

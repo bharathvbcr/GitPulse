@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * VS Code-style editor tabs: a single preview tab is reused on single-click
  * browse; double-click (or an explicit pin) promotes it to a permanent tab.

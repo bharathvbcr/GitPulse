@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Overflow advertisement for scrollers that do not show a reliable scrollbar
  * (overlay scrollbars, `scrollbar-width: none` chrome, capped graph gutters).

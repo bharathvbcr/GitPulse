@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Byte budgets for what one MCP response may carry.
 //!
 //! The transport writes one JSON-RPC message per line and refuses to write one

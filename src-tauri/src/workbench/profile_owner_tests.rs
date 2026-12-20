@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The desktop app owns the task profile's schema: it upgrades an older profile
 //! once, after the store's own backup and before the first read, and says so
 //! loudly when it cannot. Manvi's refusal to upgrade a shared profile reaches

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure helpers behind the Diagnostics modal's "Log files" section: what to say
  * about the log directory, and the text a person pastes into an issue.

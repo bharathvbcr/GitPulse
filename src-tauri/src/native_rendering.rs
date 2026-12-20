@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Two opt-in macOS rendering switches: native Liquid Glass for the window, and
 //! WebKit's 60 Hz frame-rate cap on the main webview.
 //!

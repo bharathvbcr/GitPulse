@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { ConfigContext, ExpoConfig } from "expo/config";
 
 export const WAYLODE_IOS_APP_GROUP = "group.com.gitpulse.mobile";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! 1-click `dc-redact`-scrubbed Diagnostics Support Bundle exporter.
 //!
 //! Collects OS/arch, CoW capability, Waylode/DevMap/Manvi binary versions,

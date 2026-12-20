@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { allTurnTotals, changedTurns, collectChanges, describeCode, hasAnyChange, parsePatch } from "./changes";
 import { applyLine, emptyThread } from "./reduce";

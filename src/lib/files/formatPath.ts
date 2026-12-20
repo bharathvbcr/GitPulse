@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Splits a file path into its parent directory prefix (if any) and its basename.
  * Used across file lists (Sidebar, CommitDetails, etc.) to visually emphasize

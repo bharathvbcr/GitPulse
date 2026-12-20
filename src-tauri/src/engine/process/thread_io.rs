@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Blocking-platform fallback. Workers retain the spawn permit until their
 //! descriptors close, even if an OS refuses cancellation. Captured prefixes
 //! live in shared bounded storage, not an all-or-nothing completion channel.

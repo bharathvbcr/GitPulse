@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The seam for provisioned runners: a cloud server the person rents with
 //! their own account (BYOK). The one provider is the AWS adapter in
 //! [`super::cloud`], which runs the `gitpulse-cloud` helper under the person's

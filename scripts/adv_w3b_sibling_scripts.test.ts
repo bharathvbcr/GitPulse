@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Adversary tests for lane W3b item 3: `GITPULSE_VENDOR_GIT_TIMEOUT_MS` in the
 // two scripts that reach `findSibling`.
 import { spawnSync } from "node:child_process";

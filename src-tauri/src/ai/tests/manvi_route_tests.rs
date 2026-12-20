@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The Claude route: GitPulse's own AI features through Manvi's
 //! `work.assist.complete`, with no loopback anywhere on the path.
 

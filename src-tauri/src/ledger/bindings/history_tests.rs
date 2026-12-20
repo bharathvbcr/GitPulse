@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `binding_as_of` and `BindingHistory`: what held for a worktree at a moment.
 //!
 //! Rows are written straight into the table so their `ts_utc` and `ulid` are

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Zero-dependency, high-performance syntax tokenizer for GitPulse IDE file viewer.
  * Tokenizes source code into typed spans for syntax highlighting in both dark and light modes.

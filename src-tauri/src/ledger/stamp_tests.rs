@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The event-time keys skip the redactor, and only those three, and only when
 //! their values have the shape the writer produces.
 

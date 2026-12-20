@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Codex (`codex app-server`) and ACP backend bridges for Mavi.
 //!
 //! Translates `CodexAppServerClient` structured turns, tool-call approvals,

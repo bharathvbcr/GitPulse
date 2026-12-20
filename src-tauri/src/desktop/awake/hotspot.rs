@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Optional iPhone Personal Hotspot failover for lid-closed Keep Awake.
 //!
 //! Security and durability invariants:

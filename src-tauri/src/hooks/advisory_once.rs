@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One advisory per tool call when two copies of the hook judge it.
 //!
 //! GitPulse puts its `PreToolUse` hooks on every Claude Code session it

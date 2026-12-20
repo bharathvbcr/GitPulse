@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The agent hook's task-scope fence, driven end to end: the real
 //! `gitpulse-hook` executable, a real `manvi serve`, and a repository bound to
 //! a task that plans one file.

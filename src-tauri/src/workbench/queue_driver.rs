@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Host coordinator for the cross-repository execution and integration queue.
 //!
 //! `queue.enqueue` and `queue.verify` in `dc-store` record checkout

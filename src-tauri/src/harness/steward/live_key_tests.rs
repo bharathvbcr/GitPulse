@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live: a key Anthropic refuses, then one it accepts, through GitPulse's own
 //! route to Manvi's `work.assist.complete`: the installed `manvi`, the account
 //! `~/.anthropic-accounts` chooses, and the cloud model `manvi use` names.

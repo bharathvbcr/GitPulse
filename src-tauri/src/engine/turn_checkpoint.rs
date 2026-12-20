@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Turn checkpoints: the files of a worktree as they stood at an agent turn
 //! boundary, kept as a commit under a hidden ref so they can be listed and
 //! diffed later. Capture, list and diff only: nothing here restores anything.

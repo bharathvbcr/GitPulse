@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `gitpulse-hook deliver`: the `Stop` hook that lets GitPulse speak to an agent
 //! that is waiting for its next instruction.
 //!

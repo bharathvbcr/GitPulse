@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! OD 1: the one ledger schema bump (writer generation 1 to 2).
 //!
 //! Every test builds its "old" ledger from `fixtures/ledger_writer1_schema.sql`,

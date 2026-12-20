@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { describeDelta, deltaTone, formatDelta } from "./format";
 import { deltaFrom, readCell, type CellDelta } from "./types";

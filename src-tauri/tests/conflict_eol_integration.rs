@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end regression for audit C1: resolving one conflict in a
 //! mixed-EOL file must rewrite only the conflict hunk, never re-normalize
 //! the whole document's line endings.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration coverage for the opt-in release check.
 //!
 //! `check_for_update()` shells out to `git ls-remote`, so the network-free

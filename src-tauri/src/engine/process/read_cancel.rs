@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Cancelling a read whose caller has gone.
 //!
 //! A newer click supersedes an older one on the screen, but nothing used to

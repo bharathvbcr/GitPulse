@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of card 15 (S3-11 + S6-06): `landed` honesty, `landed_at`,
 //! and the base-relation fields, against real git in temporary repositories.
 //!

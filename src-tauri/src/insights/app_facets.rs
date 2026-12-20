@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The insights facets the running app answers a `gitpulse-mcp` process with.
 //!
 //! Every agent session has its own `gitpulse-mcp`, and each kept its own

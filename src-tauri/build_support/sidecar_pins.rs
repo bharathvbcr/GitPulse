@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Compile-time derivation of Rung 3 sidecar commit pins.
 //!
 //! `src-tauri/build.rs` calls these helpers to read:

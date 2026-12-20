@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! CLI entry point for the isolated Stage 2 GPUI + `wry` shell prototype.
 //!
 //! Modes:

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The system's Reduce Transparency setting (System Settings → Accessibility →
 //! Display), read from AppKit and pushed to the webviews.
 //!

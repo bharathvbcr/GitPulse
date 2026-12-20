@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Test-only bridge to the real Manvi host, with a deterministic loopback model.
 import { spawn } from "node:child_process";
 import { createServer } from "node:http";

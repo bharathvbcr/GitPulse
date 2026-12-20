@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests for multi-agent coordination bus, task lineage rollups,
 //! and Antigravity session management in GitPulse.
 

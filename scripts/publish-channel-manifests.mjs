@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Publish the Tauri updater's static manifests: stable.json, beta.json and
  * nightly.json, rolling assets of the `update-channels` release, and run the
@@ -51,8 +54,63 @@ import { formatUsage, wantsHelp } from "./usage.mjs";
 
 export { CHANNELS_WRITTEN, platformAssets };
 
-/** The only repository whose releases a manifest may point at. */
+/** Default repository whose releases a manifest points at. */
 export const RELEASE_REPO = "bharathvbcr/GitPulse";
+
+/** Exact allowlist of repositories permitted to publish channel manifests. */
+export const ALLOWED_RELEASE_REPOS = Object.freeze([
+  "bharathvbcr/GitPulse",
+  "bharathvbcr/GitPulse-labs",
+]);
+
+/**
+ * Returns `true` only for explicitly allowlisted Waylode release repositories.
+ *
+ * @param {unknown} repo
+ * @returns {boolean}
+ */
+export function isAllowedReleaseRepo(repo) {
+  return typeof repo === "string" && ALLOWED_RELEASE_REPOS.includes(repo);
+}
+
+/**
+ * Asserts that `repo` is in {@link ALLOWED_RELEASE_REPOS}.
+ *
+ * @param {string} repo
+ */
+function assertAllowedRepo(repo) {
+  if (!isAllowedReleaseRepo(repo)) {
+    throw new Error(
+      `refusing to publish manifests for ${repo}: they may only point at ${ALLOWED_RELEASE_REPOS.join(" or ")}`,
+    );
+  }
+}
+
+/**
+ * Strict per-repo regex for GitHub release download URLs.
+ *
+ * @param {string} repo
+ * @returns {RegExp}
+ */
+function downloadUrlPatternFor(repo) {
+  assertAllowedRepo(repo);
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(
+    `^https://github\\.com/${escaped}/releases/download/[A-Za-z0-9._-]+/[A-Za-z0-9._%+-]+$`,
+  );
+}
+
+/**
+ * Strict per-repo regex for GitHub release tag notes URLs.
+ *
+ * @param {string} repo
+ * @returns {RegExp}
+ */
+function notesUrlPatternFor(repo) {
+  assertAllowedRepo(repo);
+  const escaped = repo.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`^https://github\\.com/${escaped}/releases/tag/[A-Za-z0-9._-]+$`);
+}
 
 /** The rolling release whose assets are the manifests. */
 export const ROLLING_TAG = "update-channels";
@@ -93,26 +151,16 @@ export function normalizeChannelArg(raw) {
 /** The manifest's extension block carries this schema number. */
 export const WAYLODE_SCHEMA = 1;
 
-const DOWNLOAD_URL = new RegExp(
-  `^https://github\\.com/${RELEASE_REPO.replace("/", "\\/")}/releases/download/[A-Za-z0-9._-]+/[A-Za-z0-9._%+-]+$`,
-);
-const NOTES_URL = new RegExp(`^https://github\\.com/${RELEASE_REPO.replace("/", "\\/")}/releases/tag/[A-Za-z0-9._-]+$`);
-
-/** A tauri .sig file is base64 text of a minisign signature: short, printable. */
-const SIGNATURE = /^[A-Za-z0-9+/=]{40,2048}$/;
-const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
-
-/** A release that fails verification: skippable when choosing a channel's head, fatal for a requested publish. */
-export class ReleaseRejected extends Error {}
-
 /**
  * @param {string} version
  * @param {string} asset
+ * @param {string} [repo]
  */
-export function downloadUrl(version, asset) {
+export function downloadUrl(version, asset, repo = RELEASE_REPO) {
+  assertAllowedRepo(repo);
   const tag = tagForVersion(version);
   if (tag === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
-  return `https://github.com/${RELEASE_REPO}/releases/download/${tag}/${asset}`;
+  return `https://github.com/${repo}/releases/download/${tag}/${asset}`;
 }
 
 /**
@@ -148,20 +196,29 @@ export function parseHaltReason(value) {
  * @typedef {{ version: string, notes: string, pub_date: string, platforms: Record<string, PlatformEntry>, waylode: WaylodeBlock }} Manifest
  */
 
+/** A tauri .sig file is base64 text of a minisign signature: short, printable. */
+const SIGNATURE = /^[A-Za-z0-9+/=]{40,2048}$/;
+const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
+
+/** A release that fails verification: skippable when choosing a channel's head, fatal for a requested publish. */
+export class ReleaseRejected extends Error {}
+
 /**
  * Builds the manifest of one release for one channel. `signatures` maps
  * installer asset name to the contents of its `.sig` asset; `metaText` and
  * `metaSig` are the signed update metadata and its signature, carried
  * verbatim under `waylode`. Throws on anything that would make the manifest
- * incomplete or point outside this repository's releases.
+ * incomplete or point outside the allowlisted repository's releases.
  *
  * @param {{
  *   version: string, signatures: Record<string, string>, pubDate: string, notes: string, channel: string,
- *   metaText: string, metaSig: string, state?: ChannelState,
+ *   metaText: string, metaSig: string, state?: ChannelState, repo?: string,
  * }} input
  * @returns {Manifest}
  */
-export function buildManifest({ version, signatures, pubDate, notes, channel, metaText, metaSig, state = { halted: false, haltReason: "", percent: 100 } }) {
+export function buildManifest({ version, signatures, pubDate, notes, channel, metaText, metaSig, state = { halted: false, haltReason: "", percent: 100 }, repo = RELEASE_REPO }) {
+  assertAllowedRepo(repo);
+  const downloadPattern = downloadUrlPatternFor(repo);
   if (parseReleaseVersion(version) === null) throw new Error(`not a release version: ${JSON.stringify(version)}`);
   if (!ACCEPTED_CHANNELS.includes(channel)) throw new Error(`unknown channel ${JSON.stringify(channel)}`);
   if (Number.isNaN(Date.parse(pubDate)) || !/^\d{4}-\d{2}-\d{2}T/.test(pubDate)) {
@@ -174,8 +231,8 @@ export function buildManifest({ version, signatures, pubDate, notes, channel, me
     const signature = signatures[asset]?.trim();
     if (!signature) throw new Error(`no signature for ${asset} (platform ${key}); refusing an incomplete manifest`);
     if (!SIGNATURE.test(signature)) throw new Error(`signature of ${asset} is not a base64 .sig payload`);
-    const url = downloadUrl(version, asset);
-    if (!DOWNLOAD_URL.test(url)) throw new Error(`url ${url} is not a download of ${RELEASE_REPO}`);
+    const url = downloadUrl(version, asset, repo);
+    if (!downloadPattern.test(url)) throw new Error(`url ${url} is not a download of ${repo}`);
     platforms[key] = { signature, url };
   }
   const tag = /** @type {string} */ (tagForVersion(version));
@@ -183,20 +240,24 @@ export function buildManifest({ version, signatures, pubDate, notes, channel, me
     version, notes, pub_date: pubDate, platforms,
     waylode: {
       schema: WAYLODE_SCHEMA, channel, halted: state.halted, halt_reason: state.haltReason, rollout: { percent: parseRolloutPercent(state.percent) },
-      notes_url: `https://github.com/${RELEASE_REPO}/releases/tag/${tag}`, meta: Buffer.from(metaText, "utf8").toString("base64"), meta_sig: metaSig.trim(),
+      notes_url: `https://github.com/${repo}/releases/tag/${tag}`, meta: Buffer.from(metaText, "utf8").toString("base64"), meta_sig: metaSig.trim(),
     },
   };
 }
 
 /**
  * Validates a manifest read back from the rolling release (or about to be
- * written): the shape the plugin requires, every URL pinned to this repo, and
+ * written): the shape the updater requires, every URL pinned to `repo`, and
  * the `waylode` block's fields.
  *
  * @param {unknown} doc
+ * @param {string} [repo]
  * @returns {Manifest}
  */
-export function validateManifest(doc) {
+export function validateManifest(doc, repo = RELEASE_REPO) {
+  assertAllowedRepo(repo);
+  const downloadPattern = downloadUrlPatternFor(repo);
+  const notesPattern = notesUrlPatternFor(repo);
   if (!doc || typeof doc !== "object") throw new Error("manifest is not an object");
   const manifest = /** @type {Record<string, unknown>} */ (doc);
   if (typeof manifest.version !== "string" || parseReleaseVersion(manifest.version) === null) {
@@ -211,7 +272,7 @@ export function validateManifest(doc) {
     }
     const entry = /** @type {{ signature?: unknown, url?: unknown }} */ (raw);
     if (typeof entry?.signature !== "string" || !SIGNATURE.test(entry.signature.trim())) throw new Error(`${key}: bad signature`);
-    if (typeof entry.url !== "string" || !DOWNLOAD_URL.test(entry.url)) throw new Error(`${key}: url is not a download of ${RELEASE_REPO}`);
+    if (typeof entry.url !== "string" || !downloadPattern.test(entry.url)) throw new Error(`${key}: url is not a download of ${repo}`);
   }
   const w = /** @type {Record<string, unknown> | undefined} */ (manifest.waylode);
   if (!w || typeof w !== "object") throw new Error("manifest has no waylode block");
@@ -221,7 +282,7 @@ export function validateManifest(doc) {
   if (typeof w.halt_reason !== "string" || [...w.halt_reason].length > 200) throw new Error("waylode.halt_reason is not a string of at most 200 characters");
   const percent = /** @type {{ percent?: unknown } | undefined} */ (w.rollout)?.percent;
   if (typeof percent !== "number" || !Number.isInteger(percent) || percent < 0 || percent > 100) throw new Error("waylode.rollout.percent is not an integer from 0 to 100");
-  if (typeof w.notes_url !== "string" || !NOTES_URL.test(w.notes_url)) throw new Error(`waylode.notes_url is not a release page of ${RELEASE_REPO}`);
+  if (typeof w.notes_url !== "string" || !notesPattern.test(w.notes_url)) throw new Error(`waylode.notes_url is not a release page of ${repo}`);
   if (typeof w.meta !== "string" || !BASE64.test(w.meta)) throw new Error("waylode.meta is not base64");
   if (typeof w.meta_sig !== "string" || !SIGNATURE.test(w.meta_sig)) throw new Error("waylode.meta_sig is not a base64 .sig payload");
   return /** @type {Manifest} */ (manifest);
@@ -447,10 +508,10 @@ export function loadRelease(context, tag, expectedVersion) {
  * @param {string} channel
  * @param {ChannelState} [state]
  */
-function manifestFor(release, channel, state) {
+function manifestFor(release, channel, state, repo = RELEASE_REPO) {
   return buildManifest({
     version: release.version, signatures: release.signatures, pubDate: release.publishedAt, notes: release.notes, channel,
-    metaText: release.metaText, metaSig: release.metaSig, state: state ?? { halted: false, haltReason: "", percent: release.defaultPercent },
+    metaText: release.metaText, metaSig: release.metaSig, state: state ?? { halted: false, haltReason: "", percent: release.defaultPercent }, repo,
   });
 }
 
@@ -557,13 +618,13 @@ function readJsonAsset(gh, repo, existing, name, sleep) {
  */
 function channelFloor(gh, repo, existing, channel, sleep) {
   const currentRaw = readJsonAsset(gh, repo, existing, `${channel}.json`, sleep);
-  const current = currentRaw === null ? null : validateManifest(currentRaw);
+  const current = currentRaw === null ? null : validateManifest(currentRaw, repo);
   /** @type {string | null} */
   let floor = current?.version ?? null;
   const staged = existing.find((asset) => asset.name === `${channel}.json.next` && asset.state === "uploaded");
   if (staged) {
     try {
-      const next = validateManifest(JSON.parse(readAsset(gh, repo, staged, sleep)));
+      const next = validateManifest(JSON.parse(readAsset(gh, repo, staged, sleep)), repo);
       if (floor === null || compareReleaseVersions(next.version, floor) > 0) floor = next.version;
     } catch {
       // An unreadable staging file cannot have been written by this tool; it is replaced below.
@@ -650,7 +711,7 @@ export function publishChannelManifests(options) {
     action = "publish", tag, version: expectedVersion, channel, reason, rolloutPercent, repo = RELEASE_REPO,
     gh = ghApi, dryRun = false, sleep = sleepSync, pubkey, readChangelog = () => null, readAnnotation = () => ({ rollout: null }),
   } = options;
-  if (repo !== RELEASE_REPO) throw new Error(`refusing to publish manifests for ${repo}: they may only point at ${RELEASE_REPO}`);
+  assertAllowedRepo(repo);
   if (!ACTIONS.includes(action)) throw new Error(`unknown action ${JSON.stringify(action)} (one of ${ACTIONS.join(", ")})`);
   if (typeof pubkey !== "string" || pubkey.trim() === "") throw new Error("updater public key missing from tauri.conf.json");
   parseUpdaterPublicKey(pubkey);
@@ -701,7 +762,7 @@ export function publishChannelManifests(options) {
     if (withdrawn.some((entry) => entry.tag === currentTag)) throw new Error(`${currentTag} is withdrawn; run withdraw again to recompute ${chan}`);
     // Same version only, and only when the release still produces byte-identical platforms and meta.
     const release = loadRelease(context, currentTag, current.version);
-    const rebuilt = manifestFor(release, chan);
+    const rebuilt = manifestFor(release, chan, undefined, repo);
     if (JSON.stringify(rebuilt.platforms) !== JSON.stringify(current.platforms) || rebuilt.waylode.meta !== current.waylode.meta || rebuilt.waylode.meta_sig !== current.waylode.meta_sig) {
       throw new Error(`${chan}.json no longer matches release ${currentTag} (platforms or meta differ); refusing to change it in place`);
     }
@@ -709,7 +770,7 @@ export function publishChannelManifests(options) {
     if (action === "halt") { next.waylode.halted = true; next.waylode.halt_reason = haltReason; }
     else if (action === "resume") { next.waylode.halted = false; next.waylode.halt_reason = ""; }
     else next.waylode.rollout = { percent: /** @type {number} */ (percent) };
-    validateManifest(next);
+    validateManifest(next, repo);
     const body = `${JSON.stringify(next, null, 2)}\n`;
     const same = body === `${JSON.stringify(current, null, 2)}\n`;
     result.plan.push({ channel: chan, write: !same, reason: same ? `${chan} already has this ${action}` : `${action} at ${current.version}`, version: current.version });
@@ -717,7 +778,7 @@ export function publishChannelManifests(options) {
       writeAsset({ gh, repo, rolling, name: `${chan}.json`, body, sleep });
       const canonicalNext = /** @type {Manifest} */ (structuredClone(next));
       canonicalNext.waylode.channel = canonicalChan;
-      validateManifest(canonicalNext);
+      validateManifest(canonicalNext, repo);
       writeAsset({ gh, repo, rolling, name: `${canonicalChan}.json`, body: `${JSON.stringify(canonicalNext, null, 2)}\n`, sleep });
     }
     return result;
@@ -770,15 +831,15 @@ export function publishChannelManifests(options) {
     }
     let state = undefined;
     if (current !== null && current.version === head.version) {
-      const probe = manifestFor(head, chan);
+      const probe = manifestFor(head, chan, undefined, repo);
       if (JSON.stringify(probe.platforms) !== JSON.stringify(current.platforms) || probe.waylode.meta !== current.waylode.meta || probe.waylode.meta_sig !== current.waylode.meta_sig) {
         throw new Error(`${chan}.json holds ${current.version} but its platforms or meta differ from release ${head.tag}; refusing to overwrite`);
       }
       state = { halted: current.waylode.halted, haltReason: current.waylode.halt_reason, percent: current.waylode.rollout.percent };
     }
-    const manifest = manifestFor(head, chan, state);
+    const manifest = manifestFor(head, chan, state, repo);
     const body = `${JSON.stringify(manifest, null, 2)}\n`;
-    const canonicalManifest = manifestFor(head, canonicalChan, state);
+    const canonicalManifest = manifestFor(head, canonicalChan, state, repo);
     const canonicalBody = `${JSON.stringify(canonicalManifest, null, 2)}\n`;
     const legacyUpToDate = current !== null && body === `${JSON.stringify(current, null, 2)}\n`;
     const currentCanonicalRaw = readJsonAsset(gh, repo, existing, `${canonicalChan}.json`, sleep);
@@ -868,7 +929,7 @@ export function usage() {
       { flag: "--channel <c>", description: "halt/resume/set-rollout: stable | beta | nightly" },
       { flag: "--reason <text>", description: "halt (required) / withdraw: one line, at most 200 characters" },
       { flag: "--rollout-percent <n>", description: "set-rollout: an integer from 0 to 100" },
-      { flag: "--repo <owner/name>", description: `must be ${RELEASE_REPO} (default GH_REPO)` },
+      { flag: "--repo <owner/name>", description: `must be one of ${ALLOWED_RELEASE_REPOS.join(", ")} (default GH_REPO)` },
       { flag: "--dry-run", description: "read, verify and plan; write nothing and create nothing" },
       { flag: "--help, -h", description: "print this message and exit 0" },
     ],

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The review an agent attempt's commits need before they are merged, when the
  * repository has the review gate on (`docs/AGENT_OUTPUT_REVIEW.md`).

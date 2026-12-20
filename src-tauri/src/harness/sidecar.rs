@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The `manvi serve` sidecar: one long-lived child process, NDJSON over stdio.
 //!
 //! Three properties are load-bearing here.

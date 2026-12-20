@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! GitPulse as an agent hook: the PreToolUse and SessionStart handlers.
 //!
 //! One executable (`gitpulse-hook`) is dispatched by its first argument, reads
@@ -1343,10 +1346,10 @@ fn symbols_overlap(declared: &[String], incoming: &[String]) -> Vec<String> {
                 continue;
             }
             let dec_leaf = dec_norm.rsplit("::").next().unwrap_or(dec_norm);
-            if inc_norm == dec_norm || inc_leaf == dec_leaf {
-                if !matched.iter().any(|m| m == dec_norm) {
-                    matched.push(dec_norm.to_string());
-                }
+            if (inc_norm == dec_norm || inc_leaf == dec_leaf)
+                && !matched.iter().any(|m| m == dec_norm)
+            {
+                matched.push(dec_norm.to_string());
             }
         }
     }
@@ -9177,8 +9180,10 @@ mod tests {
             .contains("lane:worker-a"));
 
         // 5. Bypass permissions mode still waives declared-claim Ask.
-        let mut bypass_input = HookInput::default();
-        bypass_input.permission_mode = BYPASS_PERMISSIONS.into();
+        let bypass_input = HookInput {
+            permission_mode: BYPASS_PERMISSIONS.into(),
+            ..HookInput::default()
+        };
         let waived = under_bypass(&bypass_input, whole_out);
         assert!(waived
             .hook_specific_output

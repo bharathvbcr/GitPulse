@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-to-end tests against a real `manvi serve` sidecar and a real repository.
 //!
 //! The policy tests need the MANVI binary. When it is absent they report a skip

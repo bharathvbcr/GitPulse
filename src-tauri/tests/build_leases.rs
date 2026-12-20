@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Build leases at the real executable boundary: `gitpulse-hook lease --
 //! cargo build`, several at once, in processes of their own, against a fake
 //! `cargo` that logs when it starts and stops.

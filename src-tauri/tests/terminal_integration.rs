@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration coverage for the terminal's one-shot command runner.
 //!
 //! `spawn_session` needs a Tauri `AppHandle` for its output events, but

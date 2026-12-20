@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `GitReader::get_status` on generated repositories of 1k and 10k files,
 //! clean and dirty, and the transcript pass over a 100k-line corpus and a
 //! 10k-distinct-cwd corpus, and `ledger::redact::text` on representative

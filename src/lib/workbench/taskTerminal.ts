@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A prepared task attempt's terminal: starting it, and showing it. One
  * implementation, used by the handoff form after a launch and by the task's

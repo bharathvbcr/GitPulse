@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Whether this launch becomes GitPulse, or hands its request to the GitPulse
 //! already running and leaves. See [`super::instance`] for why macOS needs this
 //! at all.

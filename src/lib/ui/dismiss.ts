@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Overlay dismiss helpers. Duck-typed so Node tests can exercise the same
  * `closest` walk real pointer events use, without a DOM environment.

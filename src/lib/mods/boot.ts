@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { listen } from "@tauri-apps/api/event";
 import { modStore } from "./modStore";
 import { modsFailureMessage } from "./failure";

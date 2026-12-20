@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Integration tests for tiered worktree locks, canonical lock ordering,
 //! background Git maintenance scheduling, and conditional fsmonitor pinning.
 

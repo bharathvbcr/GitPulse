@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for the accept-loop hardening: the connection cap, the
 //! rebind/stop races, the transient backoff and the deadline.
 use super::*;

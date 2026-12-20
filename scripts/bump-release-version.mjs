@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Bump the Waylode release version across every discovered manifest and lockfile
  * in one atomic pass, reusing `scripts/check-release-version.mjs` for discovery

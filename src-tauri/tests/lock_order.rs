@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One global order for the two test locks: `ref_cache::retention()` first,
 //! the environment lock (`env_serial`, `bind_env*`, `unhurried`,
 //! `eager_unhurried`, `UseStore`) second. `unhurried` and `UseStore` take the

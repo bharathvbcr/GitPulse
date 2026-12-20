@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The glyph and tint for each kind of terminal-dock tab, so a shell, a
  * Claude session and a browser pane read apart at a glance in the tab strip,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 import { BAKED_SPRINGS } from "../motion/springs.generated";
 import { DURATION_MS, EXIT_EASE, EXIT_MS } from "../motion/tokens";

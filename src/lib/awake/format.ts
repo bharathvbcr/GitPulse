@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Pure Keep Awake formatting, kept apart from the IPC client so the status
 // popover can show a countdown without importing the client's command calls
 // (tests/acl_contract.rs grants the popover only the commands its imports reach).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Public UserNotifications APIs; no permissions are requested during setup.
 use super::{
     Event, Status, WorkbenchError, RELIEF_PAUSE_ACTION, RELIEF_RESUME_ACTION,

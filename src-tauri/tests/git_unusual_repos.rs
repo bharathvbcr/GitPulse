@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Repositories that are legal but unusual: a tag named like the branch, a
 //! remote whose name contains a slash, a branch called `release/HEAD`, a
 //! shallow clone. Each case runs the real engine over a real repository and

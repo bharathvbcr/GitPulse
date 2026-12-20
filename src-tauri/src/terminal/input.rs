@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unix PTY input uses nonblocking descriptors and one deadline for both lock
 //! acquisition and delivery. A killed child does not necessarily wake a Linux
 //! master write, so neither shutdown nor deadlines may depend on that wakeup.

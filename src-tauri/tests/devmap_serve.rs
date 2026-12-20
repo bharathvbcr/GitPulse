@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The `devmap serve` client, proved against a real daemon.
 //!
 //! Everything else about this protocol is pinned by unit tests over captured

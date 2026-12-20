@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! DevMap command diagnostics. No stdin or successful query payload is logged.
 //! Only stage numbers are logged live. Raw stderr is redacted as a whole at
 //! completion so multiline credentials cannot leak through per-line records.

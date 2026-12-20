@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script module lang="ts">
   import { createRepoPanelCache } from "../panels/repoPanelCache";
   import type { WorkProjection } from "../work/projection";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Isolated Stage 2 GPUI + `wry` shell prototype for Waylode.
 //!
 //! This crate lives outside `src-tauri/` with its own `Cargo.toml` and `Cargo.lock`

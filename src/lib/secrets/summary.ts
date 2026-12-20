@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * What the Secrets panel says about a report, decided outside the component
  * so every sentence is unit-tested (vitest renders Svelte server-side, where

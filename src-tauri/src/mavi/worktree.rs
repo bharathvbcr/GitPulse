@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What changed in a worktree during one Mavi turn, without writing anything.
 //!
 //! The agent reports its own file edits (`Edit`, `Write`, `MultiEdit` with

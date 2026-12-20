@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The commit gate's secret scan: the staged-diff scan end to end, and the
 //! engine and patch parser on their own.
 //!

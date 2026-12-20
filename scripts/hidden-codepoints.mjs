@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Build-time generator for scripts/fixtures/hidden-codepoints.json, the one
 // table of which code points the notification text cleaner drops or turns into
 // a space. Rust (src-tauri/src/alerts/text.rs, include_str!) and the renderer

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * `handleRepoChanged` is the one place watcher events enter the store, and it
  * ends the join generation of identical in-flight reads before anything is

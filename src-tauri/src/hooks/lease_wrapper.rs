@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The program a heavy `cargo` or `go` build goes through: it takes a build
 //! slot (`sysload::lease`), then becomes the build.
 //!

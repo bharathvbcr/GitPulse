@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The browser pane's page cannot reach GitPulse's commands, on AppKit's real
 //! main thread, against a positive control that can.
 //!

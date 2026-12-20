@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial tests for card ft-b2073db6: rebase plan must be a permutation of
 //! `onto..HEAD`, and branch cleanup names targets by full ref. Test-only.
 

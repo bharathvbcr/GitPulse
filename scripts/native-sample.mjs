@@ -1,4 +1,7 @@
 #!/usr/bin/env node
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Samples the installed GitPulse app's resident memory and CPU over time, for
  * the idle and soak rows of docs/QUALIFICATION.md.

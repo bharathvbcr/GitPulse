@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Linear-style theme derivation: three inputs (`base`, `accent`, `contrast`)
  * plus an appearance become the whole `--c-*` colour set, as `R G B` triplets

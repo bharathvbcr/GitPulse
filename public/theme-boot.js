@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 (function () {
   // Blocking theme boot: mirrors src/lib/stores/themeStore.ts (key
   // "gitpulse_theme_preference", values light | dark | system-default) so the

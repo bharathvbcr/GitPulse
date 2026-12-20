@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Narrow typed transport over `cmd_workbench_request` for host-coordinated
  * workbench methods (DAG readiness, cross-repository queue, GitHub issue sync,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Honesty-first summaries of `devmap preview` for the commit composer and
  * diff rail. A Fallback / unreadable parse must never render as "nothing

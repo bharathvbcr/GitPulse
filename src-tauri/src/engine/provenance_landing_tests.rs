@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `landed` recognises every way a commit reaches the base, and writes nothing
 //! while doing it. Real git, in temporary repositories. The `Repo` fixture is
 //! the relation tests' own (this module is its child).

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! ADVERSARY (W5a, ft-67f95e2d item 7): `git_in` must give a fixture command the
 //! hermetic git environment whatever a neighbouring test has rebound.
 //!

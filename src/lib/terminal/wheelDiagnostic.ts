@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The opt-in wheel diagnostic: what each wheel event carried and what
  * `scrollFeel.ts` took it for, so a person can tell from their own mouse or

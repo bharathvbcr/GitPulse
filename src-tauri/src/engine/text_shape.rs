@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What a text file's bytes look like beyond the characters the editor shows.
 //!
 //! The file editor round-trips text through a `<textarea>`, whose value turns

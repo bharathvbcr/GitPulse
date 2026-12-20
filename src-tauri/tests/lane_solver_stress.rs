@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Scale and pathology stress for the stable-column lane solver.
 //!
 //! The fuzz suite covers the input space at small sizes; this suite covers

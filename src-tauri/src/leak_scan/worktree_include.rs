@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Secret-copy scanner for `.worktreeinclude` across git worktrees.
 //!
 //! `.worktreeinclude` tells worktree provisioning which gitignored files to

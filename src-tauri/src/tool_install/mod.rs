@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-app install / update of the `devmap` and `manvi` CLIs.
 //!
 //! Three-rung ladder (best available first):

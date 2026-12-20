@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import { currentRepoPath, repoStore } from "../stores/repoStore";
   import { graphStore, type CoarsenMode } from "../stores/graphStore";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! High-refresh-rate (120 Hz ProMotion) unlock for macOS `WKWebView`.
 //!
 //! By default, WebKit on macOS throttles `requestAnimationFrame`, scrolling, and

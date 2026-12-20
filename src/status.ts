@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { mount } from "svelte";
 import StatusApp from "./lib/desktop/StatusApp.svelte";
 // The popover wears the shared gp-btn / gp-chip / gp-icon-btn utilities and the

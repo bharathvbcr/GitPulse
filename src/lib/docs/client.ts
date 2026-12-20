@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Doc vault client — search, broken links, backlinks, graph, rename.
  * Production callers for `check:ipc`.

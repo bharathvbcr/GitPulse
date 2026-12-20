@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The copy vocabulary: the glossary, the verb map and the banned-term list as
  * data (docs/design/UI_RULES.md §3, DESIGN_LANGUAGE.md §10).

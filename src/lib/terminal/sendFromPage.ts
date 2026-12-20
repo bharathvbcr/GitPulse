@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Sending text to an agent from a page that is not the terminal (the Code
  * page's file viewer): open the dock, hand the text to the panel over the

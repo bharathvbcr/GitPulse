@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! In-memory zeroizing credential store for `waylode-cred-broker`.
 //!
 //! Secrets live strictly in RAM inside [`Zeroizing`] containers and are NEVER

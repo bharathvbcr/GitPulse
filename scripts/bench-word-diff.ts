@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // Min-of-N bench for the first visible row of a large replacement block
 // (ft-02b836b8, row for the ft-c0d9313f baseline).
 //

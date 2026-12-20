@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Lane integration in the object database.
 //!
 //! `merge-tree` writes the merged tree into the repository's own object
@@ -526,6 +529,10 @@ pub(crate) struct ScratchReport {
     pub verified: bool,
 }
 
+/// Default number of concurrent pooled scratch worktree slots under
+/// `<common>/gitpulse/verify-scratch/`.
+pub(crate) const DEFAULT_SCRATCH_POOL_CAPACITY: usize = 2;
+
 /// Checks `candidate` out in scratch and, when `verify` is `Some`, runs it.
 ///
 /// With `verify: None` the candidate is only checked out: nothing ran, so
@@ -539,7 +546,33 @@ pub(crate) fn verify_in_scratch_with_free_space(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_free_space_in_slot(repo, candidate, 0, verify, gate, free_space)
+    verify_in_scratch_with_pool_capacity(repo, candidate, verify, gate, free_space, 1)
+}
+
+/// Checks `candidate` out in a bounded pool of up to `pool_capacity`
+/// `flock`-guarded scratch worktrees under `<common>/gitpulse/verify-scratch/`,
+/// gated by `free_space` against [`LOW_DISK_FLOOR`].
+///
+/// Slot 0 uses `pool.lock` / `worktree` (preserving backwards compatibility),
+/// and additional slots `k >= 1` use `pool-{k}.lock` / `worktree-{k}`. When
+/// all slots are busy or disk headroom is below [`LOW_DISK_FLOOR`], falls back
+/// automatically to a clean detached `temp_dir()` checkout.
+pub(crate) fn verify_in_scratch_with_pool_capacity(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    pool_capacity: usize,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_slot_mode(
+        repo,
+        candidate,
+        ScratchSlotMode::PoolCapacity(pool_capacity.max(1)),
+        verify,
+        gate,
+        free_space,
+    )
 }
 
 /// Checks `candidate` out in a numbered pooled scratch slot (`slot_index`) and
@@ -555,6 +588,29 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot(
     repo: &Path,
     candidate: &str,
     slot_index: usize,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_slot_mode(
+        repo,
+        candidate,
+        ScratchSlotMode::FixedSlot(slot_index),
+        verify,
+        gate,
+        free_space,
+    )
+}
+
+enum ScratchSlotMode {
+    PoolCapacity(usize),
+    FixedSlot(usize),
+}
+
+fn verify_in_scratch_with_slot_mode(
+    repo: &Path,
+    candidate: &str,
+    mode: ScratchSlotMode,
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
@@ -599,34 +655,66 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot(
         }
     }
 
-    let lock_path = if slot_index == 0 {
-        pool_root.join("pool.lock")
-    } else {
-        pool_root.join(format!("pool-slot-{slot_index}.lock"))
-    };
-    let Some(_pool_guard) = try_acquire_pool_lock(&lock_path) else {
-        log::warn!(
-            "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
-            lock_path.display()
-        );
-        return verify_in_detached_temp_dir(
-            repo,
-            candidate,
-            verify,
-            gate,
-            ScratchFallback::PoolBusy,
-        );
-    };
-
-    // The common dir comes from the repository's trust identity, spelled
-    // `\\?\C:\...` on Windows, and `git worktree add` refuses that spelling
-    // ("could not create leading directories ... Invalid argument"): the pool
-    // was never set up there and every verify fell back cold. Off Windows the
-    // path is unchanged.
-    let pooled = if slot_index == 0 {
-        pool_root.join("worktree")
-    } else {
-        pool_root.join(format!("worktree-slot-{slot_index}"))
+    let (pooled, _pool_guard) = match mode {
+        ScratchSlotMode::PoolCapacity(capacity) => {
+            let mut acquired: Option<(usize, PoolLockGuard)> = None;
+            for slot in 0..capacity {
+                let lock_path = if slot == 0 {
+                    pool_root.join("pool.lock")
+                } else {
+                    pool_root.join(format!("pool-{slot}.lock"))
+                };
+                if let Some(guard) = try_acquire_pool_lock(&lock_path) {
+                    acquired = Some((slot, guard));
+                    break;
+                }
+            }
+            let Some((slot, guard)) = acquired else {
+                log::warn!(
+                    "Cold scratch fallback (pool busy): all {capacity} scratch pool slot(s) under {} are held; using detached temp_dir for verify_in_scratch",
+                    pool_root.display()
+                );
+                return verify_in_detached_temp_dir(
+                    repo,
+                    candidate,
+                    verify,
+                    gate,
+                    ScratchFallback::PoolBusy,
+                );
+            };
+            let pooled = if slot == 0 {
+                pool_root.join("worktree")
+            } else {
+                pool_root.join(format!("worktree-{slot}"))
+            };
+            (pooled, guard)
+        }
+        ScratchSlotMode::FixedSlot(slot_index) => {
+            let lock_path = if slot_index == 0 {
+                pool_root.join("pool.lock")
+            } else {
+                pool_root.join(format!("pool-slot-{slot_index}.lock"))
+            };
+            let Some(guard) = try_acquire_pool_lock(&lock_path) else {
+                log::warn!(
+                    "Cold scratch fallback (pool busy): {} is held; using detached temp_dir for verify_in_scratch",
+                    lock_path.display()
+                );
+                return verify_in_detached_temp_dir(
+                    repo,
+                    candidate,
+                    verify,
+                    gate,
+                    ScratchFallback::PoolBusy,
+                );
+            };
+            let pooled = if slot_index == 0 {
+                pool_root.join("worktree")
+            } else {
+                pool_root.join(format!("worktree-slot-{slot_index}"))
+            };
+            (pooled, guard)
+        }
     };
     let checkout_dir = match pooled.to_str() {
         Some(text) => PathBuf::from(plain_path_text(text)),

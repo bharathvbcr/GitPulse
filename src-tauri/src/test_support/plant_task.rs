@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Plants a task in a dc-store the way schema 10 makes one: a workbench item.
 //!
 //! The legacy `tasks` table was retired at dc-store schema 10, so a fixture can

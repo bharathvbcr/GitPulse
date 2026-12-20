@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { DEFAULT_TERMINAL_SESSIONS, setTerminalSessionLimit } from "./sessionLimit";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {

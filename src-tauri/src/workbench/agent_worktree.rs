@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A fresh linked worktree for one task attempt.
 //!
 //! The run store gives each checkout one agent at a time, so running several

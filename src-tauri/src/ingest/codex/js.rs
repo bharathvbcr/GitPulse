@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Codex code mode: the calls a `custom_tool_call` `exec` program makes.
 //!
 //! The `input` of that call is a JavaScript program that calls

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The verification driver's state machine: stale head, a person who moved the
 //! card meanwhile, a duplicate trigger, a sidecar that is down, a host that is
 //! going away, and the bound on how many run at once.

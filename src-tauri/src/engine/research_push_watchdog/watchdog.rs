@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Deterministic stall, retry-loop, edit-oscillation, and scope-drift watchdog.
 //!
 //! Pure, zero-LLM, bit-for-bit deterministic evaluation backed by `BTreeMap` and
@@ -158,9 +161,7 @@ impl LaneWatchdogTelemetry {
 /// Normalizes a relative path (`./`, leading `/`, backslashes) for deterministic matching.
 pub fn normalize_rel_path(raw: &str) -> String {
     let replaced = raw.trim().replace('\\', "/");
-    let stripped = replaced
-        .trim_start_matches("./")
-        .trim_start_matches('/');
+    let stripped = replaced.trim_start_matches("./").trim_start_matches('/');
     stripped.to_string()
 }
 
@@ -283,11 +284,7 @@ pub fn evaluate_telemetry(
                 "Subject '{subject_id}' hit {} consecutive retries (threshold {})",
                 telemetry.consecutive_retries, config.max_consecutive_retries
             ),
-            fingerprint: compute_fingerprint(
-                subject_id,
-                WatchdogFindingKind::RetryLoop,
-                &evidence,
-            ),
+            fingerprint: compute_fingerprint(subject_id, WatchdogFindingKind::RetryLoop, &evidence),
             evidence,
             detected_at_ms: now_ms,
         });

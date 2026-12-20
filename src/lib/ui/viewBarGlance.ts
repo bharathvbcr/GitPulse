@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Row 2's glance chips (HEADER_SPEC §3 row 2b, decision D8): four facts about the
  * repository on screen, each drawn from a read something else already made.

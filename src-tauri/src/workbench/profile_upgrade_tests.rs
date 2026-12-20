@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Upgrading a real profile to the current dc-store schema (14; the 10 → 11
 //! step archives Done tasks, 11 → 12 adds refinement proposals, 12 → 13 shortens
 //! request receipts), end to end,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Soundness tests for the `gitpulse-rustc` cache: every case drives the real
 //! `gitpulse-rustc` binary around the real `rustc` (no cargo, no git), through a
 //! small shell shim that can edit a file or flood stderr after rustc exits, to

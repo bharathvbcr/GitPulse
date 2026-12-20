@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial probes for the LedgerView fold (ft-a2936457), wave 6 reviewer.
 //!
 //! `wire_dump_*` tests write every ledger-shaped object an MCP surface emits to

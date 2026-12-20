@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { MOD_CHANGED_MESSAGE, describeSlotNode, unchangedSinceShown } from "./consent";
 import type { InstalledModView, ModsSnapshot } from "./types";

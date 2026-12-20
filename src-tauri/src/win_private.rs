@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! "Owned by this user, and private to it" on Windows: what a file's uid and
 //! mode bits answer on Unix, asked of its owner SID and DACL.
 //!

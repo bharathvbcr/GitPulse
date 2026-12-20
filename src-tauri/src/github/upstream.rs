@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The crash report's route to the project's own issue tracker.
 //!
 //! Every function here talks to one repository, fixed at compile time, through

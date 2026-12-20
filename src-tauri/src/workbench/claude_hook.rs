@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Putting `waylode-hook` on every Claude Code session Waylode launches.
 //!
 //! The shipped plugin (`plugins/waylode/hooks/hooks.json`) runs the hook, but

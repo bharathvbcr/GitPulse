@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Protocol 4, frozen: the frames an app of a later protocol needs to talk to
 //! a still-running host of protocol 4 about the sessions it holds.
 //!

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Secret scan of the working tree: every file git tracks, and every file it
 //! does not track but would not ignore.
 //!

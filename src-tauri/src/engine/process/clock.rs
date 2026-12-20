@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Clock seam for the process spawn gate (C12).
 //!
 //! Production runs against [`SystemClock`], which reads monotonic wall time via

@@ -703,9 +703,11 @@ mod tests {
         assert!(!initial.file_exists);
         assert!(initial.errors.is_empty());
 
-        let mut keys = UserKeysConfig::default();
-        keys.preset = Some("vim-triage".to_string());
-        keys.leader_key = Some("Space".to_string());
+        let mut keys = UserKeysConfig {
+            preset: Some("vim-triage".to_string()),
+            leader_key: Some("Space".to_string()),
+            ..UserKeysConfig::default()
+        };
         keys.global
             .insert("CmdOrCtrl+Shift+P".to_string(), "git.pull".to_string());
         keys.global

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Repository doc vault: MarkDev `Vault` fed from `git ls-files`, not a walk.
 //!
 //! Git is the authority on which `.md` files belong in the repo (tracked,

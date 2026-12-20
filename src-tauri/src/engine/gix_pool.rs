@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Process-wide LRU pool of `gix::ThreadSafeRepository` handles keyed per
 //! canonical worktree path.
 //!
@@ -504,7 +507,7 @@ pub(crate) fn contains_worktree(dir: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git_in, write};
+    use crate::test_support::{git_in, git_stdout, write};
 
     #[test]
     fn dynamic_capacity_scales_with_watched_worktrees_within_bounds() {
@@ -534,13 +537,13 @@ mod tests {
         write(&repo, "a.txt", "base\n");
         git_in(&repo, &["add", "."]);
         git_in(&repo, &["commit", "-q", "-m", "base"]);
-        let base_oid = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let base_oid = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
         git_in(&repo, &["checkout", "-q", "-b", "feature"]);
         write(&repo, "b.txt", "feat\n");
         git_in(&repo, &["add", "."]);
         git_in(&repo, &["commit", "-q", "-m", "feat"]);
-        let feat_oid = git_in(&repo, &["rev-parse", "HEAD"]).trim().to_string();
+        let feat_oid = git_stdout(&repo, &["rev-parse", "HEAD"]).trim().to_string();
 
         assert_eq!(
             is_ancestor(&repo, &base_oid, &feat_oid).unwrap(),

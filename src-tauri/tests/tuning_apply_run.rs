@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The tuning apply, run for real against repositories git wrote.
 //!
 //! `core.untrackedCache` is the change exercised end to end (a repository above

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The frames the app and the terminal host exchange.
 //!
 //! A frame is a 4-byte big-endian header length, that many bytes of JSON (the

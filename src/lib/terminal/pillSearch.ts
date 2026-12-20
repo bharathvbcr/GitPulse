@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Search, filtering, match highlighting, and quick-launch resolution for the
  * view bar's Terminal pill hover menu.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Unified cross-OS SSH transport layer, machine-identity deduplication,
 //! and unidirectional trust boundary for remote runners and Mavi SSH sessions.
 //!

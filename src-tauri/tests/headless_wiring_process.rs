@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Which build a binary is, as the sentences it hands a person say it.
 //!
 //! The pure halves take a `headless: bool` (`refusal_text`, `untrusted_note`,

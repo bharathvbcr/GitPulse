@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import { VIEW_REGISTRY, sectionsFor } from "./viewRegistry";
 import { SECTION_ICONS, VIEW_ICONS, sectionIcon } from "./viewIcons";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Apple Intelligence: the on-device model, for task titles and descriptions.
 //!
 //! GitPulse already had one way to write a task from notes — a local model

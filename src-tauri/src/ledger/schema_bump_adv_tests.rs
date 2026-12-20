@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of OD 1 (writer generation 1 -> 2). Tests that PASS are
 //! attacks that held. Tests marked `#[ignore = "adv: ..."]` are real breaks:
 //! each fails against this branch and names why. Measurement tests read

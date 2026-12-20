@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use crate::analyzer::deps::severity_rank;
 use crate::engine::git_cli::{git_text, validate_repo};
 use crate::engine::process::{
@@ -7109,18 +7112,26 @@ mod non_ascii_tail_tests {
         assert_eq!(detail.ci_status, "failure");
         assert_eq!(detail.checks.len(), 2);
 
-        assert_eq!(detail.checks[0].kind, "check_run");
+        // A CheckRun keeps its lifecycle fields and the run id taken from its
+        // job URL, which is what annotation fetches key on.
         assert_eq!(detail.checks[0].name, "cargo-test");
-        assert_eq!(detail.checks[0].status, "completed");
-        assert_eq!(detail.checks[0].conclusion.as_deref(), Some("failure"));
+        assert_eq!(detail.checks[0].status, "COMPLETED");
+        assert_eq!(detail.checks[0].conclusion, "FAILURE");
+        assert_eq!(detail.checks[0].bucket, "fail");
         assert_eq!(detail.checks[0].check_run_id, Some(123456789));
-        assert_eq!(detail.checks[0].workflow_name.as_deref(), Some("CI"));
+        assert_eq!(detail.checks[0].workflow_name, "CI");
 
-        assert_eq!(detail.checks[1].kind, "status_context");
+        // A StatusContext carries only `state`: it reads as a completed check
+        // with that verdict, its target URL, and no run id to fetch.
         assert_eq!(detail.checks[1].name, "vercel/preview");
-        assert_eq!(detail.checks[1].conclusion.as_deref(), Some("success"));
+        assert_eq!(detail.checks[1].status, "COMPLETED");
+        assert_eq!(detail.checks[1].conclusion, "SUCCESS");
+        assert_eq!(detail.checks[1].bucket, "pass");
         assert_eq!(detail.checks[1].check_run_id, None);
-        assert_eq!(detail.checks[1].summary.as_deref(), Some("Preview ready"));
+        assert_eq!(
+            detail.checks[1].details_url,
+            "https://vercel.example/deploy/1"
+        );
 
         assert_eq!(
             extract_check_run_id_from_url(
@@ -7160,15 +7171,73 @@ mod non_ascii_tail_tests {
                 "message": "unused import"
             }
         ]);
-        let (anns, truncated) = parse_check_run_annotations(json.to_string().as_bytes()).unwrap();
-        assert!(!truncated);
+        let report = parse_check_run_annotations(77, json.to_string().as_bytes()).unwrap();
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 77);
+        assert_eq!(report.error, None);
+        assert!(!report.truncated);
+        let anns = report.annotations;
         assert_eq!(anns.len(), 2);
         assert_eq!(anns[0].path, "src/main.rs");
         assert_eq!(anns[0].start_line, 12);
         assert_eq!(anns[0].end_line, 14);
         assert_eq!(anns[0].annotation_level, "failure");
-        assert_eq!(anns[0].title.as_deref(), Some("clippy::unwrap_used"));
-        assert_eq!(anns[1].title, None);
+        assert_eq!(anns[0].title, "clippy::unwrap_used");
+        // A null title is carried as empty text, not dropped with its entry.
+        assert_eq!(anns[1].title, "");
+        assert_eq!(anns[1].message, "unused import");
+    }
+
+    /// Moved from `tests/pr_preflight_order_mcp.rs`, which could not reach these
+    /// `pub(crate)` parsers. An Actions `detailsUrl` carries both the workflow run
+    /// and the job id; the job id is the check run's id.
+    #[test]
+    fn structured_checks_take_the_job_id_and_keep_status_contexts() {
+        let raw = serde_json::json!({
+            "number": 7,
+            "title": "PR checks",
+            "body": "",
+            "state": "OPEN",
+            "isDraft": false,
+            "url": "https://github.com/acme/repo/pull/7",
+            "headRefName": "feat/checks",
+            "baseRefName": "main",
+            "headRefOid": "1111111111111111111111111111111111111111",
+            "mergeable": "MERGEABLE",
+            "mergeStateStatus": "CLEAN",
+            "statusCheckRollup": [
+                {
+                    "__typename": "CheckRun",
+                    "name": "unit-tests",
+                    "status": "COMPLETED",
+                    "conclusion": "FAILURE",
+                    "detailsUrl": "https://github.com/acme/repo/actions/runs/55/job/777888",
+                    "workflowName": "CI"
+                },
+                {
+                    "__typename": "StatusContext",
+                    "context": "deploy/preview",
+                    "state": "SUCCESS",
+                    "targetUrl": "https://preview.example/7",
+                    "description": "Deployed"
+                }
+            ]
+        });
+        let detail = parse_pr_view(raw.to_string().as_bytes()).unwrap();
+        assert_eq!(detail.checks.len(), 2);
+        assert_eq!(detail.checks[0].check_run_id, Some(777888));
+        assert_eq!(detail.checks[0].bucket, "fail");
+        assert_eq!(detail.checks[1].name, "deploy/preview");
+        assert_eq!(detail.checks[1].check_run_id, None);
+        assert_eq!(detail.checks[1].bucket, "pass");
+        assert_eq!(
+            extract_check_run_id_from_url("https://github.com/acme/repo/runs/4242"),
+            Some(4242)
+        );
+        assert_eq!(
+            extract_check_run_id_from_url("https://github.com/acme/repo/runs/0"),
+            None
+        );
     }
 
     #[test]

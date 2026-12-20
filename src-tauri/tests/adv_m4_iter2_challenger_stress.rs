@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial empirical challenge suite for Milestone 4 Iteration 2:
 //! Stress-testing UTF-8 character boundary truncation in agent_bus:
 //! 1. Multi-byte UTF-8 string truncation across boundary offsets 54, 55, 56, 57, 58, 59, 60, 61 with:

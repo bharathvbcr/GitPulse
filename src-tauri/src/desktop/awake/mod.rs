@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! macOS lid-closed Keep Awake orchestration (`AwakeManager`), monitor loop,
 //! startup reconciliation, and cross-platform clean shutdown hooks.
 

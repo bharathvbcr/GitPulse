@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, it, expect, afterEach, vi } from "vitest";
 import { SIDEBAR_VIEWS, sidebarViewForKey, dockExplorerMove, isFreshExplorerRequest, requestDockExplorer, requestSidebarExplorerFocus, setSidebarExplorerDocked, sidebarExplorerDocked, sidebarExplorerFocusRequest, sidebarExplorerRepo, EXPLORER_REQUEST_FRESH_MS, dockExplorerRepos, setDockExplorerShown } from "./layoutStore";
 import { STRESS_TIMEOUT_MS, expectWithinBudget } from "../__tests__/perfBudget";

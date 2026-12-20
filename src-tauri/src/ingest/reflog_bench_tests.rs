@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Benchmark, not a correctness test: the steady-state cost of one catch-up on
 //! a repository whose HEAD reflog holds 5 000 entries and gains one between
 //! passes (the common shape: a long-lived checkout, one new move since the last

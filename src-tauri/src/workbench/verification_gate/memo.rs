@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The newest verification record of each task, held between reads.
 //!
 //! `evidence` has no index on `task_id` (dc-store's schema, which GitPulse does

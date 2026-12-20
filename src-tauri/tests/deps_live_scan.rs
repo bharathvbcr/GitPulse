@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Live verification of the multi-ecosystem scanners against the real CLIs.
 //!
 //! Each check is gated on the tool being reachable (via PATH or an explicit

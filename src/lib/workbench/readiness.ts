@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Task DAG readiness queries backed by `dc-store`'s `items.readiness`.
  * Fail-closed: any missing or truncated entry resolves to `{ ok: false }` so

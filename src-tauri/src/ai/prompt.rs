@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Prompt assembly and diff budgeting for the local-model features.
 //!
 //! Everything here is pure text work, so it is unit-testable without a model

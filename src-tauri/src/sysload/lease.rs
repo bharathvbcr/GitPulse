@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Build leases (load-governor card 1d): how many heavy builds run at once on
 //! this Mac, who holds the slots, and who waits.
 //!

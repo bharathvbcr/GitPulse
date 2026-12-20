@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! End-of-session summarization for Mavi threads.
 //!
 //! Builds a bounded, secret-redacted digest from a live session's replay ring

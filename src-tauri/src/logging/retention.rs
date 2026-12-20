@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! What the log directory keeps, and for how long.
 //!
 //! The sink in the parent module rotates a live `<stem>.log` into a dated

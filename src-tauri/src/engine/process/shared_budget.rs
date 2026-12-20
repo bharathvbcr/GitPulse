@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A spawn-rate budget every GitPulse process of one user draws from.
 //!
 //! The app, every agent session's `gitpulse-mcp`, `gitpulsed` and the hooks

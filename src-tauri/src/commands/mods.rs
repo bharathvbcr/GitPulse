@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 use super::{off_thread, CommandError, IpcError};
 use crate::mods::package::install_mod_from_source;
 use crate::mods::registry::ModsSnapshot;

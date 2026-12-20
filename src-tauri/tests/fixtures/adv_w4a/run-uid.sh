@@ -1,4 +1,7 @@
 #!/bin/bash
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
 # Inside the container AS ROOT (ADV_USER=0 run.sh <src> bash /adv/run-uid.sh):
 # start decoys with every mix of real/effective/saved uid, then run the
 # uid-model test as the ordinary user (1001) and as root. Build the test binary

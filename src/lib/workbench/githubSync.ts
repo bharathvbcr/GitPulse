@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Typed frontend client for two-way GitHub issue synchronization (`github_sync.*`)
  * and the opt-in, explicitly confirmed durable outbox (`outbox.*`).

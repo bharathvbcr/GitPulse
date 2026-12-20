@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Consent-gated static Linux bootstrap plans and remote operations
 //! (`put`, Manvi-gated non-PTY `exec`, and FIFO-safe atomic `file read`/`edit`).
 //!

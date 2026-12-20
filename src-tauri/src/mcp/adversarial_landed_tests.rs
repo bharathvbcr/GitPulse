@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of card 15 (S3-11 + S6-06), MCP half: the live
 //! `waylode_landed` and `waylode_provenance` payloads against their
 //! advertised `outputSchema` on every fixture, and the read-only claim.

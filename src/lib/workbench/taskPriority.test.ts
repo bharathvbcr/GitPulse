@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { describe, expect, it } from "vitest";
 import cases from "./priority.cases.json" with { type: "json" };
 import { DEFAULT_PRIORITY, PRIORITY_LABELS, numericPriority, parsePriority, priorityLabel } from "./taskPriority";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Fold walk_incomplete (and similar qualification) strings so N per-seed
  * walks cannot dump N copies of the same corpus disclaimer.

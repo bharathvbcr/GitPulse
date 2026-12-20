@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The `cloud_vms` AWS adapter: a [`Provisioner`] that runs the `gitpulse-cloud`
 //! helper (a Go binary, `cloud/gitpulse-cloud`, contract in its `CONTRACT.md`)
 //! over one JSON request on stdin and one JSON response on stdout.

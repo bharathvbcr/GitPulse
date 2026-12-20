@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Concurrent callers on the one shared sidecar: what `guard_files` relies on
 //! when it keeps several verdict requests in flight.
 

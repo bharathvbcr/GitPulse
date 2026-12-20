@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The numstat limit (F-3), measured as counterbalanced pairs.
 //!
 //! At 50k tracked files `get_status` used to run `git diff --numstat -z` over

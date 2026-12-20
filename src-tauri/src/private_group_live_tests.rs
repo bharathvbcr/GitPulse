@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The T-57 private-group rule, against the host's real group database.
 //!
 //! `fs_entry`'s own tests inject the group verdict, so none of them reaches the

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // The Diff view's two-commit comparison: what the store records and sends,
 // and that every other selection clears it.
 import { describe, expect, it } from "vitest";

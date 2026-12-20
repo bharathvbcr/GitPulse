@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! One bounded delivery worker for a profile, with no model or repository work.
 //! Durable claims precede OS calls; uncertain submissions are never retried.
 use super::{query, WorkbenchError, WorkbenchState};

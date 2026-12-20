@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * A bounded, cause-tagged record of every PTY resize the frontend asks for,
  * plus the renderer swaps and WebGL context losses that explain them.

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The MCP side of agent handoffs: `waylode_agent_handoff`, `waylode_agent_result`, the kickoff
 //! body, and the notice `waylode_complete_task` leaves for the agent that delegated the task.
 //!

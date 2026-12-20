@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { afterEach, describe, expect, it } from "vitest";
 import { get } from "svelte/store";
 import { clearPin, consumePin, MAX_PIN_PATH, PIN_TTL_MS, pinRequest, requestPin } from "./pinRequests";

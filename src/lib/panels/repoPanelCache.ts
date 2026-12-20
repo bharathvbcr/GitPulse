@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Tiny LRU cache keyed by repository path, for panel payloads that survive
  * view-tab remounts. Panels are destroyed and recreated on every

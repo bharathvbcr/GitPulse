@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script module lang="ts">
   import type { FleetRow, ScanFamily } from "../fleet/types";
   import { agentKindLabel } from "../work/agentWorktree";

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Pure TypeScript flat-span diff helpers for virtualized FlashList `<Text>` rendering.
  * Consumes `@waylode/core/diff` (`computeWordDiff` and segment types) directly so mobile

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Optional per-user launchd registration. No shell, privileged job or keep-alive.
 //! Registration is a host concern; DevCouncil's policy stays portable.
 use crate::ipc_error::CommandError;

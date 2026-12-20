@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Source scan for short sleeps in test code.
 //!
 //! A host under load stretches a 10 ms sleep to tens of milliseconds, so a test

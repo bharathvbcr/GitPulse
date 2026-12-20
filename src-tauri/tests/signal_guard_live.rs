@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The signal guard against the real process table.
 //!
 //! Three promises, each measured against the tool the guard imitates and never

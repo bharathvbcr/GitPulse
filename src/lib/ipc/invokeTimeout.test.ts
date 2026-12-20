@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 // ft-3b404cb4: the exported invoke used to never time out.
 import { describe, expect, it, vi } from "vitest";
 

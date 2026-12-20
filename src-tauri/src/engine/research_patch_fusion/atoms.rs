@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Canonical edit-atom representation and unified-diff parser.
 //!
 //! Unified diff hunks often bundle multiple independent changes that happen to

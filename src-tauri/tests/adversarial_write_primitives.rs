@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adversarial review of ft-f16fad35 (editor/explorer write primitives): each
 //! test attacks the `.git` refusal, exclusive create, save and move/delete
 //! paths through the same entry points the IPC commands call.

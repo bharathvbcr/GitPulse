@@ -1207,3 +1207,21 @@ When enabled on macOS under **Settings → Keep Awake**, Waylode keeps the host 
 - **Private framework version & encoding gates**: Built-in display dimming (`DisplayServices.framework`) is gated to measured macOS major versions (`[14, 15, 26, 27]`), and keyboard backlight dimming (`CoreBrightness.framework` `KeyboardBrightnessClient`) verifies Objective-C method type encodings (`B@:Q` on arm64 and `c@:Q` on Intel) before instantiation. Unmeasured OS versions or changed encodings fail closed with a clear refusal notice rather than invoking unverified private selectors.
 - **Process freezing & App Nap isolation**: Lid-closed process pausing routes `SIGSTOP`/`SIGCONT` exclusively through `procguard::signal::signal_process` (re-checking PPID and boot session), enforces a hard denylist (`com.apple.*`, Waylode and suite binaries, `com.docker.docker`, and configured `agent_list` entries), skips processes already in `SSTOP` or recorded in `sysload::relief`'s `journal.v1.json`, and checks `NSAppSleepDisabled` bundle IDs (`is_restorable_bundle_id`, rejecting `NSGlobalDomain` and non-boolean prior values).
 - **Keychain hotspot secret & opt-in Location Services**: iPhone Hotspot failover passwords are stored and retrieved directly via macOS `Security.framework` Keychain C FFI (`SecItemAdd`, `SecItemCopyMatching`, `SecItemUpdate`, `SecItemDelete`) — never passed on command-line `argv`, never written to `tools.json`, and never echoed back to the UI. Open/unencrypted lookalike networks are refused (WPA2/WPA3 required). Reading the active Wi-Fi SSID via CoreWLAN to verify failover uses macOS's opt-in Location Services permission only when hotspot failover is enabled; no location coordinates are read, stored, or transmitted.
+
+## Repository Secret Scanning & Push Protection
+
+Both `bharathvbcr/GitPulse` and `bharathvbcr/GitPulse-labs` run automated CI secret scanning via `.github/workflows/secret-scan.yml` (`gitleaks/gitleaks-action`, pinned by commit SHA) on every pull request and branch push.
+
+GitHub-hosted **Secret Scanning** and **Push Protection** are repository-level controls that cannot be enabled from code and must be configured by a repository administrator on both `bharathvbcr/GitPulse` and `bharathvbcr/GitPulse-labs`:
+
+1. Open the repository on GitHub and navigate to **Settings → Code security** (or **Settings → Security → Code security and analysis**).
+2. Under **Secret scanning**, click **Enable** to detect leaked credentials across commits and repository history.
+3. Under **Push protection**, click **Enable** so GitHub blocks `git push` attempts containing recognized tokens or private keys before they reach the remote.
+4. Where available, enable **Validity checks** and **Non-provider patterns** for broader secret coverage.
+5. Verify both settings via the GitHub API:
+   ```bash
+   gh api repos/bharathvbcr/GitPulse --jq '.security_and_analysis | {secret_scanning, secret_scanning_push_protection}'
+   gh api repos/bharathvbcr/GitPulse-labs --jq '.security_and_analysis | {secret_scanning, secret_scanning_push_protection}'
+   ```
+   Both fields should report `"status": "enabled"`.
+

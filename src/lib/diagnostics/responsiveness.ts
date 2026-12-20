@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import type { DiagnosticsStore } from "./diagnostics";
 import { noteEventLoopDelay, resetEventLoopDelay } from "../runtime/loadCadence";
 import { activity as sharedActivity, type ActivityLog, type StallAttribution } from "./activity";

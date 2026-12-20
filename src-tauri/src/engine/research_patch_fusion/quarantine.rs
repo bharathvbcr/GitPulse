@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Quarantined tree materialization for Study 007 patch fusion.
 //!
 //! Uses [`crate::engine::object_quarantine::ObjectQuarantine`] (`merge_tree`

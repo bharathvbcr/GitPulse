@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { invoke } from "../ipc/invoke";
 import { POST_CONFIRM, postAvailability, postConfirm, postedSummary, postVerifyResult, setVerifyStatus, verifyStatusEnabled, type PostedVerifyStatus } from "./verifyStatus";

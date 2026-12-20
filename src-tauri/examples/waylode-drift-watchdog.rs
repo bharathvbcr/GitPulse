@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Study 008 reproducible benchmark harness for the deterministic stuck-agent
 //! and scope-drift watchdog.
 //!

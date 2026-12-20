@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `runs.conversation`: whether an ended attempt's Claude Code conversation can
 //! be picked up again, and with what.
 //!

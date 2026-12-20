@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! `.worktreeinclude`: the ignored files a new worktree also gets.
 //!
 //! The convention is Claude Code's (<https://code.claude.com/docs/en/worktrees>,

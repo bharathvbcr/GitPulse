@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Talk to `devmap serve`, the kernel's own index daemon.
 //!
 //! ## Why this exists
@@ -42,6 +45,7 @@
 use super::cli::resolve_binary;
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
+use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -494,7 +498,7 @@ pub fn call_mcp_tool(
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
-        .spawn()
+        .spawn_locked()
         .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {

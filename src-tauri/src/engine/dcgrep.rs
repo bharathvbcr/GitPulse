@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Adapter for DevCouncil's `dcgrep` CLI in GitPulse's File Explorer.
 //!
 //! When a compatible `dcgrep` binary is available on the host (reporting
@@ -953,7 +956,8 @@ mod tests {
             }
             Err(err) if live_dcgrep_required() => {
                 panic!(
-                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but health/resolution failed: {err}"
+                    "live dcgrep required (WAYLODE_REQUIRE_LIVE_DCGREP=1) but health/resolution failed: {}",
+                    err.message()
                 );
             }
             Ok(None) | Err(_) => return,

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 import { identityKey, normalizeRepoPath, type PathIdentityOptions } from "./paths";
 // Runtime import, and safe: viewRegistry takes only `import type` from this
 // module, which the compiler erases, so the two do not form a runtime cycle.

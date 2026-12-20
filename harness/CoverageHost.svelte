@@ -1,3 +1,6 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
 <script lang="ts">
   import CoverageViewer from "../src/lib/components/CoverageViewer.svelte";
   import TerminalDock from "../src/lib/components/TerminalDock.svelte";

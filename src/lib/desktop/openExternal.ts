@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Canonical URL opener for the whole frontend: everything goes through the
  * Tauri opener plugin so links land in the OS browser/shell instead of the

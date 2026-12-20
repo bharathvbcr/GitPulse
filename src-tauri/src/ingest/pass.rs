@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! The family-wide transcript pass.
 //!
 //! Agent transcripts (Claude Code's and Codex's, one [`TranscriptSource`] each)

@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /** Minimal attribute surface shared by real Elements and test fixtures. */
 export interface TipHost {
   getAttribute(qualifiedName: string): string | null;

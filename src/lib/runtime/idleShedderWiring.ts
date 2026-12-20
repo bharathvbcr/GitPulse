@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * Wires the three-stage idle memory manager (`idleShedder.ts`) into the live
  * frontend stores, GPU slot pool, commit-graph cache, file listings, and

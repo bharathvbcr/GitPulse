@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 /**
  * The Firebase panel's diagnostics: what the debug view shows and what
  * "Copy diagnostics" puts on the clipboard. One function produces both, so the

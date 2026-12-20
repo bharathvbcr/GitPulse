@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Argument validation against a declared JSON Schema.
 //!
 //! MCP 2026-07-28 makes this a server obligation, not a nicety: *"Servers

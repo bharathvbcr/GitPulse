@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Who decides a worktree's binding: insertion order, never a clock, and never
 //! a sibling ledger written after the family ledger existed.
 //!

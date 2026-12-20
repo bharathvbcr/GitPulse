@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A stand-in for Graft's local submission socket, for tests only.
 //!
 //! It listens on a Unix socket in a private temp directory, records every

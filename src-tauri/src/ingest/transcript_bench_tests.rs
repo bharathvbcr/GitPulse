@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Benchmark, not a correctness test: the steady-state cost of one transcript
 //! pass over 2 000 transcripts none of which changed since the last pass (the
 //! common shape: a long-lived machine, a corpus of old sessions). Run by name,

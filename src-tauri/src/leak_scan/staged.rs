@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! Secret scan of what the next commit would add, and the commit gate on it.
 //!
 //! Reads the index against `HEAD` the way `git commit` will record it: the

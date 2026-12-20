@@ -1,3 +1,6 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
 //! A client for the terminal host of the *previous* protocol.
 //!
 //! An update that bumps `PROTOCOL` starts a new host beside the old one, and
