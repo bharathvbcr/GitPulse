@@ -11,10 +11,12 @@
 //! - **Other platforms:** Fails closed via [`probe_sandbox_support`].
 
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant, UNIX_EPOCH};
 
 #[cfg(target_os = "macos")]
 const SEATBELT_EXECUTABLE: &str = "/usr/bin/sandbox-exec";
@@ -114,8 +116,232 @@ fn is_executable_file(path: &Path) -> bool {
     }
 }
 
+const LIVE_PROBE_TIMEOUT: Duration = Duration::from_secs(10);
+const LIVE_PROBE_MAX_OUTPUT_BYTES: usize = 4096;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum LiveProbeKind {
+    Bwrap,
+    Pasta,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct BinaryMetadataFingerprint {
+    len: u64,
+    mtime_secs: i64,
+    mtime_nanos: u32,
+    #[cfg(unix)]
+    mode: u32,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(unix)]
+    dev: u64,
+}
+
+fn binary_metadata_fingerprint(path: &Path) -> Result<BinaryMetadataFingerprint, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("failed to stat sandbox binary '{}': {e}", path.display()))?;
+    let (mtime_secs, mtime_nanos) = match meta.modified() {
+        Ok(t) => match t.duration_since(UNIX_EPOCH) {
+            Ok(d) => (
+                i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+                d.subsec_nanos(),
+            ),
+            Err(_) => (0, 0),
+        },
+        Err(_) => (0, 0),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        Ok(BinaryMetadataFingerprint {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+            mode: meta.mode(),
+            ino: meta.ino(),
+            dev: meta.dev(),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(BinaryMetadataFingerprint {
+            len: meta.len(),
+            mtime_secs,
+            mtime_nanos,
+        })
+    }
+}
+
+type ProbeCacheMap =
+    HashMap<(LiveProbeKind, PathBuf, BinaryMetadataFingerprint), Result<(), String>>;
+
+static LIVE_PROBE_CACHE: OnceLock<Mutex<ProbeCacheMap>> = OnceLock::new();
+
+fn probe_cache() -> &'static Mutex<ProbeCacheMap> {
+    LIVE_PROBE_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn format_linux_probe_failure(launcher: &str, path: &Path, detail: &str) -> String {
+    let trimmed = detail.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lower = trimmed.to_ascii_lowercase();
+    let needs_apparmor_hint = lower.contains("uid map")
+        || lower.contains("permission denied")
+        || lower.contains("operation not permitted")
+        || lower.contains("creating new namespace failed")
+        || lower.contains("no permissions to creating new namespace")
+        || lower.contains("apparmor");
+    let base = if trimmed.is_empty() {
+        format!("Linux {launcher} live probe failed for {}", path.display())
+    } else {
+        format!(
+            "Linux {launcher} live probe failed for {}: {trimmed}",
+            path.display()
+        )
+    };
+    if needs_apparmor_hint {
+        format!(
+            "{base}. Remediation: on Ubuntu 24.04+, AppArmor restricts unprivileged user namespaces; \
+             install an AppArmor profile for {launcher}, run `sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0`, \
+             or enable unprivileged user namespaces in your container runtime."
+        )
+    } else {
+        base
+    }
+}
+
+fn read_bounded_stream<R: std::io::Read>(mut reader: R, limit: usize) -> Vec<u8> {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 512];
+    while buf.len() < limit {
+        let want = (limit - buf.len()).min(chunk.len());
+        match reader.read(&mut chunk[..want]) {
+            Ok(0) => break,
+            Ok(n) => buf.extend_from_slice(&chunk[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
+        }
+    }
+    buf
+}
+
+fn run_bounded_launcher_probe(
+    launcher: &str,
+    path: &Path,
+    args: &[String],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut child = Command::new(path)
+        .args(args)
+        .env_clear()
+        .env("PATH", "/usr/bin:/bin")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format_linux_probe_failure(launcher, path, &e.to_string()))?;
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return Err(format_linux_probe_failure(
+                        launcher,
+                        path,
+                        &format!("timed out after {}s", timeout.as_secs()),
+                    ));
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(e) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format_linux_probe_failure(launcher, path, &e.to_string()));
+            }
+        }
+    };
+
+    if status.success() {
+        return Ok(());
+    }
+
+    let mut combined = Vec::new();
+    if let Some(stderr) = child.stderr.take() {
+        combined.extend_from_slice(&read_bounded_stream(stderr, LIVE_PROBE_MAX_OUTPUT_BYTES));
+    }
+    if combined.len() < LIVE_PROBE_MAX_OUTPUT_BYTES {
+        if let Some(stdout) = child.stdout.take() {
+            let rem = LIVE_PROBE_MAX_OUTPUT_BYTES - combined.len();
+            combined.extend_from_slice(&read_bounded_stream(stdout, rem));
+        }
+    }
+    let detail = String::from_utf8_lossy(&combined);
+    let fallback = format!("exit status {status}");
+    let msg = if detail.trim().is_empty() {
+        fallback.as_str()
+    } else {
+        detail.as_ref()
+    };
+    Err(format_linux_probe_failure(launcher, path, msg))
+}
+
+fn cached_live_probe<F>(kind: LiveProbeKind, path: &Path, probe_fn: F) -> Result<(), String>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    let fp = binary_metadata_fingerprint(path)?;
+    let key = (kind, path.to_path_buf(), fp);
+    if let Ok(guard) = probe_cache().lock() {
+        if let Some(cached) = guard.get(&key) {
+            return cached.clone();
+        }
+    }
+    let result = probe_fn(path);
+    if let Ok(mut guard) = probe_cache().lock() {
+        guard.insert(key, result.clone());
+    }
+    result
+}
+
+/// Runs a bounded live `bwrap` user-namespace probe matching
+/// `Manvi/manvi/sandbox/bwrap_linux.go:L24-L42`, caching the result keyed by
+/// binary path and metadata fingerprint.
+pub fn probe_linux_bwrap_live(path: &Path) -> Result<(), String> {
+    cached_live_probe(LiveProbeKind::Bwrap, path, |p| {
+        let args = vec![
+            "--ro-bind".to_owned(),
+            "/".to_owned(),
+            "/".to_owned(),
+            "--dev".to_owned(),
+            "/dev".to_owned(),
+            "--proc".to_owned(),
+            "/proc".to_owned(),
+            "--".to_owned(),
+            "true".to_owned(),
+        ];
+        run_bounded_launcher_probe("bwrap", p, &args, LIVE_PROBE_TIMEOUT)
+    })
+}
+
+/// Runs a bounded live `pasta` network-namespace probe matching
+/// `Manvi/manvi/sandbox/bwrap_linux.go:L35-L42`, caching the result keyed by
+/// binary path and metadata fingerprint.
+pub fn probe_linux_pasta_live(path: &Path) -> Result<(), String> {
+    cached_live_probe(LiveProbeKind::Pasta, path, |p| {
+        let mut args = crate::isolation::os_sandbox::build_linux_pasta_args(None);
+        args.push("--".to_owned());
+        args.push("true".to_owned());
+        run_bounded_launcher_probe("pasta", p, &args, LIVE_PROBE_TIMEOUT)
+    })
+}
+
 /// Probes whether OS kernel sandboxing is available on the current platform.
-/// Always fails closed when the platform backend or binary is missing.
+/// Always fails closed when the platform backend or binary is missing or fails
+/// its live user-namespace probe.
 pub fn probe_sandbox_support() -> SandboxSupport {
     #[cfg(target_os = "macos")]
     {
@@ -123,20 +349,14 @@ pub fn probe_sandbox_support() -> SandboxSupport {
     }
     #[cfg(target_os = "linux")]
     {
-        match crate::isolation::landlock::find_trusted_linux_binary("bwrap") {
-            Some(path) => match crate::isolation::landlock::probe_bwrap_live(&path) {
-                Ok(()) => probe_sandbox_support_with("linux", None, Some(&path)),
-                Err(reason) => SandboxSupport {
-                    available: false,
-                    backend: SandboxBackend::Bubblewrap,
-                    executable: None,
-                    detail: format!(
-                        "Linux bubblewrap unavailable at {}: {reason}",
-                        path.display()
-                    ),
-                },
+        match crate::isolation::os_sandbox::resolve_linux_bwrap() {
+            Ok(bwrap) => probe_sandbox_support_with("linux", None, Some(&bwrap)),
+            Err(err) => SandboxSupport {
+                available: false,
+                backend: SandboxBackend::Bubblewrap,
+                executable: None,
+                detail: err,
             },
-            None => probe_sandbox_support_with("linux", None, None),
         }
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
@@ -145,12 +365,69 @@ pub fn probe_sandbox_support() -> SandboxSupport {
     }
 }
 
+/// Probes OS sandbox readiness for `egress_mode`, additionally running a live
+/// `pasta` network-namespace probe on Linux when `EgressMode::Allowlist` is active.
+pub fn probe_sandbox_support_for_egress(
+    egress_mode: crate::isolation::policy::EgressMode,
+) -> SandboxSupport {
+    let base = probe_sandbox_support();
+    if !base.available {
+        return base;
+    }
+    #[cfg(target_os = "linux")]
+    {
+        if egress_mode == crate::isolation::policy::EgressMode::Allowlist {
+            return match crate::isolation::os_sandbox::resolve_linux_pasta() {
+                Ok(pasta) => match probe_linux_pasta_live(&pasta) {
+                    Ok(()) => SandboxSupport {
+                        available: true,
+                        backend: base.backend,
+                        executable: base.executable,
+                        detail: format!(
+                            "{}; pasta allowlist transport ready via {}",
+                            base.detail,
+                            pasta.display()
+                        ),
+                    },
+                    Err(err) => SandboxSupport {
+                        available: false,
+                        backend: SandboxBackend::Bubblewrap,
+                        executable: None,
+                        detail: err,
+                    },
+                },
+                Err(err) => SandboxSupport {
+                    available: false,
+                    backend: SandboxBackend::Bubblewrap,
+                    executable: None,
+                    detail: err,
+                },
+            };
+        }
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = egress_mode;
+    base
+}
+
 /// Deterministic probe helper parameterized by OS and resolved binary paths.
 pub fn probe_sandbox_support_with(
     os: &str,
     seatbelt_path: Option<&Path>,
     bwrap_path: Option<&Path>,
 ) -> SandboxSupport {
+    probe_sandbox_support_with_runner(os, seatbelt_path, bwrap_path, probe_linux_bwrap_live)
+}
+
+pub(crate) fn probe_sandbox_support_with_runner<F>(
+    os: &str,
+    seatbelt_path: Option<&Path>,
+    bwrap_path: Option<&Path>,
+    live_bwrap_probe: F,
+) -> SandboxSupport
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
     match os {
         "macos" => match seatbelt_path {
             Some(path) if is_executable_file(path) => SandboxSupport {
@@ -176,26 +453,35 @@ pub fn probe_sandbox_support_with(
             },
         },
         "linux" => match bwrap_path {
-            Some(path) if is_executable_file(path) => SandboxSupport {
-                available: true,
-                backend: SandboxBackend::Bubblewrap,
-                executable: Some(path.to_string_lossy().into_owned()),
-                detail: format!("Linux bubblewrap available via {}", path.display()),
-            },
-            Some(path) => SandboxSupport {
-                available: false,
-                backend: SandboxBackend::Bubblewrap,
-                executable: None,
-                detail: format!(
-                    "Linux bubblewrap unavailable: {} is missing or not executable",
-                    path.display()
-                ),
+            Some(path) => match crate::isolation::os_sandbox::validate_trusted_binary(path) {
+                Ok(_) => match live_bwrap_probe(path) {
+                    Ok(()) => SandboxSupport {
+                        available: true,
+                        backend: SandboxBackend::Bubblewrap,
+                        executable: Some(path.to_string_lossy().into_owned()),
+                        detail: format!("Linux bubblewrap available via {}", path.display()),
+                    },
+                    Err(err) => SandboxSupport {
+                        available: false,
+                        backend: SandboxBackend::Bubblewrap,
+                        executable: None,
+                        detail: err,
+                    },
+                },
+                Err(err) => SandboxSupport {
+                    available: false,
+                    backend: SandboxBackend::Bubblewrap,
+                    executable: None,
+                    detail: format!("Linux bubblewrap unavailable: {err}"),
+                },
             },
             None => SandboxSupport {
                 available: false,
                 backend: SandboxBackend::Bubblewrap,
                 executable: None,
-                detail: "Linux bubblewrap unavailable: `bwrap` binary not found on PATH".into(),
+                detail:
+                    "Linux bubblewrap unavailable: `bwrap` binary not found in trusted directories"
+                        .into(),
             },
         },
         other => SandboxSupport {
@@ -732,5 +1018,63 @@ mod tests {
             "reading forbidden file unexpectedly succeeded: {}",
             String::from_utf8_lossy(&out_dr.stdout)
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_live_probe_failure_surfaces_apparmor_remediation_and_cache_invalidates_on_change() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = tempfile::tempdir().unwrap();
+        let fake_bwrap = tmp.path().join("fake-bwrap");
+        std::fs::write(
+            &fake_bwrap,
+            "#!/bin/sh\necho 'bwrap: setting up uid map: Permission denied' >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let err = probe_linux_bwrap_live(&fake_bwrap).unwrap_err();
+        assert!(err.contains("Ubuntu 24.04"), "{err}");
+        assert!(err.contains("AppArmor"), "{err}");
+        assert!(
+            err.contains("apparmor_restrict_unprivileged_userns"),
+            "{err}"
+        );
+
+        let support = probe_sandbox_support_with_runner(
+            "linux",
+            None,
+            Some(&fake_bwrap),
+            probe_linux_bwrap_live,
+        );
+        assert!(!support.available);
+        assert!(support.detail.contains("AppArmor"), "{}", support.detail);
+
+        // Rewrite the stub with different content/length so metadata fingerprint changes.
+        std::fs::write(&fake_bwrap, "#!/bin/sh\n# fixed launcher\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_bwrap, std::fs::Permissions::from_mode(0o755)).unwrap();
+        probe_linux_bwrap_live(&fake_bwrap)
+            .expect("cache must invalidate when binary metadata changes");
+
+        // Live pasta probe also fails closed and invalidates cache on metadata change.
+        let fake_pasta = tmp.path().join("fake-pasta");
+        std::fs::write(&fake_pasta, "#!/bin/sh\necho 'pasta failed' >&2\nexit 1\n").unwrap();
+        std::fs::set_permissions(&fake_pasta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let pasta_err = probe_linux_pasta_live(&fake_pasta).unwrap_err();
+        assert!(pasta_err.contains("pasta"), "{pasta_err}");
+
+        std::fs::write(&fake_pasta, "#!/bin/sh\n# fixed pasta\nexit 0\n").unwrap();
+        std::fs::set_permissions(&fake_pasta, std::fs::Permissions::from_mode(0o755)).unwrap();
+        probe_linux_pasta_live(&fake_pasta)
+            .expect("pasta cache must invalidate when binary metadata changes");
+
+        let support_ok = probe_sandbox_support_with_runner(
+            "linux",
+            None,
+            Some(&fake_bwrap),
+            probe_linux_bwrap_live,
+        );
+        assert!(support_ok.available, "{}", support_ok.detail);
     }
 }
