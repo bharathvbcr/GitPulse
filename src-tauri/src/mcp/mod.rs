@@ -8215,10 +8215,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
         }
         "waylode_pr_triage" => {
             let a: PrTriageArgs = parse(name, arguments)?;
-            // One admission for every mode: triage only reads git through
-            // procguard, so an inert repository is enough in single and batch
-            // mode alike.
-            let repo = crate::engine::validate_repo_git_safe(&a.repo_path)
+            crate::engine::validate_repo_git_safe(&a.repo_path)
                 .map_err(CommandError::into_message)?;
             let is_batch = a.batch.unwrap_or(false) || a.pr_numbers.is_some();
             if is_batch {
@@ -8241,6 +8238,11 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                         }
                         inputs
                     } else {
+                        // Discovery walks every local PR ref, so it keeps the
+                        // approved-repository admission rather than the inert
+                        // one single mode uses.
+                        let repo = crate::engine::git_cli::validate_repo(&a.repo_path)
+                            .map_err(CommandError::into_message)?;
                         let local_refs = crate::github::orchestrate::discover_local_pr_refs(&repo)
                             .unwrap_or_default();
                         local_refs
@@ -20181,12 +20183,11 @@ mod deferral_retry_tests {
         assert_eq!(with_paths["deterministic_risk"], "low", "{with_paths}");
     }
 
-    /// Batch discovery admits exactly the repositories single mode admits: an
-    /// unapproved inert repository is read in both modes, and the same
-    /// repository once it names a program is refused in both. Batch discovery
-    /// used to demand a person's approval, refusing what single mode read.
+    /// Single mode reads an unapproved inert repository; batch discovery walks
+    /// every local PR ref and still demands a person's approval. Once the
+    /// repository names a program, both modes refuse it.
     #[test]
-    fn waylode_pr_triage_batch_and_single_admit_the_same_repositories() {
+    fn waylode_pr_triage_batch_discovery_requires_approval() {
         let dir = tempfile::tempdir().expect("tempdir");
         // Not `git_in(.., ["init", ..])`, which approves the fixture: this one
         // must stay unapproved, so only its inertness can admit it.
@@ -20198,9 +20199,12 @@ mod deferral_retry_tests {
         let read = handle_tool_call("waylode_pr_triage", &single)
             .expect("single mode reads an inert repository");
         assert_eq!(read["mode"], "single", "{read}");
-        let read = handle_tool_call("waylode_pr_triage", &batch)
-            .expect("batch discovery reads the same inert repository");
-        assert_eq!(read["mode"], "batch", "{read}");
+        let refused = handle_tool_call("waylode_pr_triage", &batch)
+            .expect_err("batch discovery refuses an unapproved repository");
+        assert!(
+            refused.contains("REPOSITORY_TRUST_REQUIRED"),
+            "batch: {refused}"
+        );
 
         crate::test_support::name_a_program(dir.path());
         for (mode, args) in [("single", &single), ("batch", &batch)] {
