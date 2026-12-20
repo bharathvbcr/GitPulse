@@ -34,7 +34,9 @@ const MAX_PROPAGATION_ROUNDS: usize = 6;
 const MAX_WALK_DEPTH: usize = 4;
 
 /// Key in `Resolver::structural_types`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub(super) enum StructuralKey {
     /// `(file_path, factory_qualified_name)`
     Factory(String, String),
@@ -60,7 +62,7 @@ impl Fingerprint for StructuralKey {
 }
 
 /// Resolved target of one property in a [`StructuralShape`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum StructuralMember {
     /// Concrete declared symbol `(file, qualified_name)`.
     Symbol(String, String),
@@ -102,7 +104,7 @@ impl Fingerprint for StructuralMember {
 }
 
 /// Property map for one factory or structural type alias.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) struct StructuralShape {
     pub(super) members: BTreeMap<String, StructuralMember>,
     pub(super) has_unknown: bool,

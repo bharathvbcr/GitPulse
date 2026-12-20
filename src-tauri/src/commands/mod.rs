@@ -16,9 +16,9 @@ use crate::engine::git_reader::{
     ResetPreview,
 };
 use crate::engine::git_writer::{
-    reworded_message, validate_oid_or_revision, validate_ref_name, AutoFetchOutcome, CloneOptions,
-    CloneProgress, GitIdentity, IdentityScope, IndexAction, MergeMode, RebaseStep,
-    StashSaveOptions,
+    list_rebase_commits, reworded_message, validate_oid_or_revision, validate_ref_name,
+    AutoFetchOutcome, CloneOptions, CloneProgress, GitIdentity, IdentityScope, IndexAction,
+    MergeMode, RebaseRangeCommit, RebaseStep, StashSaveOptions,
 };
 use crate::engine::process::read_cancel::ReadScope;
 use crate::engine::{
@@ -70,6 +70,7 @@ mod repo;
 mod runners;
 mod staging;
 mod terminals;
+mod updater;
 mod worktrees;
 
 pub use analysis::*;
@@ -97,6 +98,7 @@ pub use repo::*;
 pub use runners::*;
 pub use staging::*;
 pub use terminals::*;
+pub use updater::*;
 pub use worktrees::*;
 
 /// Runs a blocking body on Tauri's blocking thread pool instead of an async

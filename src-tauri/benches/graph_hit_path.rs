@@ -141,6 +141,10 @@ fn call(
         None,
         None,
         None,
+        None,
+        None,
+        None,
+        None,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let body = tauri::ipc::IpcResponse::body(response)
@@ -415,7 +419,8 @@ fn main() {
          rounds); cold = a fresh APFS clone per arm per round",
         rounds
     ));
-    let mut rows: Vec<Row> = Vec::new();
+    let mut recorded_rows: Vec<Row> = Vec::new();
+    let mut unrecorded_rows: Vec<Row> = Vec::new();
 
     for (label, commits, window) in SIZES {
         let source = temp.path().join(format!("src-{commits}"));
@@ -508,6 +513,10 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
+                    None,
                 ))
                 .expect("before load"),
             );
@@ -527,12 +536,17 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
+                    None,
+                    None,
+                    None,
                 ))
                 .expect("after old"),
             );
             let after_spliced = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
-                    path, window, None, None, None, None, None, token, None, None, None,
+                    path, window, None, None, None, None, None, token, None, None, None, None,
+                    None, None, None,
                 ))
                 .expect("after spliced"),
             );
@@ -675,11 +689,12 @@ fn main() {
                     }
                 );
             }
+            let is_null_pair = pair.first == pair.second;
             for (obs, arm) in [(&pair.a, pair.first), (&pair.b, pair.second)] {
                 let mut ns: Vec<u64> = obs.iter().map(|o| o.ns).collect();
                 ns.sort_unstable();
                 debug_assert!(percentile(&ns, 0.5) > 0);
-                rows.push(Row {
+                let row = Row {
                     name: format!("{label} {} {}", pair.name, Pair::label(arm)),
                     time_gated: false,
                     ns,
@@ -687,10 +702,16 @@ fn main() {
                     metrics: Default::default(),
                     // No metrics, so no ranges beside them.
                     metric_ranges: Default::default(),
-                });
+                };
+                if is_null_pair {
+                    unrecorded_rows.push(row);
+                } else {
+                    recorded_rows.push(row);
+                }
             }
         }
     }
-    report.extend_unrecorded(rows);
+    report.extend(recorded_rows);
+    report.extend_unrecorded(unrecorded_rows);
     report.finish();
 }

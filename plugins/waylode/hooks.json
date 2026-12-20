@@ -12,6 +12,18 @@
         "timeout": 5
       }
     ],
+    "PreToolUse": [
+      {
+        "matcher": "^(write_file|write_to_file|edit_file|replace_file_content|multi_edit|multi_replace_file_content|notebook_edit)$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "waylode-hook --host=agy collision-guard",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
     "PostToolUse": [
       {
         "matcher": "*",
