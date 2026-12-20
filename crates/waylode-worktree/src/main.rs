@@ -1931,11 +1931,18 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             check_name,
             details_url,
         } => {
-            // Radar is strictly read-only Git + quarantined merge-tree (matching
-            // `validate_repo_git_safe` in `agent_bus.rs`), so inert admission
-            // safely allows unapproved CI checkouts without running repo code.
-            waylode_lib::repository_trust::require_git_safe(Path::new(&repo))
-                .map_err(CommandError::into_message)?;
+            // The scan is strictly read-only Git + quarantined merge-tree
+            // (matching `validate_repo_git_safe` in `agent_bus.rs`), so inert
+            // admission lets unapproved CI checkouts run it without running
+            // repo code. `--publish` writes a GitHub check run on the
+            // repository's behalf, so it needs a person's approval.
+            if publish {
+                waylode_lib::repository_trust::require(Path::new(&repo))
+                    .map_err(CommandError::into_message)?;
+            } else {
+                waylode_lib::repository_trust::require_git_safe(Path::new(&repo))
+                    .map_err(CommandError::into_message)?;
+            }
             let mut radar = scan_parallel_agent_radar_with_peer_refs(&repo, &peer_refs)
                 .map_err(CommandError::into_message)?;
             if let Some(branch_filter) = branch.as_deref() {
