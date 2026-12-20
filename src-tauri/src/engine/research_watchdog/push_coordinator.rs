@@ -7,6 +7,10 @@
 //! mutations, dirty-worktree heartbeats, or configurable ticks, deduplicates
 //! conflicts by `(lane_pair, conflict_key, revision_fingerprint)`, and pushes
 //! concise advisories via `agent_bus` + `agent_mailbox` + `Request::AgentDeliver`.
+//!
+//! Enforces `WAYLODE_RESEARCH_WATCHDOG=1` (and respects
+//! `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH=1`), `0700`/`0600` permissions,
+//! repository trust verification, and `DEFAULT_MAX_HOPS = 6`.
 
 use crate::agent_mailbox::EnvelopeProvenance;
 use crate::engine::agent_bus::{
@@ -14,7 +18,7 @@ use crate::engine::agent_bus::{
     AgentLaneClaim, MessageOrigin, ParallelAgentRadarReport, PeerRecord, DEFAULT_MAX_HOPS,
 };
 use crate::engine::git_cli::{resolve_git_common_dir, validate_repo_git_safe};
-use crate::engine::research_push_watchdog::{require_runtime_flag, PushWatchdogError};
+use crate::engine::research_watchdog::{require_collision_push_enabled, WatchdogError};
 use crate::mcp::a2a::deliver_agent_or_mailbox_fallback;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -143,12 +147,14 @@ impl CollisionPushCoordinator {
         &self,
         trigger: PushTrigger,
         now_ms: u64,
-    ) -> Result<PushCycleOutcome, PushWatchdogError> {
-        require_runtime_flag()?;
+    ) -> Result<PushCycleOutcome, WatchdogError> {
+        require_collision_push_enabled()?;
         let started = std::time::Instant::now();
 
         let repo = validate_repo_git_safe(&self.repo_path)
-            .map_err(|e| PushWatchdogError::OperationFailed(e.message().to_string()))?;
+            .map_err(|e| WatchdogError::OperationFailed(e.message().to_string()))?;
+        crate::repository_trust::require(&repo)
+            .map_err(|e| WatchdogError::OperationFailed(e.message().to_string()))?;
         let state_path = push_state_path(&repo)?;
         let mut state = load_push_state(&state_path);
 
@@ -168,7 +174,7 @@ impl CollisionPushCoordinator {
         }
 
         let report = scan_parallel_agent_radar(&self.repo_path)
-            .map_err(|e| PushWatchdogError::OperationFailed(e.message().to_string()))?;
+            .map_err(|e| WatchdogError::OperationFailed(e.message().to_string()))?;
         let lanes = list_live_lanes(&self.repo_path).unwrap_or_default();
         let peers = list_stored_peers(&self.repo_path).unwrap_or_default();
 
@@ -215,7 +221,7 @@ impl CollisionPushCoordinator {
                     1,
                     effective_max_hops,
                 )
-                .map_err(|e| PushWatchdogError::OperationFailed(e.message().to_string()))?;
+                .map_err(|e| WatchdogError::OperationFailed(e.message().to_string()))?;
 
                 let session_id = resolve_session_id_for_lane(target_lane, &lanes, &peers);
                 let provenance = EnvelopeProvenance::PeerAgent {
@@ -289,8 +295,8 @@ impl CollisionPushCoordinator {
         &self,
         stop: Arc<AtomicBool>,
         max_ticks: usize,
-    ) -> Result<Vec<PushCycleOutcome>, PushWatchdogError> {
-        require_runtime_flag()?;
+    ) -> Result<Vec<PushCycleOutcome>, WatchdogError> {
+        require_collision_push_enabled()?;
         let mut outcomes = Vec::new();
         for tick in 0..max_ticks {
             if stop.load(Ordering::Acquire) {
@@ -498,12 +504,12 @@ fn sha256_short(parts: &[&str]) -> String {
     hex
 }
 
-fn push_state_path(repo: &Path) -> Result<PathBuf, PushWatchdogError> {
+fn push_state_path(repo: &Path) -> Result<PathBuf, WatchdogError> {
     let common = resolve_git_common_dir(repo)
-        .map_err(|e| PushWatchdogError::OperationFailed(e.message().to_string()))?;
+        .map_err(|e| WatchdogError::OperationFailed(e.message().to_string()))?;
     let dir = common.join("gitpulse").join("lanes");
     fs::create_dir_all(&dir)
-        .map_err(|e| PushWatchdogError::OperationFailed(format!("create lanes dir: {e}")))?;
+        .map_err(|e| WatchdogError::OperationFailed(format!("create lanes dir: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -519,19 +525,19 @@ fn load_push_state(path: &Path) -> PersistedPushState {
         .unwrap_or_default()
 }
 
-fn save_push_state(path: &Path, state: &PersistedPushState) -> Result<(), PushWatchdogError> {
+fn save_push_state(path: &Path, state: &PersistedPushState) -> Result<(), WatchdogError> {
     let bytes = serde_json::to_vec_pretty(state)
-        .map_err(|e| PushWatchdogError::OperationFailed(format!("serialize push state: {e}")))?;
+        .map_err(|e| WatchdogError::OperationFailed(format!("serialize push state: {e}")))?;
     let tmp = path.with_extension(format!("json.tmp.{}", std::process::id()));
     fs::write(&tmp, &bytes)
-        .map_err(|e| PushWatchdogError::OperationFailed(format!("write push state tmp: {e}")))?;
+        .map_err(|e| WatchdogError::OperationFailed(format!("write push state tmp: {e}")))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
         let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
     }
     fs::rename(&tmp, path)
-        .map_err(|e| PushWatchdogError::OperationFailed(format!("rename push state: {e}")))?;
+        .map_err(|e| WatchdogError::OperationFailed(format!("rename push state: {e}")))?;
     Ok(())
 }
 
@@ -548,10 +554,10 @@ pub fn unique_recipients(lanes: &[String]) -> Vec<String> {
 }
 
 /// Validates that an advisory hop does not exceed `DEFAULT_MAX_HOPS`.
-pub fn check_advisory_hop_limit(hop: u32, max_hops: u32) -> Result<(), PushWatchdogError> {
+pub fn check_advisory_hop_limit(hop: u32, max_hops: u32) -> Result<(), WatchdogError> {
     let ceiling = max_hops.min(DEFAULT_MAX_HOPS);
     if hop >= ceiling {
-        return Err(PushWatchdogError::HopLimitExceeded {
+        return Err(WatchdogError::HopLimitExceeded {
             hop,
             max_hops: ceiling,
         });

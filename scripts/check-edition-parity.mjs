@@ -652,9 +652,52 @@ export function checkLicenseBoundary(repoRoot, mode) {
 }
 
 /**
+ * Source namespaces where Labs-only consolidation under `labs/` is complete.
+ * Any Labs-only source file or directory left in these paths fails closed even
+ * if listed in `contracts/public-boundary-denylist.json`, preventing unbounded
+ * per-file denylist growth.
+ */
+export const LABS_ISOLATED_SOURCE_PREFIXES = Object.freeze([
+  "src-tauri/src/remote/",
+  "src-tauri/src/commands/",
+]);
+
+const LABS_SOURCE_EXTENSIONS = new Set([".rs", ".ts", ".tsx", ".mts", ".js", ".mjs", ".svelte"]);
+const ALLOWED_TOP_LEVEL_SRC_TAURI_DIRS = new Set(["primary_stubs"]);
+
+/**
+ * Returns true if a Labs-only path (from `computeLabsOnlyPaths`) violates the
+ * `labs/` namespace boundary by introducing proprietary source code or crates
+ * outside `labs/`.
+ * @param {string} rel
+ * @returns {boolean}
+ */
+export function isForbiddenLabsPathOutsideNamespace(rel) {
+  if (rel === "labs" || rel.startsWith("labs/")) return false;
+  if (LABS_ISOLATED_SOURCE_PREFIXES.some((prefix) => rel.startsWith(prefix))) {
+    const ext = path.extname(rel);
+    return ext === "" || LABS_SOURCE_EXTENSIONS.has(ext);
+  }
+  // Any Labs-only top-level crate under `crates/<name>` must live under `labs/crates/`.
+  if (/^crates\/[^/]+$/.test(rel)) return true;
+  // Any Labs-only top-level module directory under `src-tauri/src/<name>` (other than
+  // `primary_stubs`) or `src/lib/<name>` must live under `labs/`.
+  const rustDirMatch = /^src-tauri\/src\/([^/]+)$/.exec(rel);
+  if (rustDirMatch && path.extname(rustDirMatch[1]) === "" && !ALLOWED_TOP_LEVEL_SRC_TAURI_DIRS.has(rustDirMatch[1])) {
+    return true;
+  }
+  const tsDirMatch = /^src\/lib\/([^/]+)$/.exec(rel);
+  if (tsDirMatch && path.extname(tsDirMatch[1]) === "") {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Verifies in `--mode labs` that every Labs-only path in `repoRoot` (relative to
- * `siblingRoot`) is covered by `contracts/public-boundary-denylist.json` and that
- * the denylist contains no stale (nonexistent in Labs or present in Primary) entries.
+ * `siblingRoot`) is covered by `contracts/public-boundary-denylist.json`, that
+ * no Labs-only source files or crates escape outside `labs/` in consolidated
+ * namespaces, and that the denylist contains no stale entries.
  * @param {string} repoRoot
  * @param {string | null} siblingRoot
  * @param {{ requireSibling?: boolean }} [opts]
@@ -692,8 +735,10 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
   }
 
   const expected = computeLabsOnlyPaths(repoRoot, siblingRoot);
+  const outsideLabs = expected.filter((rel) => isForbiddenLabsPathOutsideNamespace(rel));
+  const outsideLabsSet = new Set(outsideLabs);
   const uncovered = expected.filter(
-    (rel) => !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
+    (rel) => !outsideLabsSet.has(rel) && !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
   );
   /** @type {string[]} */
   const stale = [];
@@ -711,9 +756,14 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
     }
   }
 
-  if (uncovered.length > 0 || stale.length > 0) {
+  if (outsideLabs.length > 0 || uncovered.length > 0 || stale.length > 0) {
     /** @type {string[]} */
     const parts = [];
+    if (outsideLabs.length > 0) {
+      parts.push(
+        `Labs-only source files outside labs/ (${outsideLabs.length}; move under labs/ instead of growing denylist): ${outsideLabs.slice(0, 5).join(", ")}`,
+      );
+    }
     if (uncovered.length > 0) {
       parts.push(`unlisted Labs-only paths (${uncovered.length}): ${uncovered.slice(0, 5).join(", ")}`);
     }
@@ -725,7 +775,7 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
   return {
     reader,
     verdict: "match",
-    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 stale)`,
+    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 outside labs/, 0 stale)`,
   };
 }
 

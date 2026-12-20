@@ -466,3 +466,45 @@ describe("ConflictEditor batch auto-resolve workflow", () => {
     expect(confirmFn).toContain("harnessStore.recordVerdict(outcome.policy, repo)");
   });
 });
+
+describe("ConflictEditor external mergetool and multi-file bulk resolve", () => {
+  it("exposes Open in external merge tool button in both the file toolbar and fallback banner", () => {
+    const toolbarStart = source.indexOf('<div class="file-toolbar">');
+    const toolbarEnd = source.indexOf("</div>", source.indexOf("Save & stage file", toolbarStart));
+    expect(toolbarStart).toBeGreaterThan(-1);
+    expect(toolbarEnd).toBeGreaterThan(toolbarStart);
+    const toolbar = source.slice(toolbarStart, toolbarEnd);
+    expect(toolbar).toContain("Open in external merge tool");
+    expect(toolbar).toContain("openExternalMergetool");
+
+    const fallbackStart = source.indexOf('<div class="whole-file-actions">');
+    const fallbackEnd = source.indexOf("{#if isLoading}", fallbackStart);
+    expect(fallbackStart).toBeGreaterThan(-1);
+    expect(fallbackEnd).toBeGreaterThan(fallbackStart);
+    const fallback = source.slice(fallbackStart, fallbackEnd);
+    expect(fallback).toContain("Open in external merge tool");
+    expect(fallback).toContain("git config merge.tool");
+  });
+
+  it("provides rail multi-select checkboxes and bulk Ours/Theirs resolve actions with confirmation", () => {
+    const railStart = source.indexOf('<aside class="file-rail');
+    const railEnd = source.indexOf("</aside>", railStart);
+    expect(railStart).toBeGreaterThan(-1);
+    expect(railEnd).toBeGreaterThan(railStart);
+    const rail = source.slice(railStart, railEnd);
+    expect(rail).toContain("<Checkbox");
+    expect(rail).toContain("Select all");
+    expect(rail).toContain("Resolve selected as Ours");
+    expect(rail).toContain("Resolve selected as Theirs");
+    expect(rail).toContain("Resolve remaining as Ours");
+    expect(rail).toContain("Resolve remaining as Theirs");
+
+    const bulkFnStart = source.indexOf("async function runBulkResolve");
+    expect(bulkFnStart).toBeGreaterThan(-1);
+    const bulkFn = source.slice(bulkFnStart, source.indexOf("</script>", bulkFnStart));
+    expect(bulkFn).toContain("askConfirm(");
+    expect(bulkFn).toContain("bulkResolveConflicts(");
+    expect(bulkFn).toContain("conflictSessions.discard(");
+    expect(bulkFn).toContain("repoStore.refresh(");
+  });
+});

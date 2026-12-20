@@ -45,10 +45,10 @@
     DEVCOUNCIL_NEXT_STEPS,
     DEVCOUNCIL_PRESETS,
     MANVI_NEXT_STEPS,
-    PREREQ_REMEDIATION,
     RUNG_LABELS,
     buildDevcouncilInstallCommand,
     buildManviInstallCommand,
+    prereqRemediationFor,
   } from "../../tools/devcouncilInstall";
   import AgentConnectPanel from "../AgentConnectPanel.svelte";
   import { enqueueConsoleLaunch } from "../../terminal/consoleLaunches";
@@ -115,6 +115,25 @@
     (!analysisComplete && ($status?.devmap?.install_ready ?? true)) ||
       (!$status?.manvi?.installed && ($status?.manvi?.install_ready ?? true)),
   );
+  const missingBlockedTools = $derived.by(() => {
+    if (!$status) return [];
+    const blocked = [];
+    if (!analysisComplete && !$status.devmap.install_ready) blocked.push($status.devmap);
+    if (!$status.manvi.installed && !$status.manvi.install_ready) blocked.push($status.manvi);
+    return blocked;
+  });
+  const missingCheckoutBlock = $derived(
+    missingBlockedTools.some(
+      (tool) => !tool.source_checkout || /no local checkout/i.test(tool.install_block ?? ""),
+    ),
+  );
+  const missingToolchainBlock = $derived(
+    missingBlockedTools.some(
+      (tool) =>
+        /\b(?:cargo|go)\b.*not installed/i.test(tool.install_block ?? "") ||
+        (Boolean(tool.source_checkout) && !/no local checkout/i.test(tool.install_block ?? "")),
+    ),
+  );
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");
   const otherStatus = $derived(
@@ -137,6 +156,7 @@
   const quickChecks = $derived(
     $wizard.tool === "manvi" ? MANVI_NEXT_STEPS : DEVCOUNCIL_NEXT_STEPS,
   );
+  const prereqRemediation = $derived(prereqRemediationFor($hostPlatform.os));
 
   const repoPath = $derived($currentRepoPath);
 
@@ -396,7 +416,13 @@
               </div>
               {#if $status && !anyMissingInstallReady}
                 <p class="text-warn text-micro">
-                  Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
+                  {#if missingCheckoutBlock && missingToolchainBlock}
+                    Clone a local checkout in the Source step and install Rust/Cargo or Go in Check prerequisites, or copy a shell command in the Install step.
+                  {:else if missingCheckoutBlock}
+                    Clone a local checkout in the Source step first, or copy a shell command in the Install step.
+                  {:else}
+                    Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.
+                  {/if}
                 </p>
               {/if}
             {/if}
@@ -478,7 +504,7 @@
             </div>
           </div>
           <div class="rounded-xl border border-edge/65 bg-surfaceHover/30 px-3.5 py-2.5 space-y-1 text-meta text-textMuted">
-            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → Cargo / Go toolchain → local checkout.</p>
+            <p>All binaries are native Go/Rust — there is no Python/uv path. Install order: PATH → prebuilt release → local checkout.</p>
             <p>Ensure <span class="font-mono">~/.local/bin</span>, <span class="font-mono">~/.cargo/bin</span>, and <span class="font-mono">~/go/bin</span> are on your shell <span class="font-mono">PATH</span>.</p>
             {#if bundleInstallTip($hostPlatform.os)}
               <p>{bundleInstallTip($hostPlatform.os)}</p>
@@ -494,10 +520,9 @@
                 Waylode can build directly from this checkout without re-downloading source.
               </p>
             {:else}
-              <div class="text-meta font-medium text-textPrimary">No sibling checkout detected</div>
+              <div class="text-meta font-medium text-textPrimary">No local source checkout detected</div>
               <p class="text-meta text-textMuted leading-relaxed">
-                You do not need a clone for standalone DevMap, DevCouncil's Analysis suite, or <span class="font-mono">manvi</span> — Cargo and Go can build from Git directly in the Install step.
-                Clone below only if you want a local checkout (or the full DevCouncil Go host with Gusset beside it).
+                In-app installation checks PATH, then a prebuilt release, then a local checkout. When prebuilt releases are unavailable, clone a local checkout below so Waylode can build from source in the Install step.
               </p>
             {/if}
           </div>
@@ -520,7 +545,7 @@
             <p class="text-meta text-textMuted leading-relaxed">{$preflight.estimate}</p>
             <ul class="space-y-2">
               {#each $preflight.requirements as req, i (`${req.name}#${i}`)}
-                {@const remediation = PREREQ_REMEDIATION[req.name]}
+                {@const remediation = prereqRemediation[req.name]}
                 <li class="rounded-xl border border-edge bg-background/50 px-3.5 py-2.5 text-meta">
                   <div class="flex items-start gap-2">
                     <span class="mt-0.5 font-mono font-semibold {req.satisfies ? 'text-ok' : 'text-warn'}">

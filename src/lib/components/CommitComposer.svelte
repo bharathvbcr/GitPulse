@@ -14,9 +14,18 @@
     type AiGeneration,
     type PolicyVerdict,
   } from "../stores/harnessStore";
-  import { Send, Sparkles, AlertTriangle, ShieldCheck, ShieldAlert, Loader } from "@lucide/svelte";
+  import {
+    Send,
+    Sparkles,
+    AlertTriangle,
+    ShieldCheck,
+    ShieldAlert,
+    Loader,
+    Users,
+  } from "@lucide/svelte";
   import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
+  import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
   import Checkbox from "./Checkbox.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -35,7 +44,7 @@
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
-  import { loadBlastRadiusPanel, loadMarkdownBody } from "./lazyLoaders";
+  import { loadBlastRadiusPanel, loadCoAuthorsPopover, loadMarkdownBody } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -69,6 +78,8 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let includeUnstaged = $state(false);
+  let skipHooks = $state(false);
+  let coAuthorsOpen = $state(false);
   let isGenerating = $state(false);
   let generation = $state<AiGeneration | null>(null);
   let aiError = $state<string | null>(null);
@@ -87,15 +98,23 @@
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
+  let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
   let commitDisabled = $derived(
-    !commitMessage.trim() || conflictedCount > 0 || nothingToCommit,
+    (!commitMessage.trim() && !isAmending) ||
+      isTrailerOnlyAmend ||
+      conflictedCount > 0 ||
+      nothingToCommit,
   );
   let commitTitle = $derived(
     nothingToCommit
       ? AGENT_COMMIT_CLEAN
-      : quickCommit
-        ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-        : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+      : isTrailerOnlyAmend
+        ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
+        : isAmending && !commitMessage.trim()
+          ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : quickCommit
+            ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+            : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -171,6 +190,8 @@
     () => $currentRepoPath,
     () => {
       includeUnstaged = false;
+      skipHooks = false;
+      coAuthorsOpen = false;
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -229,6 +250,8 @@
     }
     commitDraft.set("");
     repoStore.setAmending(false);
+    skipHooks = false;
+    coAuthorsOpen = false;
     generation = null;
   }
 
@@ -241,7 +264,8 @@
     const message = commitMessage.trim();
     const useQuick = (forceQuick || includeUnstaged) && !isAmending;
     lastAttemptQuick = useQuick;
-    if (!message) return;
+    if (!message && !isAmending) return;
+    if (isAmending && isCoAuthorTrailerOnly(message)) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
@@ -250,8 +274,8 @@
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets)
-          : await repoStore.commit(message, isAmending, allowSecrets),
+          ? await repoStore.quickCommit(message, allowSecrets, skipHooks)
+          : await repoStore.commit(message, isAmending, allowSecrets, skipHooks),
         epoch,
       );
     } finally {
@@ -290,32 +314,48 @@
   class="rounded-t-xl p-3 bg-surface flex flex-col gap-2 shrink-0"
   onfocusin={() => ensureHarnessProbed()}
 >
-  <div class="flex items-center justify-between">
+  <div class="flex items-center justify-between gap-2">
     <span class="gp-label">Commit</span>
-    <button
-      type="button"
-      onclick={generateMessage}
-      disabled={isGenerating || stagedFiles.length === 0}
-      title={stagedFiles.length === 0
-        ? "Stage a change to describe"
-        : aiReady
-          ? `Write a message for the staged diff with ${aiTarget}`
-          : $aiReadiness.target === "cloud"
-            ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
-          : appleReady(apple)
-            ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
-            : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
-      class="gp-btn"
-      data-size="sm"
-    >
-      {#if isGenerating}
-        <Loader size={12} class="animate-spin" />
-        <span>Writing…</span>
-      {:else}
-        <Sparkles size={12} />
-        <span>Generate</span>
-      {/if}
-    </button>
+    <div class="flex items-center gap-1.5">
+      <button
+        type="button"
+        onclick={() => { coAuthorsOpen = !coAuthorsOpen; }}
+        aria-expanded={coAuthorsOpen}
+        aria-label="Co-authors"
+        title="Insert Co-authored-by: trailers from recent authors or a custom Name <email>"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="ghost"
+        data-testid="co-authors-toggle"
+      >
+        <Users size={12} />
+        <span>Co-authors</span>
+      </button>
+      <button
+        type="button"
+        onclick={generateMessage}
+        disabled={isGenerating || stagedFiles.length === 0}
+        title={stagedFiles.length === 0
+          ? "Stage a change to describe"
+          : aiReady
+            ? `Write a message for the staged diff with ${aiTarget}`
+            : $aiReadiness.target === "cloud"
+              ? `Write a message from the staged diff. ${$aiReadiness.reason} Until Claude is ready, Waylode assembles it from the change.`
+            : appleReady(apple)
+              ? "Write the message on-device. The patch is classified in the app; Apple Intelligence only phrases the subject."
+              : "Write a message from the staged diff. No model is running, so Waylode assembles it from the change."}
+        class="gp-btn"
+        data-size="sm"
+      >
+        {#if isGenerating}
+          <Loader size={12} class="animate-spin" />
+          <span>Writing…</span>
+        {:else}
+          <Sparkles size={12} />
+          <span>Generate</span>
+        {/if}
+      </button>
+    </div>
   </div>
 
   {#if stagedFiles.length > 0}
@@ -450,11 +490,36 @@
     onkeydown={onMessageKeydown}
     aria-label="Commit message"
     aria-describedby={keysId}
-    placeholder="Commit message (e.g. feat: add auth)…"
+    placeholder={isAmending
+      ? "Keep existing message (--no-edit), or type a new message…"
+      : "Commit message (e.g. feat: add auth)…"}
     rows="3"
     class="gp-field-multi w-full resize-none font-mono"
   ></textarea>
   <span id={keysId} class="sr-only">Cmd/Ctrl Enter commits staged files. Cmd/Ctrl Shift Enter stages everything and commits.</span>
+
+  {#if isAmending && !commitMessage.trim()}
+    <p class="text-micro text-textMuted" data-testid="amend-no-edit-hint">
+      Keep existing message (<code class="font-mono">--no-edit</code>), or type a new message.
+    </p>
+  {:else if isTrailerOnlyAmend}
+    <p class="text-micro text-warn flex items-start gap-1" data-testid="amend-trailer-only-warning">
+      <AlertTriangle size={11} class="mt-px shrink-0" />
+      <span>Add a commit subject above the Co-authored-by: trailer, or clear the box to keep the existing message.</span>
+    </p>
+  {/if}
+
+  {#if coAuthorsOpen}
+    <LazyMount
+      load={loadCoAuthorsPopover}
+      name="Co-authors"
+      props={{
+        commitMessage,
+        onUpdateMessage: (next: string) => commitDraft.set(next),
+        onClose: () => { coAuthorsOpen = false; },
+      }}
+    />
+  {/if}
 
   {#if generation}
     <!-- Provenance for the suggestion: which model wrote it, against how much
@@ -573,6 +638,25 @@
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
+      <span
+        class="shrink-0 whitespace-nowrap"
+        title="Bypass pre-commit and commit-msg Git hooks (--no-verify). Resets after commit."
+      >
+        <Checkbox
+          label="Skip hooks"
+          ariaLabel="Skip Git hooks (--no-verify)"
+          checked={skipHooks}
+          onchange={(next) => (skipHooks = next)}
+        />
+      </span>
+      {#if skipHooks}
+        <span
+          class="shrink-0 whitespace-nowrap font-mono text-micro text-warn"
+          data-testid="skip-hooks-badge"
+        >
+          --no-verify
+        </span>
+      {/if}
     </div>
     <div
       role="group"

@@ -67,6 +67,7 @@
     "allow-cmd-branch-cleanup-plan",
     "allow-cmd-branch-stats",
     "allow-cmd-build-resolved-proposal-tree",
+    "allow-cmd-bulk-resolve-conflicts",
     "allow-cmd-browser-close",
     "allow-cmd-browser-discover-local-servers",
     "allow-cmd-browser-go",
@@ -182,6 +183,7 @@
     "allow-cmd-get-accessibility-display",
     "allow-cmd-get-commit-details",
     "allow-cmd-verify-commit-signature",
+    "allow-cmd-verify-tag-signature",
     "allow-cmd-get-commit-diff",
     "allow-cmd-get-commit-file-diff",
     "allow-cmd-get-commit-files",
@@ -201,6 +203,7 @@
     "allow-cmd-get-head-id",
     "allow-cmd-get-knowledge-report",
     "allow-cmd-get-language-stats",
+    "allow-cmd-get-mergetool-config",
     "allow-cmd-get-pulse-report",
     "allow-cmd-get-pulse-snapshots",
     "allow-cmd-get-range-diff",
@@ -270,9 +273,11 @@
     "allow-cmd-keybindings-write",
     "allow-cmd-land-resolved-proposal",
     "allow-cmd-lappi-pr-triage",
+    "allow-cmd-lappi-pr-triage-batch",
     "allow-cmd-lappi-settings",
     "allow-cmd-lappi-settings-save",
     "allow-cmd-last-fetch-at",
+    "allow-cmd-launch-mergetool",
     "allow-cmd-launch-preflight",
     "allow-cmd-ledger-status",
     "allow-cmd-ledger-sync",
@@ -530,6 +535,7 @@
     "allow-cmd-workspace-import-preview",
     "allow-cmd-export-diagnostics-bundle",
     "allow-cmd-lfs-read-object-preview",
-    "allow-cmd-lfs-pull"
+    "allow-cmd-lfs-pull",
+    "allow-cmd-work-snapshot"
   ]
 }

@@ -36,12 +36,14 @@ jobs:
     name: Waylode Collision Radar
     runs-on: ubuntu-latest
     timeout-minutes: 30
-    # Minimal token permissions required to publish PR collision checks:
-    # - contents: read (checkout repository)
+    # Minimal token permissions required to scan peer PRs and publish PR collision checks:
+    # - contents: read (checkout repository and fetch peer PR refs)
+    # - pull-requests: read (list open peer PR numbers for cross-PR ODB scanning)
     # - checks: write (POST /repos/{owner}/{repo}/check-runs)
     # - statuses: write (fallback POST /repos/{owner}/{repo}/statuses/{sha})
     permissions:
       contents: read
+      pull-requests: read
       checks: write
       statuses: write
     steps:
@@ -64,7 +66,7 @@ jobs:
       - name: Build waylode-worktree
         run: cargo build --manifest-path crates/waylode-worktree/Cargo.toml --locked --bin waylode-worktree
 
-      - name: Run Collision Radar and Publish PR Check
+      - name: Fetch Open Peer PR Refs, Run Collision Radar, and Publish PR Check
         env:
           GH_TOKEN: ${{ github.token }}
           FAIL_ON: ${{ inputs.fail-on || 'odb' }}
@@ -72,87 +74,55 @@ jobs:
           CHECK_NAME: ${{ inputs.check-name || 'waylode/collision-radar' }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
           HEAD_BRANCH: ${{ github.head_ref || github.ref_name }}
+          CURRENT_PR: ${{ github.event.pull_request.number || '' }}
           REPO_SLUG: ${{ github.repository }}
+          DETAILS_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         shell: bash
         run: |
           set -euo pipefail
 
-          # Run waylode-worktree radar locally on the checked-out repository.
-          args=(--json radar --repo "$PWD" --fail-on "$FAIL_ON")
+          # Fetch up to 30 open peer PR head refs into temporary local refs
+          # without persisting credentials to .git/config.
+          peer_args=()
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          open_prs="$(gh api "repos/${REPO_SLUG}/pulls?state=open&per_page=30" --jq '.[].number' 2>/dev/null || true)"
+          for pr_num in $open_prs; do
+            if [ -n "$CURRENT_PR" ] && [ "$pr_num" = "$CURRENT_PR" ]; then
+              continue
+            fi
+            local_ref="refs/waylode/pr/${pr_num}/head"
+            if git -c "http.https://github.com/.extraheader=${auth_header}" \
+              fetch --no-tags --quiet origin "+refs/pull/${pr_num}/head:${local_ref}" 2>/dev/null; then
+              peer_args+=(--peer-ref "$local_ref")
+            fi
+          done
+
+          # Run waylode-worktree radar locally and publish via the Rust PR check publisher
+          # (Check Runs with automatic Commit Status fallback on restricted fork tokens).
+          args=(
+            --json radar
+            --repo "$PWD"
+            --fail-on "$FAIL_ON"
+            --publish
+            --head-sha "$HEAD_SHA"
+            --check-name "$CHECK_NAME"
+            --details-url "$DETAILS_URL"
+          )
           if [ -n "$HEAD_BRANCH" ]; then
             args+=(--branch "$HEAD_BRANCH")
           fi
           if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
             args+=(--fail-on-incomplete)
           fi
+          if [ "${#peer_args[@]}" -gt 0 ]; then
+            args+=("${peer_args[@]}")
+          fi
 
           radar_code=0
           ./crates/waylode-worktree/target/debug/waylode-worktree "${args[@]}" > radar-report.json 2> radar-stderr.log || radar_code=$?
 
-          case "$radar_code" in
-            0)
-              conclusion="success"
-              status_state="success"
-              title="Collision radar clean"
-              summary="No collisions detected in requested layer(s): ${FAIL_ON}."
-              ;;
-            10)
-              conclusion="failure"
-              status_state="failure"
-              title="Collision radar detected active conflicts"
-              summary="$(cat radar-stderr.log || echo 'Collision detected by waylode-worktree radar.')"
-              ;;
-            3)
-              if [ "$FAIL_ON_INCOMPLETE" = "true" ]; then
-                conclusion="failure"
-                status_state="failure"
-              else
-                conclusion="neutral"
-                status_state="error"
-              fi
-              title="Collision radar scan incomplete"
-              summary="$(cat radar-stderr.log || echo 'Radar scan was truncated or had scan errors.')"
-              ;;
-            *)
-              conclusion="failure"
-              status_state="error"
-              title="Collision radar failed to run"
-              summary="$(cat radar-stderr.log || echo "waylode-worktree radar exited $radar_code.")"
-              ;;
-          esac
-
-          # Publish check run (requires checks: write; falls back to commit status on fork/restricted tokens).
-          payload=$(jq -n \
-            --arg name "$CHECK_NAME" \
-            --arg head_sha "$HEAD_SHA" \
-            --arg conclusion "$conclusion" \
-            --arg title "$title" \
-            --arg summary "$summary" \
-            '{
-              name: $name,
-              head_sha: $head_sha,
-              status: "completed",
-              conclusion: $conclusion,
-              output: {
-                title: $title,
-                summary: $summary
-              }
-            }')
-
-          if ! printf '%s' "$payload" | gh api --method POST \
-            -H "Accept: application/vnd.github+json" \
-            -H "X-GitHub-Api-Version: 2022-11-28" \
-            "repos/${REPO_SLUG}/check-runs" --input - >/dev/null 2>&1; then
-            desc="${summary:0:140}"
-            jq -n \
-              --arg context "$CHECK_NAME" \
-              --arg state "$status_state" \
-              --arg description "$desc" \
-              '{context: $context, state: $state, description: $description}' \
-              | gh api --method POST \
-                -H "Accept: application/vnd.github+json" \
-                -H "X-GitHub-Api-Version: 2022-11-28" \
-                "repos/${REPO_SLUG}/statuses/${HEAD_SHA}" --input - >/dev/null || true
+          if [ -s radar-stderr.log ]; then
+            cat radar-stderr.log >&2
           fi
 
           exit "$radar_code"
