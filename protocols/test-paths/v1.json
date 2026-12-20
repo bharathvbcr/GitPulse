@@ -116,6 +116,18 @@
   {
    "path": "UPPER/TESTS/a.py",
    "test": true
+  },
+  {
+   "path": "src/foo_tests.rs",
+   "test": true
+  },
+  {
+   "path": "src/foo.tests.ts",
+   "test": true
+  },
+  {
+   "path": "src/foo-tests.js",
+   "test": true
   }
  ]
 }

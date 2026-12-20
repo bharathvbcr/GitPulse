@@ -266,7 +266,7 @@ fn set_error(message: Option<String>) {
 
 /// The socket path this build would use, whether or not it is bound.
 pub fn socket_path() -> Option<std::path::PathBuf> {
-    Some(crate::tool_config::default_config_dir()?.join(SOCKET_NAME))
+    crate::path_layout::runtime_socket_path(SOCKET_NAME)
 }
 
 /// Brings the listener into line with the user's setting.

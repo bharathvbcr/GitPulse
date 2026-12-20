@@ -42,6 +42,18 @@ function rpmFor(version, rpm) {
 }
 
 /**
+ * The installers a nightly leaves out: it ships what the updater applies (the
+ * macOS app archive, NSIS, AppImage) plus the dmg, and no deb or MSI.
+ *
+ * @param {string} version
+ * @param {string} name
+ * @returns {string[]}
+ */
+function unlessNightly(version, name) {
+  return channelOf(version) === "nightly" ? [] : [name];
+}
+
+/**
  * These are the installers emitted by the current five-runner matrix: twelve
  * for a stable release, ten for a beta (no rpm, see {@link rpmFor}). macOS
  * universal DMG and app archive; Linux RPM/AppImage/deb on x86_64 and
@@ -62,15 +74,62 @@ function rpmFor(version, rpm) {
  * @type {Readonly<Record<string, (version: string) => string[]>>}
  */
 export const PLATFORM_INSTALLERS = Object.freeze({
-  "macos-latest": (version) => [`Waylode_${version}_universal.dmg`, `Waylode_${version}_universal.app.tar.gz`],
+  "macos-latest": (version) => [
+    `Waylode_${version}_universal.dmg`,
+    `Waylode_${version}_universal.app.tar.gz`,
+    ...unlessNightly(version, `Waylode_${version}_universal.pkg`),
+  ],
   "ubuntu-22.04": (version) => [
-    ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, `Waylode_${version}_amd64.deb`,
+    ...rpmFor(version, `Waylode-${version}-1.x86_64.rpm`), `Waylode_${version}_amd64.AppImage`, ...unlessNightly(version, `Waylode_${version}_amd64.deb`),
   ],
   "ubuntu-22.04-arm": (version) => [
-    ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, `Waylode_${version}_arm64.deb`,
+    ...rpmFor(version, `Waylode-${version}-1.aarch64.rpm`), `Waylode_${version}_aarch64.AppImage`, ...unlessNightly(version, `Waylode_${version}_arm64.deb`),
   ],
-  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, `Waylode_${version}_x64_en-US.msi`],
-  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, `Waylode_${version}_arm64_en-US.msi`],
+  "windows-latest": (version) => [`Waylode_${version}_x64-setup.exe`, ...unlessNightly(version, `Waylode_${version}_x64_en-US.msi`)],
+  "windows-11-arm": (version) => [`Waylode_${version}_arm64-setup.exe`, ...unlessNightly(version, `Waylode_${version}_arm64_en-US.msi`)],
+});
+
+/**
+ * The four headless CLI/daemon binaries shipped in each Linux headless `.tar.gz`
+ * bundle (`cargo build --release --locked --no-default-features`). The desktop
+ * GUI binary (`waylode`) is intentionally excluded so cloud/headless Linux hosts
+ * do not need WebKitGTK or desktop libraries.
+ *
+ * @type {readonly string[]}
+ */
+export const HEADLESS_BINARIES = Object.freeze([
+  "waylode-hook",
+  "waylode-mcp",
+  "wayloded",
+  "waylode-ptyd",
+]);
+
+/**
+ * Headless Linux `.tar.gz` bundles produced by the Linux legs of the release
+ * matrix alongside the desktop installers. Keyed by the same runner label as
+ * {@link PLATFORM_INSTALLERS}.
+ *
+ * @type {Readonly<Record<string, (version: string) => string[]>>}
+ */
+export const PLATFORM_HEADLESS_BUNDLES = Object.freeze({
+  "ubuntu-22.04": (version) => [`Waylode_${version}_linux_x86_64_headless.tar.gz`],
+  "ubuntu-22.04-arm": (version) => [`Waylode_${version}_linux_aarch64_headless.tar.gz`],
+});
+
+/**
+ * Headless CLI archives emitted by the `headless-cli` job in release.yml
+ * (`wl`, `wayloded`, `waylode-mcp`, `waylode-hook`, `waylode-ptyd`), keyed by
+ * Rust target triple.
+ *
+ * @type {Readonly<Record<string, (version: string) => string>>}
+ */
+export const HEADLESS_CLI_ARCHIVES = Object.freeze({
+  "x86_64-unknown-linux-musl": (version) => `waylode-cli-${version}-x86_64-unknown-linux-musl.tar.gz`,
+  "aarch64-unknown-linux-musl": (version) => `waylode-cli-${version}-aarch64-unknown-linux-musl.tar.gz`,
+  "aarch64-apple-darwin": (version) => `waylode-cli-${version}-aarch64-apple-darwin.tar.gz`,
+  "x86_64-apple-darwin": (version) => `waylode-cli-${version}-x86_64-apple-darwin.tar.gz`,
+  "x86_64-pc-windows-msvc": (version) => `waylode-cli-${version}-x86_64-pc-windows-msvc.zip`,
+  "aarch64-pc-windows-msvc": (version) => `waylode-cli-${version}-aarch64-pc-windows-msvc.zip`,
 });
 
 /**
@@ -87,8 +146,53 @@ export const PLATFORM_INSTALLERS = Object.freeze({
  */
 export function bundleArgs(platform, version) {
   if (!Object.hasOwn(PLATFORM_INSTALLERS, platform)) throw new Error(`unknown release platform ${JSON.stringify(platform)}`);
+  const channel = channelOf(version);
+  if (channel === "nightly") {
+    // Only what the updater applies; the version has no rpm, deb or MSI form.
+    if (platform.startsWith("ubuntu-")) return ["--bundles", "appimage"];
+    if (platform.startsWith("windows-")) return ["--bundles", "nsis"];
+    return [];
+  }
   return platform.startsWith("ubuntu-") && isPrerelease(version) ? ["--bundles", "deb,appimage"] : [];
 }
+
+/**
+ * The 14 binaries shipped in each unified headless suite archive:
+ * 5 Waylode headless binaries + 6 DevCouncil binaries + 3 Manvi binaries.
+ *
+ * @type {readonly string[]}
+ */
+export const SUITE_BINARIES = Object.freeze([
+  "wl",
+  "wayloded",
+  "waylode-mcp",
+  "waylode-hook",
+  "waylode-ptyd",
+  "devcouncil",
+  "devmap",
+  "dcstore",
+  "dcverify",
+  "dcgrep",
+  "dcredact",
+  "manvi",
+  "manvi-desktop",
+  "anthropic-account",
+]);
+
+/**
+ * Unified headless CLI + sidecar suite archives produced by the `headless-suite`
+ * job in `release.yml`, keyed by target triple.
+ *
+ * @type {Readonly<Record<string, (version: string) => string[]>>}
+ */
+export const PLATFORM_SUITE_ARCHIVES = Object.freeze({
+  "x86_64-unknown-linux-musl": (version) => [`waylode-suite-${version}-x86_64-unknown-linux-musl.tar.gz`],
+  "aarch64-unknown-linux-musl": (version) => [`waylode-suite-${version}-aarch64-unknown-linux-musl.tar.gz`],
+  "aarch64-apple-darwin": (version) => [`waylode-suite-${version}-aarch64-apple-darwin.tar.gz`],
+  "x86_64-apple-darwin": (version) => [`waylode-suite-${version}-x86_64-apple-darwin.tar.gz`],
+  "x86_64-pc-windows-msvc": (version) => [`waylode-suite-${version}-x86_64-pc-windows-msvc.zip`],
+  "aarch64-pc-windows-msvc": (version) => [`waylode-suite-${version}-aarch64-pc-windows-msvc.zip`],
+});
 
 /**
  * @param {string} version
@@ -96,6 +200,59 @@ export function bundleArgs(platform, version) {
  */
 export function expectedInstallerNames(version) {
   return Object.values(PLATFORM_INSTALLERS).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Unified headless suite archive names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedSuiteArchiveNames(version) {
+  return Object.values(PLATFORM_SUITE_ARCHIVES).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Headless CLI archive names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedHeadlessCliNames(version) {
+  return Object.values(HEADLESS_CLI_ARCHIVES).map((name) => name(version)).sort();
+}
+
+/**
+ * Every primary release artifact uploaded by `publish` on stable/beta releases:
+ * desktop installers, headless CLI archives, and unified headless suite archives.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedPublishedArtifactNames(version) {
+  return [...expectedInstallerNames(version), ...expectedHeadlessCliNames(version), ...expectedSuiteArchiveNames(version)].sort();
+}
+
+/**
+ * Headless Linux `.tar.gz` bundle names expected for `version`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedHeadlessBundleNames(version) {
+  return Object.values(PLATFORM_HEADLESS_BUNDLES).flatMap((names) => names(version)).sort();
+}
+
+/**
+ * Every build-produced release asset staged by `build-installers.yml` (all
+ * desktop installers plus the headless Linux bundles), before signing adds
+ * `.sig` files and `update-meta.json`.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function expectedStagedNames(version) {
+  return [...expectedInstallerNames(version), ...expectedHeadlessBundleNames(version)].sort();
 }
 
 /**
@@ -128,41 +285,43 @@ export function inspectBundles({ platform, version, paths }) {
 /**
  * Files the attest stage of release.yml adds once every installer is on the
  * draft: the SHA-256 manifest of every other asset, an SPDX SBOM of the whole
- * build tree (Cargo, npm, Go, Actions) and a CycloneDX SBOM of the Rust graph.
+ * build tree (Cargo, npm, Go, Actions), a CycloneDX SBOM of the Rust graph,
+ * and a keyless Sigstore Cosign bundle for each of those three files.
  *
  * @param {string} version
  */
 export function supplementNames(version) {
+  const checksums = `Waylode_${version}_SHA256SUMS.txt`;
+  const spdx = `Waylode_${version}_sbom.spdx.json`;
+  const cargo = `Waylode_${version}_sbom.cargo.cdx.json`;
   return {
-    checksums: `Waylode_${version}_SHA256SUMS.txt`,
-    spdx: `Waylode_${version}_sbom.spdx.json`,
-    cargo: `Waylode_${version}_sbom.cargo.cdx.json`,
+    checksums,
+    checksumsBundle: `${checksums}.sigstore.json`,
+    spdx,
+    spdxBundle: `${spdx}.sigstore.json`,
+    cargo,
+    cargoBundle: `${cargo}.sigstore.json`,
   };
 }
 
 /**
- * The complete published set: every installer plus every supplement.
+ * The complete published set: every desktop installer, every headless CLI
+ * archive, every unified headless suite archive, signatures, update metadata,
+ * plus every supplement.
  *
  * @param {string} version
  * @returns {string[]}
  */
 export function expectedAssetNames(version) {
-  return [...expectedInstallerNames(version), ...Object.values(supplementNames(version))].sort();
+  return [...expectedUploadNames(version), ...Object.values(supplementNames(version))].sort();
 }
 
 /**
- * Every build-produced release asset staged by release.yml before signing adds
- * `.sig` files, `.asc` files, and `update-meta.json`.
- *
- * @param {string} version
- * @returns {string[]}
- */
-export function expectedStagedNames(version) {
-  return expectedInstallerNames(version);
-}
-
-/**
- * The installers the updater applies, which sign-installers.yml signs.
+ * The installers the updater applies, which release.yml signs: the macOS app
+ * archive, the NSIS installers, the AppImages, and the MSIs of a stable
+ * release (a beta or nightly MSI is never offered as an update; the manifest's
+ * msi key is stable-only). Each gets a detached `.sig` from `tauri signer
+ * sign` in the publish job, the only job that holds the signing key.
  *
  * @param {string} version
  * @returns {string[]}
@@ -175,26 +334,7 @@ export function signedInstallerNames(version) {
 }
 
 /**
- * The signed update metadata of a release.
- *
- * @param {string} version
- */
-export function updateMetaName(version) {
-  return `Waylode_${version}_update-meta.json`;
-}
-
-/**
- * Everything the sign job signs with minisign: updater payloads and update metadata.
- *
- * @param {string} version
- * @returns {string[]}
- */
-export function signedAssetNames(version) {
-  return [...signedInstallerNames(version), updateMetaName(version)].sort();
-}
-
-/**
- * The detached minisign signature asset of each signed asset.
+ * The detached signature asset of each signed installer.
  *
  * @param {string} version
  * @returns {string[]}
@@ -204,7 +344,29 @@ export function expectedSignatureNames(version) {
 }
 
 /**
- * The workflow artifacts the build matrix uploads, one per runner, by exact name.
+ * The signed update metadata of a release: its eligible channels, the platform
+ * payload hashes, the notes hash and the optional min_supported / critical
+ * flags (scripts/sign-updater-assets.mjs writes and signs it).
+ *
+ * @param {string} version
+ */
+export function updateMetaName(version) {
+  return `Waylode_${version}_update-meta.json`;
+}
+
+/**
+ * Everything the sign job signs: the updater payloads and the update metadata.
+ *
+ * @param {string} version
+ * @returns {string[]}
+ */
+export function signedAssetNames(version) {
+  return [...signedInstallerNames(version), updateMetaName(version)].sort();
+}
+
+/**
+ * The workflow artifacts the build matrix uploads, one per runner, by exact
+ * name. Every consumer (sign, publish) downloads exactly these, never a glob.
  *
  * @returns {string[]}
  */
@@ -213,7 +375,12 @@ export function releaseArtifactNames() {
 }
 
 /**
- * Platform key to installer asset name, per version.
+ * Platform key to installer asset name, per version, in the plugin's
+ * `{os}-{arch}-{installer}` form. The macOS archive is universal, so both Mac
+ * architectures name it. Every signed installer has a key: the plugin answers
+ * TargetsNotFound on a machine whose installer has none. The MSI keys exist
+ * only for a stable release: an MSI install is only auto-updated stable to
+ * stable.
  *
  * @param {string} version
  * @returns {Record<string, string>}
@@ -236,7 +403,8 @@ export function platformAssets(version) {
 }
 
 /**
- * Linux installers that receive a detached ASCII-armored GPG signature (`.asc`).
+ * Linux installers that receive a detached ASCII-armored GPG signature (`.asc`)
+ * in the `release-signing` environment before updater signing and publishing.
  *
  * @param {string} version
  * @returns {string[]}
@@ -258,8 +426,11 @@ export function expectedGpgSignatureNames(version) {
 }
 
 /**
- * What the publish job uploads: every staged installer, update metadata,
- * detached minisign `.sig`, and detached Linux GPG `.asc`.
+ * What the publish job uploads: every staged release asset (desktop installers,
+ * including macOS `.pkg` on stable/beta, and headless Linux bundles), every
+ * headless CLI archive and unified headless suite archive on non-nightly
+ * releases, the update metadata, every detached updater `.sig`, and every
+ * detached Linux GPG `.asc`. The attest stage then adds the supplements.
  *
  * @param {string} version
  * @returns {string[]}
@@ -267,158 +438,12 @@ export function expectedGpgSignatureNames(version) {
 export function expectedUploadNames(version) {
   return [
     ...expectedStagedNames(version),
+    ...(channelOf(version) === "nightly" ? [] : expectedHeadlessCliNames(version)),
+    ...(channelOf(version) === "nightly" ? [] : expectedSuiteArchiveNames(version)),
     updateMetaName(version),
     ...expectedSignatureNames(version),
     ...expectedGpgSignatureNames(version),
   ].sort();
-}
-
-/**
- * Checks whether a text payload is a well-formed ASCII-armored detached PGP
- * signature block.
- *
- * @param {string} text
- * @returns {boolean}
- */
-export function verifyArmoredPgpSignature(text) {
-  if (typeof text !== "string") return false;
-  const trimmed = text.trim();
-  if (!trimmed.startsWith("-----BEGIN PGP SIGNATURE-----")) return false;
-  if (!trimmed.endsWith("-----END PGP SIGNATURE-----")) return false;
-  const lines = trimmed.split(/\r?\n/);
-  return lines.length >= 4 && lines.some((line) => /^[A-Za-z0-9+/=]{16,}$/.test(line.trim()));
-}
-
-/**
- * Checks whether a Windows PE executable buffer carries a non-empty
- * Authenticode Certificate Table (DataDirectory[4]) within file bounds.
- *
- * @param {Buffer} buf
- * @returns {boolean}
- */
-export function hasPeAuthenticodeSignature(buf) {
-  if (!Buffer.isBuffer(buf) || buf.length < 0x100) return false;
-  if (buf[0] !== 0x4d || buf[1] !== 0x5a) return false;
-  const peOffset = buf.readUInt32LE(0x3c);
-  if (peOffset + 24 > buf.length) return false;
-  if (buf.subarray(peOffset, peOffset + 4).toString("latin1") !== "PE\0\0") return false;
-  const optOffset = peOffset + 24;
-  if (optOffset + 2 > buf.length) return false;
-  const magic = buf.readUInt16LE(optOffset);
-  const dataDirOffset = magic === 0x10b ? optOffset + 96 : magic === 0x20b ? optOffset + 112 : -1;
-  if (dataDirOffset === -1) return false;
-  const securityDirOffset = dataDirOffset + 4 * 8;
-  if (securityDirOffset + 8 > buf.length) return false;
-  const certOffset = buf.readUInt32LE(securityDirOffset);
-  const certSize = buf.readUInt32LE(securityDirOffset + 4);
-  return certOffset > 0 && certSize >= 8 && certOffset + certSize <= buf.length;
-}
-
-/**
- * Verifies OS-level installer signatures in a staging directory before upload.
- *
- * @param {{
- *   dir: string,
- *   version: string,
- *   platform?: string,
- *   scope?: "all" | "macos" | "windows" | "linux",
- *   gpgVerify?: boolean,
- *   requireAuthenticode?: boolean,
- *   runner?: (cmd: string, args: string[]) => { status: number | null, stdout?: string, stderr?: string },
- * }} options
- * @returns {{ ok: boolean, checked: string[], violations: string[] }}
- */
-export function verifyOsSignatures({
-  dir,
-  version,
-  platform = process.platform,
-  scope = "all",
-  gpgVerify = false,
-  requireAuthenticode = false,
-  runner = (cmd, args) => {
-    const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 });
-    return { status: res.error ? null : res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
-  },
-}) {
-  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
-    return { ok: false, checked: [], violations: [`staging directory does not exist: ${dir}`] };
-  }
-  /** @type {string[]} */
-  const checked = [];
-  /** @type {string[]} */
-  const violations = [];
-  const checkMacos = scope === "all" || scope === "macos";
-  const checkWindows = scope === "all" || scope === "windows";
-  const checkLinux = scope === "all" || scope === "linux";
-
-  if (checkMacos) {
-    for (const name of PLATFORM_INSTALLERS["macos-latest"](version)) {
-      const full = path.join(dir, name);
-      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
-        violations.push(`missing or empty macOS asset: ${name}`);
-        continue;
-      }
-      checked.push(name);
-      if (platform === "darwin" && name.endsWith(".dmg")) {
-        const cs = runner("codesign", ["--verify", "--verbose=2", full]);
-        if (cs.status !== 0) violations.push(`codesign verify failed for ${name}: ${(cs.stderr ?? "").trim()}`);
-        const st = runner("xcrun", ["stapler", "validate", full]);
-        if (st.status !== 0) violations.push(`stapler validate failed for ${name}: ${(st.stderr ?? "").trim()}`);
-      }
-    }
-  }
-  if (checkWindows) {
-    const winAssets = [
-      ...PLATFORM_INSTALLERS["windows-latest"](version),
-      ...PLATFORM_INSTALLERS["windows-11-arm"](version),
-    ];
-    for (const name of winAssets) {
-      const full = path.join(dir, name);
-      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
-        violations.push(`missing or empty Windows asset: ${name}`);
-        continue;
-      }
-      checked.push(name);
-      if (platform === "win32") {
-        const res = runner("signtool.exe", ["verify", "/pa", "/v", full]);
-        if (res.status !== 0) violations.push(`Authenticode verification failed for ${name}: ${(res.stderr ?? "").trim()}`);
-      } else if (requireAuthenticode && name.endsWith(".exe")) {
-        const buf = readFileSync(full);
-        if (!hasPeAuthenticodeSignature(buf)) {
-          violations.push(`missing PE Authenticode signature table in ${name}`);
-        }
-      }
-    }
-  }
-  if (checkLinux) {
-    for (const installer of gpgSignedInstallerNames(version)) {
-      const instPath = path.join(dir, installer);
-      const ascName = `${installer}.asc`;
-      const ascPath = path.join(dir, ascName);
-      if (!existsSync(instPath) || !statSync(instPath).isFile() || statSync(instPath).size === 0) {
-        violations.push(`missing or empty Linux installer: ${installer}`);
-        continue;
-      }
-      if (!existsSync(ascPath) || !statSync(ascPath).isFile() || statSync(ascPath).size === 0) {
-        violations.push(`missing or empty GPG signature: ${ascName}`);
-        continue;
-      }
-      const ascText = readFileSync(ascPath, "utf8");
-      if (!verifyArmoredPgpSignature(ascText)) {
-        violations.push(`malformed ASCII-armored PGP signature: ${ascName}`);
-        continue;
-      }
-      if (gpgVerify) {
-        const res = runner("gpg", ["--batch", "--verify", ascPath, instPath]);
-        if (res.status !== 0) {
-          violations.push(`gpg --verify failed for ${ascName}: ${(res.stderr ?? "").trim()}`);
-          continue;
-        }
-      }
-      checked.push(ascName);
-    }
-  }
-  return { ok: violations.length === 0, checked: checked.sort(), violations };
 }
 
 /** @param {unknown} error */
@@ -1583,10 +1608,221 @@ export function inspectAppBundle({
   }
 }
 
+/**
+ * Checks whether a text payload is a well-formed ASCII-armored detached PGP
+ * signature block.
+ *
+ * @param {string} text
+ * @returns {boolean}
+ */
+export function verifyArmoredPgpSignature(text) {
+  if (typeof text !== "string") return false;
+  const trimmed = text.trim();
+  if (!trimmed.startsWith("-----BEGIN PGP SIGNATURE-----")) return false;
+  if (!trimmed.endsWith("-----END PGP SIGNATURE-----")) return false;
+  const lines = trimmed.split(/\r?\n/);
+  return lines.length >= 4 && lines.some((line) => /^[A-Za-z0-9+/=]{16,}$/.test(line.trim()));
+}
+
+/**
+ * Checks whether a Windows PE executable buffer carries a non-empty
+ * Authenticode Certificate Table (DataDirectory[4]) within file bounds.
+ *
+ * @param {Buffer} buf
+ * @returns {boolean}
+ */
+export function hasPeAuthenticodeSignature(buf) {
+  if (!Buffer.isBuffer(buf) || buf.length < 0x100) return false;
+  if (buf[0] !== 0x4d || buf[1] !== 0x5a) return false; // "MZ"
+  const peOffset = buf.readUInt32LE(0x3c);
+  if (peOffset + 24 > buf.length) return false;
+  if (buf.subarray(peOffset, peOffset + 4).toString("latin1") !== "PE\0\0") return false;
+  const optOffset = peOffset + 24;
+  if (optOffset + 2 > buf.length) return false;
+  const magic = buf.readUInt16LE(optOffset);
+  // PE32 (0x10b): DataDirectory starts at optOffset + 96; PE32+ (0x20b): optOffset + 112.
+  const dataDirOffset = magic === 0x10b ? optOffset + 96 : magic === 0x20b ? optOffset + 112 : -1;
+  if (dataDirOffset === -1) return false;
+  const securityDirOffset = dataDirOffset + 4 * 8; // IMAGE_DIRECTORY_ENTRY_SECURITY = 4
+  if (securityDirOffset + 8 > buf.length) return false;
+  const certOffset = buf.readUInt32LE(securityDirOffset);
+  const certSize = buf.readUInt32LE(securityDirOffset + 4);
+  return certOffset > 0 && certSize >= 8 && certOffset + certSize <= buf.length;
+}
+
+/**
+ * Verifies OS-level installer assets (`.pkg`, `.asc`) and OS signatures in a
+ * staging directory before release upload.
+ *
+ * @param {{
+ *   dir: string,
+ *   version: string,
+ *   platform?: string,
+ *   scope?: "all" | "macos" | "windows" | "linux",
+ *   gpgVerify?: boolean,
+ *   requireAuthenticode?: boolean,
+ *   runner?: (cmd: string, args: string[]) => { status: number | null, stdout?: string, stderr?: string },
+ * }} options
+ * @returns {{ ok: boolean, checked: string[], violations: string[] }}
+ */
+export function verifyOsSignatures({
+  dir,
+  version,
+  platform = process.platform,
+  scope = "all",
+  gpgVerify = false,
+  requireAuthenticode = false,
+  runner = (cmd, args) => {
+    const res = spawnSync(cmd, args, { encoding: "utf8", timeout: 60_000 });
+    return { status: res.error ? null : res.status, stdout: res.stdout ?? "", stderr: res.stderr ?? "" };
+  },
+}) {
+  if (!existsSync(dir) || !statSync(dir).isDirectory()) {
+    return { ok: false, checked: [], violations: [`staging directory does not exist: ${dir}`] };
+  }
+  /** @type {string[]} */
+  const checked = [];
+  /** @type {string[]} */
+  const violations = [];
+
+  const checkMacos = scope === "all" || scope === "macos";
+  const checkWindows = scope === "all" || scope === "windows";
+  const checkLinux = scope === "all" || scope === "linux";
+
+  if (checkMacos) {
+    const macAssets = PLATFORM_INSTALLERS["macos-latest"](version);
+    for (const name of macAssets) {
+      const full = path.join(dir, name);
+      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
+        violations.push(`missing or empty macOS asset: ${name}`);
+        continue;
+      }
+      checked.push(name);
+      if (platform === "darwin") {
+        if (name.endsWith(".dmg")) {
+          const cs = runner("codesign", ["--verify", "--verbose=2", full]);
+          if (cs.status !== 0) violations.push(`codesign verify failed for ${name}: ${(cs.stderr ?? "").trim()}`);
+          const st = runner("xcrun", ["stapler", "validate", full]);
+          if (st.status !== 0) violations.push(`stapler validate failed for ${name}: ${(st.stderr ?? "").trim()}`);
+        } else if (name.endsWith(".pkg")) {
+          const pk = runner("pkgutil", ["--check-signature", full]);
+          if (pk.status !== 0) violations.push(`pkgutil signature check failed for ${name}: ${(pk.stderr ?? "").trim()}`);
+          const st = runner("xcrun", ["stapler", "validate", full]);
+          if (st.status !== 0) violations.push(`stapler validate failed for ${name}: ${(st.stderr ?? "").trim()}`);
+        }
+      }
+    }
+  }
+
+  if (checkWindows) {
+    const winAssets = [
+      ...PLATFORM_INSTALLERS["windows-latest"](version),
+      ...PLATFORM_INSTALLERS["windows-11-arm"](version),
+    ];
+    for (const name of winAssets) {
+      const full = path.join(dir, name);
+      if (!existsSync(full) || !statSync(full).isFile() || statSync(full).size === 0) {
+        violations.push(`missing or empty Windows asset: ${name}`);
+        continue;
+      }
+      checked.push(name);
+      if (platform === "win32") {
+        const res = runner("signtool.exe", ["verify", "/pa", "/v", full]);
+        if (res.status !== 0) violations.push(`Authenticode verification failed for ${name}: ${(res.stderr ?? "").trim()}`);
+      } else if (requireAuthenticode && name.endsWith(".exe")) {
+        const buf = readFileSync(full);
+        if (!hasPeAuthenticodeSignature(buf)) {
+          violations.push(`missing PE Authenticode signature table in ${name}`);
+        }
+      }
+    }
+  }
+
+  if (checkLinux) {
+    for (const installer of gpgSignedInstallerNames(version)) {
+      const instPath = path.join(dir, installer);
+      const ascName = `${installer}.asc`;
+      const ascPath = path.join(dir, ascName);
+      if (!existsSync(instPath) || !statSync(instPath).isFile() || statSync(instPath).size === 0) {
+        violations.push(`missing or empty Linux installer: ${installer}`);
+        continue;
+      }
+      if (!existsSync(ascPath) || !statSync(ascPath).isFile() || statSync(ascPath).size === 0) {
+        violations.push(`missing or empty GPG signature: ${ascName}`);
+        continue;
+      }
+      const ascText = readFileSync(ascPath, "utf8");
+      if (!verifyArmoredPgpSignature(ascText)) {
+        violations.push(`malformed ASCII-armored PGP signature: ${ascName}`);
+        continue;
+      }
+      if (gpgVerify) {
+        const res = runner("gpg", ["--batch", "--verify", ascPath, instPath]);
+        if (res.status !== 0) {
+          violations.push(`gpg --verify failed for ${ascName}: ${(res.stderr ?? "").trim()}`);
+          continue;
+        }
+      }
+      checked.push(ascName);
+    }
+  }
+
+  return { ok: violations.length === 0, checked: checked.sort(), violations };
+}
+
+/**
+ * Inspects a headless Linux `.tar.gz` bundle built by a Linux release leg:
+ * requires exactly the four {@link HEADLESS_BINARIES} at archive root as
+ * regular executable ELF binaries matching the runner's architecture (`x64`
+ * for `ubuntu-22.04`, `arm64` for `ubuntu-22.04-arm`), rejects the desktop
+ * `waylode` binary and any unexpected entries, unsafe paths, or source maps.
+ *
+ * @param {{ archivePath: string, platform: string, maxUnpackedBytes?: number }} input
+ * @returns {{ ok: boolean, invalid: boolean, violations: string[] }}
+ */
+export function inspectHeadlessBundle({ archivePath, platform, maxUnpackedBytes = MAX_UNPACKED_BYTES }) {
+  if (!Object.hasOwn(PLATFORM_HEADLESS_BUNDLES, platform)) {
+    throw new Error(`unknown headless Linux platform ${JSON.stringify(platform)}`);
+  }
+  if (typeof archivePath !== "string" || archivePath.trim() === "") {
+    throw new Error("archivePath must be a non-empty string");
+  }
+  /** @type {"x64" | "arm64"} */
+  const arch = platform.endsWith("-arm") ? "arm64" : "x64";
+  try {
+    const size = statSync(archivePath).size;
+    if (size === 0 || size > MAX_BUNDLE_BYTES) {
+      throw new UnreadableBundle(`bundle size ${size} is outside 1..${MAX_BUNDLE_BYTES}`);
+    }
+    const archive = readFileSync(archivePath);
+    const entries = readTar(gunzipSync(archive, { maxOutputLength: maxUnpackedBytes }));
+    /** @type {string[]} */
+    const violations = [
+      ...unsafeTarPaths(entries),
+      ...judgeTarParents(entries, [...HEADLESS_BINARIES]),
+      ...judgeTarSourceMaps(entries),
+    ];
+    const allowed = new Set(HEADLESS_BINARIES);
+    for (const entry of entries) {
+      const normalized = normalizeTarPath(entry.path);
+      if (entry.type === "dir" && (normalized === "" || normalized === ".")) continue;
+      if (!allowed.has(normalized)) {
+        violations.push(`unexpected: ${normalized || entry.path}`);
+      }
+    }
+    for (const binary of HEADLESS_BINARIES) {
+      violations.push(...judgeTarBinary(entries, binary, binary, judgeElf(arch)));
+    }
+    return { ok: violations.length === 0, invalid: false, violations };
+  } catch (error) {
+    return { ok: false, invalid: true, violations: [`cannot be opened: ${errorMessage(error)}`] };
+  }
+}
+
 /** @param {string[]} argv */
 function parseArgs(argv) {
-  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean }} */
-  const options = { tag: null, jsonPath: null, bundles: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false };
+  /** @type {{ tag: string | null, jsonPath: string | null, bundles: string | null, headlessBundle: string | null, platform: string | null, contents: string | null, app: string | null, universal: boolean, bundleArgs: string | null, verifySignatures: string | null, scope: "all" | "macos" | "windows" | "linux", gpgVerify: boolean, requireAuthenticode: boolean }} */
+  const options = { tag: null, jsonPath: null, bundles: null, headlessBundle: null, platform: null, contents: null, app: null, universal: false, bundleArgs: null, verifySignatures: null, scope: "all", gpgVerify: false, requireAuthenticode: false };
   for (let index = 0; index < argv.length; index += 1) {
     const flag = argv[index];
     if (flag === "--universal") {
@@ -1606,6 +1842,7 @@ function parseArgs(argv) {
     if (flag === "--tag") options.tag = value;
     else if (flag === "--json") options.jsonPath = path.resolve(value);
     else if (flag === "--bundles") options.bundles = value;
+    else if (flag === "--headless-bundle") options.headlessBundle = path.resolve(value);
     else if (flag === "--platform") options.platform = value;
     else if (flag === "--contents") options.contents = path.resolve(value);
     else if (flag === "--app") options.app = path.resolve(value);
@@ -1622,27 +1859,32 @@ function parseArgs(argv) {
   }
   if (options.verifySignatures !== null) {
     if (!options.tag) throw new Error("--verify-signatures needs --tag");
-    if (options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.bundleArgs) {
-      throw new Error("--verify-signatures cannot be combined with --json, --bundles, --platform, --contents, --app or --bundle-args");
+    if (options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents || options.app || options.bundleArgs) {
+      throw new Error("--verify-signatures cannot be combined with --json, --bundles, --headless-bundle, --platform, --contents, --app or --bundle-args");
     }
     return options;
   }
   if (options.bundleArgs !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents || options.app || options.universal) {
+    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents || options.app || options.universal) {
       throw new Error("--bundle-args cannot be combined with another option");
     }
     return options;
   }
   if (options.app !== null) {
-    if (options.tag || options.jsonPath || options.bundles || options.platform || options.contents) {
-      throw new Error("--app cannot be combined with --tag, --json, --bundles, --platform or --contents");
+    if (options.tag || options.jsonPath || options.bundles || options.headlessBundle || options.platform || options.contents) {
+      throw new Error("--app cannot be combined with --tag, --json, --bundles, --headless-bundle, --platform or --contents");
     }
     return options;
   }
   if (options.universal) throw new Error("--universal requires --app");
   if (options.contents !== null) {
     if (!options.tag) throw new Error("--contents needs --tag");
-    if (options.jsonPath || options.bundles || options.platform) throw new Error("--contents cannot be combined with --json, --bundles or --platform");
+    if (options.jsonPath || options.bundles || options.headlessBundle || options.platform) throw new Error("--contents cannot be combined with --json, --bundles, --headless-bundle or --platform");
+    return options;
+  }
+  if (options.headlessBundle !== null) {
+    if (!options.platform) throw new Error("--headless-bundle and --platform are required together");
+    if (options.tag || options.jsonPath || options.bundles) throw new Error("--headless-bundle cannot be combined with --tag, --json or --bundles");
     return options;
   }
   if (options.bundles !== null || options.platform !== null) {
@@ -1678,10 +1920,11 @@ export function usage() {
       { flag: "--tag <tag>".replace(/^"|"$/g, ""), description: "release tag being verified" },
       { flag: "--json <path>".replace(/^"|"$/g, ""), description: "path to the release JSON from the GitHub API" },
       { flag: "--bundles <json> --platform <label>", description: "instead: check one runner's tauri-action artifactPaths against the installers it must upload, at the src-tauri/tauri.conf.json version" },
+      { flag: "--headless-bundle <path> --platform <label>", description: "instead: inspect a headless Linux .tar.gz bundle for exactly the four headless ELF binaries matching <label> (ubuntu-22.04 or ubuntu-22.04-arm) and no GUI binary or source maps" },
       { flag: "--contents <dir> --tag <tag>", description: "instead: open the macOS archive, debs, MSIs and NSIS installers in <dir> and require every src-tauri/Cargo.toml [[bin]] inside with no source maps (needs 7z; the dmg, rpm and AppImage are not opened)" },
       { flag: "--app <path> [--universal]", description: "instead: inspect a built macOS .app bundle directory on disk for every src-tauri/Cargo.toml [[bin]] and no source maps" },
       { flag: "--bundle-args <label>", description: "instead: print the extra `tauri build` arguments that release runner needs at the src-tauri/tauri.conf.json version (`--bundles deb,appimage` on a Linux leg building a beta, which ships no rpm; otherwise nothing)" },
-      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify Linux .asc GPG signatures and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode)" },
+      { flag: "--verify-signatures <dir> --tag <tag>", description: "instead: verify macOS .pkg, Linux .asc GPG signatures, and OS-level signatures in <dir> before release upload (optional: --scope all|macos|windows|linux, --gpg-verify, --require-authenticode)" },
       { flag: "--help, -h".replace(/^"|"$/g, ""), description: "print this message and exit 0" }
     ],
     exits: "0 every expected asset is present · 1 one is missing, lacks a binary or ships source maps · 2 the check could not run",
@@ -1744,6 +1987,14 @@ export function main(argv = process.argv.slice(2)) {
       if (result.invalid) return 2;
       if (!result.ok) return 1;
       console.log("OK: every opened bundle holds every declared binary and no source maps");
+      return 0;
+    }
+    if (options.headlessBundle && options.platform) {
+      const result = inspectHeadlessBundle({ archivePath: options.headlessBundle, platform: options.platform });
+      for (const violation of result.violations) console.error(`FAIL: headless bundle ${violation}`);
+      if (result.invalid) return 2;
+      if (!result.ok) return 1;
+      console.log(`OK: ${path.basename(options.headlessBundle)} holds every headless binary for ${options.platform}`);
       return 0;
     }
     if (options.bundles && options.platform) {

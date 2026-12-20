@@ -25,6 +25,42 @@ fn resolve_open_target(raw: &str) -> Result<PathBuf, String> {
     Ok(canon)
 }
 
+fn resolve_desktop_executable() -> Result<PathBuf, String> {
+    let current = std::env::current_exe()
+        .map_err(|err| format!("cannot locate waylode executable: {err}"))?;
+    let stem = current
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    if !stem.eq_ignore_ascii_case("wl") {
+        return Ok(current);
+    }
+    let desktop_name = if cfg!(windows) {
+        "waylode.exe"
+    } else {
+        "waylode"
+    };
+    if let Some(dir) = current.parent() {
+        let sibling = dir.join(desktop_name);
+        if sibling.is_file() {
+            return Ok(sibling);
+        }
+    }
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"));
+    if let Some(found) = crate::engine::process::find_external_tool_with(
+        "waylode",
+        path_var.as_deref(),
+        home.as_deref(),
+    ) {
+        return Ok(PathBuf::from(found));
+    }
+    Err(
+        "Waylode desktop binary `waylode` not found beside `wl` or on PATH (headless installation)"
+            .into(),
+    )
+}
+
 pub fn run(raw_path: &str) -> i32 {
     let target = match resolve_open_target(raw_path) {
         Ok(p) => p,
@@ -36,8 +72,8 @@ pub fn run(raw_path: &str) -> i32 {
     let target_str = target.to_string_lossy().into_owned();
 
     #[cfg(target_os = "macos")]
-    if let Some(dir) = waylode_lib::tool_config::default_config_dir() {
-        use waylode_lib::desktop::instance::{claim, Claim, Request, CLAIM_DEADLINE};
+    if let Some(dir) = crate::path_layout::runtime_dir() {
+        use crate::desktop::instance::{claim, Claim, Request, CLAIM_DEADLINE};
         if let Claim::Secondary(owner) = claim(&dir, CLAIM_DEADLINE) {
             let pid = owner.owner_pid();
             if let Err(err) = owner.forward(&Request::Open {
@@ -53,17 +89,14 @@ pub fn run(raw_path: &str) -> i32 {
         }
     }
 
-    let exe = match std::env::current_exe() {
+    let exe = match resolve_desktop_executable() {
         Ok(p) => p,
         Err(err) => {
-            let _ = writeln!(
-                std::io::stderr().lock(),
-                "waylode open: cannot locate waylode executable: {err}"
-            );
+            let _ = writeln!(std::io::stderr().lock(), "waylode open: {err}");
             return 1;
         }
     };
-    match waylode_lib::procguard::spawn_detached(&exe, &[OsString::from(&target_str)]) {
+    match crate::procguard::spawn_detached(&exe, &[OsString::from(&target_str)]) {
         Ok(_pid) => 0,
         Err(err) => {
             let _ = writeln!(

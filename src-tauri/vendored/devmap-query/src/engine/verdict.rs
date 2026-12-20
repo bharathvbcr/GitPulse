@@ -172,6 +172,21 @@ impl StoreVerdict for SkeletonReport {
     }
 }
 
+impl StoreVerdict for crate::repo_map::RepoMapReport {
+    fn stamp(&mut self, verdict: &SourceFreshness) {
+        self.source_freshness = verdict.clone();
+    }
+
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+    }
+}
+
 impl StoreVerdict for LiteralReport {
     fn stamp(&mut self, _verdict: &SourceFreshness) {}
 

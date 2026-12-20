@@ -2,14 +2,15 @@
   import { onMount } from "svelte";
   import { sectionShortcutRows, viewShortcutRows } from "../views/viewShortcuts";
   import { featureStore } from "../features/featureStore";
-  import { elementHidden, featureReason, surfaceDisabled } from "../features/clamp";
-  import { resolveKeymap, type KeybindingActionId } from "../keyboard/keymap";
+  import { featureReason } from "../features/clamp";
+  import { UNIFIED_ACTION_CATALOG, type KeybindingSpec } from "../keyboard/keymap";
+  import { validateScopedRebind } from "../keyboard/keymapEditing";
   import {
-    findKeybindingConflicts,
-    formatKeyboardEventAsChord,
-    validateKeybinding,
-  } from "../keyboard/keymapEditing";
-  import { interfaceStore } from "../stores/interfaceStore";
+    canonicalAction,
+    detectKeybindingConflicts,
+    eventToConfigChord,
+    keymapStore,
+  } from "../stores/keymapStore";
   import { fade, scale } from "svelte/transition";
   import { backdropFade, backdropFadeOut, cardScale, cardScaleOut } from "../ui/transitions";
   import { trapFocus } from "../ui/focusTrap";
@@ -34,38 +35,64 @@
   } = $props();
 
   let filterQuery = $state("");
-  let recordingAction = $state<KeybindingActionId | null>(null);
+  let recordingAction = $state<string | null>(null);
   let recordError = $state<string | null>(null);
 
-  const customizableBindings = $derived(
-    resolveKeymap($interfaceStore.keymapOverrides, $hostPlatform.os).filter(
-      (b) => !b.feature || featureReason(b.feature, $featureStore.disabled) === undefined,
-    ),
-  );
+  function scopeFor(spec: KeybindingSpec): "global" | "diff" | "terminal" | "tasks" {
+    return spec.scope === "leader" ? "global" : spec.scope;
+  }
+
+  const customizableBindings = $derived.by(() => {
+    const _state = $keymapStore;
+    const os = $hostPlatform.os;
+    return UNIFIED_ACTION_CATALOG.filter(
+      (spec) => !spec.feature || featureReason(spec.feature, $featureStore.disabled) === undefined,
+    ).map((spec) => {
+      const chord = keymapStore.formattedChordForAction(spec.id, os, scopeFor(spec));
+      return {
+        ...spec,
+        chord: chord ?? "Unbound",
+        overridden: keymapStore.isActionOverridden(spec.id, os),
+      };
+    });
+  });
+
+  const hasAnyOverride = $derived(customizableBindings.some((b) => b.overridden));
+
   const keyConflicts = $derived(
-    findKeybindingConflicts($interfaceStore.keymapOverrides, $hostPlatform.os),
+    detectKeybindingConflicts($keymapStore.keys, $hostPlatform.os === "macos"),
   );
   const conflictedActions = $derived(
-    new Set(keyConflicts.flatMap((c) => c.actionIds)),
+    new Set(keyConflicts.flatMap((c) => c.actions)),
   );
 
-  function captureChord(event: KeyboardEvent, actionId: KeybindingActionId) {
+  function captureChord(event: KeyboardEvent, spec: KeybindingSpec) {
     event.preventDefault();
     event.stopPropagation();
-    if (event.key === "Escape") {
+    if (event.key === "Escape" && !event.metaKey && !event.ctrlKey && !event.altKey && !event.shiftKey) {
       recordingAction = null;
+      recordError = null;
       return;
     }
-    const chord = formatKeyboardEventAsChord(event, $hostPlatform.os);
+    const mac = $hostPlatform.os === "macos";
+    const chord = eventToConfigChord(event, mac);
     if (!chord) return;
-    const verdict = validateKeybinding(actionId, chord, $interfaceStore.keymapOverrides, $hostPlatform.os);
+    const scope = scopeFor(spec);
+    const verdict = validateScopedRebind(
+      scope,
+      spec.id,
+      chord,
+      $keymapStore.keys[scope],
+      $hostPlatform.os,
+      canonicalAction,
+    );
     if (!verdict.ok) {
       // Refused, not stored: the row stays in recording so another chord can be tried.
       recordError = `${chord} was not applied: ${verdict.reason}.`;
       return;
     }
     recordError = null;
-    interfaceStore.setKeymapOverride(actionId, chord);
+    keymapStore.rebindAction(scope, spec.id, chord);
     recordingAction = null;
   }
 
@@ -80,145 +107,171 @@
     shortcuts: ShortcutItem[];
   }
 
-  // A function of the host because the view chord is not the same words on
-  // every host (see viewShortcuts.ts); everything else is authored in macOS
-  // notation and mapped below.
+  const SHEET_DESCRIPTIONS: Readonly<Record<string, string>> = {
+    "palette.open": "Open Command Palette",
+    "settings.open": "Open Settings",
+    "fleet.open": "Open the Fleet dashboard",
+    "agents.open": "Open the Agents plane",
+    "search.find": "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff.",
+    "git.pull": "Pull from remote",
+    "git.push": "Push to remote",
+  };
+
+  function liveRowsForCategories(
+    categories: readonly KeybindingSpec["category"][],
+    os: HostOS,
+    excludeIds?: ReadonlySet<string>,
+  ): ShortcutItem[] {
+    const rows: ShortcutItem[] = [];
+    for (const spec of UNIFIED_ACTION_CATALOG) {
+      if (!categories.includes(spec.category)) continue;
+      if (excludeIds?.has(spec.id)) continue;
+      if (spec.feature && featureReason(spec.feature, $featureStore.disabled) !== undefined) continue;
+      const tokens = keymapStore.chordTokensForAction(spec.id, os, scopeFor(spec));
+      if (!tokens || tokens.length === 0) continue;
+      rows.push({
+        keys: tokens,
+        description: SHEET_DESCRIPTIONS[spec.id] ?? spec.description ?? spec.label,
+      });
+    }
+    return rows;
+  }
+
+  const VIEW_ACTION_IDS = new Set(["view.work", "view.code", "view.history", "view.insights", "view.mavi"]);
+
+  // Managed categories are generated live from the unified keymapStore so custom
+  // rebinds and unbinds appear immediately; static entries cover only surface-local
+  // or OS-level bindings outside the managed catalog.
   function shortcutCategories(os: HostOS): ShortcutCategory[] {
-    return [
-    {
-      title: "Workspace & Tabs",
-      icon: LayoutGrid,
-      shortcuts: [
-        { keys: ["⌘", "O"], description: "Open Repository…" },
-        { keys: ["⌘", "T"], description: "Open Repository… (new tab)" },
-        { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
-        { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
-        { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
-        { keys: ["⌘", ","], description: "Open Settings" },
-        { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
-        { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
-        { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
-        { keys: ["Ctrl", "⇧", "← / →"], description: "Move the focused repository tab left or right" },
-      ],
-    },
-    {
-      title: "Navigation & Command Palette",
-      icon: Search,
-      shortcuts: [
-        { keys: ["⌘", "K"], description: "Open Command Palette" },
-        // Derived, never restated. The hand-written line here promised nine
-        // views ("Files, Graph, Diff, Resolve, Blame, Stack, GitHub, Coverage,
-        // Health") for months after the app consolidated to four — from the
-        // one screen whose entire job is to be right about this.
-        ...viewShortcutRows(os, $featureStore.disabled),
-        ...sectionShortcutRows($featureStore.disabled),
-        ...(surfaceDisabled("fleet", $featureStore.disabled)
-          ? []
-          : [{ keys: ["⌘", "⇧", "F"], description: "Open the Fleet dashboard" }]),
-        ...(surfaceDisabled("agents", $featureStore.disabled)
-          ? []
-          : [{ keys: ["⌘", "⇧", "A"], description: "Open the Agents plane" }]),
-        ...(elementHidden("terminal", $featureStore.disabled)
-          ? []
-          : [{ keys: ["Ctrl", "`"], description: "Toggle the dock" }]),
-        { keys: ["⌥", "⇧", "Z"], description: "Toggle Zen mode" },
-        { keys: ["⌘", "F"], description: "Search commits (switches to History). In Code it searches the open file; in History → Diff, the diff." },
-        { keys: ["?"], description: "Show keyboard shortcuts cheat sheet" },
-        { keys: ["⌘", "⇧", "T"], description: "Toggle dark / light appearance" },
-        { keys: ["⌘", "+"], description: "Zoom in — scales the whole interface" },
-        { keys: ["⌘", "-"], description: "Zoom out — scales the whole interface" },
-        { keys: ["⌘", "0"], description: "Reset the interface scale to 100%" },
-      ],
-    },
-    {
-      title: "Git Operations & Views",
-      icon: GitBranch,
-      shortcuts: [
-        { keys: ["⌘", "R"], description: "Refresh repository status" },
-        { keys: ["⌘", "⇧", "K"], description: "Fetch remotes" },
-        { keys: ["⌘", "⇧", "P"], description: "Pull from remote" },
-        { keys: ["⌘", "⇧", "U"], description: "Push to remote" },
-        { keys: ["⌘", "Enter"], description: "Quick commit in composer" },
-        { keys: ["Esc"], description: "Close modal / dismiss overlay" },
-        { keys: ["↑", "↓"], description: "Navigate commits or branches in list" },
-        { keys: ["Enter"], description: "Select highlighted item or run action" },
-      ],
-    },
-    {
-      title: "Diff",
-      icon: FileDiff,
-      shortcuts: [
+    const _state = $keymapStore;
+    const derivedViewRows = [
+      ...viewShortcutRows(os, $featureStore.disabled),
+    ].map((row) => ({
+      keys: shortcutKeyLabels(row.keys, os),
+      description: shortcutTextLabel(row.description, os),
+    }));
+    const navAndWorkspaceRows = [
+      ...liveRowsForCategories(["Navigation", "Workspace", "Views", "Appearance"], os, VIEW_ACTION_IDS),
+      ...derivedViewRows,
+      ...sectionShortcutRows($featureStore.disabled).map((row) => ({
+        keys: shortcutKeyLabels(row.keys, os),
+        description: shortcutTextLabel(row.description, os),
+      })),
+      {
+        keys: shortcutKeyLabels(["⌘", "⇧", "T"], os),
+        description: "Toggle dark / light appearance",
+      },
+    ];
+    const gitRows = liveRowsForCategories(["Git"], os);
+    const diffRows = [
+      ...liveRowsForCategories(["Diff"], os),
+      ...[
         { keys: ["⌘", "F"], description: "Find in this diff" },
         { keys: ["F3"], description: "Next match (⇧F3 for previous)" },
         { keys: ["Esc"], description: "Close the find bar" },
         { keys: ["Alt", "↑ / ↓"], description: "Previous / next file in this change" },
         { keys: ["Alt", "PgUp / PgDn"], description: "Previous / next block of changes" },
         { keys: ["Alt", "H"], description: "Commit history in the file rail, and back to the files" },
-      ],
-    },
-    {
-      title: "Tasks Board",
-      icon: LayoutGrid,
-      shortcuts: [
-        { keys: ["X"], description: "Select or deselect the focused card" },
-        { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
-        { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
-        { keys: ["⌘", "A"], description: "Select all visible cards" },
-        { keys: ["← / →"], description: "Move focused card to previous / next status column" },
-        { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
-        { keys: ["E"], description: "Quick-enhance focused card" },
-        { keys: ["O"], description: "Open single selected task" },
-        { keys: ["/"], description: "Focus task search filter" },
-        { keys: ["N"], description: "Create a new task" },
-        { keys: ["A"], description: "Focus quick-add field" },
-        { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
-        { keys: ["⌘", "Z"], description: "Undo last card deletion" },
-        { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
-      ],
-    },
-    {
-      title: "Fleet",
-      icon: Layers,
-      shortcuts: [
-        { keys: ["/"], description: "Focus Fleet filter input" },
-        { keys: ["Esc"], description: "Clear Fleet filter or active inspector" },
-        { keys: ["S"], description: "Open Fleet Summary inspector" },
-        { keys: ["P"], description: "Open Fleet Problems inspector" },
-        { keys: ["R"], description: "Rescan all Fleet repositories" },
-        { keys: ["1–9"], description: "Jump to Fleet repository row 1–9" },
-        { keys: ["↑ / ↓"], description: "Navigate Fleet repository rows (Home / End for first / last)" },
-        { keys: ["Enter / Space"], description: "Open selected Fleet repository tab" },
-        { keys: ["Del / Backspace"], description: "Remove selected repository from Fleet" },
-      ],
-    },
-    {
-      title: "Palette Modes",
-      icon: Layers,
-      shortcuts: PALETTE_MODES.map((mode) => ({
-        keys: [mode.prefix],
-        description: `${mode.label} — ${mode.hint}`,
+      ].map((item) => ({
+        keys: shortcutKeyLabels(item.keys, os),
+        description: shortcutTextLabel(item.description, os),
       })),
-    },
     ];
+    const agentRows = liveRowsForCategories(["Agents & Triage"], os);
+
+    return [
+      {
+        title: "Workspace & Tabs",
+        icon: LayoutGrid,
+        shortcuts: [
+          { keys: ["⌘", "O"], description: "Open Repository…" },
+          { keys: ["⌘", "T"], description: "Open Repository… (new tab)" },
+          { keys: ["⌘", "⇧", "O"], description: "Clone repository…" },
+          { keys: ["⌘", "⇧", "W"], description: "Close active repository tab" },
+          { keys: ["⌘", "⇧", "Y"], description: "Reopen closed repository tab" },
+          { keys: ["Ctrl", "Tab"], description: "Cycle to next repository tab" },
+          { keys: ["Ctrl", "⇧", "Tab"], description: "Cycle to previous repository tab" },
+          { keys: ["⌘", "1–9"], description: "Jump to a repository tab; 9 is the last one" },
+          { keys: ["Ctrl", "⇧", "← / →"], description: "Move the focused repository tab left or right" },
+        ].map((item) => ({
+          keys: shortcutKeyLabels(item.keys, os),
+          description: shortcutTextLabel(item.description, os),
+        })),
+      },
+      {
+        title: "Navigation, Views & Appearance",
+        icon: Search,
+        shortcuts: navAndWorkspaceRows,
+      },
+      {
+        title: "Git Operations",
+        icon: GitBranch,
+        shortcuts: gitRows,
+      },
+      {
+        title: "Diff",
+        icon: FileDiff,
+        shortcuts: diffRows,
+      },
+      {
+        title: "Agents & Triage",
+        icon: Layers,
+        shortcuts: agentRows,
+      },
+      {
+        title: "Tasks Board",
+        icon: LayoutGrid,
+        shortcuts: [
+          { keys: ["X"], description: "Select or deselect the focused card" },
+          { keys: ["Space"], description: "Toggle card selection when cards are selected (or with ⌘)" },
+          { keys: ["⇧", "↑ / ↓"], description: "Extend selection across visible cards" },
+          { keys: ["⌘", "A"], description: "Select all visible cards" },
+          { keys: ["← / →"], description: "Move focused card to previous / next status column" },
+          { keys: ["Alt", "↑ / ↓"], description: "Nudge focused card priority higher or lower" },
+          { keys: ["E"], description: "Quick-enhance focused card" },
+          { keys: ["O"], description: "Open single selected task" },
+          { keys: ["/"], description: "Focus task search filter" },
+          { keys: ["N"], description: "Create a new task" },
+          { keys: ["A"], description: "Focus quick-add field" },
+          { keys: ["⌘", "⇧", "C"], description: "Copy selected cards for agent" },
+          { keys: ["⌘", "Z"], description: "Undo last card deletion" },
+          { keys: ["Del / Backspace"], description: "Delete selected card(s)" },
+        ].map((item) => ({
+          keys: shortcutKeyLabels(item.keys, os),
+          description: shortcutTextLabel(item.description, os),
+        })),
+      },
+      {
+        title: "Fleet",
+        icon: Layers,
+        shortcuts: [
+          { keys: ["/"], description: "Focus Fleet filter input" },
+          { keys: ["Esc"], description: "Clear Fleet filter or active inspector" },
+          { keys: ["S"], description: "Open Fleet Summary inspector" },
+          { keys: ["P"], description: "Open Fleet Problems inspector" },
+          { keys: ["R"], description: "Rescan all Fleet repositories" },
+          { keys: ["1–9"], description: "Jump to Fleet repository row 1–9" },
+          { keys: ["↑ / ↓"], description: "Navigate Fleet repository rows (Home / End for first / last)" },
+          { keys: ["Enter / Space"], description: "Open selected Fleet repository tab" },
+          { keys: ["Del / Backspace"], description: "Remove selected repository from Fleet" },
+        ].map((item) => ({
+          keys: shortcutKeyLabels(item.keys, os),
+          description: shortcutTextLabel(item.description, os),
+        })),
+      },
+      {
+        title: "Palette Modes",
+        icon: Layers,
+        shortcuts: PALETTE_MODES.map((mode) => ({
+          keys: [mode.prefix],
+          description: `${mode.label} — ${mode.hint}`,
+        })),
+      },
+    ].filter((cat) => cat.shortcuts.length > 0);
   }
 
-  // The accelerators themselves are bound as CmdOrCtrl and already resolve to
-  // Control off macOS; only this printed reference was wrong. Mapping happens
-  // before filtering so that searching "ctrl" on Windows finds the rows whose
-  // keys are authored as macOS glyphs.
   let platformCategories = $derived([
-    ...shortcutCategories($hostPlatform.os).map((cat) => ({
-      ...cat,
-      shortcuts: cat.shortcuts.map((item) => ({
-        ...item,
-        keys: shortcutKeyLabels(item.keys, $hostPlatform.os),
-        // Descriptions carry glyphs too ("Next match (⇧F3 for previous)"), so
-        // mapping only the key chips would leave macOS notation in the prose.
-        description: shortcutTextLabel(item.description, $hostPlatform.os),
-      })),
-    })),
-    // Already written for this host. A ⌘ on Find would become Ctrl off macOS,
-    // and the terminal's find chord there is Ctrl+Shift, not Ctrl.
+    ...shortcutCategories($hostPlatform.os),
     {
       title: "Terminal",
       icon: SquareTerminal,
@@ -251,7 +304,16 @@
     const isInput =
       target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable);
 
-    if ((e.key === "?" || ((e.metaKey || e.ctrlKey) && e.key === "/")) && !isInput && !isOpen && !isModalOccupied()) {
+    const shortcutsHit = keymapStore.resolveGlobal(e, {
+      isInput: Boolean(isInput),
+      mac: $hostPlatform.os === "macos",
+      disabledFeatures: $featureStore.disabled,
+    });
+    if (
+      (e.key === "?" || (shortcutsHit?.kind === "action" && shortcutsHit.action === "shortcuts.open")) &&
+      !isInput &&
+      !isOpen && !isModalOccupied()
+    ) {
       e.preventDefault();
       isOpen = true;
     } else if (e.key === "Escape" && isOpen) {
@@ -364,11 +426,11 @@
               <div class="text-xs font-semibold text-textPrimary">Customize keybindings</div>
               <p class="text-meta text-textMuted">Click a chord to record a new shortcut (Esc cancels)</p>
             </div>
-            {#if Object.keys($interfaceStore.keymapOverrides).length > 0}
+            {#if hasAnyOverride}
               <button
                 type="button"
                 class="gp-btn text-micro px-2 py-0.5"
-                onclick={() => interfaceStore.resetKeymapOverrides()}
+                onclick={() => keymapStore.resetToDefaults()}
               >
                 Reset all
               </button>
@@ -395,7 +457,7 @@
                     <button
                       type="button"
                       class="gp-keycap text-micro px-2 py-0.5 border-accent text-accent"
-                      onkeydown={(e) => captureChord(e, binding.id)}
+                      onkeydown={(e) => captureChord(e, binding)}
                       onblur={() => (recordingAction = null)}
                     >
                       Press chord…
@@ -415,7 +477,7 @@
                       type="button"
                       class="text-micro text-textMuted hover:text-textPrimary px-1"
                       title="Reset to default"
-                      onclick={() => interfaceStore.setKeymapOverride(binding.id, null)}
+                      onclick={() => keymapStore.resetActionToDefault(binding.id)}
                     >
                       ↺
                     </button>

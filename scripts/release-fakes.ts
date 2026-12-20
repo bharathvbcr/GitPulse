@@ -119,7 +119,13 @@ const sha256 = (text: string) => createHash("sha256").update(text).digest("hex")
 /** Adds a release signed exactly as the sign job signs it (installers, update metadata, signatures). */
 export function addSignedRelease(g: ReturnType<typeof fakeGitHub>, key: TestKey, spec: ReleaseSpec) {
   const { version } = spec;
-  const tag = spec.tag ?? (version.includes("-nightly.") ? `nightly-${version.slice(-8)}` : `v${version}`);
+  const tag =
+    spec.tag ??
+    (version.includes("-nightly.")
+      ? `nightly-${version.slice(-8)}`
+      : version.includes("-labs.")
+        ? `labs-${version}`
+        : `v${version}`);
   const body = spec.notes ?? `Notes for ${version}`;
   const { notes } = notesFor({ version, changelog: null, body });
   const bytes = (name: string) => `bytes of ${name}`;

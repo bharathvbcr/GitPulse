@@ -43,7 +43,7 @@ import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { CHANNELS_WRITTEN, channelOf, compareReleaseVersions, parseNightlyTag, parseReleaseVersion, parseTag, tagForVersion } from "./check-release-version.mjs";
+import { CHANNELS_WRITTEN, channelOf, compareReleaseVersions, parseLabsTag, parseNightlyTag, parseReleaseVersion, parseTag, tagForVersion } from "./check-release-version.mjs";
 import { platformAssets, updateMetaName } from "./check-release-assets.mjs";
 import { notesFor, readTagAnnotation } from "./release-inputs.mjs";
 import { loadUpdaterPubkey, parseUpdaterPublicKey, validateUpdateMeta, verifyUpdaterSignature } from "./sign-updater-assets.mjs";
@@ -60,7 +60,7 @@ export const ROLLING_TAG = "update-channels";
 /** The rolling release's list of withdrawn release tags. */
 export const WITHDRAWN_ASSET = "withdrawn.json";
 
-export const CHANNELS = Object.freeze(["stable", "beta", "nightly"]);
+export const CHANNELS = Object.freeze(["stable", "beta", "labs", "nightly"]);
 export const ACTIONS = Object.freeze(["publish", "halt", "resume", "set-rollout", "withdraw"]);
 
 /** The manifest's extension block carries this schema number. */
@@ -373,8 +373,9 @@ export function loadRelease(context, tag, expectedVersion) {
   if (parseReleaseVersion(version) === null) throw new ReleaseRejected(`release ${tag}: ${metas[0].name} does not name a release version`);
   if (expectedVersion !== undefined && expectedVersion !== version) throw new ReleaseRejected(`release ${tag} is version ${version}, not ${expectedVersion}`);
   if (tagForVersion(version) !== tag) throw new ReleaseRejected(`tag ${tag} is not the tag of version ${version} (${tagForVersion(version)})`);
-  const kind = /** @type {"stable" | "beta" | "nightly"} */ (channelOf(version));
-  if (kind !== "nightly" && !parseTag(tag).ok) throw new ReleaseRejected(`tag ${tag} is not a release tag`);
+  const kind = /** @type {"stable" | "labs" | "beta" | "nightly"} */ (channelOf(version));
+  if (kind === "labs" && !parseLabsTag(tag).ok) throw new ReleaseRejected(`tag ${tag} is not a labs release tag`);
+  if ((kind === "stable" || kind === "beta") && !parseTag(tag).ok) throw new ReleaseRejected(`tag ${tag} is not a release tag`);
   const publicKey = parseUpdaterPublicKey(context.pubkey);
 
   /** @param {string} name */
@@ -433,11 +434,20 @@ function manifestFor(release, channel, state) {
  * @param {Release[]} releases
  * @param {Set<string>} withdrawn
  */
+function isReleaseTag(tag) {
+  return parseTag(tag).ok || parseLabsTag(tag).ok || parseNightlyTag(tag).ok;
+}
+
+function versionFromVersionedTag(tag) {
+  if (tag.startsWith("labs-")) return tag.slice("labs-".length);
+  return tag.slice(1);
+}
+
 function candidateTags(releases, withdrawn) {
   return releases
     .filter((release) => release.draft === false && release.tag_name !== ROLLING_TAG && !withdrawn.has(release.tag_name))
     .map((release) => release.tag_name)
-    .filter((tag) => parseTag(tag).ok || parseNightlyTag(tag).ok);
+    .filter((tag) => isReleaseTag(tag));
 }
 
 /**
@@ -477,7 +487,9 @@ export function recomputeHeads(context, releases, withdrawn, cache) {
     }
     return null;
   };
-  const versioned = tags.filter((tag) => parseTag(tag).ok).sort((a, b) => compareReleaseVersions(b.slice(1), a.slice(1)));
+  const versioned = tags
+    .filter((tag) => parseTag(tag).ok || parseLabsTag(tag).ok)
+    .sort((a, b) => compareReleaseVersions(versionFromVersionedTag(b), versionFromVersionedTag(a)));
   const nightlies = tags.filter((tag) => parseNightlyTag(tag).ok).sort().reverse();
   /** @type {Record<string, LoadedRelease | null>} */
   const heads = {};
@@ -581,7 +593,7 @@ function parseWithdrawn(doc) {
   if (doc === null) return [];
   if (!list || list.schema !== 1 || !Array.isArray(list.withdrawn)) throw new Error(`${WITHDRAWN_ASSET} is malformed`);
   for (const entry of list.withdrawn) {
-    if (typeof entry?.tag !== "string" || !(parseTag(entry.tag).ok || parseNightlyTag(entry.tag).ok)) throw new Error(`${WITHDRAWN_ASSET} names a non-release tag: ${JSON.stringify(entry?.tag)}`);
+    if (typeof entry?.tag !== "string" || !isReleaseTag(entry.tag)) throw new Error(`${WITHDRAWN_ASSET} names a non-release tag: ${JSON.stringify(entry?.tag)}`);
   }
   return /** @type {WithdrawnEntry[]} */ (list.withdrawn);
 }
@@ -620,7 +632,7 @@ export function publishChannelManifests(options) {
 
   // Validate every input of the action before any read or write.
   if (action === "publish" || action === "withdraw") {
-    if (!tag || !(parseTag(tag).ok || parseNightlyTag(tag).ok)) throw new Error(`tag ${JSON.stringify(tag)} is not a release tag (vX.Y.Z, vX.Y.Z-beta.N or nightly-YYYYMMDD)`);
+    if (!tag || !isReleaseTag(tag)) throw new Error(`tag ${JSON.stringify(tag)} is not a release tag (vX.Y.Z, vX.Y.Z-beta.N, labs-X.Y.Z-labs.N or nightly-YYYYMMDD)`);
   }
   if (action === "halt" || action === "resume" || action === "set-rollout") {
     if (!channel || !CHANNELS.includes(channel)) throw new Error(`--channel must be one of ${CHANNELS.join(", ")}`);

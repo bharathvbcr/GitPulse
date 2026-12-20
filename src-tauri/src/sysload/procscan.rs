@@ -1872,6 +1872,90 @@ fn cached_identity(
     ident
 }
 
+/// Cumulative CPU threshold below which a newly spawned non-agent child's full
+/// identity read (`KERN_PROCARGS2` on macOS, `/proc/<pid>/{exe,cmdline,environ}`
+/// on Linux) is deferred until its second observed steady-state tick.
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+const DEFER_IDENTITY_CPU_NS: u64 = 50_000_000;
+
+/// Tracks first-seen `(pid, start_us)` entries for steady-state scans so
+/// newly spawned short-lived low-CPU children skip `KERN_PROCARGS2` / `/proc`
+/// argument reads on tick 1 while surviving children, agent binaries, and
+/// high-CPU builds resolve and cache full [`Identity`] via [`cached_identity`].
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+#[derive(Default)]
+struct DeferredIdentities {
+    /// False during the initial cold baseline scan (preserving one-shot
+    /// `Scanner::os()` callers); true on subsequent steady-state ticks.
+    initialized: bool,
+    /// `pid -> start_us` for owned processes whose full identity read was
+    /// deferred on their first steady-state tick.
+    first_seen: HashMap<i32, u64>,
+}
+
+#[cfg_attr(not(any(target_os = "macos", target_os = "linux")), allow(dead_code))]
+impl DeferredIdentities {
+    fn should_defer(name: &str, cpu_ns: Reading<u64>) -> bool {
+        if name == "memguard" || name_selects_procargs(name) || name_wants_resolved_path(name) {
+            return false;
+        }
+        matches!(cpu_ns, Reading::Value(ns) if ns < DEFER_IDENTITY_CPU_NS)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve(
+        &mut self,
+        cache: &mut IdentityCache,
+        pid: i32,
+        start_us: u64,
+        ours: bool,
+        name: &str,
+        cpu_ns: Reading<u64>,
+        read: impl FnOnce() -> Identity,
+    ) -> Arc<Identity> {
+        if !ours {
+            return cached_identity(cache, pid, start_us, read);
+        }
+        if start_us != 0 {
+            if let Some((cached_start, ident)) = cache.get(&pid) {
+                if *cached_start == start_us {
+                    self.first_seen.remove(&pid);
+                    return ident.clone();
+                }
+            }
+        }
+        if self.initialized && start_us != 0 && Self::should_defer(name, cpu_ns) {
+            match self.first_seen.get(&pid) {
+                Some(&seen_start) if seen_start == start_us => {
+                    // Survived to the second tick: resolve and cache full identity.
+                    self.first_seen.remove(&pid);
+                }
+                _ => {
+                    // First steady-state tick for a newly spawned low-CPU child:
+                    // skip KERN_PROCARGS2 / /proc argument reads.
+                    self.first_seen.insert(pid, start_us);
+                    return Arc::new(Identity::new(name.to_string(), None, Vec::new(), None));
+                }
+            }
+        } else {
+            self.first_seen.remove(&pid);
+        }
+        cached_identity(cache, pid, start_us, read)
+    }
+
+    fn finish_tick(&mut self) {
+        self.initialized = true;
+    }
+
+    fn len(&self) -> usize {
+        self.first_seen.len()
+    }
+
+    fn prune(&mut self, live: &std::collections::HashSet<i32>) {
+        self.first_seen.retain(|pid, _| live.contains(pid));
+    }
+}
+
 /// One process's live facts, for a decision that must re-check them
 /// (the orphan Terminate).
 pub(crate) fn probe_one(pid: i32) -> Option<ProcFacts> {
@@ -4289,7 +4373,7 @@ mod os {
         pid: i32,
         me: u32,
         timebase: (u32, u32),
-        ident: impl FnOnce(&Basic) -> Arc<Identity>,
+        ident: impl FnOnce(&Basic, Reading<u64>) -> Arc<Identity>,
     ) -> Option<ProcFacts> {
         let basic = basic(pid)?;
         // A zombie holds no memory and does no work; it is not a process
@@ -4309,7 +4393,7 @@ mod os {
             ppid: basic.ppid,
             uid: basic.uid,
             start_us: basic.start_us,
-            ident: ident(&basic),
+            ident: ident(&basic, cpu_ns),
             footprint,
             written,
             cpu_ns,
@@ -4460,7 +4544,7 @@ mod os {
     pub(crate) fn probe_one(pid: i32) -> Option<ProcFacts> {
         let me = uid();
         let mut buf = vec![0u8; argmax()];
-        facts(pid, me, timebase(), |basic| {
+        facts(pid, me, timebase(), |basic, _| {
             Arc::new(read_identity(pid, basic, me, &mut buf))
         })
     }
@@ -4475,6 +4559,7 @@ mod os {
         timebase: (u32, u32),
         me: u32,
         cache: super::IdentityCache,
+        deferred: super::DeferredIdentities,
         seen: Vec<i32>,
     }
 
@@ -4486,6 +4571,7 @@ mod os {
                 timebase: timebase(),
                 me: uid(),
                 cache: HashMap::with_capacity(4096),
+                deferred: super::DeferredIdentities::default(),
                 seen: Vec::with_capacity(4096),
             }
         }
@@ -4502,22 +4588,32 @@ mod os {
                     continue;
                 }
                 let cache = &mut self.cache;
+                let deferred = &mut self.deferred;
                 let args = &mut self.args;
-                let fact = facts(pid, me, timebase, |basic| {
-                    super::cached_identity(cache, pid, basic.start_us, || {
-                        read_identity(pid, basic, me, args)
-                    })
+                let fact = facts(pid, me, timebase, |basic, cpu_ns| {
+                    deferred.resolve(
+                        cache,
+                        pid,
+                        basic.start_us,
+                        basic.uid == me,
+                        &basic.name,
+                        cpu_ns,
+                        || read_identity(pid, basic, me, args),
+                    )
                 });
                 if let Some(fact) = fact {
                     self.seen.push(pid);
                     out.push(fact);
                 }
             }
+            self.deferred.finish_tick();
             // Forget processes that are gone, so the cache is bounded by the
             // table rather than by everything that ever ran.
-            if self.cache.len() > self.seen.len() * 2 + 64 {
+            let limit = self.seen.len() * 2 + 64;
+            if self.cache.len() > limit || self.deferred.len() > limit {
                 let live: std::collections::HashSet<i32> = self.seen.iter().copied().collect();
                 self.cache.retain(|pid, _| live.contains(pid));
+                self.deferred.prune(&live);
             }
             Ok(())
         }
@@ -4929,9 +5025,9 @@ mod os {
         dir.uid() == me && environ.uid() == 0
     }
 
-    fn read_identity(pid: i32, name: String, ours: bool) -> Identity {
+    fn read_identity(pid: i32, name: &str, ours: bool) -> Identity {
         if !ours {
-            return Identity::new(name, None, Vec::new(), None);
+            return Identity::new(name.to_string(), None, Vec::new(), None);
         }
         let exec = std::fs::read_link(format!("/proc/{pid}/exe"))
             .ok()
@@ -4959,7 +5055,7 @@ mod os {
             (_, Some(first)) if first.starts_with('/') => Some(first.clone()),
             _ => exec,
         };
-        Identity::new(name, exec, argv, launch)
+        Identity::new(name.to_string(), exec, argv, launch)
     }
 
     fn facts(
@@ -4967,7 +5063,7 @@ mod os {
         me: u32,
         ticks: u64,
         page: u64,
-        ident: impl FnOnce(String, bool, u64) -> Arc<Identity>,
+        ident: impl FnOnce(String, bool, u64, Reading<u64>) -> Arc<Identity>,
     ) -> Option<ProcFacts> {
         let st = stat(pid)?;
         if st.zombie {
@@ -4991,7 +5087,7 @@ mod os {
             ppid: st.ppid,
             uid,
             start_us,
-            ident: ident(st.name, ours, start_us),
+            ident: ident(st.name, ours, start_us, cpu_ns),
             footprint,
             written,
             cpu_ns,
@@ -5055,9 +5151,13 @@ mod os {
     }
 
     pub(crate) fn probe_one(pid: i32) -> Option<ProcFacts> {
-        facts(pid, uid(), clock_ticks(), page_size(), |name, ours, _| {
-            Arc::new(read_identity(pid, name, ours))
-        })
+        facts(
+            pid,
+            uid(),
+            clock_ticks(),
+            page_size(),
+            |name, ours, _, _| Arc::new(read_identity(pid, &name, ours)),
+        )
     }
 
     pub(super) fn pid_ppid_start(pid: i32) -> Option<(i32, u64)> {
@@ -5092,6 +5192,7 @@ mod os {
         ticks: u64,
         page: u64,
         cache: super::IdentityCache,
+        deferred: super::DeferredIdentities,
     }
 
     impl OsSource {
@@ -5102,6 +5203,7 @@ mod os {
                 ticks: clock_ticks(),
                 page: page_size(),
                 cache: HashMap::with_capacity(4096),
+                deferred: super::DeferredIdentities::default(),
             }
         }
     }
@@ -5113,16 +5215,22 @@ mod os {
             let (me, ticks, page) = (self.me, self.ticks, self.page);
             for &pid in &self.pids {
                 let cache = &mut self.cache;
-                let fact = facts(pid, me, ticks, page, |name, ours, start_us| {
-                    super::cached_identity(cache, pid, start_us, || read_identity(pid, name, ours))
+                let deferred = &mut self.deferred;
+                let fact = facts(pid, me, ticks, page, |name, ours, start_us, cpu_ns| {
+                    deferred.resolve(cache, pid, start_us, ours, &name, cpu_ns, || {
+                        read_identity(pid, &name, ours)
+                    })
                 });
                 if let Some(fact) = fact {
                     out.push(fact);
                 }
             }
-            if self.cache.len() > out.len() * 2 + 64 {
+            self.deferred.finish_tick();
+            let limit = out.len() * 2 + 64;
+            if self.cache.len() > limit || self.deferred.len() > limit {
                 let live: std::collections::HashSet<i32> = out.iter().map(|f| f.pid).collect();
                 self.cache.retain(|pid, _| live.contains(pid));
+                self.deferred.prune(&live);
             }
             Ok(())
         }
@@ -9427,6 +9535,122 @@ pub(crate) mod tests {
         cached_identity(&mut cache, 88, 0, || read(CLAUDE));
         cached_identity(&mut cache, 88, 0, || read(CLAUDE));
         assert_eq!(reads.get(), 4);
+    }
+
+    #[test]
+    fn first_tick_low_cpu_child_skips_procargs_until_second_tick_or_threshold() {
+        let mut cache = IdentityCache::new();
+        let mut deferred = DeferredIdentities::default();
+        let reads = std::cell::Cell::new(0);
+        let read = |name: &str, exec: &str| {
+            reads.set(reads.get() + 1);
+            Identity::new(name.into(), Some(exec.into()), Vec::new(), None)
+        };
+
+        // Cold baseline scan populates existing processes immediately.
+        let base = deferred.resolve(
+            &mut cache,
+            10,
+            1_000,
+            true,
+            "git",
+            Reading::Value(1_000_000),
+            || read("git", "/usr/bin/git"),
+        );
+        assert_eq!(base.exec.as_deref(), Some("/usr/bin/git"));
+        assert_eq!(reads.get(), 1);
+        deferred.finish_tick();
+
+        // Steady-state tick 1: newly spawned low-CPU non-agent child triggers 0
+        // KERN_PROCARGS2 / /proc identity reads.
+        let tick1 = deferred.resolve(
+            &mut cache,
+            200,
+            2_000,
+            true,
+            "git",
+            Reading::Value(5_000_000),
+            || read("git", "/usr/bin/git"),
+        );
+        assert_eq!(tick1.name, "git");
+        assert_eq!(tick1.exec, None);
+        assert_eq!(
+            reads.get(),
+            1,
+            "first-tick low-CPU non-agent child must trigger 0 procargs reads"
+        );
+
+        // Tick 2: same (pid, start_us) survives -> resolves and caches full Identity.
+        let tick2 = deferred.resolve(
+            &mut cache,
+            200,
+            2_000,
+            true,
+            "git",
+            Reading::Value(10_000_000),
+            || read("git", "/usr/bin/git"),
+        );
+        assert_eq!(tick2.exec.as_deref(), Some("/usr/bin/git"));
+        assert_eq!(reads.get(), 2);
+
+        // Tick 3: served from cache without another read.
+        let tick3 = deferred.resolve(
+            &mut cache,
+            200,
+            2_000,
+            true,
+            "git",
+            Reading::Value(15_000_000),
+            || read("git", "/usr/bin/git"),
+        );
+        assert_eq!(tick3.exec.as_deref(), Some("/usr/bin/git"));
+        assert_eq!(reads.get(), 2);
+
+        // Known agent binary reads immediately on tick 1 even with 0 CPU.
+        let agent = deferred.resolve(
+            &mut cache,
+            201,
+            3_000,
+            true,
+            "claude",
+            Reading::Value(0),
+            || read("claude", CLAUDE),
+        );
+        assert_eq!(agent.kind, Some(AgentKind::Claude));
+        assert_eq!(reads.get(), 3);
+
+        // Runaway short-lived build exceeding DEFER_IDENTITY_CPU_NS reads on tick 1.
+        let hot = deferred.resolve(
+            &mut cache,
+            202,
+            4_000,
+            true,
+            "rustc",
+            Reading::Value(DEFER_IDENTITY_CPU_NS),
+            || read("rustc", "/usr/bin/rustc"),
+        );
+        assert_eq!(hot.exec.as_deref(), Some("/usr/bin/rustc"));
+        assert_eq!(reads.get(), 4);
+
+        // Recycled PID with a new start_us is deferred again on its first tick
+        // and never inherits the dead process's cached identity.
+        let recycled = deferred.resolve(
+            &mut cache,
+            200,
+            5_000,
+            true,
+            "sh",
+            Reading::Value(1_000_000),
+            || read("sh", "/bin/sh"),
+        );
+        assert_eq!(recycled.name, "sh");
+        assert_eq!(recycled.exec, None);
+        assert_eq!(reads.get(), 4);
+
+        // Pruning drops departed PIDs from first_seen.
+        let live: std::collections::HashSet<i32> = [10, 201].into_iter().collect();
+        deferred.prune(&live);
+        assert_eq!(deferred.len(), 0);
     }
 
     #[test]

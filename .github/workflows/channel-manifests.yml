@@ -1,6 +1,26 @@
 # Publishes the updater's channel manifests (stable.json, beta.json,
 # nightly.json) of a published release to the rolling update-channels release.
 # See scripts/publish-channel-manifests.mjs for what is written and when.
+#
+# Three ways in, one job:
+#   - release: published   a human published a v* draft (stable or beta). A
+#                          draft is not a release the updater can download from,
+#                          so nothing is written until it leaves draft.
+#   - workflow_call        nightly.yml, which publishes its own prerelease with
+#                          GITHUB_TOKEN; a release made that way fires no
+#                          release event, so it calls this directly.
+#   - workflow_dispatch    re-run for one tag, or a channel control. GitHub keeps
+#                          one pending run per concurrency group and drops older
+#                          pending ones, so a manifest write that was dropped is
+#                          redone by dispatching its tag. The publisher is
+#                          idempotent and recomputes every channel from the
+#                          published, signature-valid, non-withdrawn releases.
+#                          `action` is publish | halt | resume | set-rollout |
+#                          withdraw (scripts/publish-channel-manifests.mjs):
+#                          halt, resume and set-rollout rewrite ONE channel at
+#                          its current version; withdraw is the only action
+#                          that can lower a channel. Runbooks:
+#                          docs/RELEASE_CHANNELS.md.
 name: Channel Manifests
 
 on:
@@ -9,7 +29,7 @@ on:
   workflow_call:
     inputs:
       tag:
-        description: 'Published release tag (v* or nightly-YYYYMMDD)'
+        description: 'Published release tag (v*, labs-*, or nightly-YYYYMMDD)'
         required: true
         type: string
       version:
@@ -25,7 +45,7 @@ on:
         type: choice
         options: [publish, halt, resume, set-rollout, withdraw]
       tag:
-        description: 'publish / withdraw: the release tag (v*, or nightly-YYYYMMDD)'
+        description: 'publish / withdraw: the release tag (v*, labs-*, or nightly-YYYYMMDD)'
         required: false
         type: string
       version:
@@ -33,7 +53,7 @@ on:
         required: false
         type: string
       channel:
-        description: 'halt / resume / set-rollout: stable, beta or nightly (the script rejects anything else)'
+        description: 'halt / resume / set-rollout: stable, labs, beta or nightly (the script rejects anything else)'
         required: false
         type: string
       reason:
@@ -45,6 +65,9 @@ on:
         required: false
         type: string
 
+# One literal group for every manifest write, from every caller: the writes are
+# read-modify-write on three shared files. No github.workflow in the key, or a
+# call from nightly.yml would get a group of its own and race this one.
 concurrency:
   group: update-channels-manifests
   cancel-in-progress: false
@@ -55,9 +78,13 @@ permissions:
 jobs:
   publish:
     name: Publish Channel Manifests
-    if: ${{ github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') }}
+    # The only skip is the release event for a tag that is not ours to publish:
+    # nightly-* releases and the rolling update-channels release itself.
+    if: ${{ github.event_name != 'release' || startsWith(github.event.release.tag_name, 'v') || startsWith(github.event.release.tag_name, 'labs-') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
+    # Writes assets of the rolling release only; the publisher refuses any
+    # repository other than this one and any url outside its release downloads.
     permissions:
       contents: write
     env:
@@ -69,6 +96,8 @@ jobs:
       MANIFEST_REASON: ${{ inputs.reason }}
       MANIFEST_ROLLOUT: ${{ inputs.rollout_percent }}
     steps:
+      # Full history and tags: each release's tag annotation (staged-rollout
+      # default) and the CHANGELOG.md at its tag are read from the clone.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -94,3 +123,29 @@ jobs:
           if [ -n "$MANIFEST_REASON" ]; then args+=(--reason "$MANIFEST_REASON"); fi
           if [ -n "$MANIFEST_ROLLOUT" ]; then args+=(--rollout-percent "$MANIFEST_ROLLOUT"); fi
           node scripts/publish-channel-manifests.mjs "${args[@]}"
+
+      - name: Update Winget And Homebrew Manifests
+        if: ${{ env.MANIFEST_ACTION == 'publish' && startsWith(env.MANIFEST_TAG, 'v') }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_version="${MANIFEST_VERSION:-${MANIFEST_TAG#v}}"
+          sums_file="$RUNNER_TEMP/Waylode_${release_version}_SHA256SUMS.txt"
+          gh release download "$MANIFEST_TAG" \
+            --repo "$GH_REPO" \
+            --pattern "Waylode_${release_version}_SHA256SUMS.txt" \
+            --output "$sums_file" \
+            --clobber
+          node scripts/update-package-manifests.mjs \
+            --version "$release_version" \
+            --checksums "$sums_file" \
+            --repo "$GH_REPO"
+          gh release upload "$MANIFEST_TAG" \
+            --repo "$GH_REPO" \
+            --clobber \
+            packaging/winget/vbcr.Waylode.installer.yaml \
+            packaging/winget/vbcr.Waylode.yaml \
+            packaging/winget/vbcr.Waylode.locale.en-US.yaml \
+            packaging/homebrew/waylode.rb

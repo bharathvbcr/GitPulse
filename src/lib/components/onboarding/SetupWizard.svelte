@@ -242,7 +242,7 @@
             {#if $wizard.tool === "manvi"}
               <BrandMark mark="manvi" size={14} class="shrink-0" />
             {/if}
-            <span><span class="font-mono text-textSecondary">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
+            <span><span class="font-mono text-textMuted">{$wizard.tool}</span> — {t("setup.subtitle")}</span>
           </p>
         </div>
         <button
@@ -265,7 +265,7 @@
               class="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-micro whitespace-nowrap transition-colors {$wizard.step === s.id
                 ? 'bg-accent/15 text-textPrimary font-medium'
                 : idx < stepIndex
-                  ? 'text-textSecondary hover:bg-surfaceHover'
+                  ? 'text-textMuted hover:bg-surfaceHover'
                   : 'text-textMuted hover:bg-surfaceHover'}"
               onclick={() => setWizardStep(s.id)}
             >
@@ -306,7 +306,7 @@
         </div>
       </div>
 
-      <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textSecondary">
+      <div class="flex-1 overflow-y-auto px-5 py-4 space-y-3.5 text-xs text-textMuted">
         {#if $wizard.tool === "devmap"}
           <div class="space-y-1.5">
             <p class="gp-label">DevCouncil components</p>
@@ -486,7 +486,7 @@
           <div class="rounded-xl border border-edge bg-background/50 px-3.5 py-3 space-y-2">
             {#if toolStatus?.source_checkout}
               <div class="text-meta font-medium text-textPrimary">Local source checkout detected</div>
-              <p class="font-mono text-micro text-textSecondary break-all">{toolStatus.source_checkout}</p>
+              <p class="font-mono text-micro text-textMuted break-all">{toolStatus.source_checkout}</p>
               <p class="text-meta text-textMuted">
                 Waylode can build directly from this checkout without re-downloading source.
               </p>
@@ -504,7 +504,7 @@
               Pick parent folder
             </button>
             {#if cloneParent}
-              <span class="font-mono text-micro text-textSecondary break-all">{cloneParent}</span>
+              <span class="font-mono text-micro text-textMuted break-all">{cloneParent}</span>
               <button type="button" class="gp-btn text-meta" onclick={() => void doClone()}>Clone</button>
             {/if}
           </div>
@@ -536,7 +536,7 @@
                       {/if}
                       {#if !req.satisfies && remediation}
                         <div class="pt-1 space-y-1">
-                          <p class="text-micro text-textSecondary">{remediation.installHint}</p>
+                          <p class="text-micro text-textMuted">{remediation.installHint}</p>
                           {#if remediation.command}
                             <div class="flex items-center gap-2 rounded-lg bg-surfaceHover/50 px-2.5 py-1.5">
                               <code class="font-mono text-micro text-textPrimary flex-1 break-all">{remediation.command}</code>

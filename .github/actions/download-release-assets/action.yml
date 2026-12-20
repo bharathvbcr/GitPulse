@@ -3,7 +3,8 @@ description: >-
   Downloads the build matrix's installer artifacts by EXACT name, one step per
   runner, into one directory. Never a glob or a pattern: a stray or look-alike
   artifact must not be able to join the set that gets signed or published. The
-  names are owned by releaseArtifactNames() in scripts/check-release-assets.mjs.
+  names are owned by releaseArtifactNames() in scripts/check-release-assets.mjs
+  (scripts/channel-workflows.test.ts pins this list to it).
 inputs:
   path:
     description: Directory the installers are downloaded into

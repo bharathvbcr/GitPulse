@@ -118,13 +118,13 @@ describe("publish", () => {
     const g = setup();
     add(g, { version: "0.2.6", minSupported: "0.2.0", critical: true });
     const result = publish(g, "v0.2.6");
-    expect(result.plan.map((p) => [p.channel, p.write])).toEqual([["stable", true], ["beta", true], ["nightly", true]]);
-    for (const channel of ["stable", "beta", "nightly"]) {
+    expect(result.plan.map((p) => [p.channel, p.write])).toEqual([["stable", true], ["beta", true], ["labs", true], ["nightly", true]]);
+    for (const channel of ["stable", "beta", "labs", "nightly"]) {
       const file = g.channelFile(channel);
       expect(file.version).toBe("0.2.6");
       expect(file.waylode).toMatchObject({ channel, halted: false, rollout: { percent: 100 } });
       const meta = JSON.parse(Buffer.from(file.waylode.meta, "base64").toString());
-      expect(meta).toMatchObject({ schema: 1, version: "0.2.6", channels: ["stable", "beta", "nightly"], min_supported: "0.2.0", critical: true });
+      expect(meta).toMatchObject({ schema: 1, version: "0.2.6", channels: ["stable", "beta", "labs", "nightly"], min_supported: "0.2.0", critical: true });
     }
     expect(g.asset("stable.json.next")).toBeUndefined();
   });
@@ -332,7 +332,7 @@ describe("no rollback", () => {
     expect(g.asset("beta.json.next")).toBeDefined();
     g.state.hook = undefined;
     publish(g, "v0.2.6");
-    for (const channel of ["stable", "beta", "nightly"]) expect(g.channelVersion(channel)).toBe("0.2.6");
+    for (const channel of ["stable", "beta", "labs", "nightly"]) expect(g.channelVersion(channel)).toBe("0.2.6");
     expect(g.releases.get(ROLLING_TAG)!.assets.some((a) => a.name.endsWith(".next"))).toBe(false);
   });
 
@@ -430,11 +430,11 @@ describe("withdraw", () => {
     return g;
   };
 
-  it("recomputes all three channels to the highest valid non-withdrawn release, lowering them", () => {
+  it("recomputes all four channels to the highest valid non-withdrawn release, lowering them", () => {
     const g = twoReleases();
     const result = run(g, { action: "withdraw", tag: "v0.2.6", reason: "data loss" });
-    for (const channel of ["stable", "beta", "nightly"]) expect(g.channelVersion(channel), channel).toBe("0.2.5");
-    expect(result.plan.map((p) => p.write)).toEqual([true, true, true]);
+    for (const channel of ["stable", "beta", "labs", "nightly"]) expect(g.channelVersion(channel), channel).toBe("0.2.5");
+    expect(result.plan.map((p) => p.write)).toEqual([true, true, true, true]);
     expect(JSON.parse(g.asset(WITHDRAWN_ASSET)!.bytes)).toEqual({ schema: 1, withdrawn: [{ tag: "v0.2.6", reason: "data loss" }] });
   });
 
@@ -499,5 +499,39 @@ describe("arguments", () => {
     expect(() => parseArgs(["--action", "nuke", "--tag", "v1.0.0"])).toThrow(/--action must be one of/);
     expect(() => parseArgs(["--tag"])).toThrow(/requires a value/);
     expect(() => parseArgs(["--bogus"])).toThrow(/unknown argument/);
+  });
+});
+
+describe("labs channel support", () => {
+  it("publishes, halts, resumes, sets rollout, and withdraws across the labs channel", () => {
+    const g = setup();
+    add(g, { version: "0.2.6-beta.1" });
+    publish(g, "v0.2.6-beta.1");
+    expect(g.channelVersion("labs")).toBe("0.2.6-beta.1");
+    expect(g.channelVersion("beta")).toBe("0.2.6-beta.1");
+
+    add(g, { version: "0.2.6-labs.1" });
+    publish(g, "labs-0.2.6-labs.1");
+    expect(g.channelVersion("labs")).toBe("0.2.6-labs.1");
+    expect(g.channelVersion("nightly")).toBe("0.2.6-labs.1");
+    expect(g.channelVersion("beta")).toBe("0.2.6-beta.1");
+    expect(g.channelVersion("stable")).toBeNull();
+
+    run(g, { action: "halt", channel: "labs", reason: "labs regression" });
+    expect(g.channelFile("labs").waylode).toMatchObject({
+      channel: "labs",
+      halted: true,
+      halt_reason: "labs regression",
+    });
+
+    run(g, { action: "resume", channel: "labs" });
+    expect(g.channelFile("labs").waylode.halted).toBe(false);
+
+    run(g, { action: "set-rollout", channel: "labs", rolloutPercent: "25" });
+    expect(g.channelFile("labs").waylode.rollout.percent).toBe(25);
+
+    run(g, { action: "withdraw", tag: "labs-0.2.6-labs.1", reason: "withdraw labs" });
+    expect(g.channelVersion("labs")).toBe("0.2.6-beta.1");
+    expect(g.channelVersion("nightly")).toBe("0.2.6-beta.1");
   });
 });

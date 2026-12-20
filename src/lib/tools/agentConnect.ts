@@ -11,6 +11,24 @@ import { buildDevcouncilInstallCommand } from "./devcouncilInstall";
 
 export type ConnectActionKind = "link" | "register";
 export type ConnectActionState = "todo" | "done" | "blocked";
+export type CommandMode = "portable" | "absolute";
+export type PathProbeStatus = "ok" | "missing" | "shadowed";
+
+export interface PathProbeResult {
+  status: PathProbeStatus;
+  local_bin: string;
+  shadowed_by: string | null;
+  detail: string;
+  remediation_commands: string[];
+}
+
+export interface ConnectOptions {
+  command_mode?: CommandMode;
+  allow_missing_path?: boolean;
+  agents?: string[];
+  claude_config_dirs?: string[];
+  all_claude_profiles?: boolean;
+}
 
 export interface ConnectAction {
   id: string;
@@ -26,6 +44,7 @@ export interface ConnectAction {
    * registration or a link, remove an older copy. Connect never runs them.
    */
   commands: string[];
+  claude_config_dir?: string | null;
 }
 
 export interface AgentCommand {
@@ -45,6 +64,8 @@ export interface ConnectPlan {
   agents_found: string[];
   agent_commands: AgentCommand[];
   actions: ConnectAction[];
+  command_mode?: CommandMode;
+  path_probe?: PathProbeResult | null;
 }
 
 export interface ConnectResult {
@@ -58,12 +79,16 @@ export interface ConnectOutcome {
   plan: ConnectPlan;
 }
 
-export function getAgentConnectPlan(): Promise<ConnectPlan> {
-  return invoke<ConnectPlan>("cmd_agent_connect_plan");
+export function getAgentConnectPlan(options?: ConnectOptions): Promise<ConnectPlan> {
+  return options
+    ? invoke<ConnectPlan>("cmd_agent_connect_plan", { options })
+    : invoke<ConnectPlan>("cmd_agent_connect_plan");
 }
 
-export function applyAgentConnect(): Promise<ConnectOutcome> {
-  return invoke<ConnectOutcome>("cmd_agent_connect_apply");
+export function applyAgentConnect(options?: ConnectOptions): Promise<ConnectOutcome> {
+  return options
+    ? invoke<ConnectOutcome>("cmd_agent_connect_apply", { options })
+    : invoke<ConnectOutcome>("cmd_agent_connect_apply");
 }
 
 /** Applying is only offered when something would change. */

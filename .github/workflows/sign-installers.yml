@@ -413,7 +413,6 @@ jobs:
             gpg --batch --yes --armor --detach-sign --output "${SUMS_FILE}.asc" "$SUMS_FILE"
           fi
           gpg --batch --verify "${SUMS_FILE}.asc" "$SUMS_FILE"
-
       - name: Upload Signatures And Update Metadata
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
@@ -432,7 +431,6 @@ jobs:
           path: ${{ runner.temp }}/checksums-signed/Waylode_*_SHA256SUMS.txt.asc
           if-no-files-found: error
           retention-days: 1
-
       - name: Upload Signed OS Installers
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:

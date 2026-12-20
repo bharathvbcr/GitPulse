@@ -101,11 +101,65 @@ $(printf '%s\n' "$listing" | head -20 | sed 's/^/        /')$([ "$count" -gt 20 
   fi
 }
 
+# Runs Waylode's 3-layer collision radar on non-tag branch pushes when
+# `waylode-worktree` is available on PATH or configured via WAYLODE_WORKTREE_BIN.
+# Opt out via WAYLODE_SKIP_RADAR_HOOK=1 or `git push --no-verify`.
+check_collision_radar() {
+  local local_ref=$1
+  if [ "${WAYLODE_SKIP_RADAR_HOOK:-0}" = "1" ] || [ "${WAYLODE_SKIP_RADAR_HOOK:-}" = "true" ]; then
+    return 0
+  fi
+
+  local branch=${local_ref#refs/heads/}
+  local radar_bin=""
+  if [ -n "${WAYLODE_WORKTREE_BIN:-}" ]; then
+    if [ -x "$WAYLODE_WORKTREE_BIN" ]; then
+      radar_bin="$WAYLODE_WORKTREE_BIN"
+    else
+      fail "WAYLODE_WORKTREE_BIN='$WAYLODE_WORKTREE_BIN' is not executable.
+        Fix WAYLODE_WORKTREE_BIN, opt out with WAYLODE_SKIP_RADAR_HOOK=1, or bypass with:  git push --no-verify"
+      return 0
+    fi
+  elif command -v waylode-worktree >/dev/null 2>&1; then
+    radar_bin=$(command -v waylode-worktree)
+  else
+    return 0
+  fi
+
+  local radar_err radar_out radar_code=0
+  radar_err=$(mktemp "${TMPDIR:-/tmp}/gitpulse-pre-push-radar.XXXXXX")
+  radar_out=$("$radar_bin" --json radar --repo "$repo_root" --fail-on odb,claim --branch "$branch" 2>"$radar_err") || radar_code=$?
+  local err_text
+  err_text=$(cat "$radar_err")
+  rm -f "$radar_err"
+
+  case $radar_code in
+    0) ;;
+    10)
+      fail "$local_ref has active collisions on branch '$branch':
+        ${err_text:-$radar_out}
+        Inspect with:  waylode-worktree radar --repo \"$repo_root\" --branch \"$branch\"
+        Opt out for this push with:  WAYLODE_SKIP_RADAR_HOOK=1 git push
+        Override deliberately with:  git push --no-verify"
+      ;;
+    *)
+      fail "waylode-worktree radar failed for '$branch' (exit $radar_code):
+        ${err_text:-$radar_out}
+        Opt out for this push with:  WAYLODE_SKIP_RADAR_HOOK=1 git push
+        Override deliberately with:  git push --no-verify"
+      ;;
+  esac
+}
+
 while read -r local_ref local_sha _remote_ref remote_sha; do
   # A deletion pushes the zero oid; there is nothing to build.
   [ "$local_sha" = "$zero" ] && continue
   check_identities "$local_ref" "$local_sha" "$remote_sha"
   case "$local_ref" in
+    refs/heads/*)
+      check_collision_radar "$local_ref"
+      continue
+      ;;
     refs/tags/v*) ;;
     *) continue ;;
   esac

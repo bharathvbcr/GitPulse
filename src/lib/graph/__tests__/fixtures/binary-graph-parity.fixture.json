@@ -1,0 +1,367 @@
+{
+  "multi_branch": {
+    "binary_hex": "475042470100000009000000070000000800000008000000030000000300000002000000010000008c0000007b0000003e00000028000000ce0100000000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000f153650000000000000005010001000000000401000100000000050000000401000202000001000000010000000000020000000000000002000000030000000400000005000000070000000800000008000000020000000100004002000000020000000100000001000000010000c0010000800000000001000100010001000000000000000100000000000000000000000000000000000100000006000000060000000400000007000000000000000100000001000000000000000100000002000000000000000000000000000000000000000000000a000000000000000000000000000000000000000900000000000000000000000000000000000000080000000000000000000000000000000000000007000000000000000000000000000000000000000600000000000000000000000000000000000000050000000000000000000000000000000000000004000000001400000027000000340000004600000060000000700000007b0000004d65726765206665617420696e746f206d61696e666561743a207365636f6e6420636f6d6d69746d61696e3a20616476616e6365666561743a20666972737420636f6d6d69744d6572676520776974682064616e676c696e6720706172656e747368616c6c6f7720626f756e64617279726f6f7420636f6d6d69740000000000030000001200000017000000280000002d0000003e000000416461616461406578616d706c652e636f6d47726163656772616365406578616d706c652e636f6d4c696e75736c696e7573406578616d706c652e636f6d00000600000007000000000000002800000028000000303030303030303030303030303030303030303030303030303030303030303030303030303365377b22686561645f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2272656673223a5b7b226e616d65223a226d61696e222c226b696e64223a226c6f63616c222c22636f6d6d69745f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2269735f68656164223a747275657d2c7b226e616d65223a226f726967696e2f66656174222c226b696e64223a2272656d6f7465222c22636f6d6d69745f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303039222c2269735f68656164223a66616c73652c2272656d6f7465223a226f726967696e227d5d2c227761726e696e6773223a5b2270726f6265206465677261646564225d2c226e6f7469636573223a5b22332068696464656e20636f6d6d697473225d2c226d61696e6c696e655f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c226d61696e6c696e655f6e616d65223a226d61696e222c2267726170685f746f6b656e223a22746f6b2d7061726974792d31227d",
+    "expected": {
+      "graph_token": "tok-parity-1",
+      "has_more": true,
+      "head_id": "000000000000000000000000000000000000000a",
+      "mainline_id": "000000000000000000000000000000000000000a",
+      "mainline_name": "main",
+      "notices": [
+        "3 hidden commits"
+      ],
+      "refs": [
+        {
+          "commit_id": "000000000000000000000000000000000000000a",
+          "is_head": true,
+          "kind": "local",
+          "name": "main"
+        },
+        {
+          "commit_id": "0000000000000000000000000000000000000009",
+          "is_head": false,
+          "kind": "remote",
+          "name": "origin/feat",
+          "remote": "origin"
+        }
+      ],
+      "rows": [
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 2
+            },
+            {
+              "color_index": 1,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": true,
+              "to_lane": 1,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "000000000000000000000000000000000000000a",
+          "is_mainline": true,
+          "is_merge": true,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000008",
+            "0000000000000000000000000000000000000009"
+          ],
+          "summary": "Merge feat into main",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0,
+            1
+          ],
+          "active_lanes": [
+            0,
+            1
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 1,
+          "connections": [
+            {
+              "color_index": 1,
+              "from_lane": 1,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 1,
+              "to_row_offset": 2
+            }
+          ],
+          "id": "0000000000000000000000000000000000000009",
+          "is_mainline": false,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 1,
+          "parent_ids": [
+            "0000000000000000000000000000000000000007"
+          ],
+          "summary": "feat: second commit",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0,
+            1
+          ],
+          "active_lanes": [
+            0,
+            1
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 2
+            }
+          ],
+          "id": "0000000000000000000000000000000000000008",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000006"
+          ],
+          "summary": "main: advance",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0,
+            1
+          ],
+          "active_lanes": [
+            0,
+            1
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 1,
+          "connections": [
+            {
+              "color_index": 1,
+              "from_lane": 1,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000007",
+          "is_mainline": false,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 1,
+          "parent_ids": [
+            "0000000000000000000000000000000000000006"
+          ],
+          "summary": "feat: first commit",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            },
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": true,
+              "is_merge": true,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000006",
+          "is_mainline": true,
+          "is_merge": true,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "0000000000000000000000000000000000000005",
+            "00000000000000000000000000000000000003e7"
+          ],
+          "summary": "Merge with dangling parent",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": true,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "0000000000000000000000000000000000000005",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            ""
+          ],
+          "summary": "shallow boundary",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            2
+          ],
+          "active_lanes": [
+            1
+          ],
+          "author_email": "linus@example.com",
+          "author_name": "Linus",
+          "color_index": 2,
+          "connections": [],
+          "id": "0000000000000000000000000000000000000004",
+          "is_mainline": false,
+          "is_merge": false,
+          "is_root": true,
+          "lane": 1,
+          "parent_ids": [],
+          "summary": "root commit",
+          "timestamp": 1700000000
+        }
+      ],
+      "unchanged": false,
+      "warnings": [
+        "probe degraded"
+      ],
+      "window_unchanged": false
+    }
+  },
+  "non_sha1": {
+    "binary_hex": "47504247010000000000000002000000010000000100000001000000020000000000000000000000040000000700000028000000000000007a0000000000000000f153650000000000f153650000000000000004000000060000010000000000010000000100000001000000000000000000000002000000000000000000000000000000020000000400000063326331000000000300000007000000746970726f6f74000000000003000000120000001700000028000000416461616461406578616d706c652e636f6d47726163656772616365406578616d706c652e636f6d7b22686561645f6964223a226332222c2272656673223a5b5d2c227761726e696e6773223a5b5d2c226e6f7469636573223a5b5d2c226d61696e6c696e655f6964223a6e756c6c2c226d61696e6c696e655f6e616d65223a6e756c6c2c2267726170685f746f6b656e223a22746f6b2d6e6f6e2d73686131227d",
+    "expected": {
+      "graph_token": "tok-non-sha1",
+      "has_more": false,
+      "head_id": "c2",
+      "mainline_id": null,
+      "mainline_name": null,
+      "notices": [],
+      "refs": [],
+      "rows": [
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "ada@example.com",
+          "author_name": "Ada",
+          "color_index": 0,
+          "connections": [
+            {
+              "color_index": 0,
+              "from_lane": 0,
+              "is_dangling": false,
+              "is_merge": false,
+              "to_lane": 0,
+              "to_row_offset": 1
+            }
+          ],
+          "id": "c2",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": false,
+          "lane": 0,
+          "parent_ids": [
+            "c1"
+          ],
+          "summary": "tip",
+          "timestamp": 1700000000
+        },
+        {
+          "active_lane_colors": [
+            0
+          ],
+          "active_lanes": [
+            0
+          ],
+          "author_email": "grace@example.com",
+          "author_name": "Grace",
+          "color_index": 0,
+          "connections": [],
+          "id": "c1",
+          "is_mainline": true,
+          "is_merge": false,
+          "is_root": true,
+          "lane": 0,
+          "parent_ids": [],
+          "summary": "root",
+          "timestamp": 1700000000
+        }
+      ],
+      "unchanged": false,
+      "warnings": [],
+      "window_unchanged": false
+    }
+  },
+  "unchanged": {
+    "binary_hex": "4750424701000000020000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0000000000000007b22686561645f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2272656673223a5b5d2c227761726e696e6773223a5b5d2c226e6f7469636573223a5b5d2c226d61696e6c696e655f6964223a6e756c6c2c226d61696e6c696e655f6e616d65223a6e756c6c2c2267726170685f746f6b656e223a22746f6b2d7061726974792d31227d",
+    "expected": {
+      "graph_token": "tok-parity-1",
+      "has_more": false,
+      "head_id": "000000000000000000000000000000000000000a",
+      "mainline_id": null,
+      "mainline_name": null,
+      "notices": [],
+      "refs": [],
+      "rows": [],
+      "unchanged": true,
+      "warnings": [],
+      "window_unchanged": false
+    }
+  },
+  "window_unchanged": {
+    "binary_hex": "4750424701000000040000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000a0000000000000007b22686561645f6964223a2230303030303030303030303030303030303030303030303030303030303030303030303030303061222c2272656673223a5b5d2c227761726e696e6773223a5b5d2c226e6f7469636573223a5b5d2c226d61696e6c696e655f6964223a6e756c6c2c226d61696e6c696e655f6e616d65223a6e756c6c2c2267726170685f746f6b656e223a22746f6b2d7061726974792d32227d",
+    "expected": {
+      "graph_token": "tok-parity-2",
+      "has_more": false,
+      "head_id": "000000000000000000000000000000000000000a",
+      "mainline_id": null,
+      "mainline_name": null,
+      "notices": [],
+      "refs": [],
+      "rows": [],
+      "unchanged": false,
+      "warnings": [],
+      "window_unchanged": true
+    }
+  }
+}
