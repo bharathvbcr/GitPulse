@@ -150,11 +150,7 @@ export const RUNG_LABELS: Record<InstallRung, { title: string; detail: string }>
   },
   prebuilt_release: {
     title: "Prebuilt release",
-    detail: "Checksum-verified archive downloaded into Waylode's bin folder",
-  },
-  toolchain_remote: {
-    title: "Install via toolchain",
-    detail: "Builds the pinned commit directly with Cargo or Go (no clone needed)",
+    detail: "Checksum-verified archive pinned in waylode-dist-manifest.json and downloaded into Waylode's bin folder",
   },
   local_checkout: {
     title: "Build from local checkout",

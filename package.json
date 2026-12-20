@@ -43,6 +43,7 @@
     "check:coverage": "node scripts/check-coverage-floor.mjs",
     "check:workflows": "node scripts/check-workflows.mjs",
     "check:vendor-schema": "node scripts/check-vendor-schema.mjs",
+    "check:dist-manifest": "node scripts/sync-sidecar-manifest.mjs --check",
     "check:sidecar-smoke": "node scripts/check-sidecar-smoke.mjs",
     "check:schema-parity": "node scripts/check-schema-parity.mjs",
     "gen:docs": "node scripts/gen-docs.mjs",
