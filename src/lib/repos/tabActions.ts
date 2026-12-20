@@ -651,20 +651,28 @@ export function createTabActions(deps: TabActionsDeps) {
     watchCoordinator.onActivated(session.path);
     statusPoller.resetDuration();
     statusPoller.rearm();
-    if (!extras.force) await watchCoordinator.noteTabActivated(session.path);
-    await watchCoordinator.acquireWatch(id, session.path, true);
-    if (
+    const shouldHydrate =
       extras.force ||
       refreshOwed ||
-      !hydration.snapshotIsFresh(id, activation.generation)
-    ) {
+      !hydration.snapshotIsFresh(id, activation.generation);
+    const activationTasks: Array<Promise<void>> = [];
+    if (!extras.force) {
+      activationTasks.push(watchCoordinator.noteTabActivated(session.path));
+    }
+    activationTasks.push(watchCoordinator.acquireWatch(id, session.path, true));
+    if (shouldHydrate) {
       if (extras.bootMinimal) {
         deferredSecondaryTabId = id;
-        await hydration.hydrate(id, session.path, activation.generation, "boot");
+        activationTasks.push(
+          hydration.hydrate(id, session.path, activation.generation, "boot"),
+        );
       } else {
-        await hydration.hydrate(id, session.path, activation.generation);
+        activationTasks.push(
+          hydration.hydrate(id, session.path, activation.generation),
+        );
       }
     }
+    await Promise.all(activationTasks);
     statusPoller.ensure();
     deps.flushPersist();
   }

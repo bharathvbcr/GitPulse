@@ -6,9 +6,9 @@
   import { AlertTriangle, Coins } from "@lucide/svelte";
   import {
     computeLiveSpendHud,
+    fetchSpendSummaryWhenReady,
     formatCompactTokens,
     formatUsd,
-    spendApi,
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
@@ -35,8 +35,8 @@
     if (!isTauri() || !repo) return;
     const mine = ++fetchSeq;
     try {
-      const next = await spendApi.summary(repo);
-      if (mine === fetchSeq) summary = next;
+      const next = await fetchSpendSummaryWhenReady(repo, () => mine === fetchSeq);
+      if (next !== null && mine === fetchSeq) summary = next;
     } catch {
       // Backend spend endpoint may be unavailable or pending Wave-2 integration;
       // live Mavi + RunTimeline metrics still render cleanly.
@@ -46,12 +46,16 @@
   $effect(() => {
     const repo = repoPath;
     if (!repo) {
+      fetchSeq += 1;
       summary = null;
       return;
     }
     untrack(() => {
       void refreshSpend(repo);
     });
+    return () => {
+      fetchSeq += 1;
+    };
   });
 
   const maviSummaries = $derived(

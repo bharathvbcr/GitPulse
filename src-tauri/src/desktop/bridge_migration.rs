@@ -299,6 +299,39 @@ fn inventory_keychain_services(
         .collect()
 }
 
+/// Reads and parses an existing `migration-state.json` receipt if present,
+/// refusing symlinks via `O_NOFOLLOW`.
+fn try_read_existing_receipt(config_dir: &Path) -> Result<Option<MigrationReceipt>, String> {
+    let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
+    if !refuse_if_symlink(&receipt_path)? {
+        return Ok(None);
+    }
+    let existing_raw = read_regular_file_string(&receipt_path)?;
+    let existing: MigrationReceipt = serde_json::from_str(&existing_raw)
+        .map_err(|e| format!("malformed existing migration-state.json: {e}"))?;
+    Ok(Some(existing))
+}
+
+/// Writes `~/.config/waylode/migration-state.json` atomically (`0600`,
+/// `O_NOFOLLOW`) on behalf of the bridge release, only invoking
+/// `detect_signing` when no valid receipt already exists.
+///
+/// Replay-safe: if a valid receipt already exists at `config_dir`, it is
+/// returned unchanged without spawning `/usr/bin/codesign`, probing keychains,
+/// or clobbering the original baseline checksums or timestamp.
+pub fn write_bridge_receipt_with_signing_detector(
+    config_dir: &Path,
+    app_version: &str,
+    detect_signing: &dyn Fn() -> &'static str,
+    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
+) -> Result<MigrationReceipt, String> {
+    if let Some(existing) = try_read_existing_receipt(config_dir)? {
+        return Ok(existing);
+    }
+    let signing_mode = detect_signing();
+    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
+}
+
 /// Writes `~/.config/waylode/migration-state.json` atomically (`0600`,
 /// `O_NOFOLLOW`) on behalf of the bridge release.
 ///
@@ -311,14 +344,19 @@ pub fn write_bridge_receipt(
     signing_mode: &str,
     probe: &dyn Fn(&str) -> KeychainProbeOutcome,
 ) -> Result<MigrationReceipt, String> {
-    let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
-    if refuse_if_symlink(&receipt_path)? {
-        let existing_raw = read_regular_file_string(&receipt_path)?;
-        let existing: MigrationReceipt = serde_json::from_str(&existing_raw)
-            .map_err(|e| format!("malformed existing migration-state.json: {e}"))?;
+    if let Some(existing) = try_read_existing_receipt(config_dir)? {
         return Ok(existing);
     }
+    write_new_bridge_receipt(config_dir, app_version, signing_mode, probe)
+}
 
+fn write_new_bridge_receipt(
+    config_dir: &Path,
+    app_version: &str,
+    signing_mode: &str,
+    probe: &dyn Fn(&str) -> KeychainProbeOutcome,
+) -> Result<MigrationReceipt, String> {
+    let receipt_path = config_dir.join(MIGRATION_STATE_FILE);
     let config_checksums = snapshot_config_checksums(config_dir)?;
     let keychain_services = inventory_keychain_services(probe);
 
@@ -383,17 +421,119 @@ fn default_keychain_probe(service: &str) -> KeychainProbeOutcome {
     }
 }
 
-/// Startup entrypoint called from `lib.rs` in the core `GitPulse` bridge
-/// release. Writes the replay-safe migration receipt when running on an
-/// ad-hoc signed build (or records the baseline inventory once).
+/// Startup entrypoint called from `startup::spawn_post_webview_tasks` in the
+/// core `GitPulse` bridge release. Checks for an existing valid receipt before
+/// invoking `detect_signing_mode()`, avoiding `/usr/bin/codesign` on warm
+/// launches while writing the replay-safe baseline inventory once.
 pub fn run_bridge_handoff_default() -> Result<MigrationReceipt, String> {
     let config_dir = crate::tool_config::default_config_dir()
         .ok_or_else(|| "cannot resolve ~/.config/waylode directory".to_string())?;
-    let signing_mode = detect_signing_mode();
-    write_bridge_receipt(
+    write_bridge_receipt_with_signing_detector(
         &config_dir,
         env!("CARGO_PKG_VERSION"),
-        signing_mode,
+        &detect_signing_mode,
         &default_keychain_probe,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn skips_detect_signing_mode_when_valid_receipt_exists() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::write(dir.path().join("ui.json"), r#"{"theme":"midnight"}"#).unwrap();
+
+        let signing_calls = AtomicUsize::new(0);
+        let probe_calls = AtomicUsize::new(0);
+
+        let first = write_bridge_receipt_with_signing_detector(
+            dir.path(),
+            "0.2.0-beta.2",
+            &|| {
+                signing_calls.fetch_add(1, Ordering::SeqCst);
+                "ad-hoc"
+            },
+            &|_| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                KeychainProbeOutcome::NotFound
+            },
+        )
+        .expect("first launch writes receipt");
+
+        assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            KNOWN_KEYCHAIN_SERVICES.len()
+        );
+        assert_eq!(first.source_signing_mode, "ad-hoc");
+
+        // Warm launch: valid receipt exists, so detect_signing_mode and keychain probes are skipped.
+        let replayed = write_bridge_receipt_with_signing_detector(
+            dir.path(),
+            "0.2.0-beta.2",
+            &|| {
+                signing_calls.fetch_add(1, Ordering::SeqCst);
+                "developer-id"
+            },
+            &|_| {
+                probe_calls.fetch_add(1, Ordering::SeqCst);
+                KeychainProbeOutcome::Readable
+            },
+        )
+        .expect("warm launch returns existing receipt");
+
+        assert_eq!(
+            signing_calls.load(Ordering::SeqCst),
+            1,
+            "detect_signing_mode must not run when a valid migration-state.json exists"
+        );
+        assert_eq!(
+            probe_calls.load(Ordering::SeqCst),
+            KNOWN_KEYCHAIN_SERVICES.len(),
+            "keychain probes must not run when a valid migration-state.json exists"
+        );
+        assert_eq!(replayed, first);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_symlink_before_calling_detect_signing_mode() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let target = dir.path().join("target.json");
+        std::fs::write(&target, "{}").unwrap();
+        std::os::unix::fs::symlink(&target, dir.path().join(MIGRATION_STATE_FILE)).unwrap();
+
+        let signing_calls = AtomicUsize::new(0);
+        let err = write_bridge_receipt_with_signing_detector(
+            dir.path(),
+            "0.2.0-beta.2",
+            &|| {
+                signing_calls.fetch_add(1, Ordering::SeqCst);
+                "ad-hoc"
+            },
+            &|_| KeychainProbeOutcome::NotFound,
+        )
+        .expect_err("symlink receipt must be refused via O_NOFOLLOW");
+
+        assert!(err.contains("O_NOFOLLOW"));
+        assert_eq!(signing_calls.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn run_bridge_handoff_default_does_not_call_detect_signing_mode_before_receipt_check() {
+        let src = include_str!("bridge_migration.rs");
+        let fn_start = src
+            .find("pub fn run_bridge_handoff_default()")
+            .expect("run_bridge_handoff_default in bridge_migration.rs");
+        let fn_body = &src[fn_start..];
+        let fn_end = fn_body.find("\n#[cfg(test)]").unwrap_or(fn_body.len());
+        let body = &fn_body[..fn_end];
+        assert!(
+            !body.contains("let signing_mode = detect_signing_mode();"),
+            "run_bridge_handoff_default must check migration-state.json before invoking detect_signing_mode()"
+        );
+    }
 }

@@ -691,4 +691,126 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     expect(h.watchCalls).not.toContain("/repo/bg-1");
     expect(h.hydrateCalls).toContain("/repo/bg-2");
   });
+
+  it("starts hydration.hydrate concurrently with noteTabActivated and acquireWatch in activateTab", async () => {
+    let releaseNote!: () => void;
+    let releaseWatch!: () => void;
+    const events: string[] = [];
+    const h = buildHarness([{ path: "/repo/a" }, { path: "/repo/b" }]);
+    const firstId = h.getInternal().workspace.tabs[0].id;
+    const secondId = h.getInternal().workspace.tabs[1].id;
+    // Active tab starts as secondId (/repo/b); switch to firstId (/repo/a).
+    expect(h.getInternal().workspace.activeId).toBe(secondId);
+
+    // Build a harness with controllable noteTabActivated / acquireWatch / hydrate.
+    let internal = h.getInternal();
+    const noteTabActivated = vi.fn(async () => {
+      events.push("note:start");
+      await new Promise<void>((resolve) => {
+        releaseNote = resolve;
+      });
+      events.push("note:end");
+    });
+    const acquireWatch = vi.fn(async () => {
+      events.push("watch:start");
+      await new Promise<void>((resolve) => {
+        releaseWatch = resolve;
+      });
+      events.push("watch:end");
+    });
+    const hydrate = vi.fn(async (_id: string, _path: string, generation: number) => {
+      events.push(`hydrate:start:gen${generation}`);
+    });
+
+    const actions = createTabActions({
+      invoke: (async () => null) as never,
+      storage: null,
+      options: OPTIONS,
+      graph: { showRepo: vi.fn(), loadGraph: vi.fn(async () => {}), evict: vi.fn() },
+      terminals: { countFor: () => 0 },
+      projection: createProjectionCache(),
+      sessionBook: h.sessionBook,
+      commitDrafts: createCommitDraftStore(),
+      watchCoordinator: {
+        noteTabActivated,
+        admitWatch: vi.fn(() => ({ admitted: true, evicted: null })),
+        hasWatch: vi.fn(() => true),
+        acquireWatch,
+        unwatch: vi.fn(async () => {}),
+        refreshOwedFor: vi.fn(() => false),
+        onActivated: vi.fn(),
+      },
+      hydration: {
+        resolvePath: vi.fn(async (p) => ({ path: p, name: p, is_bare: false, common_dir: null })),
+        resolvedFields: vi.fn((_id, r) => ({
+          path: r.path,
+          name: r.name,
+          isBare: r.is_bare,
+          commonDir: r.common_dir ?? null,
+        })),
+        snapshotIsFresh: vi.fn(() => false),
+        hydrate,
+      },
+      statusPoller: { ensure: vi.fn(), stop: vi.fn(), rearm: vi.fn(), resetDuration: vi.fn() },
+      getInternal: () => internal,
+      setWorkspaceError: (workspaceError) => {
+        internal = { ...internal, workspaceError };
+      },
+      setSessions: (sessions) => {
+        internal = { ...internal, sessions };
+      },
+      replaceWorkspace: (workspace) => {
+        internal = { ...internal, workspace };
+      },
+      putSession: (session) => {
+        internal = { ...internal, sessions: { ...internal.sessions, [session.id]: session } };
+      },
+      activeSession: () => {
+        const id = internal.workspace.activeId;
+        return id ? internal.sessions[id] : undefined;
+      },
+      applyToSession: (id, generation, patchOrFn) => {
+        const live = internal.sessions[id];
+        if (!live || live.generation !== generation) return false;
+        const patch = typeof patchOrFn === "function" ? patchOrFn(live) : patchOrFn;
+        internal = { ...internal, sessions: { ...internal.sessions, [id]: { ...live, ...patch } } };
+        return true;
+      },
+      bumped: (session: RepoSession) => ({
+        ...session,
+        generation: session.generation + 1,
+        statsPending: false,
+      }),
+      resolveTarget: () => null,
+      syncFilterFromSession: vi.fn(),
+      revealGraph: vi.fn(),
+      publish: vi.fn(),
+      holdPublish: () => () => {},
+      commitEdit: vi.fn(),
+      flushPersist: vi.fn(),
+      suspendPersist: () => () => {},
+      resetLoadedWorkspace: () => {},
+      getOpenEpoch: () => 0,
+      bumpOpenEpoch: () => 1,
+      setError: vi.fn(),
+      forgetRepository: vi.fn(),
+    });
+
+    const pending = actions.activateTab(firstId);
+    // Let microtasks run without resolving noteTabActivated or acquireWatch.
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(noteTabActivated).toHaveBeenCalledTimes(1);
+    expect(acquireWatch).toHaveBeenCalledTimes(1);
+    // Fails before fix: serial await blocks hydrate until noteTabActivated & acquireWatch resolve.
+    expect(hydrate).toHaveBeenCalledTimes(1);
+    expect(events).toContain("note:start");
+    expect(events).toContain("watch:start");
+    expect(events.some((e) => e.startsWith("hydrate:start:gen"))).toBe(true);
+
+    releaseNote();
+    releaseWatch();
+    await pending;
+  });
 });
