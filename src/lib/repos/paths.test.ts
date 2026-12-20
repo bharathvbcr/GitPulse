@@ -264,7 +264,7 @@ function staticClosure(file: string): Set<string> {
     if (seen.has(current)) continue;
     seen.add(current);
     const text = readFileSync(current, "utf8");
-    for (const match of text.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+"(\.[^"]+)"/gm)) {
+    for (const match of text.matchAll(/^(?:import|export)\s+(?!type\b)[^;]*?from\s+["'](\.[^"']+)["']/gm)) {
       const base = resolve(dirname(current), match[1]);
       const target = [base, `${base}.ts`, `${base}/index.ts`].find((candidate) => existsSync(candidate) && candidate.endsWith(".ts"));
       if (target) queue.push(target);
