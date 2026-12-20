@@ -205,7 +205,7 @@
   import { applyTabWidth } from "./lib/ui/codeDisplay";
   import { applyReduceMotion } from "./lib/motion/motionPreference";
   import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
-  import { askChoice, askConfirm, askText, isPromptOpen } from "./lib/stores/modalStore";
+  import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
   import { terminalDockExpanded } from "./lib/terminal/dockExpansion";
@@ -221,6 +221,8 @@
     stepMaviThreadKey,
   } from "./lib/stores/keymapStore";
   import { initKeybindingsBridge } from "./lib/keyboard/keybindingsBridge";
+  import { dispatchGitShortcutAction } from "./lib/keyboard/gitShortcutActions";
+  import { normalizePaletteInitialQuery, readPaletteInitialQueryFromEvent } from "./lib/palette/openRequest";
   import { focusModeStore } from "./lib/stores/focusModeStore";
   import type { RegisteredActionId } from "./lib/palette/actionRegistry";
   import LeaderHud from "./lib/components/LeaderHud.svelte";
@@ -272,13 +274,15 @@
   // can reach it; see the global keydown handler.
   let paletteMounted = $state(false);
   let paletteOpenSignal = $state(0);
+  let paletteInitialQuery = $state("");
 
   function openCloneDialog() { isCloneModalOpen = true; }
   function openRebaseDialog() { isRebaseModalOpen = true; }
   function openBranchCleanupDialog() { isBranchCleanupOpen = true; }
 
   /** Arms the palette chunk and asks it to open once it is there. */
-  function openCommandPalette() {
+  function openCommandPalette(initialQuery?: string) {
+    paletteInitialQuery = normalizePaletteInitialQuery(initialQuery);
     paletteMounted = true;
     paletteOpenSignal += 1;
   }
@@ -831,8 +835,8 @@
 
     // The status bar can request the palette before its lazy chunk exists.
     // After the first mount, the palette handles this event itself.
-    const openDeferredPalette = () => {
-      if (!paletteMounted) openCommandPalette();
+    const openDeferredPalette = (event: Event) => {
+      if (!paletteMounted) openCommandPalette(readPaletteInitialQueryFromEvent(event));
     };
     window.addEventListener("gitpulse:palette", openDeferredPalette);
     track(() => window.removeEventListener("gitpulse:palette", openDeferredPalette));
@@ -923,6 +927,8 @@
     };
 
     const dispatchKeyAction = (action: string, fromLeader = false): boolean => {
+      const gitHandled = dispatchGitShortcutAction(action, fromLeader, { openCommandPalette });
+      if (gitHandled !== null) return gitHandled;
       switch (action) {
         case "focus.toggle":
           focusModeStore.toggle();
@@ -978,90 +984,6 @@
         case "code.goto_definition":
           if (dispatchKeymapSurfaceAction(action)) return true;
           return fromLeader;
-        case "git.stage_file": {
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
-            void repoStore.stageFile(filePath);
-            return true;
-          }
-          return fromLeader;
-        }
-        case "git.unstage_file": {
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
-            void repoStore.unstageFile(filePath);
-            return true;
-          }
-          return fromLeader;
-        }
-        case "git.discard_changes": {
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          const filePath = $repoStore.selectedFilePath;
-          if ($repoStore.currentPath && filePath) {
-            const target = repoStore.captureTarget();
-            void askConfirm({
-              title: "Discard changes",
-              message: `Discard all uncommitted changes to ${filePath}? This cannot be undone.`,
-              confirmLabel: "Discard changes",
-            }).then((confirmed) => {
-              if (confirmed) void repoStore.discardChanges(filePath, target);
-            });
-            return true;
-          }
-          return fromLeader;
-        }
-        case "git.quick_commit":
-          if (!$repoStore.currentPath) return fromLeader;
-          void import("./lib/commit/quickCommit").then(({ promptQuickCommit }) => promptQuickCommit());
-          return true;
-        case "git.amend_commit":
-          if (!$repoStore.currentPath) return fromLeader;
-          repoStore.setAmending(!$repoStore.isAmending);
-          toastStore.info($repoStore.isAmending ? "Amend commit mode enabled." : "Amend commit mode disabled.");
-          return true;
-        case "git.fetch":
-          if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.fetch();
-          return true;
-        case "git.pull":
-          if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.pull();
-          return true;
-        case "git.push":
-          if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.push();
-          return true;
-        case "git.stash_save":
-          if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.stashSave();
-          return true;
-        case "git.stash_pop":
-          if (!$repoStore.currentPath) return fromLeader;
-          void repoStore.stashPop();
-          return true;
-        case "git.create_branch": {
-          if (!$repoStore.currentPath) return fromLeader;
-          const target = repoStore.captureTarget();
-          void askText({
-            title: "Create branch",
-            message: "New branch name",
-            placeholder: "feat/name",
-            confirmLabel: "Create",
-          }).then((name) => {
-            if (name?.trim()) void repoStore.createBranch(name.trim(), undefined, target);
-          });
-          return true;
-        }
-        case "git.checkout_branch":
-          if (!$repoStore.currentPath) return fromLeader;
-          if (dispatchKeymapSurfaceAction(action)) return true;
-          openCommandPalette();
-          void tick().then(() => {
-            window.dispatchEvent(new CustomEvent("gitpulse:palette", { detail: { initialQuery: "@" } }));
-          });
-          return true;
         // These three go through the action registry, the owner of their
         // spec 005 gates: a leader stroke must not open a surface or the dock
         // that Settings turned off or hid.
@@ -2096,7 +2018,7 @@
       <LazyMount load={loadShortcutsModal} name="The shortcuts sheet" props={{ isOpen: isShortcutsOpen, onClose: () => (isShortcutsOpen = false) }} />
     {/if}
     {#if paletteMounted}
-      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
+      <LazyMount load={loadCommandPalette} name="The command palette" props={{ openSignal: paletteOpenSignal, initialQuery: paletteInitialQuery, onClone: openCloneDialog, onRebase: openRebaseDialog }} />
     {/if}
     {#if branchCleanupMounted}
       <LazyMount load={loadBranchCleanupModal} name="Branch cleanup" props={{ isOpen: isBranchCleanupOpen, onClose: () => (isBranchCleanupOpen = false) }} />

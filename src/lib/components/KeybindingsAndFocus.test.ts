@@ -102,17 +102,24 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
 
   it("removes APP_KEYMAP_ACTIONS skip list from App.svelte and wires Git workflow actions safely", () => {
     expect(appSource).not.toContain("APP_KEYMAP_ACTIONS");
-    expect(appSource).toContain('case "git.quick_commit":');
-    expect(appSource).toContain('case "git.discard_changes":');
-    expect(appSource).toContain('case "git.fetch":');
-    expect(appSource).toContain('case "git.pull":');
-    expect(appSource).toContain('case "git.push":');
-    expect(appSource).toContain('case "git.stash_save":');
-    expect(appSource).toContain('case "git.stash_pop":');
-    expect(appSource).toContain('case "git.create_branch":');
-    expect(appSource).toContain('case "git.checkout_branch":');
+    expect(appSource).toContain("dispatchGitShortcutAction(action, fromLeader, { openCommandPalette })");
     expect(appSource).toContain('case "git.graph_next":');
     expect(appSource).toContain('case "git.graph_prev":');
+    expect(appSource).toContain("readPaletteInitialQueryFromEvent(event)");
+    expect(appSource).not.toContain('window.dispatchEvent(new CustomEvent("gitpulse:palette", { detail: { initialQuery: "@" } }))');
+
+    const gitShortcutSource = readFileSync(join(here, "..", "keyboard", "gitShortcutActions.ts"), "utf8");
+    expect(gitShortcutSource).toContain('case "git.quick_commit":');
+    expect(gitShortcutSource).toContain('case "git.discard_changes":');
+    expect(gitShortcutSource).toContain('case "git.fetch":');
+    expect(gitShortcutSource).toContain('case "git.pull":');
+    expect(gitShortcutSource).toContain('case "git.push":');
+    expect(gitShortcutSource).toContain('case "git.stash_save":');
+    expect(gitShortcutSource).toContain('case "git.stash_pop":');
+    expect(gitShortcutSource).toContain('case "git.create_branch":');
+    expect(gitShortcutSource).toContain('case "git.checkout_branch":');
+    expect(gitShortcutSource).toContain("runGitShortcutMutation(");
+    expect(gitShortcutSource).toContain('deps.openCommandPalette("@")');
 
     const diffSource = readFileSync(join(here, "DiffViewer.svelte"), "utf8");
     expect(diffSource).toContain('case "git.stage_file":');
@@ -120,6 +127,9 @@ describe("LeaderHud, KeybindingsSettings, and Focus Mode", () => {
     expect(diffSource).toContain('case "git.stage_hunk":');
     expect(diffSource).toContain('case "git.unstage_hunk":');
     expect(diffSource).toContain('case "git.discard_changes":');
+    expect(diffSource).toContain("if (isStaged || stagingBlocked) return true;");
+    expect(diffSource).toContain("if (!isStaged || stagingBlocked) return true;");
+    expect(diffSource).toContain("if (stagingBlocked) return true;");
     expect(diffSource).toContain("askConfirm(");
 
     const shortcutsSource = readFileSync(join(here, "ShortcutsModal.svelte"), "utf8");

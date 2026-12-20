@@ -189,12 +189,14 @@ describe("App overlay code splitting", () => {
     // And the chord that reaches that case by default is still ⌘K / Ctrl+K.
     const palette = KEYBINDING_SPECS.find((spec) => spec.id === "palette.open");
     expect([palette?.defaultMac, palette?.defaultOther]).toEqual(["⌘K", "Ctrl+K"]);
-    expect(script).toContain("function openCommandPalette()");
+    expect(script).toContain("function openCommandPalette(initialQuery?: string)");
+    expect(script).toContain("paletteInitialQuery = normalizePaletteInitialQuery(initialQuery)");
     expect(script).toContain("paletteOpenSignal += 1");
     expect(script).toContain('window.addEventListener("gitpulse:palette", openDeferredPalette)');
     expect(script).toContain('window.removeEventListener("gitpulse:palette", openDeferredPalette)');
-    expect(script).toContain("if (!paletteMounted) openCommandPalette()");
+    expect(script).toContain("if (!paletteMounted) openCommandPalette(readPaletteInitialQueryFromEvent(event))");
     expect(template).toContain("openSignal: paletteOpenSignal");
+    expect(template).toContain("initialQuery: paletteInitialQuery");
     expect(template).toContain("onClone: openCloneDialog");
     expect(template).toContain("onRebase: openRebaseDialog");
     expect(script).toContain("clone: openCloneDialog");
