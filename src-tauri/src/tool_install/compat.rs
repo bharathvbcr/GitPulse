@@ -21,9 +21,9 @@ use crate::engine::process;
 /// Pinned `dc-compat` JSON-on-stdio wire protocol version.
 pub const COMPAT_PROTOCOL_VERSION: u32 = 1;
 
-/// Pinned SHA-256 hex digest of `DevCouncil/protocols/schema-versions/v1.json`.
-pub const COMPAT_MANIFEST_DIGEST: &str =
-    "d8425ae91ed38b544b31164c41036aea4b4b100ebc3787c6da08e3cf7f55b2cf";
+/// Pinned SHA-256 hex digest of `packages/shared-contracts/schema-versions/v1.json`,
+/// derived at compile time by `build.rs` to stay synchronized with `dc-compat`.
+pub const COMPAT_MANIFEST_DIGEST: &str = env!("WAYLODE_COMPAT_MANIFEST_DIGEST");
 
 /// Optional environment variable pointing directly at the `dc-compat` binary.
 pub const ENV_COMPAT_BINARY: &str = "DC_COMPAT_BINARY";
@@ -350,6 +350,31 @@ esac"#
         assert!(
             dcstore_diag.contains("schema_version: expected=11, reported=10"),
             "{dcstore_diag}"
+        );
+    }
+
+    #[test]
+    fn compat_manifest_digest_matches_shared_contracts_v1_json() {
+        use sha2::{Digest, Sha256};
+
+        let contracts_dir =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../packages/shared-contracts");
+        let v1_bytes = std::fs::read(contracts_dir.join("schema-versions/v1.json"))
+            .expect("read packages/shared-contracts/schema-versions/v1.json");
+        let actual_sha256: String = Sha256::digest(&v1_bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect();
+        assert_eq!(COMPAT_MANIFEST_DIGEST, actual_sha256);
+
+        let manifest: serde_json::Value = serde_json::from_str(
+            &std::fs::read_to_string(contracts_dir.join("manifest.json"))
+                .expect("read packages/shared-contracts/manifest.json"),
+        )
+        .expect("parse manifest.json");
+        assert_eq!(
+            manifest["files"]["schema-versions/v1.json"].as_str(),
+            Some(COMPAT_MANIFEST_DIGEST)
         );
     }
 }

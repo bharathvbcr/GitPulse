@@ -1,0 +1,135 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://devcouncil.dev/protocols/lappi/tasks.schema.json",
+  "title": "Lappi Unified Task Registry v1",
+  "description": "Canonical task-discriminated request and slot contracts shared by DevCouncil (Go) and GitPulse (Rust) Lappi callers.",
+  "x-lappi-tasks": {
+    "registry_version": 1,
+    "tasks": {
+      "code.defect_class": {
+        "schema_version": 1,
+        "task": "code.defect_class",
+        "question": "What kind of change is this diff, and which lines does it touch?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "defect_class",
+            "type": "choice",
+            "options": ["stub", "logic", "cosmetic", "clean"]
+          },
+          {
+            "name": "defect_span",
+            "type": "span"
+          }
+        ],
+        "clean_option": "clean"
+      },
+      "pr.triage.v1": {
+        "schema_version": 1,
+        "task": "pr.triage.v1",
+        "question": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "triage_decision",
+            "type": "choice",
+            "options": ["pass", "escalate"]
+          }
+        ],
+        "pass_option": "pass",
+        "escalate_option": "escalate"
+      }
+    }
+  },
+  "oneOf": [
+    { "$ref": "#/$defs/code_defect_class_request" },
+    { "$ref": "#/$defs/pr_triage_v1_request" }
+  ],
+  "$defs": {
+    "code_defect_class_slots": {
+      "type": "array",
+      "minItems": 2,
+      "maxItems": 2,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "options"],
+          "properties": {
+            "name": { "type": "string", "const": "defect_class" },
+            "type": { "type": "string", "const": "choice" },
+            "options": {
+              "type": "array",
+              "const": ["stub", "logic", "cosmetic", "clean"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type"],
+          "properties": {
+            "name": { "type": "string", "const": "defect_span" },
+            "type": { "type": "string", "const": "span" }
+          }
+        }
+      ],
+      "items": false
+    },
+    "code_defect_class_request": {
+      "type": "object",
+      "description": "Canonical code.defect_class request contract.",
+      "required": ["schema_version", "task", "question", "slots", "route"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "const": "code.defect_class" },
+        "question": {
+          "type": "string",
+          "const": "What kind of change is this diff, and which lines does it touch?"
+        },
+        "slots": { "$ref": "#/$defs/code_defect_class_slots" },
+        "route": { "type": "string", "const": "generic" }
+      }
+    },
+    "pr_triage_v1_slots": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 1,
+      "prefixItems": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["name", "type", "options"],
+          "properties": {
+            "name": { "type": "string", "const": "triage_decision" },
+            "type": { "type": "string", "const": "choice" },
+            "options": {
+              "type": "array",
+              "const": ["pass", "escalate"]
+            }
+          }
+        }
+      ],
+      "items": false
+    },
+    "pr_triage_v1_request": {
+      "type": "object",
+      "description": "Canonical pr.triage.v1 request contract for PR-level first-pass triage.",
+      "required": ["schema_version", "task", "question", "slots", "route"],
+      "properties": {
+        "schema_version": { "type": "integer", "const": 1 },
+        "task": { "type": "string", "const": "pr.triage.v1" },
+        "question": {
+          "type": "string",
+          "const": "Can this pull request diff fast-pass without full multi-persona review, or must it escalate?"
+        },
+        "slots": { "$ref": "#/$defs/pr_triage_v1_slots" },
+        "route": { "type": "string", "const": "generic" }
+      }
+    },
+    "pr_triage_v1_decision": {
+      "type": "string",
+      "enum": ["pass", "escalate"]
+    }
+  }
+}

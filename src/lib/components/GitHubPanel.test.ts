@@ -133,6 +133,32 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
     expect(source).toContain("<IssueTaskActions issues={ctx.issues} onReported={() => void loadAll()}>");
     expect(source).toContain("runs={runs}");
   });
+
+  it("wires batch PR triage, risk chips, risk sorting, and pre-creation branch triage", () => {
+    expect(source).toContain("runPrTriageBatch(");
+    expect(source).toContain('data-testid="pr-sort-control"');
+    expect(source).toContain('data-testid="pr-row-risk"');
+    expect(source).toContain('data-testid="pr-row-stack-conflict"');
+    expect(source).toContain("sortPullRequestsByRisk(");
+
+    const detail = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestDetail.svelte"),
+      "utf8",
+    );
+    expect(detail).toContain("triageRiskTone(");
+    expect(detail).toContain("prNumber: number");
+    expect(detail).toContain("headOid: detail.head_oid");
+    expect(detail).toContain("stack_conflict_label");
+    expect(detail).toContain("reviewer_route_label");
+
+    const create = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "github", "PullRequestCreate.svelte"),
+      "utf8",
+    );
+    expect(create).toContain('data-testid="pr-create-local-triage"');
+    expect(create).toContain("runPrTriage({");
+    expect(create).toContain("triageRiskTone(");
+  });
 });
 
 describe("GitHubPanel live-poll lifecycle contracts", () => {

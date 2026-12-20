@@ -28,6 +28,10 @@ export interface TaskScope {
    * planned write.
    */
   agent_appended_files: string[];
+  /** Symbols the plan authorises, kept apart from `agent_appended_symbols`. */
+  planned_symbols: string[];
+  /** Symbols an executor added to its own scope while working. */
+  agent_appended_symbols: string[];
   forbidden_changes: string[];
   allowed_commands: string[];
 }

@@ -297,7 +297,7 @@ fn nested_tag_peels_without_panic() {
     let path = repo.path().to_str().unwrap();
     std::fs::write(repo.path().join("f.txt"), "l1\nl2\n").unwrap();
     GitWriter::commit_files(path, "content", &["f.txt".to_string()]).unwrap();
-    GitWriter::create_tag(path, "v1", None, Some("first")).unwrap();
+    GitWriter::create_tag(path, "v1", None, Some("first"), false, None).unwrap();
 
     // Tag the TAG: pass v1's tag object id as the start point. (create_tag
     // runs the start point through validate_oid, so a symbolic "v1" is
@@ -308,8 +308,15 @@ fn nested_tag_peels_without_panic() {
         .into_iter()
         .find(|t| t.name == "v1")
         .unwrap();
-    GitWriter::create_tag(path, "v2", Some(&v1.commit_id), Some("points at v1"))
-        .expect("nested tag creation");
+    GitWriter::create_tag(
+        path,
+        "v2",
+        Some(&v1.commit_id),
+        Some("points at v1"),
+        false,
+        None,
+    )
+    .expect("nested tag creation");
 
     let tags = GitReader::list_tags(path).expect("list tags");
     assert!(!tags.truncated);

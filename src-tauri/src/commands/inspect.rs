@@ -4,7 +4,9 @@
 //! Read-only repository inspection: status, diffs, file content, blame, history search, language stats.
 
 use super::*;
-use crate::engine::commit_signature::{verify_commit_signature, CommitSignatureCheck};
+use crate::engine::commit_signature::{
+    verify_commit_signature, verify_tag_signature, CommitSignatureCheck,
+};
 use crate::ipc_error::CommandError;
 
 #[tauri::command(async)]
@@ -253,6 +255,18 @@ pub async fn cmd_verify_commit_signature(
     commit_id: String,
 ) -> Result<CommitSignatureCheck, IpcError> {
     off_thread(move || verify_commit_signature(&repo_path, &commit_id)).await
+}
+
+/// Verifies the signature of a single tag on demand. Lightweight and unsigned
+/// annotated tags return [`SignatureStatus::None`] without spawning a signing
+/// program; signed tags run `git verify-tag --raw` under a bounded timeout and
+/// cache verdicts by `(repo, tag_oid)`.
+#[tauri::command(async)]
+pub async fn cmd_verify_tag_signature(
+    repo_path: String,
+    tag_name: String,
+) -> Result<CommitSignatureCheck, IpcError> {
+    off_thread(move || verify_tag_signature(&repo_path, &tag_name)).await
 }
 
 #[tauri::command(async)]

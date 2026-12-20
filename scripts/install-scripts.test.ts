@@ -36,6 +36,10 @@ function makeFakeEnv(options: {
   tamperArchive?: boolean;
   mismatchSchema?: boolean;
   verifier: "cosign-ok" | "cosign-fail" | "gh-ok" | "gh-fail" | "none";
+  apiResponses?: {
+    latest?: string | null;
+    releases?: string | null;
+  };
 }) {
   const root = mkdtempSync(path.join(tmpdir(), "waylode-suite-install-test-"));
   const binDir = path.join(root, "fake-bin");
@@ -43,6 +47,7 @@ function makeFakeEnv(options: {
   const prefixDir = path.join(root, "prefix");
   const cfgDir = path.join(root, "cfg");
   const suiteSrc = path.join(root, "suite-src");
+  const apiLog = path.join(root, "api.log");
   mkdirSync(binDir, { recursive: true });
   mkdirSync(serverDir, { recursive: true });
   mkdirSync(suiteSrc, { recursive: true });
@@ -100,7 +105,14 @@ function makeFakeEnv(options: {
     }
   }
 
-  // Mock curl: serves files from serverDir by URL basename and asserts HTTPS flags.
+  if (options.apiResponses?.latest !== undefined && options.apiResponses.latest !== null) {
+    writeFileSync(path.join(serverDir, "api-latest.json"), options.apiResponses.latest, "utf8");
+  }
+  if (options.apiResponses?.releases !== undefined && options.apiResponses.releases !== null) {
+    writeFileSync(path.join(serverDir, "api-releases.json"), options.apiResponses.releases, "utf8");
+  }
+
+  // Mock curl: serves GitHub Releases API JSON or files from serverDir and asserts HTTPS flags.
   const curlScript = `#!/bin/sh
 set -eu
 OUT=""
@@ -108,16 +120,34 @@ URL=""
 while [ "$#" -gt 0 ]; do
   case "$1" in
     -o) OUT="$2"; shift 2 ;;
+    -H|--proto|--proto-redir) shift 2 ;;
     https://*) URL="$1"; shift ;;
     *) shift ;;
   esac
 done
-BASE="$(basename "$URL")"
-if [ ! -f "${serverDir}/$BASE" ]; then
-  echo "404: $BASE" >&2
+case "$URL" in
+  https://api.github.com/repos/*/releases/latest)
+    printf '%s\\n' "$URL" >> "${apiLog}"
+    SRC="${serverDir}/api-latest.json"
+    ;;
+  https://api.github.com/repos/*/releases\\?per_page=20)
+    printf '%s\\n' "$URL" >> "${apiLog}"
+    SRC="${serverDir}/api-releases.json"
+    ;;
+  *)
+    BASE="$(basename "$URL")"
+    SRC="${serverDir}/$BASE"
+    ;;
+esac
+if [ ! -f "$SRC" ]; then
+  echo "404: $URL" >&2
   exit 22
 fi
-cp "${serverDir}/$BASE" "$OUT"
+if [ -n "$OUT" ]; then
+  cp "$SRC" "$OUT"
+else
+  cat "$SRC"
+fi
 `;
   writeFileSync(path.join(binDir, "curl"), curlScript, { mode: 0o755 });
 
@@ -139,7 +169,7 @@ cp "${serverDir}/$BASE" "$OUT"
   }
 
   chmodSync(path.join(binDir, "curl"), 0o755);
-  return { root, binDir, prefixDir, cfgDir, verifierLog };
+  return { root, binDir, serverDir, prefixDir, cfgDir, verifierLog, apiLog };
 }
 
 describe("distribution/install.sh (lockfile suite meta-installer)", () => {
@@ -176,6 +206,145 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       expect(args).toContain("verify-blob");
       expect(args).toContain("--certificate-identity https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
       expect(args).toContain("--certificate-oidc-issuer https://token.actions.githubusercontent.com");
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the latest stable release via /releases/latest when --version is omitted", () => {
+    const env = makeFakeEnv({
+      version: "v1.4.0",
+      verifier: "cosign-ok",
+      apiResponses: {
+        latest: JSON.stringify({
+          tag_name: "v1.4.0",
+          draft: false,
+          prerelease: false,
+          body: 'Release notes mentioning {"tag_name":"v9.9.9"}',
+        }),
+      },
+    });
+    try {
+      const dryRun = spawnSync("/bin/sh", [installShPath, "--channel", "stable", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
+      expect(dryRun.stdout).toContain("channel:      stable");
+      expect(dryRun.stdout).toContain("version:      v1.4.0");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.4.0/suite-lock.json");
+      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.4.0");
+
+      const installed = spawnSync("/bin/sh", [installShPath, "--prefix", env.prefixDir], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(installed.status, installed.stdout + installed.stderr).toBe(0);
+      expect(readFileSync(env.apiLog, "utf8")).toContain("https://api.github.com/repos/bharathvbcr/GitPulse/releases/latest");
+      expect(readFileSync(env.verifierLog, "utf8")).toContain("@refs/tags/v1.4.0");
+      for (const bin of SUITE_BINARIES) {
+        expect(existsSync(path.join(env.prefixDir, "bin", bin)), `missing ${bin}`).toBe(true);
+      }
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("resolves the newest non-draft release via /releases?per_page=20 for --channel preview when --version is omitted", () => {
+    const env = makeFakeEnv({
+      version: "v1.5.0-beta.2",
+      verifier: "cosign-ok",
+      apiResponses: {
+        releases: JSON.stringify([
+          { tag_name: "v1.5.0-beta.3", draft: true, prerelease: true },
+          {
+            tag_name: "v1.5.0-beta.2",
+            draft: false,
+            prerelease: true,
+            assets: [{ name: "stub", uploader: { login: "bot" } }],
+          },
+          { tag_name: "v1.4.0", draft: false, prerelease: false },
+        ]),
+      },
+    });
+    try {
+      const dryRun = spawnSync("/bin/sh", [installShPath, "--channel", "preview", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(dryRun.status, dryRun.stdout + dryRun.stderr).toBe(0);
+      expect(dryRun.stdout).toContain("channel:      preview");
+      expect(dryRun.stdout).toContain("version:      v1.5.0-beta.2");
+      expect(dryRun.stdout).toContain("lock_url:     https://github.com/bharathvbcr/GitPulse/releases/download/v1.5.0-beta.2/suite-lock.json");
+      expect(dryRun.stdout).toContain("workflow_uri: https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.5.0-beta.2");
+      expect(readFileSync(env.apiLog, "utf8")).toContain("https://api.github.com/repos/bharathvbcr/GitPulse/releases?per_page=20");
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("suggests --channel preview or --version when stable has no published release, and fails on empty preview lists", () => {
+    const env = makeFakeEnv({
+      version: "v1.2.3",
+      verifier: "cosign-ok",
+      apiResponses: {
+        latest: null,
+        releases: "[]",
+      },
+    });
+    try {
+      const stableMissing = spawnSync("/bin/sh", [installShPath, "--channel", "stable", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(stableMissing.status).toBe(1);
+      expect(stableMissing.stderr).toContain("--channel preview");
+      expect(stableMissing.stderr).toContain("--version");
+
+      const previewEmpty = spawnSync("/bin/sh", [installShPath, "--channel", "preview", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(previewEmpty.status).toBe(1);
+      expect(previewEmpty.stderr).toContain("no published preview release");
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects non-tag API payloads and skips GitHub API calls for explicit --version or local --lockfile", () => {
+    const env = makeFakeEnv({
+      version: "v1.2.3",
+      verifier: "cosign-ok",
+      apiResponses: {
+        latest: JSON.stringify({ tag_name: "not-a-semver-tag", draft: false, prerelease: false }),
+      },
+    });
+    try {
+      const badTag = spawnSync("/bin/sh", [installShPath, "--channel", "stable", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(badTag.status).toBe(1);
+      expect(badTag.stderr).toContain("vMAJOR.MINOR.PATCH");
+
+      rmSync(env.apiLog, { force: true });
+
+      const explicitVersion = spawnSync("/bin/sh", [installShPath, "--version", "v1.2.3", "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(explicitVersion.status, explicitVersion.stderr).toBe(0);
+      expect(existsSync(env.apiLog)).toBe(false);
+
+      const localLock = path.join(env.serverDir, "suite-lock.json");
+      const localRun = spawnSync("/bin/sh", [installShPath, "--lockfile", localLock, "--dry-run"], {
+        encoding: "utf8",
+        env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+      });
+      expect(localRun.status, localRun.stderr).toBe(0);
+      expect(localRun.stdout).toContain(`lock_url:     ${localLock}`);
+      expect(existsSync(env.apiLog)).toBe(false);
     } finally {
       rmSync(env.root, { recursive: true, force: true });
     }
@@ -308,5 +477,16 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain("$Lock.targets");
     expect(ps1).toContain("Incomplete suite staging");
     expect(ps1).toContain("Move-Item");
+  });
+
+  it("resolves default version by channel via GitHub Releases API when -Version is omitted", () => {
+    expect(ps1).toContain('[string]$Version = ""');
+    expect(ps1).not.toContain('v0.2.0-beta.2');
+    expect(ps1).toContain("https://api.github.com/repos/$Repo/releases/latest");
+    expect(ps1).toContain("https://api.github.com/repos/$Repo/releases?per_page=20");
+    expect(ps1).toContain("Invoke-RestMethod");
+    expect(ps1).toContain("-Channel preview");
+    expect(ps1).toContain("-Version vX.Y.Z");
+    expect(ps1).toContain("if (-not $LockIsLocal)");
   });
 });
