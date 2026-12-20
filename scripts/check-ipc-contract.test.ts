@@ -423,9 +423,12 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 474 with single-file historical restore: cmd_restore_file_from_commit.
     // 481 on main;
     // 483 with Best-of-N verify and compare commands: cmd_best_of_n_verify and cmd_best_of_n_compare.
-    // 505 on main; 507 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
+    // 501 with turn checkpoint and claim guard settings commands.
+    // 506 with cmd_verify_tag_signature (plus 4 commands added on main).
+    // 510 on main; 512 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(507);
+    expect(found.size).toBe(512);
+    expect(found.has("cmd_verify_tag_signature")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings")).toBe(true);
     expect(found.has("cmd_turn_checkpoint_settings_save")).toBe(true);
     expect(found.has("cmd_claim_guard_settings")).toBe(true);

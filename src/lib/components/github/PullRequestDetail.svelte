@@ -274,6 +274,7 @@
       const next = await invoke<PullRequestDetail>("cmd_github_pr_view", { repoPath, number });
       if (guard.isLive()) {
         detail = next;
+        void refreshTriage();
         if (next.state === "OPEN") {
           void loadPreflight();
           void loadPrOrder();
@@ -420,8 +421,10 @@
       const paths = diff?.patch ? extractPatchPaths(diff.patch) : null;
       const next = await runPrTriage({
         repoPath,
+        prNumber: number,
         baseRef: detail.base_ref,
         headRef: detail.head_ref,
+        headOid: detail.head_oid,
         paths,
       });
       if (guard.isLive()) triage = next;
@@ -435,6 +438,7 @@
   function triageTone(risk: string): string {
     if (risk === "high") return "danger";
     if (risk === "medium") return "warn";
+    if (risk === "unknown") return "neutral";
     return "ok";
   }
 
@@ -486,6 +490,9 @@
       if (guard.isLive()) {
         diff = next;
         loadedDiffKey = `${repoPath}:${number}:${detail?.head_oid ?? ""}`;
+        if ((!triage || triage.diff.source === "empty") && next.patch) {
+          void refreshTriage();
+        }
       }
     } catch (error) {
       if (guard.isLive()) diffError = failure("load", `#${number} files`, error);

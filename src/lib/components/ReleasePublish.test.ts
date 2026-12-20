@@ -107,4 +107,11 @@ describe("ReleasePublish contracts", () => {
     expect(panel).toContain("<ReleasePublish");
     expect(panel).toContain("onPublished={(message) => void reloadThenNotice(message)}");
   });
+
+  it("exposes a Sign tag toggle and optional signing key input", () => {
+    expect(source).toContain('label="Sign tag"');
+    expect(source).toContain('aria-label="Signing key"');
+    expect(source).toContain("sign: true,");
+    expect(source).toContain("signingKey: signingKey.trim() || undefined");
+  });
 });
