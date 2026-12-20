@@ -2,7 +2,7 @@
  * In-app install / probe for the `devmap` and `manvi` CLIs.
  *
  * Mirrors the Rust `tool_install` module. Precedence: env → saved config →
- * PATH. Install uses a four-rung ladder (PATH → prebuilt → toolchain remote →
+ * PATH. Install uses a three-rung ladder (PATH → prebuilt release →
  * local checkout).
  */
 import { invoke, type IpcErrorKind } from "../ipc/invoke";
@@ -33,7 +33,6 @@ export type ToolLookup =
 export type InstallRung =
   | "already_on_path"
   | "prebuilt_release"
-  | "toolchain_remote"
   | "local_checkout";
 
 export interface RungStatus {

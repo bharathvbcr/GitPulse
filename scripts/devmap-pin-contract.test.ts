@@ -136,13 +136,12 @@ describe("devmap pin contract", () => {
       expect(pin, `${path} builds manvi from ${pin}, sidecar-pins.json pins ${sidecarPins.manvi_rev}`).toBe(sidecarPins.manvi_rev);
     }
 
-    // Rung 3 remote source installs in Rust must derive their pins from
-    // build.rs env! values rather than carrying hardcoded 40-hex commit SHAs.
+    // Rung 3 remote source-build installs have been removed in favor of the
+    // embedded `waylode-dist-manifest.json` lockfile; `tool_install/mod.rs`
+    // must not reintroduce remote install pin constants or hardcoded 40-hex SHAs.
     const toolInstall = read("src-tauri/src/tool_install/mod.rs");
-    expect(toolInstall).toContain('pub const PUBLIC_DEVMAP_REV: &str = env!("WAYLODE_DEVMAP_REV");');
-    expect(toolInstall).toContain('pub const MANVI_GO_REV: &str = env!("WAYLODE_MANVI_REV");');
-    expect(toolInstall).toContain('pub const MANVI_GO_INSTALL: &str = env!("WAYLODE_MANVI_GO_INSTALL");');
-    expect(toolInstall).not.toMatch(/pub const (?:PUBLIC_DEVMAP_REV|MANVI_GO_REV|MANVI_GO_INSTALL): &str =\s*"[^"]*[0-9a-f]{40}/);
+    expect(toolInstall).not.toMatch(/pub const (?:PUBLIC_DEVMAP_REV|MANVI_GO_REV|MANVI_GO_INSTALL)\b/);
+    expect(toolInstall).not.toMatch(/pub const [A-Z0-9_]+:\s*&str\s*=\s*"[^"]*[0-9a-f]{40}/);
   });
 
   it("the coverage ordering rule fails on a job that installs devmap late or never", () => {

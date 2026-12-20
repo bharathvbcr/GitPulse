@@ -146,6 +146,10 @@ jobs:
         if: ${{ !cancelled() }}
         run: bun run check:brand-assets
 
+      - name: Performance Docs Parity Check
+        if: ${{ !cancelled() }}
+        run: bun run check:perf-docs
+
       - name: Stack Docs Parity Check
         if: ${{ !cancelled() }}
         run: |

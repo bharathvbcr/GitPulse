@@ -1,10 +1,9 @@
 //! In-app install / update of the `devmap` and `manvi` CLIs.
 //!
-//! Four-rung ladder (best available first):
-//! 1. Already on PATH / saved config
-//! 2. Prebuilt GitHub release (checksum-verified; mismatch refuses)
-//! 3. `cargo install --git` / `go install …@latest` (toolchain, no checkout)
-//! 4. Build from a local checkout (sibling or saved source root)
+//! Three-rung ladder (best available first):
+//! 1. Already on PATH / saved config / explicit env override
+//! 2. Prebuilt GitHub release pinned in `waylode-dist-manifest.json` (SHA-256 verified; mismatch refuses)
+//! 3. Build from a local checkout (sibling or saved source root)
 //!
 //! Precedence for resolution: env → saved config → sibling (source) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
@@ -35,15 +34,6 @@ pub const PUBLIC_DEVMAP_REPO: &str = "https://github.com/bharathvbcr/DevCouncil"
 pub const PUBLIC_MANVI_REPO: &str = "https://github.com/bharathvbcr/Manvi";
 pub const PUBLIC_DEVMAP_GIT: &str = "https://github.com/bharathvbcr/DevCouncil.git";
 pub const PUBLIC_MANVI_GIT: &str = "https://github.com/bharathvbcr/Manvi.git";
-/// Commits the remote installs build, as 40-hex SHAs rather than tags or
-/// `latest`: a tag can be moved and `@latest` follows whatever was pushed
-/// last, while a SHA names one tree. Derived at compile time by
-/// `src-tauri/build.rs` from `src-tauri/vendored/VENDOR.json` (for DevCouncil)
-/// and `sidecar-pins.json` (for Manvi) so Rung 3 cannot drift from vendored
-/// schemas or CI workflows.
-pub const PUBLIC_DEVMAP_REV: &str = env!("WAYLODE_DEVMAP_REV");
-pub const MANVI_GO_REV: &str = env!("WAYLODE_MANVI_REV");
-pub const MANVI_GO_INSTALL: &str = env!("WAYLODE_MANVI_GO_INSTALL");
 
 /// Wall-clock budget for `cargo install` / `go install`.
 pub const INSTALL_DEADLINE: Duration = Duration::from_secs(20 * 60);
@@ -152,7 +142,6 @@ pub enum ToolLookup {
 pub enum InstallRung {
     AlreadyOnPath,
     PrebuiltRelease,
-    ToolchainRemote,
     LocalCheckout,
 }
 
@@ -169,7 +158,6 @@ struct AnalysisCrateSpec {
     id: &'static str,
     subdir: &'static str,
     alt_subdir: Option<&'static str>,
-    package: &'static str,
     bin: Option<&'static str>,
 }
 
@@ -178,35 +166,30 @@ const DEVCOUNCIL_ANALYSIS_CRATES: [AnalysisCrateSpec; 5] = [
         id: "devmap",
         subdir: "rust/devmap-cli",
         alt_subdir: Some("crates/devmap-cli"),
-        package: "devmap-cli",
         bin: None,
     },
     AnalysisCrateSpec {
         id: "dcstore",
         subdir: "rust/dc-store",
         alt_subdir: None,
-        package: "dc-store",
         bin: Some("dcstore"),
     },
     AnalysisCrateSpec {
         id: "dcverify",
         subdir: "rust/dc-verify",
         alt_subdir: None,
-        package: "dc-verify",
         bin: Some("dcverify"),
     },
     AnalysisCrateSpec {
         id: "dcgrep",
         subdir: "rust/dc-grep",
         alt_subdir: None,
-        package: "dc-grep",
         bin: Some("dcgrep"),
     },
     AnalysisCrateSpec {
         id: "dcredact",
         subdir: "rust/dc-redact-cli",
         alt_subdir: None,
-        package: "dc-redact-cli",
         bin: Some("dcredact"),
     },
 ];
@@ -650,32 +633,6 @@ fn documented_command(tool: ExternalTool, target: Option<&Path>) -> String {
     }
 }
 
-/// Arguments after the program for the pinned remote install. One owner for
-/// both the command that runs and the one shown to the user.
-fn remote_install_args(tool: ExternalTool) -> Vec<&'static str> {
-    match tool {
-        ExternalTool::Devmap => vec![
-            "install",
-            "--git",
-            PUBLIC_DEVMAP_GIT,
-            "--rev",
-            PUBLIC_DEVMAP_REV,
-            "--locked",
-            "--force",
-            "devmap-cli",
-        ],
-        ExternalTool::Manvi => vec!["install", MANVI_GO_INSTALL],
-    }
-}
-
-fn remote_install_command(tool: ExternalTool) -> String {
-    let program = match tool {
-        ExternalTool::Devmap => "cargo",
-        ExternalTool::Manvi => "go",
-    };
-    format!("{program} {}", remote_install_args(tool).join(" "))
-}
-
 pub(crate) fn probe_version(path: &str, tool: ExternalTool) -> Option<String> {
     let mut cmd = Command::new(path);
     match tool {
@@ -820,37 +777,7 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
         },
     });
 
-    // Rung 3 — toolchain remote
-    let (toolchain_ok, toolchain_block) = match tool {
-        ExternalTool::Devmap => match process::find_external_tool("cargo") {
-            Some(_) => (true, None),
-            None => (
-                false,
-                Some("cargo is not installed (needed for cargo install --git)".into()),
-            ),
-        },
-        ExternalTool::Manvi => match process::find_external_tool("go") {
-            Some(_) => (true, None),
-            None => (
-                false,
-                Some("go is not installed (needed for go install @latest)".into()),
-            ),
-        },
-    };
-    rungs.push(RungStatus {
-        rung: InstallRung::ToolchainRemote,
-        available: toolchain_ok,
-        block: toolchain_block,
-        command: Some(remote_install_command(tool)),
-        cost: match tool {
-            // Phase 0 measured: cargo install --git succeeded in 83s; cold
-            // release build 77s. Keep the UI honest rather than "several minutes".
-            ExternalTool::Devmap => "~1–2 min (measured cargo --git ~83s)".into(),
-            ExternalTool::Manvi => "under a minute typically".into(),
-        },
-    });
-
-    // Rung 4 — local checkout
+    // Local checkout build (Rung 4)
     let source = resolve_source_root(tool).ok();
     let target = source
         .as_ref()
@@ -1368,27 +1295,8 @@ fn install_inner(
             }
         }
         InstallRung::PrebuiltRelease => install_prebuilt_rung(tool),
-        InstallRung::ToolchainRemote => install_toolchain_remote(tool),
         InstallRung::LocalCheckout => install_from_checkout(tool),
     }
-}
-
-fn analysis_remote_args(spec: &AnalysisCrateSpec) -> Vec<&'static str> {
-    let mut args = vec![
-        "install",
-        "--git",
-        PUBLIC_DEVMAP_GIT,
-        "--rev",
-        PUBLIC_DEVMAP_REV,
-        "--locked",
-        "--force",
-    ];
-    if let Some(bin) = spec.bin {
-        args.push("--bin");
-        args.push(bin);
-    }
-    args.push(spec.package);
-    args
 }
 
 fn analysis_checkout_targets(
@@ -1497,8 +1405,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
     let mut all_stdout = String::new();
     let mut all_stderr = String::new();
     let mut skip_devmap = false;
-    let mut build_rung = rung;
-    let mut source_used: Option<String> = None;
+    let build_rung = InstallRung::LocalCheckout;
 
     if rung == InstallRung::PrebuiltRelease {
         emit_progress(
@@ -1512,18 +1419,6 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
         commands.push(prebuilt.command);
         skip_devmap = true;
-        build_rung = assessment
-            .rungs
-            .iter()
-            .find(|r| {
-                r.available
-                    && matches!(
-                        r.rung,
-                        InstallRung::ToolchainRemote | InstallRung::LocalCheckout
-                    )
-            })
-            .map(|r| r.rung)
-            .unwrap_or(InstallRung::ToolchainRemote);
     }
 
     let cargo = match process::find_external_tool("cargo") {
@@ -1540,7 +1435,7 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
                 false,
                 None,
                 Some(if skip_devmap {
-                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep".into()
+                    "devmap prebuilt installed, but cargo is required to build dcstore, dcverify, and dcgrep from a local checkout".into()
                 } else {
                     "cargo is not installed".into()
                 }),
@@ -1548,66 +1443,40 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
         }
     };
 
-    let checkout_targets = if build_rung == InstallRung::LocalCheckout {
-        let root = match resolve_source_root(ExternalTool::Devmap) {
-            Ok(r) => r,
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    None,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    cancelled(),
-                    None,
-                    Some(reason),
-                );
-            }
-        };
-        source_used = Some(root.display().to_string());
-        match analysis_checkout_targets(&root) {
-            Ok(targets) => Some(targets),
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    source_used,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    cancelled(),
-                    None,
-                    Some(reason),
-                );
-            }
+    let root = match resolve_source_root(ExternalTool::Devmap) {
+        Ok(r) => r,
+        Err(reason) => {
+            return analysis_outcome_error(
+                Some(build_rung),
+                None,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                cancelled(),
+                None,
+                Some(reason),
+            );
         }
-    } else {
-        None
     };
-
-    let work_dir = if build_rung != InstallRung::LocalCheckout {
-        match release::install_work_dir() {
-            Ok(dir) => Some(dir),
-            Err(reason) => {
-                return analysis_outcome_error(
-                    Some(build_rung),
-                    source_used,
-                    commands.join(" && "),
-                    all_stdout,
-                    all_stderr,
-                    None,
-                    false,
-                    false,
-                    None,
-                    Some(reason),
-                );
-            }
+    let source_used = Some(root.display().to_string());
+    let checkout_targets = match analysis_checkout_targets(&root) {
+        Ok(targets) => targets,
+        Err(reason) => {
+            return analysis_outcome_error(
+                Some(build_rung),
+                source_used,
+                commands.join(" && "),
+                all_stdout,
+                all_stderr,
+                None,
+                false,
+                cancelled(),
+                None,
+                Some(reason),
+            );
         }
-    } else {
-        None
     };
 
     let total = DEVCOUNCIL_ANALYSIS_CRATES.len();
@@ -1635,29 +1504,20 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
             Some(build_rung),
         );
 
+        let crate_dir = &checkout_targets[idx].1;
+        let crate_path = crate_dir.display().to_string();
         let mut cmd = Command::new(&cargo);
-        let cmd_text = if let Some(targets) = &checkout_targets {
-            let crate_dir = &targets[idx].1;
-            let crate_path = crate_dir.display().to_string();
-            cmd.args(["install", "--path"]);
-            cmd.arg(&crate_path);
-            if let Some(bin) = spec.bin {
-                cmd.args(["--bin", bin]);
-            }
-            cmd.args(["--locked", "--force"]);
-            cmd.current_dir(crate_dir);
-            if let Some(bin) = spec.bin {
-                format!("cargo install --path {crate_path} --bin {bin} --locked --force")
-            } else {
-                format!("cargo install --path {crate_path} --locked --force")
-            }
+        cmd.args(["install", "--path"]);
+        cmd.arg(&crate_path);
+        if let Some(bin) = spec.bin {
+            cmd.args(["--bin", bin]);
+        }
+        cmd.args(["--locked", "--force"]);
+        cmd.current_dir(crate_dir);
+        let cmd_text = if let Some(bin) = spec.bin {
+            format!("cargo install --path {crate_path} --bin {bin} --locked --force")
         } else {
-            let args = analysis_remote_args(spec);
-            cmd.args(&args);
-            if let Some(dir) = &work_dir {
-                cmd.current_dir(dir);
-            }
-            format!("cargo {}", args.join(" "))
+            format!("cargo install --path {crate_path} --locked --force")
         };
         commands.push(cmd_text);
 
@@ -1686,18 +1546,13 @@ fn install_analysis_suite(preferred: Option<InstallRung>) -> InstallOutcome {
             InstallRun::Failed(err) => {
                 let was_timeout = process::is_run_timeout(err.message());
                 let kind = reason_kind_of(&err);
-                let failed_source = if let Some(targets) = &checkout_targets {
-                    let crate_dir = &targets[idx].1;
-                    if crate::repository_trust::refused(err.message()) {
-                        Some(
-                            git_cli::find_git_root(crate_dir)
-                                .unwrap_or_else(|| crate_dir.clone())
-                                .display()
-                                .to_string(),
-                        )
-                    } else {
-                        source_used
-                    }
+                let failed_source = if crate::repository_trust::refused(err.message()) {
+                    Some(
+                        git_cli::find_git_root(crate_dir)
+                            .unwrap_or_else(|| crate_dir.clone())
+                            .display()
+                            .to_string(),
+                    )
                 } else {
                     source_used
                 };
@@ -1883,189 +1738,6 @@ fn install_prebuilt_rung(tool: ExternalTool) -> InstallOutcome {
             reason: Some(reason.into_message()),
             rung: Some(InstallRung::PrebuiltRelease),
         },
-    }
-}
-
-fn install_toolchain_remote(tool: ExternalTool) -> InstallOutcome {
-    let command = remote_install_command(tool);
-    if cancelled() {
-        return InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: String::new(),
-            timed_out: false,
-            cancelled: true,
-            reason: Some("cancelled before start".into()),
-            rung: Some(InstallRung::ToolchainRemote),
-            reason_kind: None,
-        };
-    }
-    let mut cmd = match tool {
-        ExternalTool::Devmap => {
-            let cargo = match process::find_external_tool("cargo") {
-                Some(c) => c,
-                None => {
-                    return InstallOutcome {
-                        tool,
-                        ok: false,
-                        binary: None,
-                        lookup: None,
-                        version: None,
-                        source_used: None,
-                        command,
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                        cancelled: false,
-                        reason: Some("cargo is not installed".into()),
-                        rung: Some(InstallRung::ToolchainRemote),
-                        reason_kind: None,
-                    };
-                }
-            };
-            let mut cmd = Command::new(&cargo);
-            cmd.args(remote_install_args(ExternalTool::Devmap));
-            cmd
-        }
-        ExternalTool::Manvi => {
-            let go = match process::find_external_tool("go") {
-                Some(g) => g,
-                None => {
-                    return InstallOutcome {
-                        tool,
-                        ok: false,
-                        binary: None,
-                        lookup: None,
-                        version: None,
-                        source_used: None,
-                        command,
-                        exit_code: None,
-                        stdout: String::new(),
-                        stderr: String::new(),
-                        timed_out: false,
-                        cancelled: false,
-                        reason: Some("go is not installed".into()),
-                        rung: Some(InstallRung::ToolchainRemote),
-                        reason_kind: None,
-                    };
-                }
-            };
-            let mut cmd = Command::new(&go);
-            cmd.args(remote_install_args(ExternalTool::Manvi));
-            cmd
-        }
-    };
-    // A fixed, empty directory of our own: `cargo` reads `.cargo/config.toml`
-    // from every ancestor of its cwd and `go` reads `go.work`/`go.mod`, so
-    // inheriting whatever directory GitPulse was launched from would let a
-    // file there redirect the install to another source or toolchain.
-    match release::install_work_dir() {
-        Ok(dir) => {
-            cmd.current_dir(dir);
-        }
-        Err(reason) => {
-            return InstallOutcome {
-                tool,
-                ok: false,
-                binary: None,
-                lookup: None,
-                version: None,
-                source_used: None,
-                command,
-                exit_code: None,
-                stdout: String::new(),
-                stderr: String::new(),
-                timed_out: false,
-                cancelled: false,
-                reason: Some(reason),
-                rung: Some(InstallRung::ToolchainRemote),
-                reason_kind: None,
-            };
-        }
-    }
-    let label = match tool {
-        ExternalTool::Devmap => "cargo install --git --rev",
-        ExternalTool::Manvi => "go install @<commit>",
-    };
-    match run_cancellable_install(&mut cmd, label, tool, Some(InstallRung::ToolchainRemote)) {
-        InstallRun::Cancelled { stdout, stderr } => InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout,
-            stderr,
-            timed_out: false,
-            cancelled: true,
-            reason: Some("cancelled".into()),
-            rung: Some(InstallRung::ToolchainRemote),
-            reason_kind: None,
-        },
-        InstallRun::Failed(err) => InstallOutcome {
-            tool,
-            ok: false,
-            binary: None,
-            lookup: None,
-            version: None,
-            source_used: None,
-            command,
-            exit_code: None,
-            stdout: String::new(),
-            stderr: err.message().to_string(),
-            timed_out: process::is_run_timeout(err.message()),
-            cancelled: cancelled(),
-            reason_kind: reason_kind_of(&err),
-            reason: Some(err.into_message()),
-            rung: Some(InstallRung::ToolchainRemote),
-        },
-        InstallRun::Finished(run) => {
-            let stdout = bytes_to_string(run.stdout);
-            let stderr = bytes_to_string(run.stderr);
-            if !run.success {
-                return InstallOutcome {
-                    tool,
-                    ok: false,
-                    binary: None,
-                    lookup: None,
-                    version: None,
-                    source_used: None,
-                    command,
-                    exit_code: Some(run.status_code),
-                    stdout,
-                    stderr,
-                    timed_out: false,
-                    cancelled: false,
-                    reason: Some(format!(
-                        "{} remote install exited {}",
-                        tool.as_str(),
-                        run.status_code
-                    )),
-                    rung: Some(InstallRung::ToolchainRemote),
-                    reason_kind: None,
-                };
-            }
-            finish_ok(
-                tool,
-                InstallRung::ToolchainRemote,
-                command,
-                None,
-                stdout,
-                stderr,
-                Some(run.status_code),
-            )
-        }
     }
 }
 
@@ -3539,40 +3211,29 @@ mod tests {
     }
 
     #[test]
-    fn remote_commands_use_public_urls() {
-        let cmd = remote_install_command(ExternalTool::Devmap);
-        assert!(cmd.contains(PUBLIC_DEVMAP_GIT));
-        assert!(cmd.contains("devmap-cli"));
-        let cmd = remote_install_command(ExternalTool::Manvi);
-        assert!(cmd.contains(MANVI_GO_INSTALL));
-        assert!(!MANVI_GO_INSTALL.ends_with("@latest"));
-    }
-
-    /// Remote installs name one commit: no `latest`, no branch, no tag that
-    /// can move.
-    #[test]
-    fn remote_installs_are_pinned_to_a_full_commit() {
-        for rev in [PUBLIC_DEVMAP_REV, MANVI_GO_REV] {
-            assert_eq!(rev.len(), 40, "{rev}");
-            assert!(
-                rev.chars().all(|c| matches!(c, '0'..='9' | 'a'..='f')),
-                "{rev}"
+    fn ladder_omits_remote_source_build_rung_and_points_to_local_checkout() {
+        for tool in [ExternalTool::Devmap, ExternalTool::Manvi] {
+            let ladder = assess_ladder_for_status(tool);
+            let rungs: Vec<InstallRung> = ladder.rungs.iter().map(|r| r.rung).collect();
+            assert_eq!(
+                rungs,
+                vec![
+                    InstallRung::AlreadyOnPath,
+                    InstallRung::PrebuiltRelease,
+                    InstallRung::LocalCheckout,
+                ]
             );
+            for r in &ladder.rungs {
+                if let Some(cmd) = &r.command {
+                    assert!(!cmd.contains("cargo install --git"), "{cmd}");
+                    assert!(!cmd.starts_with("go install "), "{cmd}");
+                }
+            }
         }
-        let devmap = remote_install_args(ExternalTool::Devmap);
-        let at = devmap.iter().position(|a| *a == "--rev").expect("--rev");
-        assert_eq!(devmap[at + 1], PUBLIC_DEVMAP_REV);
-        assert!(devmap.contains(&"--locked"));
-        let manvi = remote_install_args(ExternalTool::Manvi);
-        assert_eq!(
-            manvi.last().copied(),
-            Some(format!("github.com/bharathvbcr/Manvi/manvi/cmd/manvi@{MANVI_GO_REV}").as_str())
-        );
-        assert!(remote_install_command(ExternalTool::Manvi).contains(MANVI_GO_REV));
     }
 
     #[test]
-    fn rung3_pins_match_vendor_and_shared_manifests() {
+    fn sidecar_pin_env_vars_match_vendor_and_shared_manifests() {
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let vendor_json =
             fs::read_to_string(manifest_dir.join("vendored/VENDOR.json")).expect("VENDOR.json");
@@ -3580,13 +3241,13 @@ mod tests {
             .expect("sidecar-pins.json");
 
         assert_eq!(
-            PUBLIC_DEVMAP_REV,
+            env!("WAYLODE_DEVMAP_REV"),
             build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
         );
         let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
-        assert_eq!(MANVI_GO_REV, expected_manvi);
+        assert_eq!(env!("WAYLODE_MANVI_REV"), expected_manvi);
         assert_eq!(
-            MANVI_GO_INSTALL,
+            env!("WAYLODE_MANVI_GO_INSTALL"),
             build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
         );
     }
@@ -4008,13 +3669,6 @@ mod tests {
                 cost: "seconds".into(),
             },
             RungStatus {
-                rung: InstallRung::ToolchainRemote,
-                available: true,
-                block: None,
-                command: Some("cargo install --git …".into()),
-                cost: "minutes".into(),
-            },
-            RungStatus {
                 rung: InstallRung::LocalCheckout,
                 available: true,
                 block: None,
@@ -4024,7 +3678,7 @@ mod tests {
         ];
         assert_eq!(
             select_rung_for_test(&rungs),
-            Some(InstallRung::ToolchainRemote)
+            Some(InstallRung::LocalCheckout)
         );
     }
 
@@ -4361,25 +4015,6 @@ exit 0
     fn public_urls_are_constants() {
         assert!(PUBLIC_DEVMAP_REPO.contains("DevCouncil"));
         assert!(PUBLIC_MANVI_REPO.contains("Manvi"));
-    }
-
-    #[test]
-    fn analysis_remote_args_pin_rev_and_explicit_bins() {
-        let rendered: Vec<(String, String)> = DEVCOUNCIL_ANALYSIS_CRATES
-            .iter()
-            .map(|spec| (spec.id.to_string(), analysis_remote_args(spec).join(" ")))
-            .collect();
-        assert_eq!(rendered.len(), 5);
-        for (id, cmd) in &rendered {
-            assert!(cmd.contains("--rev"), "{id}: {cmd}");
-            assert!(cmd.contains(PUBLIC_DEVMAP_REV), "{id}: {cmd}");
-            assert!(cmd.contains("--locked"), "{id}: {cmd}");
-            assert!(cmd.contains("--force"), "{id}: {cmd}");
-        }
-        assert!(rendered[1].1.contains("--bin dcstore dc-store"));
-        assert!(rendered[2].1.contains("--bin dcverify dc-verify"));
-        assert!(rendered[3].1.contains("--bin dcgrep dc-grep"));
-        assert!(rendered[4].1.contains("--bin dcredact dc-redact-cli"));
     }
 
     #[test]

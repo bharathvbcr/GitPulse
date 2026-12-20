@@ -507,6 +507,7 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .expect("before load"),
             );
@@ -525,12 +526,13 @@ fn main() {
                     None,
                     None,
                     None,
+                    None,
                 ))
                 .expect("after old"),
             );
             let after_spliced = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
-                    path, window, None, None, None, None, None, token, None, None,
+                    path, window, None, None, None, None, None, token, None, None, None,
                 ))
                 .expect("after spliced"),
             );
