@@ -420,7 +420,7 @@ pub(crate) fn reach_desktop_agent_deliver(
 }
 
 /// Outcome of attempting live desktop wake delivery with explicit mailbox fallback.
-#[cfg(any(feature = "research-push-watchdog", test))]
+#[cfg(any(feature = "research-watchdog", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct AgentDeliverFallbackOutcome {
     pub(crate) channel: &'static str,
@@ -432,7 +432,7 @@ pub(crate) struct AgentDeliverFallbackOutcome {
 /// Attempts live desktop wake via [`reach_desktop_agent_deliver`] on Unix hosts,
 /// falling back explicitly to atomic [`Mailbox::deposit_peer_or_overflow`] when
 /// running on non-Unix hosts or when no desktop instance is reachable.
-#[cfg(any(feature = "research-push-watchdog", test))]
+#[cfg(any(feature = "research-watchdog", test))]
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn deliver_agent_or_mailbox_fallback(
     repo_root: &str,
@@ -864,6 +864,8 @@ pub(crate) fn handle_agent_register(a: super::AgentRegisterArgs) -> Result<Value
                 a.claimed_symbols.as_deref().unwrap_or(&[]),
             )
             .map_err(CommandError::into_message)?;
+            #[cfg(feature = "research-watchdog")]
+            super::maybe_trigger_claim_collision_push(&a.repo_path);
             conflicts
         } else {
             Vec::new()

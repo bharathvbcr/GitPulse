@@ -31,15 +31,13 @@ gui = [
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_PATCH_FUSION=1` at runtime.
 research-patch-fusion = []
-# Study 008 opt-in research prototype for deterministic stuck-agent & scope-drift watchdog.
+# Study 008 consolidated opt-in research prototype for deterministic
+# stuck-agent/scope-drift watchdog and proactive collision push advisories.
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
-# adds zero dependencies and requires `WAYLODE_RESEARCH_DRIFT_WATCHDOG=1` at runtime.
-research-drift-watchdog = []
-# Study 008 opt-in research prototype for proactive collision push advisories
-# and deterministic stall/oscillation/drift watchdog.
-# Disabled in both default (`gui`) and `--no-default-features` headless builds;
-# adds zero dependencies and requires `WAYLODE_RESEARCH_PUSH_WATCHDOG=1` at runtime.
-research-push-watchdog = []
+# adds zero dependencies and requires `WAYLODE_RESEARCH_WATCHDOG=1` at runtime
+# (optional `WAYLODE_RESEARCH_WATCHDOG_DISABLE_PUSH=1` disables collision push
+# while keeping drift detection active).
+research-watchdog = []
 # Stage 3 GPUI merge gate (`crates/waylode-gpui-views/STAGE3_REPORT.md`): keeps
 # `crates/waylode-gpui-views` isolated from default and headless builds until
 # Stages 1 & 2 receive owner sign-off.
@@ -391,30 +389,21 @@ path = "examples/waylode-patch-fusion.rs"
 required-features = ["research-patch-fusion"]
 
 [[example]]
-name = "waylode-drift-watchdog"
-path = "examples/waylode-drift-watchdog.rs"
-required-features = ["research-drift-watchdog"]
+name = "waylode-watchdog"
+path = "examples/waylode-watchdog.rs"
+required-features = ["research-watchdog"]
 
 [[test]]
 name = "research_patch_fusion"
 required-features = ["research-patch-fusion"]
 
 [[test]]
-name = "research_drift_watchdog"
-required-features = ["research-drift-watchdog"]
+name = "research_watchdog"
+required-features = ["research-watchdog"]
 
 [[test]]
 name = "unix_agent_deliver"
 required-features = ["gui"]
-
-[[example]]
-name = "waylode-push-watchdog"
-path = "examples/waylode-push-watchdog.rs"
-required-features = ["research-push-watchdog"]
-
-[[test]]
-name = "research_push_watchdog"
-required-features = ["research-push-watchdog"]
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

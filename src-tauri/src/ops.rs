@@ -1327,7 +1327,15 @@ mod tests {
         let moved = git_text(repo.path(), &["rev-parse", "HEAD"]).expect("head");
         assert_ne!(moved.trim(), plan.head, "the fixture must move HEAD");
 
-        GitWriter::create_tag(path, &plan.tag, Some(&plan.head), Some(&plan.message)).expect("tag");
+        GitWriter::create_tag(
+            path,
+            &plan.tag,
+            Some(&plan.head),
+            Some(&plan.message),
+            false,
+            None,
+        )
+        .expect("tag");
         let tagged = git_text(repo.path(), &["rev-list", "-n", "1", "v1.0.0"]).expect("tag target");
         assert_eq!(
             tagged.trim(),

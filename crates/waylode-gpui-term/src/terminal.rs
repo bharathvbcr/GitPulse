@@ -560,6 +560,7 @@ pub struct StyledViewportSnapshot {
     pub rows: Vec<StyledRow>,
     pub highlights: Vec<HighlightRect>,
     pub cursor: (usize, usize),
+    pub cursor_visible: bool,
     pub screen_rows: usize,
     pub screen_cols: usize,
     pub display_offset: usize,
@@ -655,6 +656,49 @@ impl TerminalPaneState {
         self.core.term().mode().contains(TermMode::ALT_SCREEN)
     }
 
+    /// Returns true when DEC private mode 2004 (`BRACKETED_PASTE`) is enabled.
+    pub fn bracketed_paste_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::BRACKETED_PASTE)
+    }
+
+    /// Returns true when DEC private mode 1 (`DECCKM` / `APP_CURSOR`) is enabled.
+    pub fn app_cursor_mode(&self) -> bool {
+        self.core.term().mode().contains(TermMode::APP_CURSOR)
+    }
+
+    /// Returns true when DEC private mode 25 (`DECTCEM` / `SHOW_CURSOR`) is enabled.
+    pub fn cursor_visible(&self) -> bool {
+        self.core.term().mode().contains(TermMode::SHOW_CURSOR)
+    }
+
+    /// Returns true when X10/normal mouse button tracking (mode 1000) is enabled.
+    pub fn mouse_report_click(&self) -> bool {
+        self.core
+            .term()
+            .mode()
+            .contains(TermMode::MOUSE_REPORT_CLICK)
+    }
+
+    /// Returns true when button-event drag mouse tracking (mode 1002) is enabled.
+    pub fn mouse_drag(&self) -> bool {
+        self.core.term().mode().contains(TermMode::MOUSE_DRAG)
+    }
+
+    /// Returns true when any-event motion mouse tracking (mode 1003) is enabled.
+    pub fn mouse_motion(&self) -> bool {
+        self.core.term().mode().contains(TermMode::MOUSE_MOTION)
+    }
+
+    /// Returns true when SGR 1006 extended mouse coordinates (mode 1006) are enabled.
+    pub fn sgr_mouse(&self) -> bool {
+        self.core.term().mode().contains(TermMode::SGR_MOUSE)
+    }
+
+    /// Returns true when any mouse tracking mode (`1000`, `1002`, or `1003`) is active.
+    pub fn mouse_reporting_active(&self) -> bool {
+        self.core.term().mode().intersects(TermMode::MOUSE_MODE)
+    }
+
     pub fn cursor_point(&self) -> (usize, usize) {
         let pt = self.core.term().grid().cursor.point;
         (pt.line.0.max(0) as usize, pt.column.0)
@@ -740,6 +784,17 @@ impl TerminalPaneState {
                 .display_offset
                 .saturating_sub(delta_lines.unsigned_abs());
         }
+    }
+
+    /// Scrolls the viewport by `delta_pages` full screen pages (positive = up into history,
+    /// negative = down toward live output). Leaves the alternate screen untouched.
+    pub fn scroll_page(&mut self, delta_pages: isize) {
+        if self.is_alt_screen() {
+            self.display_offset = 0;
+            return;
+        }
+        let page = self.rows().max(1) as isize;
+        self.scroll_lines(delta_pages.saturating_mul(page));
     }
 
     /// Snaps the viewport back to the bottom (live output).
@@ -876,6 +931,161 @@ impl TerminalPaneState {
     /// Returns normalized text for the active selection, if any.
     pub fn selected_text(&self) -> Option<String> {
         self.selection.map(|r| self.extract_selection(r))
+    }
+
+    /// Returns the `[start_line, end_line]` grid row bounds of the logical line
+    /// containing `grid_line`, expanding across soft-wrapped (`WRAPLINE`) rows.
+    fn logical_line_bounds(&self, grid_line: i32) -> (i32, i32) {
+        let term = self.core.term();
+        let cols = term.columns();
+        let top = -(term.history_size() as i32);
+        let bottom = (term.screen_lines() as i32) - 1;
+        let clamped = grid_line.clamp(top, bottom);
+        if cols == 0 {
+            return (clamped, clamped);
+        }
+
+        let grid = term.grid();
+        let mut start_line = clamped;
+        while start_line > top
+            && grid[Line(start_line - 1)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            start_line -= 1;
+        }
+
+        let mut end_line = clamped;
+        while end_line < bottom
+            && grid[Line(end_line)][Column(cols - 1)]
+                .flags
+                .contains(Flags::WRAPLINE)
+        {
+            end_line += 1;
+        }
+
+        (start_line, end_line)
+    }
+
+    /// Returns a selection range covering the full logical line at `pt`,
+    /// expanding across soft-wrapped (`WRAPLINE`) rows.
+    pub fn logical_line_selection_at(&self, pt: GridPoint) -> SelectionRange {
+        let cols = self.cols();
+        if cols == 0 || self.rows() == 0 {
+            return SelectionRange::ordered(pt, pt);
+        }
+        let (start_line, end_line) = self.logical_line_bounds(pt.line);
+        SelectionRange {
+            start: GridPoint {
+                line: start_line,
+                col: 0,
+            },
+            end: GridPoint {
+                line: end_line,
+                col: cols - 1,
+            },
+        }
+    }
+
+    /// Returns a selection range covering the word (or contiguous whitespace/delimiter
+    /// token) under `pt`, supporting soft-wrapped logical lines and wide glyphs.
+    pub fn word_selection_at(&self, pt: GridPoint) -> SelectionRange {
+        let cols = self.cols();
+        if cols == 0 || self.rows() == 0 {
+            return SelectionRange::ordered(pt, pt);
+        }
+
+        let term = self.core.term();
+        let grid = term.grid();
+        let (start_line, end_line) = self.logical_line_bounds(pt.line);
+        let target_line = pt.line.clamp(start_line, end_line);
+        let target_col = pt.col.min(cols - 1);
+
+        let mut cells: Vec<(char, GridPoint)> = Vec::new();
+        let mut target_idx: Option<usize> = None;
+
+        for line_idx in start_line..=end_line {
+            let row = &grid[Line(line_idx)];
+            for col in 0..cols {
+                let cell = &row[Column(col)];
+                let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
+                    && col > 0
+                    && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
+                let margin_blank =
+                    cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER) && col + 1 == cols;
+                if second_half {
+                    if line_idx == target_line && col == target_col && !cells.is_empty() {
+                        target_idx = Some(cells.len() - 1);
+                    }
+                    continue;
+                }
+                if margin_blank {
+                    continue;
+                }
+                let idx = cells.len();
+                let ch = if cell.c == '\t' { ' ' } else { cell.c };
+                cells.push((
+                    ch,
+                    GridPoint {
+                        line: line_idx,
+                        col,
+                    },
+                ));
+                if line_idx == target_line && col == target_col {
+                    target_idx = Some(idx);
+                }
+            }
+        }
+
+        let Some(idx) = target_idx else {
+            return SelectionRange::ordered(pt, pt);
+        };
+
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        enum CharClass {
+            Whitespace,
+            Word,
+            Delimiter,
+        }
+
+        fn classify(ch: char) -> CharClass {
+            if ch.is_whitespace() {
+                CharClass::Whitespace
+            } else if matches!(
+                ch,
+                ',' | '│'
+                    | '`'
+                    | '|'
+                    | ':'
+                    | '"'
+                    | '\''
+                    | '('
+                    | ')'
+                    | '['
+                    | ']'
+                    | '{'
+                    | '}'
+                    | '<'
+                    | '>'
+                    | ';'
+            ) {
+                CharClass::Delimiter
+            } else {
+                CharClass::Word
+            }
+        }
+
+        let target_class = classify(cells[idx].0);
+        let mut left = idx;
+        while left > 0 && classify(cells[left - 1].0) == target_class {
+            left -= 1;
+        }
+        let mut right = idx;
+        while right + 1 < cells.len() && classify(cells[right + 1].0) == target_class {
+            right += 1;
+        }
+
+        SelectionRange::ordered(cells[left].1, cells[right].1)
     }
 
     /// Runs an in-pane search across scrollback + screen, joining soft-wrapped
@@ -1267,6 +1477,7 @@ impl TerminalPaneState {
 
         let cursor_pt = grid.cursor.point;
         let cursor = (cursor_pt.line.0.max(0) as usize, cursor_pt.column.0);
+        let cursor_visible = term.mode().contains(TermMode::SHOW_CURSOR);
         let a11y = A11yTerminalSnapshot {
             label: format!("Waylode GPUI Terminal ({screen_cols}x{screen_rows})"),
             rows: screen_rows,
@@ -1283,6 +1494,7 @@ impl TerminalPaneState {
             rows: styled_rows,
             highlights,
             cursor,
+            cursor_visible,
             screen_rows,
             screen_cols,
             display_offset: offset,
@@ -1603,5 +1815,124 @@ mod tests {
             end_col: 4,
             kind: HighlightKind::Selection,
         }));
+    }
+
+    #[test]
+    fn term_mode_queries_and_cursor_visibility_track_dec_private_modes() {
+        let mut pane = TerminalPaneState::new(6, 40, false, Some(200));
+
+        // Defaults: cursor visible, bracketed paste/app cursor/mouse reporting off.
+        assert!(pane.cursor_visible());
+        assert!(pane.styled_viewport_snapshot().cursor_visible);
+        assert!(!pane.bracketed_paste_mode());
+        assert!(!pane.app_cursor_mode());
+        assert!(!pane.mouse_report_click());
+        assert!(!pane.mouse_drag());
+        assert!(!pane.mouse_motion());
+        assert!(!pane.sgr_mouse());
+        assert!(!pane.mouse_reporting_active());
+
+        // Hide cursor (CSI ?25l) -> cursor_visible becomes false in state & snapshot.
+        pane.feed(b"\x1b[?25l");
+        assert!(!pane.cursor_visible());
+        assert!(!pane.styled_viewport_snapshot().cursor_visible);
+
+        // Show cursor (CSI ?25h).
+        pane.feed(b"\x1b[?25h");
+        assert!(pane.cursor_visible());
+        assert!(pane.styled_viewport_snapshot().cursor_visible);
+
+        // Bracketed paste (CSI ?2004h / l) and DECCKM (CSI ?1h / l).
+        pane.feed(b"\x1b[?2004h\x1b[?1h");
+        assert!(pane.bracketed_paste_mode());
+        assert!(pane.app_cursor_mode());
+        pane.feed(b"\x1b[?2004l\x1b[?1l");
+        assert!(!pane.bracketed_paste_mode());
+        assert!(!pane.app_cursor_mode());
+
+        // Mouse modes: click (1000), drag (1002), motion (1003), SGR (1006).
+        pane.feed(b"\x1b[?1000h\x1b[?1006h");
+        assert!(pane.mouse_report_click());
+        assert!(pane.sgr_mouse());
+        assert!(pane.mouse_reporting_active());
+
+        pane.feed(b"\x1b[?1002h");
+        assert!(pane.mouse_drag());
+        assert!(pane.mouse_reporting_active());
+
+        pane.feed(b"\x1b[?1003h");
+        assert!(pane.mouse_motion());
+        assert!(pane.mouse_reporting_active());
+
+        pane.feed(b"\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l");
+        assert!(!pane.mouse_report_click());
+        assert!(!pane.mouse_drag());
+        assert!(!pane.mouse_motion());
+        assert!(!pane.sgr_mouse());
+        assert!(!pane.mouse_reporting_active());
+    }
+
+    #[test]
+    fn scroll_page_scrolls_primary_screen_and_leaves_alt_screen_untouched() {
+        let mut pane = TerminalPaneState::new(5, 30, false, Some(200));
+        for i in 0..20 {
+            pane.feed(format!("line-{i:02}\r\n").as_bytes());
+        }
+        assert_eq!(pane.display_offset(), 0);
+
+        // Page up scrolls by one viewport page (5 rows).
+        pane.scroll_page(1);
+        assert_eq!(pane.display_offset(), 5);
+        pane.scroll_page(1);
+        assert_eq!(pane.display_offset(), 10);
+
+        // Page down scrolls back down by 5 rows.
+        pane.scroll_page(-1);
+        assert_eq!(pane.display_offset(), 5);
+        pane.scroll_page(-1);
+        assert_eq!(pane.display_offset(), 0);
+
+        // Enter alternate screen (CSI ?1049h) -> scroll_page leaves display_offset at 0.
+        pane.feed(b"\x1b[?1049hAlt screen content");
+        assert!(pane.is_alt_screen());
+        pane.scroll_page(1);
+        assert_eq!(pane.display_offset(), 0);
+        pane.scroll_page(-1);
+        assert_eq!(pane.display_offset(), 0);
+    }
+
+    #[test]
+    fn word_and_logical_line_selection_handle_paths_and_soft_wraps() {
+        // 12 columns wide so long lines soft-wrap with WRAPLINE.
+        let mut pane = TerminalPaneState::new(6, 12, false, Some(200));
+        // Row 0..1 soft-wrapped: "open src/main.rs now" (20 chars -> 12 + 8).
+        pane.feed(b"open src/main.rs now\r\n");
+        // Row 2: standalone line.
+        pane.feed(b"plain line\r\n");
+
+        // Double-click inside "src/main.rs" (which wraps across row 0 col 5..11 and row 1 col 0..3).
+        let word_range = pane.word_selection_at(GridPoint { line: 0, col: 7 });
+        assert_eq!(pane.extract_selection(word_range), "src/main.rs");
+
+        // Double-click on the wrapped tail of "src/main.rs" on row 1 selects the exact same word.
+        let word_range_tail = pane.word_selection_at(GridPoint { line: 1, col: 1 });
+        assert_eq!(word_range_tail, word_range);
+        assert_eq!(pane.extract_selection(word_range_tail), "src/main.rs");
+
+        // Double-click on "open" selects only "open".
+        let open_range = pane.word_selection_at(GridPoint { line: 0, col: 1 });
+        assert_eq!(pane.extract_selection(open_range), "open");
+
+        // Triple-click on row 1 selects the entire soft-wrapped logical line (rows 0..=1).
+        let line_range = pane.logical_line_selection_at(GridPoint { line: 1, col: 2 });
+        assert_eq!(line_range.start, GridPoint { line: 0, col: 0 });
+        assert_eq!(line_range.end, GridPoint { line: 1, col: 11 });
+        assert_eq!(pane.extract_selection(line_range), "open src/main.rs now");
+
+        // Triple-click on non-wrapped row 2 selects only row 2.
+        let plain_range = pane.logical_line_selection_at(GridPoint { line: 2, col: 3 });
+        assert_eq!(plain_range.start, GridPoint { line: 2, col: 0 });
+        assert_eq!(plain_range.end, GridPoint { line: 2, col: 11 });
+        assert_eq!(pane.extract_selection(plain_range), "plain line");
     }
 }

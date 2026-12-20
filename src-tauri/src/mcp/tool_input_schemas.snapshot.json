@@ -3196,6 +3196,54 @@
     ],
     "type": "object"
   },
+  "waylode_pr_triage": {
+    "additionalProperties": false,
+    "properties": {
+      "base_ref": {
+        "description": "Optional base branch or ref name for local diff scope (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "head_oid": {
+        "description": "Optional head commit OID for exact local commit resolution (at most 64 characters)",
+        "maxLength": 64,
+        "minLength": 4,
+        "type": "string"
+      },
+      "head_ref": {
+        "description": "Optional head branch or ref name for local diff scope (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "paths": {
+        "description": "Optional list of changed relative file paths when pull request refs are not fetched locally (each item at most 1024 bytes, UTF-8)",
+        "items": {
+          "maxLength": 1024,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "pr_number": {
+        "description": "Optional pull request number for local ref resolution (refs/waylode/pr/<n>/head)",
+        "maximum": 4294967295,
+        "minimum": 1,
+        "type": "integer"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path"
+    ],
+    "type": "object"
+  },
   "waylode_pr_view": {
     "additionalProperties": false,
     "properties": {

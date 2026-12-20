@@ -254,6 +254,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             "feat: desktop commit with session".to_string(),
             false,
             None,
+            None,
             Some(ctx_commit),
         )
         .await
@@ -272,6 +273,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             repo_str.clone(),
             "feat: desktop quick commit with session".to_string(),
             None,
+            None,
             Some(ctx_quick),
         )
         .await
@@ -287,6 +289,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
             false,
             None,
             None,
+            None,
         )
         .await
         .expect("cmd_commit without session");
@@ -296,6 +299,7 @@ fn desktop_cmd_commit_and_quick_commit_record_session_note_and_remain_backward_c
         waylode_lib::commands::cmd_quick_commit(
             repo_str.clone(),
             "chore: compat quick commit without session".to_string(),
+            None,
             None,
             None,
         )
@@ -390,6 +394,7 @@ fn land_queue_merge_and_squash_write_deterministic_session_notes_without_copying
         "feat: lq inherited lane",
         false,
         SecretPolicy::Enforce,
+        false,
         Some(&inherit_ctx),
     )
     .expect("commit_with_session");
@@ -624,6 +629,7 @@ fn opt_in_provenance_trailers_disabled_by_default_and_valid_when_enabled() {
         raw_msg,
         false,
         SecretPolicy::Enforce,
+        false,
         Some(&session),
     )
     .expect("commit with trailers disabled");
@@ -644,6 +650,7 @@ fn opt_in_provenance_trailers_disabled_by_default_and_valid_when_enabled() {
         &repo_str,
         "feat: quick commit with trailers",
         SecretPolicy::Enforce,
+        false,
         Some(&session),
     )
     .expect("quick_commit with trailers enabled");
