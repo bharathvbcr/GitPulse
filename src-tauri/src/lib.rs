@@ -1060,6 +1060,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_insights_snapshot,
             cmd_collision_risk,
             cmd_launch_preflight,
+            cmd_plan_wave_batch,
             cmd_fleet_snapshot,
             cmd_fleet_record_metrics,
             cmd_markdown_render,
