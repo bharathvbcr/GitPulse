@@ -656,7 +656,7 @@ export class PtydFrameDecoder {
 /**
  * Minimal async Unix-socket client for `waylode-ptyd` `PROTOCOL = 6`.
  */
-class PtydUnixClient {
+export class PtydUnixClient {
   /** @param {import("node:net").Socket} socket */
   constructor(socket) {
     this.socket = socket;
@@ -667,6 +667,7 @@ class PtydUnixClient {
     /** @type {((frame: Record<string, unknown>, payload: Buffer) => void)[]} */
     this.listeners = [];
     this.closed = false;
+    this.socketClosed = false;
 
     socket.on("data", (chunk) => {
       const bufChunk = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
@@ -691,9 +692,14 @@ class PtydUnixClient {
       }
     });
     socket.on("error", (err) => this.failAll(err));
-    socket.on("close", () => {
-      this.closed = true;
-      this.failAll(new Error("waylode-ptyd socket closed"));
+    /** @type {Promise<void>} */
+    this.closedPromise = new Promise((resolve) => {
+      socket.once("close", () => {
+        this.closed = true;
+        this.socketClosed = true;
+        this.failAll(new Error("waylode-ptyd socket closed"));
+        resolve(undefined);
+      });
     });
   }
 
@@ -734,20 +740,70 @@ class PtydUnixClient {
       conn.once("error", reject);
     });
     const client = new PtydUnixClient(socket);
-    const hello = /** @type {{ protocol?: number }} */ (
-      await client.request({ op: "hello", protocol: PTYD_PROTOCOL, build })
-    );
-    if (hello?.protocol !== PTYD_PROTOCOL) {
-      client.close();
-      throw new Error(`waylode-ptyd protocol mismatch: expected ${PTYD_PROTOCOL}, got ${hello?.protocol}`);
+    try {
+      const hello = /** @type {{ protocol?: number }} */ (
+        await client.request({ op: "hello", protocol: PTYD_PROTOCOL, build })
+      );
+      if (hello?.protocol !== PTYD_PROTOCOL) {
+        await client.close();
+        throw new Error(
+          `waylode-ptyd protocol mismatch: expected ${PTYD_PROTOCOL}, got ${hello?.protocol}`,
+        );
+      }
+      return client;
+    } catch (err) {
+      await client.close();
+      throw err;
     }
-    return client;
   }
 
+  /**
+   * Destroys the underlying Unix socket and resolves once the OS socket close
+   * event has fired so `waylode-ptyd` can observe EOF and release the single
+   * active client slot before the next client connects.
+   * @returns {Promise<void>}
+   */
   close() {
     if (!this.closed) {
       this.closed = true;
       this.socket.destroy();
+    }
+    return this.closedPromise;
+  }
+}
+
+/**
+ * Connects to `waylode-ptyd` with brief retries on transient refusal or
+ * single-client handoff races (e.g. while a previous renderer or daemon peer
+ * finishes closing its socket).
+ * @param {string} socketPath
+ * @param {string} build
+ * @param {{ timeoutMs?: number, retryDelayMs?: number }} [options]
+ * @returns {Promise<PtydUnixClient>}
+ */
+export async function connectPtydWithRetry(socketPath, build, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 3_000;
+  const retryDelayMs = options.retryDelayMs ?? 50;
+  const deadline = Date.now() + timeoutMs;
+  /** @type {unknown} */
+  let lastErr = null;
+  while (true) {
+    try {
+      return await PtydUnixClient.connect(socketPath, build);
+    } catch (err) {
+      lastErr = err;
+      const code = /** @type {{ code?: string }} */ (err)?.code;
+      const msg = err instanceof Error ? err.message : String(err);
+      const transient =
+        code === "ECONNREFUSED" ||
+        code === "ENOENT" ||
+        code === "EAGAIN" ||
+        msg.includes("Another Waylode window is connected") ||
+        msg.includes("waylode-ptyd socket closed");
+      if (!transient || Date.now() >= deadline) {
+        throw lastErr;
+      }
+      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
     }
   }
 }
@@ -1423,7 +1479,7 @@ function encodeWsFrame(opcode, data) {
  * @param {number} cols
  * @param {number} rows
  */
-async function startXtermWebglBridge(socketPath, cols, rows) {
+export async function startXtermWebglBridge(socketPath, cols, rows) {
   const xtermJs = path.join(REPO_ROOT, "node_modules", "@xterm", "xterm", "lib", "xterm.js");
   const xtermCss = path.join(REPO_ROOT, "node_modules", "@xterm", "xterm", "css", "xterm.css");
   const webglJs = path.join(
@@ -1540,12 +1596,22 @@ async function startXtermWebglBridge(socketPath, cols, rows) {
     res.end(html);
   });
 
+  /** @type {Set<PtydUnixClient>} */
+  const activeClients = new Set();
+  /** @type {Set<import("node:stream").Duplex>} */
+  const activeSockets = new Set();
+  /** @type {Set<(err: Error) => void>} */
+  const errorListeners = new Set();
+  /** @type {Error | null} */
+  let lastError = null;
+
   server.on("upgrade", (req, socket) => {
     const key = req.headers["sec-websocket-key"];
     if (typeof key !== "string") {
       socket.destroy();
       return;
     }
+    activeSockets.add(socket);
     const accept = createHash("sha1").update(key + WS_GUID).digest("base64");
     socket.write(
       "HTTP/1.1 101 Switching Protocols\r\n" +
@@ -1558,12 +1624,21 @@ async function startXtermWebglBridge(socketPath, cols, rows) {
     const sessionId = parsedUrl.searchParams.get("session") ?? "";
     /** @type {PtydUnixClient | null} */
     let ptydClient = null;
+    let socketClosed = false;
     /** @type {Buffer} */
     let wsBuf = Buffer.alloc(0);
 
     PtydUnixClient.connect(socketPath, "stage1-ab-xterm-webgl")
       .then(async (client) => {
+        if (socketClosed) {
+          await client.close();
+          return;
+        }
         ptydClient = client;
+        activeClients.add(client);
+        void client.closedPromise.then(() => {
+          activeClients.delete(client);
+        });
         client.onFrame((frame, payload) => {
           if (frame.kind === "output" && frame.session === sessionId && payload.length > 0) {
             socket.write(encodeWsFrame(0x2, payload));
@@ -1581,7 +1656,17 @@ async function startXtermWebglBridge(socketPath, cols, rows) {
         });
         await client.request({ op: "attach", session: sessionId, rows, cols });
       })
-      .catch(() => {
+      .catch(async (err) => {
+        const error = err instanceof Error ? err : new Error(String(err));
+        process.stderr.write(
+          `[stage1-ab xterm-webgl bridge] failed to connect/attach session '${sessionId}': ${error.message}\n`,
+        );
+        lastError = error;
+        for (const listener of errorListeners) listener(error);
+        if (ptydClient) {
+          await ptydClient.close();
+          ptydClient = null;
+        }
         socket.destroy();
       });
 
@@ -1620,16 +1705,49 @@ async function startXtermWebglBridge(socketPath, cols, rows) {
     });
 
     socket.on("close", () => {
-      ptydClient?.close();
+      socketClosed = true;
+      activeSockets.delete(socket);
+      if (ptydClient) {
+        void ptydClient.close();
+      }
     });
   });
+
+  /**
+   * Closes all active `waylode-ptyd` bridge clients and destroys any open
+   * upgraded WebSockets so the single `waylode-ptyd` slot is released cleanly.
+   */
+  const closeActiveClients = async () => {
+    const clients = [...activeClients];
+    for (const socket of [...activeSockets]) {
+      socket.destroy();
+    }
+    activeSockets.clear();
+    await Promise.all(clients.map((client) => client.close()));
+    activeClients.clear();
+  };
 
   await new Promise((resolve) => server.listen(0, "127.0.0.1", () => resolve(undefined)));
   const addr = server.address();
   const port = typeof addr === "object" && addr ? addr.port : 0;
   return {
     port,
-    close: () => new Promise((resolve) => server.close(() => resolve(undefined))),
+    closeActiveClients,
+    /** @param {(err: Error) => void} listener */
+    onError: (listener) => {
+      errorListeners.add(listener);
+      return () => {
+        errorListeners.delete(listener);
+      };
+    },
+    clearError: () => {
+      lastError = null;
+    },
+    getLastError: () => lastError,
+    close: async () => {
+      await closeActiveClients();
+      await new Promise((resolve) => server.close(() => resolve(undefined)));
+    },
   };
 }
 
@@ -1711,17 +1829,175 @@ function resolvePtydBinary(override) {
 }
 
 /**
+ * Tracks a spawned child process's exit status and captures bounded stderr so
+ * callers can fail fast with full diagnostics if the child exits early.
+ * @param {import("node:child_process").ChildProcess} proc
+ * @param {string} label
+ * @param {number} [maxStderrBytes]
+ */
+export function createChildProcessMonitor(proc, label, maxStderrBytes = 65_536) {
+  let stderr = "";
+  let exited = proc.exitCode !== null || proc.signalCode !== null;
+  /** @type {number | null} */
+  let code = proc.exitCode;
+  /** @type {NodeJS.Signals | null} */
+  let signal = proc.signalCode;
+  /** @type {Set<() => void>} */
+  const exitListeners = new Set();
+
+  if (proc.stderr) {
+    proc.stderr.on("data", (chunk) => {
+      if (stderr.length >= maxStderrBytes) return;
+      const text = Buffer.isBuffer(chunk) ? chunk.toString("utf8") : String(chunk);
+      stderr += text.slice(0, maxStderrBytes - stderr.length);
+    });
+  }
+
+  proc.once("exit", (exitCode, exitSignal) => {
+    exited = true;
+    code = exitCode;
+    signal = exitSignal;
+    for (const listener of exitListeners) listener();
+    exitListeners.clear();
+  });
+
+  const formatExitError = (/** @type {string} */ context) => {
+    const status =
+      code !== null ? `exit code ${code}` : signal !== null ? `signal ${signal}` : "unknown status";
+    const trimmed = stderr.trim();
+    const detail = trimmed ? `\nCaptured stderr:\n${trimmed}` : "";
+    return new Error(`${label} exited unexpectedly (${status}) while ${context}${detail}`);
+  };
+
+  return {
+    label,
+    isExited: () => exited,
+    getCode: () => code,
+    getSignal: () => signal,
+    getStderr: () => stderr,
+    formatExitError,
+    /** @param {() => void} listener */
+    onExit: (listener) => {
+      if (exited) {
+        listener();
+        return () => {};
+      }
+      exitListeners.add(listener);
+      return () => {
+        exitListeners.delete(listener);
+      };
+    },
+  };
+}
+
+/**
+ * Terminates a child process cleanly with `SIGTERM`, escalating to `SIGKILL`
+ * if it does not exit within `sigtermTimeoutMs`, and waits for process exit so
+ * any held `waylode-ptyd` socket is closed before the next iteration reconnects.
+ * @param {import("node:child_process").ChildProcess} proc
+ * @param {{ sigtermTimeoutMs?: number, sigkillTimeoutMs?: number }} [options]
+ */
+export async function terminateChildProcess(proc, options = {}) {
+  if (proc.exitCode !== null || proc.signalCode !== null) return;
+  const sigtermTimeoutMs = options.sigtermTimeoutMs ?? 3_000;
+  const sigkillTimeoutMs = options.sigkillTimeoutMs ?? 2_000;
+
+  /** @param {number} ms */
+  const waitExit = (ms) =>
+    new Promise((resolve) => {
+      if (proc.exitCode !== null || proc.signalCode !== null) {
+        resolve(true);
+        return;
+      }
+      const timer = setTimeout(() => {
+        proc.off("exit", onExit);
+        resolve(false);
+      }, ms);
+      const onExit = () => {
+        clearTimeout(timer);
+        resolve(true);
+      };
+      proc.once("exit", onExit);
+    });
+
+  try {
+    proc.kill("SIGTERM");
+  } catch {
+    return;
+  }
+  if (await waitExit(sigtermTimeoutMs)) return;
+
+  try {
+    proc.kill("SIGKILL");
+  } catch {
+    return;
+  }
+  await waitExit(sigkillTimeoutMs);
+}
+
+/**
+ * Waits for `filePath` to appear on disk up to `timeoutMs`, rejecting early if
+ * a monitored renderer process exits before `filePath` appears or if the
+ * `xterm-webgl` bridge reports a `waylode-ptyd` connection/attach error.
+ * @param {string} filePath
+ * @param {number} timeoutMs
+ * @param {{
+ *   processMonitor?: ReturnType<typeof createChildProcessMonitor> | null,
+ *   bridge?: {
+ *     onError: (listener: (err: Error) => void) => () => void,
+ *     getLastError: () => Error | null,
+ *   } | null,
+ * }} [options]
+ */
+export async function waitForFileOrAbort(filePath, timeoutMs, options = {}) {
+  const { processMonitor = null, bridge = null } = options;
+  /** @type {Error | null} */
+  let bridgeErr = bridge?.getLastError() ?? null;
+  const unsubBridge = bridge
+    ? bridge.onError((err) => {
+        if (!bridgeErr) bridgeErr = err;
+      })
+    : () => {};
+
+  const deadline = Date.now() + timeoutMs;
+  try {
+    while (Date.now() < deadline) {
+      if (existsSync(filePath)) return;
+      if (bridgeErr) {
+        throw new Error(
+          `xterm-webgl bridge failed before ${filePath} appeared: ${bridgeErr.message}`,
+        );
+      }
+      if (processMonitor?.isExited()) {
+        // On a clean exit (code 0), allow one brief tick in case the workload
+        // child wrote resultFile immediately before triggering renderer exit.
+        if (processMonitor.getCode() === 0 && processMonitor.getSignal() === null) {
+          await new Promise((resolve) => setTimeout(resolve, 50));
+          if (existsSync(filePath)) return;
+        }
+        throw processMonitor.formatExitError(`waiting for ${filePath}`);
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+    if (existsSync(filePath)) return;
+    if (bridgeErr) {
+      throw new Error(
+        `xterm-webgl bridge failed before ${filePath} appeared: ${bridgeErr.message}`,
+      );
+    }
+    throw new Error(`Timed out waiting for ${filePath}`);
+  } finally {
+    unsubBridge();
+  }
+}
+
+/**
  * Waits for `filePath` to appear on disk up to `timeoutMs`.
  * @param {string} filePath
  * @param {number} timeoutMs
  */
 async function waitForFile(filePath, timeoutMs) {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    if (existsSync(filePath)) return;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-  }
-  throw new Error(`Timed out waiting for ${filePath}`);
+  await waitForFileOrAbort(filePath, timeoutMs);
 }
 
 /**
@@ -1729,10 +2005,14 @@ async function waitForFile(filePath, timeoutMs) {
  * @param {"gpui" | "xterm-webgl"} arm
  * @param {{ parentPid?: number, sessionHint?: string, preferredPid?: number }} options
  * @param {number} timeoutMs
+ * @param {ReturnType<typeof createChildProcessMonitor> | null} [processMonitor]
  */
-async function waitForRendererPid(arm, options, timeoutMs) {
+async function waitForRendererPid(arm, options, timeoutMs, processMonitor = null) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
+    if (processMonitor?.isExited()) {
+      throw processMonitor.formatExitError(`discovering renderer PID for arm '${arm}'`);
+    }
     const psOut = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
     const pid = discoverRendererPid(arm, psOut, options);
     if (pid !== null) return pid;
@@ -1806,15 +2086,20 @@ async function runLiveSuite(args) {
 
   try {
     await waitForFile(socketPath, 10_000);
-    controlClient = await PtydUnixClient.connect(socketPath, "stage1-ab-controller");
     const schedule = buildInterleavedSchedule(runs, modes);
     const selfScript = fileURLToPath(import.meta.url);
 
     for (const [idx, step] of schedule.entries()) {
-      const sessionId = `stage1-${step.arm}-${step.mode}-${step.iteration}-${idx}`;
-      const resultFile = path.join(workDir, `${sessionId}.json`);
+      const runTag = `stage1-${step.arm}-${step.mode}-${step.iteration}-${idx}`;
+      const sessionId = `term-${process.pid}-${(idx + 1).toString(16)}`;
+      const resultFile = path.join(workDir, `${runTag}.json`);
       const durationSeconds = step.mode === "idle" ? args.idleSeconds : args.seconds;
 
+      bridge.clearError();
+
+      // Connect controlClient only long enough to spawn the PTY session, then
+      // release the single waylode-ptyd client slot before launching the renderer.
+      controlClient = await connectPtydWithRetry(socketPath, "stage1-ab-controller");
       await controlClient.request({
         op: "spawn",
         request: {
@@ -1845,107 +2130,134 @@ async function runLiveSuite(args) {
           run_id: sessionId,
         },
       });
+      await controlClient.close();
+      controlClient = null;
 
       /** @type {import("node:child_process").ChildProcess | null} */
       let rendererProc = null;
+      /** @type {ReturnType<typeof createChildProcessMonitor> | null} */
+      let rendererMonitor = null;
       /** @type {string | null} */
       let browserProfileDir = null;
       /** @type {number} */
       let rendererPid;
 
-      if (step.arm === "gpui") {
-        const gpuiArgs = [
-          "--socket",
-          socketPath,
-          "--session",
-          sessionId,
-          "--cols",
-          String(cols),
-          "--rows",
-          String(rows),
-          "--exit-on-session-end",
-        ];
-        if (!args.noAgent) gpuiArgs.push("--agent");
-        rendererProc = spawn(gpuiBin, gpuiArgs, { stdio: "ignore" });
-        rendererPid = await waitForRendererPid(
-          "gpui",
-          { preferredPid: rendererProc.pid, sessionHint: sessionId },
-          10_000,
+      try {
+        if (step.arm === "gpui") {
+          const gpuiArgs = [
+            "--socket",
+            socketPath,
+            "--session",
+            sessionId,
+            "--cols",
+            String(cols),
+            "--rows",
+            String(rows),
+            "--exit-on-session-end",
+          ];
+          if (!args.noAgent) gpuiArgs.push("--agent");
+          rendererProc = spawn(gpuiBin, gpuiArgs, { stdio: ["ignore", "ignore", "pipe"] });
+          rendererMonitor = createChildProcessMonitor(rendererProc, "waylode-gpui-term");
+          rendererPid = await waitForRendererPid(
+            "gpui",
+            { preferredPid: rendererProc.pid, sessionHint: sessionId },
+            10_000,
+            rendererMonitor,
+          );
+        } else if (args.xtermPid) {
+          rendererPid = Number(args.xtermPid);
+        } else {
+          browserProfileDir = path.join(workDir, `chrome-${idx}`);
+          mkdirSync(browserProfileDir, { recursive: true });
+          const url = `http://127.0.0.1:${bridge.port}/?session=${encodeURIComponent(sessionId)}`;
+          rendererProc = spawn(
+            /** @type {string} */ (browserBin),
+            [
+              `--user-data-dir=${browserProfileDir}`,
+              "--no-first-run",
+              "--no-default-browser-check",
+              "--window-size=900,600",
+              `--app=${url}`,
+            ],
+            { stdio: "ignore" },
+          );
+          rendererMonitor = createChildProcessMonitor(rendererProc, "xterm-webgl browser");
+          rendererPid = await waitForRendererPid(
+            "xterm-webgl",
+            { parentPid: rendererProc.pid },
+            15_000,
+            rendererMonitor,
+          );
+        }
+
+        const loadStart = loadavg()[0];
+        const telemetryBefore = sampleProcessTelemetry(rendererPid);
+        const timeoutMs = (Number(durationSeconds) + 60) * 1000;
+        await waitForFileOrAbort(resultFile, timeoutMs, {
+          processMonitor: rendererMonitor,
+          bridge: step.arm === "xterm-webgl" ? bridge : null,
+        });
+        const telemetryAfter = sampleProcessTelemetry(rendererPid);
+        const loadEnd = loadavg()[0];
+
+        const childMetrics = /** @type {Record<string, unknown>} */ (
+          JSON.parse(readFileSync(resultFile, "utf8"))
         );
-      } else if (args.xtermPid) {
-        rendererPid = Number(args.xtermPid);
-      } else {
-        browserProfileDir = path.join(workDir, `chrome-${idx}`);
-        mkdirSync(browserProfileDir, { recursive: true });
-        const url = `http://127.0.0.1:${bridge.port}/?session=${encodeURIComponent(sessionId)}`;
-        rendererProc = spawn(
-          /** @type {string} */ (browserBin),
-          [
-            `--user-data-dir=${browserProfileDir}`,
-            "--no-first-run",
-            "--no-default-browser-check",
-            "--window-size=900,600",
-            `--app=${url}`,
-          ],
-          { stdio: "ignore" },
+        const wallS = Number(childMetrics.wall_s ?? 0);
+        const mainCpuS = Math.max(0, telemetryAfter.mainCpuS - telemetryBefore.mainCpuS);
+        const totalCpuS = Math.max(0, telemetryAfter.totalCpuS - telemetryBefore.totalCpuS);
+
+        /** @type {AbRunRecord} */
+        const record = {
+          at: new Date().toISOString(),
+          iteration: step.iteration,
+          mode: step.mode,
+          arm: step.arm,
+          renderer_pid: rendererPid,
+          wall_s: round4(wallS),
+          main_thread_cpu_s: round4(mainCpuS),
+          process_cpu_s: round4(totalCpuS),
+          rss_mib: telemetryAfter.rssMib,
+          ...(step.mode === "idle"
+            ? { idle_cpu_pct: wallS > 0 ? round4((100 * totalCpuS) / wallS) : null }
+            : {}),
+          ...childMetrics,
+          host: { load_start: loadStart, load_end: loadEnd, cpus: cpus().length },
+        };
+
+        records.push(record);
+        appendFileSync(rawJsonl, `${JSON.stringify(record)}\n`, "utf8");
+        process.stderr.write(
+          `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} pid=${rendererPid} rss=${record.rss_mib ?? "n/a"}MiB\n`,
         );
-        rendererPid = await waitForRendererPid(
-          "xterm-webgl",
-          { parentPid: rendererProc.pid },
-          15_000,
-        );
-      }
-
-      const loadStart = loadavg()[0];
-      const telemetryBefore = sampleProcessTelemetry(rendererPid);
-      const timeoutMs = (Number(durationSeconds) + 60) * 1000;
-      await waitForFile(resultFile, timeoutMs);
-      const telemetryAfter = sampleProcessTelemetry(rendererPid);
-      const loadEnd = loadavg()[0];
-
-      const childMetrics = /** @type {Record<string, unknown>} */ (
-        JSON.parse(readFileSync(resultFile, "utf8"))
-      );
-      const wallS = Number(childMetrics.wall_s ?? 0);
-      const mainCpuS = Math.max(0, telemetryAfter.mainCpuS - telemetryBefore.mainCpuS);
-      const totalCpuS = Math.max(0, telemetryAfter.totalCpuS - telemetryBefore.totalCpuS);
-
-      /** @type {AbRunRecord} */
-      const record = {
-        at: new Date().toISOString(),
-        iteration: step.iteration,
-        mode: step.mode,
-        arm: step.arm,
-        renderer_pid: rendererPid,
-        wall_s: round4(wallS),
-        main_thread_cpu_s: round4(mainCpuS),
-        process_cpu_s: round4(totalCpuS),
-        rss_mib: telemetryAfter.rssMib,
-        ...(step.mode === "idle"
-          ? { idle_cpu_pct: wallS > 0 ? round4((100 * totalCpuS) / wallS) : null }
-          : {}),
-        ...childMetrics,
-        host: { load_start: loadStart, load_end: loadEnd, cpus: cpus().length },
-      };
-
-      records.push(record);
-      appendFileSync(rawJsonl, `${JSON.stringify(record)}\n`, "utf8");
-      process.stderr.write(
-        `[${idx + 1}/${schedule.length}] iter=${step.iteration} ${step.mode}/${step.arm} pid=${rendererPid} rss=${record.rss_mib ?? "n/a"}MiB\n`,
-      );
-
-      if (rendererProc && !rendererProc.killed) {
-        rendererProc.kill("SIGTERM");
-      }
-      await controlClient.request({ op: "kill", session: sessionId }).catch(() => {});
-      if (browserProfileDir) {
-        rmSync(browserProfileDir, { recursive: true, force: true });
+      } finally {
+        if (rendererProc) {
+          await terminateChildProcess(rendererProc);
+        }
+        await bridge.closeActiveClients();
+        try {
+          controlClient = await connectPtydWithRetry(socketPath, "stage1-ab-controller");
+          await controlClient.request({ op: "kill", session: sessionId }).catch(() => {});
+        } catch {
+          // Best-effort cleanup if waylode-ptyd is already shutting down.
+        } finally {
+          if (controlClient) {
+            await controlClient.close();
+            controlClient = null;
+          }
+        }
+        if (browserProfileDir) {
+          rmSync(browserProfileDir, { recursive: true, force: true });
+        }
       }
     }
   } finally {
-    controlClient?.close();
+    if (controlClient) {
+      await controlClient.close();
+      controlClient = null;
+    }
     await bridge.close();
-    if (!ptydProc.killed) ptydProc.kill("SIGTERM");
+    await terminateChildProcess(ptydProc);
     // Clean up temporary directory while preserving nothing stray in /tmp.
     if (existsSync(workDir)) {
       for (const entry of readdirSync(workDir)) {
