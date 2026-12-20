@@ -94,14 +94,12 @@
     FolderTree,
     GitBranch,
     GitGraph,
-    Loader2,
     Minus,
     PanelLeftClose,
     PanelLeftOpen,
     Pin,
     PinOff,
     Plus,
-    RefreshCw,
     Search,
   } from "@lucide/svelte";
   import ScrollCue from "./ScrollCue.svelte";
@@ -119,6 +117,8 @@
 
   let overlay = $derived($panelModes.sidebar === "overlay");
   let collapsed = $derived($layoutStore.collapsed);
+  const statusViewState = repoStore.repoStatusViewState;
+  const isLoadingStore = repoStore.isLoading;
   /**
    * What the docked column draws. It follows `collapsed` at once on an expand
    * (the column widens first, then the panel slides in) and a beat late on a
@@ -615,7 +615,71 @@
         </div>
 
         <div class="space-y-1">
-          {#if dirtyCount === 0}
+          {#if $statusViewState === "error"}
+            <div class="flex items-center justify-between gap-2 text-danger" role="status" data-testid="sidebar-pulse-error">
+              <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">Status unavailable</span>
+              </span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Try again
+              </button>
+            </div>
+          {:else if $statusViewState === "loading"}
+            <div class="flex items-center gap-1.5 text-faint" role="status" data-testid="sidebar-pulse-loading">
+              <span>Loading status…</span>
+            </div>
+          {:else if $statusViewState === "stale"}
+            <div class="flex items-center justify-between gap-2 text-warn" role="status" data-testid="sidebar-pulse-stale">
+              <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+                <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+                <span class="truncate">Status stale</span>
+              </span>
+              <button
+                type="button"
+                class="gp-btn shrink-0"
+                data-size="sm"
+                onclick={() => void repoStore.refresh()}
+                disabled={$isLoadingStore}
+                aria-busy={$isLoadingStore ? "true" : undefined}
+              >
+                Refresh
+              </button>
+            </div>
+            {#if dirtyCount > 0}
+              <div class="flex items-center justify-between gap-1.5 min-w-0 w-full">
+                <button type="button" onclick={() => void repoStore.previewUncommitted()} class="flex items-center gap-1.5 min-w-0 flex-1 text-left hover:text-accent" title="Preview uncommitted files and modifications">
+                  <span
+                    class="font-mono text-meta shrink-0"
+                    title="Total added / deleted lines across all changed files"
+                  >
+                    <span class="text-ok">+{totalAdditions}</span>
+                    <span class="text-danger">−{totalDeletions}</span>
+                  </span>
+                  <span class="truncate" title={`${dirtyCount} file${dirtyCount === 1 ? "" : "s"} with uncommitted changes`}>
+                    {dirtyCount} changed file{dirtyCount === 1 ? "" : "s"}
+                  </span>
+                  {#if conflictedCount > 0}
+                    <span
+                      class="ml-auto flex items-center gap-1 shrink-0 text-micro font-mono font-semibold px-1 py-0 rounded-full bg-warn/15 text-warn border border-warn/35"
+                      title={`${conflictedCount} file${conflictedCount === 1 ? "" : "s"} with merge conflicts`}
+                    >
+                      <AlertTriangle size={10} class="shrink-0" />
+                      {conflictedCount} conflict{conflictedCount === 1 ? "" : "s"}
+                    </span>
+                  {/if}
+                </button>
+                <AgentCommitMenu compact={true} align="right" />
+              </div>
+            {/if}
+          {:else if dirtyCount === 0}
             <div class="flex items-center gap-1.5 text-faint" title="No uncommitted changes">
               <CheckCircle2 size={12} class="text-ok/80 shrink-0" />
               <span>Working tree clean</span>
@@ -783,45 +847,8 @@
         </div>
         {#if !sections.staged}
           {#if filteredStaged.length === 0}
-            <!-- Keep precedence identical across repository views (error, isLoading,
-                 statusUnavailableSince !== null, then empty list). Any new repository
-                 view must replicate these three guards because no single canonical
-                 store selector enforces them. -->
-            {#if $repoStore.error}
-              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="alert" data-testid="sidebar-staged-error">
-                <span class="flex items-start gap-1.5 min-w-0">
-                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
-                  <span class="break-words">Couldn't load staged changes: {$repoStore.error}</span>
-                </span>
-                <button
-                  type="button"
-                  onclick={() => void repoStore.refresh()}
-                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
-                >
-                  <RefreshCw size={11} aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              </div>
-            {:else if $repoStore.isLoading}
-              <div class="flex items-center gap-1.5 px-2 py-1.5 text-meta text-textMuted" role="status" data-testid="sidebar-staged-loading">
-                <Loader2 size={12} class="animate-spin shrink-0" aria-hidden="true" />
-                <span>Loading staged changes…</span>
-              </div>
-            {:else if $repoStore.statusUnavailableSince !== null}
-              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-staged-stale">
-                <span class="flex items-start gap-1.5 min-w-0">
-                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
-                  <span>Status unavailable — may be out of date</span>
-                </span>
-                <button
-                  type="button"
-                  onclick={() => void repoStore.refresh()}
-                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
-                >
-                  <RefreshCw size={11} aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              </div>
+            {#if $statusViewState === "loading" || $statusViewState === "error" || $statusViewState === "stale"}
+              {@render statusNotice("staged")}
             {:else}
               <div class="text-meta text-faint px-2 py-1.5 italic">
                 {isFiltering ? `No matches for '${fileFilter}'` : "No staged changes"}
@@ -912,45 +939,8 @@
         </div>
         {#if !sections.unstaged}
           {#if filteredUnstaged.length === 0}
-            <!-- Keep precedence identical across repository views (error, isLoading,
-                 statusUnavailableSince !== null, then empty list). Any new repository
-                 view must replicate these three guards because no single canonical
-                 store selector enforces them. -->
-            {#if $repoStore.error}
-              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="alert" data-testid="sidebar-changes-error">
-                <span class="flex items-start gap-1.5 min-w-0">
-                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
-                  <span class="break-words">Couldn't load changes: {$repoStore.error}</span>
-                </span>
-                <button
-                  type="button"
-                  onclick={() => void repoStore.refresh()}
-                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
-                >
-                  <RefreshCw size={11} aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              </div>
-            {:else if $repoStore.isLoading}
-              <div class="flex items-center gap-1.5 px-2 py-1.5 text-meta text-textMuted" role="status" data-testid="sidebar-changes-loading">
-                <Loader2 size={12} class="animate-spin shrink-0" aria-hidden="true" />
-                <span>Loading changes…</span>
-              </div>
-            {:else if $repoStore.statusUnavailableSince !== null}
-              <div class="flex items-start justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-changes-stale">
-                <span class="flex items-start gap-1.5 min-w-0">
-                  <AlertTriangle size={12} class="mt-0.5 shrink-0" aria-hidden="true" />
-                  <span>Status unavailable — may be out of date</span>
-                </span>
-                <button
-                  type="button"
-                  onclick={() => void repoStore.refresh()}
-                  class="inline-flex items-center gap-1 text-micro font-medium text-accent hover:underline shrink-0"
-                >
-                  <RefreshCw size={11} aria-hidden="true" />
-                  <span>Retry</span>
-                </button>
-              </div>
+            {#if $statusViewState === "loading" || $statusViewState === "error" || $statusViewState === "stale"}
+              {@render statusNotice("unstaged")}
             {:else}
               <div class="text-meta text-faint px-2 py-1.5 italic">
                 {isFiltering ? `No matches for '${fileFilter}'` : "Working tree clean"}
@@ -1051,6 +1041,48 @@
         {/if}
       </div>
     {/if}
+{/snippet}
+
+{#snippet statusNotice(section: "staged" | "unstaged")}
+  {#if $statusViewState === "loading"}
+    <div class="text-meta text-faint px-2 py-1.5 italic" role="status" data-testid="sidebar-{section}-loading">
+      Loading status…
+    </div>
+  {:else if $statusViewState === "error"}
+    <div class="flex items-center justify-between gap-2 px-2 py-1.5 text-meta text-danger" role="status" data-testid="sidebar-{section}-error">
+      <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+        <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+        <span class="truncate">Status unavailable</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        onclick={() => void repoStore.refresh()}
+        disabled={$isLoadingStore}
+        aria-busy={$isLoadingStore ? "true" : undefined}
+      >
+        Try again
+      </button>
+    </div>
+  {:else if $statusViewState === "stale"}
+    <div class="flex items-center justify-between gap-2 px-2 py-1.5 text-meta text-warn" role="status" data-testid="sidebar-{section}-stale">
+      <span class="inline-flex items-center gap-1.5 min-w-0 truncate">
+        <AlertTriangle size={12} class="shrink-0" aria-hidden="true" />
+        <span class="truncate">Status stale</span>
+      </span>
+      <button
+        type="button"
+        class="gp-btn shrink-0"
+        data-size="sm"
+        onclick={() => void repoStore.refresh()}
+        disabled={$isLoadingStore}
+        aria-busy={$isLoadingStore ? "true" : undefined}
+      >
+        Refresh
+      </button>
+    </div>
+  {/if}
 {/snippet}
 
 {#snippet rail()}

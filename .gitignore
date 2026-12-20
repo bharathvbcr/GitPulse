@@ -443,3 +443,5 @@ blob-report/
 /docs/assets/waylode-social-banner.png
 # Exported agent session transcripts
 /transcript-*.txt
+
+src-tauri/crates/target/
