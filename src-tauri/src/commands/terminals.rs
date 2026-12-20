@@ -57,6 +57,10 @@ pub async fn cmd_terminal_spawn(
             Some(provider) => crate::workbench::claude_hook::for_launch(provider.trim()),
             None => crate::workbench::claude_hook::HookInjection::NotApplicable,
         };
+        let collision_hook = match program.as_deref() {
+            Some(provider) => crate::workbench::claude_hook::for_collision_guard(provider.trim()),
+            None => crate::workbench::claude_hook::HookInjection::NotApplicable,
+        };
         let checkout_for_resume = {
             let base = std::path::PathBuf::from(&repo_path);
             match start_dir
@@ -68,6 +72,13 @@ pub async fn cmd_terminal_spawn(
                 None => base,
             }
         };
+        if let Some(provider) = program.as_deref() {
+            let _ = crate::workbench::terminal_command::apply_provider_collision_gate(
+                provider.trim(),
+                &checkout_for_resume,
+                collision_hook.binary(),
+            );
+        }
         let is_fork = resume.as_ref().is_some_and(|r| r.fork);
         let args = match crate::workbench::terminal_command::interactive_args(
             program.as_deref(),

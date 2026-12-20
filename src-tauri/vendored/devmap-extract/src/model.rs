@@ -3845,6 +3845,79 @@ impl Extraction {
             .collect()
     }
 
+    /// Slim projection of an [`Extraction`] for the persisted analysis cache
+    /// (`analysis-extractions.bin.zst`). Retains every field consumed by
+    /// `devmap-analyze` and generation-carry verification while stripping heavy
+    /// resolver-only side tables (`source_code`, `literals`, `local_bindings`,
+    /// language-specific fact blobs, seam sites, etc.).
+    pub fn for_analysis_cache(&self) -> Self {
+        Self {
+            file_path: self.file_path.clone(),
+            language: self.language.clone(),
+            content_hash: self.content_hash,
+            engine: self.engine.clone(),
+            parse_outcome: self.parse_outcome.clone(),
+            symbols: self.symbols.clone(),
+            imports: self.imports.clone(),
+            calls: self.calls.clone(),
+            exports: self.exports.clone(),
+            references: self.references.clone(),
+            diagnostics: self.diagnostics.clone(),
+            routes: self.routes.clone(),
+            wiring: self.wiring.clone(),
+            go_package: self.go_package.clone(),
+            jvm_package: self.jvm_package.clone(),
+            scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: Vec::new(),
+            kotlin_call_type_args: Vec::new(),
+            cpp_template_fn_facts: Vec::new(),
+            cpp_call_type_args: Vec::new(),
+            svelte_store_payloads: Vec::new(),
+            swift_type_aliases: Vec::new(),
+            go_build_constrained: self.go_build_constrained,
+            go_interface_methods: self.go_interface_methods.clone(),
+            go_method_params: self.go_method_params.clone(),
+            go_member_names: None,
+            go_facts: None,
+            scope_locals: Vec::new(),
+            rust_inline_modules: Vec::new(),
+            rust_scope_facts: None,
+            rust_deref_targets: Vec::new(),
+            rust_blanket_impl_params: Vec::new(),
+            rust_implicit_calls: Vec::new(),
+            rust_try_conversions: Vec::new(),
+            local_bindings: Vec::new(),
+            source_code: None,
+            literals: Vec::new(),
+            js_objects: Vec::new(),
+            structural_shapes: Vec::new(),
+            jvm_decls: Vec::new(),
+            package_scopes: Vec::new(),
+            local_extents: Vec::new(),
+            decl_gaps: Vec::new(),
+            recovered_decl_ranges: Vec::new(),
+            dynamic_dispatch: Vec::new(),
+            tu_private_statics: Vec::new(),
+            java_facts: None,
+            cpp_usings: Vec::new(),
+            cpp_namespace_scopes: Vec::new(),
+            cpp_using_extracted: false,
+            csharp_usings: Vec::new(),
+            csharp_namespace_scopes: Vec::new(),
+            csharp_using_extracted: false,
+            py_facts: None,
+            csharp_project_root: None,
+            php_uses: Vec::new(),
+            php_namespace_scopes: Vec::new(),
+            clone_blocks: self.clone_blocks.clone(),
+            process_invocations: Vec::new(),
+            go_binary_hints: Vec::new(),
+            embedded_assets: Vec::new(),
+            http_client_calls: Vec::new(),
+        }
+    }
+
     /// Payload stored in `generation_files.extraction_json` and the extract
     /// cache. Re-resolve needs symbols, imports, calls, and name/type
     /// references. It does not need source text, matcher diagnostics, or the

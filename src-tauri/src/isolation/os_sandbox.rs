@@ -22,6 +22,15 @@ use std::path::{Path, PathBuf};
 /// Fixed trusted OS sandbox binary paths (never resolved from mutable `PATH`).
 pub const MACOS_SANDBOX_EXEC: &str = "/usr/bin/sandbox-exec";
 pub const LINUX_BWRAP: &str = "/usr/bin/bwrap";
+pub const LINUX_SLIRP4NETNS: &str = "/usr/bin/slirp4netns";
+
+/// Whether this spec requires Linux `slirp4netns` network namespace isolation
+/// to enforce `EgressMode::Allowlist` (when no Unix socket proxy bridge is configured).
+pub fn requires_slirp4netns(spec: &IsolationSpawnSpec) -> bool {
+    spec.owner == SandboxOwner::WaylodeBwrap
+        && spec.egress.mode == EgressMode::Allowlist
+        && spec.egress_proxy_bridge_socket.is_none()
+}
 
 /// Environment variables that MUST be stripped in OS sandboxes: the ones that
 /// point at a host socket or credential broker (ssh-agent, Docker, the D-Bus
@@ -429,13 +438,53 @@ pub fn build_linux_bwrap_args(
     args: &[String],
     spec: &IsolationSpawnSpec,
 ) -> Result<Vec<String>, String> {
-    build_linux_bwrap_args_with_bridge(program, args, spec, resolve_egress_bridge_binary)
+    build_linux_bwrap_args_with_fds_and_bridge(
+        program,
+        args,
+        spec,
+        None,
+        None,
+        resolve_egress_bridge_binary,
+    )
+}
+
+/// Builds `/usr/bin/bwrap` argv for Linux Contained mode, optionally wiring
+/// `--info-fd` and `--block-fd` for `slirp4netns` Allowlist attachment.
+pub fn build_linux_bwrap_args_with_fds(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
+) -> Result<Vec<String>, String> {
+    build_linux_bwrap_args_with_fds_and_bridge(
+        program,
+        args,
+        spec,
+        info_fd,
+        block_fd,
+        resolve_egress_bridge_binary,
+    )
 }
 
 pub(crate) fn build_linux_bwrap_args_with_bridge<F>(
     program: &str,
     args: &[String],
     spec: &IsolationSpawnSpec,
+    resolve_bridge: F,
+) -> Result<Vec<String>, String>
+where
+    F: FnOnce() -> Result<PathBuf, String>,
+{
+    build_linux_bwrap_args_with_fds_and_bridge(program, args, spec, None, None, resolve_bridge)
+}
+
+fn build_linux_bwrap_args_with_fds_and_bridge<F>(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
     resolve_bridge: F,
 ) -> Result<Vec<String>, String>
 where
@@ -523,25 +572,57 @@ where
             bwrap.extend(args.iter().cloned());
         }
         EgressMode::Allowlist => {
-            let host_sock = verify_host_bridge_socket(spec)?;
-            let bridge_bin = resolve_bridge()?;
-            let bridge_canon = canonicalize_for_sandbox(&bridge_bin);
-            bwrap.push("--unshare-net".to_owned());
-            bwrap.extend([
-                "--dir".to_owned(),
-                SANDBOX_EGRESS_BRIDGE_DIR.to_owned(),
-                "--bind".to_owned(),
-                host_sock.to_string_lossy().into_owned(),
-                SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned(),
-            ]);
-            bwrap.push("--".to_owned());
-            bwrap.push(bridge_canon.to_string_lossy().into_owned());
-            bwrap.push(EGRESS_BRIDGE_SUBCOMMAND.to_owned());
-            bwrap.push("--socket".to_owned());
-            bwrap.push(SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned());
-            bwrap.push("--".to_owned());
-            bwrap.push(program.to_owned());
-            bwrap.extend(args.iter().cloned());
+            if spec.egress_proxy_bridge_socket.is_some() {
+                let host_sock = verify_host_bridge_socket(spec)?;
+                let bridge_bin = resolve_bridge()?;
+                let bridge_canon = canonicalize_for_sandbox(&bridge_bin);
+                bwrap.push("--unshare-net".to_owned());
+                bwrap.extend([
+                    "--dir".to_owned(),
+                    SANDBOX_EGRESS_BRIDGE_DIR.to_owned(),
+                    "--bind".to_owned(),
+                    host_sock.to_string_lossy().into_owned(),
+                    SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned(),
+                ]);
+                bwrap.push("--".to_owned());
+                bwrap.push(bridge_canon.to_string_lossy().into_owned());
+                bwrap.push(EGRESS_BRIDGE_SUBCOMMAND.to_owned());
+                bwrap.push("--socket".to_owned());
+                bwrap.push(SANDBOX_EGRESS_BRIDGE_SOCKET.to_owned());
+                bwrap.push("--".to_owned());
+                bwrap.push(program.to_owned());
+                bwrap.extend(args.iter().cloned());
+            } else {
+                spec.egress_proxy_addr
+                    .as_deref()
+                    .and_then(crate::isolation::policy::proxy_port)
+                    .ok_or_else(|| {
+                        "Fail-closed: an Allowlist sandbox needs an egress proxy bridge socket or egress proxy address with a port"
+                            .to_owned()
+                    })?;
+                // Unshare user + network namespaces so slirp4netns can attach from the
+                // host via `/proc/<child_pid>/ns/{user,net}` while dropping all capabilities
+                // inside the sandboxed process.
+                bwrap.extend([
+                    "--unshare-user".to_owned(),
+                    "--uid".to_owned(),
+                    "0".to_owned(),
+                    "--gid".to_owned(),
+                    "0".to_owned(),
+                    "--cap-drop".to_owned(),
+                    "ALL".to_owned(),
+                    "--unshare-net".to_owned(),
+                ]);
+                if let Some(fd) = info_fd {
+                    bwrap.extend(["--info-fd".to_owned(), fd.to_string()]);
+                }
+                if let Some(fd) = block_fd {
+                    bwrap.extend(["--block-fd".to_owned(), fd.to_string()]);
+                }
+                bwrap.push("--".to_owned());
+                bwrap.push(program.to_owned());
+                bwrap.extend(args.iter().cloned());
+            }
         }
         EgressMode::Open => {
             bwrap.push("--".to_owned());
@@ -563,14 +644,48 @@ pub fn wrap_command(
     args: &[String],
     spec: &IsolationSpawnSpec,
 ) -> Result<OsSandboxCommand, String> {
-    wrap_command_with_binary_check(program, args, spec, |bin| Path::new(bin).is_file())
+    wrap_command_with_fds(program, args, spec, None, None)
 }
 
+/// Like [`wrap_command`], but threads optional Linux `bwrap` `--info-fd` and `--block-fd`
+/// descriptors for `slirp4netns` Allowlist attachment.
+pub fn wrap_command_with_fds(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
+) -> Result<OsSandboxCommand, String> {
+    wrap_command_with_binary_check_and_fds(
+        program,
+        args,
+        spec,
+        |bin| Path::new(bin).is_file(),
+        info_fd,
+        block_fd,
+    )
+}
+
+#[cfg(test)]
 pub(crate) fn wrap_command_with_binary_check<F>(
     program: &str,
     args: &[String],
     spec: &IsolationSpawnSpec,
     binary_exists: F,
+) -> Result<OsSandboxCommand, String>
+where
+    F: Fn(&str) -> bool,
+{
+    wrap_command_with_binary_check_and_fds(program, args, spec, binary_exists, None, None)
+}
+
+fn wrap_command_with_binary_check_and_fds<F>(
+    program: &str,
+    args: &[String],
+    spec: &IsolationSpawnSpec,
+    binary_exists: F,
+    info_fd: Option<i32>,
+    block_fd: Option<i32>,
 ) -> Result<OsSandboxCommand, String>
 where
     F: Fn(&str) -> bool,
@@ -591,6 +706,7 @@ where
 
     #[cfg(target_os = "macos")]
     {
+        let _ = (info_fd, block_fd);
         if spec.owner != SandboxOwner::WaylodeSeatbelt {
             return Err(format!(
                 "Invalid sandbox owner '{}' on macOS",
@@ -631,12 +747,21 @@ where
                 "Fail-closed: required Linux bubblewrap binary '{LINUX_BWRAP}' is missing"
             ));
         }
-        let wrapped_args = build_linux_bwrap_args(program, args, spec)?;
+        if requires_slirp4netns(spec) && !binary_exists(LINUX_SLIRP4NETNS) {
+            return Err(format!(
+                "Fail-closed: required Linux slirp4netns binary '{LINUX_SLIRP4NETNS}' is missing"
+            ));
+        }
+        let wrapped_args = build_linux_bwrap_args_with_fds(program, args, spec, info_fd, block_fd)?;
         Ok(OsSandboxCommand {
             program: LINUX_BWRAP.to_owned(),
             args: wrapped_args,
             owner: SandboxOwner::WaylodeBwrap,
-            profile_summary: "bwrap".to_owned(),
+            profile_summary: if requires_slirp4netns(spec) {
+                "bwrap+slirp4netns".to_owned()
+            } else {
+                "bwrap".to_owned()
+            },
             env: build_os_sandbox_env(spec),
             env_remove: SANDBOX_STRIPPED_ENV_VARS.to_vec(),
         })
@@ -644,10 +769,637 @@ where
 
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
-        let _ = (program, args, binary_exists);
+        let _ = (program, args, binary_exists, info_fd, block_fd);
         Err("Fail-closed: OS-level sandbox is unsupported on this platform".into())
     }
 }
+
+/// Parses `child-pid` from the JSON payload written by `bwrap --info-fd`.
+pub fn parse_bwrap_info_child_pid(raw: &[u8]) -> Result<u32, String> {
+    let value: serde_json::Value = serde_json::from_slice(raw)
+        .map_err(|e| format!("Fail-closed: invalid bwrap --info-fd JSON: {e}"))?;
+    let pid = value
+        .get("child-pid")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| "Fail-closed: bwrap --info-fd JSON missing child-pid".to_owned())?;
+    u32::try_from(pid)
+        .ok()
+        .filter(|&p| p > 0)
+        .ok_or_else(|| format!("Fail-closed: invalid bwrap child-pid {pid}"))
+}
+
+#[cfg(target_os = "linux")]
+mod linux_slirp4netns {
+    use super::{parse_bwrap_info_child_pid, LINUX_SLIRP4NETNS};
+    use crate::isolation::policy::proxy_port;
+    use std::io::{Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
+    use std::os::unix::process::CommandExt as _;
+    use std::process::{Child, Command, Stdio};
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Default startup timeout for `bwrap --info-fd` and `slirp4netns --ready-fd`.
+    pub const DEFAULT_SLIRP4NETNS_TIMEOUT: Duration = Duration::from_secs(10);
+
+    fn create_cloexec_pipe() -> Result<(OwnedFd, OwnedFd), String> {
+        let mut fds = [0 as libc::c_int; 2];
+        // SAFETY: `fds` is a valid 2-element array for `pipe2`.
+        let rc = unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) };
+        if rc != 0 {
+            return Err(format!(
+                "Fail-closed: pipe2 failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: both descriptors were freshly created by `pipe2`.
+        unsafe { Ok((OwnedFd::from_raw_fd(fds[0]), OwnedFd::from_raw_fd(fds[1]))) }
+    }
+
+    fn clear_cloexec(fd: RawFd) -> Result<(), String> {
+        // SAFETY: `fcntl(F_GETFD/F_SETFD)` on a live descriptor is safe.
+        unsafe {
+            let flags = libc::fcntl(fd, libc::F_GETFD);
+            if flags < 0 {
+                return Err(format!(
+                    "Fail-closed: fcntl(F_GETFD) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+            if libc::fcntl(fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) < 0 {
+                return Err(format!(
+                    "Fail-closed: fcntl(F_SETFD) failed: {}",
+                    std::io::Error::last_os_error()
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    fn read_fd_until_eof_with_timeout(fd: RawFd, timeout: Duration) -> Result<Vec<u8>, String> {
+        let deadline = Instant::now() + timeout;
+        let mut out = Vec::new();
+        let mut buf = [0u8; 512];
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err("Fail-closed: timed out waiting for pipe data".to_owned());
+            }
+            let wait_ms = remaining.as_millis().min(i32::MAX as u128) as libc::c_int;
+            let mut pfd = libc::pollfd {
+                fd,
+                events: libc::POLLIN,
+                revents: 0,
+            };
+            // SAFETY: `pfd` points to one valid `pollfd`.
+            let rc = unsafe { libc::poll(&mut pfd, 1, wait_ms) };
+            if rc < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Fail-closed: poll failed: {err}"));
+            }
+            if rc == 0 {
+                return Err("Fail-closed: timed out waiting for pipe data".to_owned());
+            }
+            // SAFETY: `buf` is a valid writable slice.
+            let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
+            if n < 0 {
+                let err = std::io::Error::last_os_error();
+                if err.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return Err(format!("Fail-closed: read failed: {err}"));
+            }
+            if n == 0 {
+                return Ok(out);
+            }
+            out.extend_from_slice(&buf[..n as usize]);
+            if out.len() > 16 * 1024 {
+                return Err("Fail-closed: bwrap --info-fd payload exceeded 16 KiB".to_owned());
+            }
+        }
+    }
+
+    /// Pipe pair coordinating `bwrap --info-fd` and `--block-fd` startup with `slirp4netns`.
+    pub struct BwrapSlirpPipes {
+        info_read: OwnedFd,
+        info_write: Option<OwnedFd>,
+        block_read: Option<OwnedFd>,
+        block_write: Option<OwnedFd>,
+    }
+
+    impl BwrapSlirpPipes {
+        /// Creates `O_CLOEXEC` pipes for `bwrap --info-fd` and `--block-fd`.
+        pub fn new() -> Result<Self, String> {
+            let (info_read, info_write) = create_cloexec_pipe()?;
+            let (block_read, block_write) = create_cloexec_pipe()?;
+            Ok(Self {
+                info_read,
+                info_write: Some(info_write),
+                block_read: Some(block_read),
+                block_write: Some(block_write),
+            })
+        }
+
+        pub fn info_write_fd(&self) -> RawFd {
+            self.info_write
+                .as_ref()
+                .expect("info_write open before spawn")
+                .as_raw_fd()
+        }
+
+        pub fn block_read_fd(&self) -> RawFd {
+            self.block_read
+                .as_ref()
+                .expect("block_read open before spawn")
+                .as_raw_fd()
+        }
+
+        /// Clears `FD_CLOEXEC` on the child-side descriptors immediately before `spawn`
+        /// (must be called under `procguard::with_inheritance_lock`).
+        pub fn make_child_ends_inheritable(&self) -> Result<(), String> {
+            clear_cloexec(self.info_write_fd())?;
+            clear_cloexec(self.block_read_fd())?;
+            Ok(())
+        }
+
+        /// Closes the parent's copies of child-side descriptors immediately after `spawn`.
+        pub fn close_child_ends(&mut self) {
+            self.info_write.take();
+            self.block_read.take();
+        }
+
+        fn unblock_child(&mut self) -> Result<(), String> {
+            if let Some(write_fd) = self.block_write.take() {
+                let mut file = std::fs::File::from(write_fd);
+                file.write_all(b"1")
+                    .map_err(|e| format!("Fail-closed: failed to unblock bwrap child: {e}"))?;
+            }
+            Ok(())
+        }
+    }
+
+    struct Slirp4netnsState {
+        child: Child,
+        exit_write: Option<OwnedFd>,
+        bridge_shutdown: Option<std::sync::mpsc::Sender<()>>,
+        bridge_handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    /// RAII guard owning the supervised `/usr/bin/slirp4netns` sidecar and guest-to-host
+    /// egress proxy bridge. Dropping or calling [`Slirp4netnsGuard::stop`] terminates and
+    /// reaps the sidecar so no orphaned `slirp4netns` process remains.
+    pub struct Slirp4netnsGuard {
+        pid: u32,
+        state: Mutex<Option<Slirp4netnsState>>,
+    }
+
+    impl Slirp4netnsGuard {
+        /// Returns the OS PID of the supervised `slirp4netns` sidecar process.
+        pub fn child_pid(&self) -> u32 {
+            self.pid
+        }
+
+        /// Terminates the proxy bridge and `slirp4netns` sidecar and reaps the child.
+        pub fn stop(&self) {
+            let Some(mut state) = self
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .take()
+            else {
+                return;
+            };
+            if let Some(tx) = state.bridge_shutdown.take() {
+                let _ = tx.send(());
+            }
+            // Closing `--exit-fd` signals `slirp4netns` to shut down cleanly.
+            state.exit_write.take();
+            let deadline = Instant::now() + Duration::from_millis(500);
+            loop {
+                match state.child.try_wait() {
+                    Ok(Some(_)) => break,
+                    Ok(None) if Instant::now() < deadline => {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    _ => {
+                        let _ = state.child.kill();
+                        let _ = state.child.wait();
+                        break;
+                    }
+                }
+            }
+            if let Some(handle) = state.bridge_handle.take() {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for Slirp4netnsGuard {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    /// Enters `child_pid`'s user and network namespaces in a single-threaded forked
+    /// helper (using only async-signal-safe syscalls after `fork`), removes the default
+    /// `tap0` route as defense-in-depth, binds `127.0.0.1:<port>` inside the sandbox
+    /// netns, and returns the listening socket to the host via `SCM_RIGHTS`.
+    fn bind_guest_proxy_listener_in_netns(
+        child_pid: u32,
+        port: u16,
+    ) -> Result<TcpListener, String> {
+        let user_ns = std::ffi::CString::new(format!("/proc/{child_pid}/ns/user"))
+            .map_err(|e| format!("Fail-closed: invalid userns path: {e}"))?;
+        let net_ns = std::ffi::CString::new(format!("/proc/{child_pid}/ns/net"))
+            .map_err(|e| format!("Fail-closed: invalid netns path: {e}"))?;
+
+        let mut sv = [0 as libc::c_int; 2];
+        // SAFETY: `sv` is a valid 2-element array for `socketpair`.
+        if unsafe {
+            libc::socketpair(
+                libc::AF_UNIX,
+                libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                0,
+                sv.as_mut_ptr(),
+            )
+        } != 0
+        {
+            return Err(format!(
+                "Fail-closed: socketpair failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        // SAFETY: both descriptors were freshly created by `socketpair`.
+        let (sv_parent, sv_child) =
+            unsafe { (OwnedFd::from_raw_fd(sv[0]), OwnedFd::from_raw_fd(sv[1])) };
+
+        // SAFETY: the child branch performs only async-signal-safe libc syscalls and `_exit`.
+        let helper_pid = unsafe { libc::fork() };
+        if helper_pid < 0 {
+            return Err(format!(
+                "Fail-closed: fork for guest netns proxy bind failed: {}",
+                std::io::Error::last_os_error()
+            ));
+        }
+        if helper_pid == 0 {
+            // Child process (single-threaded): safe to call `setns(CLONE_NEWUSER)`.
+            unsafe {
+                libc::close(sv_parent.as_raw_fd());
+                let user_fd = libc::open(user_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if user_fd < 0 {
+                    libc::_exit(10);
+                }
+                let net_fd = libc::open(net_ns.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC);
+                if net_fd < 0 {
+                    libc::_exit(11);
+                }
+                if libc::setns(user_fd, libc::CLONE_NEWUSER) != 0 {
+                    libc::_exit(12);
+                }
+                if libc::setns(net_fd, libc::CLONE_NEWNET) != 0 {
+                    libc::_exit(13);
+                }
+                libc::close(user_fd);
+                libc::close(net_fd);
+
+                // Defense-in-depth: remove default IPv4 route on `tap0` so not even
+                // host-local non-loopback interface IPs can be dialed over `tap0`.
+                let ctl = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
+                if ctl >= 0 {
+                    let mut rt: libc::rtentry = std::mem::zeroed();
+                    rt.rt_dst.sa_family = libc::AF_INET as libc::sa_family_t;
+                    rt.rt_genmask.sa_family = libc::AF_INET as libc::sa_family_t;
+                    rt.rt_flags = libc::RTF_UP as libc::c_ushort;
+                    let _ = libc::ioctl(ctl, libc::SIOCDELRT, &rt);
+                    libc::close(ctl);
+                }
+
+                let sock = libc::socket(libc::AF_INET, libc::SOCK_STREAM | libc::SOCK_CLOEXEC, 0);
+                if sock < 0 {
+                    libc::_exit(14);
+                }
+                let one: libc::c_int = 1;
+                let _ = libc::setsockopt(
+                    sock,
+                    libc::SOL_SOCKET,
+                    libc::SO_REUSEADDR,
+                    (&raw const one).cast(),
+                    std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                );
+                let mut addr: libc::sockaddr_in = std::mem::zeroed();
+                addr.sin_family = libc::AF_INET as libc::sa_family_t;
+                addr.sin_port = port.to_be();
+                addr.sin_addr = libc::in_addr {
+                    s_addr: u32::from_be_bytes([127, 0, 0, 1]).to_be(),
+                };
+                if libc::bind(
+                    sock,
+                    (&raw const addr).cast::<libc::sockaddr>(),
+                    std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+                ) != 0
+                {
+                    libc::_exit(15);
+                }
+                if libc::listen(sock, 128) != 0 {
+                    libc::_exit(16);
+                }
+
+                let mut byte = [1u8; 1];
+                let mut iov = libc::iovec {
+                    iov_base: byte.as_mut_ptr().cast(),
+                    iov_len: 1,
+                };
+                let cmsg_space =
+                    libc::CMSG_SPACE(std::mem::size_of::<RawFd>() as libc::c_uint) as usize;
+                let mut cmsg_buf = [0u8; 64];
+                if cmsg_space > cmsg_buf.len() {
+                    libc::_exit(17);
+                }
+                let mut msg: libc::msghdr = std::mem::zeroed();
+                msg.msg_iov = &mut iov;
+                msg.msg_iovlen = 1;
+                msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+                msg.msg_controllen = cmsg_space as _;
+                let cmsg = libc::CMSG_FIRSTHDR(&msg);
+                if cmsg.is_null() {
+                    libc::_exit(18);
+                }
+                (*cmsg).cmsg_level = libc::SOL_SOCKET;
+                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
+                (*cmsg).cmsg_len =
+                    libc::CMSG_LEN(std::mem::size_of::<RawFd>() as libc::c_uint) as _;
+                std::ptr::copy_nonoverlapping(
+                    (&raw const sock).cast::<u8>(),
+                    libc::CMSG_DATA(cmsg),
+                    std::mem::size_of::<RawFd>(),
+                );
+                if libc::sendmsg(sv_child.as_raw_fd(), &msg, 0) < 0 {
+                    libc::_exit(19);
+                }
+                libc::close(sock);
+                libc::_exit(0);
+            }
+        }
+
+        // Parent process: close child end, receive FD, and reap helper.
+        drop(sv_child);
+        let mut byte = [0u8; 1];
+        let mut iov = libc::iovec {
+            iov_base: byte.as_mut_ptr().cast(),
+            iov_len: 1,
+        };
+        let mut cmsg_buf = [0u8; 64];
+        let mut received_fd: Option<RawFd> = None;
+        // SAFETY: `msg` and its buffers are valid for the duration of `recvmsg`.
+        let recv_rc = unsafe {
+            let mut msg: libc::msghdr = std::mem::zeroed();
+            msg.msg_iov = &mut iov;
+            msg.msg_iovlen = 1;
+            msg.msg_control = cmsg_buf.as_mut_ptr().cast();
+            msg.msg_controllen = cmsg_buf.len() as _;
+            let n = libc::recvmsg(sv_parent.as_raw_fd(), &mut msg, libc::MSG_CMSG_CLOEXEC);
+            if n > 0 {
+                let mut cmsg = libc::CMSG_FIRSTHDR(&msg);
+                while !cmsg.is_null() {
+                    if (*cmsg).cmsg_level == libc::SOL_SOCKET
+                        && (*cmsg).cmsg_type == libc::SCM_RIGHTS
+                    {
+                        let mut fd: RawFd = -1;
+                        std::ptr::copy_nonoverlapping(
+                            libc::CMSG_DATA(cmsg),
+                            (&raw mut fd).cast::<u8>(),
+                            std::mem::size_of::<RawFd>(),
+                        );
+                        if fd >= 0 {
+                            received_fd = Some(fd);
+                            break;
+                        }
+                    }
+                    cmsg = libc::CMSG_NXTHDR(&msg, cmsg);
+                }
+            }
+            n
+        };
+
+        let mut status: libc::c_int = 0;
+        // SAFETY: waiting on the helper PID we just forked.
+        unsafe {
+            while libc::waitpid(helper_pid, &mut status, 0) < 0 {
+                if std::io::Error::last_os_error().kind() != std::io::ErrorKind::Interrupted {
+                    break;
+                }
+            }
+        }
+
+        if recv_rc <= 0 || !libc::WIFEXITED(status) || libc::WEXITSTATUS(status) != 0 {
+            if let Some(fd) = received_fd {
+                // SAFETY: clean up leaked fd on error path.
+                unsafe {
+                    libc::close(fd);
+                }
+            }
+            let code = if libc::WIFEXITED(status) {
+                libc::WEXITSTATUS(status)
+            } else {
+                -1
+            };
+            return Err(format!(
+                "Fail-closed: failed to bind guest egress proxy listener in child netns (helper exit {code})"
+            ));
+        }
+
+        let fd = received_fd
+            .ok_or_else(|| "Fail-closed: guest netns helper returned no socket fd".to_owned())?;
+        // SAFETY: `fd` is a valid listening `AF_INET` TCP socket received via `SCM_RIGHTS`.
+        Ok(unsafe { TcpListener::from_raw_fd(fd) })
+    }
+
+    fn spawn_proxy_bridge_thread(
+        guest_listener: TcpListener,
+        host_proxy_addr: SocketAddr,
+    ) -> Result<(std::sync::mpsc::Sender<()>, std::thread::JoinHandle<()>), String> {
+        guest_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("Fail-closed: set_nonblocking on guest listener failed: {e}"))?;
+        let (stop_tx, stop_rx) = std::sync::mpsc::channel::<()>();
+        let handle = std::thread::Builder::new()
+            .name("slirp4netns-proxy-bridge".to_owned())
+            .spawn(move || {
+                let raw_fd = guest_listener.as_raw_fd();
+                loop {
+                    if stop_rx.try_recv().is_ok() {
+                        break;
+                    }
+                    let mut pfd = libc::pollfd {
+                        fd: raw_fd,
+                        events: libc::POLLIN,
+                        revents: 0,
+                    };
+                    // SAFETY: `pfd` points to one valid `pollfd`.
+                    let rc = unsafe { libc::poll(&mut pfd, 1, 100) };
+                    if rc <= 0 {
+                        continue;
+                    }
+                    while let Ok((guest_stream, _)) = guest_listener.accept() {
+                        let _ = guest_stream.set_nonblocking(false);
+                        let target = host_proxy_addr;
+                        let _ = std::thread::Builder::new()
+                            .name("slirp4netns-proxy-conn".to_owned())
+                            .spawn(move || {
+                                let Ok(host_stream) = TcpStream::connect(target) else {
+                                    return;
+                                };
+                                let (Ok(mut g_r), Ok(mut h_w)) =
+                                    (guest_stream.try_clone(), host_stream.try_clone())
+                                else {
+                                    return;
+                                };
+                                let (mut g_w, mut h_r) = (guest_stream, host_stream);
+                                let forward = std::thread::spawn(move || {
+                                    let _ = std::io::copy(&mut g_r, &mut h_w);
+                                    let _ = h_w.shutdown(std::net::Shutdown::Write);
+                                });
+                                let _ = std::io::copy(&mut h_r, &mut g_w);
+                                let _ = g_w.shutdown(std::net::Shutdown::Write);
+                                let _ = forward.join();
+                            });
+                    }
+                }
+            })
+            .map_err(|e| format!("Fail-closed: failed to spawn proxy bridge thread: {e}"))?;
+        Ok((stop_tx, handle))
+    }
+
+    /// Attaches `/usr/bin/slirp4netns` to a newly spawned `bwrap` child, waits for `tap0`
+    /// readiness, exposes only the host `egress_proxy.rs` port inside the child netns,
+    /// and unblocks `bwrap` via `--block-fd`.
+    ///
+    /// Fails closed on any timeout, early exit, or configuration failure.
+    pub fn attach_slirp4netns(
+        mut pipes: BwrapSlirpPipes,
+        proxy_addr: &str,
+        timeout: Duration,
+    ) -> Result<Slirp4netnsGuard, String> {
+        let port = proxy_port(proxy_addr).ok_or_else(|| {
+            "Fail-closed: an Allowlist sandbox needs an egress proxy address with a port".to_owned()
+        })?;
+        let host_proxy_addr = SocketAddr::from(([127, 0, 0, 1], port));
+
+        let info_bytes = read_fd_until_eof_with_timeout(pipes.info_read.as_raw_fd(), timeout)?;
+        if info_bytes.is_empty() {
+            return Err(
+                "Fail-closed: bwrap exited before reporting child PID on --info-fd".to_owned(),
+            );
+        }
+        let child_pid = parse_bwrap_info_child_pid(&info_bytes)?;
+
+        let (ready_read, ready_write) = create_cloexec_pipe()?;
+        let (exit_read, exit_write) = create_cloexec_pipe()?;
+        let ready_write_fd = ready_write.as_raw_fd();
+        let exit_read_fd = exit_read.as_raw_fd();
+
+        let mut cmd = Command::new(LINUX_SLIRP4NETNS);
+        cmd.args([
+            "--configure",
+            "--disable-host-loopback",
+            "--disable-dns",
+            "--enable-sandbox",
+            "--outbound-addr=127.0.0.1",
+            "--ready-fd",
+            &ready_write_fd.to_string(),
+            "--exit-fd",
+            &exit_read_fd.to_string(),
+            &child_pid.to_string(),
+            "tap0",
+        ])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
+
+        // SAFETY: `clear_cloexec` calls only `fcntl(F_GETFD/F_SETFD)`, which is
+        // async-signal-safe in `pre_exec`.
+        unsafe {
+            cmd.pre_exec(move || {
+                clear_cloexec(ready_write_fd).map_err(std::io::Error::other)?;
+                clear_cloexec(exit_read_fd).map_err(std::io::Error::other)?;
+                Ok(())
+            });
+        }
+
+        use crate::procguard::LockedSpawn;
+        let mut slirp_child = cmd
+            .spawn_locked()
+            .map_err(|e| format!("Fail-closed: failed to spawn '{LINUX_SLIRP4NETNS}': {e}"))?;
+        let slirp_pid = slirp_child.id();
+        drop(ready_write);
+        drop(exit_read);
+
+        let ready_bytes = read_fd_until_eof_with_timeout(ready_read.as_raw_fd(), timeout);
+        let ready_ok = matches!(&ready_bytes, Ok(bytes) if bytes == b"1");
+        if !ready_ok {
+            let _ = slirp_child.kill();
+            let _ = slirp_child.wait();
+            let mut stderr_msg = String::new();
+            if let Some(mut err) = slirp_child.stderr.take() {
+                let _ = err.read_to_string(&mut stderr_msg);
+            }
+            let detail = match ready_bytes {
+                Ok(bytes) => format!(
+                    "exited before configuring tap0 (ready={:?}, stderr={})",
+                    String::from_utf8_lossy(&bytes),
+                    stderr_msg.trim()
+                ),
+                Err(e) => format!("{e} (stderr={})", stderr_msg.trim()),
+            };
+            return Err(format!("Fail-closed: slirp4netns startup failed: {detail}"));
+        }
+
+        let guest_listener = match bind_guest_proxy_listener_in_netns(child_pid, port) {
+            Ok(listener) => listener,
+            Err(e) => {
+                let _ = slirp_child.kill();
+                let _ = slirp_child.wait();
+                return Err(e);
+            }
+        };
+
+        let (bridge_shutdown, bridge_handle) =
+            match spawn_proxy_bridge_thread(guest_listener, host_proxy_addr) {
+                Ok(bridge) => bridge,
+                Err(e) => {
+                    let _ = slirp_child.kill();
+                    let _ = slirp_child.wait();
+                    return Err(e);
+                }
+            };
+
+        let guard = Slirp4netnsGuard {
+            pid: slirp_pid,
+            state: Mutex::new(Some(Slirp4netnsState {
+                child: slirp_child,
+                exit_write: Some(exit_write),
+                bridge_shutdown: Some(bridge_shutdown),
+                bridge_handle: Some(bridge_handle),
+            })),
+        };
+
+        if let Err(e) = pipes.unblock_child() {
+            guard.stop();
+            return Err(e);
+        }
+
+        Ok(guard)
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub use linux_slirp4netns::{
+    attach_slirp4netns, BwrapSlirpPipes, Slirp4netnsGuard, DEFAULT_SLIRP4NETNS_TIMEOUT,
+};
 
 #[cfg(test)]
 mod tests {
@@ -684,6 +1436,7 @@ mod tests {
             egress_proxy_addr: None,
             egress_proxy_bridge_socket: None,
             degraded_reason: None,
+            slirp4netns_verified: false,
             scoped_git_signing: false,
             signing_broker_endpoint: None,
         }
@@ -738,6 +1491,7 @@ mod tests {
                 egress_proxy_addr: None,
                 egress_proxy_bridge_socket: None,
                 degraded_reason: None,
+                slirp4netns_verified: false,
                 scoped_git_signing: false,
                 signing_broker_endpoint: None,
             };
@@ -1412,6 +2166,247 @@ print("ALL_BWRAP_ASSERTIONS_PASSED")
                 .any(|e| e.decision == EgressDecision::Allowed && e.target_host == "127.0.0.1"),
             "expected Allowed 127.0.0.1 entry in EgressAuditLog, got: {entries:?}"
         );
+    }
+
+    #[test]
+    fn linux_allowlist_fails_closed_without_slirp4netns_and_emits_unshare_flags_when_present() {
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some("127.0.0.1:49876".into());
+
+        // build_linux_bwrap_args_with_fds emits --unshare-user, --unshare-net, and --info-fd.
+        let args =
+            build_linux_bwrap_args_with_fds("/bin/sh", &[], &spec, Some(7), Some(8)).unwrap();
+        assert!(args.contains(&"--unshare-user".to_owned()), "{args:?}");
+        assert!(args.contains(&"--unshare-net".to_owned()), "{args:?}");
+        assert!(
+            args.windows(2).any(|w| w == ["--info-fd", "7"]),
+            "expected --info-fd 7 in {args:?}"
+        );
+        assert!(
+            args.windows(2).any(|w| w == ["--block-fd", "8"]),
+            "expected --block-fd 8 in {args:?}"
+        );
+        // Existing controls must remain intact.
+        assert!(args.contains(&"--die-with-parent".to_owned()));
+        assert!(args.contains(&"--new-session".to_owned()));
+        assert!(args.contains(&"--unshare-pid".to_owned()));
+        assert!(args.contains(&"--unshare-ipc".to_owned()));
+
+        #[cfg(target_os = "linux")]
+        {
+            // Missing /usr/bin/slirp4netns must fail closed even when /usr/bin/bwrap exists.
+            let err =
+                wrap_command_with_binary_check("/bin/sh", &[], &spec, |bin| bin == LINUX_BWRAP)
+                    .unwrap_err();
+            assert!(err.contains("Fail-closed"), "{err}");
+            assert!(err.contains(LINUX_SLIRP4NETNS), "{err}");
+
+            // When both fixed binaries exist, wrap succeeds and emits --unshare-net + --unshare-user.
+            let wrapped = wrap_command_with_binary_check("/bin/sh", &[], &spec, |bin| {
+                bin == LINUX_BWRAP || bin == LINUX_SLIRP4NETNS
+            })
+            .unwrap();
+            assert!(wrapped.args.contains(&"--unshare-net".to_owned()));
+            assert!(wrapped.args.contains(&"--unshare-user".to_owned()));
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn live_linux_bwrap_slirp4netns_blocks_bypasses_and_allows_proxied_domain() {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::SocketAddr as UnixSocketAddr;
+        use std::os::unix::net::UnixListener;
+
+        if !Path::new(LINUX_BWRAP).is_file() || !Path::new(LINUX_SLIRP4NETNS).is_file() {
+            return;
+        }
+
+        // 1. Start a host loopback service that MUST be unreachable directly from inside bwrap.
+        let host_lo = TcpListener::bind("127.0.0.1:0").unwrap();
+        let host_lo_port = host_lo.local_addr().unwrap().port();
+        let _host_lo_thread = std::thread::spawn(move || {
+            for stream in host_lo.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.write_all(b"HOST_LOOPBACK_LEAK");
+            }
+        });
+
+        // 2. Start a host abstract AF_UNIX socket that MUST be unreachable from inside bwrap.
+        let abstract_name = format!("waylode_bwrap_test_{}", std::process::id());
+        let abstract_addr = UnixSocketAddr::from_abstract_name(abstract_name.as_bytes()).unwrap();
+        let host_abstract = UnixListener::bind_addr(&abstract_addr).unwrap();
+        let _host_abstract_thread = std::thread::spawn(move || {
+            for stream in host_abstract.incoming().flatten() {
+                let mut s = stream;
+                let _ = s.write_all(b"ABSTRACT_UNIX_LEAK");
+            }
+        });
+
+        // 3. Start a local HTTP upstream and an egress proxy that allows `localhost` (for test).
+        let upstream = TcpListener::bind("127.0.0.1:0").unwrap();
+        let upstream_port = upstream.local_addr().unwrap().port();
+        let _upstream_thread = std::thread::spawn(move || {
+            for stream in upstream.incoming().flatten() {
+                let mut s = stream;
+                let mut req = [0u8; 1024];
+                let _ = s.read(&mut req);
+                let _ = s.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 10\r\nConnection: close\r\n\r\nPROXIED_OK",
+                );
+            }
+        });
+
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let proxy_handle = rt
+            .block_on(crate::isolation::egress_proxy::start_egress_proxy_for_test(
+                EgressPolicy {
+                    mode: EgressMode::Allowlist,
+                    allowed_domains: vec!["localhost".into()],
+                    deny_raw_ips: false,
+                    ..Default::default()
+                },
+                crate::isolation::egress_proxy::ProxySecretStore::default(),
+                None,
+            ))
+            .unwrap();
+        let proxy_port_num = proxy_handle.addr.port();
+        let proxy_addr = proxy_handle.addr.to_string();
+
+        // Keep the proxy Tokio runtime running on a background thread during the bwrap probe.
+        let (proxy_done_tx, proxy_done_rx) = tokio::sync::oneshot::channel::<()>();
+        let proxy_thread = std::thread::spawn(move || {
+            rt.block_on(async move {
+                let _ = proxy_done_rx.await;
+            });
+        });
+
+        let tmp = tempfile::tempdir().unwrap();
+        let mut spec = sample_spec(
+            tmp.path(),
+            &tmp.path().join(".git"),
+            &tmp.path().join(".ssh"),
+        );
+        spec.owner = SandboxOwner::WaylodeBwrap;
+        spec.egress.mode = EgressMode::Allowlist;
+        spec.egress_proxy_addr = Some(proxy_addr.clone());
+
+        let probe_script = format!(
+            r#"
+import socket, urllib.request
+
+def check_blocked(name, fn):
+    try:
+        fn()
+        raise SystemExit(f"BYPASS: {{name}} unexpectedly succeeded")
+    except Exception:
+        print(f"BLOCKED:{{name}}")
+
+def tcp_connect(host, port):
+    s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect((host, port))
+    finally:
+        s.close()
+
+# Direct host 127.0.0.1 must fail.
+check_blocked("host_loopback", lambda: tcp_connect("127.0.0.1", {host_lo_port}))
+# Direct slirp gateway 10.0.2.2 -> host loopback must fail.
+check_blocked("slirp_gateway_loopback", lambda: tcp_connect("10.0.2.2", {host_lo_port}))
+# Cloud metadata 169.254.169.254 must fail.
+check_blocked("metadata_ip", lambda: tcp_connect("169.254.169.254", 80))
+# Unproxied external IP must fail.
+check_blocked("external_ip", lambda: tcp_connect("1.1.1.1", 80))
+# Host abstract AF_UNIX socket must fail.
+def connect_abstract():
+    s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    s.settimeout(1.5)
+    try:
+        s.connect("\0{abstract_name}")
+    finally:
+        s.close()
+check_blocked("host_abstract_unix", connect_abstract)
+
+# Proxied request to allowed domain through HTTP_PROXY must succeed.
+opener = urllib.request.build_opener(
+    urllib.request.ProxyHandler({{"http": "http://127.0.0.1:{proxy_port_num}"}})
+)
+with opener.open("http://localhost:{upstream_port}/", timeout=5) as resp:
+    body = resp.read().decode()
+    assert body == "PROXIED_OK", f"unexpected body: {{body!r}}"
+print("PROXIED_ALLOWED_OK")
+"#
+        );
+
+        let mut pipes = BwrapSlirpPipes::new().unwrap();
+        let wrapped = wrap_command_with_fds(
+            "/usr/bin/python3",
+            &["-c".to_owned(), probe_script],
+            &spec,
+            Some(pipes.info_write_fd()),
+            Some(pipes.block_read_fd()),
+        )
+        .unwrap();
+
+        let mut cmd = std::process::Command::new(&wrapped.program);
+        cmd.args(&wrapped.args)
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        for (k, v) in &wrapped.env {
+            cmd.env(k, v);
+        }
+        let child = crate::procguard::with_inheritance_lock(|| {
+            pipes.make_child_ends_inheritable().unwrap();
+            // Already serialized under procguard::with_inheritance_lock.
+            #[allow(clippy::disallowed_methods)]
+            let res = cmd.spawn();
+            pipes.close_child_ends();
+            res
+        })
+        .unwrap();
+
+        let slirp_guard =
+            attach_slirp4netns(pipes, &proxy_addr, DEFAULT_SLIRP4NETNS_TIMEOUT).unwrap();
+
+        let output = child.wait_with_output().unwrap();
+        slirp_guard.stop();
+        proxy_handle.shutdown();
+        let _ = proxy_done_tx.send(());
+        let _ = proxy_thread.join();
+
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            output.status.success(),
+            "bwrap+slirp4netns probe failed (status={:?}):\nstdout:\n{stdout}\nstderr:\n{stderr}",
+            output.status
+        );
+        for marker in [
+            "BLOCKED:host_loopback",
+            "BLOCKED:slirp_gateway_loopback",
+            "BLOCKED:metadata_ip",
+            "BLOCKED:external_ip",
+            "BLOCKED:host_abstract_unix",
+            "PROXIED_ALLOWED_OK",
+        ] {
+            assert!(
+                stdout.contains(marker),
+                "missing expected marker {marker} in stdout:\n{stdout}\nstderr:\n{stderr}"
+            );
+        }
     }
 
     #[test]

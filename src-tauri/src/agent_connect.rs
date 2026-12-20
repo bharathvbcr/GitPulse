@@ -83,6 +83,12 @@ pub struct ConnectOptions {
     pub agents: Option<Vec<String>>,
     pub claude_config_dirs: Option<Vec<String>>,
     pub all_claude_profiles: bool,
+    /// Opt-in flag to include offline plugin bundle steps from [`crate::plugin_bundle`].
+    /// Defaults to `false` so headless `waylode-hook install` callers retain existing behavior.
+    pub include_plugins: bool,
+    /// Optional plugin operation when `include_plugins` is `true` (defaults to `Install`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plugin_operation: Option<crate::plugin_bundle::PluginOperation>,
 }
 
 const CLI_DEADLINE: Duration = Duration::from_secs(30);
@@ -94,6 +100,7 @@ const MESSAGE_CAP: usize = 600;
 pub enum ConnectActionKind {
     Link,
     Register,
+    Plugin,
 }
 
 #[derive(Serialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -153,6 +160,9 @@ pub struct ConnectPlan {
     pub command_mode: CommandMode,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub path_probe: Option<PathProbeResult>,
+    /// Canonical OS-aware setup prompt computed by Rust for pasting into an
+    /// external coding agent.
+    pub setup_prompt: String,
 }
 
 impl ConnectPlan {
@@ -258,6 +268,10 @@ pub struct ConnectEnv<'a> {
     /// Claude Code config directories to target. Empty means the single default
     /// profile (no `CLAUDE_CONFIG_DIR` override).
     pub claude_profiles: Vec<Option<PathBuf>>,
+    /// Include offline plugin bundle steps delegated to [`crate::plugin_bundle`].
+    pub include_plugins: bool,
+    /// Operation passed to [`crate::plugin_bundle`] when `include_plugins` is true.
+    pub plugin_operation: Option<crate::plugin_bundle::PluginOperation>,
 }
 
 type Agent = IntegrationHost;
@@ -1953,6 +1967,262 @@ fn claude_action_id(prefix: &str, profile: Option<&Path>) -> String {
     }
 }
 
+/// Target operating system for [`build_setup_prompt_for_os`], injectable so
+/// unit tests can verify both Windows PowerShell and POSIX output on any runner.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PromptOs {
+    Posix,
+    Windows,
+}
+
+impl PromptOs {
+    /// Returns the host operating system family compiled into this binary.
+    pub fn current() -> Self {
+        if cfg!(windows) {
+            Self::Windows
+        } else {
+            Self::Posix
+        }
+    }
+}
+
+/// PowerShell single-quoted string literal escaping (`'` doubled as `''`).
+fn ps_quote(arg: &str) -> String {
+    format!("'{}'", arg.replace('\'', "''"))
+}
+
+const DEVMAP_CARGO_INSTALL: &str =
+    "cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked --force devmap-cli";
+const CLAUDE_PLUGIN_MARKETPLACE_ADD: &str = "claude plugin marketplace add bharathvbcr/GitPulse";
+const CLAUDE_PLUGIN_INSTALL: &str = "claude plugin install waylode@waylode";
+
+/// Builds the canonical paste-into-your-agent setup prompt for the host OS.
+pub fn build_setup_prompt(plan: &ConnectPlan) -> String {
+    build_setup_prompt_for_os(plan, PromptOs::current())
+}
+
+/// Builds the canonical paste-into-your-agent setup prompt for an explicit
+/// [`PromptOs`]. Uses PowerShell commands on Windows and POSIX shell commands
+/// on macOS/Linux, always recommending offline `waylode-hook plugin install`
+/// before any optional online GitHub command and forbidding profile auto-edits.
+pub fn build_setup_prompt_for_os(plan: &ConnectPlan, os: PromptOs) -> String {
+    if !plan.available || plan.mcp_path.is_empty() {
+        return [
+            "Help me connect Waylode to my coding agents.",
+            "",
+            "Waylode couldn't find its bundled waylode-mcp binary on this machine, so there is nothing to register yet.",
+            "Do not install anything from a source checkout. Tell me to reinstall Waylode from its release download and try again.",
+        ]
+        .join("\n");
+    }
+
+    let mut lines: Vec<String> = vec![
+        "Help me connect Waylode's MCP server to my coding agents. Waylode is installed as a desktop app; its helper binaries are inside the app bundle and are not on PATH.".into(),
+        String::new(),
+        "Bundled binaries (absolute paths):".into(),
+        format!("- waylode-mcp: {}", plan.mcp_path),
+    ];
+    if !plan.hook_path.is_empty() {
+        lines.push(format!("- waylode-hook: {}", plan.hook_path));
+    }
+
+    lines.push(String::new());
+    lines.push(
+        "Steps. Run each one, never overwrite an existing file or link, and stop and tell me if something already exists with different contents:".into(),
+    );
+
+    match os {
+        PromptOs::Windows => {
+            lines.push(
+                "1. Make the binaries reachable by name in %USERPROFILE%\\.local\\bin using PowerShell. Only if the destination does not already exist (create a hard link, or copy the file if cross-volume):".into(),
+            );
+            lines.push("   $localBin = Join-Path $env:USERPROFILE '.local\\bin'".into());
+            lines.push("   New-Item -ItemType Directory -Force -Path $localBin | Out-Null".into());
+            lines.push("   $mcpDest = Join-Path $localBin 'waylode-mcp.exe'".into());
+            lines.push(format!(
+                "   if (-not (Test-Path $mcpDest)) {{ try {{ New-Item -ItemType HardLink -Path $mcpDest -Target {} | Out-Null }} catch {{ Copy-Item -Path {} -Destination $mcpDest }} }}",
+                ps_quote(&plan.mcp_path),
+                ps_quote(&plan.mcp_path),
+            ));
+            if !plan.hook_path.is_empty() {
+                lines.push("   $hookDest = Join-Path $localBin 'waylode-hook.exe'".into());
+                lines.push(format!(
+                    "   if (-not (Test-Path $hookDest)) {{ try {{ New-Item -ItemType HardLink -Path $hookDest -Target {} | Out-Null }} catch {{ Copy-Item -Path {} -Destination $hookDest }} }}",
+                    ps_quote(&plan.hook_path),
+                    ps_quote(&plan.hook_path),
+                ));
+            }
+        }
+        PromptOs::Posix => {
+            lines.push(
+                "1. Make the binaries reachable by name. Only if the destination does not already exist:".into(),
+            );
+            lines.push("   mkdir -p ~/.local/bin".into());
+            lines.push(format!(
+                "   ln -s {} ~/.local/bin/waylode-mcp",
+                shell_quote(&plan.mcp_path)
+            ));
+            if !plan.hook_path.is_empty() {
+                lines.push(format!(
+                    "   ln -s {} ~/.local/bin/waylode-hook",
+                    shell_quote(&plan.hook_path)
+                ));
+            }
+        }
+    }
+
+    let (agy_hint, cursor_hint, cargo_hint) = match os {
+        PromptOs::Windows => (
+            "   - Antigravity: run `agy plugin list --json` (or check `%USERPROFILE%\\.gemini\\config\\plugins\\waylode\\plugin.json` and `%USERPROFILE%\\.gemini\\config\\mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
+            "   - Cursor: check `%USERPROFILE%\\.cursor\\plugins\\local\\waylode\\.cursor-plugin\\plugin.json` or `%USERPROFILE%\\.cursor\\mcp.json` for a `waylode` entry.",
+            "   - Run `<agent> mcp get waylode` (or `agy mcp list`; also check `gitpulse` for an older registration). If waylode is already registered with a different command (for example an older `cargo install` copy in %USERPROFILE%\\.cargo\\bin), stop and ask me before replacing it. To replace it: `claude mcp remove waylode -s <the scope it shows>` or `codex mcp remove waylode`, then the line below.",
+        ),
+        PromptOs::Posix => (
+            "   - Antigravity: run `agy plugin list --json` (or check `~/.gemini/config/plugins/waylode/plugin.json` and `~/.gemini/config/mcp_config.json`). When Waylode syncs its Antigravity plugin bundle, it already provides `waylode` + A2A hooks.",
+            "   - Cursor: check `~/.cursor/plugins/local/waylode/.cursor-plugin/plugin.json` or `~/.cursor/mcp.json` for a `waylode` entry.",
+            "   - Run `<agent> mcp get waylode` (or `agy mcp list`; also check `gitpulse` for an older registration). If waylode is already registered with a different command (for example an older `cargo install` copy in ~/.cargo/bin), stop and ask me before replacing it. To replace it: `claude mcp remove waylode -s <the scope it shows>` or `codex mcp remove waylode`, then the line below.",
+        ),
+    };
+
+    lines.push(
+        "2. Register the server with each agent host I have installed (Claude Code, Codex, Antigravity, Cursor), using the host's own command when available (do not overwrite existing configs). Check first, and register only what is missing:".into(),
+    );
+    lines.push(
+        "   - Claude Code: run `claude plugin list --json`. If an enabled plugin lists a waylode (or legacy gitpulse) server under mcpServers (Waylode's plugin), skip Claude Code: the plugin already provides the server, and a second registration would duplicate every tool.".into(),
+    );
+    lines.push(agy_hint.into());
+    lines.push(cursor_hint.into());
+    lines.push(cargo_hint.into());
+
+    for command in &plan.agent_commands {
+        lines.push(format!("   {}: {}", command.label, command.add));
+    }
+
+    lines.push("3. Verify it is registered:".into());
+    for command in &plan.agent_commands {
+        lines.push(format!("   {}: {}", command.label, command.verify));
+    }
+    lines.push(
+        "   The server is named waylode. Tell me which agents you registered it with, and which you skipped and why.".into(),
+    );
+
+    match os {
+        PromptOs::Windows => {
+            lines.push(
+                "4. Check that %USERPROFILE%\\.local\\bin is on PATH (`$env:PATH -split ';'`). Waylode's Claude Code, Cursor, and Antigravity plugins and hooks call `waylode-mcp.exe` and `waylode-hook.exe` by name. If it is missing, tell me which PowerShell or User Environment Variable command would add it; do not edit my PowerShell profile or registry yourself.".into(),
+            );
+            lines.push(
+                "5. Check for older copies: check whether `%USERPROFILE%\\.cargo\\bin\\waylode-mcp.exe` or `%USERPROFILE%\\.cargo\\bin\\waylode-hook.exe` (or legacy `gitpulse-mcp.exe` / `gitpulse-hook.exe`) exists (`Test-Path (Join-Path $env:USERPROFILE '.cargo\\bin\\waylode-mcp.exe')`). If so, it is from an earlier source install and may come before `%USERPROFILE%\\.local\\bin` on `$env:PATH`. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).".into(),
+            );
+        }
+        PromptOs::Posix => {
+            lines.push(
+                "4. Check that ~/.local/bin is on my shell's PATH (echo $PATH). Waylode's Claude Code, Cursor, and Antigravity plugins and hooks call waylode-mcp and waylode-hook by name. If it is missing, tell me which shell profile line would add it; do not edit my profile yourself.".into(),
+            );
+            lines.push(
+                "5. Check for older copies: if ~/.cargo/bin/waylode-mcp or ~/.cargo/bin/waylode-hook (or legacy gitpulse-mcp / gitpulse-hook) exists, it is from an earlier source install and may come before ~/.local/bin on PATH. Tell me; `cargo uninstall waylode` (or `cargo uninstall gitpulse` for legacy builds) removes them, but ask me first (I may build Waylode from source on purpose).".into(),
+            );
+        }
+    }
+
+    let offline_plugin_cmd = match (os, plan.hook_path.is_empty()) {
+        (PromptOs::Windows, false) => format!("& {} plugin install", ps_quote(&plan.hook_path)),
+        (PromptOs::Windows, true) => "waylode-hook.exe plugin install".into(),
+        (PromptOs::Posix, false) => format!("{} plugin install", shell_quote(&plan.hook_path)),
+        (PromptOs::Posix, true) => "waylode-hook plugin install".into(),
+    };
+
+    lines.push(String::new());
+    lines.push(
+        "Optional, only if I say yes: install Waylode's offline plugin bundles (hooks, collision guard, command gate, and skills across Claude Code, Cursor, Antigravity, and Codex — zero network access required):".into(),
+    );
+    lines.push(format!("   {offline_plugin_cmd}"));
+    lines.push(
+        "   If you registered waylode with Claude Code in step 2, remove that registration afterwards (`claude mcp remove waylode -s user`) so there is one server, not two.".into(),
+    );
+    lines.push("Optional online fallback for Claude Code only (requires GitHub access):".into());
+    lines.push(format!("   {CLAUDE_PLUGIN_MARKETPLACE_ADD}"));
+    lines.push(format!("   {CLAUDE_PLUGIN_INSTALL}"));
+    lines.push(
+        "Optional, only if I say yes: install DevCouncil's code map, which Waylode's Map, Health, Suspects and impact views use. It needs a Rust toolchain (cargo):".into(),
+    );
+    lines.push(format!("   {DEVMAP_CARGO_INSTALL}"));
+    lines.push(
+        "Optional, only if I say yes: Manvi (policy checks before commits, pushes and other Git actions) is set up from Waylode itself: Settings > Agents > Manvi policy > Set up Manvi. Building it needs a Go toolchain.".into(),
+    );
+
+    lines.join("\n")
+}
+
+fn finalize_plan(mut plan: ConnectPlan) -> ConnectPlan {
+    plan.setup_prompt = build_setup_prompt(&plan);
+    plan
+}
+
+fn build_plugin_env_and_options<'a>(
+    env: &'a ConnectEnv<'a>,
+    dry_run: bool,
+) -> (
+    crate::plugin_bundle::PluginEnv<'a>,
+    crate::plugin_bundle::PluginOptions,
+) {
+    let agents = match &env.agents_filter {
+        None => crate::plugin_bundle::PluginTarget::ALL.to_vec(),
+        Some(list) if list.is_empty() => crate::plugin_bundle::PluginTarget::ALL.to_vec(),
+        Some(list) => list
+            .iter()
+            .map(|agent| match agent {
+                IntegrationHost::Claude => crate::plugin_bundle::PluginTarget::Claude,
+                IntegrationHost::Codex => crate::plugin_bundle::PluginTarget::Codex,
+                IntegrationHost::Cursor => crate::plugin_bundle::PluginTarget::Cursor,
+                IntegrationHost::Antigravity => crate::plugin_bundle::PluginTarget::Antigravity,
+            })
+            .collect(),
+    };
+    let claude_config_dirs: Vec<PathBuf> = env
+        .claude_profiles
+        .iter()
+        .filter_map(|p| p.clone())
+        .collect();
+    let plugin_env = crate::plugin_bundle::PluginEnv {
+        home: env.home.clone(),
+        path_env: env.path_env.clone(),
+        antigravity_home: env.antigravity_home.clone(),
+        claude_config_dir_env: None,
+        claude_extra_dirs_env: None,
+        xdg_config_home: None,
+        mcp_bin: env.mcp.clone(),
+        hook_bin: env.hook.clone(),
+        find_tool: env.find_tool,
+        runner: env.runner,
+    };
+    let plugin_opts = crate::plugin_bundle::PluginOptions {
+        operation: env
+            .plugin_operation
+            .unwrap_or(crate::plugin_bundle::PluginOperation::Install),
+        agents,
+        claude_config_dirs,
+        all_claude_profiles: false,
+        dry_run,
+        json: false,
+    };
+    (plugin_env, plugin_opts)
+}
+
+fn map_plugin_step(step: crate::plugin_bundle::PluginStep) -> ConnectAction {
+    ConnectAction {
+        id: step.id,
+        kind: ConnectActionKind::Plugin,
+        agent: step.agent,
+        title: step.title,
+        target: step.target,
+        state: step.state,
+        detail: step.detail,
+        commands: step.commands,
+        claude_config_dir: None,
+    }
+}
+
 /// Builds the plan. Reads the filesystem and runs the agents' read-only
 /// `mcp get`; changes nothing.
 pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
@@ -1966,6 +2236,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         actions: Vec::new(),
         command_mode: env.command_mode,
         path_probe: None,
+        setup_prompt: String::new(),
     };
     // Without an absolute home every link path would resolve against the
     // process's working directory, so refuse rather than write there.
@@ -1973,7 +2244,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
         plan.reason = "Waylode could not find your home directory (HOME is unset or not an \
                        absolute path), so it will not create links or register anything."
             .into();
-        return plan;
+        return finalize_plan(plan);
     }
     // A quarantined macOS app (App Translocation) or Linux AppImage FUSE mount
     // (`/tmp/.mount_*`) disappears after quit; links and registrations pointing
@@ -1996,7 +2267,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
                 moved.display()
             )
         };
-        return plan;
+        return finalize_plan(plan);
     }
     let path_probe = probe_local_bin_path(
         &env.home,
@@ -2061,7 +2332,7 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             "Waylode could not find its bundled agent binaries. {}",
             notes.join(" ")
         );
-        return plan;
+        return finalize_plan(plan);
     }
 
     let mcp_link_blocked = plan
@@ -2955,12 +3226,23 @@ pub fn build_plan(env: &ConnectEnv) -> ConnectPlan {
             });
         }
     }
+    if env.include_plugins {
+        let (plugin_env, plugin_opts) = build_plugin_env_and_options(env, true);
+        let plugin_plan = crate::plugin_bundle::build_plan(&plugin_env, &plugin_opts);
+        for step in plugin_plan.steps {
+            // Skip link:* steps already emitted by agent_connect above so action IDs stay unique.
+            if step.id.starts_with("link:") {
+                continue;
+            }
+            plan.actions.push(map_plugin_step(step));
+        }
+    }
     for note in notes {
         plan.reason.push_str(&note);
         plan.reason.push(' ');
     }
     plan.reason = plan.reason.trim().to_string();
-    plan
+    finalize_plan(plan)
 }
 
 /// Windows NTFS link installer: creates a hard link, falling back to a plain
@@ -3044,6 +3326,9 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
     let plan = build_plan(env);
     let mut results = Vec::new();
     for action in &plan.actions {
+        if action.kind == ConnectActionKind::Plugin {
+            continue;
+        }
         let result = match action.state {
             ConnectActionState::Done => ActionResult {
                 id: action.id.clone(),
@@ -3078,6 +3363,7 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
                             apply_register(env, action)
                         }
                     }
+                    ConnectActionKind::Plugin => unreachable!("handled via plugin_bundle::execute"),
                 };
                 match outcome {
                     Ok(()) => ActionResult {
@@ -3094,6 +3380,20 @@ pub fn apply(env: &ConnectEnv) -> ConnectOutcome {
             }
         };
         results.push(result);
+    }
+    if env.include_plugins && plan.available {
+        let (plugin_env, plugin_opts) = build_plugin_env_and_options(env, false);
+        let plugin_outcome = crate::plugin_bundle::execute(&plugin_env, &plugin_opts);
+        for res in plugin_outcome.results {
+            if res.id.starts_with("link:") {
+                continue;
+            }
+            results.push(ActionResult {
+                id: res.id,
+                ok: res.ok,
+                message: res.message,
+            });
+        }
     }
     ConnectOutcome {
         results,
@@ -3432,12 +3732,13 @@ pub fn plan_uninstall(env: &ConnectEnv) -> ConnectPlan {
         actions: Vec::new(),
         command_mode: env.command_mode,
         path_probe: None,
+        setup_prompt: String::new(),
     };
     if !env.home.is_absolute() {
         plan.reason = "Waylode could not find your home directory (HOME is unset or not an \
                        absolute path), so it will not modify links or registrations."
             .into();
-        return plan;
+        return finalize_plan(plan);
     }
     plan.available = true;
 
@@ -3723,7 +4024,7 @@ pub fn plan_uninstall(env: &ConnectEnv) -> ConnectPlan {
         });
     }
 
-    plan
+    finalize_plan(plan)
 }
 
 /// Applies the uninstall plan for Waylode MCP registrations and `~/.local/bin` symlinks.
@@ -3749,6 +4050,7 @@ pub fn apply_uninstall(env: &ConnectEnv) -> ConnectOutcome {
                         unlink_local_bin(&env.home, name).map(|_| ())
                     }
                     ConnectActionKind::Register => apply_unregister(env, action),
+                    ConnectActionKind::Plugin => Ok(()),
                 };
                 match outcome {
                     Ok(()) => ActionResult {
@@ -3974,6 +4276,8 @@ fn with_real_env_with_options<T>(options: &ConnectOptions, f: impl FnOnce(&Conne
         allow_missing_path: options.allow_missing_path,
         agents_filter,
         claude_profiles,
+        include_plugins: options.include_plugins,
+        plugin_operation: options.plugin_operation,
     };
     f(&env)
 }
@@ -4012,6 +4316,8 @@ mod cursor_antigravity_tests {
             allow_missing_path: false,
             agents_filter: None,
             claude_profiles: Vec::new(),
+            include_plugins: false,
+            plugin_operation: None,
         }
     }
 
@@ -4190,5 +4496,317 @@ mod cursor_antigravity_tests {
         let (got_mcp, got_hook) = with_real_env(|env| (env.mcp.clone(), env.hook.clone()));
         assert_eq!(got_mcp.as_deref(), Ok(mcp.as_path()));
         assert_eq!(got_hook.as_deref(), Ok(hook.as_path()));
+    }
+}
+
+#[cfg(test)]
+mod unified_plugin_and_prompt_tests {
+    use super::*;
+
+    struct NoopRunner;
+    impl CliRunner for NoopRunner {
+        fn run(&self, _program: &str, _args: &[String]) -> Result<CliRun, String> {
+            Err("not expected".into())
+        }
+    }
+
+    fn sample_plan(mcp: &str, hook: &str) -> ConnectPlan {
+        ConnectPlan {
+            available: true,
+            reason: String::new(),
+            mcp_path: mcp.into(),
+            hook_path: hook.into(),
+            agents_found: vec!["claude".into(), "cursor".into()],
+            agent_commands: vec![
+                AgentCommand {
+                    agent: "claude".into(),
+                    label: "Claude Code".into(),
+                    add: "claude mcp add --scope user waylode -- waylode-mcp".into(),
+                    verify: "claude mcp list".into(),
+                },
+                AgentCommand {
+                    agent: "codex".into(),
+                    label: "Codex".into(),
+                    add: "codex mcp add waylode -- waylode-mcp".into(),
+                    verify: "codex mcp list".into(),
+                },
+            ],
+            actions: Vec::new(),
+            command_mode: CommandMode::Portable,
+            path_probe: None,
+            setup_prompt: String::new(),
+        }
+    }
+
+    #[test]
+    fn windows_setup_prompt_uses_powershell_and_offline_plugins() {
+        let plan = sample_plan(
+            r"C:\Program Files\Waylode's App\waylode-mcp.exe",
+            r"C:\Program Files\Waylode's App\waylode-hook.exe",
+        );
+        let prompt = build_setup_prompt_for_os(&plan, PromptOs::Windows);
+
+        // Must emit Windows PowerShell commands for directory, hard-link/copy, PATH, cargo, and offline plugin install.
+        assert!(prompt.contains(r"%USERPROFILE%\.local\bin"), "{prompt}");
+        assert!(
+            prompt.contains("New-Item -ItemType Directory -Force"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("New-Item -ItemType HardLink"), "{prompt}");
+        assert!(prompt.contains("Copy-Item"), "{prompt}");
+        assert!(prompt.contains("$env:PATH"), "{prompt}");
+        assert!(prompt.contains(r"%USERPROFILE%\.cargo\bin"), "{prompt}");
+        assert!(
+            prompt.contains(r"& 'C:\Program Files\Waylode''s App\waylode-hook.exe' plugin install"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("do not edit my PowerShell profile or registry yourself"),
+            "{prompt}"
+        );
+
+        // Must NEVER emit Unix shell commands on Windows.
+        assert!(!prompt.contains("mkdir -p"), "{prompt}");
+        assert!(!prompt.contains("ln -s"), "{prompt}");
+        assert!(!prompt.contains("echo $PATH"), "{prompt}");
+
+        // Offline plugin install must be recommended before any optional online GitHub command.
+        let offline_idx = prompt.find("plugin install").unwrap();
+        let online_idx = prompt.find(CLAUDE_PLUGIN_MARKETPLACE_ADD).unwrap();
+        assert!(offline_idx < online_idx, "{prompt}");
+    }
+
+    #[test]
+    fn posix_setup_prompt_uses_shell_quote_and_offline_plugins_first() {
+        let plan = sample_plan("/My Apps/it's/waylode-mcp", "/My Apps/it's/waylode-hook");
+        let prompt = build_setup_prompt_for_os(&plan, PromptOs::Posix);
+
+        assert!(prompt.contains("mkdir -p ~/.local/bin"), "{prompt}");
+        assert!(
+            prompt.contains("ln -s '/My Apps/it'\\''s/waylode-mcp' ~/.local/bin/waylode-mcp"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("ln -s '/My Apps/it'\\''s/waylode-hook' ~/.local/bin/waylode-hook"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("echo $PATH"), "{prompt}");
+        assert!(prompt.contains("~/.cargo/bin/waylode-hook"), "{prompt}");
+        assert!(
+            prompt.contains("do not edit my profile yourself"),
+            "{prompt}"
+        );
+        assert!(
+            prompt.contains("'/My Apps/it'\\''s/waylode-hook' plugin install"),
+            "{prompt}"
+        );
+        assert!(prompt.contains("Rust toolchain (cargo)"), "{prompt}");
+        assert!(
+            prompt.contains("Settings > Agents > Manvi policy > Set up Manvi"),
+            "{prompt}"
+        );
+
+        // Offline plugin install must appear before the optional online GitHub fallback.
+        let offline_idx = prompt
+            .find("'/My Apps/it'\\''s/waylode-hook' plugin install")
+            .unwrap();
+        let online_idx = prompt.find(CLAUDE_PLUGIN_MARKETPLACE_ADD).unwrap();
+        assert!(offline_idx < online_idx, "{prompt}");
+    }
+
+    #[test]
+    fn unavailable_plan_setup_prompt_asks_to_reinstall() {
+        let mut plan = sample_plan("", "");
+        plan.available = false;
+        let prompt = build_setup_prompt_for_os(&plan, PromptOs::Posix);
+        assert!(prompt.contains("reinstall Waylode"), "{prompt}");
+        assert!(!prompt.contains("cargo build"), "{prompt}");
+        assert!(!prompt.contains("mcp:install"), "{prompt}");
+    }
+
+    #[test]
+    fn default_connect_options_keep_include_plugins_false() {
+        let opts = ConnectOptions::default();
+        assert!(!opts.include_plugins);
+        assert_eq!(opts.plugin_operation, None);
+    }
+
+    #[test]
+    fn include_plugins_plan_and_apply_installs_offline_cursor_bundle() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+        let runner = NoopRunner;
+        let none = |_: &str| None;
+        let mut env = ConnectEnv {
+            home: home.clone(),
+            antigravity_home: None,
+            cargo_bin: home.join(".cargo/bin"),
+            mcp: Ok(bundle.join("waylode-mcp")),
+            hook: Ok(bundle.join("waylode-hook")),
+            find_tool: &none,
+            runner: &runner,
+            command_mode: CommandMode::Portable,
+            path_env: Some(local_bin.clone().into_os_string()),
+            allow_missing_path: false,
+            agents_filter: Some(vec![IntegrationHost::Cursor]),
+            claude_profiles: Vec::new(),
+            include_plugins: false,
+            plugin_operation: None,
+        };
+
+        // Without include_plugins, no Plugin actions are emitted.
+        let without = build_plan(&env);
+        assert!(
+            !without
+                .actions
+                .iter()
+                .any(|a| a.kind == ConnectActionKind::Plugin),
+            "{:?}",
+            without.actions
+        );
+        assert!(!without.setup_prompt.is_empty());
+
+        // With include_plugins: true, plugin:cursor is planned and applied offline.
+        env.include_plugins = true;
+        let plan = build_plan(&env);
+        let cursor_plugin = plan
+            .actions
+            .iter()
+            .find(|a| a.id == "plugin:cursor")
+            .expect("plugin:cursor action");
+        assert_eq!(cursor_plugin.kind, ConnectActionKind::Plugin);
+        assert_eq!(cursor_plugin.state, ConnectActionState::Todo);
+
+        // No duplicate link:waylode-mcp IDs when plugins are enabled.
+        let mcp_link_count = plan
+            .actions
+            .iter()
+            .filter(|a| a.id == "link:waylode-mcp")
+            .count();
+        assert_eq!(mcp_link_count, 1);
+
+        let outcome = apply(&env);
+        let plugin_res = outcome
+            .results
+            .iter()
+            .find(|r| r.id == "plugin:cursor")
+            .expect("plugin:cursor result");
+        assert!(plugin_res.ok, "{}", plugin_res.message);
+        assert!(home
+            .join(".cursor/plugins/local/waylode/.waylode-managed")
+            .is_file());
+
+        let after_cursor = outcome
+            .plan
+            .actions
+            .iter()
+            .find(|a| a.id == "plugin:cursor")
+            .expect("plugin:cursor after apply");
+        assert_eq!(after_cursor.state, ConnectActionState::Done);
+    }
+
+    #[test]
+    fn include_plugins_fails_closed_when_path_missing_or_plugin_dir_unowned() {
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path().join("home");
+        let bundle = dir.path().join("Waylode.app/Contents/MacOS");
+        let local_bin = home.join(".local/bin");
+        std::fs::create_dir_all(&local_bin).unwrap();
+        std::fs::create_dir_all(&bundle).unwrap();
+        std::fs::write(bundle.join("waylode-mcp"), b"#!/bin/sh\n").unwrap();
+        std::fs::write(bundle.join("waylode-hook"), b"#!/bin/sh\n").unwrap();
+
+        let runner = NoopRunner;
+        let none = |_: &str| None;
+
+        // 1. Missing PATH fails closed with Blocked actions and copyable remediation commands.
+        let missing_path_env = ConnectEnv {
+            home: home.clone(),
+            antigravity_home: None,
+            cargo_bin: home.join(".cargo/bin"),
+            mcp: Ok(bundle.join("waylode-mcp")),
+            hook: Ok(bundle.join("waylode-hook")),
+            find_tool: &none,
+            runner: &runner,
+            command_mode: CommandMode::Portable,
+            path_env: Some(OsString::from("/usr/bin")),
+            allow_missing_path: false,
+            agents_filter: Some(vec![IntegrationHost::Cursor]),
+            claude_profiles: Vec::new(),
+            include_plugins: true,
+            plugin_operation: None,
+        };
+        let blocked_plan = build_plan(&missing_path_env);
+        let path_step = blocked_plan
+            .actions
+            .iter()
+            .find(|a| a.id == "path:local-bin")
+            .expect("path:local-bin step");
+        assert_eq!(path_step.kind, ConnectActionKind::Plugin);
+        assert_eq!(path_step.state, ConnectActionState::Blocked);
+        assert!(!path_step.commands.is_empty());
+
+        let cursor_blocked = blocked_plan
+            .actions
+            .iter()
+            .find(|a| a.id == "plugin:cursor")
+            .expect("plugin:cursor step");
+        assert_eq!(cursor_blocked.state, ConnectActionState::Blocked);
+        assert!(!cursor_blocked.commands.is_empty());
+
+        // 1b. Shadowed PATH fails closed with Blocked actions and remediation commands.
+        let shadow_bin = dir.path().join("shadow-bin");
+        std::fs::create_dir_all(&shadow_bin).unwrap();
+        std::fs::write(shadow_bin.join("waylode-mcp"), b"#!/bin/sh\n# stale").unwrap();
+        let shadowed_path = std::env::join_paths([&shadow_bin, &local_bin]).unwrap();
+        let shadowed_env = ConnectEnv {
+            path_env: Some(shadowed_path),
+            ..missing_path_env
+        };
+        let shadowed_plan = build_plan(&shadowed_env);
+        let shadowed_path_step = shadowed_plan
+            .actions
+            .iter()
+            .find(|a| a.id == "path:local-bin")
+            .expect("path:local-bin shadowed step");
+        assert_eq!(shadowed_path_step.state, ConnectActionState::Blocked);
+        assert!(!shadowed_path_step.commands.is_empty());
+
+        // 2. Unowned plugin directory (missing .waylode-managed) fails closed and is untouched on apply.
+        let unowned_dir = home.join(".cursor/plugins/local/waylode");
+        std::fs::create_dir_all(&unowned_dir).unwrap();
+        std::fs::write(unowned_dir.join("custom.txt"), "keep me").unwrap();
+
+        let unowned_env = ConnectEnv {
+            path_env: Some(local_bin.into_os_string()),
+            ..shadowed_env
+        };
+        let unowned_plan = build_plan(&unowned_env);
+        let cursor_unowned = unowned_plan
+            .actions
+            .iter()
+            .find(|a| a.id == "plugin:cursor")
+            .expect("plugin:cursor step");
+        assert_eq!(cursor_unowned.state, ConnectActionState::Blocked);
+        assert!(!cursor_unowned.commands.is_empty());
+
+        let outcome = apply(&unowned_env);
+        let res = outcome
+            .results
+            .iter()
+            .find(|r| r.id == "plugin:cursor")
+            .expect("plugin:cursor result");
+        assert!(!res.ok);
+        assert_eq!(
+            std::fs::read_to_string(unowned_dir.join("custom.txt")).unwrap(),
+            "keep me"
+        );
     }
 }

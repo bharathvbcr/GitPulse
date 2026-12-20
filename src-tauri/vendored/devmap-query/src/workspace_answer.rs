@@ -660,12 +660,7 @@ fn impact(
     // derived from `HonestySummary` to match `Response<T>` across all tools.
     if let Some(reason) = honesty.legacy_walk_incomplete() {
         body.insert("walk_incomplete".into(), json!(reason));
-    } else if report.walk_incomplete {
-        let reason = if report.walk_incomplete_reasons.is_empty() {
-            "federated walk incomplete".to_string()
-        } else {
-            report.walk_incomplete_reasons.join("; ")
-        };
+    } else if let Some(reason) = report.walk_incomplete.as_deref() {
         body.insert("walk_incomplete".into(), json!(reason));
     } else {
         body.remove("walk_incomplete");

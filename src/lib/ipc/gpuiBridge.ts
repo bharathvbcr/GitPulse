@@ -47,6 +47,10 @@ export const GPUI_BRIDGED_COMMANDS: ReadonlySet<string> = new Set([
   "cmd_crash_safe_mode_status",
   "cmd_idle_memory_settings",
   "cmd_idle_memory_settings_save",
+  "cmd_turn_checkpoint_settings",
+  "cmd_turn_checkpoint_settings_save",
+  "cmd_claim_guard_settings",
+  "cmd_claim_guard_settings_save",
 ]);
 
 type RawTransport = <T>(cmd: string, args?: InvokeArgs, options?: InvokeOptions) => Promise<T>;

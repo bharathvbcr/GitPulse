@@ -264,6 +264,11 @@ fn load_graph(path: &str, max: usize, known: Option<String>) -> CommitGraphPaylo
         known,
         None,
         None,
+        None,
+        None,
+        None,
+        None,
+        None,
     ))
     .expect("cmd_get_commit_graph");
     let body = tauri::ipc::IpcResponse::body(response).expect("ipc response body");

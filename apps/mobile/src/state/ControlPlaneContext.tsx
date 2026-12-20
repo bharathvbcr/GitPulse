@@ -59,8 +59,10 @@ export interface ControlPlaneContextValue {
 
 const ControlPlaneContext = createContext<ControlPlaneContextValue | null>(null);
 
+export const DEFAULT_RELAY_WS_BASE_URL = "wss://waylode-relay.vbcr.dev/v1/tunnel/ws";
+
 export function ControlPlaneProvider({
-  relayWsBaseUrl = "wss://relay.gitpulse.dev/v1/tunnel/ws",
+  relayWsBaseUrl = DEFAULT_RELAY_WS_BASE_URL,
   pairedHost = null,
   children,
 }: {

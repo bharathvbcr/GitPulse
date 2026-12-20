@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedUploadNames, supplementNames } from "./check-release-assets.mjs";
+import { validateSuiteLock } from "./check-suite-lock.mjs";
 import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, validateSigstoreBundle, verifyChecksumsManifest, type BlobSigner, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
@@ -11,7 +12,7 @@ const tag = "v1.2.3";
 const options = { stage: "prepare", repo: "owner/repo", tag, commit };
 const defaultSupplements = supplementNames("1.2.3");
 const checksumsAssetName = defaultSupplements.checksums;
-const excludedFromSums = new Set([defaultSupplements.checksums, defaultSupplements.checksumsBundle, defaultSupplements.spdxBundle, defaultSupplements.cargoBundle]);
+const excludedFromSums = new Set([defaultSupplements.checksums, defaultSupplements.checksumsBundle, defaultSupplements.spdxBundle, defaultSupplements.cargoBundle, defaultSupplements.suiteLockBundle]);
 const rawStubBytes = (name: string) => Buffer.from(`bytes:${name}`);
 const rawStubDigest = (name: string) => `sha256:${createHash("sha256").update(rawStubBytes(name)).digest("hex")}`;
 const canonicalSumsBytes = Buffer.from(
@@ -834,30 +835,37 @@ describe("attest stage", () => {
   }
   const uploads = (calls: string[][]) => calls.filter(call => String(call[5] ?? "").startsWith("https://uploads.github.com/"));
 
-  it("uploads both SBOMs, SHA-256 manifest, and their keyless Sigstore bundles", () => {
+  it("uploads both SBOMs, suite-lock.json, SHA-256 manifest, and their keyless Sigstore bundles", () => {
     const {run, calls} = fixture({release: installersOnly()});
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const posted = uploads(calls).map(call => decodeURIComponent(call[5].split("?name=")[1]));
-    expect(posted).toEqual([names.spdx, names.cargo, names.checksums, names.spdxBundle, names.cargoBundle, names.checksumsBundle]);
+    expect(posted).toEqual([names.spdx, names.cargo, names.suiteLock, names.checksums, names.spdxBundle, names.cargoBundle, names.suiteLockBundle, names.checksumsBundle]);
 
     const sumsCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksums)));
     expect(sumsCall).toContain("Content-Type: text/plain");
+    const lockCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.suiteLock)));
+    expect(lockCall).toContain("Content-Type: application/json");
     const bundleCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.checksumsBundle)));
     expect(bundleCall).toContain("Content-Type: application/json");
+    const lockBundleCall = calls.find(call => String(call[5] ?? "").endsWith(encodeURIComponent(names.suiteLockBundle)));
+    expect(lockBundleCall).toContain("Content-Type: application/json");
   });
 
-  it("writes attestation subjects covering every uploaded release asset, both SBOMs, and SHA256SUMS.txt when requested", () => {
+  it("writes attestation subjects covering every uploaded release asset, both SBOMs, suite-lock.json, and SHA256SUMS.txt when requested", () => {
     const dir = mkdtempSync(path.join(tmpdir(), "waylode-attest-subjects-"));
     try {
       const subjectsPath = path.join(dir, "attest-subjects.sha256");
-      const {run} = fixture({release: installersOnly()});
+      const {run, uploadedBytes} = fixture({release: installersOnly()});
       runReleaseStage({...attest, attestSubjectsPath: subjectsPath}, run);
       const subjects = parseChecksumsManifest(readFileSync(subjectsPath, "utf8"));
-      expect(subjects.size).toBe(expectedUploadNames("1.2.3").length + 3);
+      expect(subjects.size).toBe(expectedUploadNames("1.2.3").length + 4);
       expect(subjects.has(names.checksums)).toBe(true);
+      expect(subjects.has(names.suiteLock)).toBe(true);
+      expect(subjects.get(names.suiteLock)).toBe(`sha256:${sha(uploadedBytes.get(names.suiteLock)!.toString("utf8"))}`);
       expect(subjects.get(names.spdx)).toBe(`sha256:${sha(sboms.spdx)}`);
       expect(subjects.get(names.cargo)).toBe(`sha256:${sha(sboms.cargo)}`);
       expect(subjects.has(names.checksumsBundle)).toBe(false);
+      expect(subjects.has(names.suiteLockBundle)).toBe(false);
     } finally {
       rmSync(dir, {recursive: true, force: true});
     }
@@ -888,7 +896,7 @@ describe("attest stage", () => {
       return run(program, args, input);
     };
     runReleaseStage(attest, spy);
-    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.checksums, names.spdxBundle, names.cargoBundle, names.checksumsBundle]);
+    expect(seen.map(upload => upload.name)).toEqual([names.spdx, names.cargo, names.suiteLock, names.checksums, names.spdxBundle, names.cargoBundle, names.suiteLockBundle, names.checksumsBundle]);
     for (const upload of seen) {
       expect(upload.source).not.toBe("-");
       expect(path.isAbsolute(upload.source)).toBe(true);
@@ -897,8 +905,17 @@ describe("attest stage", () => {
     }
     expect(seen[0].bytes).toBe(sboms.spdx);
     expect(seen[1].bytes).toBe(sboms.cargo);
-    expect(seen[2].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
-    expect(JSON.parse(seen[5].bytes).mediaType).toContain("sigstore.bundle");
+    const parsedLock = JSON.parse(seen[2].bytes);
+    expect(validateSuiteLock(parsedLock)).toEqual([]);
+    expect(parsedLock.repo).toBe("owner/repo");
+    expect(parsedLock.suite_version).toBe(tag);
+    expect(parsedLock.targets["x86_64-unknown-linux-musl"].assets[0].sha256).toBe(
+      stubDigest("waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz").slice("sha256:".length),
+    );
+    expect(seen[3].bytes).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
+    expect(seen[3].bytes).toContain(`${sha(seen[2].bytes)}  ${names.suiteLock}`);
+    expect(JSON.parse(seen[6].bytes).mediaType).toContain("sigstore.bundle");
+    expect(JSON.parse(seen[7].bytes).mediaType).toContain("sigstore.bundle");
   });
 
   it("removes the upload body file when GitHub refuses the upload", () => {
@@ -963,11 +980,12 @@ describe("attest stage", () => {
     };
     runReleaseStage(attest, spy);
     const lines = manifest.trimEnd().split("\n");
-    expect(lines).toHaveLength(expectedUploadNames("1.2.3").length + 2);
+    expect(lines).toHaveLength(expectedUploadNames("1.2.3").length + 3);
     expect(lines).toContain(`${stubDigest("Waylode_1.2.3_arm64_en-US.msi").slice("sha256:".length)}  Waylode_1.2.3_arm64_en-US.msi`);
     expect(lines).toContain(`${sha(sboms.spdx)}  ${names.spdx}`);
     expect(lines).toContain(`${sha(sboms.cargo)}  ${names.cargo}`);
-    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:Waylode[-_]|waylode-cli-|waylode-suite-)1\.2\.3[-_]/.test(line))).toBe(true);
+    expect(lines.some(line => line.endsWith(`  ${names.suiteLock}`))).toBe(true);
+    expect(lines.every(line => /^[a-f0-9]{64} {2}(?:(?:Waylode[-_]|waylode-cli-|waylode-suite-)1\.2\.3[-_]|suite-lock\.json$)/.test(line))).toBe(true);
     expect([...lines].sort((a, b) => compareCodePoints(a.slice(66), b.slice(66)))).toEqual(lines);
   });
 
@@ -989,10 +1007,11 @@ describe("attest stage", () => {
 
     const fullDraft = draft();
     const verifiedSums = verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: canonicalSumsBytes.toString("utf8")});
-    expect(verifiedSums.size).toBe(44); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 7 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs
+    expect(verifiedSums.size).toBe(45); // 13 installers (+macOS .pkg) + 2 headless Linux bundles + 6 headless CLI archives + 6 headless suite archives + 7 updater signatures + 6 Linux GPG .asc signatures + the update metadata and its signature + 2 SBOMs + suite-lock.json
     expect(verifiedSums.has("Waylode_1.2.3_linux_x86_64_headless.tar.gz")).toBe(true);
     expect(verifiedSums.has("Waylode_1.2.3_linux_aarch64_headless.tar.gz")).toBe(true);
     expect(verifiedSums.has("waylode-suite-1.2.3-x86_64-unknown-linux-musl.tar.gz")).toBe(true);
+    expect(verifiedSums.has(names.suiteLock)).toBe(true);
     // Reversed line order fails canonical format check.
     const reversed = `${canonicalSumsBytes.toString("utf8").trimEnd().split("\n").reverse().join("\n")}\n`;
     expect(() => verifyChecksumsManifest({version: "1.2.3", assets: fullDraft.assets, manifestText: reversed})).toThrow(/canonical sorted format/);
@@ -1035,6 +1054,8 @@ describe("attest stage", () => {
       {id: 901, name: names.spdx},
       {id: 902, name: names.checksumsBundle},
       {id: 903, name: names.spdxBundle},
+      {id: 904, name: names.suiteLock},
+      {id: 905, name: names.suiteLockBundle},
     ])});
     runReleaseStage(attest, run);
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
@@ -1043,8 +1064,10 @@ describe("attest stage", () => {
       "repos/owner/repo/releases/assets/901",
       "repos/owner/repo/releases/assets/902",
       "repos/owner/repo/releases/assets/903",
+      "repos/owner/repo/releases/assets/904",
+      "repos/owner/repo/releases/assets/905",
     ]);
-    expect(uploads(calls)).toHaveLength(6);
+    expect(uploads(calls)).toHaveLength(8);
   });
 
   it("recovers on rerun when an interrupted upload left a starter supplement with null digest", () => {
@@ -1058,7 +1081,7 @@ describe("attest stage", () => {
     expect(runReleaseStage(attest, run).release_id).toBe("42");
     const deleted = calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deleted.sort()).toEqual(["repos/owner/repo/releases/assets/902", "repos/owner/repo/releases/assets/903"]);
-    expect(uploads(calls)).toHaveLength(6);
+    expect(uploads(calls)).toHaveLength(8);
   });
 
   it("retries transient 5xx supplement uploads after wiping partial starter leftovers and fails fast on 4xx", () => {
@@ -1070,7 +1093,7 @@ describe("attest stage", () => {
 
     const flaky = fixture({release: installersOnly(), flakyUploads: 2});
     expect(runReleaseStage(attest, flaky.run).release_id).toBe("42");
-    expect(uploads(flaky.calls)).toHaveLength(8);
+    expect(uploads(flaky.calls)).toHaveLength(10);
     const deletedIds = flaky.calls.filter(call => call.includes("DELETE")).map(call => call[5]);
     expect(deletedIds).toHaveLength(2);
     // Never deleted any installer ID (1..12).

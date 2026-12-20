@@ -5,6 +5,7 @@ pub mod clustering;
 pub mod dead_clusters;
 pub mod dead_tier;
 pub mod graph_intel;
+pub mod incremental;
 pub mod liveness;
 pub mod model;
 pub mod pdg;
@@ -56,6 +57,10 @@ pub use graph_intel::{
     graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn, FileCouplingRecord, GodNode,
     GraphIntel, GraphIntelCaps, Hotspot, ImportCycle, PrecomputedGraphIntel, GOD_NODE_CAP,
     HOTSPOT_CAP, IMPORT_CYCLE_CAP,
+};
+pub use incremental::{
+    analyze_incremental, update_precomputed_intel_incremental, update_resolution_rate_incremental,
+    IncrementalAnalysisInput, IncrementalAnalysisOutcome, IncrementalFallbackReason,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,

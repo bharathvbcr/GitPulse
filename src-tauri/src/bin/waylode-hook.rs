@@ -190,6 +190,13 @@ fn decide() -> i32 {
         return run_term_cli(&args[1..]);
     }
 
+    if matches!(
+        subcommand.as_str(),
+        "check-collisions" | "pre-push" | "install-pre-push"
+    ) {
+        return run_collision_cli(&subcommand, &args[1..]);
+    }
+
     if subcommand == "plugin" {
         return run_plugin_cli(&args[1..]);
     }
@@ -1306,6 +1313,129 @@ fn run_term_cli(args: &[String]) -> i32 {
     }
 }
 
+const COLLISION_CLI_USAGE: &str = "\
+Usage:
+  waylode-hook check-collisions [--repo <path>] [--paths <p1,p2>] [--json]
+  waylode-hook pre-push [--repo <path>] [--paths <p1,p2>] [--json]
+  waylode-hook install-pre-push [--repo <path>]
+
+Local-only collision, declared-claim, symbol-claim, and committed-divergence gate.
+Zero network calls. Exits 0 when clean, 1 on active conflicts, 2 on incomplete/failed scan.
+";
+
+fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
+    let mut repo_override: Option<String> = None;
+    let mut paths_filter: Vec<String> = Vec::new();
+    let mut json_output = false;
+
+    let mut iter = args.iter();
+    while let Some(raw) = iter.next() {
+        let (flag, inline) = split_flag(raw);
+        match flag {
+            "--help" | "-h" => {
+                emit(COLLISION_CLI_USAGE.to_owned());
+                return 0;
+            }
+            "--json" => {
+                json_output = true;
+            }
+            "--repo" => match next_flag_value(flag, inline, &mut iter) {
+                Ok(v) => repo_override = Some(v),
+                Err(e) => {
+                    emit_stderr(format!("waylode-hook {subcommand}: {e}\n"));
+                    return 2;
+                }
+            },
+            "--paths" | "--path" => match next_flag_value(flag, inline, &mut iter) {
+                Ok(v) => {
+                    for part in v.split(',') {
+                        let trimmed = part.trim();
+                        if !trimmed.is_empty() {
+                            paths_filter.push(trimmed.to_string());
+                        }
+                    }
+                }
+                Err(e) => {
+                    emit_stderr(format!("waylode-hook {subcommand}: {e}\n"));
+                    return 2;
+                }
+            },
+            // Git invokes `pre-push <remote-name> <remote-url>`; accept positional
+            // args on `pre-push` without failing option parsing.
+            _ if subcommand == "pre-push" && !raw.starts_with('-') => {}
+            _ => {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand}: unknown option {raw:?}\n{COLLISION_CLI_USAGE}"
+                ));
+                return 2;
+            }
+        }
+    }
+
+    let repo_root = match repo_override {
+        Some(path) => std::path::PathBuf::from(path),
+        None => {
+            let Ok(cwd) = std::env::current_dir() else {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand}: could not determine current directory\n"
+                ));
+                return 2;
+            };
+            match waylode_lib::engine::git_cli::find_git_root(&cwd) {
+                Some(root) => root,
+                None => {
+                    emit_stderr(format!(
+                        "waylode-hook {subcommand}: {} is not inside a Git repository\n",
+                        cwd.display()
+                    ));
+                    return 2;
+                }
+            }
+        }
+    };
+
+    if subcommand == "install-pre-push" {
+        let exe = std::env::current_exe().ok();
+        return match hooks::pre_push::install_pre_push_hook(&repo_root, exe.as_deref()) {
+            Ok(installed) => {
+                emit(format!(
+                    "Installed Waylode pre-push collision gate at {}\n",
+                    installed.display()
+                ));
+                0
+            }
+            Err(err) => {
+                emit_stderr(format!("waylode-hook install-pre-push: {err}\n"));
+                2
+            }
+        };
+    }
+
+    let filter_slice = (!paths_filter.is_empty()).then_some(paths_filter.as_slice());
+    let report = hooks::pre_push::check_collisions(
+        &repo_root,
+        filter_slice,
+        hooks::pre_push::DEFAULT_PRE_PUSH_BUDGET,
+    );
+    let code = report.exit_code();
+    if json_output {
+        match serde_json::to_string_pretty(&report) {
+            Ok(serialized) => emit(format!("{serialized}\n")),
+            Err(err) => {
+                emit_stderr(format!(
+                    "waylode-hook {subcommand}: failed to serialize report: {err}\n"
+                ));
+                return 2;
+            }
+        }
+    } else if code == 0 {
+        emit(report.format_human());
+    } else {
+        emit_stderr(report.format_human());
+    }
+    code
+}
+
 fn plugin_cli_usage() -> &'static str {
     "waylode-hook plugin: manage offline cross-agent Waylode plugin bundles.\n\n\
      Usage:\n\
@@ -2143,6 +2273,8 @@ mod tests {
             allow_missing_path: false,
             agents_filter: None,
             claude_profiles: vec![Some(prof_a.clone()), Some(prof_b.clone())],
+            include_plugins: false,
+            plugin_operation: None,
         };
         let plan = build_plan(&env);
         assert_eq!(
@@ -2262,6 +2394,8 @@ impl InstallCliArgs {
             claude_config_dirs: (!self.claude_config_dirs.is_empty())
                 .then(|| self.claude_config_dirs.clone()),
             all_claude_profiles: self.all_claude_profiles,
+            include_plugins: false,
+            plugin_operation: None,
         }
     }
 }
