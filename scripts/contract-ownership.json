@@ -11,7 +11,7 @@
       "consumers": [
         {
           "repo": "GitPulse",
-          "path": "contracts/serve.ops.schema.json",
+          "path": "packages/shared-contracts/serve.ops.schema.json",
           "reader": "Waylode copy of Manvi's serve contract"
         }
       ]

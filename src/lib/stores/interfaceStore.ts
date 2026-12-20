@@ -15,7 +15,14 @@ import {
   type GraphWidthMode,
 } from "../graph/graphLayout";
 import { VIEW_TABS, type ViewTab } from "../repos/persist";
-import { isRefScope, type RefScope } from "../graph/refScope";
+import {
+  isGraphRefCap,
+  isLinearRunCollapseMode,
+  isRefScope,
+  type GraphRefCap,
+  type LinearRunCollapseMode,
+  type RefScope,
+} from "../graph/refScope";
 import { sanitizeHiddenSections, sanitizeHiddenViews } from "../views/viewVisibility";
 import { sanitizeViewOrder } from "../views/viewNav";
 import type { GlobalSurfaceName } from "../features/catalog";
@@ -194,6 +201,10 @@ export interface InterfacePrefs extends AppearancePrefs {
    * deliberately park history in a custom namespace.
    */
   graphRefScope: RefScope;
+  /** Bounded ref-scope preset for repositories with 50+ branches or worktrees. */
+  graphRefCap: GraphRefCap;
+  /** Whether unlabelled linear commit chains collapse into expandable summary rows. */
+  graphCollapseLinearRuns: LinearRunCollapseMode;
   /** Global UI font / zoom scale factor (e.g. 1.0 = 100%, 0.9 = 90%, 1.1 = 110%). */
   uiFontScale: number;
   /**
@@ -684,6 +695,8 @@ const DEFAULTS: InterfacePrefs = {
   showGithubAvatars: true,
   graphWidthMode: "balanced",
   graphRefScope: "named",
+  graphRefCap: "auto",
+  graphCollapseLinearRuns: "auto",
   uiFontScale: 1.0,
   hiddenViews: [],
   statusBarMode: "full",
@@ -934,6 +947,12 @@ function readPrefs(): InterfacePrefs {
       graphRefScope: isRefScope(parsed.graphRefScope)
         ? parsed.graphRefScope
         : DEFAULTS.graphRefScope,
+      graphRefCap: isGraphRefCap(parsed.graphRefCap)
+        ? parsed.graphRefCap
+        : DEFAULTS.graphRefCap,
+      graphCollapseLinearRuns: isLinearRunCollapseMode(parsed.graphCollapseLinearRuns)
+        ? parsed.graphCollapseLinearRuns
+        : DEFAULTS.graphCollapseLinearRuns,
       uiFontScale:
         typeof parsed.uiFontScale === "number" &&
         parsed.uiFontScale >= 0.75 &&
@@ -1237,6 +1256,9 @@ function createInterfaceStore() {
     setShowGithubAvatars: (show: boolean) => patch({ showGithubAvatars: show }),
     setGraphWidthMode: (mode: GraphWidthMode) => patch({ graphWidthMode: mode }),
     setGraphRefScope: (scope: RefScope) => patch({ graphRefScope: scope }),
+    setGraphRefCap: (cap: GraphRefCap) => patch({ graphRefCap: cap }),
+    setGraphCollapseLinearRuns: (mode: LinearRunCollapseMode) =>
+      patch({ graphCollapseLinearRuns: mode }),
     toggleGraphAvatars: () =>
       patch((prefs) => ({ showGraphAvatars: !prefs.showGraphAvatars })),
     setStatusBarMode: (mode: StatusBarMode) => patch({ statusBarMode: mode }),

@@ -8,6 +8,7 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseTag } from "./check-release-version.mjs";
 import { BudgetExhausted, bundleSpecs, createBudget, declaredBinaryNames, expectedUploadNames, inspectBundleContents, inspectReleaseAssets, supplementNames } from "./check-release-assets.mjs";
+import { buildSuiteLock, readSidecarPins, readSuiteSchemas, validateSuiteLock } from "./check-suite-lock.mjs";
 import { extractNotes } from "./release-notes.mjs";
 import { formatUsage, wantsHelp } from "./usage.mjs";
 
@@ -350,7 +351,7 @@ export function parseChecksumsManifest(text) {
  */
 export function verifyChecksumsManifest({ version, assets, manifestText }) {
   const names = supplementNames(version);
-  const expectedCovered = [...expectedUploadNames(version), names.spdx, names.cargo].sort(compareCodePoints);
+  const expectedCovered = [...expectedUploadNames(version), names.spdx, names.cargo, names.suiteLock].sort(compareCodePoints);
   const byName = new Map(assets.map(asset => [asset.name, asset.digest.toLowerCase()]));
   const parsed = parseChecksumsManifest(manifestText);
   const missing = expectedCovered.filter(name => !parsed.has(name));
@@ -698,7 +699,7 @@ export function runReleaseStage(options, run = runCommand) {
     const allAssets = assetDigests(release);
     const sumsAsset = allAssets.find(asset => asset.name === names.checksums);
     if (!sumsAsset) throw new Error(`Checksums manifest ${names.checksums} is not on the draft`);
-    const excluded = new Set([names.checksums, names.checksumsBundle, names.spdxBundle, names.cargoBundle]);
+    const excluded = new Set([names.checksums, names.checksumsBundle, names.spdxBundle, names.cargoBundle, names.suiteLockBundle]);
     const covered = allAssets.filter(asset => !excluded.has(asset.name));
     const expectedSums = formatChecksumsManifest(covered.map(asset => ({ name: asset.name, digest: asset.digest })));
     const expectedBytes = Buffer.byteLength(expectedSums, "utf8");
@@ -954,9 +955,26 @@ export function runReleaseStage(options, run = runCommand) {
     const sha256 = text => createHash("sha256").update(text, "utf8").digest("hex");
     const spdxText = sboms?.spdx ?? "";
     const cargoText = sboms?.cargo ?? "";
-    const local = new Map([[names.spdx, sha256(spdxText)], [names.cargo, sha256(cargoText)]]);
+    const suiteLockDoc = buildSuiteLock({
+      repo,
+      tag,
+      version,
+      assets: installers,
+      schemas: readSuiteSchemas(REPO_ROOT),
+      pins: readSidecarPins(REPO_ROOT),
+    });
+    const suiteLockErrors = validateSuiteLock(suiteLockDoc);
+    if (suiteLockErrors.length > 0) {
+      throw new Error(`Generated ${names.suiteLock} failed validation: ${suiteLockErrors.join("; ")}`);
+    }
+    const suiteLockText = `${JSON.stringify(suiteLockDoc, null, 2)}\n`;
+    const local = new Map([
+      [names.spdx, sha256(spdxText)],
+      [names.cargo, sha256(cargoText)],
+      [names.suiteLock, sha256(suiteLockText)],
+    ]);
     // GitHub's digest is computed over the stored bytes, which are exactly
-    // what a user downloads; the SBOM digests are checked against it below.
+    // what a user downloads; the SBOM and suite-lock digests are checked against it below.
     const sums = formatChecksumsManifest([
       ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
       ...[...local].map(([name, hash]) => ({ name, digest: `sha256:${hash}` })),
@@ -970,6 +988,7 @@ export function runReleaseStage(options, run = runCommand) {
       const toSign = [
         { name: names.spdx, bundleName: names.spdxBundle, content: spdxText },
         { name: names.cargo, bundleName: names.cargoBundle, content: cargoText },
+        { name: names.suiteLock, bundleName: names.suiteLockBundle, content: suiteLockText },
         { name: names.checksums, bundleName: names.checksumsBundle, content: sums },
       ];
       for (const entry of toSign) {
@@ -987,9 +1006,11 @@ export function runReleaseStage(options, run = runCommand) {
     }
     upload(release, names.spdx, spdxText, "application/spdx+json");
     upload(release, names.cargo, cargoText, "application/vnd.cyclonedx+json");
+    upload(release, names.suiteLock, suiteLockText, "application/json");
     upload(release, names.checksums, sums, "text/plain");
     upload(release, names.spdxBundle, bundles[names.spdxBundle], "application/json");
     upload(release, names.cargoBundle, bundles[names.cargoBundle], "application/json");
+    upload(release, names.suiteLockBundle, bundles[names.suiteLockBundle], "application/json");
     upload(release, names.checksumsBundle, bundles[names.checksumsBundle], "application/json");
     const confirmed = checkDraft(record(api(`releases/${releaseId}`)));
     // The full set, installers and supplements, must now be exact.
@@ -1006,6 +1027,7 @@ export function runReleaseStage(options, run = runCommand) {
         ...installers.map(asset => ({ name: asset.name, digest: asset.digest })),
         { name: names.spdx, digest: `sha256:${local.get(names.spdx)}` },
         { name: names.cargo, digest: `sha256:${local.get(names.cargo)}` },
+        { name: names.suiteLock, digest: `sha256:${local.get(names.suiteLock)}` },
         { name: names.checksums, digest: `sha256:${sumsHash}` },
       ]);
       mkdirSync(path.dirname(attestSubjectsPath), { recursive: true });

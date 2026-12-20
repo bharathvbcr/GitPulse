@@ -387,7 +387,26 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
+    }
+
+    /// Diagnostics from the most recent `save_generation_*` call on this handle.
+    pub fn last_persist_stats(&self) -> Option<crate::db::PersistFastPathStats> {
+        self.last_persist_stats
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    /// Hint to the next `save_generation_*` call that the caller's resolution
+    /// pass reused cached blobs for all unaffected files, so digest computation
+    /// can be scoped to affected and deleted files after verifying global live
+    /// row counts. Consumed and reset automatically by `save_generation_*`.
+    pub fn set_trust_affected_resolution_scope(&self, trust: bool) {
+        self.trust_affected_resolution_scope
+            .store(trust, std::sync::atomic::Ordering::Release);
     }
 
     /// The file path this store was opened from, or `None` for an in-memory store.
@@ -610,6 +629,8 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1521,6 +1542,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -1550,6 +1573,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            last_persist_stats: Mutex::new(None),
+            trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
     }
 }

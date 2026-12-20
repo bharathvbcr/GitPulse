@@ -89,7 +89,7 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "keybindings", label: "Keybindings", settings: ["keybindings-editor"] },
   { section: "keybindings", label: "Export & import", settings: ["config-portability"] },
 
-  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope"] },
+  { section: "graph", label: "Graph", settings: ["graph-width", "ref-scope", "ref-cap", "linear-run-collapse"] },
   { section: "graph", label: "Authors", settings: ["graph-avatars", "github-avatars"] },
 
   { section: "diff", label: "Opening a diff", settings: ["diff-layout", "diff-wrap", "diff-syntax", "diff-whitespace"] },
@@ -98,6 +98,11 @@ export const SETTINGS_GROUPS: readonly SettingsGroup[] = [
   { section: "analysis", label: "When a repository opens", settings: ["auto-github-alerts", "auto-coverage"] },
 
   { section: "agents", label: "Agent defaults", settings: ["agent-defaults", "agent-isolation"] },
+  {
+    section: "agents",
+    label: "Agent safety and checkpoints",
+    settings: ["turn-checkpoints", "claim-guards"],
+  },
   {
     section: "agents",
     label: "Sessions and limits",

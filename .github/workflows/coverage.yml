@@ -21,7 +21,7 @@ permissions:
 env:
   # The DevCouncil commit `devmap` is built from, as in ci.yml. A copy that
   # drifts from the vendored crates fails `check:vendor-schema` below.
-  DEVMAP_REV: 7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131
+  DEVMAP_REV: 16e0926224bb537b1d18ffaee1f6bcc63293dc6a
   # The Manvi commit the MANVI gate tests run against (see the manvi steps).
   # Its own scripts/module-pins.txt pins the DevCouncil and gusset it builds with.
   MANVI_REV: 5260fa88a6c67c52204b2b6436bb780f1164a9aa

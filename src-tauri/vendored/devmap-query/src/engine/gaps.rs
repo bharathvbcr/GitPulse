@@ -1237,21 +1237,18 @@ impl StoreQueryEngine<'_> {
         }
         if side == RadiusSide::Callers {
             self.cancel.check()?;
-            if let Some(scoped_index) = self.store.scoped_attribution_index(generation)? {
-                let Some(found) = self.radius_caller_sites_from_scoped_buckets(
-                    generation,
-                    &scoped_index,
-                    reached,
-                    &keys,
-                )?
-                else {
+            match self.radius_caller_sites_from_scoped_buckets(generation, reached, &keys)? {
+                ScopedCallerRead::Available(found) => {
+                    return Ok(radius_note(side, &keys, keys_not_checked, found));
+                }
+                ScopedCallerRead::GenerationGone => {
                     return Ok(Some(format!(
                         "the unresolved ledger could not be read at generation {generation}, the one this \
                          answer came from (it was pruned mid-query); whether calls the resolver could not \
                          bind touch this answer is unknown — ask again"
                     )));
-                };
-                return Ok(radius_note(side, &keys, keys_not_checked, found));
+                }
+                ScopedCallerRead::Fallback => {}
             }
         }
         if let Some(summary) = summary.filter(|s| s.generation_id() == generation) {
@@ -1311,10 +1308,9 @@ impl StoreQueryEngine<'_> {
     fn radius_caller_sites_from_scoped_buckets(
         &self,
         generation: u32,
-        scoped_index: &devmap_store::ScopedAttributionIndex,
         reached: &BTreeSet<(String, String)>,
         keys: &[(String, BTreeSet<LangFamily>)],
-    ) -> anyhow::Result<Option<BTreeMap<String, (Vec<RadiusSite>, bool)>>> {
+    ) -> anyhow::Result<ScopedCallerRead> {
         let wanted_names: std::collections::HashSet<&str> =
             keys.iter().map(|(k, _)| k.as_str()).collect();
         let mut sym_names: Vec<String> = Vec::new();
@@ -1335,33 +1331,51 @@ impl StoreQueryEngine<'_> {
             .store
             .symbol_export_status_at_generation(generation, &sym_names)?
         else {
-            return Ok(None);
+            return Ok(ScopedCallerRead::GenerationGone);
         };
         let Some(importers) = self
             .store
             .importing_files_for_targets(generation, &target_files)?
         else {
-            return Ok(None);
+            return Ok(ScopedCallerRead::GenerationGone);
         };
-        Ok(Some(self.probe_scoped_caller_buckets(
-            scoped_index,
+        let scopes_by_name = Self::allowed_caller_scopes_by_name(
             reached,
             &wanted_names,
             &manifests,
             &export_map,
             &importers,
-        )))
+        );
+        let probe_keys: Vec<devmap_store::ScopedBucketKey> = scopes_by_name
+            .iter()
+            .flat_map(|(name, scopes)| {
+                scopes.iter().map(move |(scope_kind, scope_id)| {
+                    devmap_store::ScopedBucketKey::new(
+                        *scope_kind,
+                        scope_id.as_str(),
+                        name.as_str(),
+                    )
+                })
+            })
+            .collect();
+        let Some(buckets) = self
+            .store
+            .scoped_attribution_buckets(generation, &probe_keys)?
+        else {
+            return Ok(ScopedCallerRead::Fallback);
+        };
+        Ok(ScopedCallerRead::Available(
+            self.probe_scoped_caller_buckets(&buckets, scopes_by_name),
+        ))
     }
 
-    fn probe_scoped_caller_buckets(
-        &self,
-        scoped_index: &devmap_store::ScopedAttributionIndex,
+    fn allowed_caller_scopes_by_name(
         reached: &BTreeSet<(String, String)>,
         wanted_names: &std::collections::HashSet<&str>,
         manifests: &devmap_extract::PackageManifestSet,
         export_map: &std::collections::HashMap<String, bool>,
         importers: &std::collections::HashMap<String, BTreeSet<String>>,
-    ) -> BTreeMap<String, (Vec<RadiusSite>, bool)> {
+    ) -> BTreeMap<String, BTreeSet<(devmap_store::AttributionScopeKind, String)>> {
         let mut scopes_by_name: BTreeMap<
             String,
             BTreeSet<(devmap_store::AttributionScopeKind, String)>,
@@ -1384,14 +1398,26 @@ impl StoreQueryEngine<'_> {
                 .or_default()
                 .extend(scopes);
         }
+        scopes_by_name
+    }
 
+    fn probe_scoped_caller_buckets(
+        &self,
+        buckets: &BTreeMap<devmap_store::ScopedBucketKey, devmap_store::ScopedAttributionBucket>,
+        scopes_by_name: BTreeMap<String, BTreeSet<(devmap_store::AttributionScopeKind, String)>>,
+    ) -> BTreeMap<String, (Vec<RadiusSite>, bool)> {
         let mut found = BTreeMap::new();
         for (name, scopes) in scopes_by_name {
             let mut seen: BTreeSet<(String, String, Option<String>)> = BTreeSet::new();
             let mut rows = Vec::new();
             let mut truncated = false;
             for (scope_kind, scope_id) in scopes {
-                let Some(bucket) = scoped_index.get(scope_kind, &scope_id, &name) else {
+                let key = devmap_store::ScopedBucketKey::new(
+                    scope_kind,
+                    scope_id.as_str(),
+                    name.as_str(),
+                );
+                let Some(bucket) = buckets.get(&key) else {
                     continue;
                 };
                 truncated |= bucket.is_truncated();
@@ -1522,43 +1548,71 @@ impl StoreQueryEngine<'_> {
             }
         }
 
-        // Load v43 scoped attribution buckets once for all Callers requests.
+        // Probe only the required v43 scoped attribution buckets once for all Callers requests.
         let scoped_callers = if !caller_keys.is_empty() {
             self.cancel.check()?;
-            if let Some(scoped_index) = self.store.scoped_attribution_index(generation)? {
-                let mut sym_names: Vec<String> = Vec::new();
-                let mut target_files: Vec<String> = Vec::new();
-                for ((side, reached), (_, keys, _)) in requests.iter().zip(per_request.iter()) {
-                    if *side != RadiusSide::Callers || keys.is_empty() {
+            let mut sym_names: Vec<String> = Vec::new();
+            let mut target_files: Vec<String> = Vec::new();
+            for ((side, reached), (_, keys, _)) in requests.iter().zip(per_request.iter()) {
+                if *side != RadiusSide::Callers || keys.is_empty() {
+                    continue;
+                }
+                let wanted: std::collections::HashSet<&str> =
+                    keys.iter().map(|(k, _)| k.as_str()).collect();
+                for (node, file) in *reached {
+                    if !node.contains("::") {
                         continue;
                     }
-                    let wanted: std::collections::HashSet<&str> =
-                        keys.iter().map(|(k, _)| k.as_str()).collect();
-                    for (node, file) in *reached {
-                        if !node.contains("::") {
+                    if bare_callee_name(node).is_some_and(|b| wanted.contains(b)) {
+                        sym_names.push(node.clone());
+                        target_files.push(file.clone());
+                    }
+                }
+            }
+            let manifests = self.store.package_manifests_for_generation(generation)?;
+            let export_map = self
+                .store
+                .symbol_export_status_at_generation(generation, &sym_names)?;
+            let importers = self
+                .store
+                .importing_files_for_targets(generation, &target_files)?;
+            match (export_map, importers) {
+                (Some(export_map), Some(importers)) => {
+                    let mut probe_key_set: BTreeSet<devmap_store::ScopedBucketKey> =
+                        BTreeSet::new();
+                    let mut per_request_scopes = Vec::with_capacity(requests.len());
+                    for ((side, reached), (_, keys, _)) in requests.iter().zip(per_request.iter()) {
+                        if *side != RadiusSide::Callers || keys.is_empty() {
+                            per_request_scopes.push(None);
                             continue;
                         }
-                        if bare_callee_name(node).is_some_and(|b| wanted.contains(b)) {
-                            sym_names.push(node.clone());
-                            target_files.push(file.clone());
+                        let wanted: std::collections::HashSet<&str> =
+                            keys.iter().map(|(k, _)| k.as_str()).collect();
+                        let scopes_by_name = Self::allowed_caller_scopes_by_name(
+                            reached,
+                            &wanted,
+                            &manifests,
+                            &export_map,
+                            &importers,
+                        );
+                        for (name, scopes) in &scopes_by_name {
+                            for (scope_kind, scope_id) in scopes {
+                                probe_key_set.insert(devmap_store::ScopedBucketKey::new(
+                                    *scope_kind,
+                                    scope_id.as_str(),
+                                    name.as_str(),
+                                ));
+                            }
                         }
+                        per_request_scopes.push(Some(scopes_by_name));
                     }
+                    let probe_keys: Vec<devmap_store::ScopedBucketKey> =
+                        probe_key_set.into_iter().collect();
+                    self.store
+                        .scoped_attribution_buckets(generation, &probe_keys)?
+                        .map(|buckets| Some((buckets, per_request_scopes)))
                 }
-                let manifests = self.store.package_manifests_for_generation(generation)?;
-                let export_map = self
-                    .store
-                    .symbol_export_status_at_generation(generation, &sym_names)?;
-                let importers = self
-                    .store
-                    .importing_files_for_targets(generation, &target_files)?;
-                match (export_map, importers) {
-                    (Some(export_map), Some(importers)) => {
-                        Some(Some((scoped_index, manifests, export_map, importers)))
-                    }
-                    _ => Some(None), // generation pruned mid-query
-                }
-            } else {
-                None
+                _ => Some(None), // generation pruned mid-query
             }
         } else {
             None
@@ -1638,29 +1692,23 @@ impl StoreQueryEngine<'_> {
             )
         };
 
+        let mut scoped_callers = scoped_callers;
         let mut notes = Vec::with_capacity(per_request.len());
-        for ((_, reached), (side, keys, not_checked)) in requests.iter().zip(per_request) {
+        for (req_idx, ((_, _reached), (side, keys, not_checked))) in
+            requests.iter().zip(per_request).enumerate()
+        {
             if keys.is_empty() {
                 notes.push(None);
                 continue;
             }
             if side == RadiusSide::Callers {
-                if let Some(scoped_state) = scoped_callers.as_ref() {
-                    let Some((scoped_index, manifests, export_map, importers)) = scoped_state
-                    else {
+                if let Some(scoped_state) = scoped_callers.as_mut() {
+                    let Some((buckets, per_request_scopes)) = scoped_state else {
                         notes.push(Some(pruned_note()));
                         continue;
                     };
-                    let wanted: std::collections::HashSet<&str> =
-                        keys.iter().map(|(k, _)| k.as_str()).collect();
-                    let found = self.probe_scoped_caller_buckets(
-                        scoped_index,
-                        reached,
-                        &wanted,
-                        manifests,
-                        export_map,
-                        importers,
-                    );
+                    let scopes_by_name = per_request_scopes[req_idx].take().unwrap_or_default();
+                    let found = self.probe_scoped_caller_buckets(buckets, scopes_by_name);
                     notes.push(radius_note_ref(side, &keys, not_checked, &found));
                     continue;
                 }
@@ -1743,6 +1791,12 @@ pub(super) fn site_in_allowed_scopes(
         family != LangFamily::Generic
             && allowed_scopes.contains(&(AttributionScopeKind::Lang, family.scope_id().to_string()))
     }
+}
+
+enum ScopedCallerRead {
+    Available(BTreeMap<String, (Vec<RadiusSite>, bool)>),
+    Fallback,
+    GenerationGone,
 }
 
 /// One unattributed site, as either engine reads it.
