@@ -91,8 +91,20 @@ export function takeConflictsProposalRef(): string | null {
  */
 export const takeConflictsFocus = (): boolean => takeFlag(pending);
 
-/** The one door to the conflict editor: Overview, scrolled to the editor. */
-export function openConflicts(options?: { proposalRef?: string | null }): void {
-  requestConflictsFocus({ reveal: true, proposalRef: options?.proposalRef ?? null });
+/**
+ * The one door to the conflict editor: Overview, scrolled to the editor.
+ *
+ * Takes no arguments on purpose: doors bind it directly as a click handler
+ * (`onclick={openConflicts}`), so any parameter would receive the DOM event.
+ * A parked proposal handoff goes through {@link openConflictProposal}.
+ */
+export function openConflicts(): void {
+  requestConflictsFocus({ reveal: true });
+  repoStore.setActiveTab("work", "overview");
+}
+
+/** Opens the conflict editor and hands it the parked ODB proposal `proposalRef`. */
+export function openConflictProposal(proposalRef: string | null | undefined): void {
+  requestConflictsFocus({ reveal: true, proposalRef: proposalRef ?? null });
   repoStore.setActiveTab("work", "overview");
 }

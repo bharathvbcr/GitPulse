@@ -57,7 +57,7 @@
     type MergeQueuePlanReport,
     type WorktreeMergeBatchResult,
   } from "../workbench/attemptWorktree";
-  import { openConflicts } from "../ui/workConflicts";
+  import { openConflictProposal } from "../ui/workConflicts";
   import { openExternal } from "../desktop/openExternal";
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
@@ -1337,7 +1337,7 @@
                     data-size="sm"
                     data-variant="ghost"
                     data-testid="worktrees-resolve-proposal-btn"
-                    onclick={() => openConflicts({ proposalRef: out.proposal_ref })}
+                    onclick={() => openConflictProposal(out.proposal_ref)}
                   >
                     Resolve proposal
                   </button>

@@ -13,6 +13,7 @@ import {
   conflictsFocusRequest,
   conflictsPanelOpen,
   conflictsProposalRequest,
+  openConflictProposal,
   openConflicts,
   requestConflictsFocus,
   setConflictsPanelOpen,
@@ -115,10 +116,10 @@ describe("the conflict editor's door", () => {
     expect(pane).toMatch(/<section id=\{WORK_CONFLICTS_ID\} tabindex="-1"/);
   });
 
-  it("carries an optional proposalRef through openConflicts and clears it once taken", () => {
+  it("carries a proposalRef through openConflictProposal and clears it once taken", () => {
     const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
     const ref = "refs/gitpulse/proposals/0123456789abcdef/deadbeef";
-    openConflicts({ proposalRef: ref });
+    openConflictProposal(ref);
     expect(navigate).toHaveBeenCalledWith("work", "overview");
     expect(get(conflictsFocusRequest)).toBe(true);
     expect(get(conflictsProposalRequest)).toBe(ref);
@@ -129,5 +130,16 @@ describe("the conflict editor's door", () => {
     expect(takeConflictsProposalRef()).toBe(ref);
     expect(takeConflictsProposalRef()).toBeNull();
     expect(get(conflictsProposalRequest)).toBeNull();
+  });
+
+  it("ignores whatever a click handler passes to openConflicts", () => {
+    vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    // Doors bind `onclick={openConflicts}`, so the DOM event arrives as the
+    // first argument; it must never be read as a proposal handoff.
+    const asHandler = openConflicts as unknown as (event: unknown) => void;
+    asHandler({ type: "click", proposalRef: "refs/gitpulse/proposals/from-event" });
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(get(conflictsProposalRequest)).toBeNull();
+    expect(takeConflictsProposalRef()).toBeNull();
   });
 });

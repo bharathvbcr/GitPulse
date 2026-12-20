@@ -499,6 +499,6 @@ describe("WorktreesPanel Land Queue plan preview and ConflictEditor handoff", ()
     expect(resultBlock).toContain("out.plan_batch_index");
     expect(resultBlock).toContain("out.proposal_ref");
     expect(resultBlock).toContain('data-testid="worktrees-resolve-proposal-btn"');
-    expect(resultBlock).toContain("openConflicts({ proposalRef: out.proposal_ref })");
+    expect(resultBlock).toContain("openConflictProposal(out.proposal_ref)");
   });
 });
