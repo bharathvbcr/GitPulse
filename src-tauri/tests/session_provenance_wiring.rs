@@ -54,6 +54,9 @@ fn git(dir: &Path, args: &[&str]) -> String {
 }
 
 fn init_trusted_repo() -> (tempfile::TempDir, PathBuf) {
+    // Every test that reaches the library's git gate starts here; the
+    // tools/list snapshot test spawns nothing.
+    waylode_lib::engine::process::run_process_with_unlimited_spawn_rate();
     let tmp = tempfile::Builder::new()
         .prefix("prov-wiring-")
         .tempdir()

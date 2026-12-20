@@ -596,6 +596,48 @@ mod tests {
         assert!(s.agent_appended_symbols.is_empty());
     }
 
+    /// A store written before `task_scope_appends.planned_symbols_json`
+    /// existed gains the column the first time a writer opens it, so
+    /// appending symbols to a leased task works instead of failing on a
+    /// missing column.
+    #[test]
+    fn opening_a_legacy_store_for_writing_adds_the_appended_symbols_column() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        {
+            let store = dc_store::Store::open(&db).unwrap();
+            plant(
+                &store,
+                "TASK-OLD",
+                "ready",
+                r#"{"planned_files":[{"path":"src/old.rs","allowed_change":"modify"}]}"#,
+            );
+            store
+                .connection()
+                .execute_batch("ALTER TABLE task_scope_appends DROP COLUMN planned_symbols_json;")
+                .unwrap();
+        }
+
+        let store = dc_store::Store::open_existing(&db).unwrap();
+        let lease = store
+            .acquire(&dc_store::AcquireRequest {
+                task_id: "TASK-OLD".into(),
+                owner: "agent-1".into(),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_agent_appended_symbols("TASK-OLD", &lease.token, "[]", r#"["old::helper"]"#)
+            .expect("the writer's open added the column");
+        drop(store);
+
+        let s = scope(repo, "TASK-OLD").unwrap().expect("task");
+        assert_eq!(s.agent_appended_symbols, vec!["old::helper"]);
+    }
+
     #[test]
     fn reads_evidence_gaps_and_runs_without_taking_a_lease() {
         let dir = tempfile::tempdir().unwrap();
