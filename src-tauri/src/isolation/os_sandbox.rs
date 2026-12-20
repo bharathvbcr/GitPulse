@@ -688,6 +688,7 @@ pub fn build_linux_bwrap_args_with_fds(
     build_linux_bwrap_args_inner(program, args, spec, true, info_fd, block_fd)
 }
 
+#[cfg(test)]
 pub(crate) fn build_linux_bwrap_args_with_bridge<F>(
     program: &str,
     args: &[String],
