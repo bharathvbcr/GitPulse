@@ -22,11 +22,15 @@ export const WORK_CONFLICTS_ID = "work-conflicts";
  */
 const pending = writable(false);
 const pendingReveal = writable(false);
+const pendingProposalRef = writable<string | null>(null);
 const panelOpen = writable(false);
 const draftProbe = writable(0);
 
 /** Read-only view for the Overview pane, which consumes requests. */
 export const conflictsFocusRequest = { subscribe: pending.subscribe };
+
+/** Read-only view of a deep-linked ODB proposal ref awaiting ConflictEditor pickup. */
+export const pendingConflictProposalRef = { subscribe: pendingProposalRef.subscribe };
 
 /** Read-only view of whether the Overview conflict editor is currently open. */
 export const conflictsPanelOpen = { subscribe: panelOpen.subscribe };
@@ -45,8 +49,12 @@ export function bumpConflictDraftProbe(): void {
 }
 
 /** Asks Overview to bring the conflict editor on screen once it can. */
-export function requestConflictsFocus(options?: { reveal?: boolean }): void {
-  if (options?.reveal) pendingReveal.set(true);
+export function requestConflictsFocus(options?: { reveal?: boolean; proposalRef?: string | null }): void {
+  const proposalRef = options?.proposalRef?.trim() || null;
+  if (proposalRef) {
+    pendingProposalRef.set(proposalRef);
+  }
+  if (options?.reveal || proposalRef) pendingReveal.set(true);
   else if (!get(pending)) pendingReveal.set(false);
   pending.set(true);
 }
@@ -69,8 +77,18 @@ export const takeConflictsReveal = (): boolean => takeFlag(pendingReveal);
  */
 export const takeConflictsFocus = (): boolean => takeFlag(pending);
 
+/**
+ * Takes the pending deep-linked `proposalRef` and clears it so subsequent visits
+ * do not re-load a previously resolved proposal.
+ */
+export function takePendingConflictProposalRef(): string | null {
+  const ref = get(pendingProposalRef);
+  if (ref !== null) pendingProposalRef.set(null);
+  return ref;
+}
+
 /** The one door to the conflict editor: Overview, scrolled to the editor. */
-export function openConflicts(): void {
-  requestConflictsFocus({ reveal: true });
+export function openConflicts(options?: { proposalRef?: string | null }): void {
+  requestConflictsFocus({ reveal: true, proposalRef: options?.proposalRef ?? null });
   repoStore.setActiveTab("work", "overview");
 }

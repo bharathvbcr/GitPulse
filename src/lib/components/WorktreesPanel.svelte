@@ -10,6 +10,7 @@
    * because LazyView keys its cache on the loader's identity.
    */
   const loadBranchNameSuggestion: ViewLoader = () => import("./BranchNameSuggestion.svelte");
+  const loadLandQueueDrawer: ViewLoader = () => import("./LandQueueDrawer.svelte");
 </script>
 
 <script lang="ts">
@@ -57,6 +58,8 @@
   import { isSurfaceShortcutEligible } from "../ui/shortcutGuards";
   import { KEYMAP_ACTION_EVENT, keymapStore } from "../stores/keymapStore";
   import LazyView from "./LazyView.svelte";
+  import { landQueueStore } from "../stores/landQueueStore";
+  import { openConflicts } from "../ui/workConflicts";
   import { agentKind, agentKindLabel, agentSessionSlug, isAgentWorktree, isGitPulseLane } from "../work/agentWorktree";
   import { isCaseInsensitiveFs, sameRepo } from "../repos/paths";
   import { trustExtended } from "../repos/trustExtension";
@@ -871,6 +874,20 @@
     batchConfirm = false;
   }
 
+  function openLandQueueDrawer() {
+    const repo = $currentRepoPath;
+    if (!repo) return;
+    const initialSelected =
+      batchSelected.size > 0
+        ? [...batchSelected]
+        : eligibleLand.map((w) => w.path);
+    landQueueStore.openDrawer(repo, {
+      initialSelectedPaths: initialSelected,
+      verifyInScratch: batchVerifyInScratch,
+      removeWorktrees: batchRemoveWorktrees,
+    });
+  }
+
   async function runBatchLand() {
     if (batchBusy || batchSelected.size === 0) return;
     if (!batchConfirm) {
@@ -1156,24 +1173,37 @@
           >
             {batchSelected.size === eligibleLand.length ? "Clear queue" : `Select ${eligibleLand.length} clean`}
           </button>
-          <button
-            type="button"
-            class="gp-btn px-2! text-micro flex items-center gap-1"
-            data-size="sm"
-            data-variant={batchConfirm ? "danger" : "primary"}
-            disabled={batchBusy || batchSelected.size === 0}
-            data-testid="worktrees-land-queue-btn"
-            onclick={() => void runBatchLand()}
-          >
-            <Layers size={11} />
-            <span>
-              {batchBusy
-                ? "Landing…"
-                : batchConfirm
-                  ? `Confirm Land (${batchSelected.size})`
-                  : `Land Queue (${batchSelected.size})`}
-            </span>
-          </button>
+          <div class="flex items-center gap-1">
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant="ghost"
+              data-testid="worktrees-open-land-queue-btn"
+              onclick={openLandQueueDrawer}
+            >
+              <Layers size={11} />
+              <span>Open Land Queue</span>
+            </button>
+            <button
+              type="button"
+              class="gp-btn px-2! text-micro flex items-center gap-1"
+              data-size="sm"
+              data-variant={batchConfirm ? "danger" : "primary"}
+              disabled={batchBusy || batchSelected.size === 0}
+              data-testid="worktrees-land-queue-btn"
+              onclick={() => void runBatchLand()}
+            >
+              <Layers size={11} />
+              <span>
+                {batchBusy
+                  ? "Landing…"
+                  : batchConfirm
+                    ? `Confirm Land (${batchSelected.size})`
+                    : `Land Queue (${batchSelected.size})`}
+              </span>
+            </button>
+          </div>
         </div>
         <div class="flex flex-wrap items-center gap-3 pt-0.5 text-micro text-textMuted">
           <Checkbox
@@ -1198,8 +1228,21 @@
           {#each batchResult.outcomes as out (out.branch)}
             <div class="flex items-center justify-between gap-1 font-mono">
               <span class="truncate">{out.branch}</span>
-              <span class={out.ok ? "text-ok" : "text-danger"}>
-                {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+              <span class="flex items-center gap-1.5 shrink-0">
+                <span class={out.ok ? "text-ok" : "text-danger"}>
+                  {out.ok ? (out.already_landed ? "already landed" : "landed") : out.error_code ?? "held"}
+                </span>
+                {#if out.proposal_ref}
+                  <button
+                    type="button"
+                    class="gp-btn px-1.5! text-micro"
+                    data-size="sm"
+                    data-variant="ghost"
+                    onclick={() => openConflicts({ proposalRef: out.proposal_ref })}
+                  >
+                    Resolve
+                  </button>
+                {/if}
               </span>
             </div>
           {/each}
@@ -1578,3 +1621,11 @@
     </div>
   {/if}
 </div>
+
+{#if $landQueueStore.drawerOpen && $landQueueStore.drawerRepoPath === $currentRepoPath}
+  <LazyView
+    load={loadLandQueueDrawer}
+    name="the Land Queue staging drawer"
+    props={{ worktrees, onRefresh: load }}
+  />
+{/if}

@@ -78,6 +78,7 @@ const fixture={
  cmd_task_view:()=>({available:false,store_path:"",leases:[],error:""}),cmd_list_worktrees:()=>[],
  cmd_github_context:()=>({available:false,cli_present:false,owner:"",repo:"",pull_requests:[],workflow_runs:[],warnings:[],prs_truncated:false,runs_truncated:false,issues:[],releases:[],error:null}),
  // The editor lists refs/gitpulse/proposals/* for its Pure-ODB proposal panel: none in this fixture.
+ cmd_list_conflict_proposals:()=>({proposals:[],skipped:0}),
  cmd_non_standard_ref_inventory:()=>({total_refs:0,namespaces:[]}),
  cmd_ledger_tail:()=>[],cmd_grants_view:()=>({available:false,path:"",grants:[],error:""}),
  cmd_collision_risk:()=>({ok:true,error:"",overlapping_files:0,worktrees_involved:0,scanned_worktrees:0,unscanned_worktrees:0,failed_worktrees:0,truncated:false,items:[],shared_worktree_files:0,sessions_ok:true,sessions_error:"",shared_worktrees:[]}),

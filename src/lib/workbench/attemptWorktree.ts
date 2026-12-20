@@ -414,6 +414,7 @@ export interface WorktreeMergeBatchOutcome {
   held_reason: HeldReason | null;
   plan_batch_index?: number | null;
   plan_degraded_reason?: string | null;
+  proposal_ref?: string | null;
 }
 
 export interface WorktreeMergeBatchResult {

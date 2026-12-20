@@ -13,10 +13,12 @@ import {
   conflictsFocusRequest,
   conflictsPanelOpen,
   openConflicts,
+  pendingConflictProposalRef,
   requestConflictsFocus,
   setConflictsPanelOpen,
   takeConflictsFocus,
   takeConflictsReveal,
+  takePendingConflictProposalRef,
 } from "./workConflicts";
 
 const lib = join(dirname(fileURLToPath(import.meta.url)), "..");
@@ -26,6 +28,7 @@ describe("the conflict editor's door", () => {
   beforeEach(() => {
     takeConflictsFocus();
     takeConflictsReveal();
+    takePendingConflictProposalRef();
     setConflictsPanelOpen(false);
   });
   afterEach(() => {
@@ -39,6 +42,18 @@ describe("the conflict editor's door", () => {
     expect(get(conflictsFocusRequest)).toBe(true);
     expect(takeConflictsReveal()).toBe(true);
     expect(takeConflictsReveal()).toBe(false);
+  });
+
+  it("carries a deep-linked proposalRef through openConflicts and clears it once consumed", () => {
+    const navigate = vi.spyOn(repoStore, "setActiveTab").mockImplementation(() => {});
+    const ref = "refs/gitpulse/proposals/0123456789abcdef/deadbeef";
+    openConflicts({ proposalRef: ref });
+    expect(navigate).toHaveBeenCalledWith("work", "overview");
+    expect(get(conflictsFocusRequest)).toBe(true);
+    expect(takeConflictsReveal()).toBe(true);
+    expect(get(pendingConflictProposalRef)).toBe(ref);
+    expect(takePendingConflictProposalRef()).toBe(ref);
+    expect(takePendingConflictProposalRef()).toBeNull();
   });
 
   it("clears on read, so a later visit to Overview does not jump to the editor", () => {

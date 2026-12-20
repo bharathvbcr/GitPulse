@@ -159,24 +159,37 @@ describe("Source wiring contracts for DiffViewer, FileViewer, WorktreesPanel, Co
     expect(source).toContain('e.key.toLowerCase() === "o"');
   });
 
-  it("wires WorktreesPanel dirty queue stepper ([l/]l) and Land Queue batch merge (cmd_worktree_merge_batch) with scratch verification", () => {
+  it("wires WorktreesPanel dirty queue stepper ([l/]l), lazy LandQueueDrawer launcher, and Land Queue batch merge (cmd_worktree_merge_batch) with scratch verification", () => {
     const source = readFileSync(new URL("./WorktreesPanel.svelte", import.meta.url), "utf8");
     expect(source).toContain("stepReviewQueue");
     expect(source).toContain('data-testid="worktree-queue-prev"');
     expect(source).toContain('data-testid="worktree-queue-next"');
+    expect(source).toContain('data-testid="worktrees-open-land-queue-btn"');
+    expect(source).toContain('() => import("./LandQueueDrawer.svelte")');
     expect(source).toContain('data-testid="worktrees-land-queue-btn"');
     expect(source).toContain('"cmd_worktree_merge_batch"');
     expect(source).toContain("let batchVerifyInScratch = $state(true);");
     expect(source).toContain('label="Verify in scratch"');
     expect(source).toContain("{ verifyInScratch: batchVerifyInScratch }");
+
+    const drawerSource = readFileSync(new URL("./LandQueueDrawer.svelte", import.meta.url), "utf8");
+    expect(drawerSource).toContain('data-testid="land-queue-drawer"');
+    expect(drawerSource).toContain('data-testid="land-queue-compatible-batches"');
+    expect(drawerSource).toContain('data-testid="land-queue-conflict-matrix"');
+    expect(drawerSource).toContain('data-testid="land-queue-degraded-notice"');
+    expect(drawerSource).toContain('data-testid="land-queue-outcomes"');
+    expect(drawerSource).toContain('data-testid="land-queue-proposals"');
+    expect(drawerSource).toContain("openConflicts({ proposalRef: trimmed })");
   });
 
-  it("wires ConflictEditor pure-ODB proposal inspection, tree builder, and Verify & Land using $currentRepoPath", async () => {
+  it("wires ConflictEditor pure-ODB proposal listing (cmd_list_conflict_proposals), deep-link handoff, tree builder, and Verify & Land using $currentRepoPath", async () => {
     const source = readFileSync(new URL("./ConflictEditor.svelte", import.meta.url), "utf8");
+    expect(source).toContain("listConflictProposals");
     expect(source).toContain("loadConflictProposal");
     expect(source).toContain("buildResolvedProposalTree");
     expect(source).toContain("landResolvedProposal");
-    expect(source).toContain("nonStandardRefInventory");
+    expect(source).not.toContain("nonStandardRefInventory");
+    expect(source).toContain("takePendingConflictProposalRef");
     expect(source).toContain('data-testid="odb-proposal-panel"');
     expect(source).toContain('data-testid="proposal-target-branch"');
     expect(source).toContain('data-testid="proposal-build-tree-btn"');

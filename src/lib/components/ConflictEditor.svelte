@@ -132,6 +132,7 @@
     conflictSessions,
     hasResolution,
     materializeResolution,
+    listConflictProposals,
     loadConflictProposal,
     buildResolvedProposalTree,
     landResolvedProposal,
@@ -142,12 +143,14 @@
     type ConflictSaveOutcome,
     type ProposalResolutionChoiceInput,
     type ProposalSessionSnapshot,
+    type ProposalSummary,
     type ResolutionState,
     type ResolvedProposalLandOutcome,
     type ResolvedProposalTree,
     type WholeFileChoice,
   } from "../diff/conflictSession";
-  import { nonStandardRefInventory } from "../ops/model";
+  import { pendingConflictProposalRef, takePendingConflictProposalRef } from "../ui/workConflicts";
+  import { landQueueStore } from "../stores/landQueueStore";
   import { editorFileSaveQueue, fileSaveKey } from "../files/serialSave";
   import { askConfirm } from "../stores/modalStore";
   import { copyText } from "../desktop/clipboard";
@@ -478,6 +481,8 @@
     JSON.stringify([$currentRepoPath, $currentRepoPath ? $contentRevisions[$currentRepoPath] : null]),
   );
   let proposalRefs = $state<string[]>([]);
+  let proposalSummaries = $state<ProposalSummary[]>([]);
+  let proposalPanelOpen = $state(false);
   let selectedProposalRef = $state("");
   let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
   let proposalTargetBranch = $state("");
@@ -493,18 +498,14 @@
     const repo = $currentRepoPath;
     if (!repo) {
       proposalRefs = [];
+      proposalSummaries = [];
       return;
     }
     try {
-      const inv = await nonStandardRefInventory(repo);
-      const refs: string[] = [];
-      for (const ns of inv.namespaces ?? []) {
-        for (const sample of ns.samples ?? []) {
-          if (sample.refname.startsWith("refs/gitpulse/proposals/")) {
-            refs.push(sample.refname);
-          }
-        }
-      }
+      const report = await listConflictProposals(repo);
+      const summaries = report.proposals ?? [];
+      const refs = summaries.map((p) => p.ref_name);
+      proposalSummaries = summaries;
       proposalRefs = refs;
       if (!selectedProposalRef && refs.length > 0) {
         selectedProposalRef = refs[0];
@@ -613,7 +614,11 @@
         commit_message: null,
       });
       landedProposal = outcome;
-      await Promise.all([refreshProposalRefs(false), repoStore.refresh(repo)]);
+      await Promise.all([
+        refreshProposalRefs(false),
+        landQueueStore.refreshProposals(repo),
+        repoStore.refresh(repo),
+      ]);
     } catch (e) {
       proposalError = formatError(e);
       reportPanelError("conflict", e);
@@ -622,14 +627,37 @@
     }
   }
 
+  function applyIncomingProposalDeepLink(proposalRef: string) {
+    proposalPanelOpen = true;
+    selectedProposalRef = proposalRef;
+    void refreshProposalRefs(false);
+    void inspectProposal(proposalRef);
+  }
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
-      proposalRefs = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
+      proposalRefs = []; proposalSummaries = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
       proposalChoices = {}; proposalError = null; resolvedProposalTree = null; landedProposal = null;
-      void refreshProposalRefs(false);
+      const incoming = takePendingConflictProposalRef();
+      if (incoming) {
+        applyIncomingProposalDeepLink(incoming);
+      } else {
+        void refreshProposalRefs(false);
+      }
+    });
+  });
+
+  $effect(() => {
+    const incoming = $pendingConflictProposalRef;
+    if (!incoming) return;
+    untrack(() => {
+      const taken = takePendingConflictProposalRef();
+      if (taken) {
+        applyIncomingProposalDeepLink(taken);
+      }
     });
   });
 </script>
@@ -644,7 +672,7 @@
     {#if conflictedFiles.length > 0}<span class="file-count">{conflictedFiles.length} file{conflictedFiles.length === 1 ? "" : "s"} to resolve</span>{/if}
   </header>
   {#if storageNotice}<div class="source-notice" role="status">{storageNotice}</div>{/if}
-  <details class="recovery-panel" data-testid="odb-proposal-panel">
+  <details class="recovery-panel" bind:open={proposalPanelOpen} data-testid="odb-proposal-panel">
     <summary>Pure-ODB conflict proposals{#if proposalRefs.length > 0} · {proposalRefs.length}{/if}</summary>
     <div class="mt-2 flex flex-col gap-2">
       <div class="flex flex-wrap items-center gap-1.5">
@@ -654,8 +682,8 @@
             data-testid="proposal-ref-select"
             bind:value={selectedProposalRef}
           >
-            {#each proposalRefs as refName (refName)}
-              <option value={refName}>{refName}</option>
+            {#each proposalSummaries as summary (summary.ref_name)}
+              <option value={summary.ref_name}>{summary.ref_name} ({summary.requested_by})</option>
             {/each}
           </select>
         {/if}

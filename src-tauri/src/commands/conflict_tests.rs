@@ -187,3 +187,74 @@ fn cmd_land_resolved_proposal_verifies_and_lands_end_to_end() {
         "proposal ref must be dropped after landing"
     );
 }
+
+#[test]
+fn cmd_list_conflict_proposals_returns_all_proposals_beyond_ten_ref_cap() {
+    use crate::engine::land_proposals::{create_proposal, CreateProposalRequest};
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+    std::fs::write(repo.join("shared.txt"), "base\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "shared.txt"]);
+    crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+    let main_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+    crate::test_support::trust_repo(repo);
+
+    // Create 12 distinct proposals plus 12 unrelated refs/gitpulse/checkpoints/* refs
+    // to prove cmd_list_conflict_proposals does not hit the 10-sample inventory cap.
+    let mut expected_refs = Vec::new();
+    for idx in 0..12 {
+        crate::test_support::git_in(repo, &["checkout", "-b", &format!("feat/p-{idx}"), "main"]);
+        std::fs::write(repo.join("shared.txt"), format!("variant-{idx}\n")).unwrap();
+        crate::test_support::git_in(repo, &["add", "shared.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", &format!("feat {idx}")]);
+        let feat_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let summary = create_proposal(
+            repo,
+            &CreateProposalRequest {
+                branch: "main".to_string(),
+                tip_oid: main_oid.clone(),
+                source_commit_oid: feat_oid.clone(),
+                resolver: "land-queue".to_string(),
+                requested_by: format!("feat/p-{idx}"),
+                files: vec![crate::engine::land_proposals::ProposedFileInput {
+                    path: "shared.txt".to_string(),
+                    mode: "100644".to_string(),
+                    bytes: format!("resolved-{idx}\n").into_bytes(),
+                }],
+                expected_old_oid: None,
+            },
+        )
+        .expect("create_proposal");
+        expected_refs.push(summary.ref_name);
+        crate::test_support::git_in(
+            repo,
+            &[
+                "update-ref",
+                &format!("refs/gitpulse/checkpoints/c-{idx}"),
+                &feat_oid,
+            ],
+        );
+    }
+
+    let repo_str = repo.to_str().unwrap().to_string();
+    let report = tauri::async_runtime::block_on(cmd_list_conflict_proposals(repo_str, None))
+        .expect("cmd_list_conflict_proposals");
+    assert_eq!(report.proposals.len(), 12);
+    assert_eq!(report.skipped, 0);
+    for expected in &expected_refs {
+        assert!(
+            report.proposals.iter().any(|p| &p.ref_name == expected),
+            "missing proposal ref {expected}"
+        );
+    }
+}

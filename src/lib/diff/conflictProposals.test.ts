@@ -12,10 +12,20 @@ vi.mock("../ipc/invoke", () => ({ invoke }));
 import {
   buildResolvedProposalTree,
   landResolvedProposal,
+  listConflictProposals,
   loadConflictProposal,
 } from "./conflictSession";
 
 describe("conflict proposal IPC wrappers", () => {
+  it("invokes cmd_list_conflict_proposals with exact payload", async () => {
+    invoke.mockClear();
+    await listConflictProposals("/tmp/repo", "main");
+    expect(invoke).toHaveBeenCalledWith("cmd_list_conflict_proposals", {
+      repoPath: "/tmp/repo",
+      branch: "main",
+    });
+  });
+
   it("invokes cmd_load_conflict_proposal, cmd_build_resolved_proposal_tree, and cmd_land_resolved_proposal with exact payloads", async () => {
     invoke.mockClear();
     await loadConflictProposal("/tmp/repo", "refs/gitpulse/proposals/0123456789abcdef/deadbeef");

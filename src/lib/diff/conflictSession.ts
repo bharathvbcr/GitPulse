@@ -91,6 +91,30 @@ export interface ResolvedProposalLandOutcome {
   proposes: boolean;
 }
 
+export interface ProposalSummary {
+  ref_name: string;
+  branch_hash: string;
+  source_commit_oid: string;
+  proposal_commit_oid: string;
+  tree_oid: string;
+  tip_oid: string;
+  committer_unix: number;
+  resolver: string;
+  requested_by: string;
+}
+
+export interface ProposalListReport {
+  proposals: ProposalSummary[];
+  skipped: number;
+}
+
+export async function listConflictProposals(
+  repoPath: string,
+  branch: string | null = null,
+): Promise<ProposalListReport> {
+  return invoke<ProposalListReport>("cmd_list_conflict_proposals", { repoPath, branch });
+}
+
 export async function loadConflictProposal(
   repoPath: string,
   proposalRef: string,

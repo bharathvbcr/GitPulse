@@ -519,6 +519,9 @@ pub struct WorktreeMergeBatchOutcome {
     /// Reason merge-queue planning degraded to FIFO ordering for this lane, if any.
     #[serde(default)]
     pub plan_degraded_reason: Option<String>,
+    /// Parked conflict proposal ref (`refs/gitpulse/proposals/...`) created for this lane on conflict, if any.
+    #[serde(default)]
+    pub proposal_ref: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -602,7 +605,30 @@ fn failed_batch_outcome(
         held_reason,
         plan_batch_index: None,
         plan_degraded_reason: None,
+        proposal_ref: None,
     }
+}
+
+/// Computes an N-by-N semantic merge-queue plan for the selected target branches
+/// without mutating repository refs. Degrades gracefully to FIFO metadata when
+/// the local DevMap SQLite store is unavailable.
+#[tauri::command(async)]
+pub async fn cmd_worktree_merge_queue_plan(
+    repo_path: String,
+    targets: Vec<String>,
+    target_branch: Option<String>,
+    budget_ms: Option<u64>,
+) -> Result<devmap_query::MergeQueuePlanReport, IpcError> {
+    off_thread(move || {
+        crate::engine::land_queue::plan_merge_queue_for_repo(
+            &repo_path,
+            &targets,
+            target_branch.as_deref(),
+            budget_ms,
+            Vec::new(),
+        )
+    })
+    .await
 }
 
 /// Submits a batch of lane merges for a single target branch through
@@ -899,6 +925,7 @@ pub(crate) fn worktree_merge_batch_guarded(
                         held_reason: None,
                         plan_batch_index: None,
                         plan_degraded_reason: None,
+                        proposal_ref: None,
                     }
                 }
                 Err(err) => {
@@ -916,6 +943,7 @@ pub(crate) fn worktree_merge_batch_guarded(
             };
             outcome.plan_batch_index = plan_meta.batch_index;
             outcome.plan_degraded_reason = plan_meta.degraded_reason;
+            outcome.proposal_ref = plan_meta.proposal_ref;
             outcomes[idx] = Some(outcome);
         }
     }
