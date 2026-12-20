@@ -1781,11 +1781,15 @@
         else if (currentHunk) void stageHunk(currentHunk.index);
         return true;
       case "git.stage_file":
-        if (!isWorkingTreeFile || isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (stagingBlocked) return true;
+        if (isStaged) return false;
         void toggleSelectedFileStaged();
         return true;
       case "git.unstage_file":
-        if (!isWorkingTreeFile || !isStaged || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (stagingBlocked) return true;
+        if (!isStaged) return false;
         void toggleSelectedFileStaged();
         return true;
       case "git.stage_hunk":
@@ -1797,7 +1801,8 @@
         void stageHunk(currentHunk.index);
         return true;
       case "git.discard_changes":
-        if (!isWorkingTreeFile || stagingBlocked || !$repoStore.selectedFilePath) return false;
+        if (!isWorkingTreeFile || !$repoStore.selectedFilePath) return false;
+        if (stagingBlocked) return true;
         void discardSelectedFile();
         return true;
       case "code.goto_definition": {
