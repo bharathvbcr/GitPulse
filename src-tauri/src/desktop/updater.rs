@@ -57,8 +57,9 @@ pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
 
 /// Embedded production Ed25519 minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
-/// Key ID: `6B37F0E13B68AD97` (non-synthetic production key).
-pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK";
+/// Key ID: `134CAE792A6B5409`: the owner's release key, whose private half is the
+/// `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
+pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK";
 
 /// Optional next rotation minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`) when key rotation
@@ -3556,6 +3557,28 @@ mod tests {
         // Synthetic WAYLODE1 key must be rejected by production guard.
         let placeholder = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDU3NDE1OTRDNEY0NDQ1MzEKUldSWFFWbE1UMFJGTVEwZnhUQTBFZW5lbUNiSFpyRFVxMjd6Q0c2NjgrUnFWYTRVb0NLNlRjamYK";
         assert!(assert_not_placeholder_pubkey(placeholder).is_err());
+    }
+
+    /// The trust root is the owner's key, 134CAE792A6B5409, and nothing else:
+    /// the private half is what CI signs with, so any other key here makes
+    /// every genuine update fail verification. Bot-generated keys have been
+    /// merged over it before; this names the key so that cannot pass silently.
+    #[test]
+    fn the_trust_root_is_the_owners_release_key() {
+        const OWNER_KEY_ID: u64 = 0x134C_AE79_2A6B_5409;
+        let (key_id, _) = parse_minisign_pubkey(EMBEDDED_UPDATER_PUBKEY).unwrap();
+        // minisign prints a key id as the little-endian u64 of its 8 bytes.
+        assert_eq!(u64::from_le_bytes(key_id), OWNER_KEY_ID);
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(EMBEDDED_UPDATER_PUBKEY)
+            .unwrap();
+        let text = String::from_utf8(decoded).unwrap();
+        assert_eq!(
+            text.lines().next(),
+            Some("untrusted comment: minisign public key: 134CAE792A6B5409"),
+            "the comment line must name the same key as its body"
+        );
+        assert_eq!(compiled_updater_pubkey().unwrap(), EMBEDDED_UPDATER_PUBKEY);
     }
 
     #[test]
