@@ -336,6 +336,7 @@
     "allow-cmd-pull-rebase-config",
     "allow-cmd-push",
     "allow-cmd-quick-commit",
+    "allow-cmd-list-rebase-commits",
     "allow-cmd-rebase-interactive",
     "allow-cmd-record-pulse-snapshot",
     "allow-cmd-remote-change",
