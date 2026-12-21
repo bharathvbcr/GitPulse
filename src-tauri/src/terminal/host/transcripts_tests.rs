@@ -13,7 +13,7 @@ fn private_tempdir() -> TempDir {
 
 fn small() -> Limits {
     Limits {
-        segment_bytes: 256,
+        segment_bytes: 512,
         total_bytes: 64 * 1024 * 1024,
         queue_bytes: 1024 * 1024,
         max_age: Duration::from_secs(14 * 24 * 60 * 60),
@@ -147,9 +147,9 @@ fn rotation_bounds_a_session_to_two_segments_and_says_the_start_is_gone() {
     assert_eq!(names(&files(&dir)).len(), 2);
     for name in names(&files(&dir)) {
         let len = std::fs::metadata(files(&dir).join(name)).unwrap().len();
-        assert!(len <= 256, "a segment is at most the segment size: {len}");
+        assert!(len <= 512, "a segment is at most the segment size: {len}");
     }
-    assert!(tail.retained <= 2 * 256);
+    assert!(tail.retained <= 2 * 512);
 }
 
 #[test]
@@ -454,8 +454,9 @@ fn a_directory_over_its_total_drops_the_oldest_finished_session_and_never_a_runn
     let store = store(
         &dir,
         Limits {
-            // A finished session is its 200 bytes and the 31 of its end marker.
-            total_bytes: 700,
+            // A finished session is its 200 bytes, the 31 of its end marker, and
+            // 84 of encryption: a header and three frames.
+            total_bytes: 900,
             ..small()
         },
     );
@@ -465,7 +466,7 @@ fn a_directory_over_its_total_drops_the_oldest_finished_session_and_never_a_runn
         record(&store, session, &stream(200), 200);
     }
     assert!(store.flush(Duration::from_secs(5)));
-    assert_eq!(names(&files(&dir)).len(), 3, "662 bytes fit in 700");
+    assert_eq!(names(&files(&dir)).len(), 3, "863 bytes fit in 900");
     // Oldest first, and the running session is the very oldest of all.
     age(
         &files(&dir).join("term-1-9.log"),
@@ -656,17 +657,21 @@ fn a_recording_failure_is_remembered_by_the_host_that_reads_it_later() {
         // The next rotation cannot happen: its target is a directory.
         let previous = files(&dir).join("term-1-1.log.1");
         std::fs::create_dir(&previous).unwrap();
-        tap.chunk(&stream(300));
+        tap.chunk(&stream(1000));
         assert!(store.flush(Duration::from_secs(5)));
         std::fs::remove_dir(&previous).unwrap();
         let (_, now) = tail(store.read("term-1-1", 4096, false, None));
         assert!(now.recording_error.is_some(), "the failing host knows");
-        assert_eq!(now.bytes, 256, "nothing is shown after what was lost");
+        assert_eq!(now.bytes, 448, "nothing is shown after what was lost");
         drop(tap);
     }
     let restarted = store(&dir, small());
     let (got, tail) = tail(restarted.read("term-1-1", 4096, false, None));
-    assert_eq!(got.len(), 256, "what was written before the failure");
+    assert_eq!(
+        got.len(),
+        448,
+        "what was written before the failure: 512 less the encryption's 64"
+    );
     let error = tail
         .recording_error
         .expect("the reason survived the host that saw it");
@@ -684,9 +689,10 @@ fn a_session_closed_normally_reads_clean_after_a_restart_and_the_end_marker_is_n
         record(&store, "term-1-1", b"all of it\r\n", 4);
         assert!(store.flush(Duration::from_secs(5)));
         let raw = std::fs::read(files(&dir).join("term-1-1.log")).unwrap();
+        assert!(raw.starts_with(seal::MAGIC));
         assert!(
-            String::from_utf8_lossy(&raw).contains("transcript ends]"),
-            "the file records that it was closed: {raw:?}"
+            saved(&dir).contains("transcript ends]"),
+            "the file records that it was closed"
         );
     }
     let restarted = store(&dir, small());
@@ -702,13 +708,13 @@ fn a_session_closed_normally_reads_clean_after_a_restart_and_the_end_marker_is_n
 fn the_end_marker_never_pushes_a_segment_past_its_size() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    // 250 of 256 bytes: too little room left for the marker.
-    let expected = stream(250);
+    // 464 of 512 bytes with the encryption: too little room left for the marker.
+    let expected = stream(300);
     record(&store, "term-1-1", &expected, 50);
     assert!(store.flush(Duration::from_secs(5)));
     for name in names(&files(&dir)) {
         let len = std::fs::metadata(files(&dir).join(&name)).unwrap().len();
-        assert!(len <= 256, "{name} is {len} bytes");
+        assert!(len <= 512, "{name} is {len} bytes");
     }
     let (got, tail) = tail(store.read("term-1-1", 4096, false, None));
     assert_eq!(got, expected);
@@ -863,9 +869,9 @@ fn lines(from: usize, to: usize) -> Vec<u8> {
 fn a_rotation_between_the_two_opens_of_a_read_does_not_drop_a_segment_from_the_middle() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    // 12 bytes a line, 256 to a segment: 40 lines have rotated twice.
+    // 12 bytes a line, 512 to a segment: 80 lines have rotated twice.
     let tap = store.arm("term-1-1", None).unwrap();
-    tap.chunk(&lines(0, 40));
+    tap.chunk(&lines(0, 80));
     assert!(store.flush(Duration::from_secs(5)));
     let mut rotated_once = false;
     let read = store
@@ -875,7 +881,7 @@ fn a_rotation_between_the_two_opens_of_a_read_does_not_drop_a_segment_from_the_m
                 rotated_once = true;
                 // What the writer does with the next full segment, while the
                 // reader holds the older one open and has yet to open the newer.
-                tap.chunk(&lines(40, 60));
+                tap.chunk(&lines(80, 120));
                 assert!(store.flush(Duration::from_secs(5)));
             }
         })
@@ -1216,12 +1222,15 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
 
 const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
 
-/// Every byte in the transcript directory, whatever the file.
-fn on_disk(dir: &TempDir) -> String {
+/// Everything the transcript directory holds, decrypted: what someone with the
+/// key could read out of it.
+fn saved(dir: &TempDir) -> String {
+    let keys = Arc::new(seal::host_keys(dir.path()).unwrap());
     names(&files(dir))
         .iter()
         .map(|name| {
-            String::from_utf8_lossy(&std::fs::read(files(dir).join(name)).unwrap()).into_owned()
+            let segment = Segment::open(&files(dir).join(name), &|| Ok(keys.clone()));
+            String::from_utf8_lossy(&segment.unwrap().unwrap().text).into_owned()
         })
         .collect()
 }
@@ -1243,7 +1252,7 @@ fn a_secret_split_across_writes_never_reaches_the_disk() {
         tap.chunk(&text.as_bytes()[..cut]);
         // Written out between the two, as a slow program's output is.
         assert!(store.flush(Duration::from_secs(5)));
-        assert!(!on_disk(&dir).contains(&SECRET[..12]), "cut at {cut}");
+        assert!(!saved(&dir).contains(&SECRET[..12]), "cut at {cut}");
         tap.chunk(&text.as_bytes()[cut..]);
         drop(tap);
         let (got, _) = tail(store.read(&session, 4096, false, None));
@@ -1251,7 +1260,7 @@ fn a_secret_split_across_writes_never_reaches_the_disk() {
         assert!(got.starts_with("pushing with ") && got.ends_with(" now\r\n"));
         assert!(!got.contains(&SECRET[..12]), "cut at {cut}: {got}");
     }
-    assert!(!on_disk(&dir).contains(&SECRET[..12]));
+    assert!(!saved(&dir).contains(&SECRET[..12]));
 }
 
 /// The host stops while a session is part-way through printing a secret, and
@@ -1268,8 +1277,8 @@ fn a_host_that_stops_mid_secret_saves_what_came_before_it_and_not_the_secret() {
         store.shutdown();
         drop((token, key));
     }
-    assert!(!on_disk(&dir).contains(&SECRET[..12]));
-    assert!(!on_disk(&dir).contains("QUJDREVG"));
+    assert!(!saved(&dir).contains(&SECRET[..12]));
+    assert!(!saved(&dir).contains("QUJDREVG"));
     let later = store(&dir, small());
     let (got, _) = tail(later.read("term-1-1", 4096, false, None));
     assert!(got.starts_with(b"pushing with "), "{got:?}");
@@ -1301,4 +1310,196 @@ fn a_live_read_includes_the_unfinished_line_and_counts_what_was_printed() {
     let (got, ended) = tail(store.read("term-1-1", 4096, false, None));
     assert!(got.ends_with(b"\r\n$ ls\r\n"), "{got:?}");
     assert_eq!(ended.total_bytes, printed.len() as u64 + 4);
+}
+
+// -- encrypted at rest --------------------------------------------------------
+
+fn unreadable(read: TranscriptRead) -> String {
+    match read {
+        TranscriptRead::Unreadable { reason } => reason,
+        other => panic!("expected an unreadable transcript, got {other:?}"),
+    }
+}
+
+#[test]
+fn nothing_a_session_printed_is_in_the_files_in_the_clear() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    // Rotated, closed, live and unfinished alike.
+    record(&store, "term-1-1", &b"recognisable\r\n".repeat(60), 100);
+    let live = store.arm("term-1-2", None).unwrap();
+    live.chunk(b"recognisable\r\nrecognis");
+    assert!(store.flush(Duration::from_secs(5)));
+    assert_eq!(names(&files(&dir)).len(), 3);
+    for name in names(&files(&dir)) {
+        let raw = std::fs::read(files(&dir).join(&name)).unwrap();
+        assert!(raw.starts_with(seal::MAGIC), "{name}");
+        assert_eq!(count(&raw, b"recognis"), 0, "{name}");
+        assert_eq!(count(&raw, b"gitpulse"), 0, "{name}");
+    }
+    drop(live);
+}
+
+#[test]
+fn a_transcript_an_older_host_wrote_in_the_clear_still_reads() {
+    let dir = private_tempdir();
+    std::fs::create_dir_all(files(&dir)).unwrap();
+    let continued = [CONTINUED, b"second\r\n"].concat();
+    std::fs::write(files(&dir).join("term-1-1.log.1"), b"first\r\n").unwrap();
+    plant(&dir, "term-1-1.log", &continued);
+    let store = store(&dir, small());
+    let (got, read) = tail(store.read("term-1-1", 4096, false, None));
+    assert_eq!(got, b"first\r\nsecond\r\n");
+    assert_eq!(read.recording_error, None);
+    assert!(!read.truncated);
+}
+
+/// The older segment in the clear and the newer one sealed: joined in order,
+/// with the host's own lines out of both.
+#[test]
+fn a_plain_segment_followed_by_a_sealed_one_reads_in_order() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let printed = lines(0, 60);
+    record(&store, "term-1-1", &printed, 4096);
+    assert!(store.flush(Duration::from_secs(5)));
+    let older = files(&dir).join("term-1-1.log.1");
+    let keys = Arc::new(seal::host_keys(dir.path()).unwrap());
+    let opened = Segment::open(&older, &|| Ok(keys.clone()))
+        .unwrap()
+        .unwrap();
+    std::fs::write(&older, &opened.text).unwrap();
+    let (got, read) = tail(store.read("term-1-1", 4096, false, None));
+    assert_eq!(got, printed);
+    assert!(!read.truncated);
+    assert_eq!(read.recording_error, None);
+}
+
+#[test]
+fn a_tampered_transcript_is_unreadable_and_gives_none_of_its_output() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    record(&store, "term-1-1", b"one\r\ntwo\r\n", 5);
+    assert!(store.flush(Duration::from_secs(5)));
+    let path = files(&dir).join("term-1-1.log");
+    let mut raw = std::fs::read(&path).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    std::fs::write(&path, &raw).unwrap();
+    let reason = unreadable(store.read("term-1-1", 4096, false, None));
+    assert!(reason.contains("not authentic"), "{reason}");
+}
+
+/// The host is killed part-way through writing a frame.
+#[test]
+fn a_transcript_cut_off_by_a_crash_reads_up_to_its_last_whole_frame() {
+    let dir = private_tempdir();
+    {
+        let store = store(&dir, small());
+        let tap = store.arm("term-1-1", None).unwrap();
+        tap.chunk(b"one\r\n");
+        tap.chunk(b"two\r\n");
+        store.shutdown();
+        drop(tap);
+    }
+    let path = files(&dir).join("term-1-1.log");
+    let raw = std::fs::read(&path).unwrap();
+    std::fs::write(&path, &raw[..raw.len() - 1]).unwrap();
+    let (got, read) = tail(store(&dir, small()).read("term-1-1", 4096, false, None));
+    assert_eq!(got, b"one\r\n");
+    assert!(read.recording_error.unwrap().contains("did not close"));
+}
+
+/// The key file is lost or replaced between two hosts. What the first wrote is
+/// reported as unreadable, and is still there when its key comes back.
+#[test]
+fn a_transcript_whose_key_is_gone_is_unreadable_and_is_kept() {
+    let dir = private_tempdir();
+    let key = dir.path().join(seal::KEY_FILE);
+    {
+        let store = store(&dir, small());
+        record(&store, "term-1-1", b"under the first key\r\n", 64);
+    }
+    let first = std::fs::read(&key).unwrap();
+    std::fs::remove_file(&key).unwrap();
+    {
+        let store = store(&dir, small());
+        let reason = unreadable(store.read("term-1-1", 4096, false, None));
+        assert!(reason.contains("a key this host does not have"), "{reason}");
+        // And the new host records under its own.
+        record(&store, "term-1-2", b"under the second\r\n", 64);
+        let (got, _) = tail(store.read("term-1-2", 4096, false, None));
+        assert_eq!(got, b"under the second\r\n");
+    }
+    std::fs::write(&key, first).unwrap();
+    let (got, _) = tail(store(&dir, small()).read("term-1-1", 4096, false, None));
+    assert_eq!(got, b"under the first key\r\n");
+}
+
+/// No key: the session runs, nothing is written in the clear, and a read says
+/// what happened, in this host and the next. The next session tries again.
+#[test]
+fn without_a_key_nothing_is_saved_and_a_read_says_why() {
+    let dir = private_tempdir();
+    let broken = Arc::new(std::sync::atomic::AtomicBool::new(true));
+    {
+        let (host, still) = (dir.path().to_owned(), broken.clone());
+        let store = Transcripts::open_with_keys(
+            files(&dir),
+            small(),
+            Box::new(move || {
+                if still.load(std::sync::atomic::Ordering::SeqCst) {
+                    return Err("the key is out of reach".to_owned());
+                }
+                seal::host_keys(&host)
+            }),
+        )
+        .unwrap();
+        record(&store, "term-1-1", b"must not be saved\r\n", 64);
+        let reason = unreadable(store.read("term-1-1", 4096, false, None));
+        assert!(reason.contains("only ever written encrypted"), "{reason}");
+        assert!(reason.contains("the key is out of reach"), "{reason}");
+        assert_eq!(names(&files(&dir)), ["term-1-1.log.err"]);
+        broken.store(false, std::sync::atomic::Ordering::SeqCst);
+        record(&store, "term-1-2", b"saved\r\n", 64);
+        let (got, _) = tail(store.read("term-1-2", 4096, false, None));
+        assert_eq!(got, b"saved\r\n");
+    }
+    let reason = unreadable(store(&dir, small()).read("term-1-1", 4096, false, None));
+    assert!(reason.contains("the key is out of reach"), "{reason}");
+}
+
+/// A keychain that takes its time holds up neither the host's start, nor a
+/// session's output, nor a read of what needs no key.
+#[test]
+fn a_slow_key_holds_up_neither_the_host_nor_a_session() {
+    let dir = private_tempdir();
+    plant(&dir, "term-1-9.log", b"plain\r\n");
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let held = Mutex::new(held);
+    let host = dir.path().to_owned();
+    let started = std::time::Instant::now();
+    let store = Transcripts::open_with_keys(
+        files(&dir),
+        small(),
+        Box::new(move || {
+            let _ = lock(&held).recv();
+            seal::host_keys(&host)
+        }),
+    )
+    .unwrap();
+    let tap = store.arm("term-1-1", None).unwrap();
+    tap.chunk(b"printed meanwhile\r\n");
+    assert!(
+        started.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(1)),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        tail(store.read("term-1-9", 4096, false, None)).0,
+        b"plain\r\n"
+    );
+    drop(release);
+    let (got, _) = tail(store.read("term-1-1", 4096, false, None));
+    assert_eq!(got, b"printed meanwhile\r\n");
+    drop(tap);
 }

@@ -157,6 +157,12 @@ rustc-hash = "2.1.3"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+# Saved terminal transcripts, encrypted (terminal::host::transcripts::seal).
+# hkdf 0.13 takes its hash from sha2 0.11. All three are already in the lock
+# through waylode-protocol, so they add no package.
+chacha20poly1305 = { version = "0.11", default-features = false, features = ["alloc", "zeroize"] }
+hkdf = "0.13"
+sha2_011 = { package = "sha2", version = "0.11" }
 # Pure-Rust gzip decompression for headless Linux suite `.tar.gz` self-updates
 # without external shell dependencies (`tar`/`gzip`). Already in Cargo.lock via
 # `syntect` with `rust_backend` enabled, so this adds zero packages.

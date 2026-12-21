@@ -297,10 +297,54 @@ UTF-8 are saved as U+FFFD, so a saved transcript is no longer byte-exact. A
 secret the patterns do not know is saved. Transcripts an older host wrote are not
 rewritten: they stay as printed until they age out.
 
+**Encrypted at rest.** The host writes every segment encrypted
+(`terminal/host/transcripts/seal.rs`), after redaction: a header (`WLDTLOG1` and
+a random salt), then ChaCha20-Poly1305 frames, each under the segment's own key
+(HKDF-SHA256 of the host's key and the salt), numbered, and bound to the header.
+A frame that was changed, moved, repeated or taken from another segment makes the
+read `unreadable`, with the reason and none of the output. A frame cut off by the
+end of the file is what a crash leaves, so the read stops before it. Whole frames
+cut off the end look like a crash too, and read as a transcript that was not
+closed. The names of the files, their sizes and times, the run id in `.log.meta`
+and the reason in `.log.err` are not encrypted.
+
+* **Where the key is.** In a build signed by a team, on macOS, in the login
+  keychain (`dev.vbcr.waylode.terminal-transcripts`). Everywhere else in
+  `<host dir>/transcript.key`, `0600`: on Linux, in a host with a directory of
+  its own, when the keychain is locked or does not answer within 3 s, and in
+  **ad-hoc signed builds, which the betas are**. macOS lets only the build that
+  made a keychain item read it, and each ad-hoc build is a new identity, so a key
+  kept there would be lost with every update. A key file beside the transcripts
+  protects a transcript copied, synced or backed up without it. It does not
+  protect against a program running as you, or a backup that has both.
+* **It is never replaced.** A stored key that cannot be read is reported and left
+  alone. When the keychain cannot be used, the key file is, and a later host with
+  the keychain reads what was written under either. Deleting `transcript.key`
+  makes what was written under it unreadable for good.
+* **The key never holds anything up.** The writer's thread loads it, with keychain
+  prompts turned off for the host's process.
+* **No key, no transcript.** If no key can be read or made, the session runs, its
+  output is not saved, and a read is `unreadable` with the reason. Nothing is
+  written in the clear instead. The host tries again for the next session.
+* **Older transcripts.** Segments written before this, in the clear and not
+  redacted, still read. They are not converted; they go by age and size like any
+  other.
+* **Older builds.** An older Waylode does not know the format. It shows an
+  encrypted transcript as unreadable characters, usually with the note that the
+  host did not close it, and deletes it by age and size as usual. After going back
+  to an older build, output saved by a newer one cannot be read there. It reads
+  again after updating, if it has not aged out and its key is still there. What
+  the older build records is in the clear and not redacted.
+* **No other copy.** The app gets decrypted output only through the host's socket
+  and keeps it in memory. The provenance search index
+  (`.devcouncil/transcript_fts.sqlite`) does not read these files; it holds
+  redacted text from the agents' own transcripts, the ledger and checkpoints, in
+  the clear.
+
 **Bounds** (`Limits`):
 
 * a session's log is two segments, `<id>.log` (current) and `<id>.log.1`
-  (previous), at most 4 MiB each; a full current segment becomes the previous
+  (previous), at most 4 MiB each as encrypted files; a full current segment becomes the previous
   one and the old previous one is deleted. Every segment after the first begins
   with `[gitpulse: transcript continues]`, which a read strips from the text and
   uses to know the start of the output is gone (`truncated`);
@@ -312,7 +356,7 @@ rewritten: they stay as printed until they age out.
   a session ends or a segment rotates (the same pass that enforces the size
   limit), so a host that stays up ages them out as long as sessions keep ending;
   an idle host that never ends another session keeps them until it exits;
-* writes are plain `write_all`s to the page cache and survive the host process
+* writes are whole encrypted frames, `write_all`ed to the page cache, and survive the host process
   dying. They are `fsync`ed when a segment rotates, when a session ends, when
   the host stops, and 5 s after the last write to an idle session, so a power
   loss or kernel panic can lose only the unsynced tail of a running session.
@@ -396,8 +440,9 @@ the wire when absent) and the answer's `unrecorded_bytes`, `run_id` and `reused`
 state were added before protocol 3 was released, so they did not bump it: no
 host of protocol 3 exists without them.
 
-**At-rest posture.** Output is saved with known credentials taken out (above), but
-the rest of what a program printed is there, so a transcript is still private.
+**At-rest posture.** Output is saved with known credentials taken out and
+encrypted (both above). The rest of what a program printed is there for anyone
+with the key, so a transcript is still private.
 
 * The directory is `0700` and refused if any component is a symlink; each file is
   created `0600`, opened `O_NOFOLLOW`, checked to be a regular file owned by the
