@@ -48,6 +48,8 @@ use crate::engine::research_patch_fusion::{
 pub const MIN_RACE_CANDIDATES: usize = 2;
 /// Maximum candidate lanes permitted in a single Best-of-N race.
 pub const MAX_RACE_CANDIDATES: usize = 8;
+/// Tauri event name emitted whenever a Best-of-N race or candidate changes state.
+pub const BEST_OF_N_UPDATED_EVENT: &str = "best-of-n-updated";
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -466,6 +468,17 @@ impl CoordinatorRef {
     }
 }
 
+/// Payload emitted on [`BEST_OF_N_UPDATED_EVENT`] whenever persisted race state
+/// transitions so the frontend updates without manual polling.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BestOfNUpdatedEvent {
+    pub repo_path: String,
+    pub race: BestOfNRaceView,
+}
+
+/// Callback invoked whenever persisted Best-of-N race state changes.
+pub type RaceUpdateEmitter = Arc<dyn Fn(BestOfNUpdatedEvent) + Send + Sync>;
+
 /// Coordinates Best-of-N candidate worktree races with durable per-repository
 /// JSON persistence under `<git-common-dir>/gitpulse/races/<race_id>.json`.
 #[derive(Default)]
@@ -473,6 +486,7 @@ pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
     hydrated_repos: Mutex<HashSet<PathBuf>>,
     active_sessions: Mutex<BTreeMap<(String, String), ActiveCandidateHandle>>,
+    on_race_updated: Mutex<Option<RaceUpdateEmitter>>,
 }
 
 /// Summary of repository hydration and `.gitpulse/races/` worktree reconciliation.
@@ -524,6 +538,53 @@ pub struct RaceFusionEvaluation {
 impl BestOfNCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates a coordinator with an injected race-update event emitter (used by
+    /// headless unit tests and custom hosts).
+    pub fn with_update_emitter(emitter: RaceUpdateEmitter) -> Self {
+        let coordinator = Self::new();
+        coordinator.set_update_emitter(emitter);
+        coordinator
+    }
+
+    /// Installs or replaces the callback invoked after persisted race transitions.
+    pub fn set_update_emitter(&self, emitter: RaceUpdateEmitter) {
+        *self
+            .on_race_updated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(emitter);
+    }
+
+    /// Wires a Tauri [`tauri::AppHandle`] emitter into the coordinator once so
+    /// asynchronous completion callbacks push [`BEST_OF_N_UPDATED_EVENT`] to the UI.
+    #[cfg(feature = "gui")]
+    fn ensure_tauri_emitter(&self, app: &tauri::AppHandle) {
+        use tauri::Emitter;
+        let mut guard = self
+            .on_race_updated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.is_none() {
+            let app_handle = app.clone();
+            *guard = Some(Arc::new(move |event: BestOfNUpdatedEvent| {
+                let _ = app_handle.emit(BEST_OF_N_UPDATED_EVENT, &event);
+            }));
+        }
+    }
+
+    fn emit_race_updated(&self, race: &BestOfNRace) {
+        let emitter = self
+            .on_race_updated
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        if let Some(emit) = emitter {
+            emit(BestOfNUpdatedEvent {
+                repo_path: race.repo_path.clone(),
+                race: race.to_view(),
+            });
+        }
     }
 
     /// Creates a coordinator pre-hydrated from `<git-common-dir>/gitpulse/races/`
@@ -1121,6 +1182,7 @@ impl BestOfNCoordinator {
         let updated = race.clone();
         drop(guard);
         save_race(&updated)?;
+        self.emit_race_updated(&updated);
         Ok(updated)
     }
 
@@ -1176,6 +1238,7 @@ impl BestOfNCoordinator {
             race.clone()
         };
         let _ = save_race(&snapshot);
+        self.emit_race_updated(&snapshot);
 
         let report = match run_ci_local_for(&wt_path, Some(&prompt)) {
             Ok(report) => report,
@@ -1198,6 +1261,7 @@ impl BestOfNCoordinator {
                 };
                 if let Some(race) = restored {
                     let _ = save_race(&race);
+                    self.emit_race_updated(&race);
                 }
                 return Err(err);
             }
@@ -1260,6 +1324,7 @@ impl BestOfNCoordinator {
             (race.clone(), build_comparison_matrix(race))
         };
         save_race(&updated)?;
+        self.emit_race_updated(&updated);
         Ok(matrix)
     }
 
@@ -1477,6 +1542,7 @@ impl BestOfNCoordinator {
                 .join("races")
                 .join(&stored.id);
             let _ = remove_dir_if_empty(&race_dir);
+            self.emit_race_updated(&stored);
         }
 
         Ok(PromotionReport {
@@ -1527,6 +1593,7 @@ impl BestOfNCoordinator {
                 .join("races")
                 .join(&stored.id);
             let _ = remove_dir_if_empty(&race_dir);
+            self.emit_race_updated(&stored);
         }
         Ok(retired)
     }
@@ -2203,6 +2270,7 @@ fn start_race_with_launcher_inner(
         stored.clone()
     };
     save_race(&updated)?;
+    coord.as_ref().emit_race_updated(&updated);
     Ok(updated)
 }
 
@@ -2443,6 +2511,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             launcher_kind,
             provider.to_owned(),
             args,
+            None,
             crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
             observer,
             None,
@@ -2468,7 +2537,11 @@ fn shared_coordinator() -> &'static BestOfNCoordinator {
 /// Wave-3 IPC helper: lists Best-of-N races for `repo_path`.
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
-pub async fn cmd_best_of_n_list(repo_path: String) -> Result<Vec<BestOfNRaceView>, IpcError> {
+pub async fn cmd_best_of_n_list(
+    app: tauri::AppHandle,
+    repo_path: String,
+) -> Result<Vec<BestOfNRaceView>, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let races = shared_coordinator().list_races(Some(&repo_path));
         Ok(races.into_iter().map(|r| r.to_view()).collect())
@@ -2488,6 +2561,7 @@ pub async fn cmd_best_of_n_start(
     prompt: String,
     candidates: Vec<BestOfNCandidateSpec>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     let terminals = terminals.inner().clone();
     crate::commands::off_thread(move || {
         let launcher = TerminalCandidateLauncher { app, terminals };
@@ -2510,11 +2584,13 @@ pub async fn cmd_best_of_n_start(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_promote(
+    app: tauri::AppHandle,
     repo_path: String,
     race_id: String,
     candidate_id: String,
     require_ci_pass: Option<bool>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let (expected_repo, _) =
             shared_coordinator().hydrate_and_verify_ownership(&repo_path, &race_id)?;
@@ -2539,10 +2615,12 @@ pub async fn cmd_best_of_n_promote(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_verify(
+    app: tauri::AppHandle,
     repo_path: String,
     race_id: String,
     candidate_id: String,
 ) -> Result<ComparisonMatrix, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         shared_coordinator().verify_candidate_in_repo(&repo_path, &race_id, &candidate_id)
     })
@@ -2568,9 +2646,11 @@ pub async fn cmd_best_of_n_compare(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_cancel(
+    app: tauri::AppHandle,
     repo_path: String,
     race_id: String,
 ) -> Result<BestOfNRaceView, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let updated = shared_coordinator().cancel_race_in_repo(&repo_path, &race_id)?;
         Ok(updated.to_view())
@@ -2583,6 +2663,7 @@ pub async fn cmd_best_of_n_cancel(
 #[cfg(feature = "gui")]
 #[tauri::command(async)]
 pub async fn cmd_best_of_n_record_run(
+    app: tauri::AppHandle,
     repo_path: String,
     race_id: String,
     candidate_id: String,
@@ -2590,6 +2671,7 @@ pub async fn cmd_best_of_n_record_run(
     cost_usd: f64,
     error: Option<String>,
 ) -> Result<BestOfNRaceView, IpcError> {
+    shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let updated = shared_coordinator().record_candidate_run_in_repo(
             &repo_path,
@@ -3414,5 +3496,189 @@ mod tests {
             .cancel_race_in_repo(&root_str, &race.id)
             .expect("cold-start cancel");
         assert_eq!(cancelled.status, RaceStatus::Cancelled);
+    }
+
+    #[test]
+    fn candidate_exit_emits_race_updated_event_with_ready_for_selection() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let events: Arc<Mutex<Vec<BestOfNUpdatedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_capture = Arc::clone(&events);
+        let coordinator = Arc::new(BestOfNCoordinator::with_update_emitter(Arc::new(
+            move |event| {
+                events_capture
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(event);
+            },
+        )));
+        let launcher = MockCandidateLauncher::new(None);
+
+        let race = coordinator
+            .start_race_with_launcher(
+                &root_str,
+                "Event emission race",
+                "Verify live event emission on candidate exit",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: Some("sonnet".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+                &launcher,
+            )
+            .expect("start race");
+
+        launcher.complete_candidate(
+            "cand-1",
+            CandidateRunOutcome {
+                duration_ms: 1_500,
+                cost_usd: 0.02,
+                error: None,
+            },
+        );
+        launcher.complete_candidate(
+            "cand-2",
+            CandidateRunOutcome {
+                duration_ms: 1_800,
+                cost_usd: 0.03,
+                error: None,
+            },
+        );
+
+        let recorded = events
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        assert!(
+            recorded.len() >= 3,
+            "expected start + 2 candidate completion events, got {}",
+            recorded.len()
+        );
+        let last = recorded.last().expect("at least one event");
+        assert_eq!(last.repo_path, root_str);
+        assert_eq!(last.race.id, race.id);
+        assert_eq!(last.race.status, RaceStatus::ReadyForSelection.as_str());
+        assert_eq!(
+            last.race.candidates[0].status,
+            CandidateStatus::Completed.as_str()
+        );
+        assert_eq!(
+            last.race.candidates[1].status,
+            CandidateStatus::Completed.as_str()
+        );
+    }
+
+    #[test]
+    fn verify_cancel_and_promote_emit_race_updated_events() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let events: Arc<Mutex<Vec<BestOfNUpdatedEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_capture = Arc::clone(&events);
+        let coordinator = BestOfNCoordinator::with_update_emitter(Arc::new(move |event| {
+            events_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push(event);
+        }));
+
+        // Race 1: verify + promote
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Verify and promote events",
+                "Check verify and promote emitters",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Alpha".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Beta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race 1");
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+        git(&c1_wt, &["add", "."]);
+        git(&c1_wt, &["commit", "-qm", "alpha edit"]);
+
+        coordinator
+            .verify_candidate_in_repo(&root_str, &race.id, "cand-1")
+            .expect("verify cand-1");
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            assert!(
+                recorded.iter().any(|e| {
+                    e.repo_path == root_str
+                        && e.race.id == race.id
+                        && e.race.candidates[0].ci_passed == Some(true)
+                }),
+                "verify_candidate_in_repo should emit event with ci_passed == Some(true)"
+            );
+        }
+
+        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .expect("promote winner");
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let last = recorded.last().expect("promote event");
+            assert_eq!(last.repo_path, root_str);
+            assert_eq!(last.race.id, race.id);
+            assert_eq!(last.race.status, RaceStatus::Promoted.as_str());
+            assert_eq!(last.race.winner_id.as_deref(), Some("cand-1"));
+        }
+
+        // Race 2: cancel
+        let race2 = coordinator
+            .create_race(
+                &root_str,
+                "Cancel events",
+                "Check cancel emitter",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Gamma".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Delta".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race 2");
+        coordinator
+            .cancel_race_in_repo(&root_str, &race2.id)
+            .expect("cancel race 2");
+        {
+            let recorded = events
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let last = recorded.last().expect("cancel event");
+            assert_eq!(last.repo_path, root_str);
+            assert_eq!(last.race.id, race2.id);
+            assert_eq!(last.race.status, RaceStatus::Cancelled.as_str());
+        }
     }
 }
