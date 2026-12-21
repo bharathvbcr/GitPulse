@@ -16,8 +16,8 @@
 
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, resolve_git_common_dir, resolve_git_dir,
-    without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
+    git_captured, git_supports, git_text, git_text_with_alternate_objects, resolve_git_common_dir,
+    resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
 use crate::engine::object_quarantine::{
@@ -565,6 +565,30 @@ pub(crate) fn verify_in_scratch_with_pool_capacity(
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_pool_capacity_and_alternates(
+        repo,
+        candidate,
+        verify,
+        gate,
+        free_space,
+        pool_capacity,
+        None,
+    )
+}
+
+/// Like [`verify_in_scratch_with_pool_capacity`], but appends
+/// `alternate_objects` to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch
+/// worktree checkout commands so quarantined candidates can be verified
+/// without migrating objects into `<common>/objects/pack/`.
+pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
+    repo: &Path,
+    candidate: &str,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    pool_capacity: usize,
+    alternate_objects: Option<&Path>,
+) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_slot_mode(
         repo,
         candidate,
@@ -572,6 +596,7 @@ pub(crate) fn verify_in_scratch_with_pool_capacity(
         verify,
         gate,
         free_space,
+        alternate_objects,
     )
 }
 
@@ -592,6 +617,24 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot(
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
 ) -> Result<ScratchReport, IntegrateFailure> {
+    verify_in_scratch_with_free_space_in_slot_and_alternates(
+        repo, candidate, slot_index, verify, gate, free_space, None,
+    )
+}
+
+/// Like [`verify_in_scratch_with_free_space_in_slot`], but appends
+/// `alternate_objects` to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch
+/// worktree checkout commands so quarantined speculative candidates can be
+/// verified before CAS promotion.
+pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
+    repo: &Path,
+    candidate: &str,
+    slot_index: usize,
+    verify: Option<&mut CandidateVerifier<'_>>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    free_space: FreeSpace,
+    alternate_objects: Option<&Path>,
+) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_slot_mode(
         repo,
         candidate,
@@ -599,6 +642,7 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot(
         verify,
         gate,
         free_space,
+        alternate_objects,
     )
 }
 
@@ -614,6 +658,7 @@ fn verify_in_scratch_with_slot_mode(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
+    alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
@@ -623,6 +668,7 @@ fn verify_in_scratch_with_slot_mode(
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
+            alternate_objects,
         );
     };
     let pool_root = common.join("gitpulse").join("verify-scratch");
@@ -637,6 +683,7 @@ fn verify_in_scratch_with_slot_mode(
             verify,
             gate,
             ScratchFallback::PoolUnavailable,
+            alternate_objects,
         );
     }
 
@@ -651,6 +698,7 @@ fn verify_in_scratch_with_slot_mode(
                 verify,
                 gate,
                 ScratchFallback::LowDisk,
+                alternate_objects,
             );
         }
     }
@@ -680,6 +728,7 @@ fn verify_in_scratch_with_slot_mode(
                     verify,
                     gate,
                     ScratchFallback::PoolBusy,
+                    alternate_objects,
                 );
             };
             let pooled = if slot == 0 {
@@ -706,6 +755,7 @@ fn verify_in_scratch_with_slot_mode(
                     verify,
                     gate,
                     ScratchFallback::PoolBusy,
+                    alternate_objects,
                 );
             };
             let pooled = if slot_index == 0 {
@@ -720,7 +770,15 @@ fn verify_in_scratch_with_slot_mode(
         Some(text) => PathBuf::from(plain_path_text(text)),
         None => pooled,
     };
-    match prepare_pooled_worktree(repo, &common, &checkout_dir, candidate, gate, free_space) {
+    match prepare_pooled_worktree(
+        repo,
+        &common,
+        &checkout_dir,
+        candidate,
+        gate,
+        free_space,
+        alternate_objects,
+    ) {
         Ok(true) => {}
         Ok(false) => {
             drop(_pool_guard);
@@ -731,6 +789,7 @@ fn verify_in_scratch_with_slot_mode(
                 verify,
                 gate,
                 ScratchFallback::PoolSetupFailed,
+                alternate_objects,
             );
         }
         Err(failure) => return Err(failure),
@@ -817,10 +876,11 @@ fn prepare_pooled_worktree(
     candidate: &str,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
+    alternate_objects: Option<&Path>,
 ) -> Result<bool, IntegrateFailure> {
     let mut ready = false;
     if is_pooled_worktree_valid(common, checkout_dir) {
-        ready = reset_pooled_worktree(checkout_dir, candidate, gate)?;
+        ready = reset_pooled_worktree(checkout_dir, candidate, gate, alternate_objects)?;
     }
     if !ready {
         if checkout_dir.exists() {
@@ -832,7 +892,7 @@ fn prepare_pooled_worktree(
         };
         let add = ["worktree", "add", "--detach", path_str, candidate];
         gate(&add).map_err(refused)?;
-        if let Err(err) = git_text(repo, &add) {
+        if let Err(err) = git_text_with_alternate_objects(repo, &add, alternate_objects) {
             log::warn!(
                 "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
                 checkout_dir.display(),
@@ -868,10 +928,11 @@ fn reset_pooled_worktree(
     checkout_dir: &Path,
     candidate: &str,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+    alternate_objects: Option<&Path>,
 ) -> Result<bool, IntegrateFailure> {
     let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
     gate(&clean).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &clean) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &clean, alternate_objects) {
         log::warn!(
             "Pooled verify clean failed ({}); recreating pooled worktree",
             err.message()
@@ -881,7 +942,7 @@ fn reset_pooled_worktree(
 
     let read_tree = ["read-tree", "--reset", "-u", candidate];
     gate(&read_tree).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &read_tree) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &read_tree, alternate_objects) {
         log::warn!(
             "Pooled verify read-tree failed ({}); recreating pooled worktree",
             err.message()
@@ -891,7 +952,8 @@ fn reset_pooled_worktree(
 
     let update_head = ["update-ref", "--no-deref", "HEAD", candidate];
     gate(&update_head).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &update_head) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &update_head, alternate_objects)
+    {
         log::warn!(
             "Pooled verify HEAD update failed ({}); recreating pooled worktree",
             err.message()
@@ -908,6 +970,7 @@ fn verify_in_detached_temp_dir(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     fallback: ScratchFallback,
+    alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     let scratch = std::env::temp_dir().join(format!(
         "gitpulse-candidate-{}-{}",
@@ -928,7 +991,7 @@ fn verify_in_detached_temp_dir(
     })?;
     let add = ["worktree", "add", "--detach", path, candidate];
     gate(&add).map_err(refused)?;
-    git_text(repo, &add).map_err(refused)?;
+    git_text_with_alternate_objects(repo, &add, alternate_objects).map_err(refused)?;
 
     let ran = verify.is_some();
     let verdict = match verify {
@@ -937,7 +1000,8 @@ fn verify_in_detached_temp_dir(
     };
 
     let remove = ["worktree", "remove", "--force", path];
-    let removed = gate(&remove).and_then(|()| git_text(repo, &remove));
+    let removed = gate(&remove)
+        .and_then(|()| git_text_with_alternate_objects(repo, &remove, alternate_objects));
     let leftover = match &removed {
         Err(error) => format!(
             " The scratch worktree at {path} could not be removed: {}.",

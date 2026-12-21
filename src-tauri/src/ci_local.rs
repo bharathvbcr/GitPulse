@@ -319,6 +319,8 @@ pub struct DeclarativeLandQueueConfig {
     pub target_branch_policies:
         std::collections::BTreeMap<String, crate::engine::land_queue::ScratchVerificationPolicy>,
     pub protected_branches: Vec<String>,
+    pub speculative_train_enabled: Option<bool>,
+    pub speculative_train_depth: Option<usize>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -776,6 +778,33 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                         }
                         lq.protected_branches.push(trimmed.to_string());
                     }
+                } else if key == "speculative_train_enabled" {
+                    lq.speculative_train_enabled = Some(match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Expected boolean for `[land_queue].speculative_train_enabled` on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
+                } else if key == "speculative_train_depth" {
+                    let depth = val.parse::<usize>().map_err(|_| {
+                        format!(
+                            "Expected positive integer for `[land_queue].speculative_train_depth` on line {} of .waylode/ci.toml",
+                            line_no + 1
+                        )
+                    })?;
+                    if depth == 0 {
+                        return Err(format!(
+                            "Invalid `[land_queue].speculative_train_depth` value `0` on line {} of .waylode/ci.toml (must be >= 1)",
+                            line_no + 1
+                        )
+                        .into());
+                    }
+                    lq.speculative_train_depth = Some(depth);
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -2317,6 +2346,28 @@ pub fn compute_runner_fingerprint(
     hex
 }
 
+/// Computes the environment variables passed to each `ci_local` verification
+/// step in `repo`, merging `NPM_CI_ENV` with the shared `waylode-rustc` and
+/// polyglot build-cache variables while preserving any explicit overrides
+/// returned by `env_lookup`.
+fn ci_step_env_with(
+    repo: &Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
+    let mut pairs: Vec<(&'static str, String)> = NPM_CI_ENV
+        .iter()
+        .map(|&(k, v)| (k, v.to_string()))
+        .collect();
+    pairs.extend(crate::terminal::resolve_shared_build_cache_env_with(
+        repo, env_lookup,
+    ));
+    pairs
+}
+
+fn ci_step_env(repo: &Path) -> Vec<(&'static str, String)> {
+    ci_step_env_with(repo, |key| std::env::var(key).ok())
+}
+
 fn finish_run(
     repo: &Path,
     plan: CiPlan,
@@ -2327,6 +2378,8 @@ fn finish_run(
     // below attests to this commit, not to whatever HEAD is minutes later.
     let tested = TestedTree::capture(repo);
     let test_scope = plan.test_scope.clone();
+    let step_env = ci_step_env(repo);
+    let step_env_refs: Vec<(&str, &str)> = step_env.iter().map(|(k, v)| (*k, v.as_str())).collect();
     let results = run_plan(plan.steps, |step| {
         let step_started = Instant::now();
         let arg_refs: Vec<&str> = step.args.iter().map(String::as_str).collect();
@@ -2364,7 +2417,7 @@ fn finish_run(
             &arg_refs,
             Some(repo),
             STEP_TIMEOUT,
-            NPM_CI_ENV,
+            &step_env_refs,
         );
         let duration_ms = u64::try_from(step_started.elapsed().as_millis()).unwrap_or(u64::MAX);
         (outcome, duration_ms)
@@ -4415,5 +4468,229 @@ args = ["check"]
             fp_with_toml, fp_modified,
             "modifying .waylode/ci.toml steps must change runner_fingerprint"
         );
+    }
+
+    #[test]
+    fn declarative_land_queue_parses_and_validates_speculative_train_keys() {
+        let valid = r#"
+[land_queue]
+speculative_train_enabled = true
+speculative_train_depth = 3
+"#;
+        let parsed = parse_declarative_ci_toml(valid).expect("valid train config must parse");
+        let lq = parsed.land_queue.expect("[land_queue] section present");
+        assert_eq!(lq.speculative_train_enabled, Some(true));
+        assert_eq!(lq.speculative_train_depth, Some(3));
+
+        let disabled = r#"
+[land_queue]
+speculative_train_enabled = false
+speculative_train_depth = 1
+"#;
+        let parsed_disabled =
+            parse_declarative_ci_toml(disabled).expect("disabled train config must parse");
+        let lq_disabled = parsed_disabled
+            .land_queue
+            .expect("[land_queue] section present");
+        assert_eq!(lq_disabled.speculative_train_enabled, Some(false));
+        assert_eq!(lq_disabled.speculative_train_depth, Some(1));
+
+        for invalid in [
+            "[land_queue]\nspeculative_train_depth = 0\n",
+            "[land_queue]\nspeculative_train_depth = -2\n",
+            "[land_queue]\nspeculative_train_depth = \"2\"\n",
+            "[land_queue]\nspeculative_train_depth = 2.5\n",
+            "[land_queue]\nspeculative_train_enabled = \"true\"\n",
+            "[land_queue]\nspeculative_train_enabled = 1\n",
+        ] {
+            let err = parse_declarative_ci_toml(invalid)
+                .expect_err(&format!("invalid [land_queue] TOML must fail: {invalid:?}"));
+            assert!(
+                !err.message().is_empty(),
+                "error message must not be empty for {invalid:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn compute_runner_fingerprint_is_unaffected_by_speculative_train_settings() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        crate::test_support::trust_repo(repo);
+
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nscratch_verification_policy = \"accept_narrowed\"\n",
+        )
+        .unwrap();
+        let manifest = PreResolvedTestManifest::full_suite("stability check");
+        let fp_without_train = compute_runner_fingerprint(repo, Some(&manifest));
+
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nscratch_verification_policy = \"accept_narrowed\"\nspeculative_train_enabled = true\nspeculative_train_depth = 4\n",
+        )
+        .unwrap();
+        let fp_with_train = compute_runner_fingerprint(repo, Some(&manifest));
+        assert_eq!(
+            fp_without_train, fp_with_train,
+            "speculative train concurrency keys must not invalidate verification cache fingerprints"
+        );
+    }
+
+    #[test]
+    fn finish_run_injects_waylode_rustc_cache_vars_and_preserves_overrides() {
+        let _serial = crate::test_support::env::env_serial();
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        crate::test_support::trust_repo(repo);
+        let common = crate::engine::git_cli::resolve_git_common_dir(repo).unwrap();
+        let expected_cache_dir = common.join("gitpulse").join("build-cache");
+
+        // Create a dummy waylode-rustc binary file and point WAYLODE_RUSTC_BIN at it.
+        let bin_dir = tempfile::tempdir().unwrap();
+        let fake_wrapper = bin_dir.path().join(if cfg!(windows) {
+            "waylode-rustc.exe"
+        } else {
+            "waylode-rustc"
+        });
+        std::fs::write(&fake_wrapper, "#!/bin/sh\nexit 0\n").unwrap();
+
+        let prev_bin = std::env::var_os("WAYLODE_RUSTC_BIN");
+        let prev_legacy = std::env::var_os("GITPULSE_RUSTC_BIN");
+        let prev_wrapper = std::env::var_os("RUSTC_WRAPPER");
+        let prev_inc = std::env::var_os("CARGO_INCREMENTAL");
+        let prev_cache = std::env::var_os("WAYLODE_BUILD_CACHE_DIR");
+        let prev_root = std::env::var_os("WAYLODE_WORKTREE_ROOT");
+        // SAFETY: guarded by `env_serial()` for the duration of this test.
+        unsafe {
+            std::env::set_var("WAYLODE_RUSTC_BIN", &fake_wrapper);
+            std::env::remove_var("GITPULSE_RUSTC_BIN");
+            std::env::remove_var("RUSTC_WRAPPER");
+            std::env::remove_var("CARGO_INCREMENTAL");
+            std::env::remove_var("WAYLODE_BUILD_CACHE_DIR");
+            std::env::remove_var("WAYLODE_WORKTREE_ROOT");
+        }
+
+        let env_pairs = ci_step_env_with(repo, |_| None);
+        let env_map: std::collections::HashMap<&str, String> = env_pairs.into_iter().collect();
+        assert_eq!(env_map.get("CI").map(String::as_str), Some("1"));
+        assert_eq!(
+            env_map.get("npm_config_fund").map(String::as_str),
+            Some("false")
+        );
+        assert_eq!(
+            env_map.get("RUSTC_WRAPPER").map(String::as_str),
+            Some(fake_wrapper.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("CARGO_INCREMENTAL").map(String::as_str),
+            Some("0")
+        );
+        assert_eq!(
+            env_map.get("WAYLODE_BUILD_CACHE_DIR").map(String::as_str),
+            Some(expected_cache_dir.to_string_lossy().as_ref())
+        );
+        assert_eq!(
+            env_map.get("WAYLODE_WORKTREE_ROOT").map(String::as_str),
+            Some(repo.to_string_lossy().as_ref())
+        );
+
+        // Explicit user overrides must be preserved (not overwritten).
+        let override_pairs = ci_step_env_with(repo, |key| match key {
+            "RUSTC_WRAPPER" => Some("sccache".to_string()),
+            "WAYLODE_BUILD_CACHE_DIR" => Some("/custom/cache".to_string()),
+            "WAYLODE_WORKTREE_ROOT" => Some("/custom/worktree".to_string()),
+            _ => None,
+        });
+        let override_map: std::collections::HashMap<&str, String> =
+            override_pairs.into_iter().collect();
+        assert!(
+            !override_map.contains_key("RUSTC_WRAPPER"),
+            "explicit RUSTC_WRAPPER must not be overridden"
+        );
+        assert!(
+            !override_map.contains_key("CARGO_INCREMENTAL"),
+            "CARGO_INCREMENTAL must not be forced when RUSTC_WRAPPER is overridden"
+        );
+        assert!(
+            !override_map.contains_key("WAYLODE_BUILD_CACHE_DIR"),
+            "explicit WAYLODE_BUILD_CACHE_DIR must not be overridden"
+        );
+        assert!(
+            !override_map.contains_key("WAYLODE_WORKTREE_ROOT"),
+            "explicit WAYLODE_WORKTREE_ROOT must not be overridden"
+        );
+        assert_eq!(override_map.get("CI").map(String::as_str), Some("1"));
+
+        // Exercise `finish_run` directly on Unix to verify the spawned step receives
+        // the injected environment variables.
+        #[cfg(unix)]
+        {
+            let plan = CiPlan {
+                steps: vec![CiStep {
+                    name: "Inspect env".into(),
+                    program: "sh".into(),
+                    args: vec![
+                        "-c".into(),
+                        "printf 'RW=%s CI=%s INC=%s CACHE=%s ROOT=%s\\n' \"$RUSTC_WRAPPER\" \"$CI\" \"$CARGO_INCREMENTAL\" \"$WAYLODE_BUILD_CACHE_DIR\" \"$WAYLODE_WORKTREE_ROOT\" && exit 1".into(),
+                    ],
+                }],
+                test_scope: CiTestScope::default(),
+            };
+            let report = finish_run(repo, plan, Instant::now(), None);
+            assert_eq!(report.steps.len(), 1);
+            let detail = &report.steps[0].detail;
+            assert!(
+                detail.contains(&format!("RW={}", fake_wrapper.to_string_lossy())),
+                "finish_run step must receive RUSTC_WRAPPER, got detail: {detail:?}"
+            );
+            assert!(
+                detail.contains("CI=1"),
+                "finish_run step must receive NPM_CI_ENV CI=1, got detail: {detail:?}"
+            );
+            assert!(
+                detail.contains("INC=0"),
+                "finish_run step must receive CARGO_INCREMENTAL=0, got detail: {detail:?}"
+            );
+            assert!(
+                detail.contains(&format!("CACHE={}", expected_cache_dir.to_string_lossy())),
+                "finish_run step must receive WAYLODE_BUILD_CACHE_DIR, got detail: {detail:?}"
+            );
+            assert!(
+                detail.contains(&format!("ROOT={}", repo.to_string_lossy())),
+                "finish_run step must receive WAYLODE_WORKTREE_ROOT, got detail: {detail:?}"
+            );
+        }
+
+        // Restore environment variables.
+        unsafe {
+            match prev_bin {
+                Some(v) => std::env::set_var("WAYLODE_RUSTC_BIN", v),
+                None => std::env::remove_var("WAYLODE_RUSTC_BIN"),
+            }
+            match prev_legacy {
+                Some(v) => std::env::set_var("GITPULSE_RUSTC_BIN", v),
+                None => std::env::remove_var("GITPULSE_RUSTC_BIN"),
+            }
+            match prev_wrapper {
+                Some(v) => std::env::set_var("RUSTC_WRAPPER", v),
+                None => std::env::remove_var("RUSTC_WRAPPER"),
+            }
+            match prev_inc {
+                Some(v) => std::env::set_var("CARGO_INCREMENTAL", v),
+                None => std::env::remove_var("CARGO_INCREMENTAL"),
+            }
+            match prev_cache {
+                Some(v) => std::env::set_var("WAYLODE_BUILD_CACHE_DIR", v),
+                None => std::env::remove_var("WAYLODE_BUILD_CACHE_DIR"),
+            }
+            match prev_root {
+                Some(v) => std::env::set_var("WAYLODE_WORKTREE_ROOT", v),
+                None => std::env::remove_var("WAYLODE_WORKTREE_ROOT"),
+            }
+        }
     }
 }
