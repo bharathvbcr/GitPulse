@@ -2993,6 +2993,49 @@ pub fn stage_verified_payload(
     )
 }
 
+/// Verifies and privately stages an update payload against any key in
+/// `keyring` (`active` or `next` rotation key).
+pub fn stage_verified_payload_with_keyring(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    payload_bytes: &[u8],
+    keyring: &UpdaterKeyring,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+    available_bytes_override: Option<u64>,
+) -> Result<StagedUpdate, UpdaterError> {
+    verify_minisign_signature_with_keyring(
+        keyring,
+        &target.signature,
+        payload_bytes,
+        &target.file_name,
+        &target.version,
+    )?;
+    let verified_key = keyring
+        .keys()
+        .into_iter()
+        .find(|k| {
+            verify_minisign_signature(
+                k,
+                &target.signature,
+                payload_bytes,
+                &target.file_name,
+                &target.version,
+            )
+            .is_ok()
+        })
+        .unwrap_or(keyring.active.as_str());
+    stage_verified_payload_with_space_check(
+        staging_dir,
+        target,
+        payload_bytes,
+        verified_key,
+        entitlement,
+        is_downgrade,
+        available_bytes_override,
+    )
+}
+
 /// Loads the currently staged update metadata from `staging_dir`, if present.
 pub fn load_staged_update(staging_dir: &Path) -> Result<Option<StagedUpdate>, UpdaterError> {
     let meta_path = staging_dir.join(STAGED_UPDATE_META_FILE);
