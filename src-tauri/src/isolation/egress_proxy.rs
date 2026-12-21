@@ -33,7 +33,7 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
-use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{oneshot, Semaphore};
 use url::Url;
@@ -45,6 +45,8 @@ pub const DEFAULT_AUDIT_CAPACITY: usize = 1024;
 const MAX_REQUEST_HEAD_BYTES: usize = 64 * 1024;
 const MAX_CONCURRENT_PROXY_CONNS: usize = 128;
 const PROXY_HEAD_TIMEOUT: Duration = Duration::from_secs(15);
+/// The longest chunk-size line, extensions included.
+const MAX_CHUNK_LINE_BYTES: usize = 8 * 1024;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -839,6 +841,144 @@ fn check_proxy_authorization(head_lines: &[String], expected_token: Option<&str>
     false
 }
 
+/// How long one request's body is, by its own headers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RequestBody {
+    Length(u64),
+    Chunked,
+}
+
+/// Reads the body framing from a request head. What the proxy and the destination
+/// could read differently is refused: two lengths, a length beside a transfer coding,
+/// a coding other than `chunked`, or a folded header line.
+fn request_body(head_lines: &[String]) -> Result<RequestBody, &'static str> {
+    let mut length: Option<u64> = None;
+    let mut chunked = false;
+    for line in head_lines.iter().skip(1) {
+        if line.starts_with([' ', '\t']) {
+            return Err("folded header line");
+        }
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let (name, value) = (name.trim(), value.trim());
+        if name.eq_ignore_ascii_case("content-length") {
+            let digits = !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit());
+            let parsed = value.parse::<u64>().ok().filter(|_| digits);
+            let Some(parsed) = parsed.filter(|n| length.is_none_or(|seen| seen == *n)) else {
+                return Err("invalid Content-Length");
+            };
+            length = Some(parsed);
+        } else if name.eq_ignore_ascii_case("transfer-encoding") {
+            if chunked || !value.eq_ignore_ascii_case("chunked") {
+                return Err("unsupported Transfer-Encoding");
+            }
+            chunked = true;
+        }
+    }
+    match (chunked, length) {
+        (true, Some(_)) => Err("both Content-Length and Transfer-Encoding"),
+        (true, None) => Ok(RequestBody::Chunked),
+        (false, length) => Ok(RequestBody::Length(length.unwrap_or(0))),
+    }
+}
+
+/// Copies exactly one request body to `to`, and nothing after it. Chunk extensions
+/// and trailers are dropped: a trailer could name the proxy's own credential.
+async fn forward_request_body<R, W>(
+    from: &mut BufReader<R>,
+    to: &mut W,
+    body: RequestBody,
+) -> Result<(), String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    async fn exactly<R, W>(from: &mut BufReader<R>, to: &mut W, n: u64) -> Result<(), String>
+    where
+        R: AsyncRead + Unpin,
+        W: AsyncWrite + Unpin,
+    {
+        let copied = tokio::io::copy_buf(&mut from.take(n), to)
+            .await
+            .map_err(|e| format!("request body: {e}"))?;
+        (copied == n)
+            .then_some(())
+            .ok_or_else(|| "request body ended early".to_owned())
+    }
+    let write_failed = |e: std::io::Error| format!("upstream write error: {e}");
+    match body {
+        RequestBody::Length(n) => exactly(from, to, n).await?,
+        RequestBody::Chunked => loop {
+            let (line, _) = read_bounded_line(from, MAX_CHUNK_LINE_BYTES)
+                .await?
+                .ok_or("request body ended early")?;
+            let size = line.split(';').next().unwrap_or_default().trim();
+            let hex = !size.is_empty() && size.bytes().all(|b| b.is_ascii_hexdigit());
+            let size = u64::from_str_radix(size, 16)
+                .ok()
+                .filter(|_| hex)
+                .ok_or("invalid chunk size")?;
+            if size == 0 {
+                let mut left = MAX_REQUEST_HEAD_BYTES;
+                loop {
+                    let (line, n) = read_bounded_line(from, left)
+                        .await?
+                        .ok_or("request body ended early")?;
+                    left -= n;
+                    if line == "\r\n" || line == "\n" {
+                        break;
+                    }
+                }
+                to.write_all(b"0\r\n\r\n").await.map_err(write_failed)?;
+                break;
+            }
+            to.write_all(format!("{size:x}\r\n").as_bytes())
+                .await
+                .map_err(write_failed)?;
+            exactly(from, to, size).await?;
+            let (end, _) = read_bounded_line(from, 2)
+                .await?
+                .ok_or("request body ended early")?;
+            if end != "\r\n" && end != "\n" {
+                return Err("chunk is longer than its size".into());
+            }
+            to.write_all(b"\r\n").await.map_err(write_failed)?;
+        },
+    }
+    to.flush().await.map_err(write_failed)
+}
+
+/// Copies one response head to `to` and says whether it switched protocols.
+/// Interim answers (`100`, `103`) pass through.
+async fn forward_upgrade_answer<R, W>(from: &mut BufReader<R>, to: &mut W) -> Result<bool, String>
+where
+    R: AsyncRead + Unpin,
+    W: AsyncWrite + Unpin,
+{
+    let mut left = MAX_REQUEST_HEAD_BYTES;
+    loop {
+        let mut status = String::new();
+        loop {
+            let Some((line, n)) = read_bounded_line(from, left).await? else {
+                return Ok(false);
+            };
+            left -= n;
+            to.write_all(line.as_bytes())
+                .await
+                .map_err(|e| format!("client write error: {e}"))?;
+            if status.is_empty() {
+                status = line.split_whitespace().nth(1).unwrap_or("0").to_owned();
+            } else if line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+        if status == "101" || !status.starts_with('1') {
+            return Ok(status == "101");
+        }
+    }
+}
+
 async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
     stream: S,
     policy: Arc<EgressPolicy>,
@@ -1066,6 +1206,34 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
             }
         };
 
+    let body = match request_body(&head_lines) {
+        Ok(body) => body,
+        Err(detail) => {
+            audit.record(EgressAuditEntry {
+                timestamp_secs: now_secs(),
+                method,
+                target_host: host,
+                target_origin: origin,
+                decision: EgressDecision::BlockedInvalidTarget,
+                credential_injected: false,
+                detail: detail.into(),
+            });
+            let _ = write_error_response(&mut client, 400, "Bad Request", detail).await;
+            return Ok(());
+        }
+    };
+    let has_header = |wanted: &str, token: Option<&str>| {
+        head_lines.iter().skip(1).any(|line| {
+            line.split_once(':').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case(wanted)
+                    && token.is_none_or(|token| {
+                        value.split(',').any(|v| v.trim().eq_ignore_ascii_case(token))
+                    })
+            })
+        })
+    };
+    let upgrade = has_header("upgrade", None) && has_header("connection", Some("upgrade"));
+
     let injected_headers = matching_credential_headers(&policy, &secrets, &origin);
     audit.record(EgressAuditEntry {
         timestamp_secs: now_secs(),
@@ -1091,28 +1259,30 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
         .iter()
         .map(|(k, _)| k.to_ascii_lowercase())
         .collect();
-    let mut saw_connection = false;
     for header in head_lines.iter().skip(1) {
         if let Some((name, _)) = header.split_once(':') {
             let trimmed_name = name.trim();
             if trimmed_name.eq_ignore_ascii_case("proxy-connection")
                 || trimmed_name.eq_ignore_ascii_case("proxy-authorization")
+                || trimmed_name.eq_ignore_ascii_case("connection")
+                || trimmed_name.eq_ignore_ascii_case("keep-alive")
             {
                 continue;
             }
             if injected_names.contains(&trimmed_name.to_ascii_lowercase()) {
                 continue;
             }
-            if trimmed_name.eq_ignore_ascii_case("connection") {
-                saw_connection = true;
-            }
         }
         outbound_req.push_str(header);
         outbound_req.push_str("\r\n");
     }
-    if !saw_connection {
-        outbound_req.push_str("Connection: close\r\n");
-    }
+    // One request per connection. The next one would carry this proxy's credential in
+    // a head that is never read here, and might be meant for another destination.
+    outbound_req.push_str(if upgrade {
+        "Connection: Upgrade\r\n"
+    } else {
+        "Connection: close\r\n"
+    });
     for (name, val) in &injected_headers {
         outbound_req.push_str(&format!("{name}: {val}\r\n"));
     }
@@ -1122,13 +1292,60 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
         .write_all(outbound_req.as_bytes())
         .await
         .map_err(|e| format!("upstream write error: {e}"))?;
-    upstream
-        .write_all(&early)
-        .await
-        .map_err(|e| format!("upstream write error: {e}"))?;
 
-    let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
-    Ok(())
+    let (client_read, mut to_client) = tokio::io::split(client);
+    let mut from_client = BufReader::new(early.as_slice().chain(client_read));
+    let (from_upstream, mut to_upstream) = upstream.split();
+    let mut from_upstream = BufReader::new(from_upstream);
+
+    // Only the body the head announced goes out. After it, end of input and the start
+    // of another request get the same answer: the destination is told there is no more.
+    let send = async {
+        let sent = forward_request_body(&mut from_client, &mut to_upstream, body).await;
+        if upgrade {
+            return;
+        }
+        if sent.is_ok() {
+            let _ = from_client.fill_buf().await;
+        }
+        let _ = to_upstream.shutdown().await;
+        // Read what is left, or closing with it unread would reset the connection
+        // under the response.
+        let _ = tokio::io::copy_buf(&mut from_client, &mut tokio::io::sink()).await;
+    };
+    if upgrade {
+        send.await;
+        if forward_upgrade_answer(&mut from_upstream, &mut to_client).await? {
+            let _ = tokio::join!(
+                async {
+                    let _ = tokio::io::copy_buf(&mut from_client, &mut to_upstream).await;
+                    let _ = to_upstream.shutdown().await;
+                },
+                async {
+                    let _ = tokio::io::copy_buf(&mut from_upstream, &mut to_client).await;
+                    let _ = to_client.shutdown().await;
+                }
+            );
+            return Ok(());
+        }
+        let _ = to_upstream.shutdown().await;
+        let _ = tokio::io::copy_buf(&mut from_upstream, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+        return Ok(());
+    }
+    let receive = async {
+        let _ = tokio::io::copy_buf(&mut from_upstream, &mut to_client).await;
+        let _ = to_client.shutdown().await;
+    };
+    // The response ends the exchange; a request still being sent does not hold it open.
+    tokio::pin!(send, receive);
+    let mut sending = true;
+    loop {
+        tokio::select! {
+            () = &mut receive => return Ok(()),
+            () = &mut send, if sending => sending = false,
+        }
+    }
 }
 
 fn split_host_port(authority: &str, default_port: u16) -> (String, u16) {
@@ -1594,5 +1811,163 @@ mod tests {
         assert!(got.ends_with("\r\n\r\nhello body"), "{got}");
         assert_eq!(got.matches("hello body").count(), 1, "{got}");
         proxy.shutdown();
+    }
+
+    /// A destination that records what one connection sent it, answering `response`
+    /// once `until` arrived, and then reading until the proxy ends the connection.
+    async fn recording_upstream(
+        until: &'static [u8],
+        response: &'static [u8],
+    ) -> (u16, tokio::task::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let seen = tokio::spawn(async move {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let mut answered = false;
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                    if !answered && got.windows(until.len()).any(|w| w == until) {
+                        answered = true;
+                        sock.write_all(response).await.unwrap();
+                    }
+                }
+            })
+            .await;
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        (port, seen)
+    }
+
+    async fn token_proxy() -> EgressProxyHandle {
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        start_egress_proxy_for_test(
+            policy,
+            ProxySecretStore::default(),
+            Some("test-marker-token".into()),
+        )
+        .await
+        .unwrap()
+    }
+
+    async fn answer(client: &mut TcpStream) -> String {
+        let mut got = Vec::new();
+        tokio::time::timeout(Duration::from_secs(10), client.read_to_end(&mut got))
+            .await
+            .expect("the proxy ends the connection")
+            .unwrap();
+        String::from_utf8_lossy(&got).into_owned()
+    }
+
+    /// The proxy reads one head per connection, so a second request on it kept its
+    /// `Proxy-Authorization` and handed the token to the destination.
+    #[tokio::test]
+    async fn a_later_request_on_the_connection_never_reaches_the_destination() {
+        const OK: &[u8] = b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok";
+        let request = |port: u16, path: &str, extra: &str, body: &str| {
+            format!(
+                "POST http://127.0.0.1:{port}/{path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer test-marker-token\r\nConnection: keep-alive\r\n{extra}\r\n{body}"
+            )
+        };
+        for (extra, body, sent_on) in [
+            ("", "", "\r\n\r\n"),
+            ("Content-Length: 5\r\n", "hello", "\r\n\r\nhello"),
+            (
+                "Transfer-Encoding: chunked\r\n",
+                "5;note=x\r\nhello\r\n0\r\nProxy-Authorization: Bearer test-marker-token\r\n\r\n",
+                "\r\n\r\n5\r\nhello\r\n0\r\n\r\n",
+            ),
+        ] {
+            for pipelined in [true, false] {
+                let (port, seen) = recording_upstream(sent_on.as_bytes().to_vec().leak(), OK).await;
+                let proxy = token_proxy().await;
+                let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+                let (first, second) = (request(port, "one", extra, body), request(port, "two", "", ""));
+                if pipelined {
+                    client.write_all(format!("{first}{second}").as_bytes()).await.unwrap();
+                } else {
+                    client.write_all(first.as_bytes()).await.unwrap();
+                    let mut head = [0u8; 12];
+                    client.read_exact(&mut head).await.unwrap();
+                    // The proxy may already have closed the connection.
+                    let _ = client.write_all(second.as_bytes()).await;
+                }
+                let reply = answer(&mut client).await;
+                let got = seen.await.unwrap();
+                assert!(got.starts_with("POST /one "), "{got}");
+                assert!(got.ends_with(sent_on), "{extra:?} {pipelined}: {got}");
+                assert!(!got.contains("/two"), "{extra:?} {pipelined}: {got}");
+                assert!(!got.contains("test-marker-token"), "{extra:?} {pipelined}: {got}");
+                assert!(got.contains("\r\nConnection: close\r\n"), "{got}");
+                assert!(!got.contains("keep-alive"), "{got}");
+                assert!(reply.ends_with("ok"), "{reply}");
+                proxy.shutdown();
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn a_body_length_two_readers_could_disagree_on_is_refused() {
+        for headers in [
+            "Content-Length: 5\r\nContent-Length: 6\r\n",
+            "Content-Length: +5\r\n",
+            "Content-Length: 5\r\nTransfer-Encoding: chunked\r\n",
+            "Transfer-Encoding: gzip, chunked\r\n",
+            "X-Note: a\r\n b\r\n",
+        ] {
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client
+                .write_all(
+                    format!("POST http://127.0.0.1:9/ HTTP/1.1\r\nProxy-Authorization: Bearer test-marker-token\r\n{headers}\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let reply = answer(&mut client).await;
+            assert!(reply.starts_with("HTTP/1.1 400 "), "{headers:?}: {reply}");
+            proxy.shutdown();
+        }
+    }
+
+    /// A plain-HTTP WebSocket still opens, and only once the destination agrees.
+    #[tokio::test]
+    async fn an_upgraded_connection_carries_traffic_both_ways() {
+        for (response, switched) in [
+            (&b"HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\n\r\nserver-frame"[..], true),
+            (&b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\n\r\n"[..], false),
+        ] {
+            let (port, seen) = recording_upstream(b"\r\n\r\n", response).await;
+            let proxy = token_proxy().await;
+            let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+            client
+                .write_all(
+                    format!("GET http://127.0.0.1:{port}/ws HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nProxy-Authorization: Bearer test-marker-token\r\nUpgrade: websocket\r\nConnection: keep-alive, Upgrade\r\n\r\n")
+                        .as_bytes(),
+                )
+                .await
+                .unwrap();
+            let mut status = [0u8; 12];
+            client.read_exact(&mut status).await.unwrap();
+            let _ = client.write_all(b"client-frame").await;
+            let _ = client.shutdown().await;
+            let rest = answer(&mut client).await;
+            let got = seen.await.unwrap();
+            assert!(got.contains("\r\nConnection: Upgrade\r\n"), "{got}");
+            assert!(!got.contains("test-marker-token"), "{got}");
+            assert_eq!(got.ends_with("client-frame"), switched, "{got}");
+            assert_eq!(rest.ends_with("server-frame"), switched, "{rest}");
+            proxy.shutdown();
+        }
     }
 }
