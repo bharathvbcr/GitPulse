@@ -654,6 +654,7 @@ export class GraphRenderer {
     scrollOffset: number = 0,
     avatarX: number | null = null,
     rowOffset: number = 0,
+    crossingEdges?: readonly CrossingEdge[],
   ): GraphHit | null {
     const { nodeRadius, mergeNodeRadius, rowHeight, lineWidth, originX, laneWidth } =
       this.config;
@@ -710,6 +711,26 @@ export class GraphRenderer {
                 ? rows[inFlight.target]
                 : null,
           };
+        }
+        if (crossingEdges && crossingEdges.length > 0) {
+          const sliceEnd = rowOffset + rows.length;
+          for (const ce of crossingEdges) {
+            if (ce.is_merge) continue;
+            if (ce.from_lane !== probeLane || ce.from_lane === ce.to_lane) continue;
+            if (ce.child_row < rowOffset || ce.child_row >= sliceEnd) continue;
+            if (idx > ce.child_row && idx < ce.target_row) {
+              const childLocal = ce.child_row - rowOffset;
+              const targetLocal = ce.target_row - rowOffset;
+              return {
+                kind: "connector",
+                row: rows[childLocal],
+                connectorTarget:
+                  targetLocal >= 0 && targetLocal < rows.length
+                    ? rows[targetLocal]
+                    : null,
+              };
+            }
+          }
         }
       }
     }
@@ -979,9 +1000,11 @@ export class GraphRenderer {
     //    that closes stays straight until it arrives at its parent — which is
     //    what makes a dense graph readable rather than a bundle of diagonals.
     if (!options.emphasisOnly) {
-      // Crossing edges supplied by server-side viewport slicing: edges whose
-      // child row sits strictly above `rowOffset` and whose target lands in or
-      // crosses past this viewport.
+      // Crossing edges supplied by server-side viewport slicing: during static
+      // strip passes only draw edges whose child row sits strictly above
+      // `rowOffset`, since short bottom-exiting edges starting inside the slice
+      // are already drawn by the per-row loop below (and long ones are owned by
+      // drawLongConnectors).
       if (options.crossingEdges && options.crossingEdges.length > 0) {
         const appearance = theme.appearance ?? "dark";
         for (const edge of options.crossingEdges) {
@@ -1498,7 +1521,13 @@ export class GraphRenderer {
     const edges: VisibleLongEdge[] = [];
     if (options?.crossingEdges && options.crossingEdges.length > 0) {
       for (const ce of options.crossingEdges) {
-        if (ce.child_row >= rowOffset) continue;
+        const isTopCrossing = ce.child_row < rowOffset;
+        const isBottomExitingLong =
+          ce.child_row >= rowOffset &&
+          ce.child_row < sliceEnd &&
+          ce.target_row >= sliceEnd &&
+          ce.target_row - ce.child_row > LOOKBACK_ROWS;
+        if (!isTopCrossing && !isBottomExitingLong) continue;
         if (ce.child_row >= hi || ce.target_row < lo) continue;
         const yFrom = calcY(ce.child_row);
         const yTo = calcY(ce.target_row);

@@ -1772,6 +1772,35 @@ mod tests {
         let viewport_slice = slice_session.slice(2, 3);
         let viewport_slice_bytes = encode_commit_graph_slice(&viewport_slice);
 
+        // Build a 6-commit history where row 1 (on lane 1) has a closing edge to row 4 (on lane 0,
+        // offset 3 > 1), so slicing [1..3) includes both top-crossing and bottom-exiting closing edges.
+        let bottom_exit_commits = vec![
+            commit(sha(25), vec![sha(23), sha(24)], "Merge branch", "Ada"),
+            commit(sha(24), vec![sha(21)], "branch tip", "Grace"),
+            commit(sha(23), vec![sha(22)], "main 1", "Ada"),
+            commit(sha(22), vec![sha(21)], "main 2", "Ada"),
+            commit(sha(21), vec![sha(20)], "shared base", "Ada"),
+            commit(sha(20), vec![], "root", "Linus"),
+        ];
+        let bottom_exit_hint = MainlineHint {
+            branch_tips: vec![sha(25)],
+            fallback_tip: Some(sha(25)),
+        };
+        let bottom_exit_rows =
+            LaneSolver::new(12).solve_with_mainline(bottom_exit_commits, &bottom_exit_hint);
+        let bottom_exit_session = crate::graph::SolvedGraphSession::new(
+            "gh-parity-bottom-exit".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/parity-bottom".to_string(),
+                view_key: 8,
+                graph_token: Some("tok-parity-bottom".to_string()),
+            },
+            bottom_exit_rows,
+        );
+        let viewport_slice_bottom_exiting = bottom_exit_session.slice(1, 2);
+        let viewport_slice_bottom_exiting_bytes =
+            encode_commit_graph_slice(&viewport_slice_bottom_exiting);
+
         let fixture = serde_json::json!({
             "multi_branch": {
                 "expected": fixture_payload_json(&multi_rows, &multi_meta),
@@ -1792,6 +1821,10 @@ mod tests {
             "viewport_slice": {
                 "expected": serde_json::to_value(&viewport_slice).expect("serialize viewport slice fixture"),
                 "binary_hex": bytes_to_hex(&viewport_slice_bytes),
+            },
+            "viewport_slice_bottom_exiting": {
+                "expected": serde_json::to_value(&viewport_slice_bottom_exiting).expect("serialize bottom-exiting viewport slice fixture"),
+                "binary_hex": bytes_to_hex(&viewport_slice_bottom_exiting_bytes),
             },
         });
 
@@ -1953,6 +1986,48 @@ mod tests {
         assert_eq!(decoded_raw.meta.crossing_edges, slice.crossing_edges);
 
         let round_tripped = decode_commit_graph_slice(&bytes).expect("decode commit graph slice");
+        assert_eq!(round_tripped, slice);
+    }
+
+    #[test]
+    fn round_trips_viewport_slice_with_bottom_exiting_crossing_edges() {
+        let commits = vec![
+            commit(sha(25), vec![sha(23), sha(24)], "Merge branch", "Ada"),
+            commit(sha(24), vec![sha(21)], "branch tip", "Grace"),
+            commit(sha(23), vec![sha(22)], "main 1", "Ada"),
+            commit(sha(22), vec![sha(21)], "main 2", "Ada"),
+            commit(sha(21), vec![sha(20)], "shared base", "Ada"),
+            commit(sha(20), vec![], "root", "Linus"),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec![sha(25)],
+            fallback_tip: Some(sha(25)),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(commits, &hint);
+        let session = crate::graph::SolvedGraphSession::new(
+            "gh-slice-bottom".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/repo-bottom".to_string(),
+                view_key: 43,
+                graph_token: Some("tok-slice-bottom".to_string()),
+            },
+            rows,
+        );
+        let slice = session.slice(1, 2);
+        let slice_end = slice.start_row + slice.rows.len();
+        assert!(
+            slice
+                .crossing_edges
+                .iter()
+                .any(|e| e.child_row >= slice.start_row
+                    && e.child_row < slice_end
+                    && e.target_row >= slice_end),
+            "expected at least one bottom-exiting closing edge in crossing_edges"
+        );
+
+        let bytes = encode_commit_graph_slice(&slice);
+        let round_tripped =
+            decode_commit_graph_slice(&bytes).expect("decode bottom-exiting commit graph slice");
         assert_eq!(round_tripped, slice);
     }
 }
