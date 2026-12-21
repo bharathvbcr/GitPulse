@@ -31,6 +31,7 @@
     runInstallStack,
     runVerify,
     setupOutcome,
+    setupStackOutcome,
     setWizardPreset,
     setWizardStep,
     setWizardTool,
@@ -72,6 +73,7 @@
   const installing = onboardingStore.installing;
   const progressLine = onboardingStore.progressLine;
   const lastOutcome = onboardingStore.lastOutcome;
+  const verifyByTool = onboardingStore.verifyByTool;
   const verify = onboardingStore.verify;
   const verifying = onboardingStore.verifying;
   const loadError = onboardingStore.loadError;
@@ -228,7 +230,16 @@
     closeSetupWizard();
   }
 
-  const outcome = $derived(setupOutcome($verify, $wizard.tool));
+  const stackTools = $derived<ExternalTool[]>(
+    $stackInstall.failed && !$stackInstall.completed.includes($stackInstall.failed.tool)
+      ? [...$stackInstall.completed, $stackInstall.failed.tool]
+      : $stackInstall.completed,
+  );
+  const outcome = $derived(
+    stackTools.length > 0
+      ? setupStackOutcome($verifyByTool, stackTools)
+      : setupOutcome($verify, $wizard.tool),
+  );
 </script>
 
 {#snippet readFailure()}
@@ -889,13 +900,22 @@
             <div class="grid gap-2 sm:grid-cols-2">
               {#each (["devmap", "manvi"] as ExternalTool[]) as toolId (toolId)}
                 {@const st = toolId === "devmap" ? $status.devmap : $status.manvi}
+                {@const report = $verifyByTool[toolId]}
                 <div class="rounded-xl border border-edge bg-background/50 px-3 py-2 flex items-center justify-between gap-2">
                   <div class="min-w-0">
                     <div class="font-mono text-meta text-textPrimary font-medium">{toolId}</div>
                     <div class="text-micro text-textMuted truncate">{st.installed ? (st.version ?? "Installed") : "Not installed"}</div>
                   </div>
-                  <span class="gp-chip text-micro" data-tone={st.installed ? "ok" : "warn"} data-kind="label">
-                    {st.installed ? "Ready" : "Missing"}
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={report ? (report.ok ? "ok" : "warn") : st.installed ? "ok" : "warn"}
+                    data-kind="label"
+                  >
+                    {#if report}
+                      {report.ok ? "Verified" : "Verify failed"}
+                    {:else}
+                      {st.installed ? "Ready" : "Missing"}
+                    {/if}
                   </span>
                 </div>
               {/each}
