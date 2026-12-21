@@ -70,7 +70,11 @@ const lastOutcome = writable<InstallOutcome | null>(null);
 const progressLine = writable<string | null>(null);
 const preflight = writable<PreflightReport | null>(null);
 const ladder = writable<LadderAssessment | null>(null);
-const verify = writable<VerifyReport | null>(null);
+const verifyByTool = writable<Record<ExternalTool, VerifyReport | null>>({
+  devmap: null,
+  manvi: null,
+});
+const verify = derived([verifyByTool, wizard], ([$verifyByTool, $wizard]) => $verifyByTool[$wizard.tool]);
 /** DevCouncil suite component inventory (devmap, dcstore, dcverify, dcgrep, manvi). */
 const suite = writable<SuiteReport | null>(null);
 const stackInstall = writable<StackInstallState>({
@@ -107,6 +111,7 @@ export const onboardingStore = {
   progressLine,
   preflight,
   ladder,
+  verifyByTool,
   verify,
   verifying,
   actionError,
@@ -276,7 +281,8 @@ export async function runInstall(
       void loadLadderAndPreflight(tool);
     }
     if (outcome.ok) {
-      verify.set(await verifyTool(tool));
+      const report = await verifyTool(tool);
+      verifyByTool.update((current) => ({ ...current, [tool]: report }));
     }
     return outcome;
   } catch (e) {
@@ -384,12 +390,22 @@ export async function runInstallStack(
       if (!(await installOne("devmap", label, preset))) {
         return false;
       }
+    } else {
+      stackInstall.update((s) => ({ ...s, currentLabel: "Verifying DevMap…" }));
+      await runVerify("devmap");
+      completed.push("devmap");
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
     if (needManvi) {
       if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
         return false;
       }
+    } else {
+      stackInstall.update((s) => ({ ...s, currentLabel: "Verifying Manvi (manvi)…" }));
+      await runVerify("manvi");
+      completed.push("manvi");
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
     await refreshToolsStatus();
@@ -459,6 +475,25 @@ export function setupOutcome(report: VerifyReport | null, tool: ExternalTool): "
   return report.ok ? "passed" : "failed";
 }
 
+/**
+ * Evaluates verification across multiple tools (e.g. after Quick Install).
+ * Fails if any checked tool failed verification, passes only when every
+ * checked tool has a passing report, and returns skipped otherwise.
+ */
+export function setupStackOutcome(
+  reports: Record<ExternalTool, VerifyReport | null>,
+  tools: ExternalTool[],
+): "passed" | "failed" | "skipped" {
+  if (tools.length === 0) return "skipped";
+  let allPassed = true;
+  for (const tool of tools) {
+    const result = setupOutcome(reports[tool] ?? null, tool);
+    if (result === "failed") return "failed";
+    if (result !== "passed") allPassed = false;
+  }
+  return allPassed ? "passed" : "skipped";
+}
+
 /** Completes setup and closes the wizard; stays open and says why when it cannot. */
 export async function finishSetup(): Promise<boolean> {
   actionError.set(null);
@@ -477,8 +512,10 @@ export async function runVerify(tool: ExternalTool) {
   verifying.set(true);
   actionError.set(null);
   try {
-    verify.set(await verifyTool(tool));
+    const report = await verifyTool(tool);
+    verifyByTool.update((current) => ({ ...current, [tool]: report }));
   } catch (e) {
+    verifyByTool.update((current) => ({ ...current, [tool]: null }));
     actionError.set(`Verify couldn't run: ${formatError(e)}`);
   } finally {
     verifying.set(false);

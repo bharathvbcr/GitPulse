@@ -21,6 +21,7 @@ import {
   runInstallStack,
   runVerify,
   setupOutcome,
+  setupStackOutcome,
   setWizardStep,
   setWizardTool,
   setWizardPreset,
@@ -40,7 +41,14 @@ vi.mock("@tauri-apps/api/event", () => ({
 
 beforeEach(() => {
   vi.mocked(invoke).mockReset();
-  closeSetupWizard();
+  onboardingStore.wizard.set({
+    open: false,
+    tool: "devmap",
+    step: "explain",
+    focusToolOnly: false,
+    preset: "devmap",
+  });
+  onboardingStore.verifyByTool.set({ devmap: null, manvi: null });
 });
 
 const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
@@ -48,7 +56,7 @@ const flush = () => new Promise((resolve) => setTimeout(resolve, 0));
 describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
   beforeEach(() => {
     onboardingStore.config.set(null);
-    onboardingStore.verify.set(null);
+    onboardingStore.verifyByTool.set({ devmap: null, manvi: null });
     onboardingStore.loadError.set(null);
     onboardingStore.actionError.set(null);
     onboardingStore.verifying.set(false);
@@ -308,6 +316,41 @@ describe("failed reads and actions are shown, not swallowed (SO-2)", () => {
     expect(setupOutcome(report("devmap", false), "devmap")).toBe("failed");
     expect(setupOutcome(report("devmap", true), "devmap")).toBe("passed");
   });
+
+  it("setupStackOutcome requires all checked tools to pass and prioritizes failures over skipped", () => {
+    const report = (tool: "devmap" | "manvi", ok: boolean) => ({ tool, ok, binary: null, detail: "" }) as never;
+    expect(setupStackOutcome({ devmap: null, manvi: null }, [])).toBe("skipped");
+    expect(
+      setupStackOutcome({ devmap: report("devmap", true), manvi: report("manvi", true) }, ["devmap", "manvi"]),
+    ).toBe("passed");
+    expect(
+      setupStackOutcome({ devmap: report("devmap", true), manvi: null }, ["devmap", "manvi"]),
+    ).toBe("skipped");
+    expect(
+      setupStackOutcome({ devmap: report("devmap", false), manvi: report("manvi", true) }, ["devmap", "manvi"]),
+    ).toBe("failed");
+    expect(
+      setupStackOutcome({ devmap: null, manvi: report("manvi", false) }, ["devmap", "manvi"]),
+    ).toBe("failed");
+  });
+
+  it("runVerify rejection or failure updates only that tool's entry and preserves the other tool's report", async () => {
+    vi.mocked(invoke).mockResolvedValueOnce({ tool: "devmap", ok: true, binary: "/bin/devmap", detail: "ok" });
+    await runVerify("devmap");
+    vi.mocked(invoke).mockResolvedValueOnce({ tool: "manvi", ok: true, binary: "/bin/manvi", detail: "ok" });
+    await runVerify("manvi");
+
+    vi.mocked(invoke).mockResolvedValueOnce({ tool: "manvi", ok: false, binary: "/bin/manvi", detail: "bad schema" });
+    await runVerify("manvi");
+    expect(get(onboardingStore.verifyByTool).devmap?.ok).toBe(true);
+    expect(get(onboardingStore.verifyByTool).manvi?.ok).toBe(false);
+
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("manvi crashed"));
+    await runVerify("manvi");
+    expect(get(onboardingStore.verifyByTool).devmap?.ok).toBe(true);
+    expect(get(onboardingStore.verifyByTool).manvi).toBeNull();
+    expect(get(onboardingStore.actionError)).toContain("manvi crashed");
+  });
 });
 
 describe("onboardingStore", () => {
@@ -511,7 +554,7 @@ describe("bestInstallRung & stack install", () => {
     onboardingStore.status.set(null);
     onboardingStore.suite.set(null);
     onboardingStore.lastOutcome.set(null);
-    onboardingStore.verify.set(null);
+    onboardingStore.verifyByTool.set({ devmap: null, manvi: null });
     onboardingStore.stackInstall.set({ active: false, currentLabel: null, completed: [], failed: null });
   });
 
@@ -638,6 +681,162 @@ describe("bestInstallRung & stack install", () => {
       ["cmd_external_tool_install", { tool: "manvi", rung: "local_checkout" }],
     ]);
     expect(get(onboardingStore.stackInstall).failed).toBeNull();
+    expect(get(onboardingStore.stackInstall).completed).toEqual(["devmap", "manvi"]);
+    expect(get(onboardingStore.verifyByTool).devmap?.tool).toBe("devmap");
+    expect(get(onboardingStore.verifyByTool).devmap?.ok).toBe(true);
+    expect(get(onboardingStore.verifyByTool).manvi?.tool).toBe("manvi");
+    expect(get(onboardingStore.verifyByTool).manvi?.ok).toBe(true);
+    // Derived verify tracks the active wizard tool across switches.
+    expect(get(onboardingStore.verify)?.tool).toBe("devmap");
+    expect(setupOutcome(get(onboardingStore.verify), "devmap")).toBe("passed");
+    expect(
+      setupStackOutcome(get(onboardingStore.verifyByTool), get(onboardingStore.stackInstall).completed),
+    ).toBe("passed");
+    setWizardTool("manvi");
+    expect(get(onboardingStore.verify)?.tool).toBe("manvi");
+    setWizardTool("devmap");
+    expect(get(onboardingStore.verify)?.tool).toBe("devmap");
+  });
+
+  it("runInstallStack verifies already-installed tool during partial Quick Install", async () => {
+    let manviInstalled = false;
+    vi.mocked(invoke).mockImplementation(async (cmd: string, rawArgs?: unknown) => {
+      const args = rawArgs as { tool?: string } | undefined;
+      if (cmd === "cmd_external_tools_status") {
+        return {
+          devmap: { tool: "devmap", installed: true },
+          manvi: { tool: "manvi", installed: manviInstalled },
+        };
+      }
+      if (cmd === "cmd_devcouncil_suite_status") {
+        return {
+          suite: {
+            components: [
+              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: true, path: "/bin/devmap", version: { kind: "available", detail: "1.0.0" }, reason: null, presets: ["analysis"] },
+              { id: "dcstore", label: "dcstore", need: "host_resolved", purpose: "", installed: true, path: "/bin/dcstore", version: { kind: "available", detail: "1.0.0" }, reason: null, presets: ["analysis"] },
+              { id: "dcverify", label: "dcverify", need: "host_resolved", purpose: "", installed: true, path: "/bin/dcverify", version: { kind: "available", detail: "1.0.0" }, reason: null, presets: ["analysis"] },
+              { id: "dcgrep", label: "dcgrep", need: "host_resolved", purpose: "", installed: true, path: "/bin/dcgrep", version: { kind: "available", detail: "1.0.0" }, reason: null, presets: ["analysis"] },
+            ],
+            presets: [],
+            complete: manviInstalled,
+          },
+          doctor: null,
+          doctor_reason: "no repo",
+          warnings: [],
+        };
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return {
+          tool: args?.tool,
+          selected: "local_checkout",
+          rungs: [{ rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" }],
+        };
+      }
+      if (cmd === "cmd_external_tool_install") {
+        manviInstalled = true;
+        return {
+          tool: "manvi",
+          ok: true,
+          binary: "/bin/manvi",
+          lookup: "path_search",
+          version: "1.0.0",
+          source_used: null,
+          command: "install",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        };
+      }
+      if (cmd === "cmd_tool_verify") {
+        return { tool: args?.tool, ok: true, binary: `/bin/${args?.tool}`, detail: "ok" };
+      }
+      return {};
+    });
+
+    await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
+    const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
+    expect(installCalls).toEqual([["cmd_external_tool_install", { tool: "manvi", rung: "local_checkout" }]]);
+    expect(get(onboardingStore.stackInstall).completed).toEqual(["devmap", "manvi"]);
+    expect(get(onboardingStore.verifyByTool).devmap?.ok).toBe(true);
+    expect(get(onboardingStore.verifyByTool).manvi?.ok).toBe(true);
+    expect(
+      setupStackOutcome(get(onboardingStore.verifyByTool), get(onboardingStore.stackInstall).completed),
+    ).toBe("passed");
+  });
+
+  it("runInstallStack preserves passing devmap report and surfaces failed stack outcome when manvi verify fails", async () => {
+    const installedTools: string[] = [];
+    vi.mocked(invoke).mockImplementation(async (cmd: string, rawArgs?: unknown) => {
+      const args = rawArgs as { tool?: string } | undefined;
+      if (cmd === "cmd_external_tools_status") {
+        return {
+          devmap: { tool: "devmap", installed: installedTools.includes("devmap") },
+          manvi: { tool: "manvi", installed: installedTools.includes("manvi") },
+        };
+      }
+      if (cmd === "cmd_devcouncil_suite_status") {
+        const hasDev = installedTools.includes("devmap");
+        return {
+          suite: {
+            components: [
+              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              { id: "dcstore", label: "dcstore", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              { id: "dcverify", label: "dcverify", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+              { id: "dcgrep", label: "dcgrep", need: "host_resolved", purpose: "", installed: hasDev, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+            ],
+            presets: [],
+            complete: false,
+          },
+          doctor: null,
+          doctor_reason: "no repo",
+          warnings: [],
+        };
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return {
+          tool: args?.tool,
+          selected: "local_checkout",
+          rungs: [{ rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" }],
+        };
+      }
+      if (cmd === "cmd_external_tool_install") {
+        installedTools.push(args?.tool ?? "");
+        return {
+          tool: args?.tool,
+          ok: true,
+          binary: `/bin/${args?.tool}`,
+          lookup: "path_search",
+          version: "1.0.0",
+          source_used: null,
+          command: "install",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        };
+      }
+      if (cmd === "cmd_tool_verify") {
+        return {
+          tool: args?.tool,
+          ok: args?.tool === "devmap",
+          binary: `/bin/${args?.tool}`,
+          detail: args?.tool === "devmap" ? "ok" : "protocol mismatch",
+        };
+      }
+      return {};
+    });
+
+    await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(true);
+    expect(get(onboardingStore.verifyByTool).devmap?.ok).toBe(true);
+    expect(get(onboardingStore.verifyByTool).manvi?.ok).toBe(false);
+    expect(
+      setupStackOutcome(get(onboardingStore.verifyByTool), get(onboardingStore.stackInstall).completed),
+    ).toBe("failed");
   });
 
   it("runInstallStack stops on first failure without installing manvi", async () => {

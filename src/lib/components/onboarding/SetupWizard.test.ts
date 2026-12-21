@@ -55,6 +55,15 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
     expect(source).toContain("setup-verify-result");
   });
 
+  it("uses per-tool verification reports on the Verify and Done steps", () => {
+    expect(source).toContain("const verifyByTool = onboardingStore.verifyByTool;");
+    expect(source).toContain("const verify = onboardingStore.verify;");
+    expect(source).toContain("setupStackOutcome($verifyByTool, stackTools)");
+    expect(source).toContain("setupOutcome($verify, $wizard.tool)");
+    expect(source).toContain("$verifyByTool[toolId]");
+    expect(source).toContain("{#if $verify && $verify.tool === $wizard.tool}");
+  });
+
   it("runs the documented command through Console, not the Manvi action gate", () => {
     expect(source).toContain("enqueueConsoleLaunch");
     expect(source).toContain("repoStore.setTerminalOpen(true)");
