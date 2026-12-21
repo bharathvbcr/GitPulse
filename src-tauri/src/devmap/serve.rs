@@ -1242,33 +1242,6 @@ pub fn call_mcp_tool_uncached(
     parse_mcp_tool_call_response(&raw_stdout, MCP_TOOL_CALL_ID)
 }
 
-/// Delegate `devmap_merge_queue_plan` to `devmap-serve` over MCP when the
-/// in-process `devmap-query` build lacks tree-sitter AST grammars.
-pub fn plan_merge_queue_via_mcp(
-    repo: &Path,
-    targets: &[String],
-    base_ref: Option<&str>,
-    limit: usize,
-    max_targets: usize,
-    timeout: Duration,
-) -> Result<devmap_query::MergeQueuePlanReport, CommandError> {
-    let mut args = serde_json::json!({
-        "repo_path": repo.to_string_lossy(),
-        "targets": targets,
-        "limit": limit.clamp(1, 128),
-        "max_targets": max_targets.clamp(1, 32),
-    });
-    if let Some(base) = base_ref.map(str::trim).filter(|s| !s.is_empty()) {
-        args["base_ref"] = serde_json::Value::String(base.to_string());
-    }
-    let payload = call_mcp_tool(repo, "devmap_merge_queue_plan", args, timeout)?;
-    serde_json::from_value(payload).map_err(|e| {
-        CommandError::from(format!(
-            "failed to deserialize devmap_merge_queue_plan MCP report: {e}"
-        ))
-    })
-}
-
 /// Is a daemon maintaining this repository's index right now?
 ///
 /// Trust-gated like every other path that runs a tool against a repository.

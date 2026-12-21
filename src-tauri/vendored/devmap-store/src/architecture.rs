@@ -361,9 +361,10 @@ pub fn derive_generation_architecture_incremental(
     deleted_files: &BTreeSet<String>,
     communities_changed: bool,
 ) -> StoredArchitecture {
+    let _ = prev_extractions;
     if communities_changed
         || !deleted_files.is_empty()
-        || prev_extractions.len() != new_extractions.len()
+        || prev_arch.files.len() != new_extractions.len()
         || affected_files.len() > (new_extractions.len() / 4).max(32)
     {
         return derive_generation_architecture(

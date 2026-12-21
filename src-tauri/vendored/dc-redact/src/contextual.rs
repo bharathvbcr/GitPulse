@@ -95,7 +95,12 @@ const SHELL_USERINFO_FLAGS: [&str; 4] = ["--proxy-user", "--userpass", "--user",
 pub fn redact_contextual(text: &str) -> String {
     let stage1 = redact_contextual_pass(Cow::Borrowed(text));
     let stage2 = redact_vendor_segments(stage1);
-    redact_userinfo_tokens(stage2).into_owned()
+    let stage3 = redact_userinfo_tokens(stage2);
+    if contains_secret(&stage3) {
+        redact_secrets(&stage3)
+    } else {
+        stage3.into_owned()
+    }
 }
 
 /// Detects a contextual credential on `line` (used by `find_secret_with_mode`

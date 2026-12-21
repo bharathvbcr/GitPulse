@@ -10,47 +10,33 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use super::deps::{self, BucketSet, TableId, TrackedMap, TrackedVec};
-use super::{LangFamily, Resolver};
+use super::Resolver;
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV02";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV03";
 
-/// Per-file index metadata recorded during [`Resolver::index_extractions`] and
-/// maintained by [`Resolver::update_extractions_delta`].
+/// Lightweight per-file surface digest recorded during
+/// [`Resolver::index_extractions`] and maintained by
+/// [`Resolver::update_extractions_delta`].
 ///
-/// Tracks:
-/// 1. `language` / `family` and `global_surface_hash` — if a changed file
-///    mutates any cross-file global table (reexports, heritage/supertypes,
-///    Rust globs/macros/mod-graph/deref/blanket/slice_impls/aliased, Python
-///    dynamic `__all__`/star-imports, Go model, Svelte store types, structural
-///    types, seam targets, parse-loss state, etc.), `update_extractions_delta`
-///    returns `DeltaIndexOutcome::FallbackRequired` cleanly.
-/// 2. The exact keys this file contributed to shared (non-file-keyed) tables so
-///    those contributions can be removed in O(symbols_in_file) time without
-///    scanning the whole corpus.
+/// Tracks only the pre-flight validation state (`language`,
+/// `global_surface_hash`, and `exported_names_hash`):
+/// - If a changed file mutates any cross-file global table (reexports,
+///   heritage/supertypes, Rust globs/macros/mod-graph/deref/blanket/
+///   slice_impls/aliased, Python dynamic `__all__`/star-imports, Go model,
+///   Svelte store types, structural types, seam targets, parse-loss state,
+///   etc.), `update_extractions_delta` returns
+///   `DeltaIndexOutcome::FallbackRequired` cleanly.
+/// - Per-file shared-table key lists are **not** retained inside [`Resolver`];
+///   they are computed on demand for changed files only from their prior
+///   cached [`devmap_extract::Extraction`] rows.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct FileIndexMeta {
+pub(super) struct FileSurfaceDigest {
     pub(super) language: String,
     pub(super) global_surface_hash: u64,
     /// Hash of this file's exported symbol names (for glob-reexport target check).
     pub(super) exported_names_hash: u64,
-    /// Keys inserted into `symbol_index` by this file (both bare and qualified names).
-    pub(super) symbol_index_keys: Vec<String>,
-    /// Keys inserted into `selector_symbols` by this file.
-    pub(super) selector_keys: Vec<String>,
-    /// Keys inserted into `entry_names` by this file.
-    pub(super) entry_name_keys: Vec<String>,
-    /// Keys inserted into `type_methods` by this file.
-    pub(super) type_method_keys: Vec<(LangFamily, String, String)>,
-    /// Keys inserted into `type_fields` by this file.
-    pub(super) type_field_keys: Vec<(LangFamily, String, String)>,
-    /// Keys inserted into `go_package_symbols` by this file.
-    pub(super) go_package_symbol_keys: Vec<(String, String, String)>,
-    /// Keys inserted into `go_package_methods` by this file.
-    pub(super) go_package_method_keys: Vec<(String, String, String)>,
-    /// Keys inserted into `inert_values` by this file.
-    pub(super) inert_value_keys: Vec<String>,
 }
 
 /// Outcome of [`Resolver::update_extractions_delta`].
