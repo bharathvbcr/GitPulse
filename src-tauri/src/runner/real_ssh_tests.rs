@@ -838,10 +838,14 @@ fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
     use std::os::unix::fs::PermissionsExt as _;
     use std::sync::{Arc, Mutex};
 
-    // Locate the compiled waylode-ptyd binary under target/debug/waylode-ptyd.
-    let ptyd_bin = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("target")
-        .join("debug")
+    // The test binary sits in `<target>/<profile>/deps/`, and cargo puts the
+    // package's binaries one level up. Deriving it from here follows
+    // CARGO_TARGET_DIR instead of assuming `src-tauri/target`.
+    let ptyd_bin = std::env::current_exe()
+        .expect("test binary path")
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("test binary lives under <target>/<profile>/deps")
         .join("waylode-ptyd");
     assert!(
         ptyd_bin.is_file(),

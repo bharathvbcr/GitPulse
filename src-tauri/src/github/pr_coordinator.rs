@@ -25,6 +25,7 @@ use super::{
 };
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
+use crate::preflight_policy::{decide_gate, PreflightGateDecision, PreflightPolicyOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -123,12 +124,14 @@ pub enum PrGateAction {
 /// Result of evaluating a preflight report against [`PrGatePolicy`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrGateEvaluation {
+    pub decision: PreflightGateDecision,
     pub allowed: bool,
     pub overridden: bool,
     pub override_reason: Option<String>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub policy: PrGatePolicy,
+    pub policy_outcome: PreflightPolicyOutcome,
 }
 
 /// Recorded audit entry when a caller explicitly overrides a blocked preflight gate.
@@ -237,8 +240,9 @@ pub fn evaluate_preflight_gate(
 ) -> Result<PrGateEvaluation, CommandError> {
     let mut blockers: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = report.warnings.clone();
+    let mut downgraded_to_advisory = false;
 
-    // 1. Stale head check (merge only).
+    // 1. Empty or stale head_oid check (merge only).
     if let PrGateAction::Merge {
         number,
         expected_head_oid,
@@ -250,7 +254,7 @@ pub fn evaluate_preflight_gate(
         // than reporting what a check that ran and passed reports. No policy
         // setting relaxes it; like every blocker, only an explicit, recorded
         // `override_preflight` admits the merge.
-        if report.head_oid.is_empty() {
+        if report.head_oid.trim().is_empty() {
             let why = report
                 .mergeability
                 .reason
@@ -261,14 +265,14 @@ pub fn evaluate_preflight_gate(
                 "preflight could not read the head commit of PR #{number} ({why}), so the merge cannot be checked"
             ));
         }
-        if expected_head_oid.is_empty() {
+        if expected_head_oid.trim().is_empty() {
             blockers.push(format!(
                 "merge for PR #{number} names no reviewed head commit to pin"
             ));
         }
         if policy.block_on_stale_head
-            && !report.head_oid.is_empty()
-            && !expected_head_oid.is_empty()
+            && !report.head_oid.trim().is_empty()
+            && !expected_head_oid.trim().is_empty()
             && report.head_oid != *expected_head_oid
         {
             blockers.push(format!(
@@ -279,7 +283,7 @@ pub fn evaluate_preflight_gate(
         }
     }
 
-    // 2. Merge conflict check.
+    // 2. Mergeability check (conflict OR any non-clean state such as "unknown").
     let has_gh_conflict = report
         .blockers
         .iter()
@@ -311,7 +315,27 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_merge_conflict {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory conflict: {msg}"));
+        }
+    } else if report.mergeability.state != "clean" {
+        let detail = report
+            .mergeability
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let msg = format!(
+            "mergeability state is '{}' against {}{detail}",
+            report.mergeability.state, report.base_ref
+        );
+        if matches!(action, PrGateAction::Merge { .. }) || policy.block_on_merge_conflict {
+            blockers.push(msg);
+        } else {
+            downgraded_to_advisory = true;
+            warnings.push(format!("Advisory mergeability: {msg}"));
         }
     }
 
@@ -331,6 +355,7 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_failing_checks {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory CI failure: {msg}"));
         }
     }
@@ -341,6 +366,7 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_failed_ci_local && !policy.advisory_ci_local {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory ci_local: {msg}"));
         }
     }
@@ -361,6 +387,7 @@ pub fn evaluate_preflight_gate(
     // while preserving structural blockers (e.g. detached HEAD or head == base).
     if let PrGateAction::Create { is_draft: true, .. } = action {
         if policy.allow_draft_pr_bypass && !blockers.is_empty() {
+            downgraded_to_advisory = true;
             for b in blockers.drain(..) {
                 warnings.push(format!("Draft PR advisory: {b}"));
             }
@@ -369,38 +396,69 @@ pub fn evaluate_preflight_gate(
 
     blockers.extend(structural_blockers);
 
-    let clean_reason = sanitize_override_reason(override_reason);
-
+    // 6. Fail-closed catch-all on the overall verdict. Only `ready` and `warn`
+    // pass on their own; `blocked` passes only when this policy itself made
+    // what blocked it advisory; `unknown` and any verdict this build does not
+    // know refuse.
     if blockers.is_empty() {
-        return Ok(PrGateEvaluation {
-            allowed: true,
-            overridden: false,
-            override_reason: None,
-            blockers,
-            warnings,
-            policy: policy.clone(),
-        });
+        match report.verdict.as_str() {
+            "ready" | "warn" => {}
+            "blocked" if downgraded_to_advisory => {}
+            "blocked" => {
+                blockers.push("preflight verdict is 'blocked'; refusing fail-closed".to_string())
+            }
+            other => blockers.push(format!(
+                "preflight verdict is '{other}' (must be 'ready' or 'warn'); refusing fail-closed"
+            )),
+        }
     }
 
-    if override_preflight {
-        return Ok(PrGateEvaluation {
-            allowed: true,
-            overridden: true,
-            override_reason: clean_reason,
-            blockers,
-            warnings,
-            policy: policy.clone(),
-        });
-    }
-
+    let clean_reason = sanitize_override_reason(override_reason);
     let action_desc = match action {
         PrGateAction::Create { base_ref, .. } => format!("PR creation into {base_ref}"),
         PrGateAction::Merge { number, .. } => format!("merge for PR #{number}"),
     };
-    Err(CommandError::plain(format!(
-        "Preflight gate refused {action_desc}: {}. Resolve blockers or pass override_preflight=true.",
-        blockers.join("; ")
-    )))
+    let refusal_code = if !matches!(report.verdict.as_str(), "ready" | "warn" | "blocked")
+        || report.mergeability.state != "clean" && report.mergeability.state != "conflict"
+    {
+        "preflight_unknown"
+    } else {
+        "preflight_blocked"
+    };
+    let refusal_reason = if blockers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Preflight gate refused {action_desc}: {}. Resolve blockers or pass override_preflight=true.",
+            blockers.join("; ")
+        )
+    };
+
+    let policy_outcome = decide_gate(
+        blockers.clone(),
+        warnings.clone(),
+        true,
+        override_preflight,
+        clean_reason.clone(),
+        refusal_code,
+        refusal_reason.clone(),
+        "Resolve blockers or pass override_preflight=true.",
+    );
+
+    if policy_outcome.allowed {
+        return Ok(PrGateEvaluation {
+            decision: policy_outcome.decision,
+            allowed: true,
+            overridden: policy_outcome.overridden,
+            override_reason: policy_outcome.override_reason.clone(),
+            blockers,
+            warnings,
+            policy: policy.clone(),
+            policy_outcome,
+        });
+    }
+
+    Err(CommandError::plain(refusal_reason))
 }
 
 // ---------------------------------------------------------------------------
@@ -1489,6 +1547,89 @@ mod tests {
                 .unwrap()
                 .allowed
         );
+    }
+
+    /// The overall verdict is an allowlist: `ready` and `warn` pass, `blocked`
+    /// passes only when this policy made its cause advisory, and `unknown`,
+    /// an empty verdict or one this build does not know all refuse.
+    #[test]
+    fn gate_verdict_is_an_allowlist_with_only_the_policy_advisory_carve_out() {
+        let policy = PrGatePolicy::default();
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let merge = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: head.into(),
+        };
+
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &merge, false, None)
+                .unwrap()
+                .allowed
+        );
+        let mut warn = sample_preflight();
+        warn.verdict = "warn".into();
+        warn.warnings.push("1 check run(s) still pending".into());
+        assert!(evaluate_preflight_gate(&warn, &policy, &merge, false, None).is_ok());
+
+        for bad in ["blocked", "unknown", "", "Ready", "mergeable"] {
+            let mut report = sample_preflight();
+            report.verdict = bad.into();
+            let err = evaluate_preflight_gate(&report, &policy, &merge, false, None)
+                .expect_err(bad)
+                .into_message();
+            assert!(err.contains(&format!("'{bad}'")), "{bad}: {err}");
+        }
+
+        let mut unknown_merge = sample_preflight();
+        unknown_merge.mergeability.state = "unknown".into();
+        unknown_merge.mergeability.reason = Some("merge-tree timed out after 10s budget".into());
+        let err = evaluate_preflight_gate(&unknown_merge, &policy, &merge, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("'unknown'"), "{err}");
+        assert!(err.contains("10s budget"), "{err}");
+
+        let mut draft = sample_preflight();
+        draft.verdict = "blocked".into();
+        draft
+            .blockers
+            .push("Pull request is still marked as draft".into());
+        assert!(evaluate_preflight_gate(&draft, &policy, &merge, false, None).is_err());
+
+        // A failing check the policy makes advisory leaves the verdict
+        // `blocked`; that, and only that, passes the catch-all.
+        let mut failing = sample_preflight();
+        failing.verdict = "blocked".into();
+        failing
+            .failing_checks
+            .push(crate::github::PullRequestCheckRun {
+                name: "clippy".into(),
+                status: "COMPLETED".into(),
+                conclusion: "FAILURE".into(),
+                check_run_id: Some(12),
+                details_url: String::new(),
+                workflow_name: "CI".into(),
+                bucket: "fail".into(),
+            });
+        assert!(evaluate_preflight_gate(&failing, &policy, &merge, false, None).is_err());
+        let advisory = PrGatePolicy {
+            block_on_failing_checks: false,
+            ..PrGatePolicy::default()
+        };
+        let eval = evaluate_preflight_gate(&failing, &advisory, &merge, false, None).unwrap();
+        assert!(eval.allowed && !eval.overridden);
+        assert!(eval
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Advisory CI failure")));
+
+        // An explicit, recorded override still admits a refused verdict.
+        let mut unknown = sample_preflight();
+        unknown.verdict = "unknown".into();
+        let eval =
+            evaluate_preflight_gate(&unknown, &policy, &merge, true, Some("verified by hand"))
+                .unwrap();
+        assert!(eval.allowed && eval.overridden);
     }
 
     #[test]

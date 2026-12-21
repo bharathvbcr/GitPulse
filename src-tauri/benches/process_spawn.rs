@@ -214,7 +214,7 @@ fn background_band(resident: &[u8], samples: usize, warmup: usize) -> Vec<common
                 None => child.wait(),
             };
             let total_ns = started.elapsed().as_nanos() as f64;
-            let ok = u64::from(status.map_or(false, |s| s.success()));
+            let ok = u64::from(status.is_ok_and(|s| s.success()));
             Sample::default()
                 .elapsed(spawned)
                 .counter("reaped", ok)

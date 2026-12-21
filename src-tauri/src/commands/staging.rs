@@ -116,6 +116,9 @@ pub(super) fn secret_policy(allow_secrets: Option<bool>) -> SecretPolicy {
 
 /// Commits the index, after the harness's command gate has judged the exact
 /// command line this would run and the secret scan has read what it adds.
+// One IPC parameter per option the commit view sends; grouping them would change
+// the invoke shape that `check:ipc` pins.
+#[allow(clippy::too_many_arguments)]
 #[tauri::command(async)]
 pub async fn cmd_commit(
     repo_path: String,

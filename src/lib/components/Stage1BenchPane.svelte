@@ -46,6 +46,6 @@
     overflow: hidden;
     display: flex;
     flex-direction: column;
-    background: var(--bg-canvas, #0d1117);
+    background: var(--bg-main);
   }
 </style>

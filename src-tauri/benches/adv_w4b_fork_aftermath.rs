@@ -31,7 +31,7 @@ mod common;
 
 #[cfg(target_os = "macos")]
 fn main() {
-    use common::{Case, Report, Row, Sample};
+    use common::{Report, Row};
     use std::collections::BTreeMap;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -191,8 +191,6 @@ fn main() {
         make_row("fg after bg, 5 ms later", fg_after_bg_later),
         make_row("bg spawn call", bg),
     ]);
-    let _ = Case::new;
-    let _ = Sample::default;
     std::hint::black_box(&resident);
     report.finish();
 }

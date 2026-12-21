@@ -401,8 +401,9 @@ pub async fn cmd_collision_risk(
 
 /// Evaluates the unified 3-layer pre-execution conflict gate (claims, dirty
 /// worktrees, 1-hop DevMap CSR neighbors, and ODB merge-tree / branch
-/// divergence) purely from local repository state so the desktop UI can preview
-/// preflight verdicts before launching an agent.
+/// divergence) through [`crate::preflight_policy::LaunchCoordinator`] purely
+/// from local repository state so the desktop UI can preview inferred scope,
+/// policy decisions, and preflight verdicts before launching an agent.
 #[tauri::command(async)]
 pub async fn cmd_launch_preflight(
     repo_path: String,
@@ -414,28 +415,34 @@ pub async fn cmd_launch_preflight(
     prompt_text: Option<String>,
 ) -> Result<crate::engine::agent_bus::LaunchPreflightVerdict, IpcError> {
     off_thread(move || {
-        let explicit_files = candidate_files.unwrap_or_default();
-        let explicit_symbols = candidate_symbols.unwrap_or_default();
-        let prompt_slice = prompt_text.as_deref().unwrap_or("");
-        let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
-            &repo_path,
-            &explicit_files,
-            &explicit_symbols,
-            &[prompt_slice],
-        );
-        let req = crate::engine::agent_bus::LaunchPreflightRequest {
-            repo_path,
-            checkout_path,
-            target_branch,
-            candidate_files: resolved_scope.candidate_files,
-            candidate_symbols: resolved_scope.candidate_symbols,
-            scope_source: resolved_scope.source,
-            exclude_agent_id: None,
-            exclude_session_id: None,
-            exclude_run_id: None,
-            isolate_worktree: isolate_worktree.unwrap_or(false),
+        let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&repo_path);
+        let extra_text = prompt_text
+            .filter(|p| !p.trim().is_empty())
+            .into_iter()
+            .collect();
+        let gate_req = crate::preflight_policy::LaunchGateRequest {
+            preflight: crate::engine::agent_bus::LaunchPreflightRequest {
+                repo_path: repo_path.clone(),
+                checkout_path,
+                target_branch: target_branch.clone(),
+                candidate_files: candidate_files.unwrap_or_default(),
+                candidate_symbols: candidate_symbols.unwrap_or_default(),
+                scope_source: crate::preflight_policy::PreflightScopeSource::default(),
+                exclude_agent_id: None,
+                exclude_session_id: None,
+                exclude_run_id: None,
+                isolate_worktree: isolate_worktree.unwrap_or(false),
+            },
+            task_id: None,
+            task_title: None,
+            task_description: None,
+            extra_text,
+            override_conflicts: false,
+            override_reason: None,
+            caller: "ipc.cmd_launch_preflight".to_string(),
+            target_label: target_branch.unwrap_or(repo_path),
         };
-        crate::engine::agent_bus::evaluate_launch_preflight(&req)
+        coordinator.evaluate_launch(gate_req)
     })
     .await
 }

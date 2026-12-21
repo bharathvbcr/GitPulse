@@ -511,6 +511,9 @@ fn kickoff_agent_spawn_routes_to_desktop_owner_over_instance_socket() {
             "branch": "main",
             "spawn": "terminal",
             "instructions": "Implement the zero-reflow overlay pill.",
+            // A declared scope, so the isolated kickoff passes the launch gate
+            // instead of refusing as unscoped (`preflight_degraded`).
+            "claimed_symbols": ["overlay_pill"],
         }),
     )
     .expect("kickoff with spawn=terminal");
@@ -3172,6 +3175,9 @@ fn a_desktop_reply_with_no_outcome_is_not_reported_as_a_wake() {
             "branch": "main",
             "spawn": "terminal",
             "instructions": "Do the thing.",
+            // A declared scope, so the isolated kickoff passes the launch gate
+            // instead of refusing as unscoped (`preflight_degraded`).
+            "claimed_symbols": ["do_the_thing"],
         }),
     )
     .expect("kickoff with spawn=terminal");

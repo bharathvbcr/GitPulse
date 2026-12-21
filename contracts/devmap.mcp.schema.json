@@ -191,6 +191,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "no_freshness_walk": {
+            "default": false,
+            "description": "Skip the working-tree source freshness walk and return snapshot-only status with source_freshness.fresh = null.",
+            "type": "boolean"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -1207,8 +1212,30 @@
             "type": "boolean"
           },
           "kind": {
-            "description": "Dead-symbols-only filter: one symbol kind (e.g. function, method, class). Same as a single entry of kinds. Use `clone_kind` for clone types.",
-            "maxLength": 4096,
+            "description": "Dead-symbols / snapshot filter: one symbol kind (e.g. `function`, `struct`, `method`). Same as a single entry of `kinds`. Use `clone_kind` for clone types (`exact`, `structural`, `near`).",
+            "enum": [
+              "file",
+              "module",
+              "class",
+              "struct",
+              "enum",
+              "interface",
+              "trait",
+              "function",
+              "method",
+              "field",
+              "variable",
+              "route",
+              "endpoint",
+              "eventsubscriber",
+              "markupanchor",
+              "stylerule",
+              "macro",
+              "dependency",
+              "subsystem",
+              "community"
+            ],
+            "maxLength": 64,
             "minLength": 1,
             "type": "string"
           },
@@ -2205,6 +2232,53 @@
             "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA).",
             "maxLength": 4096,
             "type": "string"
+          },
+          "external_conflicts": {
+            "description": "Optional caller-supplied external (non-CSR) conflict pairs, such as results from git merge-tree.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "paths": {
+                  "description": "Conflicting file paths reported by the external conflict detector.",
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "source": {
+                  "default": "git_merge_tree",
+                  "description": "Origin of the external conflict (defaults to `git_merge_tree`).",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target_a": {
+                  "description": "First conflicting target identifier.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target_b": {
+                  "description": "Second conflicting target identifier.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target_a",
+                "target_b"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "include_merge_tree": {
+            "default": true,
+            "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix.",
+            "type": "boolean"
           },
           "limit": {
             "default": 16,

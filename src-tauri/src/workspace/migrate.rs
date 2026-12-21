@@ -31,7 +31,12 @@ const MANIFEST_ENTRY_NAME: &str = "manifest.json";
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_SUPPORTED_WORKBENCH_VERSION: i64 = 19;
+/// The newest `workbench.sqlite` schema this rebind knows how to carry. Only
+/// `work_repositories` holds paths, and it fails closed on any column it does not
+/// recognise. Moving this is a review of what the new schema stores, not a stamp
+/// bump: `a_vendored_workbench_schema_is_one_this_rebind_has_reviewed` fails when
+/// the vendored `WORKBENCH_SCHEMA` moves past it. 20 added no workbench table.
+const MAX_SUPPORTED_WORKBENCH_VERSION: i64 = 20;
 const EXPECTED_TERMINAL_LEDGER_VERSION: u64 = 1;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -2152,4 +2157,18 @@ pub fn verify_persisted_trust_at(
     repo_path: &Path,
 ) -> Result<crate::repository_trust::TrustScope, String> {
     crate::repository_trust::check_persisted_trust_at(trust_root, repo_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_SUPPORTED_WORKBENCH_VERSION;
+
+    #[test]
+    fn a_vendored_workbench_schema_is_one_this_rebind_has_reviewed() {
+        assert_eq!(
+            MAX_SUPPORTED_WORKBENCH_VERSION,
+            crate::workbench::WORKBENCH_SCHEMA,
+            "the vendored WORKBENCH_SCHEMA moved: review what the new schema stores before rebinding it"
+        );
+    }
 }
