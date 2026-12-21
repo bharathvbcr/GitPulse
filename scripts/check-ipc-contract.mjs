@@ -801,6 +801,11 @@ export function runContractCheck({ libPath, srcDirs, capabilitiesPath = capabili
     for (const review of hostCalls.manualReviews) {
       violations.push(`workbench-manual-review: ${review.file}:${review.line} ${review.detail}`);
     }
+    for (const { method, file } of unwiredConsumerMethods) {
+      violations.push(
+        `workbench-unwired: "${method}" is called via hostRequest() in ${file}, which has 0 production importers`,
+      );
+    }
 
     hostWorkbench = {
       source: hostRel,
@@ -918,6 +923,10 @@ export function formatReport(result, libLabel) {
     detail("orphaned workbench methods", hw.orphans);
     detail("unimplemented workbench methods", hw.unimplemented ?? []);
     detail("workbench manual-review sites", hw.manualReviews.map((r) => `${r.file}:${r.line} ${r.detail}`));
+    detail(
+      "unwired workbench methods",
+      hw.unwiredConsumerMethods.map((u) => `${u.method} (${u.file})`),
+    );
   }
   // Anything else the check objected to. Without this a failing run printed
   // "FAIL: IPC contract violated." and nothing else — the reason was only ever
@@ -926,7 +935,7 @@ export function formatReport(result, libLabel) {
     "other violations",
     (result.violations ?? []).filter(
       (v) =>
-        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review):/.test(
+        !/^(missing|orphan|unregistered|ungranted|workbench-missing|workbench-orphan|workbench-unimplemented|workbench-manual-review|workbench-unwired):/.test(
           v,
         ),
     ),
