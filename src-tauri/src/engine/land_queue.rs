@@ -368,26 +368,11 @@ impl LandQueueConfig {
                 "unverified landing refused: target branch `{normalized}` has a configured verification policy (verify_in_scratch is required)"
             ));
         }
-        match crate::ci_local::load_declarative_ci_config(repo) {
-            Ok(Some(ci_cfg)) => {
-                if let Some(lq) = ci_cfg.land_queue {
-                    if lq.target_branch_policies.contains_key(normalized) {
-                        return Some(format!(
-                            "unverified landing refused: target branch `{normalized}` is protected by .waylode/ci.toml [land_queue] branch policy (verify_in_scratch is required)"
-                        ));
-                    }
-                    if lq
-                        .protected_branches
-                        .iter()
-                        .any(|pat| branch_matches_pattern(normalized, pat))
-                    {
-                        return Some(format!(
-                            "unverified landing refused: target branch `{normalized}` is protected by .waylode/ci.toml [land_queue].protected_branches (verify_in_scratch is required)"
-                        ));
-                    }
-                }
-            }
-            Ok(None) => {}
+        match ci_toml_protected_branch_reason(repo, normalized) {
+            Ok(Some(reason)) => Some(format!(
+                "unverified landing refused: target branch `{normalized}` is {reason} (verify_in_scratch is required)"
+            )),
+            Ok(None) => None,
             Err(err) => {
                 log::warn!(
                     target: "land_queue",
@@ -396,14 +381,46 @@ impl LandQueueConfig {
                     normalized,
                     err.message()
                 );
-                return Some(format!(
+                Some(format!(
                     "unverified landing refused: failing closed because .waylode/ci.toml is untrusted or invalid ({})",
                     err.message()
-                ));
+                ))
             }
         }
-        None
     }
+}
+
+/// Checks whether `branch` is protected by `.waylode/ci.toml` `[land_queue]`
+/// (`protected_branches` patterns or `target_branch_policies` / `branches`).
+///
+/// Returns `Ok(Some(reason))` when protected, `Ok(None)` when `.waylode/ci.toml`
+/// is absent or does not protect `branch`, and `Err` when `.waylode/ci.toml`
+/// exists in an untrusted repository or fails to parse so callers fail closed.
+pub(crate) fn ci_toml_protected_branch_reason(
+    repo: &Path,
+    branch: &str,
+) -> Result<Option<String>, CommandError> {
+    let normalized = normalize_branch_name(branch);
+    let Some(ci_cfg) = crate::ci_local::load_declarative_ci_config(repo)? else {
+        return Ok(None);
+    };
+    if let Some(lq) = ci_cfg.land_queue {
+        if lq.target_branch_policies.contains_key(normalized) {
+            return Ok(Some(
+                "protected by .waylode/ci.toml [land_queue] branch policy".to_string(),
+            ));
+        }
+        if lq
+            .protected_branches
+            .iter()
+            .any(|pat| branch_matches_pattern(normalized, pat))
+        {
+            return Ok(Some(
+                "protected by .waylode/ci.toml [land_queue].protected_branches".to_string(),
+            ));
+        }
+    }
+    Ok(None)
 }
 
 fn normalize_branch_name(branch: &str) -> &str {

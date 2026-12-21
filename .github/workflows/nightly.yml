@@ -233,7 +233,15 @@ jobs:
       - name: Verify OS Signatures Before Upload
         env:
           NIGHTLY_TAG: ${{ needs.plan.outputs.tag }}
-        run: node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$NIGHTLY_TAG" --require-authenticode
+          WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}
+        run: |
+          set -euo pipefail
+          case "${WINDOWS_AUTHENTICODE:-}" in
+            "") windows_flag=--require-authenticode ;;
+            unsigned) windows_flag=--windows-declared-unsigned ;;
+            *) echo "::error::Unknown Windows signing mode '$WINDOWS_AUTHENTICODE'"; exit 1 ;;
+          esac
+          node scripts/check-release-assets.mjs --verify-signatures "$RUNNER_TEMP/release-assets" --tag "$NIGHTLY_TAG" "$windows_flag"
 
       - name: Publish The Nightly Prerelease
         env:
