@@ -8826,6 +8826,28 @@ fn command_is_one_of(args: &[String], allowed: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
+/// Whether `arg` makes an allowed `go` or `cargo` command run a program the
+/// allowlist never saw. For go (one or two dashes): `-exec`, `-toolexec`,
+/// `-overlay`, and the tool flag lists, where `-ldflags=-extld=<program>` names a
+/// linker. For cargo: `--config`, which can set a runner or a compiler wrapper, and
+/// `-Z`, alone or bundled behind other short flags (`-qZ`).
+fn toolchain_arg_names_a_program(program: &str, arg: &str) -> bool {
+    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
+    if program == "cargo" {
+        return name == "--config"
+            || name.strip_prefix('-').is_some_and(|short| {
+                short
+                    .split_once('Z')
+                    .is_some_and(|(before, _)| before.chars().all(|c| matches!(c, 'q' | 'v')))
+            });
+    }
+    let name = name.strip_prefix("--").or_else(|| name.strip_prefix('-'));
+    matches!(
+        name,
+        Some("exec" | "toolexec" | "overlay" | "ldflags" | "gcflags" | "asmflags" | "gccgoflags")
+    )
+}
+
 /// `go test ...` or `go -C <dir> test ...`. `-C` must be first (see `go help`).
 fn go_coverage_test_allowed(args: &[String]) -> bool {
     match args.get(1).map(String::as_str) {
@@ -9452,6 +9474,17 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     // spelling has been pinned to a known-safe exact path.
     let repo_local = repo_local_program(&spelled);
     let program = repo_local.unwrap_or(spelled.as_str()).to_string();
+    if matches!(program.as_str(), "go" | "cargo")
+        && args
+            .iter()
+            .skip(1)
+            .any(|arg| toolchain_arg_names_a_program(&program, arg))
+    {
+        return Err(format!(
+            "MANVI {} action refused: a flag that makes {program} run another program is not allowed",
+            kind.label()
+        ));
+    }
     let allowed = match program.as_str() {
         "npm" | "pnpm" | "yarn" | "bun" => node_package_command_allowed(args, kind),
         "npx" => {
@@ -12322,6 +12355,34 @@ mod tests {
         )
         .expect_err("coverage cleanup is not coverage generation");
         assert!(err.contains("allowlist"), "{err}");
+    }
+
+    #[test]
+    fn manvi_actions_refuse_go_and_cargo_flags_that_run_another_program() {
+        let argv = |line: &str| line.split(' ').map(str::to_owned).collect::<Vec<_>>();
+        for line in [
+            "go test -exec ./evil.sh ./...",
+            "go test --exec=./evil.sh ./...",
+            "go test -toolexec=./evil.sh ./...",
+            "go -C backend test -overlay=x.json ./...",
+            "go test -ldflags=-extld=./evil.sh ./...",
+            "go test --gcflags=-x ./...",
+            "go test -asmflags -x ./...",
+            "go test -gccgoflags=-x ./...",
+            "cargo test --config target.runner='x'",
+            "cargo test -Z unstable-options",
+            "cargo test -qZunstable-options",
+            "cargo --config=evil.toml test",
+        ] {
+            for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
+                assert!(validate_manvi_action(&argv(line), kind).is_err(), "{line}");
+            }
+        }
+        for line in ["go test -run TestExec ./...", "cargo test --workspace"] {
+            for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
+                validate_manvi_action(&argv(line), kind).expect(line);
+            }
+        }
     }
 
     #[test]
