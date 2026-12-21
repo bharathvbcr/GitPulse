@@ -585,6 +585,11 @@
               {/each}
             </div>
           {/if}
+          <!-- The undo removes these (`cmd_undo_op_snapshot`), and the list above
+               holds only the refs the snapshot recorded. -->
+          <div class="gp-notice" data-tone="warn" data-testid="op-undo-deletes-notice">
+            Branches and tags created after this snapshot are deleted by the undo. They are not listed above.
+          </div>
           <Checkbox
             checked={confirmDirty}
             disabled={undoing}

@@ -1037,12 +1037,13 @@
    * shown, never drawn as "no verdicts": a card that was verified and failed
    * must not look like one nobody checked.
    */
-  async function loadVerdicts(ids: string[], generation: number) {
+  async function loadVerdicts(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardVerdicts(ids);
-      if (generation === revision && !disposed) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
+      if (current()) { if (!sameVerdicts(verdicts, read)) verdicts = read; verdictError = ""; verdictGrace.succeeded(); held.verdicts = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       // A busy refusal keeps the chips on screen for a bounded grace (`busyGrace.ts`); anything else clears them and says so.
       const holding = verdictGrace.failed(cause);
       held.verdicts = verdictGrace.held();
@@ -1055,36 +1056,39 @@
    * failure is shown, never drawn as "no subtasks": a parent with open
    * subtasks must not look like a task with none.
    */
-  async function loadLineage(ids: string[], generation: number) {
+  async function loadLineage(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     try {
       const read = await getBoardLineage(ids);
-      if (generation === revision && !disposed) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
+      if (current()) { if (!sameLineage(lineage, read)) lineage = read; lineageError = ""; lineageGrace.succeeded(); held.lineage = null; }
     } catch (cause) {
-      if (generation !== revision || disposed) return;
+      if (!current()) return;
       const holding = lineageGrace.failed(cause);
       held.lineage = lineageGrace.held();
       if (holding) background.schedule();
       else { lineage = new Map(); lineageError = explainError(cause); }
     }
   }
-  async function loadReadiness(ids: string[], generation: number) {
+  async function loadReadiness(ids: string[], generation: number, ticket: number) {
+    const current = () => generation === revision && ticket === cardTicket && !disposed;
     if (ids.length === 0) {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
       return;
     }
     try {
       const read = await checkTasksReadiness(ids);
-      if (generation === revision && !disposed) readiness = new Map(read);
+      if (current()) readiness = new Map(read);
     } catch {
-      if (generation === revision && !disposed) readiness = new Map();
+      if (current()) readiness = new Map();
     }
   }
   /** Everything a card shows that the card list does not carry: its verdict and its place in a task tree. */
   function loadCardReads(ids: string[], generation: number) {
+    const ticket = ++cardTicket;
     cardRun = Promise.all([
-      loadVerdicts(ids, generation),
-      loadLineage(ids, generation),
-      loadReadiness(ids, generation),
+      loadVerdicts(ids, generation, ticket),
+      loadLineage(ids, generation, ticket),
+      loadReadiness(ids, generation, ticket),
     ]).then(() => undefined);
   }
   /**
@@ -1094,6 +1098,8 @@
    * (after a write, Load more, the fill) asks the loader for that read.
    */
   let cardRun: Promise<void> = Promise.resolve();
+  /** Only the newest card reads may draw: an older, slower one covers fewer cards. */
+  let cardTicket = 0;
   /**
    * A task write finished; tell the archive dock to reload.
    *
