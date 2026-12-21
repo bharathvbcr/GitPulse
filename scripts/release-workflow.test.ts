@@ -792,3 +792,52 @@ it("builds, verifies, and stages the headless Linux bundle on Linux legs without
   expect(build).toContain('"--headless-bundle"');
   expect(build).toContain('endsWith("_headless.tar.gz")');
 });
+
+it("resolves the Windows signing mode once and passes it to every later job that verifies signatures", () => {
+  // Unset keeps today's behaviour; only the declared value "unsigned" swaps the flag, and any other value fails closed.
+  expect(signWorkflow).toContain("windows_authenticode:\n        description:");
+  expect(signWorkflow).toContain("value: ${{ jobs.sign-windows.outputs.windows_authenticode }}");
+  const windows = jobIn(signWorkflow, "sign-windows");
+  expect(windows).toContain("WINDOWS_AUTHENTICODE: ${{ vars.WINDOWS_AUTHENTICODE }}");
+  expect(windows).toContain("windows_authenticode: ${{ steps.mode.outputs.mode }}");
+  expect(windows).toContain("must be unset or 'unsigned'");
+  expect(windows).toMatch(/name: Authenticode Sign Windows Installers\n\s+if: \$\{\{ steps\.mode\.outputs\.mode != 'unsigned' \}\}/);
+  expect(windows).toContain("--scope windows --windows-declared-unsigned");
+  for (const text of [jobIn(signWorkflow, "sign"), job("publish")]) {
+    expect(text).toContain("needs.sign" + (text === job("publish") ? "" : "-windows") + ".outputs.windows_authenticode");
+    expect(text).toContain("\"\") windows_flag=--require-authenticode ;;");
+    expect(text).toContain("unsigned) windows_flag=--windows-declared-unsigned ;;");
+    expect(text).toContain("Unknown Windows signing mode");
+  }
+  expect(job("verify")).toContain("RELEASE_WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}");
+  expect(stateScript).toContain("process.env.RELEASE_WINDOWS_AUTHENTICODE");
+});
+
+it("applies the declared Windows signing mode to the nightly channel too", () => {
+  const nightly = readFileSync(new URL("../.github/workflows/nightly.yml", import.meta.url), "utf8");
+  const publish = jobIn(nightly, "publish");
+  expect(publish).toMatch(/needs: \[[^\]]*\bsign\b[^\]]*\]/);
+  expect(publish).toContain("WINDOWS_AUTHENTICODE: ${{ needs.sign.outputs.windows_authenticode }}");
+  expect(publish).toContain("\"\") windows_flag=--require-authenticode ;;");
+  expect(publish).toContain("unsigned) windows_flag=--windows-declared-unsigned ;;");
+  expect(publish).toContain("Unknown Windows signing mode");
+});
+
+it("notarizes macOS through one function, preferring the API key and failing closed on a partial set", () => {
+  const macos = jobIn(signWorkflow, "sign-macos");
+  expect(macos.match(/xcrun notarytool submit/g)).toHaveLength(2); // the two branches of notarize()
+  expect(macos.match(/^\s+notarize "/gm)).toHaveLength(3);
+  expect(macos).toContain("--key \"$API_KEY_PATH\" --key-id \"$APPLE_API_KEY_ID\" --issuer \"$APPLE_API_ISSUER\"");
+  expect(macos).toContain("(umask 077;");
+  expect(macos).toContain("rm -f \"$CERT_P12\" \"$INSTALLER_P12\" \"$API_KEY_PATH\"");
+  expect(macos).toContain("Partial App Store Connect API key set");
+  expect(macos).toContain("No complete notarization credentials");
+  expect(macos).toContain("APPLE_INSTALLER_CERTIFICATE_PASSWORD is missing");
+  // The Apple ID triple is no longer unconditionally required.
+  expect(macos).not.toContain("APPLE_SIGNING_IDENTITY APPLE_ID");
+});
+
+it("pins the updater public key (key id 134CAE792A6B5409)", () => {
+  const conf = JSON.parse(readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"));
+  expect(conf.plugins.updater.pubkey).toBe("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK");
+});

@@ -8,7 +8,7 @@ import path from "node:path";
 import { afterAll, describe, expect, it } from "vitest";
 import { bundleSpecs, expectedAssetNames, expectedUploadNames, supplementNames } from "./check-release-assets.mjs";
 import { validateSuiteLock } from "./check-suite-lock.mjs";
-import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, validateSigstoreBundle, verifyChecksumsManifest, type BlobSigner, type Runner } from "./release-state.mjs";
+import { compareCodePoints, fetchReleaseAsset, formatChecksumsManifest, isPermanentDownloadFailure, isTransientUploadError, MAX_API_PAGES, parseChecksumsManifest, REQUIRED_WORKFLOW_JOBS, runReleaseStage, runCommand, main, resolveReleaseContext, validateSbomDocuments, validateSigstoreBundle, verifyChecksumsManifest, type BlobSigner, withSigningNotice, WINDOWS_UNSIGNED_NOTICE, type Runner } from "./release-state.mjs";
 
 const commit = "a".repeat(40);
 const tag = "v1.2.3";
@@ -1252,5 +1252,23 @@ describe.skipIf(process.platform === "win32")("finalize with the real download a
     } finally {
       process.env.PATH = prevPath;
     }
+  });
+});
+
+describe("withSigningNotice", () => {
+  const notes = "### Added\n\n- A thing.\n";
+  it("leaves the notes alone when Windows is signed (mode unset)", () => {
+    expect(withSigningNotice(notes, undefined)).toBe(notes);
+    expect(withSigningNotice(notes, "")).toBe(notes);
+  });
+  it("appends the SmartScreen notice when Windows is declared unsigned", () => {
+    const body = withSigningNotice(notes, "unsigned");
+    expect(body.startsWith(notes.trimEnd())).toBe(true);
+    expect(body).toContain(WINDOWS_UNSIGNED_NOTICE);
+    expect(WINDOWS_UNSIGNED_NOTICE).toBe("Windows installers in this release are not Authenticode-signed; Windows SmartScreen will warn.");
+  });
+  it("refuses any other mode", () => {
+    expect(() => withSigningNotice(notes, "Unsigned")).toThrow(/Unknown Windows signing mode/);
+    expect(() => withSigningNotice(notes, "signed")).toThrow(/Unknown Windows signing mode/);
   });
 });
