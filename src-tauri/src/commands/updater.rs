@@ -1,23 +1,21 @@
 //! Tauri IPC commands for the custom Rust updater engine.
 
 use super::*;
+use crate::desktop::labs_entitlement::resolve_oss_labs_entitlement;
 use crate::desktop::updater::{
     apply_staged_update_with_health_check, channel_status,
-    check_channel_manifest_with_options_async, compiled_updater_keyring, compiled_updater_pubkey,
-    default_staging_dir, detect_install_method, download_and_stage_update_with_keyring,
-    evaluate_update_readiness, load_channel, load_staged_update, rollback_last_swap,
-    set_channel_with_entitlement, ApplySwapOutcome, BusyWorkloadSnapshot, DowngradePolicy,
-    DowngradeReason, InstallKind, LabsEntitlementState, ReleaseChannel, RollbackOutcome,
-    StagedUpdate, UpdateCheck, UpdateReadiness, UpdaterChannelStatus, ValidatedUpdate,
-    VerifiedUpdaterTarget,
+    check_channel_manifest_with_options_async, compiled_updater_keyring, default_staging_dir,
+    detect_install_method, download_and_stage_update_with_keyring, evaluate_update_readiness,
+    load_channel, load_staged_update, rollback_last_swap, set_channel_with_entitlement,
+    ApplySwapOutcome, BusyWorkloadSnapshot, DowngradePolicy, DowngradeReason, InstallKind,
+    LabsEntitlementState, ReleaseChannel, RollbackOutcome, StagedUpdate, UpdateCheck,
+    UpdateReadiness, UpdaterChannelStatus, ValidatedUpdate, VerifiedUpdaterTarget,
 };
 use crate::enterprise_policy::load_enterprise_policy;
 use std::path::PathBuf;
 
-fn oss_entitlement_state() -> LabsEntitlementState {
-    LabsEntitlementState::NotEntitled {
-        reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
-    }
+pub(crate) fn oss_entitlement_state() -> LabsEntitlementState {
+    resolve_oss_labs_entitlement()
 }
 
 #[tauri::command(async)]
@@ -122,7 +120,7 @@ pub async fn cmd_updater_apply(
         let staged = load_staged_update(&staging_dir)
             .map_err(|e| CommandError::from(e.to_string()))?
             .ok_or_else(|| CommandError::from("no staged update found".to_string()))?;
-        let pubkey = compiled_updater_pubkey().map_err(|e| CommandError::from(e.to_string()))?;
+        let keyring = compiled_updater_keyring().map_err(|e| CommandError::from(e.to_string()))?;
         let install_kind = InstallKind::from_install_method(detect_install_method());
         let target_path = match install_target {
             Some(p) => PathBuf::from(p),
@@ -136,7 +134,7 @@ pub async fn cmd_updater_apply(
             install_kind,
             &target_path,
             crate::desktop::updater::CURRENT_VERSION,
-            &pubkey,
+            &keyring,
             &workload.unwrap_or_default(),
             &policy,
             |swapped| {

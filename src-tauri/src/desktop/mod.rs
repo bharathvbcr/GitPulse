@@ -13,6 +13,7 @@ pub mod hibernate;
 pub mod identity_migration;
 #[cfg(unix)]
 pub mod instance;
+pub mod labs_entitlement;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
