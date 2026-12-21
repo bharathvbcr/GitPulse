@@ -182,8 +182,8 @@
   import { gatePostureBadge, isolationReducedBadge, oscAttentionLabel, oscStatusBadge } from "../terminal/dockAgents";
   import type { EffectiveIsolation } from "../isolation/types";
   import { getCollisionRisk } from "../insights/client";
+  import { subscribeCollisionRisk } from "../insights/collisionEvents";
   import type { CollisionRisk } from "../insights/types";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
   import {
     adjacentPane,
     allGroupedPaneIds,
@@ -1961,20 +1961,19 @@
       return;
     }
     let cancelled = false;
-    const poll = () => {
-      void getCollisionRisk(here)
-        .then((risk) => {
-          if (!cancelled) collisionSummary = risk;
-        })
-        .catch(() => {
-          if (!cancelled) collisionSummary = null;
-        });
-    };
-    poll();
-    const stopTimer = createAdaptiveTimer(poll, 15_000);
+    void getCollisionRisk(here)
+      .then((risk) => {
+        if (!cancelled) collisionSummary = risk;
+      })
+      .catch(() => {
+        if (!cancelled) collisionSummary = null;
+      });
+    const unsubscribe = subscribeCollisionRisk(here, (risk) => {
+      if (!cancelled) collisionSummary = risk;
+    });
     return () => {
       cancelled = true;
-      stopTimer();
+      unsubscribe();
     };
   });
 
