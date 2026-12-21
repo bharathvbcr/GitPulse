@@ -58,6 +58,7 @@
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
+  import Checkbox from "../Checkbox.svelte";
 
   let {
     active = true,
@@ -100,6 +101,9 @@
   // Best-of-N race creator state
   let raceTitle = $state("");
   let racePrompt = $state("");
+  // Per-race consent: every candidate runs preapproved, so each race needs its
+  // own tick. Cleared after every start so it never carries to the next race.
+  let raceConsent = $state(false);
   let raceCandidates = $state<BestOfNCandidateSpec[]>([
     { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
     { label: "Codex", provider: "codex", model: null },
@@ -307,13 +311,21 @@
   async function handleStartRace(event: SubmitEvent) {
     event.preventDefault();
     const repo = $currentRepoPath;
-    if (!repo || !raceTitle.trim() || !racePrompt.trim()) return;
+    if (!repo || !raceTitle.trim() || !racePrompt.trim() || !raceConsent) return;
+    const acknowledged = raceConsent;
+    raceConsent = false;
     busy = true;
     error = null;
     notice = null;
     try {
       const normalized = normalizeCandidateSpecs(raceCandidates);
-      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), normalized);
+      const created = await startBestOfNRace(
+        repo,
+        raceTitle.trim(),
+        racePrompt.trim(),
+        normalized,
+        acknowledged,
+      );
       if ($currentRepoPath !== repo) return;
       races = [created, ...races];
       raceTitle = "";
@@ -755,13 +767,22 @@
             <Plus size={11} />
             <span>Add candidate</span>
           </button>
-          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !raceTitle.trim() || !racePrompt.trim()} data-testid="race-start-btn">
+          <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={busy || !raceTitle.trim() || !racePrompt.trim() || !raceConsent} data-testid="race-start-btn">
             <Play size={11} />
             <span>Start Best-of-{raceCandidates.length}</span>
           </button>
         </div>
       </div>
       <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
+      <Checkbox
+        label="Run every candidate preapproved for this race"
+        description="Each candidate agent runs without asking before each step; the local command gate still applies. Applies to this race only."
+        checked={raceConsent}
+        testId="race-consent-checkbox"
+        onchange={(next) => {
+          raceConsent = next;
+        }}
+      />
       <div class="flex flex-wrap gap-2">
         {#each raceCandidates as candidate, idx (`${idx}`)}
           <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface" data-testid="race-candidate-row">

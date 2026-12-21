@@ -7384,7 +7384,7 @@ fn lane_identity(path: &Path) -> PathBuf {
 }
 
 /// Whether git still lists `worktree_text` as a worktree of `repo`.
-fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
+pub(crate) fn still_listed(repo: &Path, worktree_text: &str) -> Result<bool, CommandError> {
     let wanted = lane_identity(Path::new(worktree_text));
     Ok(read_worktree_entries(repo)?
         .iter()

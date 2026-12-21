@@ -253,17 +253,24 @@ export function listBestOfNRaces(repoPath: string): Promise<BestOfNRaceView[]> {
   return invoke<BestOfNRaceView[]>("cmd_best_of_n_list", { repoPath });
 }
 
+/**
+ * Starts a Best-of-N race. Every candidate agent runs in preapproved mode, so
+ * the backend refuses the race unless `acknowledged` is the user's explicit
+ * consent to this one race.
+ */
 export function startBestOfNRace(
   repoPath: string,
   title: string,
   prompt: string,
   candidates: BestOfNCandidateSpec[],
+  acknowledged: boolean,
 ): Promise<BestOfNRaceView> {
   return invoke<BestOfNRaceView>("cmd_best_of_n_start", {
     repoPath,
     title,
     prompt,
     candidates,
+    acknowledged,
   });
 }
 

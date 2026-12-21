@@ -112,6 +112,23 @@ describe("CampaignsMatrixPanel", () => {
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
   });
 
+  it("requires a fresh per-race consent before starting a Best-of-N race", () => {
+    // The start button stays disabled until the consent box is ticked.
+    expect(source).toContain('testId="race-consent-checkbox"');
+    expect(source).toMatch(/disabled=\{busy \|\| !raceTitle\.trim\(\) \|\| !racePrompt\.trim\(\) \|\| !raceConsent\}/);
+    const idx = source.indexOf("async function handleStartRace");
+    const body = source.slice(idx, source.indexOf("\n  function ", idx + 1));
+    // The handler refuses without consent, clears it before awaiting so it
+    // never carries to the next race, and passes the user's value through.
+    expect(body).toContain("!raceConsent) return;");
+    const clearAt = body.indexOf("raceConsent = false;");
+    const awaitAt = body.indexOf("await startBestOfNRace(");
+    expect(clearAt).toBeGreaterThan(-1);
+    expect(clearAt).toBeLessThan(awaitAt);
+    expect(body.slice(awaitAt)).toMatch(/startBestOfNRace\([\s\S]*?acknowledged,\s*\)/);
+    expect(body).not.toMatch(/startBestOfNRace\([^)]*\btrue\b/);
+  });
+
   it("renders Campaign DAG launcher and Best-of-N Matrix tab", () => {
     const { body } = render(CampaignsMatrixPanel, { props: { active: false } });
     expect(body).toContain('data-testid="campaigns-matrix-panel"');

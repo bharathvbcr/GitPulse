@@ -90,12 +90,22 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
 
     const candidates = [{ label: "A", provider: "claude", model: "sonnet" }];
     invokeMock.mockResolvedValueOnce({ id: "race-1" });
-    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates);
+    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, true);
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
       repoPath: "/repo",
       title: "Fix bug",
       prompt: "Fix it cleanly",
       candidates,
+      acknowledged: true,
+    });
+    // The consent is passed through as given, never defaulted to true.
+    await startBestOfNRace("/repo", "Fix bug", "Fix it cleanly", candidates, false);
+    expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_start", {
+      repoPath: "/repo",
+      title: "Fix bug",
+      prompt: "Fix it cleanly",
+      candidates,
+      acknowledged: false,
     });
 
     const promoteResponse: BestOfNPromoteResponse = {
