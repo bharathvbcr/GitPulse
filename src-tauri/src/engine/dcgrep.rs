@@ -28,11 +28,13 @@ use crate::storage::repo_tuning::index_file::{
     index_shape_supported, repo_has_custom_ignore_or_unicode_config,
 };
 use crate::tool_capability::BinaryProbeCache;
+#[cfg(test)]
 use crate::tool_install::release::app_bin_dir_path;
 
 const WAYLODE_DCGREP_ENV: &str = "WAYLODE_DCGREP_BIN";
 const GITPULSE_DCGREP_ENV: &str = "GITPULSE_DCGREP_BIN";
 const MANVI_GREP_ENV: &str = "MANVI_GREP_BINARY";
+#[cfg(test)]
 const DCGREP_BIN_NAME: &str = if cfg!(windows) {
     "dcgrep.exe"
 } else {
@@ -280,21 +282,18 @@ fn locate_binary_with_policy(
         };
     }
 
-    if let Some(explicit) = crate::env_compat::var_compat(WAYLODE_DCGREP_ENV, GITPULSE_DCGREP_ENV) {
-        let path = PathBuf::from(&explicit);
-        let active_env = if std::env::var_os(WAYLODE_DCGREP_ENV).is_some_and(|v| !v.is_empty()) {
-            WAYLODE_DCGREP_ENV
-        } else {
-            GITPULSE_DCGREP_ENV
-        };
-        if fail_on_invalid_gitpulse_env && !is_executable_file(&path) {
-            return Err(format!(
-                "{active_env} points to a missing or non-executable binary: {}",
-                path.display()
-            )
-            .into());
+    match crate::tool_install::companion::check_explicit_env(&[
+        WAYLODE_DCGREP_ENV,
+        GITPULSE_DCGREP_ENV,
+    ]) {
+        Ok(Some(resolved)) => return Ok(Some((resolved.path, true))),
+        Err(err) => {
+            if fail_on_invalid_gitpulse_env {
+                return Err(err.into_message().into());
+            }
+            return Ok(None);
         }
-        return Ok(Some((path.to_string_lossy().into_owned(), true)));
+        Ok(None) => {}
     }
 
     if let Some(manvi_bin) = env_var_nonempty(MANVI_GREP_ENV) {
@@ -305,14 +304,19 @@ fn locate_binary_with_policy(
             }
             return Ok(None);
         }
-        return Ok(process::find_external_tool(&manvi_bin).map(|path| (path, false)));
+        return Ok(
+            crate::tool_install::companion::resolve_passive_or_path(&manvi_bin)
+                .map(|r| (r.path, false)),
+        );
     }
 
-    if let Ok(bin_dir) = app_bin_dir_path() {
-        let bundled = bin_dir.join(DCGREP_BIN_NAME);
-        if is_executable_file(&bundled) {
-            return Ok(Some((bundled.to_string_lossy().into_owned(), false)));
-        }
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(Path::to_path_buf));
+    if let Some(found) =
+        crate::tool_install::companion::find_in_passive_suite_dirs("dcgrep", exe_dir.as_deref())
+    {
+        return Ok(Some((found.path, false)));
     }
 
     if use_absent_cache && absent_cached() {

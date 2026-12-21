@@ -11,6 +11,7 @@
 //! Precedence for resolution: env → saved config → sibling (source) → PATH.
 //! Progress streams via rate-limited `tool-install-progress` events.
 
+pub mod companion;
 pub mod compat;
 pub mod components;
 pub mod release;
@@ -896,10 +897,9 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
     });
 
     // Explicit env first — refuse rather than search past.
-    if let Some((var, explicit)) = tool.env_bin_override() {
-        let path = PathBuf::from(&explicit);
-        if path.is_file() {
-            let path_s = explicit;
+    match companion::check_explicit_env(&[tool.env_bin(), tool.legacy_env_bin()]) {
+        Ok(Some(resolved)) => {
+            let path_s = resolved.path;
             let version = probe_version(&path_s, tool);
             return ToolStatus {
                 tool,
@@ -918,24 +918,25 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
                 disabled: false,
             };
         }
-        return ToolStatus {
-            tool,
-            installed: false,
-            path: None,
-            lookup: ToolLookup::ExplicitMissing,
-            version: None,
-            reason: Some(format!(
-                "{var} is set to {explicit}, but that path is not a file",
-            )),
-            source_checkout: source.map(|p| p.display().to_string()),
-            install_ready,
-            install_block,
-            install_command,
-            selected_rung: ladder.selected,
-            ladder: ladder.rungs,
-            stale_config,
-            disabled: false,
-        };
+        Err(err) => {
+            return ToolStatus {
+                tool,
+                installed: false,
+                path: None,
+                lookup: ToolLookup::ExplicitMissing,
+                version: None,
+                reason: Some(err.into_message()),
+                source_checkout: source.map(|p| p.display().to_string()),
+                install_ready,
+                install_block,
+                install_command,
+                selected_rung: ladder.selected,
+                ladder: ladder.rungs,
+                stale_config,
+                disabled: false,
+            };
+        }
+        Ok(None) => {}
     }
 
     if tool_config::is_disabled(tool) {

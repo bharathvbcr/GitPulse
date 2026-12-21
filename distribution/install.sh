@@ -27,7 +27,7 @@ LOCKFILE_BUNDLE="${WAYLODE_SUITE_LOCK_BUNDLE:-}"
 DRY_RUN=0
 ALLOW_UNVERIFIED_CHECKSUMS=0
 
-SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact manvi manvi-desktop anthropic-account"
+SUITE_BINARIES="wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account"
 
 usage() {
   cat <<'EOF'
@@ -147,6 +147,7 @@ case "$OS" in
       arm64|aarch64) TARGET="aarch64-unknown-linux-musl" ;;
       *) die "unsupported Linux architecture: $ARCH" ;;
     esac
+    SUITE_BINARIES="${SUITE_BINARIES} manvi-proxy-bridge"
     ;;
   *)
     die "unsupported OS '$OS'; on Windows use distribution/install.ps1 or winget install vbcr.Waylode"

@@ -142,7 +142,7 @@ $BinDir = Join-Path $InstallDir "bin"
 
 $SuiteBinaries = @(
     "wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd",
-    "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact",
+    "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact", "dc-compat",
     "manvi", "manvi-desktop", "anthropic-account"
 )
 
