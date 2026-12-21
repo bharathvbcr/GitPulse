@@ -10045,6 +10045,8 @@ fn handle_land_proposals(a: LandProposalsArgs) -> Result<Value, String> {
                 resolver,
                 requested_by,
                 commit_message: a.commit_message,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             }) {
                 Ok(outcome) => Ok(json!({

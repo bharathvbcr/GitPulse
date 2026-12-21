@@ -13,6 +13,7 @@ import { type StashEntry } from "./stash";
 import { type WatchState, type WatchStatus } from "./watchState";
 import { type OperationState } from "./operation";
 import { type HistoryList } from "../views/historyList";
+import { type CommitSessionSelection } from "../commit/sessionAttribution";
 
 /** What a mutating action reports back: whether it ran, and under what verdict. */
 export interface MutationOutcome<T = unknown> {
@@ -321,6 +322,8 @@ export interface RepoSession {
   selectedBranch: string | null;
   isAmending: boolean;
   commitTarget: CommitTarget | null;
+  /** Per-tab commit session attribution override (`"auto"`, `"unattributed"`, or explicit sessionId). */
+  selectedCommitSession: CommitSessionSelection;
   isLoading: boolean;
   error: string | null;
   /**
@@ -468,6 +471,7 @@ export interface RepoState {
   trustRequired: boolean;
   isAmending: boolean;
   commitTarget: CommitTarget | null;
+  selectedCommitSession: CommitSessionSelection;
   isBare: boolean;
   /** Hydration epoch of the active session; bumps on every activation. */
   generation: number;

@@ -55,7 +55,9 @@ use crate::engine::object_quarantine::{
     MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
-use crate::engine::provenance::{read_session_note, write_session_note};
+use crate::engine::provenance::{
+    read_commit_trailer_session, read_session_note, write_session_note,
+};
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
@@ -607,6 +609,10 @@ pub struct ResolvedProposalLandRequest {
     pub resolver: String,
     pub requested_by: String,
     pub commit_message: Option<String>,
+    /// Originating session context for the conflict proposal's source work.
+    pub session: Option<CommitSessionContext>,
+    /// Resolver session context when an agent or user session resolved the conflict.
+    pub resolver_session: Option<CommitSessionContext>,
     pub cancel: Option<Arc<AtomicBool>>,
 }
 
@@ -1525,7 +1531,17 @@ impl LandQueueRegistry {
             .filter(|s| !s.is_empty())
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("Merge resolved conflict proposal for {target_branch}"));
-        let message = format!("{subject}\n\nResolver: {resolver}\nRequested-By: {requested_by}");
+        let effective_session = resolve_proposal_session(
+            &req.repo,
+            &pkg.summary.source_commit_oid,
+            req.session.as_ref(),
+            req.resolver_session.as_ref(),
+            resolver,
+        );
+        let raw_message =
+            format!("{subject}\n\nResolver: {resolver}\nRequested-By: {requested_by}");
+        let message =
+            apply_provenance_trailers(&req.repo, &raw_message, effective_session.as_ref());
 
         let mut quarantine = QuarantineSession::open(&req.repo, Instant::now() + DEFAULT_TIMEOUT)?;
         if !quarantine.commit_exists(&pkg.summary.source_commit_oid)? {
@@ -1649,13 +1665,17 @@ impl LandQueueRegistry {
             pkg.summary.source_commit_oid.clone(),
             candidate_commit_oid.clone(),
         )];
+        let session_notes: Vec<(String, CommitSessionContext)> = effective_session
+            .into_iter()
+            .map(|ctx| (candidate_commit_oid.clone(), ctx))
+            .collect();
         let publish = self.publish_attempt(
             &req.repo,
             &target_branch,
             &actual_tip,
             &candidate_commit_oid,
             &identities,
-            &[],
+            &session_notes,
             1,
             verified_tip,
             true,
@@ -5183,6 +5203,82 @@ impl LandQueueRegistry {
             }
         }
     }
+}
+
+/// Resolves the effective session provenance for a conflict-resolved proposal
+/// landing: prefers explicit `explicit_session`, then a `SessionEpisodeNote` on
+/// `source_commit_oid`, then `Waylode-Session` / `Waylode-Actor` commit trailers
+/// on `source_commit_oid`, and finally `resolver_session` if no source session
+/// exists. Enriches `summary` with dual source-and-resolver lineage while never
+/// copying `VerificationNote` (owner decision 10).
+fn resolve_proposal_session(
+    repo: &Path,
+    source_commit_oid: &str,
+    explicit_session: Option<&CommitSessionContext>,
+    resolver_session: Option<&CommitSessionContext>,
+    resolver: &str,
+) -> Option<CommitSessionContext> {
+    let base_from_explicit = explicit_session
+        .filter(|ctx| !ctx.session_id.trim().is_empty())
+        .cloned();
+    let base = base_from_explicit
+        .or_else(|| {
+            let repo_str = repo.to_string_lossy();
+            read_session_note(&repo_str, source_commit_oid)
+                .ok()
+                .flatten()
+                .or_else(|| read_commit_trailer_session(repo, source_commit_oid))
+                .and_then(|note| {
+                    let sid = note.session_id.trim();
+                    if sid.is_empty() {
+                        None
+                    } else {
+                        Some(CommitSessionContext {
+                            session_id: sid.to_string(),
+                            actor_kind: note.actor_kind,
+                            transcript_path: note.transcript_path,
+                            summary: note.summary,
+                        })
+                    }
+                })
+        })
+        .or_else(|| {
+            resolver_session
+                .filter(|ctx| !ctx.session_id.trim().is_empty())
+                .cloned()
+        })?;
+
+    let mut enriched = base;
+    let resolver_name = resolver.trim();
+    let lineage = match resolver_session.filter(|ctx| !ctx.session_id.trim().is_empty()) {
+        Some(rs) => {
+            let rsid = rs.session_id.trim();
+            let ractor = rs.actor_kind.trim();
+            let ractor = if ractor.is_empty() { "agent" } else { ractor };
+            if resolver_name.is_empty() {
+                format!("resolved by session {rsid} ({ractor})")
+            } else {
+                format!("resolved by {resolver_name} (session {rsid}, actor {ractor})")
+            }
+        }
+        None => {
+            if resolver_name.is_empty() {
+                "resolved conflict proposal".to_string()
+            } else {
+                format!("resolved by {resolver_name}")
+            }
+        }
+    };
+    enriched.summary = match enriched
+        .summary
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        Some(existing) => Some(format!("{existing} | {lineage}")),
+        None => Some(lineage),
+    };
+    Some(enriched)
 }
 
 /// Resolves the effective session provenance for a landing request:
@@ -10201,6 +10297,8 @@ main = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect("resolved proposal must land");
@@ -10263,6 +10361,8 @@ main = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect_err("failing scratch check must block landing");
@@ -10313,6 +10413,8 @@ main = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect_err("held file verdict must block landing");
@@ -10351,6 +10453,8 @@ main = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect_err("moved target tip must block landing");
@@ -10365,6 +10469,122 @@ main = "require_full_suite"
             git_captured(repo, &["rev-parse", "--verify", &summary.ref_name])
                 .unwrap()
                 .success
+        );
+    }
+
+    #[test]
+    fn resolved_proposal_records_provenance_trailers_and_enriched_session_note() {
+        use crate::engine::git_writer::{CommitSessionContext, PROVENANCE_TRAILERS_CONFIG_KEY};
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer};
+        use crate::engine::provenance::{
+            read_session_note, read_verification_note, write_session_note, write_verification_note,
+            SessionEpisodeNote, VerificationNote,
+        };
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+
+        // Opt in to plain-Git provenance trailers on this repo.
+        git(repo, &["config", PROVENANCE_TRAILERS_CONFIG_KEY, "true"]);
+
+        // Source commit carries both a SessionEpisodeNote and a VerificationNote.
+        let repo_str = repo.to_string_lossy().to_string();
+        write_session_note(
+            &repo_str,
+            &feat_oid,
+            &SessionEpisodeNote {
+                session_id: "source-agent-sess".into(),
+                actor_kind: "claude".into(),
+                transcript_path: Some("/tmp/source.jsonl".into()),
+                created_at: 1_788_000_000,
+                summary: Some("implement feature".into()),
+                attribution: Some("recorded".into()),
+                window_ms: None,
+            },
+        )
+        .expect("write source session note");
+        write_verification_note(
+            &repo_str,
+            &feat_oid,
+            &VerificationNote {
+                verdict: "passed".into(),
+                verified_at: 1_788_000_000,
+                checked_by: "ci.local".into(),
+                task_id: None,
+                details: None,
+                tree_oid: None,
+            },
+        )
+        .expect("write source verification note");
+
+        let registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        );
+        let answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                .collect(),
+        };
+
+        let outcome = registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid,
+                tree_oid: built.tree_oid,
+                answer,
+                resolver: "resolver-bot".to_string(),
+                requested_by: "developer".to_string(),
+                commit_message: None,
+                session: None,
+                resolver_session: Some(CommitSessionContext::new("resolver-sess-9", "codex")),
+                cancel: None,
+            })
+            .expect("resolved proposal must land");
+
+        // Opt-in provenance trailers are appended alongside Resolver / Requested-By.
+        let body = git(repo, &["show", "-s", "--format=%B", &outcome.landed_oid]);
+        assert!(body.contains("Resolver: resolver-bot"), "{body}");
+        assert!(body.contains("Requested-By: developer"), "{body}");
+        assert!(
+            body.contains("Waylode-Session: source-agent-sess"),
+            "expected Waylode-Session trailer in landed commit:\n{body}"
+        );
+        assert!(
+            body.contains("Waylode-Actor: claude"),
+            "expected Waylode-Actor trailer in landed commit:\n{body}"
+        );
+
+        // SessionEpisodeNote is written via publish_attempt with dual source + resolver lineage.
+        let landed_note = read_session_note(&repo_str, &outcome.landed_oid)
+            .expect("read landed session note")
+            .expect("landed commit must carry a SessionEpisodeNote");
+        assert_eq!(landed_note.session_id, "source-agent-sess");
+        assert_eq!(landed_note.actor_kind, "claude");
+        assert_eq!(landed_note.attribution.as_deref(), Some("recorded"));
+        let note_summary = landed_note.summary.as_deref().unwrap_or("");
+        assert!(
+            note_summary.contains("implement feature"),
+            "expected source summary preserved: {note_summary}"
+        );
+        assert!(
+            note_summary.contains("resolver-bot") && note_summary.contains("resolver-sess-9"),
+            "expected resolver lineage in note summary: {note_summary}"
+        );
+
+        // VerificationNote must NEVER be copied across conflict-resolved landings.
+        assert!(
+            read_verification_note(&repo_str, &outcome.landed_oid)
+                .expect("read landed verification note")
+                .is_none(),
+            "VerificationNote must never be copied across conflict-resolved landings"
         );
     }
 

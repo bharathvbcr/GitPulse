@@ -112,6 +112,7 @@ export interface CommitSessionContext {
   transcriptPath?: string | null;
   summary?: string | null;
 }
+export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
   createHydrationController,

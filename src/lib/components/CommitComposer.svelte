@@ -22,10 +22,16 @@
     ShieldAlert,
     Loader,
     Users,
+    Bot,
     X,
   } from "@lucide/svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
+  import {
+    resolveCommitSession,
+    sessionDisplayLabel,
+  } from "../commit/sessionAttribution";
+  import { terminalSessions } from "../terminal/sessionRegistry";
   import Checkbox from "./Checkbox.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -78,6 +84,15 @@
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
   let commitTarget = $derived($repoStore.commitTarget);
+  let selectedCommitSession = $derived($repoStore.selectedCommitSession);
+  let sessionAttribution = $derived(
+    resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath),
+  );
+  let pickerValue = $derived(
+    selectedCommitSession === "unattributed"
+      ? "unattributed"
+      : sessionAttribution.selectedSession?.sessionId ?? "unattributed",
+  );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
   let coAuthorsOpen = $state(false);
@@ -282,13 +297,14 @@
         ? { fixupTarget: activeTarget.commitId }
         : { squashTarget: activeTarget.commitId }
       : undefined;
+    const sessionContext = sessionAttribution.context;
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets, skipHooks)
+          ? await repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)
           : activeTarget
-            ? await repoStore.commit(message, false, allowSecrets, skipHooks, undefined, targetOpts)
-            : await repoStore.commit(message, isAmending, allowSecrets, skipHooks),
+            ? await repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)
+            : await repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext),
         epoch,
       );
     } finally {
@@ -704,6 +720,41 @@
           --no-verify
         </span>
       {/if}
+      <label
+        class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background px-2 py-0.5 text-micro {sessionAttribution.ambiguous
+          ? 'text-warn'
+          : sessionAttribution.context
+            ? 'text-textPrimary'
+            : 'text-textMuted'}"
+        title={sessionAttribution.ambiguous
+          ? "Multiple agent sessions are running in this checkout — pick one or leave unattributed"
+          : sessionAttribution.context
+            ? `Commits will be attributed to ${sessionAttribution.selectedSession ? sessionDisplayLabel(sessionAttribution.selectedSession) : sessionAttribution.context.sessionId}`
+            : "Commits will be recorded without agent session attribution"}
+        data-testid="commit-session-chip"
+      >
+        <Bot size={11} class="shrink-0" aria-hidden="true" />
+        <select
+          aria-label="Commit session attribution"
+          data-testid="commit-session-picker"
+          class="gp-select min-w-0 max-w-44 truncate text-micro"
+          data-size="sm"
+          value={pickerValue}
+          onchange={(e) => {
+            const next = (e.currentTarget as HTMLSelectElement).value;
+            repoStore.setSelectedCommitSession(next === "unattributed" ? "unattributed" : next);
+          }}
+        >
+          <option value="unattributed">
+            {sessionAttribution.ambiguous ? "Unattributed (ambiguous)" : "Unattributed"}
+          </option>
+          {#each sessionAttribution.candidates as candidate (candidate.sessionId)}
+            <option value={candidate.sessionId}>
+              {sessionDisplayLabel(candidate)}
+            </option>
+          {/each}
+        </select>
+      </label>
     </div>
     <div
       role="group"
