@@ -829,7 +829,10 @@ pub(crate) struct ParsedWorktree {
     pub(crate) is_prunable: bool,
 }
 
-/// Every worktree of `repo`, from `git worktree list --porcelain -z`.
+/// Every worktree of `repo`, read in-process from `gix_pool` and
+/// `<common_dir>/worktrees/<name>` admin files, falling back to
+/// `git worktree list --porcelain -z` when `gix` cannot open the repository
+/// (e.g. reftables) or an admin file cannot be resolved safely.
 ///
 /// The one reader of the worktree list: the listing, the checked-out-branch
 /// guards, the branch-cleanup plan and the agent-worktree reuse check all ask
@@ -837,6 +840,13 @@ pub(crate) struct ParsedWorktree {
 /// second read as an unknown line, or as a bogus entry), and a trailing space
 /// was trimmed into a different directory.
 pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
+    if let Some(entries) = read_worktree_entries_in_process(repo)? {
+        return Ok(entries);
+    }
+    read_worktree_entries_cli(repo)
+}
+
+fn read_worktree_entries_cli(repo: &Path) -> Result<Vec<ParsedWorktree>, CommandError> {
     let run =
         crate::engine::git_cli::git_captured(repo, &["worktree", "list", "--porcelain", "-z"])
             .and_then(|run| run.require_complete("Worktree listing"))?;
@@ -850,6 +860,208 @@ pub(crate) fn read_worktree_entries(repo: &Path) -> Result<Vec<ParsedWorktree>, 
     Ok(parse_worktree_porcelain_z(&String::from_utf8_lossy(
         &run.stdout,
     )))
+}
+
+fn read_worktree_entries_in_process(
+    repo: &Path,
+) -> Result<Option<Vec<ParsedWorktree>>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("worktree") {
+        return Ok(None);
+    }
+    let Some(gix_repo) = crate::engine::gix_pool::open_repo(repo, "gix worktree list")? else {
+        return Ok(None);
+    };
+
+    let config = gix_repo.config_snapshot();
+    // Non-standard layouts (core.worktree or per-worktree config overrides)
+    // defer to git_cli so every edge case matches Git's own config resolution.
+    if config.string("core.worktree").is_some() {
+        return Ok(None);
+    }
+    let is_linked_open = gix_repo.git_dir() != gix_repo.common_dir();
+    if is_linked_open && config.boolean("extensions.worktreeconfig").unwrap_or(false) {
+        return Ok(None);
+    }
+
+    let common_dir = crate::engine::process::canonicalize_plain(gix_repo.common_dir())
+        .unwrap_or_else(|_| gix_repo.common_dir().to_path_buf());
+    let main_is_bare = if !is_linked_open {
+        gix_repo.workdir().is_none()
+    } else {
+        config.boolean("core.bare").unwrap_or(false)
+    };
+
+    let mut out = Vec::new();
+    if main_is_bare {
+        out.push(ParsedWorktree {
+            path: plain_path_text(&common_dir.to_string_lossy()),
+            is_bare: true,
+            ..ParsedWorktree::default()
+        });
+    } else {
+        if common_dir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+            return Ok(None);
+        }
+        let Some(main_parent) = common_dir.parent() else {
+            return Ok(None);
+        };
+        let main_path = crate::engine::process::canonicalize_plain(main_parent)
+            .unwrap_or_else(|_| main_parent.to_path_buf());
+        let Some((head, branch, is_detached)) =
+            parse_worktree_head_in_process(&gix_repo, &common_dir.join("HEAD"))
+        else {
+            return Ok(None);
+        };
+        out.push(ParsedWorktree {
+            path: plain_path_text(&main_path.to_string_lossy()),
+            head,
+            branch,
+            is_bare: false,
+            is_detached,
+            is_locked: false,
+            is_prunable: false,
+        });
+    }
+
+    let worktrees_dir = common_dir.join("worktrees");
+    let entries = match std::fs::read_dir(&worktrees_dir) {
+        Ok(rd) => rd,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(Some(out)),
+        Err(_) => return Ok(None),
+    };
+
+    let mut admin_dirs: Vec<(std::ffi::OsString, PathBuf)> = Vec::new();
+    for entry in entries {
+        let Ok(entry) = entry else {
+            return Ok(None);
+        };
+        let path = entry.path();
+        let Ok(meta) = std::fs::metadata(&path) else {
+            continue;
+        };
+        if !meta.is_dir() {
+            continue;
+        }
+        admin_dirs.push((entry.file_name(), path));
+    }
+    admin_dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    for (_name, admin_dir) in admin_dirs {
+        let Ok(gitdir_bytes) = std::fs::read(admin_dir.join("gitdir")) else {
+            return Ok(None);
+        };
+        let Some(gitdir_raw) = strip_single_line_ending(&gitdir_bytes)
+            .and_then(|bytes| std::str::from_utf8(bytes).ok())
+        else {
+            return Ok(None);
+        };
+        if gitdir_raw.is_empty() {
+            return Ok(None);
+        }
+
+        let raw_path = Path::new(gitdir_raw);
+        let resolved_gitdir = if raw_path.is_absolute() {
+            normalize_lexical_path(raw_path)
+        } else {
+            normalize_lexical_path(&admin_dir.join(raw_path))
+        };
+        if resolved_gitdir.file_name() != Some(std::ffi::OsStr::new(".git")) {
+            return Ok(None);
+        }
+        let Some(wt_parent) = resolved_gitdir.parent() else {
+            return Ok(None);
+        };
+        if wt_parent.as_os_str().is_empty() {
+            return Ok(None);
+        }
+
+        let is_locked = admin_dir.join("locked").symlink_metadata().is_ok();
+        let gitdir_exists = resolved_gitdir.exists();
+        let is_prunable = !is_locked && !gitdir_exists;
+
+        let wt_path = if wt_parent.exists() {
+            crate::engine::process::canonicalize_plain(wt_parent)
+                .unwrap_or_else(|_| wt_parent.to_path_buf())
+        } else {
+            wt_parent.to_path_buf()
+        };
+
+        let Some((head, branch, is_detached)) =
+            parse_worktree_head_in_process(&gix_repo, &admin_dir.join("HEAD"))
+        else {
+            return Ok(None);
+        };
+
+        out.push(ParsedWorktree {
+            path: plain_path_text(&wt_path.to_string_lossy()),
+            head,
+            branch,
+            is_bare: false,
+            is_detached,
+            is_locked,
+            is_prunable,
+        });
+    }
+
+    Ok(Some(out))
+}
+
+fn strip_single_line_ending(bytes: &[u8]) -> Option<&[u8]> {
+    let bytes = bytes.strip_suffix(b"\n").unwrap_or(bytes);
+    let bytes = bytes.strip_suffix(b"\r").unwrap_or(bytes);
+    if bytes.is_empty() {
+        None
+    } else {
+        Some(bytes)
+    }
+}
+
+fn normalize_lexical_path(path: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for comp in path.components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn parse_worktree_head_in_process(
+    gix_repo: &gix::Repository,
+    head_path: &Path,
+) -> Option<(String, Option<String>, bool)> {
+    let raw = std::fs::read_to_string(head_path).ok()?;
+    let trimmed = raw.trim_end_matches(['\r', '\n']);
+    if let Some(rest) = trimmed.strip_prefix("ref:") {
+        let ref_name = rest.trim_start_matches([' ', '\t']);
+        if ref_name.is_empty() {
+            return None;
+        }
+        let head_oid = match gix_repo.try_find_reference(ref_name) {
+            Ok(Some(mut reference)) => reference.peel_to_id().ok()?.to_hex().to_string(),
+            Ok(None) if ref_name.starts_with("refs/heads/") => {
+                gix::ObjectId::null(gix_repo.object_hash())
+                    .to_hex()
+                    .to_string()
+            }
+            _ => return None,
+        };
+        let branch = ref_name
+            .strip_prefix("refs/heads/")
+            .unwrap_or(ref_name)
+            .to_string();
+        Some((head_oid, Some(branch), false))
+    } else if is_full_oid(trimmed) {
+        Some((trimmed.to_string(), None, true))
+    } else {
+        None
+    }
 }
 
 /// Parses `git worktree list --porcelain -z` output.
@@ -10883,6 +11095,179 @@ mod tests {
                 .unwrap()
                 .contains("b1"),
             "the branch of the newline-path worktree was lost"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn in_process_read_worktree_entries_matches_cli_across_all_states_with_zero_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+
+        // 1. Unborn repository (no commits yet).
+        let unborn = root.join("unborn");
+        std::fs::create_dir(&unborn).unwrap();
+        crate::test_support::git_in(&unborn, &["init", "-q", "-b", "main"]);
+        let cli_unborn = read_worktree_entries_cli(&unborn).expect("cli unborn");
+        let inproc_unborn = read_worktree_entries_in_process(&unborn)
+            .expect("inproc unborn")
+            .expect("should use in-process path");
+        assert_eq!(inproc_unborn, cli_unborn, "unborn parity");
+
+        // 2. Full matrix: main, detached, locked (present), locked (missing),
+        // prunable (missing), relative gitdir, trailing space, embedded newline.
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        crate::test_support::git_in(&main, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(&main, &["commit", "-q", "--allow-empty", "-m", "init"]);
+
+        let detached = root.join("det");
+        let locked_ok = root.join("lock-ok");
+        let locked_gone = root.join("lock-gone");
+        let prunable_gone = root.join("gone");
+        let relative = root.join("rel");
+        let trailing_space = root.join("trail ");
+        let embedded_newline = root.join("new\nline");
+
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--detach",
+                detached.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lock-ok",
+                locked_ok.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(&main, &["worktree", "lock", locked_ok.to_str().unwrap()]);
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "lock-gone",
+                locked_gone.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(&main, &["worktree", "lock", locked_gone.to_str().unwrap()]);
+        std::fs::remove_dir_all(&locked_gone).unwrap();
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "gone",
+                prunable_gone.to_str().unwrap(),
+            ],
+        );
+        std::fs::remove_dir_all(&prunable_gone).unwrap();
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "--relative-paths",
+                "-b",
+                "rel",
+                relative.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "sp",
+                trailing_space.to_str().unwrap(),
+            ],
+        );
+        crate::test_support::git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "nl",
+                embedded_newline.to_str().unwrap(),
+            ],
+        );
+
+        let cli_entries = read_worktree_entries_cli(&main).expect("cli entries");
+        let inproc_entries = read_worktree_entries_in_process(&main)
+            .expect("inproc entries")
+            .expect("should use in-process path");
+        assert_eq!(inproc_entries, cli_entries, "full matrix parity from main");
+
+        // Also query from a linked worktree.
+        let cli_from_linked = read_worktree_entries_cli(&detached).expect("cli linked");
+        let inproc_from_linked = read_worktree_entries_in_process(&detached)
+            .expect("inproc linked")
+            .expect("should use in-process path from linked");
+        assert_eq!(
+            inproc_from_linked, cli_from_linked,
+            "parity from linked worktree"
+        );
+
+        // Verify read_worktree_entries spawns zero git subprocesses when in-process succeeds.
+        let (via_public, labels) =
+            crate::engine::process::spawn_labels_during(|| read_worktree_entries(&main));
+        let via_public = via_public.expect("public read");
+        assert_eq!(via_public, cli_entries);
+        assert!(
+            labels.is_empty(),
+            "read_worktree_entries should spawn 0 git processes on the in-process path, got {labels:?}"
+        );
+
+        // 3. Bare repository + linked worktree, queried from both bare and linked.
+        let bare = root.join("bare.git");
+        std::fs::create_dir(&bare).unwrap();
+        crate::test_support::git_in(&bare, &["init", "-q", "--bare", "-b", "main"]);
+        crate::test_support::git_in(&main, &["push", "-q", bare.to_str().unwrap(), "main"]);
+        let bare_wt = root.join("bw1");
+        crate::test_support::git_in(
+            &bare,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "bw1",
+                bare_wt.to_str().unwrap(),
+            ],
+        );
+
+        let cli_bare = read_worktree_entries_cli(&bare).expect("cli bare");
+        let inproc_bare = read_worktree_entries_in_process(&bare)
+            .expect("inproc bare")
+            .expect("should use in-process path for bare");
+        assert_eq!(inproc_bare, cli_bare, "bare parity from bare");
+
+        let cli_bare_linked = read_worktree_entries_cli(&bare_wt).expect("cli bare linked");
+        let inproc_bare_linked = read_worktree_entries_in_process(&bare_wt)
+            .expect("inproc bare linked")
+            .expect("should use in-process path for bare linked");
+        assert_eq!(
+            inproc_bare_linked, cli_bare_linked,
+            "bare parity from linked"
         );
     }
 

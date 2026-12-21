@@ -94,6 +94,13 @@ pub struct CleanerConfig {
     /// reads the file until a person adds one.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub long_lived_paths: Vec<String>,
+    /// Whether repository-scoped `worktree_caches` may be reclaimed
+    /// automatically on registered managed roots without a prior desktop UI
+    /// preview. Defaults to `true` (omitted from saved state while `true` for
+    /// backwards compatibility); set to `false` for explicit manual-only cache
+    /// cleanup opt-out.
+    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    pub auto_worktree_caches: bool,
 }
 
 /// Opt-in reclaim scopes. Each one widens what the cleaner may delete.
@@ -219,10 +226,15 @@ impl ReclaimScopes {
                 || previewed_at > now
                 || now - previewed_at > AGENT_PREVIEW_VALID_SECS)
     }
-    /// What a run may use: the saved scopes when a person previewed exactly
-    /// this set, otherwise none of them. The agent scratch scope also needs a
-    /// preview from the last [`AGENT_PREVIEW_VALID_SECS`].
-    fn effective(
+    /// What a run may use:
+    /// - When a person previewed exactly this set, all enabled scopes are active
+    ///   (with `agent_scratch_builds` still gated on a preview within the last
+    ///   [`AGENT_PREVIEW_VALID_SECS`]).
+    /// - Otherwise, repository-scoped `worktree_caches` stays active when enabled
+    ///   so registered managed roots reclaim idle caches automatically without
+    ///   requiring a prior desktop UI preview, while `per_tree_vetoes`,
+    ///   `prune_worktrees`, and out-of-repo `agent_scratch_builds` remain off.
+    pub fn effective(
         self,
         previewed: Option<ReclaimScopes>,
         previewed_at: u64,
@@ -236,6 +248,7 @@ impl ReclaimScopes {
             }
         } else {
             ReclaimScopes {
+                worktree_caches: self.worktree_caches,
                 worktree_idle_days: self.worktree_idle_days,
                 agent_scratch_days: self.agent_scratch_days,
                 ..ReclaimScopes::none()
@@ -305,10 +318,43 @@ impl Default for CleanerConfig {
             scopes: ReclaimScopes::default(),
             clone_budget: CloneBudget::default(),
             long_lived_paths: vec![],
+            auto_worktree_caches: true,
         }
     }
 }
 impl CleanerConfig {
+    /// Builds a safe default cleaner configuration for registered managed
+    /// roots: enables scheduled background hygiene for repository-scoped
+    /// `worktree_caches` when `roots` is non-empty, keeps `prune_worktrees`
+    /// disabled, and keeps `agent_scratch_builds` gated on a 30-day preview.
+    pub fn for_managed_roots(roots: Vec<String>, now: u64) -> Self {
+        let mut config = Self::default();
+        let has_roots = !roots.is_empty();
+        config.roots = roots;
+        if has_roots && config.auto_worktree_caches {
+            config.enabled = true;
+            config.next_run_at = now
+                .max(1)
+                .saturating_add(u64::from(config.interval_hours) * 3600);
+        }
+        config
+    }
+
+    /// Computes the effective reclaim scopes for this configuration, honoring
+    /// the explicit `auto_worktree_caches` opt-out for manual-only cleanup.
+    pub fn effective_scopes(
+        &self,
+        previewed: Option<ReclaimScopes>,
+        previewed_at: u64,
+        now: u64,
+    ) -> ReclaimScopes {
+        let mut effective = self.scopes.effective(previewed, previewed_at, now);
+        if !self.auto_worktree_caches && previewed != Some(self.scopes) {
+            effective.worktree_caches = false;
+        }
+        effective
+    }
+
     pub fn validate(&self) -> Result<(), CommandError> {
         if self.version != VERSION {
             return Err("Unsupported cleaner policy version".into());
@@ -1078,6 +1124,47 @@ impl Cleaner {
             );
         }
         self.save_with_background(config, super::background::configure)
+    }
+
+    /// Registers a managed root in the cleaner policy and enables safe default
+    /// `worktree_caches` hygiene when `auto_worktree_caches` is enabled and no
+    /// schedule is configured yet.
+    pub fn ensure_managed_root(&self, root: &Path, now: u64) -> Result<CleanerState, CommandError> {
+        let canonical = crate::engine::process::canonicalize_plain(root)
+            .map_err(|e| CommandError::from(e.to_string()))?;
+        let root_str = canonical.to_string_lossy().into_owned();
+        let mut config = self.state()?.config;
+        let mut changed = false;
+        if !config.roots.iter().any(|r| r == &root_str) {
+            config.roots.push(root_str);
+            changed = true;
+        }
+        if config.auto_worktree_caches && !config.enabled && !config.roots.is_empty() {
+            config.enabled = true;
+            if config.next_run_at == 0 {
+                config.next_run_at = now
+                    .max(1)
+                    .saturating_add(u64::from(config.interval_hours) * 3600);
+            }
+            changed = true;
+        }
+        if changed {
+            self.save(config)
+        } else {
+            self.state()
+        }
+    }
+
+    /// Explicitly enables or disables automatic (unpreviewed) `worktree_caches`
+    /// reclamation. Setting `enabled = false` opts out into manual-only cache
+    /// cleanup.
+    pub fn set_auto_worktree_caches(&self, enabled: bool) -> Result<CleanerState, CommandError> {
+        let mut config = self.state()?.config;
+        if config.auto_worktree_caches == enabled {
+            return self.state();
+        }
+        config.auto_worktree_caches = enabled;
+        self.save(config)
     }
     fn save_with_background(
         &self,
@@ -1888,7 +1975,7 @@ impl Cleaner {
         // scheduled run and a manual one alike: the in-app scheduler runs with
         // nobody watching too.
         let approval = self.read()?;
-        let scopes = config.scopes.effective(
+        let scopes = config.effective_scopes(
             approval.previewed_scopes,
             approval.previewed_at,
             super::now(),
@@ -1918,6 +2005,11 @@ impl Cleaner {
             push_issue(
                 &mut run.issues,
                 "Reclaim scopes are enabled but have not been previewed since they last changed, so this run used none of them. Inspect saved roots in Waylode to preview them.".into(),
+            );
+        } else if !lapsed && scopes != config.scopes {
+            push_issue(
+                &mut run.issues,
+                "Some reclaim scopes have not been previewed since they last changed and were skipped; safe repository-scoped worktree_caches still ran.".into(),
             );
         }
         // An incomplete workspace inventory is a reason not to claim complete

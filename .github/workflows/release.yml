@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 16e0926224bb537b1d18ffaee1f6bcc63293dc6a
+  DEVMAP_REV: 9c3632cb5dec9a95a5314811867d1a1c00b60288
   MANVI_REV: 5260fa88a6c67c52204b2b6436bb780f1164a9aa
 
 jobs:

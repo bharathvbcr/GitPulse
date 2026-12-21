@@ -855,6 +855,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
     }
 
     json!({
+        "index_state": devmap_store::IndexState::Ready.as_str(),
         "routes": routes,
         "count": rows.len(),
         "scan": report.to_json(),
@@ -963,6 +964,7 @@ pub fn shape_check(
     };
     if !has_match {
         return json!({
+            "index_state": devmap_store::IndexState::Ready.as_str(),
             "checks": [],
             "mismatch_count": 0,
             "mismatches": [],
@@ -1052,6 +1054,10 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
         .cloned()
         .collect();
     json!({
+        "index_state": mapped
+            .get("index_state")
+            .and_then(Value::as_str)
+            .unwrap_or(devmap_store::IndexState::Ready.as_str()),
         "checks": checks,
         "mismatch_count": mismatches.len(),
         "mismatches": mismatches,
@@ -1220,6 +1226,10 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
     };
 
     json!({
+        "index_state": mapped
+            .get("index_state")
+            .and_then(Value::as_str)
+            .unwrap_or(devmap_store::IndexState::Ready.as_str()),
         "route": route["path"],
         "route_id": route["id"],
         "verb": route["verb"],
@@ -1252,6 +1262,7 @@ fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
     let suggestions = crate::recovery::suggest_routes(all_routes, target);
     let recovery = crate::recovery::route_not_found_hint(target, suggestions);
     json!({
+        "index_state": devmap_store::IndexState::Ready.as_str(),
         "route": target,
         "found": false,
         "consumers": [],
@@ -1553,6 +1564,7 @@ pub fn route_map_from_store(
 
     if kept_rows.is_empty() {
         let mut out = json!({
+            "index_state": devmap_store::IndexState::Ready.as_str(),
             "routes": [],
             "count": total_count,
             "scan": ScanReport::default().to_json(),
@@ -1715,6 +1727,7 @@ pub fn route_map_from_store(
     }
 
     let mut out = json!({
+        "index_state": devmap_store::IndexState::Ready.as_str(),
         "routes": routes,
         "count": total_count,
         "scan": report.to_json(),

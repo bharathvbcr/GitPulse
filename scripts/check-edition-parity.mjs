@@ -23,6 +23,7 @@
  *      with no stale entries.
  *   6. Every differing shared `src/**\/*.svelte` component is in `contracts/svelte-parity-allowlist.json`
  *      with no stale allowlist entries.
+ *   7. Sibling `distribution/install.sh` and `distribution/install.ps1` are byte-for-byte identical.
  *
  * Pass `--require-sibling` in CI so a missing sibling checkout fails closed
  * (`unverifiable`, exit 1) instead of reporting `absent` and exiting 0.
@@ -70,6 +71,10 @@ export const DC_STORE_WORKBENCH_REL = path.join(
   "mod.rs",
 );
 export const VENDOR_MANIFEST_REL = path.join("src-tauri", "vendored", "VENDOR.json");
+export const INSTALLER_PARITY_RELS = Object.freeze([
+  path.join("distribution", "install.sh"),
+  path.join("distribution", "install.ps1"),
+]);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -1026,6 +1031,70 @@ export function checkSiblingContractParity(repoRoot, siblingRoot, opts = {}) {
 }
 
 /**
+ * Checks sibling repo `distribution/install.sh` and `distribution/install.ps1`
+ * byte-for-byte parity so channel-resolution or security updates cannot drift
+ * between `GitPulse` and `GitPulse-labs`.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingInstallerParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling distribution/install.{sh,ps1}";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const diffs = [];
+  for (const rel of INSTALLER_PARITY_RELS) {
+    const posixRel = rel.replace(/\\/g, "/");
+    const ours = path.join(repoRoot, rel);
+    const theirs = path.join(siblingRoot, rel);
+    if (!existsSync(ours)) {
+      missing.push(`${posixRel} (local)`);
+      continue;
+    }
+    if (!existsSync(theirs)) {
+      missing.push(`${posixRel} (sibling)`);
+      continue;
+    }
+    const ourBytes = readFileSync(ours);
+    const theirBytes = readFileSync(theirs);
+    if (!ourBytes.equals(theirBytes)) {
+      diffs.push(`${posixRel} (${sha256Hex(ourBytes).slice(0, 12)} vs ${sha256Hex(theirBytes).slice(0, 12)})`);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `missing installer file(s): ${missing.join(", ")}`,
+    };
+  }
+  if (diffs.length > 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `differs from ${siblingRoot}: ${diffs.join("; ")}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${INSTALLER_PARITY_RELS.length} installer scripts identical to ${siblingRoot}`,
+  };
+}
+
+/**
  * Checks shared Svelte components between `repoRoot` and `siblingRoot` against
  * `contracts/svelte-parity-allowlist.json`.
  * @param {string} repoRoot
@@ -1486,6 +1555,7 @@ export function collect(opts = {}) {
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
       rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -1499,6 +1569,7 @@ export function collect(opts = {}) {
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
     checkLabsDenylistCoverage(repoRoot, siblingRoot, { requireSibling }),
     checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };
