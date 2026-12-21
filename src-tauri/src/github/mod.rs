@@ -15,9 +15,13 @@ pub mod ci_watch_playbook;
 pub mod forge;
 pub mod orchestrate;
 pub mod outcome;
+pub mod pr_coordinator;
 pub mod pr_order;
 pub mod pr_preflight;
 pub mod pr_worktree;
+pub use pr_coordinator::{
+    fetch_check_run_logs_cached, CheckRunLogsReport, FailedCheckStep, PrCoordinator, PrGatePolicy,
+};
 /// Used by the crash report's commands, which only the app registers.
 #[cfg_attr(not(feature = "gui"), allow(dead_code))]
 pub(crate) mod upstream;
@@ -891,7 +895,7 @@ fn gh_argv(remote: &GitHubRepoRef, leading: &[&str]) -> Vec<String> {
 pub(crate) const MAX_GH_ERROR_BYTES: usize = 4 * 1024;
 
 /// Keeps the tail of an oversized error message, cut on a char boundary.
-fn bounded_error(message: String) -> String {
+pub(crate) fn bounded_error(message: String) -> String {
     if message.len() <= MAX_GH_ERROR_BYTES {
         return message;
     }
@@ -1774,7 +1778,7 @@ pub(crate) fn api_host_flags(remote: &GitHubRepoRef) -> Vec<String> {
 }
 
 /// Runs one read-only `gh api` call pinned to this remote's host.
-fn capture_gh_api(
+pub(crate) fn capture_gh_api(
     remote: &GitHubRepoRef,
     endpoint: &str,
     timeout: Duration,
@@ -1988,7 +1992,7 @@ pub(crate) fn classify_github_unavailable(
 /// (missing permission, alerts disabled), while gh's stderr often only names
 /// the HTTP status. Both channels are tail-capped so a chatty failure cannot
 /// ship megabytes of stderr into a report.
-fn gh_api_error_message(output: &CapturedOutput) -> String {
+pub(crate) fn gh_api_error_message(output: &CapturedOutput) -> String {
     let parsed = serde_json::from_str::<Value>(output.stdout_text().trim());
     let http = http_status_from_gh_output(output)
         .or_else(|| parsed.as_ref().ok().and_then(json_http_status));
@@ -2287,7 +2291,7 @@ fn sanitize_gh_title(title: &str) -> String {
 
 /// Strips Unicode bidirectional-override/hidden format characters and unsafe
 /// control characters (keeping `\n`, `\r`, `\t`) from inbound GitHub issue/PR bodies.
-fn sanitize_gh_body(body: &str) -> String {
+pub(crate) fn sanitize_gh_body(body: &str) -> String {
     body.chars()
         .filter(|&c| !is_unsafe_gh_control_or_bidi(c, true))
         .collect()
@@ -3772,6 +3776,13 @@ pub enum PrAction {
         body: String,
         base: String,
         draft: bool,
+        /// Explicit caller override to bypass a blocked local preflight gate.
+        /// Defaults to `false` (fail closed).
+        #[serde(default)]
+        override_preflight: bool,
+        /// Optional justification recorded when `override_preflight` is true.
+        #[serde(default)]
+        override_reason: Option<String>,
     },
     Review {
         number: u64,
@@ -3785,9 +3796,12 @@ pub enum PrAction {
         delete_branch: bool,
         head_oid: String,
         /// Explicit caller override to bypass a blocked local preflight
-        /// (conflict or stale head). Defaults to `false` (fail closed).
+        /// (conflict, stale head, failing CI, or failed `ci_local`). Defaults to `false` (fail closed).
         #[serde(default)]
         override_preflight: bool,
+        /// Optional justification recorded when `override_preflight` is true.
+        #[serde(default)]
+        override_reason: Option<String>,
     },
 }
 
@@ -3806,6 +3820,8 @@ pub fn pr_action_argv(
             body,
             base,
             draft,
+            override_preflight: _,
+            override_reason: _,
         } => {
             validate_gh_title("Pull request", title)?;
             validate_gh_body("Pull request", body)?;
@@ -3865,6 +3881,7 @@ pub fn pr_action_argv(
             delete_branch,
             head_oid,
             override_preflight: _,
+            override_reason: _,
         } => {
             if *number == 0 {
                 return Err("Invalid pull request number".into());
@@ -4910,6 +4927,8 @@ mod tests {
             body: "Body\nline".into(),
             base: "main".into(),
             draft: true,
+            override_preflight: false,
+            override_reason: None,
         };
         assert_eq!(
             pr_action_argv(&acme(), &create, Some("feat/search")).unwrap(),
@@ -4973,6 +4992,7 @@ mod tests {
             delete_branch: true,
             head_oid: oid.clone(),
             override_preflight: false,
+            override_reason: None,
         };
         assert_eq!(
             pr_action_argv(&acme(), &merge, None).unwrap(),
@@ -4998,6 +5018,8 @@ mod tests {
             body: String::new(),
             base: base.into(),
             draft: false,
+            override_preflight: false,
+            override_reason: None,
         };
         assert!(pr_action_argv(&acme(), &create("t", "main"), None)
             .unwrap_err()
@@ -5029,6 +5051,7 @@ mod tests {
                 delete_branch: false,
                 head_oid: head_oid.to_string(),
                 override_preflight: false,
+                override_reason: None,
             };
             assert!(
                 pr_action_argv(&acme(), &merge, None).is_err(),
