@@ -791,6 +791,7 @@ pub(super) fn commit_graph_page_full(
             .as_deref()
             .map(CommitFilter::parse)
             .unwrap_or_default();
+        filter.validate().map_err(CommandError::from)?;
         let walk_filter = crate::engine::HistoryWalkFilter::from_commit_filter(&filter);
         let post_filter = filter.for_post_filter();
         // History is the long pole; HEAD and ref decorations are independent of

@@ -322,9 +322,10 @@ pub fn assemble_commit_graph_full(
     let mut hint = mainline.hint.clone();
     let mut label_tip: Option<String> = None;
     if !filter.is_empty() {
+        let compiled_regex = filter.compile_text_regex().ok().flatten();
         let keep: Vec<bool> = raw_commits
             .iter()
-            .map(|c| filter.matches_commit(c))
+            .map(|c| filter.matches_commit_with_regex(c, compiled_regex.as_ref()))
             .collect();
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
