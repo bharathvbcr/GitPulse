@@ -27,12 +27,14 @@ import { childTabs, closeThreadChildren } from "./childTabs.svelte";
 import { maviClient, onMaviEvents, onMaviStatus, type MaviModeId, type StartRequest } from "./client";
 import {
   readThreadRecords,
+  STATUS_PRIORITY,
   threadStatus,
   titleFrom,
   writeThreadRecords,
   type ThreadRecord,
   type ThreadStatus,
 } from "./threads";
+import { maviSummary } from "./summaryFacade.svelte";
 import type {
   MaviAttachmentDraft,
   MaviEntry,
@@ -1098,3 +1100,24 @@ class MaviStore {
 }
 
 export const maviStore = new MaviStore();
+
+maviSummary.register({
+  attention: () => maviStore.attention(),
+  summaries: () =>
+    maviStore.records
+      .map((record) => maviStore.summaryOf(record))
+      .filter((summary): summary is MaviSummary => summary !== null),
+  liveThreads: () =>
+    maviStore.records
+      .filter((record) => {
+        const phase = maviStore.summaryOf(record)?.phase;
+        return !!phase && phase !== "ended";
+      })
+      .map((record) => ({
+        key: record.key,
+        title: record.title,
+        status: maviStore.status(record),
+      }))
+      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
+      .slice(0, 6),
+});

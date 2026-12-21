@@ -23,7 +23,6 @@
     Loader,
     Users,
   } from "@lucide/svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
   import Checkbox from "./Checkbox.svelte";
@@ -44,7 +43,7 @@
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
-  import { loadBlastRadiusPanel, loadCoAuthorsPopover, loadMarkdownBody } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBlastRadiusPanel, loadCoAuthorsPopover, loadMarkdownBody } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -685,7 +684,7 @@
         aria-hidden="true"
       ></span>
       <div class="flex shrink-0 self-stretch">
-        <AgentCommitMenu segment align="right" direction="up" />
+        <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ segment: true, align: "right", direction: "up" }} />
       </div>
     </div>
   </div>

@@ -271,10 +271,46 @@ export function gitpulseTauriFullReload(
   };
 }
 
+/**
+ * Appends `@source "../harness";` to `src/app.css` in Vite serve mode so
+ * development and browser regression harnesses get Tailwind utilities used
+ * only in `harness/` without scanning 3+ MB of test fixtures into production
+ * CSS builds. Pure helper so unit tests can exercise it directly.
+ */
+export function appendHarnessCssSource(code: string, id: string): string | null {
+  const cleanId = id.split("?", 1)[0].replaceAll("\\", "/");
+  if (!cleanId.endsWith("/src/app.css")) return null;
+  if (code.includes('@source "../harness"')) return null;
+  const anchor = '@source "../index.html";';
+  const index = code.indexOf(anchor);
+  if (index !== -1) {
+    const insertAt = index + anchor.length;
+    return `${code.slice(0, insertAt)}\n@source "../harness";${code.slice(insertAt)}`;
+  }
+  return `${code}\n@source "../harness";\n`;
+}
+
+/**
+ * Serve-only plugin that injects `harness/` into Tailwind's scan sources when
+ * transforming `src/app.css` during `vite dev` and `scripts/browser-regressions.mjs`.
+ */
+export function gitpulseHarnessCssSource(): Plugin {
+  return {
+    name: "gitpulse-harness-css-source",
+    apply: "serve",
+    enforce: "pre",
+    transform(code, id) {
+      const updated = appendHarnessCssSource(code, id);
+      return updated === null ? null : { code: updated, map: null };
+    },
+  };
+}
+
 // https://vitejs.dev/config/
 const buildStamp = appBuild();
 export default defineConfig({
   plugins: [
+    gitpulseHarnessCssSource(),
     tailwindcss(),
     gitpulseIgnoreNestedWorktrees(),
     gitpulseTauriFullReload(),
