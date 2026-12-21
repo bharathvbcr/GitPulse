@@ -259,6 +259,21 @@ impl LaneRowHint for SolvedCommitRow {
     }
 }
 
+impl LaneRowHint for &SolvedCommitRow {
+    #[inline]
+    fn commit_id(&self) -> &str {
+        self.id.as_str()
+    }
+
+    #[inline]
+    fn lane_hint(&self) -> LaneHint {
+        LaneHint {
+            column: self.lane,
+            color: self.color_index,
+        }
+    }
+}
+
 impl SolvedGraph {
     /// Materializes dense [`VisualCommitRow`]s by sweeping `self.segments` once
     /// into per-row `active_lanes` and `active_lane_colors`, moving commit
@@ -1127,7 +1142,8 @@ impl LaneSolver {
                     &free,
                     &placed_cols,
                     &segments,
-                    window_end,
+                    |s| segments[s].alloc_until(window_end),
+                    |s| segments[s].last_row,
                     &hinted_intervals,
                     anchors,
                     start,
@@ -1186,7 +1202,8 @@ impl LaneSolver {
                             anchors,
                             &placed_cols,
                             &segments,
-                            window_end,
+                            |s| segments[s].alloc_until(window_end),
+                            |s| segments[s].last_row,
                         );
                         if cur_cost == 0 {
                             continue;
@@ -1200,7 +1217,7 @@ impl LaneSolver {
                             if col_overlaps(
                                 &placed_cols[cand as usize],
                                 &segments,
-                                window_end,
+                                |s| segments[s].alloc_until(window_end),
                                 start,
                                 until,
                             ) {
@@ -1211,7 +1228,8 @@ impl LaneSolver {
                                 anchors,
                                 &placed_cols,
                                 &segments,
-                                window_end,
+                                |s| segments[s].alloc_until(window_end),
+                                |s| segments[s].last_row,
                             );
                             if cost < cur_cost {
                                 match best {
@@ -1544,6 +1562,29 @@ impl LaneSolver {
                 segments: cached_segments,
                 max_end_prefix: cached_max_end_prefix,
             },
+            max_commits,
+            hint,
+            old_mainline_id,
+            frontier,
+        )
+    }
+
+    /// Session-backed counterpart to [`LaneSolver::solve_incremental_prefix`]
+    /// operating directly on a chunked [`crate::graph::SolvedGraphSession`]
+    /// without materializing flat row or segment vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_incremental_prefix_session(
+        &mut self,
+        prefix: &[RawCommitNode],
+        session: &crate::graph::SolvedGraphSession,
+        max_commits: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
+        self.solve_incremental_prefix_source(
+            prefix,
+            session,
             max_commits,
             hint,
             old_mainline_id,
@@ -2061,9 +2102,21 @@ impl LaneSolver {
                 seg.alloc_until(window_end)
             }
         };
+        let effective_visual_end = |s: usize, seg: &Segment| -> usize {
+            if seg_boundary[s]
+                .as_ref()
+                .is_some_and(|b| b.visual_active_at_end)
+            {
+                window_end
+            } else {
+                seg.last_row
+            }
+        };
 
         // ---- Pass 2: interval column allocation + colors on `0..local_n`.
         let mut width: u32 = 1;
+        #[cfg(test)]
+        let placed_cols_check: Vec<Vec<usize>>;
         {
             let seg_count = segments.len();
             let mut allocated = vec![false; seg_count];
@@ -2154,7 +2207,8 @@ impl LaneSolver {
                     &free,
                     &placed_cols,
                     &segments,
-                    window_end,
+                    |s| effective_until(s, &segments[s]),
+                    |s| effective_visual_end(s, &segments[s]),
                     &hinted_intervals,
                     anchors,
                     start,
@@ -2209,7 +2263,8 @@ impl LaneSolver {
                             anchors,
                             &placed_cols,
                             &segments,
-                            window_end,
+                            |s| effective_until(s, &segments[s]),
+                            |s| effective_visual_end(s, &segments[s]),
                         );
                         if cur_cost == 0 {
                             continue;
@@ -2223,7 +2278,7 @@ impl LaneSolver {
                             if col_overlaps(
                                 &placed_cols[cand as usize],
                                 &segments,
-                                window_end,
+                                |s| effective_until(s, &segments[s]),
                                 start,
                                 until,
                             ) {
@@ -2234,7 +2289,8 @@ impl LaneSolver {
                                 anchors,
                                 &placed_cols,
                                 &segments,
-                                window_end,
+                                |s| effective_until(s, &segments[s]),
+                                |s| effective_visual_end(s, &segments[s]),
                             );
                             if cost < cur_cost {
                                 match best {
@@ -2282,6 +2338,10 @@ impl LaneSolver {
                         break;
                     }
                 }
+            }
+            #[cfg(test)]
+            {
+                placed_cols_check = placed_cols;
             }
         }
 
@@ -2440,6 +2500,22 @@ impl LaneSolver {
         let mut active_count: usize = 0;
         let mut visual_rows = Vec::with_capacity(local_n);
 
+        #[cfg(test)]
+        {
+            for (col, col_segs) in placed_cols_check.iter().enumerate() {
+                for pair in col_segs.windows(2) {
+                    let prev_end = effective_until(pair[0], &segments[pair[0]]);
+                    let next_start = segments[pair[1]].alloc_from;
+                    assert!(
+                        prev_end < next_start,
+                        "column {col} overlap between seg {} (end={prev_end}) and seg {} (start={next_start})",
+                        pair[0],
+                        pair[1]
+                    );
+                }
+            }
+        }
+
         for i in 0..local_n {
             let mut s = end_head[i];
             while s != NONE_SEG {
@@ -2453,11 +2529,32 @@ impl LaneSolver {
             let mut s = start_head[i];
             while s != NONE_SEG {
                 let col = segments[s].column as usize;
-                if active_color[col] == INACTIVE_COL {
-                    active_count += 1;
+                if active_color[col] != INACTIVE_COL {
+                    #[cfg(test)]
+                    PASS3_OVERLAP_FALLBACKS.with(|cnt| cnt.set(cnt.get() + 1));
+                    return PrefixAttempt::Fallback;
                 }
+                active_count += 1;
                 active_color[col] = segments[s].color;
                 s = start_next[s];
+            }
+
+            #[cfg(test)]
+            {
+                for (col, col_segs) in placed_cols_check.iter().enumerate() {
+                    let helper_active = col_active_at(
+                        col_segs,
+                        &segments,
+                        |s| effective_until(s, &segments[s]),
+                        |s| effective_visual_end(s, &segments[s]),
+                        i,
+                    );
+                    let pass3_active = active_color[col] != INACTIVE_COL;
+                    assert_eq!(
+                        helper_active, pass3_active,
+                        "col_active_at parity mismatch at row {i}, col {col}"
+                    );
+                }
             }
 
             let seg = &segments[seg_of_row[i]];
@@ -2656,6 +2753,46 @@ impl CachedPrefixSource for DenseCachedRows<'_> {
     }
 }
 
+impl CachedPrefixSource for crate::graph::SolvedGraphSession {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> CachedRowRef<'_> {
+        let r = self
+            .row(idx)
+            .expect("CachedPrefixSource::row index must be in bounds");
+        CachedRowRef {
+            id: r.id.as_str(),
+            parent_ids: &r.parent_ids,
+            summary: r.summary.as_str(),
+            author_name: r.author_name.as_str(),
+            author_email: r.author_email.as_str(),
+            timestamp: r.timestamp,
+            lane: r.lane,
+            color_index: r.color_index,
+            connections: &r.connections,
+            is_merge: r.is_merge,
+            is_root: r.is_root,
+            is_mainline: r.is_mainline,
+            collapsed_run: r.collapsed_run.as_ref(),
+            supernode: r.supernode.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn is_lane_active_at(&self, row_idx: usize, lane: u32) -> bool {
+        self.is_lane_active_at(row_idx, lane)
+    }
+
+    #[inline]
+    fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>) {
+        self.active_lanes_at(row_idx)
+    }
+}
+
 struct SparseCachedRows<'a> {
     rows: &'a [SolvedCommitRow],
     segments: &'a [LaneSegment],
@@ -2757,16 +2894,21 @@ fn remove_placed_segment(col_segs: &mut Vec<usize>, s: usize) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    static PASS3_OVERLAP_FALLBACKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Returns true if any segment placed on a column overlaps `[start, until]`.
 #[inline]
 fn col_overlaps(
     col_segs: &[usize],
     segments: &[Segment],
-    window_end: usize,
+    alloc_end: impl Fn(usize) -> usize,
     start: usize,
     until: usize,
 ) -> bool {
-    let idx = col_segs.partition_point(|&s| segments[s].alloc_until(window_end) < start);
+    let idx = col_segs.partition_point(|&s| alloc_end(s) < start);
     col_segs
         .get(idx)
         .is_some_and(|&s| segments[s].alloc_from <= until)
@@ -2774,23 +2916,31 @@ fn col_overlaps(
 
 /// Returns true if a column has a visually active lane on `row`.
 #[inline]
-fn col_active_at(col_segs: &[usize], segments: &[Segment], window_end: usize, row: usize) -> bool {
-    let idx = col_segs.partition_point(|&s| segments[s].alloc_until(window_end) < row);
+fn col_active_at(
+    col_segs: &[usize],
+    segments: &[Segment],
+    alloc_end: impl Fn(usize) -> usize,
+    visual_end: impl Fn(usize) -> usize,
+    row: usize,
+) -> bool {
+    let idx = col_segs.partition_point(|&s| alloc_end(s) < row);
     col_segs.get(idx).is_some_and(|&s| {
         let seg = &segments[s];
-        seg.visual_from <= row && row <= seg.last_row
+        seg.visual_from <= row && row <= visual_end(s)
     })
 }
 
 /// Counts horizontal crossings for placing a segment on `col` across all
 /// `(anchor_col, check_row)` pairs using exact visual occupancy at each
 /// anchor's own row.
+#[inline]
 fn crossing_cost_at_rows(
     col: u32,
     anchors: &[(u32, usize)],
     placed_cols: &[Vec<usize>],
     segments: &[Segment],
-    window_end: usize,
+    alloc_end: impl Fn(usize) -> usize,
+    visual_end: impl Fn(usize) -> usize,
 ) -> usize {
     let mut cost = 0usize;
     for &(anchor_col, check_row) in anchors {
@@ -2799,7 +2949,7 @@ fn crossing_cost_at_rows(
         if lo + 1 < hi {
             let hi_clamped = hi.min(placed_cols.len());
             for col_segs in &placed_cols[(lo + 1)..hi_clamped] {
-                if col_active_at(col_segs, segments, window_end, check_row) {
+                if col_active_at(col_segs, segments, &alloc_end, &visual_end, check_row) {
                     cost += 1;
                 }
             }
@@ -2822,12 +2972,14 @@ fn intervals_overlap(intervals: &[(usize, usize)], start: usize, until: usize) -
 /// horizontal edge crossings against visual occupancy at each anchor's own row
 /// (`alloc_from` for spawns, `close_target` for closes), breaking ties
 /// deterministically by lowest column index.
+#[inline]
 #[allow(clippy::too_many_arguments)]
 fn choose_free_column(
     free: &BTreeSet<u32>,
     placed_cols: &[Vec<usize>],
     segments: &[Segment],
-    window_end: usize,
+    alloc_end: impl Fn(usize) -> usize,
+    visual_end: impl Fn(usize) -> usize,
     hinted_intervals: &HashMap<u32, Vec<(usize, usize)>>,
     anchors: &[(u32, usize)],
     start: usize,
@@ -2860,7 +3012,7 @@ fn choose_free_column(
             let mut acc = 0u32;
             row_prefix[0] = 0;
             for (c, col_segs) in placed_cols.iter().enumerate() {
-                if col_active_at(col_segs, segments, window_end, check_row) {
+                if col_active_at(col_segs, segments, &alloc_end, &visual_end, check_row) {
                     acc += 1;
                 }
                 row_prefix[c + 1] = acc;
@@ -2880,7 +3032,7 @@ fn choose_free_column(
             }
             cost
         } else {
-            crossing_cost_at_rows(col, anchors, placed_cols, segments, window_end)
+            crossing_cost_at_rows(col, anchors, placed_cols, segments, &alloc_end, &visual_end)
         }
     };
 
@@ -3693,5 +3845,409 @@ mod tests {
                 "row {i} parent_ids was cloned"
             );
         }
+    }
+
+    /// Regression test: deferred-close refinement in `try_solve_prefix_at` must
+    /// not relocate a segment onto a column occupied by a boundary-crossing lane
+    /// whose raw `alloc_until` ended earlier than the relocated segment's start.
+    #[test]
+    fn test_solve_prefix_deferred_close_does_not_collide_with_boundary_lane() {
+        // Base graph (cached):
+        // - `m_top` -> `m_merge` -> `m_mid` -> `m_bot`: mainline (col 0).
+        // - `b0` -> `b_bot`: boundary-crossing branch on col 1 (`b0` is above
+        //   `m_merge` and `b_bot` is below convergence boundary `c`).
+        // - `m_merge` (col 0, after `b0`) spawns `d0` (`spawn_from = col 0`).
+        // - `d0` -> `shared`: deferred-close segment `D` closing into `t0`
+        //   (`t0` is born after `d0`, so `T > D`).
+        // - `c_reuse_d` / `c_reuse_t`: reuse `d0`/`t0`'s columns lower in the
+        //   cached window so `p_d`/`p_t` steal their hints, leaving both
+        //   unallocated in Phase 2a and pushing `d0` into `deferred_close`.
+        // - In deferred-close refinement, `d0` has anchor `(col 0, m_merge)`
+        //   where cols 1..4 are active, and anchor `(t0.col, shared)` where
+        //   fewer lanes are active. Unfixed `col_overlaps` sees `b0.alloc_until
+        //   < d0.alloc_from` and relocates `d0` onto `b0`'s column (col 1)!
+        let base = vec![
+            make_commit("m_top", vec!["m_merge"]),
+            make_commit("b0", vec!["b_bot"]),
+            make_commit("m_merge", vec!["m_mid", "d0"]),
+            make_commit("u_end", vec![]),
+            make_commit("d0", vec!["d1"]),
+            make_commit("t0", vec!["shared"]),
+            make_commit("d1", vec!["shared"]),
+            make_commit("shared", vec![]),
+            make_commit("c_reuse_d", vec!["c_reuse_d2"]),
+            make_commit("c_reuse_t", vec![]),
+            make_commit("c_reuse_d2", vec![]),
+            make_commit("m_mid", vec!["m_pad1"]),
+            make_commit("m_pad1", vec!["m_pad2"]),
+            make_commit("m_pad2", vec!["m_pad3"]),
+            make_commit("m_pad3", vec!["m_bot"]),
+            make_commit("b_bot", vec!["m_bot"]),
+            make_commit("m_bot", vec![]),
+        ];
+        let h = hint(&["m_top"], None);
+        let cached = LaneSolver::new(12).solve_with_mainline(&base, &h);
+        let b_lane = lane_of(&cached, "b0");
+        assert_eq!(
+            b_lane,
+            lane_of(&cached, "b_bot"),
+            "precondition: b0 and b_bot share one boundary-crossing lane"
+        );
+        assert_ne!(b_lane, MAINLINE_COLUMN);
+        assert_eq!(lane_of(&cached, "c_reuse_d"), lane_of(&cached, "d0"));
+        assert_eq!(lane_of(&cached, "c_reuse_t"), lane_of(&cached, "t0"));
+
+        let prefix = vec![
+            make_commit("p_d", vec!["c_reuse_d2"]),
+            make_commit("p_t", vec!["c_reuse_t"]),
+            make_commit("p_u", vec!["u_end"]),
+            make_commit("p_u2", vec!["u_end"]),
+        ];
+
+        PASS3_OVERLAP_FALLBACKS.with(|cnt| cnt.set(0));
+        let res = LaneSolver::new(12)
+            .solve_incremental_prefix(&prefix, &cached, 100, &h, Some("m_top"), None)
+            .expect("solve_incremental_prefix must converge without falling back");
+        assert_eq!(
+            PASS3_OVERLAP_FALLBACKS.with(|cnt| cnt.get()),
+            0,
+            "Pass 3 overlap fallback must not trigger on a valid layout"
+        );
+
+        let b_bot_old_idx = cached
+            .iter()
+            .position(|r| r.id == "b_bot")
+            .expect("b_bot in cached");
+        assert!(
+            res.converged_at_old_row <= b_bot_old_idx,
+            "precondition: b0 -> b_bot must cross convergence boundary {}",
+            res.converged_at_old_row
+        );
+
+        let b0_idx = res
+            .prefix_rows
+            .iter()
+            .position(|r| r.id == "b0")
+            .expect("b0 must be in prefix_rows");
+
+        // Every row from `b0` through the end of `prefix_rows` must keep
+        // `b_lane` visually active, and no other commit after `b0` may be
+        // placed on `b_lane`.
+        for row in &res.prefix_rows[b0_idx..] {
+            assert!(
+                row.active_lanes.contains(&b_lane),
+                "boundary-crossing lane {b_lane} was erased at row {}",
+                row.id
+            );
+            if row.id != "b0" {
+                assert_ne!(
+                    row.lane, b_lane,
+                    "commit {} collided with boundary-crossing lane {b_lane}",
+                    row.id
+                );
+            }
+        }
+    }
+
+    /// Directly verifies that `col_overlaps`, `col_active_at`, and
+    /// `crossing_cost_at_rows` honor explicit `alloc_end` and `visual_end`
+    /// closures for boundary-crossing segments past `last_row`.
+    #[test]
+    fn test_col_overlaps_and_col_active_at_respect_lifetime_closures() {
+        // Segment 0: mainline on col 0 (0..=10).
+        // Segment 1: boundary-crossing branch on col 1 with `last_row = 3`
+        //            but `visual_active_at_end = true` (extended to window_end = 10,
+        //            alloc_end = 11).
+        let mut mainline = Segment::new(0, 0, 10);
+        mainline.pinned = true;
+        let boundary_seg = Segment::new(2, 2, 3);
+        let segments = vec![mainline, boundary_seg];
+        let placed_cols = vec![vec![0usize], vec![1usize]];
+
+        let window_end = 10usize;
+        let local_n = 11usize;
+        let boundary_alloc_end = |s: usize| {
+            if s == 1 {
+                local_n
+            } else {
+                segments[s].alloc_until(window_end)
+            }
+        };
+        let boundary_visual_end = |s: usize| {
+            if s == 1 {
+                window_end
+            } else {
+                segments[s].last_row
+            }
+        };
+
+        // Raw `alloc_until` would miss `[5, 8]`, whereas `boundary_alloc_end`
+        // detects the overlap with the boundary-crossing lane.
+        assert!(col_overlaps(
+            &placed_cols[1],
+            &segments,
+            boundary_alloc_end,
+            5,
+            8
+        ));
+        assert!(!col_overlaps(
+            &placed_cols[1],
+            &segments,
+            |s| segments[s].alloc_until(window_end),
+            5,
+            8
+        ));
+
+        // Past `last_row = 3`, `col_active_at` must return `true` through
+        // `window_end = 10` when `visual_end` extends to `window_end`.
+        for row in 2..=window_end {
+            assert!(
+                col_active_at(
+                    &placed_cols[1],
+                    &segments,
+                    boundary_alloc_end,
+                    boundary_visual_end,
+                    row
+                ),
+                "boundary lane must be visually active at row {row}"
+            );
+        }
+        assert!(!col_active_at(
+            &placed_cols[1],
+            &segments,
+            boundary_alloc_end,
+            boundary_visual_end,
+            1
+        ));
+
+        // `crossing_cost_at_rows` between col 0 and col 2 at row 7 (past
+        // `last_row = 3`) must count col 1 as an active crossing.
+        let cost = crossing_cost_at_rows(
+            2,
+            &[(0, 7)],
+            &placed_cols,
+            &segments,
+            boundary_alloc_end,
+            boundary_visual_end,
+        );
+        assert_eq!(cost, 1);
+    }
+
+    /// Seeded property test over 250 randomized DAG + incremental prefix cases.
+    /// Verifies zero column overlaps, zero Pass 3 overlap fallback triggers,
+    /// exact `col_active_at` parity with Pass 3 `active_lanes` (checked inside
+    /// `try_solve_prefix_at` under `#[cfg(test)]`), and boundary lane continuity.
+    #[test]
+    fn test_solve_prefix_seeded_property_no_overlaps_and_visual_parity() {
+        struct SplitMix64(u64);
+        impl SplitMix64 {
+            fn next_u64(&mut self) -> u64 {
+                self.0 = self.0.wrapping_add(0x9e37_79b9_7f4a_7c15);
+                let mut z = self.0;
+                z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+                z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+                z ^ (z >> 31)
+            }
+            fn range(&mut self, upper: usize) -> usize {
+                (self.next_u64() as usize) % upper
+            }
+        }
+
+        const CASES: usize = 250;
+        let mut rng = SplitMix64(0x5eed_cafe_1234_5678);
+        let mut converged_count = 0usize;
+        let mut boundary_past_last_row_cases = 0usize;
+
+        PASS3_OVERLAP_FALLBACKS.with(|cnt| cnt.set(0));
+
+        for case in 0..CASES {
+            let base_len = 14 + rng.range(18); // 14..31 commits
+            let palette = 8 + (rng.range(3) as u32) * 4; // 8, 12, or 16
+
+            // Pick mainline positions (always starts at 0 and ends at base_len - 1).
+            let mut ml_positions = vec![0usize];
+            let mut pos = 0usize;
+            while pos + 2 < base_len {
+                let step = 1 + rng.range(4);
+                pos = (pos + step).min(base_len - 1);
+                ml_positions.push(pos);
+            }
+            if *ml_positions.last().unwrap() != base_len - 1 {
+                ml_positions.push(base_len - 1);
+            }
+
+            let id_of = |idx: usize| format!("c{case}_{idx}");
+            let mut base: Vec<RawCommitNode> = Vec::with_capacity(base_len);
+            for i in 0..base_len {
+                let mut parents: Vec<String> = Vec::new();
+                if let Some(ml_idx) = ml_positions.iter().position(|&p| p == i) {
+                    if let Some(&next_ml) = ml_positions.get(ml_idx + 1) {
+                        parents.push(id_of(next_ml));
+                        // Occasionally make mainline a merge commit spawning a side branch.
+                        if i + 1 < next_ml && rng.range(3) == 0 {
+                            let target = i + 1 + rng.range(next_ml - i - 1);
+                            parents.push(id_of(target));
+                        }
+                    }
+                } else if i + 1 < base_len {
+                    // Side commit: sometimes create a long boundary-crossing edge
+                    // reaching near the bottom of the base window, sometimes a
+                    // short local edge or shared ancestor, sometimes a root.
+                    let mode = rng.range(10);
+                    if mode < 2 && i < base_len / 2 {
+                        let tail_start = (base_len * 3) / 4;
+                        let target = tail_start + rng.range(base_len - tail_start);
+                        parents.push(id_of(target));
+                    } else if mode < 8 {
+                        let max_span = (base_len - 1 - i).min(6);
+                        let target = i + 1 + rng.range(max_span);
+                        parents.push(id_of(target));
+                        if rng.range(4) == 0 && i + 2 < base_len {
+                            let p2 = i + 1 + rng.range(base_len - 1 - i);
+                            if id_of(p2) != parents[0] {
+                                parents.push(id_of(p2));
+                            }
+                        }
+                    }
+                }
+                base.push(make_commit(
+                    &id_of(i),
+                    parents.iter().map(String::as_str).collect(),
+                ));
+            }
+
+            let old_ml_id = id_of(0);
+            let h_base = hint(&[&old_ml_id], None);
+            let cached = LaneSolver::new(palette).solve_with_mainline(&base, &h_base);
+
+            // Build an incremental prefix of 1..6 commits attaching to the upper
+            // half of `cached` (so boundary-crossing lanes stay below `c`).
+            let prefix_len = 1 + rng.range(6);
+            let attach_cap = (base_len / 2).max(2);
+            let advance_ml = rng.range(2) == 0;
+            let p_id_of = |idx: usize| format!("p{case}_{idx}");
+            let mut prefix: Vec<RawCommitNode> = Vec::with_capacity(prefix_len);
+            for i in 0..prefix_len {
+                let mut parents: Vec<String> = Vec::new();
+                if i == 0 && advance_ml {
+                    parents.push(old_ml_id.clone());
+                    if rng.range(3) == 0 {
+                        let target = 1 + rng.range(attach_cap - 1);
+                        parents.push(id_of(target));
+                    }
+                } else if rng.range(3) == 0 && i + 1 < prefix_len {
+                    let target = i + 1 + rng.range(prefix_len - 1 - i);
+                    parents.push(p_id_of(target));
+                } else {
+                    let target = rng.range(attach_cap);
+                    parents.push(id_of(target));
+                    if rng.range(4) == 0 && attach_cap > 1 {
+                        let p2 = rng.range(attach_cap);
+                        if p2 != target {
+                            parents.push(id_of(p2));
+                        }
+                    }
+                }
+                prefix.push(make_commit(
+                    &p_id_of(i),
+                    parents.iter().map(String::as_str).collect(),
+                ));
+            }
+
+            let new_ml_id = if advance_ml {
+                p_id_of(0)
+            } else {
+                old_ml_id.clone()
+            };
+            let h_new = hint(&[&new_ml_id], None);
+
+            if let Some(res) = LaneSolver::new(palette).solve_incremental_prefix(
+                &prefix,
+                &cached,
+                base_len + prefix_len + 16,
+                &h_new,
+                Some(&old_ml_id),
+                None,
+            ) {
+                converged_count += 1;
+                let k = prefix.len();
+                let c = res.converged_at_old_row;
+                assert_eq!(res.prefix_rows.len(), k + c);
+
+                // Check whether any non-mainline lane crossed `c` and remained
+                // visually active past its last own commit in `prefix_rows`.
+                let mut saw_boundary_past_last_row = false;
+                if c > 0 && c < cached.len() {
+                    let boundary_row = res.prefix_rows.last().unwrap();
+                    for &lane in &boundary_row.active_lanes {
+                        if lane != MAINLINE_COLUMN && boundary_row.lane != lane {
+                            saw_boundary_past_last_row = true;
+                            break;
+                        }
+                    }
+                }
+                if saw_boundary_past_last_row {
+                    boundary_past_last_row_cases += 1;
+                }
+
+                // Verify structural invariants on every emitted prefix row.
+                for (row_idx, row) in res.prefix_rows.iter().enumerate() {
+                    assert_eq!(
+                        row.active_lanes.len(),
+                        row.active_lane_colors.len(),
+                        "case {case} row {row_idx}: active_lanes/colors len mismatch"
+                    );
+                    assert!(
+                        row.active_lanes.windows(2).all(|w| w[0] < w[1]),
+                        "case {case} row {row_idx}: active_lanes not strictly sorted"
+                    );
+                    let pos = row
+                        .active_lanes
+                        .binary_search(&row.lane)
+                        .unwrap_or_else(|_| {
+                            panic!(
+                                "case {case} row {row_idx} ({}): own lane {} missing from active_lanes {:?}",
+                                row.id, row.lane, row.active_lanes
+                            )
+                        });
+                    assert_eq!(
+                        row.active_lane_colors[pos], row.color_index,
+                        "case {case} row {row_idx} ({}): active_lane_colors mismatch",
+                        row.id
+                    );
+
+                    for conn in &row.connections {
+                        if conn.is_dangling {
+                            continue;
+                        }
+                        let target_combined = row_idx + conn.to_row_offset as usize;
+                        let target_lane = if target_combined < res.prefix_rows.len() {
+                            res.prefix_rows[target_combined].lane
+                        } else {
+                            cached[target_combined - k].lane
+                        };
+                        assert_eq!(
+                            conn.to_lane, target_lane,
+                            "case {case} row {row_idx} ({}): connection target lane mismatch",
+                            row.id
+                        );
+                    }
+                }
+            }
+        }
+
+        assert_eq!(
+            PASS3_OVERLAP_FALLBACKS.with(|cnt| cnt.get()),
+            0,
+            "zero Pass 3 overlap fallbacks allowed across all {CASES} seeded cases"
+        );
+        assert!(
+            converged_count >= 100,
+            "expected substantial convergence coverage across {CASES} cases, got {converged_count}"
+        );
+        assert!(
+            boundary_past_last_row_cases >= 50,
+            "expected substantial visual_active_at_end coverage, got {boundary_past_last_row_cases}"
+        );
     }
 }

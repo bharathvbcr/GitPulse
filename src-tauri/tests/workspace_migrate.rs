@@ -5,16 +5,21 @@
 
 mod common;
 
-use devmap_extract::paths::stack_lease_path;
-use devmap_query::stacked::{FileRecord, StackLease, StackedStore, STACK_FORMAT_VERSION};
+use devmap_extract::paths::{registered_common_git_dir, stack_lease_path};
+use devmap_query::stacked::{
+    base_blob_dir, gc_unused_bases, lease_registry_path, open_lane_base_store, BaseLeaseRecord,
+    BaseManifest, FileRecord, StackLease, StackedStore, STACK_FORMAT_VERSION,
+    STACK_FORMAT_VERSION_V2,
+};
 use rusqlite::Connection;
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use waylode_lib::repository_trust::TrustScope;
 use waylode_lib::workspace::migrate::{
-    export_workspace, import_workspace, rebind_workspace, verify_persisted_trust_at, ExportOptions,
-    ImportOptions, RebindOptions,
+    export_workspace, import_workspace, rebind_workspace, verify_persisted_trust_at,
+    ArchiveManifest, ExportOptions, ImportOptions, ManifestEntry, RebindOptions,
 };
 
 fn create_minimal_git_repo(dir: &Path) {
@@ -299,27 +304,17 @@ fn seed_devmap_store(db_path: &Path, repo_root: &Path) {
     drop(conn);
 }
 
-fn seed_stack_lease(repo_root: &Path) {
-    let canon = repo_root.canonicalize().unwrap();
-    let lease_path = stack_lease_path(&canon);
-    let stack_dir = lease_path.parent().unwrap().join("stack");
-    fs::create_dir_all(&stack_dir).unwrap();
-    let base_path = stack_dir.join("base.sqlite");
-    seed_devmap_store(&base_path, &canon);
+/// A base lease and the files that back it, as a seeded lane holds them.
+struct SeededLane {
+    /// The directory holding `base.sqlite`: the shared blob for Format 3, the
+    /// lane's private `stack/` for Format 2.
+    base_dir: PathBuf,
+}
 
+fn file_record_of(path: &Path, sha256: String) -> FileRecord {
+    let meta = fs::metadata(path).unwrap();
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&base_path, fs::Permissions::from_mode(0o444)).unwrap();
-    }
-
-    let base_bytes = fs::read(&base_path).unwrap();
-    let sha = sha256_hex(&base_bytes);
-    let file = fs::File::open(&base_path).unwrap();
-    let meta = file.metadata().unwrap();
-
-    #[cfg(unix)]
-    let base_rec = {
         use std::os::unix::fs::MetadataExt;
         let nanos = |secs: i64, nsec: i64| {
             u64::try_from(secs)
@@ -328,7 +323,7 @@ fn seed_stack_lease(repo_root: &Path) {
                 .saturating_add(u64::try_from(nsec).unwrap_or(0))
         };
         FileRecord {
-            sha256: sha,
+            sha256,
             len: meta.len(),
             mtime_ns: nanos(meta.mtime(), meta.mtime_nsec()),
             ctime_ns: nanos(meta.ctime(), meta.ctime_nsec()),
@@ -336,40 +331,222 @@ fn seed_stack_lease(repo_root: &Path) {
             dev: meta.dev(),
             ino_hi: 0,
         }
-    };
+    }
     #[cfg(not(unix))]
-    let base_rec = FileRecord {
-        sha256: sha,
+    FileRecord {
+        sha256,
         len: meta.len(),
         mtime_ns: 0,
         ctime_ns: 0,
         ino: 0,
         dev: 0,
         ino_hi: 0,
-    };
+    }
+}
 
-    let lease = StackLease {
-        format_version: STACK_FORMAT_VERSION,
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
+    }
+    #[cfg(not(unix))]
+    let _ = (path, mode);
+}
+
+/// Makes every directory under `root` writable again, so a test can delete a
+/// tree that holds a sealed (`0555`) base blob.
+fn make_tree_writable(root: &Path) {
+    let Ok(meta) = fs::symlink_metadata(root) else {
+        return;
+    };
+    if !meta.is_dir() {
+        return;
+    }
+    set_mode(root, 0o700);
+    for entry in fs::read_dir(root).unwrap() {
+        make_tree_writable(&entry.unwrap().path());
+    }
+}
+
+/// A temp dir whose drop first unseals any base blob inside it, so the
+/// cleanup `TempDir` attempts can succeed.
+struct TestDir(tempfile::TempDir);
+
+impl TestDir {
+    fn new() -> Self {
+        Self(tempfile::tempdir().unwrap())
+    }
+
+    fn path(&self) -> &Path {
+        self.0.path()
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        make_tree_writable(self.0.path());
+    }
+}
+
+fn base_lease(canon: &Path, format_version: u32, base: FileRecord) -> StackLease {
+    StackLease {
+        format_version,
         generation_id: 1,
         head_sha: "1111111111111111111111111111111111111111".to_string(),
         source_repo_root: canon.to_string_lossy().into_owned(),
         source_repo_id: None,
         base_blob_sha256: None,
         common_git_dir: None,
-        base: base_rec,
+        base,
         csr: None,
         worktree_root: canon.to_string_lossy().into_owned(),
         worktree_rel_path: None,
         leased_at_unix_ms: 1700000000000,
         rebases_after_dirty_files: 250,
         rebases_after_delta_bytes: 16 * 1024 * 1024,
+    }
+}
+
+/// Seeds a Format-3 stacked lane the way devmap provisions one: the base is a
+/// sealed content-addressed blob under
+/// `<common_git_dir>/devmap/bases/blobs/<sha256>/` (`base.sqlite` and
+/// `manifest.json` at `0444`, the directory `0555`), registered for this
+/// worktree under `bases/leases/`, and named by a lease that holds only its
+/// address. Asserts devmap itself opens the result.
+fn seed_stack_lease(repo_root: &Path) -> SeededLane {
+    let canon = repo_root.canonicalize().unwrap();
+    let common = registered_common_git_dir(&canon).expect("seeded repo must be a git checkout");
+
+    // Build the base outside the blob, read its identity, then publish it.
+    let scratch = common.join("seed-scratch");
+    fs::create_dir_all(&scratch).unwrap();
+    let built = scratch.join("base.sqlite");
+    seed_devmap_store(&built, &canon);
+    let epoch = devmap_store::Store::open_read_only(&built)
+        .unwrap()
+        .pending_watermark()
+        .unwrap()
+        .epoch()
+        .to_string();
+    let sha = sha256_hex(&fs::read(&built).unwrap());
+
+    let blob = base_blob_dir(&common, &sha);
+    fs::create_dir_all(&blob).unwrap();
+    let base_path = blob.join("base.sqlite");
+    fs::copy(&built, &base_path).unwrap();
+    fs::remove_dir_all(&scratch).unwrap();
+    set_mode(&base_path, 0o444);
+    let manifest = BaseManifest {
+        format_version: STACK_FORMAT_VERSION,
+        generation_id: 1,
+        schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
+        source_repo_root: canon.to_string_lossy().into_owned(),
+        head_sha: "1111111111111111111111111111111111111111".to_string(),
+        epoch,
+        created_at_unix_ms: 1700000000000,
+        base_sqlite_sha256: sha.clone(),
+        csr_sha256: None,
     };
+    let manifest_path = blob.join("manifest.json");
+    fs::write(
+        &manifest_path,
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    set_mode(&manifest_path, 0o444);
+    set_mode(&blob, 0o555);
+
+    let mut lease = base_lease(
+        &canon,
+        STACK_FORMAT_VERSION,
+        file_record_of(&base_path, sha.clone()),
+    );
+    lease.base_blob_sha256 = Some(sha.clone());
+    lease.common_git_dir = Some(common.to_string_lossy().into_owned());
+
+    let record = BaseLeaseRecord {
+        format_version: STACK_FORMAT_VERSION,
+        worktree_root: canon.to_string_lossy().into_owned(),
+        blob_sha256: sha,
+        generation_id: lease.generation_id,
+        head_sha: lease.head_sha.clone(),
+        source_repo_root: lease.source_repo_root.clone(),
+        leased_at_unix_ms: lease.leased_at_unix_ms,
+    };
+    let registry = lease_registry_path(&common, &canon);
+    fs::create_dir_all(registry.parent().unwrap()).unwrap();
+    fs::write(&registry, serde_json::to_vec_pretty(&record).unwrap()).unwrap();
+
+    let lease_path = stack_lease_path(&canon);
+    fs::create_dir_all(lease_path.parent().unwrap()).unwrap();
     fs::write(&lease_path, serde_json::to_vec_pretty(&lease).unwrap()).unwrap();
+
+    StackedStore::open(&canon).expect("the seeded Format-3 lane must open in devmap");
+    SeededLane { base_dir: blob }
+}
+
+/// Seeds a legacy Format-2 lane: a private sealed base in
+/// `<state>/codeintel/stack/`, which devmap still reads.
+fn seed_stack_lease_v2(repo_root: &Path) -> SeededLane {
+    let canon = repo_root.canonicalize().unwrap();
+    let lease_path = stack_lease_path(&canon);
+    let stack_dir = lease_path.parent().unwrap().join("stack");
+    fs::create_dir_all(&stack_dir).unwrap();
+    let base_path = stack_dir.join("base.sqlite");
+    seed_devmap_store(&base_path, &canon);
+    set_mode(&base_path, 0o444);
+    let sha = sha256_hex(&fs::read(&base_path).unwrap());
+    let lease = base_lease(
+        &canon,
+        STACK_FORMAT_VERSION_V2,
+        file_record_of(&base_path, sha),
+    );
+    fs::write(&lease_path, serde_json::to_vec_pretty(&lease).unwrap()).unwrap();
+    StackedStore::open(&canon).expect("the seeded Format-2 lane must open in devmap");
+    SeededLane {
+        base_dir: stack_dir,
+    }
+}
+
+/// Every file and directory under `roots`, by path: type, mode, length and
+/// content hash. Two equal snapshots mean nothing under `roots` was created,
+/// removed, rewritten or re-permissioned.
+fn snapshot_tree(roots: &[&Path]) -> BTreeMap<PathBuf, String> {
+    fn walk(path: &Path, out: &mut BTreeMap<PathBuf, String>) {
+        let meta = fs::symlink_metadata(path).unwrap();
+        #[cfg(unix)]
+        let mode = {
+            use std::os::unix::fs::PermissionsExt;
+            meta.permissions().mode() & 0o7777
+        };
+        #[cfg(not(unix))]
+        let mode = u32::from(meta.permissions().readonly());
+        if meta.is_dir() {
+            out.insert(path.to_path_buf(), format!("dir {mode:o}"));
+            for entry in fs::read_dir(path).unwrap() {
+                walk(&entry.unwrap().path(), out);
+            }
+        } else if meta.is_file() {
+            let bytes = fs::read(path).unwrap();
+            out.insert(
+                path.to_path_buf(),
+                format!("file {mode:o} {} {}", bytes.len(), sha256_hex(&bytes)),
+            );
+        } else {
+            out.insert(path.to_path_buf(), format!("other {mode:o}"));
+        }
+    }
+    let mut out = BTreeMap::new();
+    for root in roots {
+        walk(root, &mut out);
+    }
+    out
 }
 
 #[test]
 fn export_import_rebind_end_to_end_across_vm_roots() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TestDir::new();
 
     // VM A setup
     let vm_a_root = tmp.path().join("vm-a/repo");
@@ -382,10 +559,11 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     seed_ledger_db(&vm_a_root);
     seed_terminal_sessions(&vm_a_cfg, &vm_a_root);
     seed_devmap_store(&vm_a_root.join(".devmap/devmap.sqlite"), &vm_a_root);
-    seed_stack_lease(&vm_a_root);
+    let lane_a = seed_stack_lease(&vm_a_root);
     seed_trust_records(&vm_a_cfg, &vm_a_root, Some(&vm_a_root));
 
     let canon_a = vm_a_root.canonicalize().unwrap();
+    let blob_a = lane_a.base_dir.file_name().unwrap().to_owned();
     assert_eq!(
         verify_persisted_trust_at(&vm_a_cfg.join("repository-trust-v1"), &canon_a).unwrap(),
         TrustScope::Repository
@@ -419,6 +597,17 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
     .expect("import should verify checksums and SQLite integrity");
     assert!(import_rep.ok);
     assert_eq!(import_rep.entries_imported, export_rep.entries_exported);
+
+    // The imported blob is registered to VM B's worktree, so devmap's GC keeps
+    // it even though its donor (VM A's checkout) is no checkout of VM B's repo.
+    let common_b = canon_b.join(".git");
+    gc_unused_bases(&common_b).expect("devmap GC runs over the imported bases");
+    assert!(
+        base_blob_dir(&common_b, &blob_a.to_string_lossy())
+            .join("base.sqlite")
+            .is_file(),
+        "devmap GC must not evict the blob the imported lease names"
+    );
 
     // Before rebind, VM B's trust must NOT admit the moved repo
     assert_eq!(
@@ -564,11 +753,71 @@ fn export_import_rebind_end_to_end_across_vm_roots() {
         .expect("StackedStore::open must admit rebound stack_lease.json and base.sqlite");
     assert_eq!(stacked.lease().source_repo_root, canon_b.to_string_lossy());
     assert_eq!(stacked.lease().worktree_root, canon_b.to_string_lossy());
+
+    // 7. The rebound base is a new Format-3 blob in VM B's repository; the
+    //    imported blob it was rebound from is left as it was (other lanes may
+    //    lease it; devmap's GC owns its eviction). The lease names VM B's common
+    //    git dir, and VM B's lease registry pins the new blob for this worktree.
+    let lease = stacked.lease();
+    assert_eq!(lease.format_version, STACK_FORMAT_VERSION);
+    let new_blob = lease
+        .base_blob_sha256
+        .clone()
+        .expect("format-3 lease names its blob");
+    assert_ne!(std::ffi::OsStr::new(&new_blob), blob_a.as_os_str());
+    assert_eq!(lease.base.sha256, new_blob);
+    assert_eq!(
+        lease.common_git_dir.as_deref(),
+        Some(common_b.to_string_lossy().as_ref())
+    );
+    assert!(base_blob_dir(&common_b, &new_blob)
+        .join("base.sqlite")
+        .is_file());
+    assert!(base_blob_dir(&common_b, &blob_a.to_string_lossy())
+        .join("base.sqlite")
+        .is_file());
+    let record: BaseLeaseRecord = serde_json::from_slice(
+        &fs::read(lease_registry_path(&common_b, &canon_b)).expect("registry record for VM B"),
+    )
+    .unwrap();
+    assert_eq!(record.blob_sha256, new_blob);
+    assert_eq!(record.worktree_root, canon_b.to_string_lossy());
+    let manifest: BaseManifest = serde_json::from_slice(
+        &fs::read(base_blob_dir(&common_b, &new_blob).join("manifest.json")).unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest.base_sqlite_sha256, new_blob);
+    assert_eq!(manifest.source_repo_root, canon_b.to_string_lossy());
+    drop(stacked);
+
+    // 8. devmap's blob reader checks each manifest against its SQLite contents
+    //    (format, schema, address, generation, HEAD, epoch, recorded root). The
+    //    imported blob, which no registry record names any more, is read that
+    //    way directly.
+    open_lane_base_store(&base_blob_dir(&common_b, &blob_a.to_string_lossy()).join("base.sqlite"))
+        .expect("the imported blob's manifest agrees with its contents");
+
+    // 9. devmap's GC keeps the rebound blob (registered and leased) and the
+    //    lane still opens; the imported blob, now leased by no one and donated
+    //    by a checkout that is not one of this repository's, is reclaimed.
+    gc_unused_bases(&common_b).expect("devmap GC runs over the rebound bases");
+    assert!(base_blob_dir(&common_b, &new_blob)
+        .join("base.sqlite")
+        .is_file());
+    assert!(!base_blob_dir(&common_b, &blob_a.to_string_lossy()).exists());
+    StackedStore::open(&canon_b).expect("the lane opens after devmap's GC");
+
+    // 10. Without a registry record naming it, devmap reads the rebound blob
+    //     through its manifest check too: the manifest rebind rewrote agrees
+    //     with the rebound contents.
+    fs::remove_file(lease_registry_path(&common_b, &canon_b)).unwrap();
+    open_lane_base_store(&base_blob_dir(&common_b, &new_blob).join("base.sqlite"))
+        .expect("the rebound blob's manifest agrees with its contents");
 }
 
 #[test]
 fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TestDir::new();
     let cfg = tmp.path().join("config");
     let repo = tmp.path().join("same-mount/repo");
     fs::create_dir_all(&cfg).unwrap();
@@ -587,6 +836,8 @@ fn same_path_vm_rebuild_refreshes_trust_and_stack_lease_stamps() {
     .unwrap();
 
     // Simulate VM disk rebuild at the exact same mount path (new inode & birth time).
+    // The repository holds a sealed base blob, which must be unsealed to delete.
+    make_tree_writable(&repo);
     fs::remove_dir_all(&repo).unwrap();
     fs::create_dir_all(&repo).unwrap();
     create_minimal_git_repo(&repo);
@@ -786,25 +1037,20 @@ fn refuses_trust_restamp_when_destination_directory_is_world_writable() {
 
 #[test]
 fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
-    let tmp = tempfile::tempdir().unwrap();
+    let tmp = TestDir::new();
     let repo = tmp.path().join("repo");
     let cfg = tmp.path().join("cfg");
     fs::create_dir_all(&repo).unwrap();
     fs::create_dir_all(&cfg).unwrap();
     create_minimal_git_repo(&repo);
-    seed_stack_lease(&repo);
+    let lane = seed_stack_lease(&repo);
 
-    // Tamper with base.sqlite after lease was recorded
+    // Tamper with base.sqlite after lease was recorded. A Format-3 lane's base
+    // lives in its shared blob, not in a private `stack/` directory.
     let canon = repo.canonicalize().unwrap();
-    let base_path = stack_lease_path(&canon)
-        .parent()
-        .unwrap()
-        .join("stack/base.sqlite");
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(&base_path, fs::Permissions::from_mode(0o600)).unwrap();
-    }
+    let base_path = lane.base_dir.join("base.sqlite");
+    set_mode(&lane.base_dir, 0o755);
+    set_mode(&base_path, 0o600);
     fs::write(&base_path, b"tampered-base-bytes").unwrap();
 
     let lease_before = fs::read(stack_lease_path(&canon)).unwrap();
@@ -816,4 +1062,493 @@ fn refuses_stack_lease_rebind_on_base_sha256_mismatch() {
     .expect_err("base.sqlite sha256 mismatch must abort rebind");
     assert!(err.contains("sha256 mismatch"), "{err}");
     assert_eq!(fs::read(stack_lease_path(&canon)).unwrap(), lease_before);
+}
+
+#[test]
+fn legacy_format2_lane_still_exports_imports_and_rebinds() {
+    let tmp = TestDir::new();
+    let repo_a = tmp.path().join("a/repo");
+    let cfg_a = tmp.path().join("a/cfg");
+    fs::create_dir_all(&repo_a).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&repo_a);
+    seed_stack_lease_v2(&repo_a);
+    let canon_a = repo_a.canonicalize().unwrap();
+
+    let archive = tmp.path().join("ws.tar");
+    export_workspace(&ExportOptions {
+        repo_root: canon_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+    })
+    .expect("a format-2 lane must still export");
+
+    let repo_b = tmp.path().join("b/repo");
+    let cfg_b = tmp.path().join("b/cfg");
+    fs::create_dir_all(&repo_b).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    import_workspace(&ImportOptions {
+        archive_path: archive,
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .expect("a format-2 archive must still import");
+    rebind_workspace(&RebindOptions {
+        old_root: canon_a,
+        new_root: canon_b.clone(),
+        config_dir: cfg_b,
+    })
+    .expect("a format-2 lane must still rebind");
+
+    let stacked = StackedStore::open(&canon_b).expect("the rebound format-2 lane must open");
+    assert_eq!(stacked.lease().format_version, STACK_FORMAT_VERSION_V2);
+    assert_eq!(stacked.lease().worktree_root, canon_b.to_string_lossy());
+    assert!(stacked.lease().base_blob_sha256.is_none());
+    // A format-2 lane keeps its base private: nothing is published to the
+    // repository's shared bases.
+    assert!(!canon_b.join(".git/devmap").exists());
+}
+
+#[test]
+fn export_refuses_a_format3_lane_whose_blob_is_missing() {
+    let tmp = TestDir::new();
+    let repo = tmp.path().join("repo");
+    let cfg = tmp.path().join("cfg");
+    fs::create_dir_all(&repo).unwrap();
+    fs::create_dir_all(&cfg).unwrap();
+    create_minimal_git_repo(&repo);
+    let lane = seed_stack_lease(&repo);
+    make_tree_writable(&lane.base_dir);
+    fs::remove_dir_all(&lane.base_dir).unwrap();
+
+    let archive = tmp.path().join("ws.tar");
+    let err = export_workspace(&ExportOptions {
+        repo_root: repo.canonicalize().unwrap(),
+        config_dir: cfg,
+        output_archive: archive.clone(),
+    })
+    .expect_err("an archive without the lane's base could never be opened again");
+    assert!(
+        err.contains("shared base blob") && err.contains("missing"),
+        "{err}"
+    );
+    assert!(!archive.exists());
+}
+
+// ---------------------------------------------------------------------------
+// Format-3 lease errors fire before any live file is touched
+// ---------------------------------------------------------------------------
+
+/// Reads a ustar archive written by `export_workspace` (regular files only).
+fn read_archive(path: &Path) -> Vec<(String, Vec<u8>)> {
+    let raw = fs::read(path).unwrap();
+    let mut entries = Vec::new();
+    let mut at = 0;
+    let field = |h: &[u8]| {
+        let end = h.iter().position(|&b| b == 0).unwrap_or(h.len());
+        String::from_utf8(h[..end].to_vec()).unwrap()
+    };
+    while at + 512 <= raw.len() && raw[at..at + 512].iter().any(|&b| b != 0) {
+        let header = &raw[at..at + 512];
+        let name = field(&header[0..100]);
+        let prefix = field(&header[345..500]);
+        let size = usize::from_str_radix(field(&header[124..136]).trim(), 8).unwrap();
+        let path = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
+        at += 512;
+        entries.push((path, raw[at..at + size].to_vec()));
+        at += size.div_ceil(512) * 512;
+    }
+    entries
+}
+
+/// Writes `entries` as a ustar archive, rewriting the archive's own
+/// `manifest.json` so every listed size and checksum matches again: the
+/// importer's archive-level checks pass and only the stack checks can refuse.
+fn write_archive(path: &Path, entries: &[(String, Vec<u8>)]) {
+    let mut manifest: ArchiveManifest = serde_json::from_slice(
+        &entries
+            .iter()
+            .find(|(p, _)| p == "manifest.json")
+            .unwrap()
+            .1,
+    )
+    .unwrap();
+    manifest.entries = entries
+        .iter()
+        .filter(|(p, _)| p != "manifest.json")
+        .map(|(p, bytes)| {
+            let kind = manifest
+                .entries
+                .iter()
+                .find(|e| &e.archive_path == p)
+                .map(|e| e.kind.clone())
+                .expect("rewritten archives keep their entry kinds");
+            ManifestEntry {
+                archive_path: p.clone(),
+                kind,
+                size_bytes: bytes.len() as u64,
+                sha256: sha256_hex(bytes),
+            }
+        })
+        .collect();
+    let mut out = Vec::new();
+    let mut put = |name: &str, bytes: &[u8]| {
+        let mut header = [0u8; 512];
+        assert!(name.len() <= 100, "test archive paths stay short");
+        header[..name.len()].copy_from_slice(name.as_bytes());
+        let octal = |slot: &mut [u8], value: u64| {
+            let width = slot.len() - 1;
+            slot[..width].copy_from_slice(format!("{value:0width$o}").as_bytes());
+        };
+        octal(&mut header[100..108], 0o600);
+        octal(&mut header[108..116], 0);
+        octal(&mut header[116..124], 0);
+        octal(&mut header[124..136], bytes.len() as u64);
+        octal(&mut header[136..148], 0);
+        header[148..156].fill(b' ');
+        header[156] = b'0';
+        header[257..263].copy_from_slice(b"ustar\0");
+        header[263..265].copy_from_slice(b"00");
+        let sum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+        header[148..156].copy_from_slice(format!("{sum:06o}\0 ").as_bytes());
+        out.extend_from_slice(&header);
+        out.extend_from_slice(bytes);
+        out.resize(out.len().div_ceil(512) * 512, 0);
+    };
+    put(
+        "manifest.json",
+        &serde_json::to_vec_pretty(&manifest).unwrap(),
+    );
+    for (p, bytes) in entries.iter().filter(|(p, _)| p != "manifest.json") {
+        put(p, bytes);
+    }
+    out.extend_from_slice(&[0u8; 1024]);
+    fs::write(path, out).unwrap();
+}
+
+/// A source VM with a Format-3 lane and the rest of the workspace, exported.
+struct ExportedWorkspace {
+    tmp: TestDir,
+    canon_a: PathBuf,
+    archive: PathBuf,
+}
+
+fn exported_format3_workspace() -> ExportedWorkspace {
+    let tmp = TestDir::new();
+    let repo_a = tmp.path().join("vm-a/repo");
+    let cfg_a = tmp.path().join("vm-a/config");
+    fs::create_dir_all(repo_a.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_a).unwrap();
+    create_minimal_git_repo(&repo_a);
+    seed_workbench_db(&cfg_a, &repo_a);
+    seed_ledger_db(&repo_a);
+    seed_terminal_sessions(&cfg_a, &repo_a);
+    seed_devmap_store(&repo_a.join(".devmap/devmap.sqlite"), &repo_a);
+    seed_stack_lease(&repo_a);
+    seed_trust_records(&cfg_a, &repo_a, Some(&repo_a));
+    let canon_a = repo_a.canonicalize().unwrap();
+    let archive = tmp.path().join("transfer/workspace.tar");
+    export_workspace(&ExportOptions {
+        repo_root: canon_a.clone(),
+        config_dir: cfg_a,
+        output_archive: archive.clone(),
+    })
+    .unwrap();
+    ExportedWorkspace {
+        tmp,
+        canon_a,
+        archive,
+    }
+}
+
+/// A destination VM that already holds live state of its own: workbench,
+/// terminal sessions, ledger and devmap stores, and trust records.
+fn destination_with_live_state(tmp: &Path) -> (PathBuf, PathBuf) {
+    let repo_b = tmp.join("vm-b/moved-repo");
+    let cfg_b = tmp.join("vm-b/config");
+    fs::create_dir_all(repo_b.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    seed_workbench_db(&cfg_b, &repo_b);
+    seed_ledger_db(&repo_b);
+    seed_terminal_sessions(&cfg_b, &repo_b);
+    seed_devmap_store(&repo_b.join(".devmap/devmap.sqlite"), &repo_b);
+    seed_trust_records(&cfg_b, &repo_b, Some(&repo_b));
+    (repo_b.canonicalize().unwrap(), cfg_b)
+}
+
+/// Imports `archive` into a destination with live state and asserts the
+/// import is refused with `expect` in its error and that nothing under the
+/// destination repository (its `.git` and shared bases included) or its
+/// config directory was created, removed, rewritten or re-permissioned.
+fn assert_import_refused_untouched(archive: &Path, tmp: &Path, expect: &str) {
+    let (canon_b, cfg_b) = destination_with_live_state(tmp);
+    // The destination VM's directory holds the repository, the config
+    // directory, and the importer's staging directory, which must be gone too.
+    let vm_b = cfg_b.parent().unwrap().to_path_buf();
+    let before = snapshot_tree(&[&vm_b]);
+    let err = import_workspace(&ImportOptions {
+        archive_path: archive.to_path_buf(),
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .expect_err("a bad format-3 stack lease must refuse the import");
+    assert!(err.contains(expect), "expected {expect:?} in: {err}");
+    assert_eq!(snapshot_tree(&[&vm_b]), before, "{err}");
+}
+
+fn rewrite_entry(
+    entries: &mut [(String, Vec<u8>)],
+    archive_path: &str,
+    edit: impl FnOnce(&mut Vec<u8>),
+) {
+    let entry = entries
+        .iter_mut()
+        .find(|(p, _)| p == archive_path)
+        .unwrap_or_else(|| panic!("archive has no {archive_path}"));
+    edit(&mut entry.1);
+}
+
+#[test]
+fn format3_import_errors_fire_before_any_live_file_is_touched() {
+    let exported = exported_format3_workspace();
+    let entries = read_archive(&exported.archive);
+    let case = |name: &str, entries: &[(String, Vec<u8>)], expect: &str| {
+        let dir = exported.tmp.path().join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("workspace.tar");
+        write_archive(&archive, entries);
+        assert_import_refused_untouched(&archive, &dir, expect);
+    };
+
+    // The archive as exported imports cleanly into the same kind of
+    // destination, so each refusal below is the one edit it makes.
+    {
+        let dir = exported.tmp.path().join("control");
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("workspace.tar");
+        write_archive(&archive, &entries);
+        let (canon_b, cfg_b) = destination_with_live_state(&dir);
+        import_workspace(&ImportOptions {
+            archive_path: archive,
+            repo_root: canon_b.clone(),
+            config_dir: cfg_b,
+        })
+        .expect("the unedited archive imports");
+        let lease = StackLease::read_from(&stack_lease_path(&canon_b)).unwrap();
+        let blob = base_blob_dir(
+            &canon_b.join(".git"),
+            lease.base_blob_sha256.as_deref().unwrap(),
+        );
+        assert!(blob.join("base.sqlite").is_file() && blob.join("manifest.json").is_file());
+        assert!(lease_registry_path(&canon_b.join(".git"), &canon_b).is_file());
+    }
+
+    // Mismatch: the archived base is not the content the lease addresses.
+    let mut tampered = entries.clone();
+    rewrite_entry(&mut tampered, "repo/stack/base.sqlite", |b| {
+        let last = b.len() - 1;
+        b[last] ^= 0xff;
+    });
+    case("mismatch", &tampered, "sha256 mismatch");
+
+    // Missing blob: the lease names a base the archive does not carry.
+    let mut no_base = entries.clone();
+    no_base.retain(|(p, _)| p != "repo/stack/base.sqlite");
+    case("missing-base", &no_base, "without its base.sqlite");
+
+    let mut no_manifest = entries.clone();
+    no_manifest.retain(|(p, _)| p != "repo/stack/base-manifest.json");
+    case("missing-manifest", &no_manifest, "has no manifest.json");
+
+    // The blob's manifest disagrees with the lease that addresses it.
+    let mut wrong_manifest = entries.clone();
+    rewrite_entry(&mut wrong_manifest, "repo/stack/base-manifest.json", |b| {
+        let mut m: BaseManifest = serde_json::from_slice(b).unwrap();
+        m.generation_id += 1;
+        *b = serde_json::to_vec_pretty(&m).unwrap();
+    });
+    case(
+        "manifest-mismatch",
+        &wrong_manifest,
+        "manifest.json disagrees",
+    );
+
+    // Unknown format: devmap's own lease parser refuses it.
+    let mut unknown = entries.clone();
+    rewrite_entry(&mut unknown, "repo/stack/stack_lease.json", |b| {
+        let mut v: serde_json::Value = serde_json::from_slice(b).unwrap();
+        v["format_version"] = serde_json::json!(STACK_FORMAT_VERSION + 1);
+        *b = serde_json::to_vec_pretty(&v).unwrap();
+    });
+    case(
+        "unknown-format",
+        &unknown,
+        "invalid stack_lease.json in archive",
+    );
+
+    // A different blob is already published at the destination under the
+    // address the lease names: it may be leased by other lanes, so it is
+    // never replaced.
+    {
+        let dir = exported.tmp.path().join("conflicting-blob");
+        fs::create_dir_all(&dir).unwrap();
+        let archive = dir.join("workspace.tar");
+        write_archive(&archive, &entries);
+        let (canon_b, cfg_b) = destination_with_live_state(&dir);
+        let lease: StackLease = serde_json::from_slice(
+            &entries
+                .iter()
+                .find(|(p, _)| p == "repo/stack/stack_lease.json")
+                .unwrap()
+                .1,
+        )
+        .unwrap();
+        let blob = base_blob_dir(
+            &canon_b.join(".git"),
+            lease.base_blob_sha256.as_deref().unwrap(),
+        );
+        fs::create_dir_all(&blob).unwrap();
+        fs::write(blob.join("base.sqlite"), b"someone else's base").unwrap();
+        let vm_b = cfg_b.parent().unwrap().to_path_buf();
+        let before = snapshot_tree(&[&vm_b]);
+        let err = import_workspace(&ImportOptions {
+            archive_path: archive,
+            repo_root: canon_b.clone(),
+            config_dir: cfg_b.clone(),
+        })
+        .expect_err("a conflicting published blob must refuse the import");
+        assert!(err.contains("refusing to replace a blob"), "{err}");
+        assert_eq!(snapshot_tree(&[&vm_b]), before, "{err}");
+    }
+}
+
+/// A destination after a clean import of a Format-3 workspace, ready to be
+/// rebound from the source root: every store rebind touches is live.
+fn imported_format3_destination(exported: &ExportedWorkspace, name: &str) -> (PathBuf, PathBuf) {
+    let dir = exported.tmp.path().join(name);
+    let repo_b = dir.join("moved-repo");
+    let cfg_b = dir.join("config");
+    fs::create_dir_all(repo_b.join("packages/app")).unwrap();
+    fs::create_dir_all(&cfg_b).unwrap();
+    create_minimal_git_repo(&repo_b);
+    let canon_b = repo_b.canonicalize().unwrap();
+    import_workspace(&ImportOptions {
+        archive_path: exported.archive.clone(),
+        repo_root: canon_b.clone(),
+        config_dir: cfg_b.clone(),
+    })
+    .unwrap();
+    (canon_b, cfg_b)
+}
+
+#[test]
+fn format3_rebind_errors_fire_before_any_live_file_is_touched() {
+    let exported = exported_format3_workspace();
+    let blob_of = |canon_b: &Path| {
+        let lease = StackLease::read_from(&stack_lease_path(canon_b)).unwrap();
+        base_blob_dir(
+            &canon_b.join(".git"),
+            lease.base_blob_sha256.as_deref().unwrap(),
+        )
+    };
+    let case = |name: &str, break_it: &dyn Fn(&Path), expect: &str| {
+        let (canon_b, cfg_b) = imported_format3_destination(&exported, name);
+        break_it(&canon_b);
+        // `<name>/` holds the repository, the config directory, and the
+        // rebinder's staging directory, which must be gone too.
+        let vm_b = cfg_b.parent().unwrap().to_path_buf();
+        let before = snapshot_tree(&[&vm_b]);
+        let err = rebind_workspace(&RebindOptions {
+            old_root: exported.canon_a.clone(),
+            new_root: canon_b.clone(),
+            config_dir: cfg_b.clone(),
+        })
+        .expect_err("a bad format-3 stack lease must refuse the rebind");
+        assert!(
+            err.contains(expect),
+            "{name}: expected {expect:?} in: {err}"
+        );
+        assert_eq!(snapshot_tree(&[&vm_b]), before, "{name}: {err}");
+    };
+
+    // The unbroken destination rebinds every store, so each refusal below is
+    // the one thing it breaks.
+    {
+        let (canon_b, cfg_b) = imported_format3_destination(&exported, "control");
+        let rep = rebind_workspace(&RebindOptions {
+            old_root: exported.canon_a.clone(),
+            new_root: canon_b.clone(),
+            config_dir: cfg_b,
+        })
+        .expect("the unbroken destination rebinds");
+        assert!(rep.stack_lease_rebound);
+        assert_eq!(rep.workbench_rows_updated, 1);
+        assert_eq!(rep.terminal_rows_updated, 1);
+        assert_eq!(rep.devmap_stores_rebound, 1);
+        assert_eq!(rep.trust_repo_grants_restamped, 1);
+    }
+
+    case(
+        "mismatch",
+        &|canon_b| {
+            let blob = blob_of(canon_b);
+            set_mode(&blob, 0o755);
+            let base = blob.join("base.sqlite");
+            set_mode(&base, 0o600);
+            let mut bytes = fs::read(&base).unwrap();
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xff;
+            fs::write(&base, bytes).unwrap();
+        },
+        "sha256 mismatch",
+    );
+    case(
+        "missing-blob",
+        &|canon_b| {
+            let blob = blob_of(canon_b);
+            make_tree_writable(&blob);
+            fs::remove_dir_all(&blob).unwrap();
+        },
+        "but it is missing",
+    );
+    case(
+        "manifest-mismatch",
+        &|canon_b| {
+            let blob = blob_of(canon_b);
+            set_mode(&blob, 0o755);
+            let path = blob.join("manifest.json");
+            set_mode(&path, 0o600);
+            let mut m: BaseManifest = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            m.head_sha = "2".repeat(40);
+            fs::write(&path, serde_json::to_vec_pretty(&m).unwrap()).unwrap();
+        },
+        "manifest.json disagrees",
+    );
+    case(
+        "undeclared-csr",
+        &|canon_b| {
+            let blob = blob_of(canon_b);
+            set_mode(&blob, 0o755);
+            fs::write(blob.join("base.sqlite.csr"), b"csr").unwrap();
+        },
+        "does not declare",
+    );
+    case(
+        "unknown-format",
+        &|canon_b| {
+            let path = stack_lease_path(canon_b);
+            let mut v: serde_json::Value =
+                serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+            v["format_version"] = serde_json::json!(STACK_FORMAT_VERSION + 1);
+            fs::write(&path, serde_json::to_vec_pretty(&v).unwrap()).unwrap();
+        },
+        "cannot read stack lease",
+    );
 }

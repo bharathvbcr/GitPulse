@@ -318,6 +318,50 @@ fn resolve_rev_oid(repo: &gix::Repository, rev: &str) -> Option<gix::ObjectId> {
     reference.peel_to_id().ok().map(|id| id.detach())
 }
 
+/// In-process equivalent of reading commit objects with `git cat-file --batch`:
+/// the raw bytes of each id in `oids` that names a commit, keyed by the id as
+/// given. An id that is malformed, missing or not a commit is left out, and
+/// reading stops once `budget` bytes are held.
+///
+/// Returns `Ok(None)` when `gix` cannot open the repository or the repository
+/// has replace refs, grafts or a shallow boundary (`cat-file` honours replace
+/// refs), so the caller falls back to `git_cli`.
+pub(crate) fn read_commit_objects(
+    repo_path: &Path,
+    oids: &[String],
+    budget: usize,
+) -> Result<Option<HashMap<String, Vec<u8>>>, CommandError> {
+    #[cfg(test)]
+    if crate::engine::process::forced_failure_matches_arg("cat-file") {
+        return Ok(None);
+    }
+    let Some(repo) = open_repo(repo_path, "gix cat-file")? else {
+        return Ok(None);
+    };
+    if has_history_alterations(&repo) {
+        return Ok(None);
+    }
+    let mut objects = HashMap::with_capacity(oids.len());
+    let mut held = 0usize;
+    for oid in oids {
+        let Ok(id) = gix::ObjectId::from_hex(oid.as_bytes()) else {
+            continue;
+        };
+        let Ok(object) = repo.find_object(id) else {
+            continue;
+        };
+        if object.kind != gix::object::Kind::Commit {
+            continue;
+        }
+        held = held.saturating_add(object.data.len());
+        if held > budget {
+            break;
+        }
+        objects.insert(oid.clone(), object.data.to_vec());
+    }
+    Ok(Some(objects))
+}
+
 /// In-process equivalent of `git merge-base --is-ancestor <ancestor> <descendant>`
 /// when both arguments resolve to commit object IDs and the repository has no
 /// shallow/graft/replace alterations.

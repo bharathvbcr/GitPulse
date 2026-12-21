@@ -106,6 +106,7 @@
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
   const setupWizard = onboardingStore.wizard;
+  const onboardingActionError = onboardingStore.actionError;
   import WorkspaceView from "./lib/components/WorkspaceView.svelte";
   import LazyView from "./lib/components/LazyView.svelte";
   import LazyMount from "./lib/components/LazyMount.svelte";
@@ -1949,6 +1950,11 @@
             Dismiss
           </button>
         </div>
+        {#if $onboardingActionError}
+          <p role="alert" class="mt-2 text-micro text-warn leading-snug" data-testid="first-run-error">
+            {$onboardingActionError}
+          </p>
+        {/if}
       </div>
     {/if}
   {/if}

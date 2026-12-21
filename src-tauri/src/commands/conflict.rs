@@ -563,6 +563,10 @@ pub struct LandResolvedProposalInput {
     pub resolver: Option<String>,
     pub requested_by: Option<String>,
     pub commit_message: Option<String>,
+    #[serde(default)]
+    pub session: Option<crate::engine::git_writer::CommitSessionContext>,
+    #[serde(default)]
+    pub resolver_session: Option<crate::engine::git_writer::CommitSessionContext>,
 }
 
 /// Verifies a resolved conflict proposal tree in scratch, evaluates `decide_land`,
@@ -670,6 +674,8 @@ pub async fn cmd_land_resolved_proposal(
                 resolver,
                 requested_by,
                 commit_message: request.commit_message,
+                session: request.session,
+                resolver_session: request.resolver_session,
                 cancel: None,
             })
             .map_err(|err| CommandError::from(err.to_string()))

@@ -201,12 +201,14 @@ pub async fn cmd_cherry_pick(
     repo_path: String,
     commits: Vec<String>,
     no_commit: Option<bool>,
+    record_origin: Option<bool>,
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit);
+        let record_origin = record_origin.unwrap_or(false);
+        let argv = GitWriter::replay_argv("cherry-pick", &commits, no_commit, record_origin);
         let policy = guard(&repo_path, &argv)?;
-        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit)?;
+        let output = GitWriter::cherry_pick(&repo_path, &commits, no_commit, record_origin)?;
         Ok(Guarded { policy, output })
     })
     .await
@@ -221,7 +223,7 @@ pub async fn cmd_revert(
 ) -> Result<Guarded<String>, IpcError> {
     off_thread(move || {
         let no_commit = no_commit.unwrap_or(false);
-        let argv = GitWriter::replay_argv("revert", &commits, no_commit);
+        let argv = GitWriter::replay_argv("revert", &commits, no_commit, false);
         let policy = guard(&repo_path, &argv)?;
         let output = GitWriter::revert(&repo_path, &commits, no_commit)?;
         Ok(Guarded { policy, output })

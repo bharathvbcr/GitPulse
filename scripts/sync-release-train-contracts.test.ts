@@ -1,14 +1,15 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "bun:test";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
 import { computeManifestDigest, sha256Hex } from "../packages/shared-contracts/index.mjs";
 import { syncSharedContracts } from "./sync-release-train-contracts.mjs";
 
-const REPO_ROOT = path.resolve(import.meta.dir, "..");
+const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 describe("sync-release-train-contracts", () => {
   it("propagates a bumped @bharathvbcr/shared-contracts manifest cleanly across GitPulse", () => {

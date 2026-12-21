@@ -10,6 +10,7 @@
 //! - `wsl.exe`
 //! - `kubectl exec`
 //! - `docker exec`
+//! - `podman exec`
 
 use super::{
     build_common_options, default_ssh_path, scrubbed_env_names_from, sh_quote_posix,
@@ -58,6 +59,13 @@ pub enum ViaTransport {
         #[serde(default)]
         workdir: Option<String>,
     },
+    PodmanExec {
+        container: String,
+        #[serde(default)]
+        user: Option<String>,
+        #[serde(default)]
+        workdir: Option<String>,
+    },
 }
 
 /// Concrete validated argv specification ready to be executed through the
@@ -75,6 +83,34 @@ pub struct TransportCommandSpec {
 }
 
 impl ViaTransport {
+    /// Constructs a validated OCI exec transport for `"docker"` or `"podman"`.
+    pub fn oci_exec(
+        runtime: &str,
+        container: String,
+        user: Option<String>,
+        workdir: Option<String>,
+    ) -> Result<Self, RunnerRefusal> {
+        let transport = match runtime {
+            "docker" => Self::DockerExec {
+                container,
+                user,
+                workdir,
+            },
+            "podman" => Self::PodmanExec {
+                container,
+                user,
+                workdir,
+            },
+            other => {
+                return Err(invalid(format!(
+                    "Unsupported OCI runtime '{other}'; expected 'podman' or 'docker'."
+                )));
+            }
+        };
+        transport.validate()?;
+        Ok(transport)
+    }
+
     /// Human-readable transport kind identifier.
     pub const fn kind_name(&self) -> &'static str {
         match self {
@@ -83,6 +119,7 @@ impl ViaTransport {
             Self::Wsl { .. } => "wsl",
             Self::KubectlExec { .. } => "kubectl_exec",
             Self::DockerExec { .. } => "docker_exec",
+            Self::PodmanExec { .. } => "podman_exec",
         }
     }
 
@@ -168,22 +205,12 @@ impl ViaTransport {
                 container,
                 user,
                 workdir,
-            } => {
-                if !is_docker_container(container) {
-                    return Err(invalid("Invalid Docker container in --via transport."));
-                }
-                if let Some(u) = user {
-                    if !is_docker_user(u) {
-                        return Err(invalid("Invalid Docker user in --via transport."));
-                    }
-                }
-                if let Some(dir) = workdir {
-                    if !valid_remote_dir(dir) {
-                        return Err(invalid("Invalid Docker workdir in --via transport."));
-                    }
-                }
-                Ok(())
-            }
+            } => validate_container_exec("Docker", container, user.as_deref(), workdir.as_deref()),
+            Self::PodmanExec {
+                container,
+                user,
+                workdir,
+            } => validate_container_exec("Podman", container, user.as_deref(), workdir.as_deref()),
         }
     }
 
@@ -311,26 +338,26 @@ impl ViaTransport {
                 container,
                 user,
                 workdir,
-            } => {
-                let mut args = vec!["exec".into(), "-i".into()];
-                if let Some(u) = user {
-                    args.push("-u".into());
-                    args.push(u.clone());
-                }
-                if let Some(dir) = workdir {
-                    args.push("-w".into());
-                    args.push(dir.clone());
-                }
-                args.push(container.clone());
-                args.extend(remote_argv.iter().cloned());
-                Ok(TransportCommandSpec {
-                    program: "docker".into(),
-                    args,
-                    stdio_clean: true,
-                    scrubbed_env,
-                    windows_no_window: true,
-                })
-            }
+            } => Ok(build_container_exec_spec(
+                "docker",
+                container,
+                user.as_deref(),
+                workdir.as_deref(),
+                remote_argv,
+                scrubbed_env,
+            )),
+            Self::PodmanExec {
+                container,
+                user,
+                workdir,
+            } => Ok(build_container_exec_spec(
+                "podman",
+                container,
+                user.as_deref(),
+                workdir.as_deref(),
+                remote_argv,
+                scrubbed_env,
+            )),
         }
     }
 
@@ -351,11 +378,12 @@ impl ViaTransport {
             "fly" | "flyctl" => parse_fly_tokens(tail)?,
             "wsl" | "wsl.exe" => parse_wsl_tokens(tail)?,
             "kubectl" => parse_kubectl_tokens(tail)?,
-            "docker" => parse_docker_tokens(tail)?,
+            "docker" => parse_container_exec_tokens("docker", tail)?,
+            "podman" => parse_container_exec_tokens("podman", tail)?,
             other => {
                 return Err(invalid(format!(
                     "Unsupported --via transport '{other}'. Supported transports: ssh, \
-                     fly ssh console, wsl.exe, kubectl exec, docker exec."
+                     fly ssh console, wsl.exe, kubectl exec, docker exec, podman exec."
                 )));
             }
         };
@@ -364,7 +392,7 @@ impl ViaTransport {
     }
 }
 
-fn posix_exec_string(remote_argv: &[String]) -> String {
+pub(crate) fn posix_exec_string(remote_argv: &[String]) -> String {
     let mut parts = Vec::with_capacity(remote_argv.len() + 1);
     parts.push("exec".to_string());
     for arg in remote_argv {
@@ -602,11 +630,68 @@ fn parse_kubectl_tokens(tail: &[String]) -> Result<ViaTransport, RunnerRefusal> 
     })
 }
 
-fn parse_docker_tokens(tail: &[String]) -> Result<ViaTransport, RunnerRefusal> {
+fn validate_container_exec(
+    label: &str,
+    container: &str,
+    user: Option<&str>,
+    workdir: Option<&str>,
+) -> Result<(), RunnerRefusal> {
+    if !is_docker_container(container) {
+        return Err(invalid(format!(
+            "Invalid {label} container in --via transport."
+        )));
+    }
+    if let Some(u) = user {
+        if !is_docker_user(u) {
+            return Err(invalid(format!("Invalid {label} user in --via transport.")));
+        }
+    }
+    if let Some(dir) = workdir {
+        if !valid_remote_dir(dir) {
+            return Err(invalid(format!(
+                "Invalid {label} workdir in --via transport."
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn build_container_exec_spec(
+    program: &str,
+    container: &str,
+    user: Option<&str>,
+    workdir: Option<&str>,
+    remote_argv: &[String],
+    scrubbed_env: Vec<String>,
+) -> TransportCommandSpec {
+    let mut args = vec!["exec".into(), "-i".into()];
+    if let Some(u) = user {
+        args.push("-u".into());
+        args.push(u.to_string());
+    }
+    if let Some(dir) = workdir {
+        args.push("-w".into());
+        args.push(dir.to_string());
+    }
+    args.push(container.to_string());
+    args.extend(remote_argv.iter().cloned());
+    TransportCommandSpec {
+        program: program.into(),
+        args,
+        stdio_clean: true,
+        scrubbed_env,
+        windows_no_window: true,
+    }
+}
+
+fn parse_container_exec_tokens(
+    runtime: &str,
+    tail: &[String],
+) -> Result<ViaTransport, RunnerRefusal> {
     if tail.first().map(String::as_str) != Some("exec") {
-        return Err(invalid(
-            "Docker --via transport must start with 'docker exec'.",
-        ));
+        return Err(invalid(format!(
+            "Container --via transport must start with '{runtime} exec'."
+        )));
     }
     let mut user = None;
     let mut workdir = None;
@@ -618,7 +703,7 @@ fn parse_docker_tokens(tail: &[String]) -> Result<ViaTransport, RunnerRefusal> {
                 i += 1;
                 user = Some(
                     tail.get(i)
-                        .ok_or_else(|| invalid("Missing value for docker -u/--user."))?
+                        .ok_or_else(|| invalid(format!("Missing value for {runtime} -u/--user.")))?
                         .clone(),
                 );
             }
@@ -626,31 +711,31 @@ fn parse_docker_tokens(tail: &[String]) -> Result<ViaTransport, RunnerRefusal> {
                 i += 1;
                 workdir = Some(
                     tail.get(i)
-                        .ok_or_else(|| invalid("Missing value for docker -w/--workdir."))?
+                        .ok_or_else(|| {
+                            invalid(format!("Missing value for {runtime} -w/--workdir."))
+                        })?
                         .clone(),
                 );
             }
             "-i" | "--interactive" => {}
             flag if flag.starts_with('-') => {
                 return Err(invalid(format!(
-                    "Unsupported flag '{flag}' in docker exec --via."
+                    "Unsupported flag '{flag}' in {runtime} exec --via."
                 )));
             }
             val => {
                 if container.replace(val.to_string()).is_some() {
-                    return Err(invalid("Multiple container names in docker exec --via."));
+                    return Err(invalid(format!(
+                        "Multiple container names in {runtime} exec --via."
+                    )));
                 }
             }
         }
         i += 1;
     }
-    let container =
-        container.ok_or_else(|| invalid("Missing container name in docker exec --via."))?;
-    Ok(ViaTransport::DockerExec {
-        container,
-        user,
-        workdir,
-    })
+    let container = container
+        .ok_or_else(|| invalid(format!("Missing container name in {runtime} exec --via.")))?;
+    ViaTransport::oci_exec(runtime, container, user, workdir)
 }
 
 fn invalid(msg: impl Into<String>) -> RunnerRefusal {
@@ -828,6 +913,30 @@ mod tests {
                 "--stdio"
             ]
         );
+
+        let podman =
+            ViaTransport::parse_via_spec("podman exec -u waylode -w /home/waylode/workspace wl-1")
+                .unwrap();
+        assert_eq!(podman.kind_name(), "podman_exec");
+        let podman_cmd = podman.build_pipe_command(&remote).unwrap();
+        assert_eq!(podman_cmd.program, "podman");
+        assert!(podman_cmd.stdio_clean);
+        assert_eq!(
+            podman_cmd.args,
+            vec![
+                "exec",
+                "-i",
+                "-u",
+                "waylode",
+                "-w",
+                "/home/waylode/workspace",
+                "wl-1",
+                "waylode-ptyd",
+                "--stdio"
+            ]
+        );
+        assert!(!podman_cmd.args.contains(&"-t".to_string()));
+        assert!(ViaTransport::oci_exec("runc", "wl-1".into(), None, None).is_err());
     }
 
     #[test]
@@ -842,6 +951,8 @@ mod tests {
             "wsl.exe -d -evil",
             "kubectl exec -t my-pod",
             "docker exec --privileged ctr",
+            "podman exec --privileged ctr",
+            "podman run -d ctr",
             "ssh 'unclosed",
         ] {
             assert!(

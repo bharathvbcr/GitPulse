@@ -361,27 +361,45 @@ fn active_workbench_runs_present(db_path: &Path) -> bool {
     }
 }
 
-fn active_agent_terminals_present(dir: &Path) -> bool {
-    use std::io::Read;
-    #[cfg(unix)]
-    {
-        let host_dir = dir.join("pty-host");
-        let lock = crate::terminal::host::lock_name(crate::terminal::host::PROTOCOL);
-        if !matches!(
-            crate::daemon_lock::running_named(&host_dir, &lock),
-            Ok(Some(_))
-        ) {
-            return false;
-        }
-    }
-    let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
-    let Ok(file) = std::fs::File::open(&ledger_path) else {
-        return false;
+struct CachedAgentTerminals {
+    path: PathBuf,
+    file_id: crate::workbench::store_probe::FileId,
+    len: u64,
+    modified: std::time::SystemTime,
+    active: bool,
+}
+
+static SESSION_LEDGER_PARSE_COUNT: AtomicU64 = AtomicU64::new(0);
+
+fn agent_terminals_cache() -> &'static Mutex<Option<CachedAgentTerminals>> {
+    static CACHE: OnceLock<Mutex<Option<CachedAgentTerminals>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(None))
+}
+
+/// Drops the cached session ledger check used by Keep-Awake sampling during
+/// idle hibernation passes.
+pub(crate) fn trim_idle_agent_terminals_cache() -> usize {
+    let Ok(mut guard) = agent_terminals_cache().try_lock() else {
+        return 0;
     };
+    if guard.take().is_some() {
+        1
+    } else {
+        0
+    }
+}
+
+fn parse_active_agent_terminals_ledger(
+    ledger_path: &Path,
+) -> Option<(bool, Option<std::fs::Metadata>)> {
+    use std::io::Read;
+    let file = std::fs::File::open(ledger_path).ok()?;
+    let post_meta = file.metadata().ok();
     let mut text = String::new();
     if file.take(512 * 1024).read_to_string(&mut text).is_err() {
-        return false;
+        return None;
     }
+    SESSION_LEDGER_PARSE_COUNT.fetch_add(1, Ordering::Relaxed);
     let mut latest: std::collections::HashMap<String, (String, String)> =
         std::collections::HashMap::new();
     for line in text.lines() {
@@ -407,9 +425,76 @@ fn active_agent_terminals_present(dir: &Path) -> bool {
             .to_string();
         latest.insert(row_id.to_string(), (end_state, launcher));
     }
-    latest
+    let active = latest
         .values()
-        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty())
+        .any(|(state, launcher)| state == "running" && launcher != "shell" && !launcher.is_empty());
+    Some((active, post_meta))
+}
+
+fn active_agent_terminals_in_ledger(ledger_path: &Path) -> bool {
+    let mut guard = agent_terminals_cache()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let Ok(meta) = std::fs::metadata(ledger_path) else {
+        if guard.as_ref().is_some_and(|c| c.path == ledger_path) {
+            *guard = None;
+        }
+        return false;
+    };
+
+    let file_id = crate::workbench::store_probe::FileId::of_metadata(&meta);
+    let len = meta.len();
+    let modified = meta.modified().ok();
+
+    if let Some(active) = modified.and_then(|mtime| {
+        guard.as_ref().and_then(|cached| {
+            (cached.path == ledger_path
+                && cached.file_id == file_id
+                && cached.len == len
+                && cached.modified == mtime)
+                .then_some(cached.active)
+        })
+    }) {
+        return active;
+    }
+
+    let Some((active, post_meta)) = parse_active_agent_terminals_ledger(ledger_path) else {
+        if guard.as_ref().is_some_and(|c| c.path == ledger_path) {
+            *guard = None;
+        }
+        return false;
+    };
+
+    let effective_meta = post_meta.as_ref().unwrap_or(&meta);
+    if let Ok(mtime) = effective_meta.modified() {
+        *guard = Some(CachedAgentTerminals {
+            path: ledger_path.to_path_buf(),
+            file_id: crate::workbench::store_probe::FileId::of_metadata(effective_meta),
+            len: effective_meta.len(),
+            modified: mtime,
+            active,
+        });
+    } else if guard.as_ref().is_some_and(|c| c.path == ledger_path) {
+        *guard = None;
+    }
+
+    active
+}
+
+fn active_agent_terminals_present(dir: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        let host_dir = dir.join("pty-host");
+        let lock = crate::terminal::host::lock_name(crate::terminal::host::PROTOCOL);
+        if !matches!(
+            crate::daemon_lock::running_named(&host_dir, &lock),
+            Ok(Some(_))
+        ) {
+            return false;
+        }
+    }
+    let ledger_path = dir.join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+    active_agent_terminals_in_ledger(&ledger_path)
 }
 
 fn active_work_present(dir: &Path, procs: Option<&ProcView>) -> bool {
@@ -3234,6 +3319,139 @@ mod tests {
         assert!(active_workbench_runs_present(&db2));
         assert_eq!(
             bench_workbench_runs_open_count() - opens_before_after_trim,
+            1
+        );
+    }
+
+    #[test]
+    fn active_agent_terminals_in_ledger_caches_by_metadata_and_invalidates_on_change() {
+        use std::io::Write;
+
+        let dir1 = tempfile::tempdir().unwrap();
+        let dir2 = tempfile::tempdir().unwrap();
+        let ledger1 = dir1
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+        let ledger2 = dir2
+            .path()
+            .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE);
+
+        let inactive_line =
+            "{\"row_id\":\"r1\",\"end_state\":\"stopped\",\"launcher\":\"claude\"}\n";
+        let active_line = "{\"row_id\":\"r1\",\"end_state\":\"running\",\"launcher\":\"claude\"}\n";
+        assert_eq!(
+            inactive_line.len(),
+            active_line.len(),
+            "test fixture lines must have equal byte length to exercise FileId invalidation on rename"
+        );
+
+        std::fs::write(&ledger1, inactive_line).unwrap();
+        std::fs::write(&ledger2, active_line).unwrap();
+        let _ = trim_idle_agent_terminals_cache();
+
+        // Baseline (uncached) parses the file on every tick: 100 ticks -> 100 parses.
+        let uncached_before = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            assert_eq!(
+                parse_active_agent_terminals_ledger(&ledger1).map(|(active, _)| active),
+                Some(false)
+            );
+        }
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - uncached_before,
+            100,
+            "uncached baseline must parse on every tick"
+        );
+
+        let parses_before = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        for _ in 0..100 {
+            assert!(!active_agent_terminals_in_ledger(&ledger1));
+        }
+        let parses_delta = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before;
+        assert_eq!(
+            parses_delta, 1,
+            "100 unchanged ticks on the same session ledger must parse once, got {parses_delta}"
+        );
+
+        // In-place append changes file length and must invalidate the cache.
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(&ledger1)
+                .unwrap();
+            f.write_all(active_line.as_bytes()).unwrap();
+            f.sync_all().unwrap();
+        }
+        let parses_before_append = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(active_agent_terminals_in_ledger(&ledger1));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_append,
+            1,
+            "in-place append must invalidate the session ledger cache"
+        );
+
+        // Atomic rename to an equal-length file (new inode on Unix) must invalidate the cache.
+        #[cfg(unix)]
+        {
+            let replacement = dir1.path().join("session-ledger.replacement.jsonl");
+            // Match the current two-line length of ledger1 with two inactive lines.
+            let same_len_inactive = format!("{inactive_line}{inactive_line}");
+            assert_eq!(
+                same_len_inactive.len() as u64,
+                std::fs::metadata(&ledger1).unwrap().len()
+            );
+            std::fs::write(&replacement, &same_len_inactive).unwrap();
+            std::fs::rename(&replacement, &ledger1).unwrap();
+            let parses_before_rename = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+            assert!(!active_agent_terminals_in_ledger(&ledger1));
+            assert_eq!(
+                SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_rename,
+                1,
+                "atomic rename with identical byte length must invalidate via FileId"
+            );
+        }
+
+        // Switching directories reparses and reflects the new ledger's state.
+        let parses_before_switch = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(active_agent_terminals_in_ledger(&ledger2));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_switch,
+            1,
+            "switching ledger path must reparse"
+        );
+        // Repeating on ledger2 hits the cache.
+        let parses_before_repeat = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(active_agent_terminals_in_ledger(&ledger2));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_repeat,
+            0
+        );
+
+        // Deleting the ledger clears the cached entry and returns false without parsing.
+        std::fs::remove_file(&ledger2).unwrap();
+        let parses_before_delete = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(!active_agent_terminals_in_ledger(&ledger2));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_delete,
+            0
+        );
+
+        // Recreating the file at the same path reparses cleanly.
+        std::fs::write(&ledger2, active_line).unwrap();
+        let parses_before_recreate = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(active_agent_terminals_in_ledger(&ledger2));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_recreate,
+            1
+        );
+
+        // Idle trim drops the cached entry so the next tick reparses cleanly.
+        assert_eq!(trim_idle_agent_terminals_cache(), 1);
+        assert_eq!(trim_idle_agent_terminals_cache(), 0);
+        let parses_before_after_trim = SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed);
+        assert!(active_agent_terminals_in_ledger(&ledger2));
+        assert_eq!(
+            SESSION_LEDGER_PARSE_COUNT.load(Ordering::Relaxed) - parses_before_after_trim,
             1
         );
     }

@@ -87,6 +87,7 @@ pub fn run_idle_trim_core(workbench: Option<&crate::workbench::WorkbenchState>) 
     sqlite_trimmed += crate::ledger::trim_idle();
     sqlite_trimmed += crate::ledger::transcript_fts::trim_idle();
     sqlite_trimmed += crate::sysload::sampler::trim_idle_workbench_runs_cache();
+    let _ = crate::sysload::sampler::trim_idle_agent_terminals_cache();
     let mcp_clients_evicted = crate::devmap::serve::evict_idle_mcp_clients();
     let os_allocator_trimmed = trim_os_allocator();
     IdleTrimReport {
