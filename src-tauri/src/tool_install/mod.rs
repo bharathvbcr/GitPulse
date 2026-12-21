@@ -3296,7 +3296,7 @@ mod tests {
 
     #[test]
     fn live_compat_and_contract_handshake_against_real_binaries() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::test_support::env::env_serial();
         let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
         let workspace_parent = manifest_dir
             .parent()
@@ -3385,11 +3385,13 @@ mod tests {
 
             // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
             let expected = expected_contract_manifest();
-            let devmap_out = Command::new(&devmap)
-                .args(["doctor", "--json"])
-                .current_dir(std::env::temp_dir())
-                .output()
-                .expect("run real devmap doctor --json");
+            // Fully qualified: the module's `LockedSpawn` import is unix-only.
+            let devmap_out = crate::procguard::LockedSpawn::output_locked(
+                Command::new(&devmap)
+                    .args(["doctor", "--json"])
+                    .current_dir(std::env::temp_dir()),
+            )
+            .expect("run real devmap doctor --json");
             assert!(
                 devmap_out.status.success(),
                 "devmap doctor --json failed: {}",
@@ -3411,14 +3413,15 @@ mod tests {
             );
 
             // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
-            let mut child = Command::new(&manvi)
-                .arg("serve")
-                .current_dir(std::env::temp_dir())
-                .stdin(std::process::Stdio::piped())
-                .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::piped())
-                .spawn()
-                .expect("spawn real manvi serve");
+            let mut child = crate::procguard::LockedSpawn::spawn_locked(
+                Command::new(&manvi)
+                    .arg("serve")
+                    .current_dir(std::env::temp_dir())
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped()),
+            )
+            .expect("spawn real manvi serve");
             {
                 use std::io::Write as _;
                 let mut stdin = child.stdin.take().expect("manvi serve stdin");
