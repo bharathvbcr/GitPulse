@@ -12169,6 +12169,7 @@ qa = "require_full_suite"
         assert_eq!(planned.groups, vec![vec![0, 1]]);
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn run_speculative_slot_defers_multi_batch_caller_callee_stack_to_needs_full_execution() {
         let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();

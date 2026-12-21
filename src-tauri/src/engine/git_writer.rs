@@ -15782,12 +15782,13 @@ mod move_path_leftovers {
     }
 
     fn init_branch_test_repo() -> tempfile::TempDir {
+        use crate::procguard::LockedSpawn;
         let dir = tempfile::TempDir::new().unwrap();
         let repo = dir.path();
         let status = std::process::Command::new("git")
             .args(["init", "-q", "-b", "main"])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .unwrap();
         assert!(status.success(), "git init failed");
         crate::test_support::trust_repo(repo);
