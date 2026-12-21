@@ -607,7 +607,8 @@ mod tests {
         let dir = tmp.path().join("oversized-dir");
         fs::create_dir_all(&dir).unwrap();
         // Exceeds MAX_MOD_MANIFEST_BYTES (256 KiB) while staying under the 2 MiB tree budget.
-        let oversized = vec![b' '; MAX_MOD_MANIFEST_BYTES + 1];
+        // Not UTF-8, so only a check made before the content is decoded names the size.
+        let oversized = vec![0xff; MAX_MOD_MANIFEST_BYTES + 1];
         fs::write(dir.join("manifest.json"), &oversized).unwrap();
 
         let err = install_mod_from_source(dir.to_str().unwrap(), &mods_root).unwrap_err();
@@ -620,7 +621,7 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mods_root = tmp.path().join("mods");
         let big_json = tmp.path().join("huge.waylode-mod.json");
-        let oversized = vec![b' '; MAX_MOD_MANIFEST_BYTES + 1];
+        let oversized = vec![0xff; MAX_MOD_MANIFEST_BYTES + 1];
         fs::write(&big_json, &oversized).unwrap();
 
         let err = install_mod_from_source(big_json.to_str().unwrap(), &mods_root).unwrap_err();
