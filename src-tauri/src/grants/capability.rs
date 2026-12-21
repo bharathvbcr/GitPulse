@@ -671,7 +671,13 @@ fn resolve_working_dir_relative(
     Ok(Some(normalize_slash_path(&rel.to_string_lossy())))
 }
 
-fn extract_path_candidates(tokens: &[String], repo_root: &Path) -> Vec<String> {
+/// The paths a command names, each spelled from the repository root: a relative one is
+/// relative to `wd_rel`, the directory the command runs in (`None` for the root).
+fn extract_path_candidates(
+    tokens: &[String],
+    repo_root: &Path,
+    wd_rel: Option<&str>,
+) -> Vec<String> {
     let mut out = Vec::new();
     for (idx, tok) in tokens.iter().enumerate() {
         if idx == 0 && !tok.contains('/') && !tok.contains('\\') {
@@ -692,14 +698,20 @@ fn extract_path_candidates(tokens: &[String], repo_root: &Path) -> Vec<String> {
         if norm.is_empty() {
             continue;
         }
-        let joined = repo_root.join(&norm);
-        if is_protected_path(repo_root, &norm)
+        let from_root = match wd_rel {
+            Some(wd) if !Path::new(&norm).is_absolute() && norm != "~" && !norm.starts_with("~/") => {
+                format!("{wd}/{norm}")
+            }
+            _ => norm.clone(),
+        };
+        let joined = repo_root.join(&from_root);
+        if is_protected_path(repo_root, &from_root)
             || norm.contains('/')
             || norm.starts_with('.')
             || joined.exists()
             || std::fs::symlink_metadata(&joined).is_ok()
         {
-            out.push(norm);
+            out.push(from_root);
         }
     }
     out
@@ -754,17 +766,16 @@ pub(crate) fn check_grant_match_at(
             return Ok(None);
         }
     }
-    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root);
+    let wd_rel = match resolve_working_dir_relative(&repo_root, working_dir) {
+        Ok(rel) => rel,
+        Err(_) => return Ok(None),
+    };
+    let path_candidates = extract_path_candidates(&cmd_tokens, &repo_root, wd_rel.as_deref());
     for cand in &path_candidates {
         if is_protected_path(&repo_root, cand) {
             return Ok(None);
         }
     }
-
-    let wd_rel = match resolve_working_dir_relative(&repo_root, working_dir) {
-        Ok(rel) => rel,
-        Err(_) => return Ok(None),
-    };
 
     let mut targets: Vec<String> = Vec::new();
     for cand in &path_candidates {
@@ -1157,6 +1168,46 @@ mod tests {
                 "expected valid command `{ok_cmd}` to match src/** grant"
             );
         }
+    }
+
+    /// `rm x.rs` in `docs` removes `docs/x.rs`, whatever a grant for `src` says.
+    #[test]
+    fn paths_are_read_from_the_directory_the_command_runs_in() {
+        let repo = temp_repo();
+        let root = repo.path().canonicalize().unwrap();
+        let repo_str = root.to_str().unwrap();
+        for dir in ["src/src", "docs/src", ".claude"] {
+            std::fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        std::fs::write(root.join("docs/plain"), "").unwrap();
+        create_grant_at(
+            repo_str,
+            &CreateGrantRequest {
+                granted_by: None,
+                reason: "src only".into(),
+                path_globs: vec!["src/**".into()],
+                argv_prefixes: Vec::new(),
+                ttl_secs: 3600,
+            },
+            1_700_000_000,
+        )
+        .unwrap();
+        let granted = |command: &str, dir: Option<&str>| {
+            check_grant_match_at(repo_str, command, dir, 1_700_000_010)
+                .unwrap()
+                .is_some()
+        };
+        assert!(granted("touch src/a.rs", None));
+        assert!(granted("touch ./a.rs", Some("src")));
+        assert!(granted("touch ../src/a.rs", Some("docs")));
+        assert!(!granted("touch src/a.rs", Some("docs")), "that is docs/src/a.rs");
+        assert!(!granted("touch plain", Some("docs")), "that is docs/plain");
+        assert!(!granted("touch ../../src/a.rs", Some("docs")), "outside");
+        let absolute = root.join("docs");
+        assert!(!granted("touch src/a.rs", absolute.to_str()));
+        assert!(!granted("touch ../.claude/settings.json", Some("src")), "protected");
+        let named = root.join("src/a.rs");
+        assert!(granted(&format!("touch {}", named.display()), Some("docs")));
     }
 
     #[cfg(unix)]
