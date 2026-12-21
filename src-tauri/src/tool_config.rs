@@ -4120,7 +4120,9 @@ pub fn invalidate_cache() {
         .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
 }
 
-fn format_launcher_arg_for_prompt(arg: &str) -> String {
+/// `arg` quoted for an OS confirmation, with control and direction characters
+/// escaped so the text cannot redraw the question.
+pub(crate) fn format_launcher_arg_for_prompt(arg: &str) -> String {
     let mut escaped = String::with_capacity(arg.len() + 2);
     escaped.push('"');
     for ch in arg.chars() {
