@@ -86,3 +86,12 @@ describe("Mavi rail Enter", () => {
     expect(handler).toContain('event.key === "Enter" && !isInput && !onControl');
   });
 });
+
+describe("Mavi review of a pending question", () => {
+  it("tracks and reviews open question cards as well as approvals", () => {
+    const pane = read("mavi/MaviPane.svelte");
+    expect(pane).toContain('.mavi-question[data-state="open"][data-request]');
+    expect(between(pane, "function reviewApproval()", "async function resume()")).toContain("PENDING_PROMPT");
+    expect(pane).toContain("querySelectorAll<HTMLElement>(PENDING_PROMPT)) observer.observe(el)");
+  });
+});
