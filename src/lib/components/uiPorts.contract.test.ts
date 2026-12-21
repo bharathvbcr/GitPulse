@@ -104,3 +104,11 @@ describe("screen reader mode terminal keys", () => {
     expect(hook).toContain('if (domEvent.key === "Tab") domEvent.preventDefault();');
   });
 });
+
+describe("workspace import list keys", () => {
+  it("keys rows as the backend de-duplicates them", () => {
+    const modal = read("settings/WorkspaceImportModal.svelte");
+    expect(modal).toContain("(`${repo.source}\\u0000${repo.path}`)");
+    expect(modal).toContain("(`${mcp.source}\\u0000${mcp.name}\\u0000${mcp.command}`)");
+  });
+});
