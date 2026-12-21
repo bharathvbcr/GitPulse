@@ -54,7 +54,7 @@ pub(crate) fn validate_host_public_key(raw: &str) -> Result<(String, String), St
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum RunnerTransport {
     /// Pinned OpenSSH transport (default for legacy `runners.json` entries and
-    /// remote hosts/VMs such as `aws_ec2`, `ssh_generic`, `cloud_init`, `oci_remote`).
+    /// remote hosts/VMs such as `aws_ec2`, `ssh_generic`, `cloud_init`).
     #[default]
     Ssh,
     /// Local OCI container reached directly over `podman exec -i` or `docker exec -i`

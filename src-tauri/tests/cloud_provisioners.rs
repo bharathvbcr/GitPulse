@@ -86,7 +86,7 @@ fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
                shift\n\
              done\n\
              printf '%s\\n' '{key}' > '{state}'/\"$cname\"\n\
-             printf 'cid-%s\\n' \"$cname\"\n\
+             printf 'abc%061d\\n' 0\n\
              ;;\n\
            exec)\n\
              cname=\"${{1:-}}\"\n\
@@ -199,7 +199,7 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
 
 #[cfg(unix)]
 #[test]
-fn oci_provisioner_executes_podman_exec_locally_and_ssh_remotely() {
+fn oci_provisioner_runs_podman_exec_locally_and_refuses_oci_remote() {
     let _serial = common::env::env_serial();
     let (dir, state, id_file) = setup_state_dir();
     let rt_dir = dir.path().join("bin");
@@ -272,14 +272,15 @@ fn oci_provisioner_executes_podman_exec_locally_and_ssh_remotely() {
         .into_iter()
         .find(|r| r.id == view.id)
         .unwrap();
-    assert_eq!(stored.target, "podman://waylode-oci-local-1");
+    let pinned_id = format!("abc{}", "0".repeat(61));
+    assert_eq!(stored.target, format!("podman://{pinned_id}"));
     assert_eq!(stored.ssh.config_file, None);
     assert_eq!(stored.ssh.known_hosts_file, None);
     assert_eq!(
         stored.transport,
         RunnerTransport::OciExec {
             runtime: "podman".into(),
-            container: "waylode-oci-local-1".into(),
+            container: pinned_id.clone(),
             user: Some("waylode".into()),
             workdir: Some("/home/waylode/workspace".into()),
         }
@@ -294,7 +295,9 @@ fn oci_provisioner_executes_podman_exec_locally_and_ssh_remotely() {
     assert_eq!(oci_local.teardown(&resource_id), Teardown::Destroyed);
     assert_eq!(oci_local.teardown(&resource_id), Teardown::AlreadyGone);
 
-    // 2. oci_remote with docker over pinned SSH
+    // 2. oci_remote refuses: its image has no sshd and there is no transport
+    //    into a container on another host, so registering the host would run
+    //    agents outside any container.
     let mut remote_cfg = local_cfg.clone();
     remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
     remote_cfg.endpoint = Some("oci-host.internal".into());
@@ -304,16 +307,12 @@ fn oci_provisioner_executes_podman_exec_locally_and_ssh_remotely() {
     save_config(&config_path(&state), &remote_cfg).unwrap();
 
     let oci_remote = OciProvisioner::new(state.clone(), true);
-    let remote_out = oci_remote.provision(&sample_req("oci-remote-1")).unwrap();
-    assert_eq!(remote_out.registration.host, "oci-host.internal");
-    assert_eq!(remote_out.registration.transport, RunnerTransport::Ssh);
-    assert_eq!(remote_out.registration.host_public_key, GOOD_KEY);
-    assert_eq!(
-        oci_remote.teardown(&remote_out.resource_id),
-        Teardown::Destroyed
+    let err = oci_remote
+        .provision(&sample_req("oci-remote-1"))
+        .unwrap_err();
+    assert!(err.contains("oci_remote cannot provision docker"), "{err}");
+    assert!(
+        !ssh_log.exists(),
+        "no ssh command may run for a refused oci_remote"
     );
-    let slog = std::fs::read_to_string(&ssh_log).unwrap();
-    assert!(slog.contains("StrictHostKeyChecking=yes"), "{slog}");
-    assert!(slog.contains("waylode@oci-host.internal"), "{slog}");
-    assert!(slog.contains("docker"), "{slog}");
 }
