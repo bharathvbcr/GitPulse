@@ -19,6 +19,7 @@ use super::launch::{self, SignIn};
 use super::mac_signin;
 use super::probe;
 use super::provision;
+use super::ptyd::{self, RemotePtydClient, SessionTransport};
 use super::registry::{
     self, Origin, ProvisionerRecord, Runner, RunnersFile, Session, SessionState, SshRef, Tools,
 };
@@ -35,7 +36,7 @@ use crate::engine::git_cli::{git_with_timeout, validate_repo};
 use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
@@ -106,12 +107,81 @@ pub trait TabSpawner {
     fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError>;
 }
 
+/// How a runner tab connects to its remote session.
+#[derive(Clone)]
+pub enum TabTransport {
+    /// Classic local PTY running `/usr/bin/env ... ssh -t ... tmux ...`.
+    SshPty,
+    /// Direct stream binding to a runner's multiplexed [`RemotePtydClient`].
+    RemotePtyd {
+        client: Arc<RemotePtydClient>,
+        /// Deterministic remote session id (`wl-<sid>`).
+        remote_session_id: String,
+        /// Remote worktree path (`<remote_home>/.waylode-runner/worktrees/<sid>`),
+        /// populated for initial start (`Request::Spawn`).
+        remote_worktree: Option<String>,
+        /// Remote `start.sh` path (`<remote_home>/.waylode-runner/sessions/<sid>/start.sh`),
+        /// populated for initial start (`Request::Spawn`).
+        remote_start_script: Option<String>,
+        /// `true` on initial start (`Request::Spawn`), `false` on reconnect (`Request::Attach`).
+        create: bool,
+    },
+}
+
+impl std::fmt::Debug for TabTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::SshPty => write!(f, "SshPty"),
+            Self::RemotePtyd {
+                remote_session_id,
+                remote_worktree,
+                remote_start_script,
+                create,
+                ..
+            } => f
+                .debug_struct("RemotePtyd")
+                .field("remote_session_id", remote_session_id)
+                .field("remote_worktree", remote_worktree)
+                .field("remote_start_script", remote_start_script)
+                .field("create", create)
+                .finish(),
+        }
+    }
+}
+
+impl PartialEq for TabTransport {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::SshPty, Self::SshPty) => true,
+            (
+                Self::RemotePtyd {
+                    client: c1,
+                    remote_session_id: id1,
+                    remote_worktree: w1,
+                    remote_start_script: s1,
+                    create: cr1,
+                },
+                Self::RemotePtyd {
+                    client: c2,
+                    remote_session_id: id2,
+                    remote_worktree: w2,
+                    remote_start_script: s2,
+                    create: cr2,
+                },
+            ) => c1.ptr_eq(c2) && id1 == id2 && w1 == w2 && s1 == s2 && cr1 == cr2,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for TabTransport {}
+
 /// What the tab runs and what the ledger records about it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TabSpec {
     /// The laptop repository.
     pub repo_path: String,
-    /// `/usr/bin/env`.
+    /// `/usr/bin/env` for tmux tabs, or `/bin/sh` for `waylode-ptyd` tabs.
     pub program: String,
     pub args: Vec<String>,
     /// `claude` or `codex`.
@@ -121,6 +191,8 @@ pub struct TabSpec {
     pub runner: String,
     /// Where the session runs: the host, as it is pinned now.
     pub placement: Placement,
+    /// Whether the tab spawns a local `ssh -t` PTY or binds directly to `RemotePtydClient`.
+    pub transport: TabTransport,
 }
 
 /// The task attempt a session is started for (docs/remote-runners.md section 6).
@@ -168,6 +240,13 @@ struct Shared {
     starting: Mutex<BTreeSet<String>>,
     /// The task attempts a start is running for now: one start per attempt.
     attempts: Mutex<BTreeSet<String>>,
+    /// One persistent multiplexed `waylode-ptyd connect` client per runner id.
+    ptyd_clients: Mutex<HashMap<String, Arc<RemotePtydClient>>>,
+    /// Per-runner connect serialization so concurrent callers never race to
+    /// open two `waylode-ptyd connect` links against a single-client daemon.
+    ptyd_connect_locks: Mutex<HashMap<String, Arc<Mutex<()>>>>,
+    /// Cached remote `$HOME` per runner id for `waylode-ptyd` spawn paths.
+    remote_homes: Mutex<HashMap<String, String>>,
     /// A test's stand-in for an OS that does not run remote runners, so the
     /// refusal is exercised on the platforms that do. Shared by every clone of
     /// the service, so a command run off the test's thread sees it too.
@@ -502,6 +581,9 @@ impl RunnerService {
                 in_flight: Mutex::new(BTreeSet::new()),
                 starting: Mutex::new(BTreeSet::new()),
                 attempts: Mutex::new(BTreeSet::new()),
+                ptyd_clients: Mutex::new(HashMap::new()),
+                ptyd_connect_locks: Mutex::new(HashMap::new()),
+                remote_homes: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 platform_forced_off: std::sync::atomic::AtomicBool::new(false),
             }),
@@ -772,7 +854,159 @@ impl RunnerService {
         Ok(())
     }
 
-    /// The tmux session names (`gp-<sid>` without the prefix) the runner holds.
+    /// Returns the persistent multiplexed `waylode-ptyd connect` client for
+    /// `runner`, connecting once and reusing it across all concurrent RPCs and
+    /// active tabs so `waylode-ptyd`'s single-client-per-daemon invariant holds.
+    fn ptyd_client(
+        &self,
+        runner: &Runner,
+        waylode_ptyd: &str,
+    ) -> Result<Arc<RemotePtydClient>, RunnerRefusal> {
+        let connect_lock = {
+            let mut locks = self
+                .shared
+                .ptyd_connect_locks
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            locks
+                .entry(runner.id.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(())))
+                .clone()
+        };
+        let _guard = connect_lock.lock().unwrap_or_else(PoisonError::into_inner);
+        {
+            let clients = self
+                .shared
+                .ptyd_clients
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if let Some(existing) = clients.get(&runner.id) {
+                if existing.is_alive() && existing.matches(&runner.alias, waylode_ptyd) {
+                    return Ok(Arc::clone(existing));
+                }
+            }
+        }
+        let stale = self
+            .shared
+            .ptyd_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&runner.id);
+        if let Some(old) = stale {
+            old.close();
+        }
+        let env = self.env_for(runner);
+        let client = Arc::new(RemotePtydClient::connect(
+            &env,
+            &runner.alias,
+            waylode_ptyd,
+        )?);
+        self.shared
+            .ptyd_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner.id.clone(), Arc::clone(&client));
+        Ok(client)
+    }
+
+    fn evict_ptyd_client(&self, runner_id: &str) {
+        let removed = self
+            .shared
+            .ptyd_clients
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+        if let Some(client) = removed {
+            client.close();
+        }
+        self.shared
+            .remote_homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(runner_id);
+    }
+
+    fn remote_home(&self, runner: &Runner) -> Result<String, RunnerRefusal> {
+        if let Some(cached) = self
+            .shared
+            .remote_homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&runner.id)
+            .cloned()
+        {
+            return Ok(cached);
+        }
+        let env = self.env_for(runner);
+        let argv = ssh::batch_argv(&env, &runner.alias, "printf '%s\\n' \"$HOME\"")?;
+        let run = ssh::run(&env, &argv, None, CONFIG_TIMEOUT, ssh::MAX_OUTPUT)?
+            .check("Resolving the runner home directory")?;
+        let home = String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('\r')
+            .to_string();
+        if !home.starts_with('/') || !ssh::is_remote_text(&home) {
+            return Err(refuse(
+                Code::RemoteFailed,
+                "The runner did not report a valid absolute $HOME path.",
+            ));
+        }
+        self.shared
+            .remote_homes
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(runner.id.clone(), home.clone());
+        Ok(home)
+    }
+
+    /// Lists live session ids (`<sid>` without the `wl-` prefix) held by `runner`,
+    /// dispatching to either `waylode-ptyd` (`Request::List`) or `tmux list-sessions`.
+    fn list_sessions(
+        &self,
+        runner: &Runner,
+        tools: &Tools,
+    ) -> Result<BTreeSet<String>, RunnerRefusal> {
+        match ptyd::select_transport(tools)? {
+            SessionTransport::Tmux(_) => {
+                self.list_tmux(&self.env_for(runner), &runner.alias, tools)
+            }
+            SessionTransport::WaylodePtyd(ptyd_path) => {
+                #[cfg(unix)]
+                {
+                    let client = self.ptyd_client(runner, ptyd_path)?;
+                    match client.list() {
+                        Ok(listings) => Ok(listings
+                            .into_iter()
+                            .filter(|item| !item.ending)
+                            .filter_map(|item| {
+                                wire::sid_of_tmux_session(&item.id)
+                                    .filter(|sid| is_session_id(sid))
+                                    .map(str::to_string)
+                            })
+                            .collect()),
+                        Err(err) => {
+                            if !client.is_alive() {
+                                self.evict_ptyd_client(&runner.id);
+                            }
+                            Err(err)
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = ptyd_path;
+                    Err(refuse(
+                        Code::PlatformUnsupported,
+                        "waylode-ptyd remote transport is only supported on Unix.",
+                    ))
+                }
+            }
+        }
+    }
+
+    /// The tmux session names (`wl-<sid>` without the prefix) the runner holds.
     fn list_tmux(
         &self,
         env: &SshEnv,
@@ -804,42 +1038,99 @@ impl RunnerService {
 
     fn stop_one(
         &self,
-        env: &SshEnv,
-        alias: &str,
+        runner: &Runner,
         tools: &Tools,
         sid: &str,
     ) -> Result<StopFound, RunnerRefusal> {
-        let remote = format!(
-            "{} -L {} kill-session -t {}",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET,
-            sh_quote(&wire::tmux_session(sid))?
-        );
-        let argv = ssh::batch_argv(env, alias, &remote)?;
-        let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
-            Ok(run) => run,
-            // ssh could not run or timed out: the runner was not reached.
-            Err(error) => return Ok(StopFound::Unreachable(error.message)),
-        };
-        match run.status {
-            0 => Ok(StopFound::Stopped),
-            255 => Ok(StopFound::Unreachable(
-                ssh::classify_failure(&run.stderr).message,
-            )),
-            1 if no_tmux_server(&run.stderr)
-                || run
-                    .stderr
-                    .to_ascii_lowercase()
-                    .contains("can't find session") =>
-            {
-                Ok(StopFound::NotRunning)
+        if !is_session_id(sid) {
+            return Err(refuse(Code::UnknownSession, "That is not a session id."));
+        }
+        match ptyd::select_transport(tools)? {
+            SessionTransport::Tmux(_) => {
+                let env = self.env_for(runner);
+                let remote = format!(
+                    "{} -L {} kill-session -t {}",
+                    sh_quote(&tools.tmux)?,
+                    wire::TMUX_SOCKET,
+                    sh_quote(&wire::tmux_session(sid))?
+                );
+                let argv = ssh::batch_argv(&env, &runner.alias, &remote)?;
+                let run = match ssh::run(&env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
+                    Ok(run) => run,
+                    // ssh could not run or timed out: the runner was not reached.
+                    Err(error) => return Ok(StopFound::Unreachable(error.message)),
+                };
+                match run.status {
+                    0 => Ok(StopFound::Stopped),
+                    255 => Ok(StopFound::Unreachable(
+                        ssh::classify_failure(&run.stderr).message,
+                    )),
+                    1 if no_tmux_server(&run.stderr)
+                        || run
+                            .stderr
+                            .to_ascii_lowercase()
+                            .contains("can't find session") =>
+                    {
+                        Ok(StopFound::NotRunning)
+                    }
+                    _ => Err(run
+                        .check("Stopping the tmux session")
+                        .err()
+                        .unwrap_or_else(|| {
+                            refuse(Code::RemoteFailed, "Stopping the tmux session failed.")
+                        })),
+                }
             }
-            _ => Err(run
-                .check("Stopping the tmux session")
-                .err()
-                .unwrap_or_else(|| {
-                    refuse(Code::RemoteFailed, "Stopping the tmux session failed.")
-                })),
+            SessionTransport::WaylodePtyd(ptyd_path) => {
+                #[cfg(unix)]
+                {
+                    let client = match self.ptyd_client(runner, ptyd_path) {
+                        Ok(client) => client,
+                        Err(err) if err.code == Code::RunnerNotReady => return Err(err),
+                        Err(err) => return Ok(StopFound::Unreachable(err.message)),
+                    };
+                    let remote_id = wire::tmux_session(sid);
+                    let listings = match client.list() {
+                        Ok(listings) => listings,
+                        Err(err) => {
+                            if !client.is_alive() {
+                                self.evict_ptyd_client(&runner.id);
+                            }
+                            return Ok(StopFound::Unreachable(err.message));
+                        }
+                    };
+                    let running = listings
+                        .iter()
+                        .any(|item| !item.ending && item.id == remote_id);
+                    if !running {
+                        return Ok(StopFound::NotRunning);
+                    }
+                    match client.kill(&remote_id) {
+                        Ok(()) => Ok(StopFound::Stopped),
+                        Err(ptyd::CallError::Transport(err)) => {
+                            if !client.is_alive() {
+                                self.evict_ptyd_client(&runner.id);
+                            }
+                            Ok(StopFound::Unreachable(err.message))
+                        }
+                        Err(ptyd::CallError::Remote(msg)) => {
+                            if msg.to_ascii_lowercase().contains("not found") {
+                                Ok(StopFound::NotRunning)
+                            } else {
+                                Err(refuse(Code::RemoteFailed, msg))
+                            }
+                        }
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = ptyd_path;
+                    Err(refuse(
+                        Code::PlatformUnsupported,
+                        "waylode-ptyd remote transport is only supported on Unix.",
+                    ))
+                }
+            }
         }
     }
 
@@ -1977,7 +2268,7 @@ impl RunnerService {
         if !open {
             return Ok(Some(BTreeSet::new()));
         }
-        let live = match self.list_tmux(&self.env_for(&runner), &runner.alias, &tools) {
+        let live = match self.list_sessions(&runner, &tools) {
             Ok(live) => live,
             Err(_) => return Ok(None),
         };
@@ -2124,12 +2415,14 @@ impl RunnerService {
         if tools.agent(launcher).is_none() {
             return Err(not_ready(&format!("it has no {launcher}.")));
         }
+        ptyd::select_transport(tools)?;
         Ok(tools.clone())
     }
 
-    /// The command of a terminal tab for the session. The first tab (`start`)
-    /// creates the tmux session and runs `start.sh` in it; every later one
-    /// (`reconnect`) only attaches, so it can never run the agent again.
+    /// The command or stream binding of a terminal tab for the session. The
+    /// first tab (`start`) creates the remote session and runs `start.sh` in it;
+    /// every later one (`reconnect`) only attaches, so it can never run the
+    /// agent again.
     fn tab_for(
         &self,
         runner: &Runner,
@@ -2138,20 +2431,9 @@ impl RunnerService {
         tab: TabKind,
         current: Option<&approval::Current>,
     ) -> Result<TabSpec, RunnerRefusal> {
-        let env = self.env_for(runner);
-        let remote = match tab {
-            TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
-            TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
-        };
-        let mut args: Vec<String> = Vec::new();
-        // `env -u` for every GITPULSE_* name the terminal sets and every one the
-        // laptop's own environment holds, not a fixed three.
-        for name in ssh::scrubbed_env_names() {
-            args.push("-u".into());
-            args.push(name);
+        if !is_session_id(&session.id) {
+            return Err(refuse(Code::UnknownSession, "That is not a session id."));
         }
-        args.push(env.ssh.to_string_lossy().into_owned());
-        args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
         // Where the session runs: the host as it is pinned and resolved now, so
         // an identity minted for this tab says which host it was, not which
         // alias it was reached by.
@@ -2180,15 +2462,72 @@ impl RunnerService {
             tmux_session: wire::tmux_session(&session.id),
             runner_session_id: Some(session.id.clone()),
         };
-        Ok(TabSpec {
-            repo_path: session.repo_path.clone(),
-            program: "/usr/bin/env".into(),
-            args,
-            launcher: session.launcher.clone(),
-            mode: session.mode.clone(),
-            runner: runner.alias.clone(),
-            placement,
-        })
+        match ptyd::select_transport(tools)? {
+            SessionTransport::Tmux(_) => {
+                let env = self.env_for(runner);
+                let remote = match tab {
+                    TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
+                    TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+                };
+                let mut args: Vec<String> = Vec::new();
+                // `env -u` for every GITPULSE_* name the terminal sets and every one the
+                // laptop's own environment holds, not a fixed three.
+                for name in ssh::scrubbed_env_names() {
+                    args.push("-u".into());
+                    args.push(name);
+                }
+                args.push(env.ssh.to_string_lossy().into_owned());
+                args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
+                Ok(TabSpec {
+                    repo_path: session.repo_path.clone(),
+                    program: "/usr/bin/env".into(),
+                    args,
+                    launcher: session.launcher.clone(),
+                    mode: session.mode.clone(),
+                    runner: runner.alias.clone(),
+                    placement,
+                    transport: TabTransport::SshPty,
+                })
+            }
+            SessionTransport::WaylodePtyd(ptyd_path) => {
+                let client = self.ptyd_client(runner, ptyd_path)?;
+                let (remote_worktree, remote_start_script, create) = match tab {
+                    TabKind::First => {
+                        let home = self.remote_home(runner)?;
+                        (
+                            Some(format!(
+                                "{home}/{}/{}/{}",
+                                wire::RUNNER_DIR,
+                                wire::WORKTREES_DIR,
+                                session.id
+                            )),
+                            Some(format!(
+                                "{home}/{}/start.sh",
+                                wire::session_dir(&session.id)
+                            )),
+                            true,
+                        )
+                    }
+                    TabKind::Later => (None, None, false),
+                };
+                Ok(TabSpec {
+                    repo_path: session.repo_path.clone(),
+                    program: "/bin/sh".into(),
+                    args: Vec::new(),
+                    launcher: session.launcher.clone(),
+                    mode: session.mode.clone(),
+                    runner: runner.alias.clone(),
+                    placement,
+                    transport: TabTransport::RemotePtyd {
+                        client,
+                        remote_session_id: wire::tmux_session(&session.id),
+                        remote_worktree,
+                        remote_start_script,
+                        create,
+                    },
+                })
+            }
+        }
     }
 
     /// What the host is right now: the digest of where `ssh -G` says its alias
@@ -2288,6 +2627,7 @@ impl RunnerService {
     /// not be matched (a runner's id is never reused), so a failure is logged and
     /// does not stop the removal.
     fn forget_approvals(&self, runner_id: &str) {
+        self.evict_ptyd_client(runner_id);
         let forgotten = self
             .approvals()
             .map_err(|refusal| refusal.message)
@@ -3567,17 +3907,18 @@ impl RunnerService {
         // The runner must say the session lives. When it cannot be asked the
         // answer is "unknown", never "go ahead": a tab that attached to nothing
         // would be an error there, but the person is told here, in words.
-        let live = self
-            .list_tmux(&self.env_for(&runner), &runner.alias, &tools)
-            .map_err(|error| {
-                refuse(
-                    Code::RunnerUnreachable,
-                    format!(
-                        "Could not check whether that session still runs, so no tab was opened: {}",
-                        error.message
-                    ),
-                )
-            })?;
+        let live = self.list_sessions(&runner, &tools).map_err(|error| {
+            if error.code == Code::RunnerNotReady {
+                return error;
+            }
+            refuse(
+                Code::RunnerUnreachable,
+                format!(
+                    "Could not check whether that session still runs, so no tab was opened: {}",
+                    error.message
+                ),
+            )
+        })?;
         if !live.contains(&session.id) {
             // One miss, counted like any other: the session is ended only once
             // enough of them say so.
@@ -3649,7 +3990,7 @@ impl RunnerService {
                 "No tool paths are recorded for this runner; probe it again.",
             )
         })?;
-        let outcome = self.stop_one(&self.env_for(&runner), &runner.alias, &tools, &session.id)?;
+        let outcome = self.stop_one(&runner, &tools, &session.id)?;
         self.apply_stop(&runner, &session.id, outcome)
     }
 
@@ -3759,13 +4100,12 @@ impl RunnerService {
                     log::warn!(target: "runner", "could not ask {} about a start that did not finish: {}", runner.alias, error.message);
                 }
             }
-            let env = self.env_for(runner);
             for session in &runner.sessions {
                 let wanted = matches!(session.state, SessionState::StopPending);
                 if !wanted || !self.ssh_usable() {
                     continue;
                 }
-                let outcome = match self.stop_one(&env, &runner.alias, tools, &session.id) {
+                let outcome = match self.stop_one(runner, tools, &session.id) {
                     Ok(outcome) => outcome,
                     Err(error) => {
                         log::warn!(target: "runner", "stopping a runner session failed: {}", error.message);
@@ -3969,7 +4309,7 @@ impl RunnerService {
             .into());
         }
         // Cannot tell whether it runs: refuse rather than delete under it.
-        let live = self.list_tmux(&env, &runner.alias, &tools)?;
+        let live = self.list_sessions(&runner, &tools)?;
         if live.contains(&session.id) {
             return Err(refuse(
                 Code::SessionRunning,
