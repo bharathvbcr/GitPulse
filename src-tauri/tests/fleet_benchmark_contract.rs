@@ -378,7 +378,7 @@ fn fleet_10_branch_waylode_materializes_all_worktrees_and_isolates_conflicts() {
         .collect();
 
     let repo_str = main.to_str().expect("utf8");
-    let cache = CacheSelection::default();
+    let cache = CacheSelection::unbounded_for_tests();
     let mut worktrees: Vec<PathBuf> = Vec::with_capacity(branches);
     for (i, b) in branch_names.iter().enumerate() {
         let wt = tmp.path().join(format!("wt-{i:03}"));

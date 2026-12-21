@@ -152,8 +152,39 @@ pub struct CacheSelection {
     pub evict_lru: bool,
 }
 
-impl Default for CacheSelection {
-    fn default() -> Self {
+impl CacheSelection {
+    /// The selection a new worktree is made with: the safe defaults plus the
+    /// build-cache clone budget from the cleaner policy (50 GiB private-byte
+    /// cap and LRU eviction enabled), which the app, the MCP server, pooled
+    /// verification worktrees, and the `WorktreeCreate` hook all read from the
+    /// same file.
+    pub fn for_new_worktree() -> Self {
+        let budget = crate::storage::hygiene::global::clone_budget();
+        Self {
+            include_virtualenvs: false,
+            caps: CowCaps::DEFAULT,
+            free_space: free_bytes,
+            max_target_clones: budget.max_target_clones,
+            max_private_bytes: budget.max_private_bytes,
+            evict_lru: true,
+        }
+    }
+
+    /// Overrides the volume free-space probe used during cache cloning while
+    /// preserving the rest of the selection's safety budget and LRU policy.
+    pub fn with_free_space(mut self, free_space: FreeSpace) -> Self {
+        self.free_space = free_space;
+        self
+    }
+
+    /// Constructs an unbounded [`CacheSelection`] with clone budgets and LRU
+    /// eviction disabled (`max_target_clones: 0`, `max_private_bytes: 0`,
+    /// `evict_lru: false`).
+    ///
+    /// Intended strictly for tests and baseline benchmarks; production callers
+    /// must use [`Self::for_new_worktree`] so worktree caches stay within the
+    /// configured disk budget.
+    pub fn unbounded_for_tests() -> Self {
         Self {
             include_virtualenvs: false,
             caps: CowCaps::DEFAULT,
@@ -161,21 +192,6 @@ impl Default for CacheSelection {
             max_target_clones: 0,
             max_private_bytes: 0,
             evict_lru: false,
-        }
-    }
-}
-
-impl CacheSelection {
-    /// The selection a new worktree is made with: the defaults plus the
-    /// build-cache clone budget from the cleaner policy, which the app, the
-    /// MCP server and the `WorktreeCreate` hook all read from the same file.
-    pub fn for_new_worktree() -> Self {
-        let budget = crate::storage::hygiene::global::clone_budget();
-        Self {
-            max_target_clones: budget.max_target_clones,
-            max_private_bytes: budget.max_private_bytes,
-            evict_lru: true,
-            ..Self::default()
         }
     }
 }
@@ -2926,14 +2942,16 @@ mod tests {
         writeln!(pkg_f, "module.exports = true;").unwrap();
 
         let results =
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).unwrap();
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .unwrap();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].files_cloned, 1);
         assert!(worktree.join("node_modules/pkg/index.js").exists());
 
         // Second call should not overwrite existing
         let second =
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).unwrap();
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .unwrap();
         assert_eq!(second.len(), 0);
     }
 
@@ -3131,13 +3149,15 @@ mod tests {
         fs::write(anchor.join("node_modules/pkg/index.js"), "i").unwrap();
         fs::write(&locked, "l").unwrap();
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o000)).unwrap();
-        let first = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default());
+        let first =
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests());
         fs::set_permissions(&locked, fs::Permissions::from_mode(0o644)).unwrap();
         assert!(first.is_err(), "an incomplete copy was reported: {first:?}");
         assert!(!worktree.join("node_modules").exists());
 
-        let second = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
-            .expect("retried");
+        let second =
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("retried");
         assert_eq!(second.len(), 1, "{second:?}");
         assert!(worktree.join("node_modules/pkg/locked.js").is_file());
         assert!(worktree.join("node_modules/pkg/index.js").is_file());
@@ -3152,7 +3172,8 @@ mod tests {
         fs::create_dir_all(anchor.join("node_modules/pkg")).unwrap();
         fs::write(anchor.join("node_modules/pkg/index.js"), "i").unwrap();
         let copied =
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("sync");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("sync");
         assert!(copied.is_empty(), "{copied:?}");
         assert!(!worktree.join("node_modules").exists());
     }
@@ -3166,7 +3187,7 @@ mod tests {
         fs::create_dir_all(anchor.join("node_modules/pkg")).unwrap();
         fs::write(anchor.join("node_modules/pkg/index.js"), "i").unwrap();
         let synced = crate::engine::process::with_forced_spawn_failure_of("check-ignore", || {
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
         });
         let error = synced.expect_err("an unchecked cache was copied or skipped silently");
         assert!(
@@ -3186,14 +3207,15 @@ mod tests {
         let anchor = main.path().canonicalize().unwrap();
         simulated_venv(&anchor.join(".venv"));
         let copied =
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("sync");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("sync");
         assert!(copied.is_empty(), "{copied:?}");
         assert!(!worktree.join(".venv").exists());
 
         // A caller that asks for virtualenvs gets them.
         let opted_in = CacheSelection {
             include_virtualenvs: true,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         };
         let copied = reflink_ignored_caches(&anchor, &worktree, &opted_in).expect("sync");
         assert_eq!(copied.len(), 1, "{copied:?}");
@@ -3314,7 +3336,7 @@ mod tests {
 
             let at_budget = CacheSelection {
                 max_target_clones: 2,
-                ..CacheSelection::default()
+                ..CacheSelection::unbounded_for_tests()
             };
             let report = clone_ignored_caches(&anchor, fresh, &at_budget).expect("synced");
             assert!(!fresh.join("target").exists(), "{report:?}");
@@ -3327,7 +3349,7 @@ mod tests {
 
             let roomier = CacheSelection {
                 max_target_clones: 3,
-                ..CacheSelection::default()
+                ..CacheSelection::unbounded_for_tests()
             };
             let report = clone_ignored_caches(&anchor, fresh, &roomier).expect("synced");
             assert!(report.clone_budget.is_none(), "{report:?}");
@@ -3368,8 +3390,8 @@ mod tests {
             .unwrap();
 
             // 1. Unlocked clone into wt1 refreshes `<git-common-dir>/gitpulse/target-snapshot`.
-            let first =
-                clone_ignored_caches(&anchor, &wt1, &CacheSelection::default()).expect("first");
+            let first = clone_ignored_caches(&anchor, &wt1, &CacheSelection::unbounded_for_tests())
+                .expect("first");
             assert!(!first.snapshot_fallback_used);
             let common_dir = crate::engine::git_cli::resolve_git_common_dir(&anchor).unwrap();
             let snapshot_dir = common_dir.join("gitpulse/target-snapshot");
@@ -3386,7 +3408,8 @@ mod tests {
             let before_count = snapshot_fallback_count();
 
             let second =
-                clone_ignored_caches(&anchor, &wt2, &CacheSelection::default()).expect("fallback");
+                clone_ignored_caches(&anchor, &wt2, &CacheSelection::unbounded_for_tests())
+                    .expect("fallback");
             held.unlock().unwrap();
 
             assert!(
@@ -3492,7 +3515,7 @@ mod tests {
             let selection = CacheSelection {
                 max_private_bytes: 12288,
                 evict_lru: true,
-                ..CacheSelection::default()
+                ..CacheSelection::unbounded_for_tests()
             };
             let report = with_long_lived_paths(long_lived, || {
                 clone_ignored_caches(&anchor, &wt_fresh, &selection).expect("synced")
@@ -3523,7 +3546,7 @@ mod tests {
 
     #[test]
     fn for_new_worktree_enforces_50_gib_private_byte_cap_and_lru_eviction() {
-        let default_sel = CacheSelection::default();
+        let default_sel = CacheSelection::unbounded_for_tests();
         assert_eq!(default_sel.max_private_bytes, 0);
         assert!(!default_sel.evict_lru);
 
@@ -3579,8 +3602,9 @@ mod tests {
             save_worktree_meta_store(&anchor, &store);
 
             // Pre-fix `CacheSelection::default()` leaves both siblings untouched (0 evictions).
-            let pre_fix = clone_ignored_caches(&anchor, &wt_new, &CacheSelection::default())
-                .expect("default clone");
+            let pre_fix =
+                clone_ignored_caches(&anchor, &wt_new, &CacheSelection::unbounded_for_tests())
+                    .expect("default clone");
             assert_eq!(pre_fix.lru_evictions, 0);
             assert!(wt_old.join("target").exists());
 
@@ -3610,8 +3634,9 @@ mod tests {
     fn a_cloned_cargo_target_records_its_own_paths_not_the_anchors() {
         with_emulated_clone(|| {
             let (_main, _parent, anchor, worktree, script) = anchor_with_cargo_target();
-            let copied = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
-                .expect("synced");
+            let copied =
+                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                    .expect("synced");
             assert!(
                 copied
                     .iter()
@@ -3694,7 +3719,8 @@ mod tests {
     fn a_cloned_cargo_1_100_target_records_its_own_paths_not_the_anchors() {
         with_emulated_clone(|| {
             let (_main, _parent, anchor, worktree, unit) = anchor_with_cargo_1_100_target();
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("synced");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("synced");
             let anchor_target = anchor.join("target");
             let worktree_target = worktree.join("target");
             assert!(worktree_target
@@ -3738,7 +3764,8 @@ mod tests {
             let generated = anchor.join("target").join(&script).join("out/run");
             fs::create_dir_all(&generated).unwrap();
             fs::write(generated.join("stdout"), b"\xff\xfe").unwrap();
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("synced");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("synced");
             assert_eq!(
                 fs::read(worktree.join("target").join(&script).join("out/run/stdout")).unwrap(),
                 b"\xff\xfe"
@@ -3757,8 +3784,9 @@ mod tests {
                 b"cargo:x=\xff\n",
             )
             .unwrap();
-            let error = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
-                .expect_err("an output that could not be rewritten was cloned");
+            let error =
+                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                    .expect_err("an output that could not be rewritten was cloned");
             assert!(error.contains("target"), "{error}", error = error.message());
             assert!(!worktree.join("target").exists());
             assert!(worktree.join("node_modules/pkg/index.js").is_file());
@@ -3776,7 +3804,11 @@ mod tests {
                 fs::write(&lock_path, "").unwrap();
                 let held = File::open(&lock_path).unwrap();
                 held.lock().unwrap();
-                let synced = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default());
+                let synced = reflink_ignored_caches(
+                    &anchor,
+                    &worktree,
+                    &CacheSelection::unbounded_for_tests(),
+                );
                 held.unlock().unwrap();
                 let error = synced.expect_err("a target/ under a held lock must be skipped");
                 assert!(
@@ -3786,7 +3818,7 @@ mod tests {
                 );
                 assert!(!worktree.join("target").exists(), "{lock_name}");
 
-                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
+                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
                     .expect("released, the next sync clones it");
                 assert!(worktree.join("target/debug/build/ring").is_dir());
             }
@@ -3805,7 +3837,8 @@ mod tests {
             let held = File::open(&lock_path).unwrap();
             held.lock().unwrap();
             let started = Instant::now();
-            let synced = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default());
+            let synced =
+                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests());
             let waited = started.elapsed();
             held.unlock().unwrap();
             let error = synced.expect_err("a skipped target/ must be reported");
@@ -3823,7 +3856,8 @@ mod tests {
             assert!(worktree.join("node_modules/pkg/index.js").is_file());
 
             // Released, the next sync clones it.
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("synced");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("synced");
             assert!(worktree
                 .join("target/debug/deps/libserde-1a2b.rlib")
                 .is_file());
@@ -3841,8 +3875,9 @@ mod tests {
                 b"cargo:x=\xff\n",
             )
             .unwrap();
-            let error = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
-                .expect_err("an output that could not be rewritten was cloned");
+            let error =
+                reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                    .expect_err("an output that could not be rewritten was cloned");
             assert!(error.contains("target"), "{error}", error = error.message());
             assert!(!worktree.join("target").exists());
             assert!(worktree.join("node_modules/pkg/index.js").is_file());
@@ -3864,7 +3899,7 @@ mod tests {
     fn a_cargo_target_that_could_only_be_byte_copied_is_skipped_with_the_reason() {
         let (_main, _parent, anchor, worktree, _script) = anchor_with_cargo_target();
         let synced = with_forced_byte_copy(|| {
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
         });
         let error = synced.expect_err("a skipped target/ must be reported");
         assert!(
@@ -3905,8 +3940,9 @@ mod tests {
         let shared = tempdir().unwrap();
         fs::create_dir_all(shared.path().join("debug")).unwrap();
         std::os::unix::fs::symlink(shared.path(), anchor.join("target")).unwrap();
-        let error = reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default())
-            .expect_err("a skipped target/ must be reported");
+        let error =
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect_err("a skipped target/ must be reported");
         assert!(
             error.contains("target: skipped"),
             "{error}",
@@ -3965,7 +4001,8 @@ mod tests {
         fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
         fs::write(anchor.join("target/debug/deps/liba.rlib"), "rlib").unwrap();
         let copied =
-            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::default()).expect("synced");
+            reflink_ignored_caches(&anchor, &worktree, &CacheSelection::unbounded_for_tests())
+                .expect("synced");
         assert!(copied.is_empty(), "{copied:?}");
         assert!(!worktree.join("target").exists());
     }
@@ -3992,7 +4029,7 @@ mod tests {
     fn selection(free_space: FreeSpace) -> CacheSelection {
         CacheSelection {
             free_space,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         }
     }
 
@@ -4053,7 +4090,7 @@ mod tests {
                 ..CowCaps::DEFAULT
             },
             free_space: roomy,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         };
         let report =
             with_forced_byte_copy(|| clone_ignored_caches(&anchor, &worktree, &capped)).unwrap();
@@ -4087,7 +4124,7 @@ mod tests {
                 ..CowCaps::DEFAULT
             },
             free_space: roomy,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         };
         let report = std::thread::scope(|scope| {
             scope
