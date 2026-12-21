@@ -6623,7 +6623,7 @@ fn create_conflict_proposal_best_effort(
 ) -> Option<String> {
     use crate::engine::land_proposals::{
         create_proposal, inspect_merge_conflicts_quarantined, is_full_lowercase_oid,
-        mechanical_resolver, ConflictFileKey, CreateProposalRequest, FileResolutionVerdict,
+        validate_resolved_bytes, ConflictFileKey, CreateProposalRequest, FileResolutionVerdict,
         ProposedFileInput, MAX_PROPOSAL_FILES, MAX_PROPOSAL_FILE_BYTES, MECHANICAL_RESOLVER_ID,
     };
 
@@ -6693,9 +6693,7 @@ fn create_conflict_proposal_best_effort(
 
     for conflict in inspection.conflicts.into_iter().take(MAX_PROPOSAL_FILES) {
         if let Some((mode, bytes)) = cached_hits.get(&conflict.key) {
-            if mechanical_resolver::validate_resolved_bytes(repo, &conflict.key.path, bytes)
-                .is_some()
-            {
+            if validate_resolved_bytes(repo, &conflict.key.path, bytes).is_some() {
                 #[cfg(test)]
                 verdict_cache_hits.fetch_add(1, Ordering::AcqRel);
                 any_mechanically_resolved = true;
@@ -6729,8 +6727,7 @@ fn create_conflict_proposal_best_effort(
                 outcome.verdict.resolved_bytes.as_ref(),
             ) {
                 if bytes.len() <= MAX_PROPOSAL_FILE_BYTES
-                    && mechanical_resolver::validate_resolved_bytes(repo, &conflict.key.path, bytes)
-                        .is_some()
+                    && validate_resolved_bytes(repo, &conflict.key.path, bytes).is_some()
                 {
                     log::debug!(
                         target: "land_queue",

@@ -2848,8 +2848,8 @@ mod tests {
     #[test]
     fn mechanical_proposal_loads_marker_free_and_builds_resolved_tree_via_accept_proposal() {
         use crate::engine::land_proposals::{
-            create_proposal, inspect_merge_conflicts_quarantined, mechanical_resolver,
-            CreateProposalRequest, ProposedFileInput, MECHANICAL_RESOLVER_ID,
+            create_proposal, inspect_merge_conflicts_quarantined, CreateProposalRequest,
+            ProposedFileInput, MECHANICAL_RESOLVER_ID,
         };
 
         let temp = tempfile::TempDir::new().unwrap();
@@ -2898,9 +2898,20 @@ mod tests {
         let index_before = fs::read(repo.join(".git/index")).unwrap();
         let inspection = inspect_merge_conflicts_quarantined(&repo, &tip_oid, &feat_oid).unwrap();
         assert_eq!(inspection.conflicts.len(), 1);
-        let resolved =
-            mechanical_resolver::try_resolve_mechanical_conflict(&repo, &inspection.conflicts[0])
-                .expect("import block conflict should mechanically resolve");
+        let key = &inspection.conflicts[0].key;
+        let blob = |oid: &str| {
+            crate::engine::git_cli::git_captured(&repo, &["cat-file", "blob", oid])
+                .unwrap()
+                .stdout
+        };
+        let resolved = crate::engine::conflict_resolver::resolve_conflict_file(
+            &repo,
+            key,
+            Some(&blob(&key.base_oid)),
+            Some(&blob(&key.ours_oid)),
+            Some(&blob(&key.theirs_oid)),
+        )
+        .verdict;
 
         let summary = create_proposal(
             &repo,
@@ -2912,8 +2923,10 @@ mod tests {
                 requested_by: "feat".to_string(),
                 files: vec![ProposedFileInput {
                     path: "src/index.ts".to_string(),
-                    mode: resolved.mode,
-                    bytes: resolved.bytes,
+                    mode: resolved.resolved_mode.unwrap(),
+                    bytes: resolved
+                        .resolved_bytes
+                        .expect("import block conflict should resolve"),
                 }],
                 expected_old_oid: None,
             },
