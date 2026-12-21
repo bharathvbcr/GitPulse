@@ -12,8 +12,7 @@
     type SpendSummary,
   } from "../insights/spendHud";
   import type { TokenTotals } from "../ledger/runTimeline";
-  import { maviStore } from "../mavi/store.svelte";
-  import type { MaviSummary } from "../mavi/types";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { isTauri } from "../platform";
   import { isMainReady } from "../boot/bootReady";
   import { deferUntilMainReadyIdle } from "../boot/postReady";
@@ -69,11 +68,7 @@
     };
   });
 
-  const maviSummaries = $derived(
-    maviStore.records
-      .map((r) => maviStore.summaryOf(r))
-      .filter((s): s is MaviSummary => s !== null),
-  );
+  const maviSummaries = $derived(maviSummary.summaries());
 
   const hud = $derived(
     computeLiveSpendHud({

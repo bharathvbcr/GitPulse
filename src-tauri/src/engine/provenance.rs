@@ -48,6 +48,28 @@ use std::time::{Duration, Instant};
 
 pub const VERIFICATION_NOTES_REF: &str = "refs/notes/gitpulse/verification";
 pub const SESSION_NOTES_REF: &str = "refs/notes/gitpulse/sessions";
+/// Plain-Git commit trailer carrying the originating Waylode session identifier.
+pub const PROVENANCE_SESSION_TRAILER: &str = "Waylode-Session";
+/// Plain-Git commit trailer carrying the originating Waylode actor kind.
+pub const PROVENANCE_ACTOR_TRAILER: &str = "Waylode-Actor";
+/// Default maximum number of trailer-bearing commits scanned per hydration pass.
+pub const DEFAULT_TRAILER_HYDRATION_LIMIT: usize = 500;
+/// Hard upper bound on commits scanned per hydration pass so large clones stay bounded.
+pub const MAX_TRAILER_HYDRATION_LIMIT: usize = 5_000;
+
+/// Summary of a bounded trailer-to-note hydration pass over a repository.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct TrailerHydrationReport {
+    /// Candidate commits inspected for `Waylode-Session` trailers.
+    pub scanned: usize,
+    /// Local `refs/notes/gitpulse/sessions` notes written with `attribution: "recorded_trailer"`.
+    pub hydrated: usize,
+    /// Candidate commits skipped because a session note already existed.
+    pub skipped_existing: usize,
+    /// True when more matching commits existed beyond the requested scan bound.
+    pub truncated: bool,
+}
 /// Namespace prefix for monotonically advancing verified green branch pointers.
 pub const GREEN_REF_PREFIX: &str = "refs/gitpulse/green/";
 /// Namespace prefix for monotonically advancing DevMap-narrowed green branch pointers.
@@ -367,6 +389,244 @@ pub fn read_session_note(
 ) -> Result<Option<SessionEpisodeNote>, CommandError> {
     let repo = validate_repo(repo_path)?;
     read_note(&repo, SESSION_NOTES_REF, commit_sha)
+}
+
+/// Writes a trailer-hydrated session note under [`SESSION_NOTES_REF`] with
+/// `attribution: Some("recorded_trailer")` and `window_ms: None`.
+fn write_trailer_session_note(
+    repo: &Path,
+    commit_sha: &str,
+    note: &SessionEpisodeNote,
+) -> Result<(), CommandError> {
+    let mut hydrated = note.clone();
+    hydrated.attribution = Some("recorded_trailer".to_string());
+    hydrated.window_ms = None;
+    let payload = serde_json::to_string(&hydrated).map_err(|e| e.to_string())?;
+    write_note(repo, SESSION_NOTES_REF, commit_sha, &payload)
+}
+
+fn is_trailer_line(line: &str) -> bool {
+    let Some((key, value)) = line.split_once(':') else {
+        return false;
+    };
+    !key.is_empty()
+        && key.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        && value.starts_with(' ')
+}
+
+/// Parses `Waylode-Session` and `Waylode-Actor` trailers from the trailing
+/// trailer paragraph of a commit message.
+///
+/// Scanning only the final non-empty paragraph prevents prose mentions in a
+/// commit body from masquerading as structured trailers.
+pub(crate) fn parse_session_trailers(message: &str, created_at: i64) -> Option<SessionEpisodeNote> {
+    let normalized = message.replace("\r\n", "\n");
+    let trimmed = normalized.trim_end();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let last_para = trimmed.rsplit("\n\n").next().unwrap_or(trimmed);
+    let mut session_id: Option<String> = None;
+    let mut actor_kind: Option<String> = None;
+
+    for raw_line in last_para.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if !is_trailer_line(line) {
+            continue;
+        }
+        let Some((key, raw_value)) = line.split_once(':') else {
+            continue;
+        };
+        let value = raw_value.trim();
+        if value.is_empty() {
+            continue;
+        }
+        if key.eq_ignore_ascii_case(PROVENANCE_SESSION_TRAILER) {
+            session_id = Some(value.to_string());
+        } else if key.eq_ignore_ascii_case(PROVENANCE_ACTOR_TRAILER) {
+            actor_kind = Some(value.to_string());
+        }
+    }
+
+    let session_id = session_id?;
+    let actor_kind = actor_kind.unwrap_or_else(|| "agent".to_string());
+    Some(SessionEpisodeNote {
+        session_id,
+        actor_kind,
+        transcript_path: None,
+        created_at,
+        summary: None,
+        attribution: Some("recorded_trailer".to_string()),
+        window_ms: None,
+    })
+}
+
+/// Extracts the committer (or author) unix timestamp and commit message from a
+/// raw Git commit object returned by `git cat-file --batch`.
+fn parse_raw_commit_trailer_session(bytes: &[u8]) -> Option<SessionEpisodeNote> {
+    let text = String::from_utf8_lossy(bytes);
+    let (headers, message) = text.split_once("\n\n")?;
+    let mut committer_ts: Option<i64> = None;
+    let mut author_ts: Option<i64> = None;
+    for line in headers.lines() {
+        if let Some(rest) = line.strip_prefix("committer ") {
+            committer_ts = parse_ident_unix_timestamp(rest);
+        } else if let Some(rest) = line.strip_prefix("author ") {
+            author_ts = parse_ident_unix_timestamp(rest);
+        }
+    }
+    let created_at = committer_ts.or(author_ts).unwrap_or_default();
+    parse_session_trailers(message, created_at)
+}
+
+fn parse_ident_unix_timestamp(ident: &str) -> Option<i64> {
+    let mut parts = ident.split_whitespace().rev();
+    let _tz = parts.next()?;
+    let ts = parts.next()?;
+    ts.parse::<i64>().ok()
+}
+
+/// What [`read_trailer_sessions_batch`] expects at each commit object id.
+const COMMIT_OBJECT: BatchObject = BatchObject {
+    kind: "commit",
+    noun: "commit object",
+};
+
+/// Reads commit objects in a single `git cat-file --batch` pass and extracts
+/// `Waylode-Session` / `Waylode-Actor` trailers keyed by lowercase commit SHA.
+fn read_trailer_sessions_batch(
+    repo: &Path,
+    shas: &[String],
+) -> HashMap<String, SessionEpisodeNote> {
+    if shas.is_empty() {
+        return HashMap::new();
+    }
+    let mut unique: Vec<String> = Vec::with_capacity(shas.len());
+    let mut seen = std::collections::HashSet::with_capacity(shas.len());
+    for sha in shas {
+        let lower = sha.to_ascii_lowercase();
+        if is_object_id(&lower) && seen.insert(lower.clone()) {
+            unique.push(lower);
+        }
+    }
+    if unique.is_empty() {
+        return HashMap::new();
+    }
+    read_objects_batch(
+        repo,
+        &unique,
+        COMMIT_OBJECT,
+        MAX_OUTPUT_BYTES,
+        &<[u8]>::to_vec,
+    )
+    .into_iter()
+    .filter_map(|(oid, result)| {
+        let bytes = result.ok()?;
+        let note = parse_raw_commit_trailer_session(&bytes)?;
+        Some((oid.to_ascii_lowercase(), note))
+    })
+    .collect()
+}
+
+/// Reads `Waylode-Session` / `Waylode-Actor` trailers from a single commit.
+pub(crate) fn read_commit_trailer_session(
+    repo: &Path,
+    commit_sha: &str,
+) -> Option<SessionEpisodeNote> {
+    let lower = commit_sha.trim().to_ascii_lowercase();
+    if !is_object_id(&lower) {
+        return None;
+    }
+    read_trailer_sessions_batch(repo, std::slice::from_ref(&lower)).remove(&lower)
+}
+
+/// Scans commits carrying `Waylode-Session:` trailers in a bounded pass under
+/// the repository mutation lock and materializes local `refs/notes/gitpulse/sessions`
+/// notes with `attribution: "recorded_trailer"` wherever no session note exists.
+///
+/// Existing session notes (including `recorded` notes) are never overwritten.
+pub fn hydrate_trailer_session_notes(
+    repo_path: &str,
+    max_commits: Option<usize>,
+) -> Result<TrailerHydrationReport, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let limit = max_commits
+        .unwrap_or(DEFAULT_TRAILER_HYDRATION_LIMIT)
+        .clamp(1, MAX_TRAILER_HYDRATION_LIMIT);
+
+    let repo_lock = crate::engine::git_writer::repo_mutation_lock(&repo);
+    let _guard = repo_lock
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    let existing = noted_commits(&repo, SESSION_NOTES_REF)?;
+    let fetch_cap = limit.saturating_add(1).to_string();
+    let grep_arg = format!("--grep=^{PROVENANCE_SESSION_TRAILER}:");
+    let run = git_captured(
+        &repo,
+        &[
+            "log",
+            "--all",
+            "--extended-regexp",
+            "--regexp-ignore-case",
+            &grep_arg,
+            "--max-count",
+            &fetch_cap,
+            "--format=%H",
+        ],
+    )?;
+
+    if !run.success {
+        let stderr = String::from_utf8_lossy(&run.stderr).trim().to_string();
+        if stderr.is_empty() || stderr.contains("does not have any commits yet") {
+            return Ok(TrailerHydrationReport::default());
+        }
+        return Err(CommandError::from(format!(
+            "git log trailer scan failed: {stderr}"
+        )));
+    }
+
+    let mut candidates: Vec<String> = String::from_utf8_lossy(&run.stdout)
+        .lines()
+        .map(|line| line.trim().to_ascii_lowercase())
+        .filter(|sha| is_object_id(sha))
+        .collect();
+
+    let truncated = candidates.len() > limit || run.incomplete.is_some();
+    if candidates.len() > limit {
+        candidates.truncate(limit);
+    }
+
+    let mut report = TrailerHydrationReport {
+        scanned: candidates.len(),
+        hydrated: 0,
+        skipped_existing: 0,
+        truncated,
+    };
+
+    let mut to_read = Vec::new();
+    for sha in &candidates {
+        if existing.contains_key(sha) {
+            report.skipped_existing += 1;
+        } else {
+            to_read.push(sha.clone());
+        }
+    }
+
+    if to_read.is_empty() {
+        return Ok(report);
+    }
+
+    let parsed = read_trailer_sessions_batch(&repo, &to_read);
+    for sha in &to_read {
+        let Some(note) = parsed.get(sha) else {
+            continue;
+        };
+        write_trailer_session_note(&repo, sha, note)?;
+        report.hydrated += 1;
+    }
+
+    Ok(report)
 }
 
 /// Reads a verification note for a commit. See [`read_note`] for what each
@@ -2564,12 +2824,38 @@ fn is_object_id(text: &str) -> bool {
 const SUMMARY_COMMAND_CHARS: usize = 120;
 
 /// Sets each row's `session` and `session_basis`: a session note wins (it is a
-/// record, not an inference), otherwise the ledger's link for the commit.
+/// record, not an inference), then plain-Git `Waylode-Session` / `Waylode-Actor`
+/// commit trailers, otherwise the ledger's link for the commit.
 ///
-/// One bounded ledger read answers the whole batch
+/// One bounded `git cat-file --batch` answers trailer fallbacks and one bounded
+/// ledger read answers the remaining batch
 /// ([`crate::ledger::attribution::link_commits`]); the ledger is opened
 /// read-only, so this never creates one.
 fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<ProvenanceFreshness> {
+    let missing_for_trailers: Vec<String> = rows
+        .iter()
+        .filter(|row| row.session.is_none() && is_object_id(&row.commit_sha))
+        .map(|row| row.commit_sha.to_ascii_lowercase())
+        .collect();
+    let trailer_sessions = if missing_for_trailers.is_empty() {
+        HashMap::new()
+    } else {
+        read_trailer_sessions_batch(repo, &missing_for_trailers)
+    };
+
+    for row in &mut rows {
+        if let Some(note) = row.session.as_mut() {
+            note.attribution.get_or_insert_with(|| "recorded".into());
+            row.session_basis = "recorded_note".into();
+            continue;
+        }
+        if let Some(note) = trailer_sessions.get(&row.commit_sha.to_ascii_lowercase()) {
+            row.session = Some(note.clone());
+            row.session_basis = "recorded_trailer".into();
+            row.session_ambiguous = false;
+        }
+    }
+
     let asked: Vec<String> = rows
         .iter()
         .filter(|row| row.session.is_none() && is_object_id(&row.commit_sha))
@@ -2581,9 +2867,7 @@ fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<Prove
         crate::ledger::attribution::link_commits(&repo.to_string_lossy(), &asked)
     };
     for row in &mut rows {
-        if let Some(note) = row.session.as_mut() {
-            note.attribution.get_or_insert_with(|| "recorded".into());
-            row.session_basis = "recorded_note".into();
+        if row.session.is_some() {
             continue;
         }
         let Some(link) = links.get(&row.commit_sha.to_ascii_lowercase()) else {
@@ -4357,5 +4641,134 @@ mod green_ref_tests {
         };
         write_verification_note(path, &c1, &with_tree).expect("write");
         assert_eq!(read_verification_note(path, &c1).unwrap(), Some(with_tree));
+    }
+
+    #[test]
+    fn unhydrated_trailer_commits_resolve_via_fallback_in_freshness_rows() {
+        let repo = Repo::new(1);
+        std::fs::write(repo.path().join("trailer.txt"), "hello\n").unwrap();
+        repo.git(&["add", "trailer.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: plain git clone commit\n\nWaylode-Session: sess-trailer-1\nWaylode-Actor: claude",
+        ]);
+        let sha = repo.rev("HEAD");
+
+        // No refs/notes/gitpulse/sessions ref exists at all.
+        assert!(read_session_note(repo.as_str(), &sha).unwrap().is_none());
+
+        let rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.session_basis, "recorded_trailer");
+        assert!(!row.session_ambiguous);
+        let session = row.session.as_ref().expect("trailer fallback session");
+        assert_eq!(session.session_id, "sess-trailer-1");
+        assert_eq!(session.actor_kind, "claude");
+        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
+        assert_eq!(session.window_ms, None);
+    }
+
+    #[test]
+    fn trailer_hydration_writes_notes_skips_existing_and_resolves_via_noted_commits() {
+        let repo = Repo::new(1);
+
+        // Commit 1: already has a deterministic recorded note + trailer with a different id.
+        std::fs::write(repo.path().join("existing.txt"), "one\n").unwrap();
+        repo.git(&["add", "existing.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: existing note\n\nWaylode-Session: trailer-should-not-overwrite\nWaylode-Actor: codex",
+        ]);
+        let existing_sha = repo.rev("HEAD");
+        write_session_note(
+            repo.as_str(),
+            &existing_sha,
+            &SessionEpisodeNote {
+                session_id: "recorded-owner-session".into(),
+                actor_kind: "claude".into(),
+                transcript_path: Some("/tmp/recorded.jsonl".into()),
+                created_at: 1_788_000_000,
+                summary: Some("original recorded note".into()),
+                attribution: Some("recorded".into()),
+                window_ms: None,
+            },
+        )
+        .expect("write existing recorded note");
+
+        // Commit 2: trailer-only commit (no note yet).
+        std::fs::write(repo.path().join("trailer_only.txt"), "two\n").unwrap();
+        repo.git(&["add", "trailer_only.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: cloned trailer commit\n\nWaylode-Session: sess-hydrated-2\nWaylode-Actor: gemini",
+        ]);
+        let trailer_sha = repo.rev("HEAD");
+
+        // Before hydration: trailer_sha is not in noted_commits and resolves via fallback.
+        let before_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
+        assert!(!before_noted.contains_key(&trailer_sha));
+        let before_rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&trailer_sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(before_rows[0].session_basis, "recorded_trailer");
+        assert_eq!(before_rows[0].distance, None);
+
+        // Hydrate via GitWriter wrapper (which delegates under repo_mutation_lock).
+        let report = crate::engine::git_writer::GitWriter::hydrate_trailer_session_notes(
+            repo.as_str(),
+            Some(10),
+        )
+        .expect("hydrate trailer session notes");
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.hydrated, 1);
+        assert_eq!(report.skipped_existing, 1);
+        assert!(!report.truncated);
+
+        // Existing recorded note was NOT overwritten.
+        let kept = read_session_note(repo.as_str(), &existing_sha)
+            .unwrap()
+            .expect("existing note must remain");
+        assert_eq!(kept.session_id, "recorded-owner-session");
+        assert_eq!(kept.attribution.as_deref(), Some("recorded"));
+        assert_eq!(kept.summary.as_deref(), Some("original recorded note"));
+
+        // Hydrated note was written with attribution "recorded_trailer".
+        let hydrated = read_session_note(repo.as_str(), &trailer_sha)
+            .unwrap()
+            .expect("hydrated note must exist");
+        assert_eq!(hydrated.session_id, "sess-hydrated-2");
+        assert_eq!(hydrated.actor_kind, "gemini");
+        assert_eq!(hydrated.attribution.as_deref(), Some("recorded_trailer"));
+        assert_eq!(hydrated.window_ms, None);
+
+        // Subsequent freshness_rows resolves via noted_commits (fast notes index).
+        let after_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
+        assert!(after_noted.contains_key(&trailer_sha));
+        let after_rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&trailer_sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(after_rows[0].session_basis, "recorded_note");
+        assert_eq!(after_rows[0].distance, Some(0));
+        let session = after_rows[0].session.as_ref().expect("hydrated session");
+        assert_eq!(session.session_id, "sess-hydrated-2");
+        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
     }
 }

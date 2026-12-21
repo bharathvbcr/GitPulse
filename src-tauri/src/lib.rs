@@ -92,6 +92,7 @@ pub mod ops;
 pub mod output;
 mod pools;
 pub mod portable_repo_id;
+pub mod preflight_policy;
 pub mod workspace_pack;
 // Linux only: the group-of-one rule it exercises is applied there only, and it
 // reads /etc/passwd and /etc/group. Its oracle's own tests run on every unix.
@@ -895,6 +896,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
+            cmd_resolve_repo_paths_batch,
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,

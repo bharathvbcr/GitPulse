@@ -71,6 +71,14 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     );
   }
 
+  const pkgV1Path = path.join(pkgDir, "schema-versions", "v1.json");
+  const repoV1Path = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(repoV1Path)) {
+    errors.push(`missing ${repoV1Path}`);
+  } else if (readFileSync(repoV1Path, "utf8") !== readFileSync(pkgV1Path, "utf8")) {
+    errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
   // Verify vendored crate schema constants against pinned schema-versions/v1.json
   const v1 = readSchemaVersions(pkgDir);
   /** @type {Array<{ file: string, constant: string, expected: number | string, pinLagAllowed?: boolean }>} */

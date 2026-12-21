@@ -50,9 +50,10 @@ impl SeedMethod {
     }
 }
 
-/// The sidecars that follow a store: its CSR graph and the artifact stamp the
-/// manifest writes beside it. Each describes the one store it sits beside.
-pub const STORE_SIDECARS: [&str; 2] = [".csr", ".artifacts.json"];
+/// The sidecars that follow a store: its CSR graph, the artifact stamp the
+/// manifest writes beside it, and the FTS5 integrity watermark metadata token.
+/// Each describes the one store it sits beside.
+pub const STORE_SIDECARS: [&str; 3] = [".csr", ".artifacts.json", ".fts-watermark"];
 
 /// The SQLite files that follow a store while it is open or after a crash.
 /// A left-over one is replayed into whatever store is next placed beside it.
@@ -638,6 +639,45 @@ pub fn clone_or_copy_file(source: &std::fs::File, staged: &Path) -> Result<SeedM
         let _ = std::fs::remove_file(staged);
     }
     copied.map(|()| SeedMethod::Copy)
+}
+
+/// Probe whether copy-on-write reflink (`fclonefileat` / `FICLONE`) is
+/// supported for files cloned from `src_dir` into `dst_dir`.
+///
+/// Writes a single 4 KiB temporary file in `src_dir`, attempts `try_clone_file`
+/// into `dst_dir`, and removes both probe files before returning. Returns
+/// `false` on non-reflink filesystems (e.g. Linux ext4, tmpfs, overlayfs),
+/// cross-filesystem paths, or if probe files cannot be created.
+pub fn probe_reflink_supported(src_dir: &Path, dst_dir: &Path) -> bool {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let src_path = src_dir.join(format!(".reflink-probe-src-{pid}-{seq}"));
+    let dst_path = dst_dir.join(format!(".reflink-probe-dst-{pid}-{seq}"));
+
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&dst_path);
+
+    let supported = (|| -> Option<bool> {
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&src_path)
+                .ok()?;
+            f.write_all(&[0u8; 4096]).ok()?;
+        }
+        let src_file = std::fs::File::open(&src_path).ok()?;
+        Some(try_clone_file(&src_file, &dst_path))
+    })()
+    .unwrap_or(false);
+
+    let _ = std::fs::remove_file(&dst_path);
+    let _ = std::fs::remove_file(&src_path);
+    supported
 }
 
 /// `read` of `file` at an absolute `offset`: the shared file offset of `file`

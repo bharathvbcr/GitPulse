@@ -5199,3 +5199,994 @@ fn turning_the_switch_off_forgets_the_account() {
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
 }
+
+// ---------------------------------------------------------------- waylode-ptyd transport
+
+#[test]
+fn waylode_ptyd_transport_selector_and_path_validation() {
+    use super::ptyd::{select_transport, SessionTransport};
+    use super::registry::Tools;
+
+    let base = Tools {
+        git: "/usr/bin/git".into(),
+        git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
+        git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
+        tmux: String::new(),
+        waylode_ptyd: Some("/usr/local/bin/waylode-ptyd".into()),
+        claude: Some("/usr/local/bin/claude".into()),
+        codex: None,
+        login_path: "/usr/local/bin:/usr/bin:/bin".into(),
+        claude_version: None,
+        claude_signed_in: None,
+    };
+
+    assert_eq!(
+        select_transport(&base).unwrap(),
+        SessionTransport::WaylodePtyd("/usr/local/bin/waylode-ptyd")
+    );
+
+    // When both are recorded, waylode-ptyd is preferred.
+    let mut both = base.clone();
+    both.tmux = "/usr/bin/tmux".into();
+    assert_eq!(
+        select_transport(&both).unwrap(),
+        SessionTransport::WaylodePtyd("/usr/local/bin/waylode-ptyd")
+    );
+
+    // tmux-only runners stay on tmux.
+    let mut tmux_only = base.clone();
+    tmux_only.waylode_ptyd = None;
+    tmux_only.tmux = "/usr/bin/tmux".into();
+    assert_eq!(
+        select_transport(&tmux_only).unwrap(),
+        SessionTransport::Tmux("/usr/bin/tmux")
+    );
+
+    // Neither recorded fails closed with RunnerNotReady.
+    let mut neither = base.clone();
+    neither.waylode_ptyd = None;
+    neither.tmux = String::new();
+    assert_eq!(
+        select_transport(&neither).unwrap_err().code,
+        Code::RunnerNotReady
+    );
+
+    // Empty, relative, or multiline waylode_ptyd paths fail closed with RunnerNotReady
+    // even when tmux is present.
+    for bad in [
+        "",
+        "waylode-ptyd",
+        "bin/waylode-ptyd",
+        "/usr/local/bin/waylode-ptyd\nid",
+        "/usr/local/bin/waylode-ptyd\r",
+    ] {
+        let mut t = both.clone();
+        t.waylode_ptyd = Some(bad.into());
+        assert_eq!(
+            select_transport(&t).unwrap_err().code,
+            Code::RunnerNotReady,
+            "expected RunnerNotReady for {bad:?}"
+        );
+        assert_eq!(
+            super::ssh::ptyd_connect_command(bad).unwrap_err().code,
+            Code::RunnerNotReady,
+            "ptyd_connect_command must reject {bad:?}"
+        );
+    }
+
+    let cmd = super::ssh::ptyd_connect_command("/usr/local/bin/waylode-ptyd").unwrap();
+    assert!(cmd.contains("umask 077"), "{cmd}");
+    assert!(cmd.contains("$HOME/.waylode-runner/ptyd"), "{cmd}");
+    assert!(
+        cmd.contains(
+            "exec '/usr/local/bin/waylode-ptyd' connect --dir \"$HOME/.waylode-runner/ptyd\""
+        ),
+        "{cmd}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn invalid_waylode_ptyd_path_in_registry_fails_closed_before_spawning_ssh() {
+    let w = World::new();
+    let runner = w.add();
+    let repo = laptop();
+    let sid = "d1d1d1d1d1d1d1d1";
+    w.inject_session(&runner.id, sid, repo.path(), SessionState::Active);
+
+    let path = w.root().join(registry::FILE_NAME);
+    for bad in ["", "relative/waylode-ptyd", "/usr/bin/waylode-ptyd\nwhoami"] {
+        let mut raw: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        raw["runners"][0]["tools"]["waylode_ptyd"] = serde_json::Value::String(bad.into());
+        std::fs::write(&path, serde_json::to_string(&raw).unwrap()).unwrap();
+
+        let before = w.log().len();
+        assert_eq!(
+            code_of(w.start(repo.path(), &runner, &Recorder::new())),
+            Code::StateUnusable,
+            "start must reject tampered {bad:?}"
+        );
+        assert_eq!(
+            code_of(w.service.stop(sid)),
+            Code::StateUnusable,
+            "stop must reject tampered {bad:?}"
+        );
+        assert_eq!(
+            code_of(w.service.reconnect(sid, &Recorder::new())),
+            Code::StateUnusable,
+            "reconnect must reject tampered {bad:?}"
+        );
+        assert_eq!(
+            w.log().len(),
+            before,
+            "invalid waylode_ptyd path {bad:?} must not spawn SSH"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn remote_ptyd_client_multiplexes_rpcs_and_output_over_single_stream() {
+    use super::ptyd::{RemotePtydClient, ViewBinding};
+    use crate::terminal::host::bridge::bridge_streams;
+    use crate::terminal::host::server::{serve_default_for_unit_test, ServeConfig};
+    use crate::terminal::{OutputSink, Place, SpawnRequest};
+    use std::os::unix::net::UnixStream;
+    use std::time::Duration;
+
+    let repo = laptop();
+    let repo_canon = validate_repo(repo.path().to_str().unwrap())
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    // Real in-process waylode-ptyd daemon + stdio bridge connected to RemotePtydClient.
+    let sock_dir = tempfile::Builder::new()
+        .prefix("ptydt")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let dir_path = sock_dir.path().to_path_buf();
+    let server_dir = dir_path.clone();
+    let _server_thread = std::thread::spawn(move || {
+        let _ = serve_default_for_unit_test(ServeConfig {
+            dir: server_dir,
+            idle_exit: Duration::from_secs(60),
+            wakeups: None,
+        });
+    });
+
+    let sock_path = dir_path.join(crate::terminal::host::socket_name(
+        crate::terminal::host::PROTOCOL,
+    ));
+    let mut daemon_stream = None;
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            if let Ok(s) = UnixStream::connect(&sock_path) {
+                daemon_stream = Some(s);
+                true
+            } else {
+                false
+            }
+        }),
+        "ptyd unit test server did not bind {}",
+        sock_path.display()
+    );
+    let daemon_stream = daemon_stream.unwrap();
+
+    let (client_end, bridge_end) = UnixStream::pair().unwrap();
+    let bridge_read = bridge_end.try_clone().unwrap();
+    let _bridge_thread = std::thread::spawn(move || {
+        let _ = bridge_streams(bridge_read, bridge_end, daemon_stream);
+    });
+
+    let client_read = client_end.try_clone().unwrap();
+    let client = RemotePtydClient::from_streams(
+        "mini",
+        "/usr/local/bin/waylode-ptyd",
+        client_read,
+        client_end,
+    )
+    .expect("Hello handshake succeeds");
+    assert!(client.is_alive());
+    assert!(client.list().unwrap().is_empty());
+
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let output_in = Arc::clone(&output);
+    let sink = OutputSink::from_fn(move |_id, chunk| {
+        if let Some(bytes) = chunk {
+            output_in.lock().unwrap().extend_from_slice(bytes);
+        }
+        Ok(())
+    });
+
+    let remote_id = "wl-0123456789abcdef".to_string();
+    let spawned = client
+        .spawn(
+            SpawnRequest {
+                session_id: remote_id.clone(),
+                place: Place::Repo {
+                    repo_path: repo_canon,
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec!["-c".into(), "echo PTYD_READY; exec cat".into()]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: Some("claude".into()),
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+            ViewBinding {
+                local_id: "local-tab-1".into(),
+                sink,
+                events: None,
+                on_exit: None,
+            },
+        )
+        .expect("spawn over multiplexed stream succeeds");
+    assert_eq!(spawned.id, "local-tab-1");
+
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            String::from_utf8_lossy(&output.lock().unwrap()).contains("PTYD_READY")
+        }),
+        "expected PTYD_READY in output, got: {:?}",
+        String::from_utf8_lossy(&output.lock().unwrap())
+    );
+
+    // Concurrent RPC (`list`) on the SAME persistent client while the tab is live.
+    let listed = client.list().expect("list while streaming succeeds");
+    assert!(
+        listed
+            .iter()
+            .any(|item| item.id == remote_id && !item.ending),
+        "expected {remote_id} in {listed:?}"
+    );
+
+    // Write + resize + ack over the same stream.
+    client.resize(&remote_id, 30, 100).expect("resize succeeds");
+    client
+        .write(&remote_id, b"PING_OVER_PTYD\n")
+        .expect("write succeeds");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            String::from_utf8_lossy(&output.lock().unwrap()).contains("PING_OVER_PTYD")
+        }),
+        "expected echoed input in output, got: {:?}",
+        String::from_utf8_lossy(&output.lock().unwrap())
+    );
+
+    // Detach keeps the remote session alive; reattach does not spawn a second process.
+    client.detach(&remote_id).expect("detach succeeds");
+    assert!(
+        client
+            .list()
+            .unwrap()
+            .iter()
+            .any(|item| item.id == remote_id),
+        "session stays alive after detach"
+    );
+
+    let output2 = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let output2_in = Arc::clone(&output2);
+    let sink2 = OutputSink::from_fn(move |_id, chunk| {
+        if let Some(bytes) = chunk {
+            output2_in.lock().unwrap().extend_from_slice(bytes);
+        }
+        Ok(())
+    });
+    let attached = client
+        .attach(
+            &remote_id,
+            24,
+            80,
+            ViewBinding {
+                local_id: "local-tab-2".into(),
+                sink: sink2,
+                events: None,
+                on_exit: None,
+            },
+        )
+        .expect("attach succeeds");
+    assert_eq!(attached.id, "local-tab-2");
+    client
+        .write(&remote_id, b"AFTER_REATTACH\n")
+        .expect("write after reattach succeeds");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            String::from_utf8_lossy(&output2.lock().unwrap()).contains("AFTER_REATTACH")
+        }),
+        "expected AFTER_REATTACH after reattach, got: {:?}",
+        String::from_utf8_lossy(&output2.lock().unwrap())
+    );
+
+    // Kill removes the session.
+    client.kill(&remote_id).expect("kill succeeds");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            client
+                .list()
+                .map(|items| items.iter().all(|item| item.id != remote_id || item.ending))
+                .unwrap_or(false)
+        }),
+        "session was not removed after kill"
+    );
+    client.close();
+}
+
+/// A minimal PROTOCOL = 6 `waylode-ptyd` test double for `fake-ssh` tests.
+/// Speaks binary framed PROTOCOL = 6 on stdio, persists live session PIDs under
+/// `--dir`, and runs the real `/bin/sh start.sh` subprocesses so agent startup
+/// and Mac token pipe delivery execute end-to-end without `tmux`.
+#[cfg(unix)]
+const FAKE_WAYLODE_PTYD: &str = r#"#!/usr/bin/env python3
+import json, os, signal, struct, subprocess, sys, threading
+
+args = sys.argv[1:]
+if "--version" in args:
+    print("waylode-ptyd 0.1.0")
+    sys.exit(0)
+if "--help" in args or "-h" in args:
+    print("waylode-ptyd connect --dir <DIR>")
+    sys.exit(0)
+
+if not args or args[0] != "connect":
+    sys.stderr.write(f"unexpected args: {args}\n")
+    sys.exit(2)
+
+state_dir = os.path.join(os.environ.get("HOME", "/tmp"), ".waylode-runner", "ptyd")
+for i, a in enumerate(args):
+    if a == "--dir" and i + 1 < len(args):
+        state_dir = args[i + 1]
+os.makedirs(state_dir, exist_ok=True)
+state_file = os.path.join(state_dir, "sessions.json")
+
+lock = threading.Lock()
+procs = {}
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+def load_state():
+    try:
+        with open(state_file, "r") as f:
+            data = json.load(f)
+    except Exception:
+        data = {}
+    live = {}
+    for sid, info in data.items():
+        if pid_alive(info["pid"]):
+            live[sid] = info
+    return live
+
+def save_state(data):
+    tmp = state_file + ".tmp"
+    with open(tmp, "w") as f:
+        json.dump(data, f)
+    os.replace(tmp, state_file)
+
+write_lock = threading.Lock()
+out = sys.stdout.buffer
+inp = sys.stdin.buffer
+
+def write_frame(header_obj, payload=b""):
+    hdr = json.dumps(header_obj).encode("utf-8")
+    buf = struct.pack(">I", len(hdr)) + hdr + struct.pack(">I", len(payload)) + payload
+    with write_lock:
+        out.write(buf)
+        out.flush()
+
+def read_exact(n):
+    chunks = []
+    rem = n
+    while rem > 0:
+        c = inp.read(rem)
+        if not c:
+            return None
+        chunks.append(c)
+        rem -= len(c)
+    return b"".join(chunks)
+
+def read_frame():
+    raw_hlen = read_exact(4)
+    if raw_hlen is None:
+        return None
+    (hlen,) = struct.unpack(">I", raw_hlen)
+    hdr = read_exact(hlen)
+    if hdr is None:
+        return None
+    raw_plen = read_exact(4)
+    if raw_plen is None:
+        return None
+    (plen,) = struct.unpack(">I", raw_plen)
+    payload = read_exact(plen) if plen > 0 else b""
+    if payload is None:
+        return None
+    return json.loads(hdr.decode("utf-8")), payload
+
+def pump_output(sid, proc):
+    try:
+        while True:
+            chunk = proc.stdout.read(4096)
+            if not chunk:
+                break
+            write_frame({"kind": "output", "session": sid}, chunk)
+    except Exception:
+        pass
+
+while True:
+    frame = read_frame()
+    if frame is None:
+        break
+    env_req, payload = frame
+    req_id = env_req["id"]
+    op = env_req["op"]
+    if op == "hello":
+        with lock:
+            st = load_state()
+        write_frame({
+            "kind": "reply",
+            "id": req_id,
+            "ok": {
+                "protocol": 6,
+                "build": "fake-waylode-ptyd",
+                "pid": os.getpid(),
+                "sessions": len(st),
+            },
+        })
+    elif op == "list":
+        with lock:
+            st = load_state()
+            save_state(st)
+            items = [
+                {
+                    "id": sid,
+                    "shell": info["shell"],
+                    "cwd": info["cwd"],
+                    "repo": info["repo"],
+                    "launcher": info.get("launcher"),
+                    "run_id": None,
+                    "detached": info.get("detached", False),
+                    "ending": False,
+                }
+                for sid, info in st.items()
+            ]
+        write_frame({"kind": "reply", "id": req_id, "ok": items})
+    elif op == "spawn":
+        req = env_req["request"]
+        sid = req["session_id"]
+        place = req["place"]
+        cwd = place.get("repo_path") or place.get("cwd")
+        prog = req.get("program") or "/bin/sh"
+        argv = [prog] + (req.get("args") or [])
+        child_env = os.environ.copy()
+        for k, v in (req.get("env") or {}).items():
+            child_env[k] = v
+        proc = subprocess.Popen(
+            argv,
+            cwd=cwd,
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            start_new_session=True,
+        )
+        with lock:
+            procs[sid] = proc
+            st = load_state()
+            st[sid] = {
+                "pid": proc.pid,
+                "shell": prog,
+                "cwd": cwd,
+                "repo": cwd,
+                "launcher": req.get("child_launcher"),
+                "detached": False,
+            }
+            save_state(st)
+        threading.Thread(target=pump_output, args=(sid, proc), daemon=True).start()
+        write_frame({
+            "kind": "reply",
+            "id": req_id,
+            "ok": {
+                "spawned": {
+                    "id": sid,
+                    "shell": prog,
+                    "cwd": cwd,
+                    "isolation": None,
+                },
+                "process": [proc.pid, prog],
+                "process_error": None,
+            },
+        })
+    elif op == "attach":
+        sid = env_req["session"]
+        with lock:
+            st = load_state()
+            info = st.get(sid)
+            if info:
+                info["detached"] = False
+                save_state(st)
+        if not info:
+            write_frame({"kind": "reply", "id": req_id, "error": f"session {sid} not found"})
+        else:
+            write_frame({
+                "kind": "reply",
+                "id": req_id,
+                "ok": {
+                    "id": sid,
+                    "shell": info["shell"],
+                    "cwd": info["cwd"],
+                    "isolation": None,
+                },
+            })
+    elif op == "kill":
+        sid = env_req["session"]
+        with lock:
+            st = load_state()
+            info = st.pop(sid, None)
+            save_state(st)
+            proc = procs.pop(sid, None)
+        if info:
+            try:
+                os.killpg(info["pid"], signal.SIGTERM)
+            except OSError:
+                try:
+                    os.kill(info["pid"], signal.SIGTERM)
+                except OSError:
+                    pass
+        if proc:
+            try:
+                proc.wait(timeout=2)
+            except Exception:
+                pass
+        write_frame({"kind": "reply", "id": req_id, "ok": True})
+    elif op == "detach":
+        sid = env_req["session"]
+        with lock:
+            st = load_state()
+            if sid in st:
+                st[sid]["detached"] = True
+                save_state(st)
+        write_frame({"kind": "reply", "id": req_id, "ok": True})
+    elif op in ("write", "resize", "ack"):
+        write_frame({"kind": "reply", "id": req_id, "ok": True})
+    else:
+        write_frame({"kind": "reply", "id": req_id, "error": f"unsupported op {op}"})
+"#;
+
+/// A `TabSpawner` that drives `TabTransport::RemotePtyd` directly over
+/// `RemotePtydClient::spawn` / `RemotePtydClient::attach`, mirroring `TauriSpawner`.
+#[cfg(unix)]
+struct PtydTabSpawner {
+    tabs: Mutex<Vec<TabSpec>>,
+    seq: std::sync::atomic::AtomicUsize,
+}
+
+#[cfg(unix)]
+impl PtydTabSpawner {
+    fn new() -> Self {
+        Self {
+            tabs: Mutex::new(Vec::new()),
+            seq: std::sync::atomic::AtomicUsize::new(1),
+        }
+    }
+
+    fn last(&self) -> TabSpec {
+        self.tabs.lock().unwrap().last().cloned().unwrap()
+    }
+}
+
+#[cfg(unix)]
+impl TabSpawner for PtydTabSpawner {
+    fn spawn(&self, tab: &TabSpec) -> Result<TerminalSpawned, CommandError> {
+        use super::ptyd::ViewBinding;
+        use super::service::TabTransport;
+        use crate::terminal::{OutputSink, Place, SpawnRequest};
+
+        self.tabs.lock().unwrap().push(tab.clone());
+        let local_id = format!("ptyd-tab-{}", self.seq.fetch_add(1, Ordering::SeqCst));
+        match &tab.transport {
+            TabTransport::RemotePtyd {
+                client,
+                remote_session_id,
+                remote_worktree,
+                remote_start_script,
+                create,
+            } => {
+                let binding = ViewBinding {
+                    local_id: local_id.clone(),
+                    sink: OutputSink::from_fn(|_, _| Ok(())),
+                    events: None,
+                    on_exit: None,
+                };
+                if *create {
+                    let worktree = remote_worktree
+                        .as_deref()
+                        .ok_or_else(|| CommandError::plain("missing remote_worktree"))?;
+                    let script = remote_start_script
+                        .as_deref()
+                        .ok_or_else(|| CommandError::plain("missing remote_start_script"))?;
+                    client
+                        .spawn(
+                            SpawnRequest {
+                                session_id: remote_session_id.clone(),
+                                place: Place::Repo {
+                                    repo_path: worktree.to_string(),
+                                    start_dir: None,
+                                },
+                                rows: 24,
+                                cols: 80,
+                                program: Some("/bin/sh".into()),
+                                args: Some(vec![script.to_string()]),
+                                env: None,
+                                run_id: None,
+                                parent_session_id: None,
+                                child_launcher: Some(tab.launcher.clone()),
+                                child_title: None,
+                                token_hash_hex: None,
+                                isolation: None,
+                            },
+                            binding,
+                        )
+                        .map_err(|e| CommandError::plain(e.message))
+                } else {
+                    client
+                        .attach(remote_session_id, 24, 80, binding)
+                        .map_err(|e| CommandError::plain(e.message))
+                }
+            }
+            TabTransport::SshPty => Ok(TerminalSpawned {
+                id: local_id,
+                shell: tab.program.clone(),
+                cwd: tab.repo_path.clone(),
+                isolation: None,
+            }),
+        }
+    }
+}
+
+/// A `fake-claude` that records how many times it ran and stays alive until killed.
+#[cfg(unix)]
+const FAKE_CLAUDE_STAY_UP: &str = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "2.1.251 (Claude Code)"
+  exit 0
+fi
+if [ "$1" = "auth" ] || [ "$1" = "plugin" ]; then
+  exit 0
+fi
+echo run >> "$HOME/claude.runs"
+if [ -n "${CLAUDE_CODE_OAUTH_TOKEN+x}" ]; then
+  sum=$(printf %s "$CLAUDE_CODE_OAUTH_TOKEN" | cksum | cut -d' ' -f1)
+  printf 'len=%s sum=%s\n' "${#CLAUDE_CODE_OAUTH_TOKEN}" "$sum" > "$HOME/claude.token_check"
+else
+  printf 'unset\n' > "$HOME/claude.token_check"
+fi
+exec sleep 120
+"#;
+
+#[cfg(unix)]
+fn setup_tmuxless_ptyd_machine(w: &World, alias: &str) {
+    let base = w.root().join("runners").join(alias);
+    write_exec(&base.join("bin/waylode-ptyd"), FAKE_WAYLODE_PTYD);
+    write_exec(&base.join("bin/claude"), FAKE_CLAUDE_STAY_UP);
+    write_exec(&base.join("bin/df"), FAKE_DF);
+    // Build a clean sysbin containing POSIX tools + git + python3, explicitly
+    // omitting `tmux` even when `/usr/bin/tmux` is installed on the host.
+    let sysbin = base.join("sysbin");
+    std::fs::create_dir_all(&sysbin).unwrap();
+    for tool in [
+        "sh",
+        "env",
+        "git",
+        "git-receive-pack",
+        "git-upload-pack",
+        "awk",
+        "sed",
+        "grep",
+        "cat",
+        "mkdir",
+        "chmod",
+        "rm",
+        "mkfifo",
+        "head",
+        "tail",
+        "wc",
+        "tr",
+        "cksum",
+        "sleep",
+        "uname",
+        "id",
+        "pwd",
+        "dirname",
+        "basename",
+        "ln",
+        "cp",
+        "mv",
+        "touch",
+        "cut",
+        "printf",
+        "python3",
+    ] {
+        for dir in ["/usr/bin", "/bin", "/usr/local/bin", "/opt/pyenv/shims"] {
+            let candidate = Path::new(dir).join(tool);
+            if candidate.exists() {
+                let link = sysbin.join(tool);
+                if !link.exists() {
+                    let _ = std::os::unix::fs::symlink(&candidate, &link);
+                }
+                break;
+            }
+        }
+    }
+    let clean_path = format!("{}:{}", base.join("bin").display(), sysbin.display());
+    let login_shell = format!(
+        "#!/bin/sh\nPATH='{clean_path}'\nexport PATH\nif [ \"$1\" = \"-l\" ]; then shift; fi\nif [ \"$1\" = \"-c\" ]; then shift; exec /bin/sh -c \"$1\"; fi\nexec /bin/sh \"$@\"\n"
+    );
+    write_exec(&base.join("bin/login-shell"), &login_shell);
+    let _ = std::fs::remove_file(base.join("bin/tmux"));
+    std::fs::create_dir_all(base.join("home")).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn tmuxless_waylode_ptyd_runner_full_lifecycle() {
+    use super::service::TabTransport;
+    use std::time::Duration;
+
+    let w = World::new();
+    setup_tmuxless_ptyd_machine(&w, "headless");
+    w.yes.store(true, Ordering::SeqCst);
+    let runner = w
+        .service
+        .add("headless", Some("Headless Pod"), None)
+        .expect("tmux-less waylode-ptyd runner is added");
+    let probe = runner.last_probe.as_ref().unwrap();
+    assert!(probe.ready, "{:?}", probe.checks);
+    assert_eq!(
+        probe
+            .checks
+            .iter()
+            .find(|c| c.id == "waylode_ptyd")
+            .unwrap()
+            .status,
+        CheckStatus::Pass
+    );
+    let stored_tools = w.registry().runners[0].tools.clone().unwrap();
+    assert!(
+        stored_tools
+            .waylode_ptyd
+            .as_deref()
+            .is_some_and(|p| p.ends_with("runners/headless/bin/waylode-ptyd")),
+        "{stored_tools:?}"
+    );
+    // Simulate a truly tmux-less host even when `/usr/bin/tmux` is installed on
+    // the local test machine (`probe.v1.sh` appends inherited `$PATH`).
+    {
+        let reg_path = w.root().join(registry::FILE_NAME);
+        let mut file = registry::load(Some(&reg_path)).unwrap();
+        file.runners[0].tools.as_mut().unwrap().tmux = String::new();
+        registry::save(Some(&reg_path), &file).unwrap();
+    }
+    assert_eq!(w.registry().runners[0].tools.as_ref().unwrap().tmux, "");
+
+    let repo = laptop();
+    let spawner = PtydTabSpawner::new();
+    let sid = w
+        .start(repo.path(), &runner, &spawner)
+        .expect("start succeeds on tmux-less waylode-ptyd runner");
+
+    let first_tab = spawner.last();
+    match &first_tab.transport {
+        TabTransport::RemotePtyd {
+            remote_session_id,
+            remote_worktree,
+            remote_start_script,
+            create,
+            ..
+        } => {
+            assert_eq!(remote_session_id, &format!("wl-{sid}"));
+            assert!(*create);
+            assert!(remote_worktree.as_deref().unwrap().ends_with(&sid));
+            assert!(remote_start_script
+                .as_deref()
+                .unwrap()
+                .ends_with("start.sh"));
+        }
+        other => panic!("expected TabTransport::RemotePtyd, got {other:?}"),
+    }
+
+    // Wait for fake-claude to start inside the remote session.
+    let runs_file = w.home("headless").join("claude.runs");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || runs_file.exists()),
+        "agent did not start under waylode-ptyd"
+    );
+
+    // No tmux command was ever issued and no GITPULSE_* env var leaked into SSH.
+    assert!(
+        w.log().iter().all(|(_, cmd)| !cmd.contains("tmux")),
+        "tmux must never be invoked on a waylode-ptyd runner: {:?}",
+        w.log()
+    );
+    let leaked_names =
+        std::fs::read_to_string(w.root().join("runners/ssh.names")).unwrap_or_default();
+    assert!(
+        leaked_names.trim().is_empty(),
+        "GITPULSE_* env leaked to SSH: {leaked_names:?}"
+    );
+
+    // Liveness check reports live via Request::List on the same persistent stream.
+    let listed = w.service.sessions(None).unwrap();
+    let view = listed.iter().find(|s| s.id == sid).unwrap();
+    assert_eq!(view.liveness, "live");
+
+    // Reconnect reattaches via Request::Attach without running start.sh or claude again.
+    w.service
+        .reconnect(&sid, &spawner)
+        .expect("reconnect succeeds");
+    let second_tab = spawner.last();
+    match &second_tab.transport {
+        TabTransport::RemotePtyd {
+            remote_session_id,
+            remote_worktree,
+            remote_start_script,
+            create,
+            ..
+        } => {
+            assert_eq!(remote_session_id, &format!("wl-{sid}"));
+            assert!(!create);
+            assert!(remote_worktree.is_none());
+            assert!(remote_start_script.is_none());
+        }
+        other => panic!("expected TabTransport::RemotePtyd on reconnect, got {other:?}"),
+    }
+    let run_count = std::fs::read_to_string(&runs_file).unwrap().lines().count();
+    assert_eq!(run_count, 1, "reconnect must not re-run the agent");
+
+    // Single-client invariant: only ONE `waylode-ptyd connect` SSH stream was opened.
+    let connect_calls = w
+        .log()
+        .into_iter()
+        .filter(|(_, cmd)| cmd.contains("connect --dir"))
+        .count();
+    assert_eq!(
+        connect_calls, 1,
+        "expected a single persistent waylode-ptyd connect stream, saw {connect_calls}"
+    );
+
+    // Cleanup is refused while live.
+    assert_eq!(code_of(w.service.cleanup(&sid)), Code::SessionRunning);
+
+    // Stop kills the session via Request::List + Request::Kill and transitions to Ended.
+    let stopped = w.service.stop(&sid).unwrap();
+    assert_eq!(stopped.result, "stopped");
+    assert_eq!(w.session_state(&sid), Some(SessionState::Ended));
+
+    // Reconnect refuses an ended session.
+    assert_eq!(
+        code_of(w.service.reconnect(&sid, &spawner)),
+        Code::UnknownSession
+    );
+
+    // Stopping a missing session maps to not_running.
+    let missing_sid = "e1e1e1e1e1e1e1e1";
+    w.inject_session(&runner.id, missing_sid, repo.path(), SessionState::Active);
+    let missing = w.service.stop(missing_sid).unwrap();
+    assert_eq!(missing.result, "not_running");
+    assert_eq!(
+        w.session_state(missing_sid),
+        Some(SessionState::StopPending)
+    );
+
+    // Unreachable stop stays StopPending and tick_once finishes it once reachable.
+    let sid2 = w.start(repo.path(), &runner, &spawner).unwrap();
+    if let TabTransport::RemotePtyd { client, .. } = &spawner.last().transport {
+        client.close();
+    }
+    w.fail(
+        "headless",
+        "ssh: connect to host headless.test port 22: Connection timed out\n",
+    );
+    let unreach = w.service.stop(&sid2).unwrap();
+    assert_eq!(unreach.result, "unreachable");
+    assert_eq!(w.session_state(&sid2), Some(SessionState::StopPending));
+
+    w.heal("headless");
+    let report = w.service.tick_once();
+    assert_eq!(report.stopped, 1, "{report:?}");
+    assert_eq!(w.session_state(&sid2), Some(SessionState::Ended));
+
+    // Cleanup removes the remote checkout and session files after stop.
+    w.yes.store(true, Ordering::SeqCst);
+    w.service.cleanup(&sid).unwrap();
+    assert!(!w
+        .runner_dir("headless")
+        .join("worktrees")
+        .join(&sid)
+        .exists());
+    assert!(!w
+        .runner_dir("headless")
+        .join("sessions")
+        .join(&sid)
+        .exists());
+    w.service.cleanup(&sid2).unwrap();
+    w.advance(10 * 60_000);
+    for _ in 0..2 {
+        w.advance(60_000);
+        w.service.tick_once();
+    }
+    assert_eq!(w.session_state(missing_sid), Some(SessionState::Ended));
+}
+
+#[cfg(unix)]
+#[test]
+fn tmuxless_waylode_ptyd_runner_delivers_mac_token_via_pipe() {
+    use super::approval::Tier;
+    use std::time::Duration;
+
+    let w = World::new();
+    setup_tmuxless_ptyd_machine(&w, "headless");
+    const HEADLESS_KEY: &str =
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAINO433JTa7WVDnZXmYOdA2EWsfSTN2Wh5VXySDKppUMC";
+    w.host_key("headless", HEADLESS_KEY);
+    w.yes.store(true, Ordering::SeqCst);
+    let runner = w
+        .service
+        .add_with_pins(
+            "headless",
+            Some("Headless Pod"),
+            AddPins {
+                host_public_key: Some(HEADLESS_KEY),
+                host_ca_line: None,
+            },
+        )
+        .expect("pinned tmux-less runner added");
+    *w.tokens.token.lock().unwrap() = Some(FAKE_TOKEN.to_string());
+    let approval = w
+        .service
+        .approval_grant(&runner.id, Tier::Host, None)
+        .expect("approved");
+    w.service
+        .approval_set_mac_signin(&approval.id, true, None)
+        .expect("mac signin enabled");
+
+    let repo = laptop();
+    let spawner = PtydTabSpawner::new();
+    let sid = w
+        .start(repo.path(), &runner, &spawner)
+        .expect("start with Mac token pipe succeeds on waylode-ptyd runner");
+
+    let check_path = w.home("headless").join("claude.token_check");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || check_path.exists()),
+        "fake-claude did not receive token via pipe"
+    );
+    let got = std::fs::read_to_string(&check_path).unwrap();
+    assert_eq!(got.trim(), token_proof(FAKE_TOKEN));
+
+    // Token never landed on disk or in ssh.log.
+    assert!(
+        files_holding(&w.root(), FAKE_TOKEN).0.is_empty(),
+        "token leaked into a file"
+    );
+    assert!(
+        !w.runner_dir("headless")
+            .join("sessions")
+            .join(&sid)
+            .join("token.pipe")
+            .exists(),
+        "token.pipe must be removed once read"
+    );
+
+    w.service.stop(&sid).unwrap();
+}

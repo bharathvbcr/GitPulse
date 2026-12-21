@@ -39,6 +39,10 @@ export const loadMarkdownBody: MountLoader = () => import("./MarkdownBody.svelte
 export const loadRepoTabBarMenus: MountLoader = () => import("./RepoTabBarMenus.svelte");
 export const loadRepoGroupPicker: MountLoader = () => import("./RepoGroupPicker.svelte");
 export const loadCoAuthorsPopover: MountLoader = () => import("./CoAuthorsPopover.svelte");
+export const loadHarnessBadge: MountLoader = () => import("./HarnessBadge.svelte");
+export const loadAgentCommitMenu: MountLoader = () => import("./AgentCommitMenu.svelte");
+export const loadCommitComposer: MountLoader = () => import("./CommitComposer.svelte");
+export const loadMaviBridge: MountLoader = () => import("./mavi/MaviBridge.svelte");
 
 /**
  * Chunks worth having before the first interaction asks for them. Each is

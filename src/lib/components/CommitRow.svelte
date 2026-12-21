@@ -42,10 +42,16 @@
   import type { RefItem } from "../graph/graphDecorations";
   import { wrappedChildren } from "../dom/wrappedChildren";
   import type { SuspectMark } from "../codeintel/suspectsQuery";
+  import {
+    MAX_REPLAY_COMMITS,
+    type SelectionModifiers,
+  } from "../graph/commitSelection";
 
   let {
     row,
     isSelected = false,
+    isMultiSelected = false,
+    batchReplayCommitIds = [],
     density = "spacious",
     timestampStyle = "relative",
     refs = [],
@@ -58,6 +64,10 @@
   }: {
     row: VisualCommitRow;
     isSelected?: boolean;
+    /** Whether this row is part of an active multi-commit selection (2+ commits). */
+    isMultiSelected?: boolean;
+    /** Ordered oldest-first commit IDs for batch replay when this row is in a multi-selection. */
+    batchReplayCommitIds?: string[];
     density?: "spacious" | "compact";
     /**
      * Relative ("3d ago") or absolute ("2026-09-06"). A prop rather than a
@@ -67,7 +77,7 @@
      */
     timestampStyle?: TimestampStyle;
     refs?: RefItem[];
-    onSelect?: () => void;
+    onSelect?: (modifiers?: SelectionModifiers) => void;
     /**
      * The merge point this commit's closing line lands on, when it closes
      * into another branch. Rendered as screen-reader-only text so the
@@ -191,6 +201,49 @@
     reportFailure(outcome, "Couldn't check out the commit");
   }
 
+  const replayCommitIds = $derived(
+    batchReplayCommitIds.length > 1 ? batchReplayCommitIds : [row.id],
+  );
+  const isBatchReplay = $derived(replayCommitIds.length > 1);
+
+  function cherryPickSelection(recordOrigin = false) {
+    closeMenu();
+    if (replayCommitIds.length > MAX_REPLAY_COMMITS) {
+      toastStore.error(
+        `Too many commits selected (${replayCommitIds.length}); the limit is ${MAX_REPLAY_COMMITS}.`,
+      );
+      return;
+    }
+    if (!isBatchReplay && !recordOrigin) {
+      void repoStore.cherryPick([row.id]);
+      return;
+    }
+    void repoStore.cherryPick(replayCommitIds, false, recordOrigin);
+  }
+
+  function revertSelection() {
+    closeMenu();
+    if (replayCommitIds.length > MAX_REPLAY_COMMITS) {
+      toastStore.error(
+        `Too many commits selected (${replayCommitIds.length}); the limit is ${MAX_REPLAY_COMMITS}.`,
+      );
+      return;
+    }
+    if (!isBatchReplay) {
+      void repoStore.revertCommits([row.id]);
+      return;
+    }
+    void repoStore.revertCommits(replayCommitIds);
+  }
+
+  function handleRowClick(e: MouseEvent) {
+    onSelect?.({
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+      ctrlKey: e.ctrlKey,
+    });
+  }
+
   function filterByAuthor() {
     closeMenu();
     if (row.author_name) {
@@ -215,7 +268,11 @@
     }
     if (e.key !== "Enter" && e.key !== " ") return;
     e.preventDefault();
-    onSelect?.();
+    onSelect?.({
+      shiftKey: e.shiftKey,
+      metaKey: e.metaKey,
+      ctrlKey: e.ctrlKey,
+    });
   }
 
   function handleFocus(e: FocusEvent) {
@@ -247,15 +304,16 @@
 <div
   role="button"
   tabindex="0"
-  onclick={onSelect}
+  onclick={handleRowClick}
   onkeydown={handleKeydown}
   onfocus={handleFocus}
   onblur={() => onBlurRow?.()}
   oncontextmenu={handleContextMenu}
-  aria-pressed={isSelected}
+  aria-pressed={isSelected || isMultiSelected}
+  data-multi-selected={isMultiSelected ? "true" : undefined}
   aria-haspopup="menu"
   aria-expanded={isMenuOpen}
-  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : 'hover:bg-surfaceHover text-textPrimary'}"
+  class="{isCompact ? 'h-[26px] px-2.5 gap-2 text-meta' : 'h-9 px-3 gap-3 text-xs'} flex items-center cursor-pointer select-none transition-colors rounded-lg group {isSelected ? 'bg-accent/15 text-textPrimary font-medium ring-1 ring-inset ring-accent/35' : isMultiSelected ? 'bg-accent/10 text-textPrimary ring-1 ring-inset ring-accent/25' : 'hover:bg-surfaceHover text-textPrimary'}"
 >
   <!-- Short SHA with interactive Copy Button, or Supernode expand pill -->
   {#if row.supernode}
@@ -537,18 +595,48 @@
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
+      onclick={() => {
+        closeMenu();
+        repoStore.setCommitTarget({ kind: "fixup", commitId: row.id, summary: row.summary });
+      }}
     >
       <GitCommit size={12} class="text-textMuted" />
-      <span>Cherry-pick onto current branch</span>
+      <span>Create fixup! commit</span>
     </button>
     <button
       role="menuitem"
       class="gp-menu-item"
-      onclick={() => { closeMenu(); void repoStore.revertCommits([row.id]); }}
+      onclick={() => {
+        closeMenu();
+        repoStore.setCommitTarget({ kind: "squash", commitId: row.id, summary: row.summary });
+      }}
+    >
+      <GitMerge size={12} class="text-textMuted" />
+      <span>Create squash! commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => cherryPickSelection(false)}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>{isBatchReplay ? `Cherry-pick ${replayCommitIds.length} commits` : "Cherry-pick onto current branch"}</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => cherryPickSelection(true)}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>{isBatchReplay ? `Cherry-pick ${replayCommitIds.length} commits with origin (-x)` : "Cherry-pick with origin (-x)"}</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={revertSelection}
     >
       <Undo2 size={12} class="text-textMuted" />
-      <span>Revert this commit</span>
+      <span>{isBatchReplay ? `Revert ${replayCommitIds.length} commits` : "Revert this commit"}</span>
     </button>
     <button
       role="menuitem"

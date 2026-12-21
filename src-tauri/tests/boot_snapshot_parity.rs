@@ -10,12 +10,16 @@ mod hermetic_env;
 
 use waylode_lib::commands::boot::{
     build_boot_snapshot_standalone, build_boot_snapshot_with, build_user_config_snapshot,
-    safe_mode_status, BootWindowStateSnapshot,
+    build_user_config_snapshot_with_workbench, safe_mode_status, BootWindowStateSnapshot,
 };
+use waylode_lib::commands::resolve_repo_paths_batch;
 use waylode_lib::desktop::{accessibility, take_pending_open_from_state, DesktopState};
 use waylode_lib::host_platform::HostPlatform;
+use waylode_lib::ipc_error::IpcErrorKind;
 use waylode_lib::mods::ModsState;
+use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::tool_config;
+use waylode_lib::workbench::WorkbenchState;
 
 #[test]
 fn boot_snapshot_matches_individual_command_builders() {
@@ -249,4 +253,89 @@ fn startup_ordering_defers_mods_agy_and_trust_migration_until_post_window() {
         "lib.rs must not run bridge_migration::run_bridge_handoff_default synchronously in setup"
     );
     assert!(startup_rs.contains("bridge_migration::run_bridge_handoff_default"));
+}
+
+#[test]
+fn boot_user_config_degrades_independently_when_workbench_store_fails() {
+    let dir = tempfile::tempdir().expect("tempdir for corrupt workbench test");
+    let corrupt_path = dir.path().join("corrupt.sqlite");
+    std::fs::write(&corrupt_path, b"not a sqlite database").expect("write corrupt file");
+    let broken_workbench = WorkbenchState::for_profile_path(&corrupt_path);
+    let desktop = DesktopState::default();
+    let idle_memory = desktop.hibernation.status();
+
+    let snapshot = build_boot_snapshot_with(
+        || Ok(safe_mode_status()),
+        || Ok(None),
+        tool_config::view,
+        || Ok(tool_config::features_view()),
+        || {
+            Ok(BootWindowStateSnapshot {
+                host_platform: HostPlatform::detect(),
+                accessibility_display: accessibility::current_without_observer(),
+                idle_memory,
+            })
+        },
+        || build_user_config_snapshot_with_workbench(&broken_workbench),
+    );
+
+    assert!(snapshot.safe_mode.ok);
+    assert!(snapshot.pending_open.ok);
+    assert!(snapshot.tool_config.ok);
+    assert!(snapshot.features.ok);
+    assert!(snapshot.window_state.ok);
+    assert!(!snapshot.user_config.ok);
+    assert!(snapshot.user_config.data.is_none());
+    assert!(snapshot.user_config.error.is_some());
+}
+
+#[test]
+fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
+    let dir = tempfile::tempdir().expect("tempdir for batch resolve test");
+    let repo_a = dir.path().join("alpha");
+    let repo_b = dir.path().join("beta");
+    let missing = dir.path().join("does-not-exist");
+
+    for repo in [&repo_a, &repo_b] {
+        std::fs::create_dir_all(repo).expect("create repo dir");
+        let status = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(repo)
+            .status_locked()
+            .expect("git init");
+        assert!(status.success(), "git init succeeded");
+    }
+
+    // Add a non-inert git config hook to repo_b so trust refusal is exercised.
+    let status = std::process::Command::new("git")
+        .args(["config", "core.fsmonitor", "/bin/true"])
+        .current_dir(&repo_b)
+        .status_locked()
+        .expect("git config core.fsmonitor");
+    assert!(status.success());
+
+    let inputs = vec![
+        repo_a.to_string_lossy().to_string(),
+        missing.to_string_lossy().to_string(),
+        repo_b.to_string_lossy().to_string(),
+    ];
+    let results = resolve_repo_paths_batch(inputs.clone());
+    assert_eq!(results.len(), 3);
+    assert_eq!(results[0].input_path, inputs[0]);
+    assert!(results[0].ok, "inert repo resolves: {:?}", results[0].error);
+    assert!(results[0].resolved.is_some());
+    assert_eq!(results[0].error_kind, None);
+
+    assert_eq!(results[1].input_path, inputs[1]);
+    assert!(!results[1].ok);
+    assert!(results[1].resolved.is_none());
+    assert!(results[1].error.is_some());
+
+    assert_eq!(results[2].input_path, inputs[2]);
+    assert!(!results[2].ok);
+    assert!(results[2].resolved.is_none());
+    assert_eq!(
+        results[2].error_kind,
+        Some(IpcErrorKind::RepositoryTrustRequired)
+    );
 }

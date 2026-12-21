@@ -4,17 +4,28 @@
 //! Offline workspace archive export, import, and host-path rebinding.
 //!
 //! Enables migrating Waylode VM state (`workbench.sqlite`, `ledger.sqlite`,
-//! `terminal-sessions.v1.jsonl`, `stack_lease.json` + `base.sqlite`,
+//! `terminal-sessions.v1.jsonl`, `stack_lease.json` + its base snapshot,
 //! `devmap.sqlite`, and `repository-trust-v1/` records) across VM rebuilds or
 //! root-path moves completely offline with zero network calls and zero Labs
 //! entitlement checks.
+//!
+//! A stack lease's base is wherever devmap-query's lease format puts it: a
+//! Format-3 lease names a shared, sealed, content-addressed blob under
+//! `<common_git_dir>/devmap/bases/blobs/<sha256>/` (with `manifest.json`, and a
+//! `bases/leases/` registry record that keeps garbage collection off it); a
+//! legacy Format-2 lease keeps a private copy in `<state>/codeintel/stack/`.
+//! Both are carried, verified against the lease, and rebound.
 //!
 //! All rewrites are staged in a private temporary directory, validated for
 //! schema compatibility, checksums, SQLite integrity, and private directory
 //! ownership, and swapped into place atomically only after every check passes.
 
-use devmap_extract::paths::stack_lease_path;
-use devmap_query::stacked::{FileRecord, StackLease, STACK_FORMAT_VERSION};
+use devmap_extract::paths::{registered_common_git_dir, stack_lease_path};
+use devmap_query::stacked::{
+    base_blob_dir, bases_blobs_dir, bases_root_dir, lease_registry_path, BaseLeaseRecord,
+    BaseManifest, FileRecord, StackLease, BASES_LOCK_WAIT, STACK_FORMAT_VERSION,
+    STACK_FORMAT_VERSION_V2,
+};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -31,7 +42,12 @@ const MANIFEST_ENTRY_NAME: &str = "manifest.json";
 const MAX_ARCHIVE_ENTRIES: usize = 4096;
 const MAX_MANIFEST_BYTES: u64 = 4 * 1024 * 1024;
 const MAX_ENTRY_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_SUPPORTED_WORKBENCH_VERSION: i64 = 19;
+/// The newest `workbench.sqlite` schema this rebind knows how to carry. Only
+/// `work_repositories` holds paths, and it fails closed on any column it does not
+/// recognise. Moving this is a review of what the new schema stores, not a stamp
+/// bump: `a_vendored_workbench_schema_is_one_this_rebind_has_reviewed` fails when
+/// the vendored `WORKBENCH_SCHEMA` moves past it. 20 added no workbench table.
+const MAX_SUPPORTED_WORKBENCH_VERSION: i64 = 20;
 const EXPECTED_TERMINAL_LEDGER_VERSION: u64 = 1;
 
 static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -111,6 +127,8 @@ pub enum StoreKind {
     StackLeaseJson,
     StackBaseSqlite,
     StackBaseCsr,
+    /// A Format-3 base blob's `manifest.json` (devmap-query's `BaseManifest`).
+    StackBaseManifest,
     StackDeltaSqlite,
     DevmapSqlite,
     TrustRecord,
@@ -279,11 +297,13 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         included_stores.push("terminal-sessions.v1.jsonl".to_string());
     }
 
-    // 4. stack_lease.json (+ base.sqlite, optional base.sqlite.csr, optional delta.sqlite)
+    // 4. stack_lease.json + its base (base.sqlite, the CSR sidecar when the lease
+    //    declares one, and for Format 3 the blob's manifest.json), optional delta.sqlite
     let lease_src = stack_lease_path(&repo_root);
     if lease_src.is_file() {
-        let lease = StackLease::read_from(&lease_src)
-            .map_err(|e| format!("cannot read stack lease {}: {e}", lease_src.display()))?;
+        let lease = read_stack_lease(&lease_src)?;
+        let base = locate_stack_base(&lease, &lease_src, &repo_root)?;
+        let live = LiveStackBase::find(&lease, &base)?;
         manifest.schema_versions.stack_format = Some(lease.format_version);
         let rel = lease_src
             .strip_prefix(&repo_root)
@@ -302,55 +322,67 @@ pub fn export_workspace(opts: &ExportOptions) -> Result<ExportReport, String> {
         });
         staged_files.push(("repo/stack/stack_lease.json".to_string(), staged_lease));
 
+        // Stage copies, then verify the copies: what ships is what was checked.
+        let staged_base = staging.path().join("base.sqlite");
+        fs::copy(&live.base, &staged_base)
+            .map_err(|e| format!("cannot copy {}: {e}", live.base.display()))?;
+        let staged_csr = match &live.csr {
+            Some(src) => {
+                let dst = staging.path().join("base.sqlite.csr");
+                fs::copy(src, &dst).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+                Some(dst)
+            }
+            None => None,
+        };
+        let staged_blob_manifest = match &live.manifest {
+            Some(src) => {
+                let dst = staging.path().join("base-manifest.json");
+                fs::copy(src, &dst).map_err(|e| format!("cannot copy {}: {e}", src.display()))?;
+                Some(dst)
+            }
+            None => None,
+        };
+        verify_stack_base(
+            &lease,
+            &StackBaseFiles {
+                base: &staged_base,
+                csr: staged_csr.as_deref(),
+                manifest: staged_blob_manifest.as_deref(),
+            },
+        )
+        .map_err(|e| {
+            format!(
+                "refusing to export stack lease {}: {e}",
+                lease_src.display()
+            )
+        })?;
+        for (archive_path, kind, staged) in [
+            (
+                STACK_BASE_ARCHIVE_PATH,
+                StoreKind::StackBaseSqlite,
+                Some(staged_base),
+            ),
+            (STACK_CSR_ARCHIVE_PATH, StoreKind::StackBaseCsr, staged_csr),
+            (
+                STACK_MANIFEST_ARCHIVE_PATH,
+                StoreKind::StackBaseManifest,
+                staged_blob_manifest,
+            ),
+        ] {
+            let Some(staged) = staged else { continue };
+            let (size_bytes, sha256) = hash_file(&staged)?;
+            manifest.entries.push(ManifestEntry {
+                archive_path: archive_path.to_string(),
+                kind,
+                size_bytes,
+                sha256,
+            });
+            staged_files.push((archive_path.to_string(), staged));
+        }
+
         let lease_parent = lease_src
             .parent()
             .ok_or_else(|| "stack lease has no parent directory".to_string())?;
-        let stack_dir = lease_parent.join("stack");
-        let base_src = stack_dir.join("base.sqlite");
-        if base_src.is_file() {
-            let staged_base = staging.path().join("base.sqlite");
-            fs::copy(&base_src, &staged_base)
-                .map_err(|e| format!("cannot copy {}: {e}", base_src.display()))?;
-            let (size_bytes, sha256) = hash_file(&staged_base)?;
-            if sha256 != lease.base.sha256 {
-                return Err(format!(
-                    "base.sqlite sha256 mismatch during export (expected {}, got {sha256})",
-                    lease.base.sha256
-                ));
-            }
-            devmap_store::seed::verify_staged_integrity(&staged_base)
-                .map_err(|e| format!("base.sqlite failed integrity check: {e}"))?;
-            manifest.entries.push(ManifestEntry {
-                archive_path: "repo/stack/base.sqlite".to_string(),
-                kind: StoreKind::StackBaseSqlite,
-                size_bytes,
-                sha256,
-            });
-            staged_files.push(("repo/stack/base.sqlite".to_string(), staged_base));
-        }
-
-        let csr_src = stack_dir.join("base.sqlite.csr");
-        if csr_src.is_file() {
-            let staged_csr = staging.path().join("base.sqlite.csr");
-            fs::copy(&csr_src, &staged_csr)
-                .map_err(|e| format!("cannot copy {}: {e}", csr_src.display()))?;
-            let (size_bytes, sha256) = hash_file(&staged_csr)?;
-            if let Some(expected_csr) = &lease.csr {
-                if sha256 != expected_csr.sha256 {
-                    return Err(format!(
-                        "base.sqlite.csr sha256 mismatch during export (expected {}, got {sha256})",
-                        expected_csr.sha256
-                    ));
-                }
-            }
-            manifest.entries.push(ManifestEntry {
-                archive_path: "repo/stack/base.sqlite.csr".to_string(),
-                kind: StoreKind::StackBaseCsr,
-                size_bytes,
-                sha256,
-            });
-            staged_files.push(("repo/stack/base.sqlite.csr".to_string(), staged_csr));
-        }
 
         let delta_src = lease_parent.join("delta.sqlite");
         if delta_src.is_file() {
@@ -553,7 +585,7 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
     let mut install_plan: Vec<(PathBuf, PathBuf, Option<u32>, bool)> = Vec::new();
     let mut restored_stores: Vec<String> = Vec::new();
     let mut saw_trust = false;
-    let mut saw_stack = false;
+    let mut staged_stack = StagedStackImport::default();
 
     for entry in &manifest.entries {
         let staged_path = &extracted[&entry.archive_path];
@@ -591,49 +623,11 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
                 install_plan.push((staged_path.clone(), dst, Some(0o600), false));
                 restored_stores.push("terminal-sessions.v1.jsonl".to_string());
             }
-            StoreKind::StackLeaseJson => {
-                let _ = StackLease::read_from(staged_path)
-                    .map_err(|e| format!("invalid stack_lease.json in archive: {e}"))?;
-                let dst =
-                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
-                install_plan.push((staged_path.clone(), dst, None, false));
-                saw_stack = true;
-            }
-            StoreKind::StackBaseSqlite => {
-                devmap_store::seed::verify_staged_integrity(staged_path)
-                    .map_err(|e| format!("corrupt base.sqlite in archive: {e}"))?;
-                let lease_dst =
-                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
-                let dst = lease_dst
-                    .parent()
-                    .ok_or_else(|| "invalid stack lease destination".to_string())?
-                    .join("stack")
-                    .join("base.sqlite");
-                install_plan.push((staged_path.clone(), dst, Some(0o444), true));
-                saw_stack = true;
-            }
-            StoreKind::StackBaseCsr => {
-                let lease_dst =
-                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
-                let dst = lease_dst
-                    .parent()
-                    .ok_or_else(|| "invalid stack lease destination".to_string())?
-                    .join("stack")
-                    .join("base.sqlite.csr");
-                install_plan.push((staged_path.clone(), dst, Some(0o444), false));
-                saw_stack = true;
-            }
-            StoreKind::StackDeltaSqlite => {
-                verify_sqlite_integrity(staged_path)?;
-                let lease_dst =
-                    resolve_stack_lease_dest(&repo_root, manifest.stack_lease_rel_path.as_deref())?;
-                let dst = lease_dst
-                    .parent()
-                    .ok_or_else(|| "invalid stack lease destination".to_string())?
-                    .join("delta.sqlite");
-                install_plan.push((staged_path.clone(), dst, None, true));
-                saw_stack = true;
-            }
+            StoreKind::StackLeaseJson
+            | StoreKind::StackBaseSqlite
+            | StoreKind::StackBaseCsr
+            | StoreKind::StackBaseManifest
+            | StoreKind::StackDeltaSqlite => staged_stack.put(&entry.kind, staged_path)?,
             StoreKind::DevmapSqlite => {
                 devmap_store::seed::verify_staged_integrity(staged_path)
                     .map_err(|e| format!("corrupt devmap.sqlite in archive: {e}"))?;
@@ -666,23 +660,42 @@ pub fn import_workspace(opts: &ImportOptions) -> Result<ImportReport, String> {
         }
     }
 
-    if saw_stack {
-        restored_stores.push("stack_lease.json".to_string());
-    }
+    // Every stack file is checked against the lease, and a Format-3 base is
+    // resolved to its destination blob (reused only when an identical one is
+    // already published there), before anything live is touched.
+    let (shared_base, stack_lease_install) = match staged_stack.plan(&repo_root, &manifest)? {
+        Some(plan) => {
+            install_plan.extend(plan.installs);
+            restored_stores.push("stack_lease.json".to_string());
+            (plan.shared, Some(plan.lease))
+        }
+        None => (None, None),
+    };
     if saw_trust {
         restored_stores.push("repository-trust-v1/".to_string());
     }
 
-    // 5. Commit phase: atomically swap all validated staged files into place.
+    // 5. Commit phase, under the shared bases lock for a Format-3 base: the
+    //    blob goes first, then the other stores, then, in devmap's provision
+    //    order, the registry record that keeps GC off the blob and the lease.
+    let _bases_lock = match &shared_base {
+        Some(shared) => Some(shared.lock_and_recheck()?),
+        None => None,
+    };
+    if let Some(shared) = &shared_base {
+        shared.publish()?;
+    }
     for (staged_path, dst_path, mode, is_sqlite) in &install_plan {
+        atomic_install_file(staged_path, dst_path, *mode)?;
         if *is_sqlite {
-            // If replacing a sealed 0444 base.sqlite, make parent dir writable (it is)
-            // and atomic rename replaces read-only files cleanly on Unix.
-            atomic_install_file(staged_path, dst_path, *mode)?;
             remove_sqlite_sidecars(dst_path);
-        } else {
-            atomic_install_file(staged_path, dst_path, *mode)?;
         }
+    }
+    if let Some(shared) = &shared_base {
+        shared.register()?;
+    }
+    if let Some((staged_lease, lease_dst)) = &stack_lease_install {
+        atomic_install_file(staged_lease, lease_dst, None)?;
     }
 
     Ok(ImportReport {
@@ -788,7 +801,8 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
         staged_swaps.push((staged, term_live, Some(0o600), false));
     }
 
-    // 4. stack_lease.json (+ base.sqlite verification and optional rebind)
+    // 4. stack_lease.json (+ verification of its base against the lease, and a
+    //    rebind of that base when the source root moved)
     let lease_live = stack_lease_path(&new_root);
     let staged_stack = if lease_live.exists() {
         Some(prepare_rebind_stack_lease(
@@ -833,6 +847,18 @@ pub fn rebind_workspace(opts: &RebindOptions) -> Result<RebindReport, String> {
     // -----------------------------------------------------------------------
     // Atomic commit phase: every validation check above has passed.
     // -----------------------------------------------------------------------
+    // For a Format-3 base, everything below runs under the shared bases lock.
+    // A rebound base is published first as a new blob, which replaces no file
+    // another reader holds; the registry record that pins it and the lease
+    // that names it are written last, by `commit_rebind_stack_lease`.
+    let shared_base = staged_stack.as_ref().and_then(|plan| plan.shared.as_ref());
+    let _bases_lock = match shared_base {
+        Some(shared) => Some(shared.lock_and_recheck()?),
+        None => None,
+    };
+    if let Some(shared) = shared_base {
+        shared.publish()?;
+    }
     for (staged, live_dst, mode, is_sqlite) in &staged_swaps {
         atomic_install_file(staged, live_dst, *mode)?;
         if *is_sqlite {
@@ -1268,14 +1294,664 @@ fn rebind_terminal_sessions_staged(
 }
 
 // ---------------------------------------------------------------------------
+// Stack lease bases
+// ---------------------------------------------------------------------------
+
+const STACK_BASE_ARCHIVE_PATH: &str = "repo/stack/base.sqlite";
+const STACK_CSR_ARCHIVE_PATH: &str = "repo/stack/base.sqlite.csr";
+const STACK_MANIFEST_ARCHIVE_PATH: &str = "repo/stack/base-manifest.json";
+/// File names inside a base directory, as devmap-query lays them out.
+const BASE_SQLITE_NAME: &str = "base.sqlite";
+const BASE_CSR_NAME: &str = "base.sqlite.csr";
+const BLOB_MANIFEST_NAME: &str = "manifest.json";
+/// The shared bases directory's lock, `<common_git_dir>/devmap/bases/.lock`:
+/// devmap's provision and garbage collection hold it while they publish,
+/// register or evict a blob (`devmap_store::Store::lock_file_at`).
+const BASES_LOCK_NAME: &str = ".lock";
+/// A real blob manifest is under a kilobyte; refuse to slurp a hostile one
+/// (devmap-query bounds its own read the same way).
+const MAX_BLOB_MANIFEST_BYTES: u64 = 1 << 20;
+
+fn read_stack_lease(path: &Path) -> Result<StackLease, String> {
+    StackLease::read_from(path)
+        .map_err(|e| format!("cannot read stack lease {}: {e:#}", path.display()))
+}
+
+/// Where a lane's base snapshot lives, by lease format.
+#[derive(Clone, Debug)]
+enum StackBase {
+    /// Format 2: the lane's private `<state>/codeintel/stack/` copy.
+    Private { dir: PathBuf },
+    /// Format 3: the shared, sealed, content-addressed blob
+    /// `<common_git_dir>/devmap/bases/blobs/<sha256>/`.
+    Shared {
+        common_git_dir: PathBuf,
+        blob_sha256: String,
+    },
+}
+
+impl StackBase {
+    fn dir(&self) -> PathBuf {
+        match self {
+            Self::Private { dir } => dir.clone(),
+            Self::Shared {
+                common_git_dir,
+                blob_sha256,
+            } => base_blob_dir(common_git_dir, blob_sha256),
+        }
+    }
+}
+
+/// Resolves the base of `lease` for the worktree at `worktree_root` the way
+/// devmap-query's `open_lane_base` does: a Format-3 blob is found under the
+/// worktree's *registered* common git dir, never under the `common_git_dir` the
+/// lease recorded (a lease is a plain file anyone who can write the worktree can
+/// rewrite). Any other format is refused by name.
+fn locate_stack_base(
+    lease: &StackLease,
+    lease_path: &Path,
+    worktree_root: &Path,
+) -> Result<StackBase, String> {
+    match lease.format_version {
+        STACK_FORMAT_VERSION_V2 => {
+            let parent = lease_path
+                .parent()
+                .ok_or_else(|| "stack lease has no parent directory".to_string())?;
+            Ok(StackBase::Private {
+                dir: parent.join("stack"),
+            })
+        }
+        STACK_FORMAT_VERSION => {
+            let blob_sha256 = lease.base_blob_sha256.clone().ok_or_else(|| {
+                format!(
+                    "stack lease {} is format {STACK_FORMAT_VERSION} but names no base_blob_sha256",
+                    lease_path.display()
+                )
+            })?;
+            if lease.base.sha256 != blob_sha256 {
+                return Err(format!(
+                    "stack lease {} names base blob {blob_sha256} but records base.sqlite sha256 {}; \
+                     a blob is addressed by its base.sqlite content",
+                    lease_path.display(),
+                    lease.base.sha256
+                ));
+            }
+            let common_git_dir = registered_common_git_dir(worktree_root).ok_or_else(|| {
+                format!(
+                    "{} is not a registered git checkout; cannot locate the shared base blob of its stack lease",
+                    worktree_root.display()
+                )
+            })?;
+            Ok(StackBase::Shared {
+                common_git_dir,
+                blob_sha256,
+            })
+        }
+        other => Err(format!(
+            "unsupported stack_lease.json format_version {other} (this build migrates format \
+             {STACK_FORMAT_VERSION} and legacy format {STACK_FORMAT_VERSION_V2})"
+        )),
+    }
+}
+
+/// The files of one stack base, wherever they sit: live, staged or extracted.
+struct StackBaseFiles<'a> {
+    base: &'a Path,
+    csr: Option<&'a Path>,
+    manifest: Option<&'a Path>,
+}
+
+/// A base found on disk for a lease, before it is verified.
+struct LiveStackBase {
+    base: PathBuf,
+    csr: Option<PathBuf>,
+    manifest: Option<PathBuf>,
+}
+
+impl LiveStackBase {
+    /// Finds the files `lease` names at `base`. A missing `base.sqlite`, or a
+    /// Format-3 blob directory that is missing or a symlink (devmap opens it
+    /// `O_NOFOLLOW`), is an error: an archive or rebind without its base could
+    /// never be opened again.
+    fn find(lease: &StackLease, base: &StackBase) -> Result<Self, String> {
+        let dir = base.dir();
+        if let StackBase::Shared { .. } = base {
+            match fs::symlink_metadata(&dir) {
+                Ok(meta) if meta.is_dir() => {}
+                Ok(_) => {
+                    return Err(format!(
+                        "shared base blob {} is not a directory",
+                        dir.display()
+                    ))
+                }
+                Err(e) => {
+                    return Err(format!(
+                        "stack lease names shared base blob {} but it is missing: {e}",
+                        dir.display()
+                    ))
+                }
+            }
+        }
+        let base_path = dir.join(BASE_SQLITE_NAME);
+        if !base_path.is_file() {
+            return Err(format!(
+                "stack lease references missing base.sqlite at {}",
+                base_path.display()
+            ));
+        }
+        let present = |name: &str| Some(dir.join(name)).filter(|p| p.is_file());
+        Ok(Self {
+            base: base_path,
+            csr: present(BASE_CSR_NAME),
+            manifest: if lease.format_version == STACK_FORMAT_VERSION {
+                present(BLOB_MANIFEST_NAME)
+            } else {
+                None
+            },
+        })
+    }
+
+    fn files(&self) -> StackBaseFiles<'_> {
+        StackBaseFiles {
+            base: &self.base,
+            csr: self.csr.as_deref(),
+            manifest: self.manifest.as_deref(),
+        }
+    }
+}
+
+/// Verifies a base against the lease that admitted it: `base.sqlite` content
+/// and SQLite integrity; the CSR sidecar exactly when the lease declares one
+/// (devmap refuses a lane whose base holds an undeclared one); and for Format 3
+/// the blob's `manifest.json`, which must name the same content address, CSR,
+/// generation and `HEAD`. Returns that manifest for Format 3.
+fn verify_stack_base(
+    lease: &StackLease,
+    files: &StackBaseFiles<'_>,
+) -> Result<Option<BaseManifest>, String> {
+    let (_, base_sha) = hash_file(files.base)?;
+    if base_sha != lease.base.sha256 {
+        return Err(format!(
+            "base.sqlite sha256 mismatch (lease expects {}, found {base_sha})",
+            lease.base.sha256
+        ));
+    }
+    devmap_store::seed::verify_staged_integrity(files.base)
+        .map_err(|e| format!("base.sqlite failed SQLite integrity check: {e:#}"))?;
+    match (&lease.csr, files.csr) {
+        (Some(record), Some(csr)) => {
+            let (_, csr_sha) = hash_file(csr)?;
+            if csr_sha != record.sha256 {
+                return Err(format!(
+                    "base.sqlite.csr sha256 mismatch (lease expects {}, found {csr_sha})",
+                    record.sha256
+                ));
+            }
+        }
+        (Some(_), None) => {
+            return Err(
+                "stack lease declares a base.sqlite.csr sidecar the base does not hold".into(),
+            )
+        }
+        (None, Some(_)) => {
+            return Err(
+                "the base holds a base.sqlite.csr sidecar its stack lease does not declare".into(),
+            )
+        }
+        (None, None) => {}
+    }
+    if lease.format_version != STACK_FORMAT_VERSION {
+        if files.manifest.is_some() {
+            return Err(format!(
+                "a format-{} stack base carries a blob manifest.json",
+                lease.format_version
+            ));
+        }
+        return Ok(None);
+    }
+    let manifest_path = files
+        .manifest
+        .ok_or_else(|| "the shared base blob has no manifest.json".to_string())?;
+    let manifest = read_blob_manifest(manifest_path)?;
+    let blob = lease.base_blob_sha256.as_deref().unwrap_or_default();
+    let lease_csr = lease.csr.as_ref().map(|c| c.sha256.as_str());
+    if manifest.format_version != STACK_FORMAT_VERSION
+        || manifest.base_sqlite_sha256 != blob
+        || manifest.csr_sha256.as_deref() != lease_csr
+        || manifest.generation_id != lease.generation_id
+        || manifest.head_sha != lease.head_sha
+    {
+        return Err(format!(
+            "the shared base blob's manifest.json disagrees with the stack lease (manifest: format {}, \
+             base sha256 {}, csr {:?}, generation {}, head {}; lease: blob {blob}, csr {lease_csr:?}, \
+             generation {}, head {})",
+            manifest.format_version,
+            manifest.base_sqlite_sha256,
+            manifest.csr_sha256,
+            manifest.generation_id,
+            manifest.head_sha,
+            lease.generation_id,
+            lease.head_sha
+        ));
+    }
+    Ok(Some(manifest))
+}
+
+fn read_blob_manifest(path: &Path) -> Result<BaseManifest, String> {
+    let file = File::open(path)
+        .map_err(|e| format!("cannot open blob manifest {}: {e}", path.display()))?;
+    let mut raw = Vec::new();
+    file.take(MAX_BLOB_MANIFEST_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|e| format!("cannot read blob manifest {}: {e}", path.display()))?;
+    if raw.len() as u64 > MAX_BLOB_MANIFEST_BYTES {
+        return Err(format!(
+            "blob manifest {} is larger than {MAX_BLOB_MANIFEST_BYTES} bytes",
+            path.display()
+        ));
+    }
+    serde_json::from_slice(&raw)
+        .map_err(|e| format!("invalid blob manifest {}: {e}", path.display()))
+}
+
+/// A Format-3 blob to publish under `<common_git_dir>/devmap/bases/blobs/`.
+struct BlobToPlace {
+    blob_sha256: String,
+    base: PathBuf,
+    csr: Option<PathBuf>,
+    manifest: BaseManifest,
+}
+
+/// A Format-3 base to make live in a repository's shared bases directory: the
+/// blob (absent when an identical one is already published there) and the
+/// `bases/leases/` registry record that keeps garbage collection from evicting
+/// it, written in devmap's provision order, blob and record before the lease.
+struct SharedBasePlan {
+    common_git_dir: PathBuf,
+    blob: Option<BlobToPlace>,
+    blob_sha256: String,
+    /// The lease as it will be written, to verify the placed blob against.
+    lease: StackLease,
+    registry_path: PathBuf,
+    registry: BaseLeaseRecord,
+}
+
+impl SharedBasePlan {
+    fn new(
+        common_git_dir: PathBuf,
+        blob: Option<BlobToPlace>,
+        lease: &StackLease,
+        worktree_root: &Path,
+    ) -> Result<Self, String> {
+        let blob_sha256 = lease
+            .base_blob_sha256
+            .clone()
+            .ok_or_else(|| "a format-3 stack lease must name its base blob".to_string())?;
+        let registry = BaseLeaseRecord {
+            format_version: STACK_FORMAT_VERSION,
+            worktree_root: path_to_utf8(worktree_root, "worktree root")?,
+            blob_sha256: blob_sha256.clone(),
+            generation_id: lease.generation_id,
+            head_sha: lease.head_sha.clone(),
+            source_repo_root: lease.source_repo_root.clone(),
+            leased_at_unix_ms: lease.leased_at_unix_ms,
+        };
+        Ok(Self {
+            registry_path: lease_registry_path(&common_git_dir, worktree_root),
+            common_git_dir,
+            blob,
+            blob_sha256,
+            lease: lease.clone(),
+            registry,
+        })
+    }
+
+    fn blob_dir(&self) -> PathBuf {
+        base_blob_dir(&self.common_git_dir, &self.blob_sha256)
+    }
+
+    /// Takes the shared bases lock, then checks that a blob this plan reuses is
+    /// still published: GC may have evicted it since it was verified. Both run
+    /// before any live file is swapped.
+    fn lock_and_recheck(&self) -> Result<devmap_store::WriterLock, String> {
+        let bases = bases_root_dir(&self.common_git_dir);
+        fs::create_dir_all(&bases)
+            .map_err(|e| format!("cannot create {}: {e}", bases.display()))?;
+        let lock_path = bases.join(BASES_LOCK_NAME);
+        let lock = devmap_store::Store::lock_file_at(&lock_path, BASES_LOCK_WAIT).map_err(|e| {
+            format!(
+                "cannot take the shared bases lock {}: {e:#}",
+                lock_path.display()
+            )
+        })?;
+        if self.blob.is_none() && !self.blob_dir().join(BASE_SQLITE_NAME).is_file() {
+            return Err(format!(
+                "shared base blob {} disappeared before it could be leased",
+                self.blob_dir().display()
+            ));
+        }
+        Ok(lock)
+    }
+
+    /// Publishes the blob, if this plan carries one. The caller holds the bases
+    /// lock. A published blob no lease names yet is what devmap's GC reclaims,
+    /// so a later failure leaves nothing that outlives it.
+    fn publish(&self) -> Result<(), String> {
+        match &self.blob {
+            Some(blob) => place_blob(&self.common_git_dir, blob, &self.lease),
+            None => Ok(()),
+        }
+    }
+
+    /// Writes this worktree's registry record, which pins the blob against GC.
+    /// The caller holds the bases lock and writes the lease right after, as
+    /// devmap's provision does, so the record and the lease name the same blob
+    /// unless that one write fails.
+    fn register(&self) -> Result<(), String> {
+        let bytes = serde_json::to_vec_pretty(&self.registry)
+            .map_err(|e| format!("cannot serialize base lease registry record: {e}"))?;
+        devmap_query::artifacts::write_atomic(&self.registry_path, &bytes).map_err(|e| {
+            format!(
+                "cannot write base lease registry {}: {e}",
+                self.registry_path.display()
+            )
+        })?;
+        Ok(())
+    }
+}
+
+/// Publishes `blob` at `<common_git_dir>/devmap/bases/blobs/<sha256>/` sealed
+/// as devmap publishes one (files `0444`, directory `0555`). It is staged in the
+/// blobs directory under devmap's `.stage-blob-<pid>-<ms>` name, which GC
+/// reclaims once this process is gone, verified there, and renamed into place.
+/// A blob already published at that address is the same content: it is
+/// verified and kept, never replaced, because other lanes may lease it.
+fn place_blob(common_git_dir: &Path, blob: &BlobToPlace, lease: &StackLease) -> Result<(), String> {
+    let final_dir = base_blob_dir(common_git_dir, &blob.blob_sha256);
+    if fs::symlink_metadata(&final_dir).is_ok() {
+        let live = LiveStackBase::find(
+            lease,
+            &StackBase::Shared {
+                common_git_dir: common_git_dir.to_path_buf(),
+                blob_sha256: blob.blob_sha256.clone(),
+            },
+        )?;
+        verify_stack_base(lease, &live.files()).map_err(|e| {
+            format!(
+                "{} already holds a shared base blob that does not match ({e}); refusing to replace a blob other lanes may lease",
+                final_dir.display()
+            )
+        })?;
+        return Ok(());
+    }
+    let blobs = bases_blobs_dir(common_git_dir);
+    fs::create_dir_all(&blobs).map_err(|e| format!("cannot create {}: {e}", blobs.display()))?;
+    let stage = blobs.join(format!(
+        ".stage-blob-{}-{}",
+        std::process::id(),
+        now_unix_millis()
+    ));
+    fs::create_dir(&stage).map_err(|e| format!("cannot create {}: {e}", stage.display()))?;
+    let placed = (|| -> Result<(), String> {
+        let staged_base = stage.join(BASE_SQLITE_NAME);
+        copy_sealed(&blob.base, &staged_base)?;
+        let staged_csr = match &blob.csr {
+            Some(csr) => {
+                let dst = stage.join(BASE_CSR_NAME);
+                copy_sealed(csr, &dst)?;
+                Some(dst)
+            }
+            None => None,
+        };
+        let staged_manifest = stage.join(BLOB_MANIFEST_NAME);
+        let bytes = serde_json::to_vec_pretty(&blob.manifest)
+            .map_err(|e| format!("cannot serialize blob manifest: {e}"))?;
+        fs::write(&staged_manifest, bytes)
+            .map_err(|e| format!("cannot write {}: {e}", staged_manifest.display()))?;
+        set_readonly(&staged_manifest)?;
+        verify_stack_base(
+            lease,
+            &StackBaseFiles {
+                base: &staged_base,
+                csr: staged_csr.as_deref(),
+                manifest: Some(&staged_manifest),
+            },
+        )?;
+        set_dir_mode(&stage, 0o555)?;
+        fs::rename(&stage, &final_dir).map_err(|e| {
+            format!(
+                "cannot publish shared base blob {}: {e}",
+                final_dir.display()
+            )
+        })
+    })();
+    if placed.is_err() {
+        let _ = set_dir_mode(&stage, 0o700);
+        let _ = fs::remove_dir_all(&stage);
+    }
+    placed
+}
+
+/// Copies `src` to the new file `dst`, syncs it, and seals it read-only.
+fn copy_sealed(src: &Path, dst: &Path) -> Result<(), String> {
+    let mut input = File::open(src).map_err(|e| format!("cannot open {}: {e}", src.display()))?;
+    let mut opts = OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut out = opts
+        .open(dst)
+        .map_err(|e| format!("cannot create {}: {e}", dst.display()))?;
+    std::io::copy(&mut input, &mut out)
+        .and_then(|_| out.sync_all())
+        .map_err(|e| format!("cannot copy {} to {}: {e}", src.display(), dst.display()))?;
+    drop(out);
+    set_readonly(dst)
+}
+
+fn set_readonly(path: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    let perms = {
+        use std::os::unix::fs::PermissionsExt;
+        fs::Permissions::from_mode(0o444)
+    };
+    #[cfg(not(unix))]
+    let perms = {
+        let mut perms = fs::metadata(path)
+            .map_err(|e| format!("cannot stat {}: {e}", path.display()))?
+            .permissions();
+        perms.set_readonly(true);
+        perms
+    };
+    fs::set_permissions(path, perms)
+        .map_err(|e| format!("cannot seal {} read-only: {e}", path.display()))
+}
+
+#[cfg(unix)]
+fn set_dir_mode(dir: &Path, mode: u32) -> Result<(), String> {
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(dir, fs::Permissions::from_mode(mode))
+        .map_err(|e| format!("cannot set mode {mode:04o} on {}: {e}", dir.display()))
+}
+
+#[cfg(not(unix))]
+fn set_dir_mode(_dir: &Path, _mode: u32) -> Result<(), String> {
+    Ok(())
+}
+
+fn now_unix_millis() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+}
+
+// ---------------------------------------------------------------------------
+// Stack lease import
+// ---------------------------------------------------------------------------
+
+/// The stack entries of an archive, gathered so they are checked together.
+#[derive(Default)]
+struct StagedStackImport {
+    lease: Option<PathBuf>,
+    base: Option<PathBuf>,
+    csr: Option<PathBuf>,
+    manifest: Option<PathBuf>,
+    delta: Option<PathBuf>,
+}
+
+/// What importing a stack lease installs: plain file swaps (the delta, and a
+/// Format-2 lane's private base), for Format 3 the shared base, and the lease
+/// (staged, destination), which goes last.
+struct StackImportPlan {
+    installs: Vec<(PathBuf, PathBuf, Option<u32>, bool)>,
+    shared: Option<SharedBasePlan>,
+    lease: (PathBuf, PathBuf),
+}
+
+impl StagedStackImport {
+    fn put(&mut self, kind: &StoreKind, staged: &Path) -> Result<(), String> {
+        let slot = match kind {
+            StoreKind::StackLeaseJson => &mut self.lease,
+            StoreKind::StackBaseSqlite => &mut self.base,
+            StoreKind::StackBaseCsr => &mut self.csr,
+            StoreKind::StackBaseManifest => &mut self.manifest,
+            StoreKind::StackDeltaSqlite => &mut self.delta,
+            other => return Err(format!("{other:?} is not a stack archive entry")),
+        };
+        if slot.replace(staged.to_path_buf()).is_some() {
+            return Err(format!("archive carries more than one {kind:?} entry"));
+        }
+        Ok(())
+    }
+
+    /// Checks every stack entry against the archived lease and resolves where
+    /// each goes. Touches nothing live: a Format-3 blob already published at
+    /// the destination is only read.
+    fn plan(
+        &self,
+        repo_root: &Path,
+        manifest: &ArchiveManifest,
+    ) -> Result<Option<StackImportPlan>, String> {
+        let Some(lease_staged) = &self.lease else {
+            if self.base.is_some()
+                || self.csr.is_some()
+                || self.manifest.is_some()
+                || self.delta.is_some()
+            {
+                return Err("archive carries stack files without a stack_lease.json".into());
+            }
+            return Ok(None);
+        };
+        let lease = read_stack_lease(lease_staged)
+            .map_err(|e| format!("invalid stack_lease.json in archive: {e}"))?;
+        if let Some(declared) = manifest.schema_versions.stack_format {
+            if declared != lease.format_version {
+                return Err(format!(
+                    "archive manifest declares stack format {declared} but its stack_lease.json is format {}",
+                    lease.format_version
+                ));
+            }
+        }
+        let lease_dst =
+            resolve_stack_lease_dest(repo_root, manifest.stack_lease_rel_path.as_deref())?;
+        let base = locate_stack_base(&lease, &lease_dst, repo_root)?;
+        let staged_base = self.base.as_deref().ok_or_else(|| {
+            format!(
+                "archive carries a format-{} stack lease without its base.sqlite",
+                lease.format_version
+            )
+        })?;
+        let blob_manifest = verify_stack_base(
+            &lease,
+            &StackBaseFiles {
+                base: staged_base,
+                csr: self.csr.as_deref(),
+                manifest: self.manifest.as_deref(),
+            },
+        )
+        .map_err(|e| format!("archived stack base: {e}"))?;
+        let lease_parent = lease_dst
+            .parent()
+            .ok_or_else(|| "invalid stack lease destination".to_string())?;
+
+        let mut installs = Vec::new();
+        let shared = match base {
+            StackBase::Private { dir } => {
+                installs.push((
+                    staged_base.to_path_buf(),
+                    dir.join(BASE_SQLITE_NAME),
+                    Some(0o444),
+                    true,
+                ));
+                if let Some(csr) = &self.csr {
+                    installs.push((csr.clone(), dir.join(BASE_CSR_NAME), Some(0o444), false));
+                }
+                None
+            }
+            StackBase::Shared {
+                common_git_dir,
+                blob_sha256,
+            } => {
+                let blob_manifest = blob_manifest.ok_or_else(|| {
+                    "a format-3 stack base must carry its manifest.json".to_string()
+                })?;
+                let target = StackBase::Shared {
+                    common_git_dir: common_git_dir.clone(),
+                    blob_sha256: blob_sha256.clone(),
+                };
+                let blob = if fs::symlink_metadata(target.dir()).is_ok() {
+                    let live = LiveStackBase::find(&lease, &target)?;
+                    verify_stack_base(&lease, &live.files()).map_err(|e| {
+                        format!(
+                            "{} already holds a shared base blob that does not match the archive ({e}); \
+                             refusing to replace a blob other lanes may lease",
+                            target.dir().display()
+                        )
+                    })?;
+                    None
+                } else {
+                    Some(BlobToPlace {
+                        blob_sha256,
+                        base: staged_base.to_path_buf(),
+                        csr: self.csr.clone(),
+                        manifest: blob_manifest,
+                    })
+                };
+                Some(SharedBasePlan::new(
+                    common_git_dir,
+                    blob,
+                    &lease,
+                    repo_root,
+                )?)
+            }
+        };
+        if let Some(delta) = &self.delta {
+            installs.push((delta.clone(), lease_parent.join("delta.sqlite"), None, true));
+        }
+        Ok(Some(StackImportPlan {
+            installs,
+            shared,
+            lease: (lease_staged.clone(), lease_dst),
+        }))
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Stack lease rebinding
 // ---------------------------------------------------------------------------
 
 struct StagedStackRebind {
     lease_live: PathBuf,
-    base_live: PathBuf,
-    csr_live: Option<PathBuf>,
-    staged_rebound_base: Option<PathBuf>,
+    /// The directory holding the lane's base once committed.
+    base_dir: PathBuf,
+    /// Format 2: the rebound `base.sqlite` that replaces the lane's private copy.
+    private_rebound_base: Option<PathBuf>,
+    /// Format 3: the shared base (a new blob when the base was rebound) and its
+    /// registry record.
+    shared: Option<SharedBasePlan>,
     updated_lease: StackLease,
 }
 
@@ -1285,59 +1961,12 @@ fn prepare_rebind_stack_lease(
     old_root: &Path,
     new_root: &Path,
 ) -> Result<StagedStackRebind, String> {
-    let mut lease = StackLease::read_from(lease_live)
-        .map_err(|e| format!("cannot read stack lease {}: {e}", lease_live.display()))?;
-    if lease.format_version != STACK_FORMAT_VERSION {
-        return Err(format!(
-            "unsupported stack_lease.json format_version {} (expected {STACK_FORMAT_VERSION})",
-            lease.format_version
-        ));
-    }
-
-    let lease_parent = lease_live
-        .parent()
-        .ok_or_else(|| "stack lease has no parent directory".to_string())?;
-    let stack_dir = lease_parent.join("stack");
-    let base_live = stack_dir.join("base.sqlite");
-    if !base_live.is_file() {
-        return Err(format!(
-            "stack lease {} references missing base.sqlite at {}",
-            lease_live.display(),
-            base_live.display()
-        ));
-    }
-
-    // Verify base.sqlite sha256 matches recorded lease.base.sha256 BEFORE any rebind.
-    let (_, actual_base_sha) = hash_file(&base_live)?;
-    if actual_base_sha != lease.base.sha256 {
-        return Err(format!(
-            "base.sqlite sha256 mismatch (lease expects {}, disk holds {actual_base_sha}); refusing to rebind stack_lease.json",
-            lease.base.sha256
-        ));
-    }
-    devmap_store::seed::verify_staged_integrity(&base_live)
-        .map_err(|e| format!("base.sqlite failed SQLite integrity check: {e}"))?;
-
-    // Verify optional CSR sidecar sha256 if declared in lease.
-    let csr_live = if let Some(ref csr_rec) = lease.csr {
-        let csr_path = stack_dir.join("base.sqlite.csr");
-        if !csr_path.is_file() {
-            return Err(format!(
-                "stack lease declares CSR sidecar but {} is missing",
-                csr_path.display()
-            ));
-        }
-        let (_, actual_csr_sha) = hash_file(&csr_path)?;
-        if actual_csr_sha != csr_rec.sha256 {
-            return Err(format!(
-                "base.sqlite.csr sha256 mismatch (lease expects {}, disk holds {actual_csr_sha})",
-                csr_rec.sha256
-            ));
-        }
-        Some(csr_path)
-    } else {
-        None
-    };
+    let mut lease = read_stack_lease(lease_live)?;
+    let base = locate_stack_base(&lease, lease_live, new_root)?;
+    let live = LiveStackBase::find(&lease, &base)?;
+    // Verify the base against the lease BEFORE any rebind.
+    let blob_manifest = verify_stack_base(&lease, &live.files())
+        .map_err(|e| format!("{e}; refusing to rebind stack_lease.json"))?;
 
     // Rewrite source_repo_root and worktree_root.
     let old_source_root = lease.source_repo_root.clone();
@@ -1354,13 +1983,16 @@ fn prepare_rebind_stack_lease(
         lease.worktree_root = path_to_utf8(new_root, "worktree_root")?;
     }
 
-    // If source_repo_root changed, devmap-query's `check_lease_matches_base`
-    // compares `lease.source_repo_root` against `generations.repo_root` inside
-    // `base.sqlite`. Rebind a staged copy of `base.sqlite` to the new source
-    // root so `StackedStore::open` admits it cleanly.
-    let staged_rebound_base = if lease.source_repo_root != old_source_root {
+    // devmap-query's `check_lease_matches_base` compares `lease.source_repo_root`
+    // with the root `base.sqlite` records. When the root moved, rebind a staged
+    // copy of the base to it. That is new content: a Format-2 lane swaps it into
+    // its private copy; a Format-3 lane publishes it as a new content-addressed
+    // blob and leaves the old one, which other lanes may lease, to devmap's GC.
+    let rebound_base = if lease.source_repo_root == old_source_root {
+        None
+    } else {
         let staged_base = staging_dir.join("stack-base.sqlite");
-        fs::copy(&base_live, &staged_base)
+        fs::copy(&live.base, &staged_base)
             .map_err(|e| format!("cannot stage base.sqlite for rebind: {e}"))?;
         #[cfg(unix)]
         {
@@ -1380,41 +2012,108 @@ fn prepare_rebind_stack_lease(
             .map_err(|e| format!("rebound base.sqlite failed integrity check: {e}"))?;
         let (_, new_sha) = hash_file(&staged_base)?;
         lease.base.sha256 = new_sha;
-        Some(staged_base)
-    } else {
-        None
+        Some((
+            staged_base,
+            path_to_utf8(&rebind_root, "rebound base root")?,
+        ))
+    };
+
+    let (base_dir, private_rebound_base, shared) = match base {
+        StackBase::Private { dir } => (dir, rebound_base.map(|(staged, _)| staged), None),
+        StackBase::Shared {
+            common_git_dir,
+            blob_sha256,
+        } => {
+            let blob = match rebound_base {
+                Some((staged_base, rebound_root)) => {
+                    // The manifest describes the blob's SQLite contents, which
+                    // now record `rebound_root`; generation, head and epoch are
+                    // what `rebind_staged` left alone.
+                    let mut manifest = blob_manifest.ok_or_else(|| {
+                        "a format-3 stack base must carry its manifest.json".to_string()
+                    })?;
+                    manifest.source_repo_root = rebound_root;
+                    manifest.base_sqlite_sha256 = lease.base.sha256.clone();
+                    lease.base_blob_sha256 = Some(lease.base.sha256.clone());
+                    Some(BlobToPlace {
+                        blob_sha256: lease.base.sha256.clone(),
+                        base: staged_base,
+                        csr: live.csr.clone(),
+                        manifest,
+                    })
+                }
+                None => {
+                    debug_assert_eq!(
+                        lease.base_blob_sha256.as_deref(),
+                        Some(blob_sha256.as_str())
+                    );
+                    None
+                }
+            };
+            lease.common_git_dir = Some(path_to_utf8(&common_git_dir, "common git dir")?);
+            let target = StackBase::Shared {
+                common_git_dir: common_git_dir.clone(),
+                blob_sha256: lease.base.sha256.clone(),
+            };
+            // A rebound blob already published at its new address (another lane
+            // rebound first) is reused only when it is the same content.
+            let blob = match blob {
+                Some(blob) if fs::symlink_metadata(target.dir()).is_ok() => {
+                    let existing = LiveStackBase::find(&lease, &target)?;
+                    verify_stack_base(&lease, &existing.files()).map_err(|e| {
+                        format!(
+                            "{} already holds a shared base blob that does not match ({e}); \
+                             refusing to replace a blob other lanes may lease",
+                            target.dir().display()
+                        )
+                    })?;
+                    drop(blob);
+                    None
+                }
+                other => other,
+            };
+            let plan = SharedBasePlan::new(common_git_dir, blob, &lease, new_root)?;
+            (target.dir(), None, Some(plan))
+        }
     };
 
     Ok(StagedStackRebind {
         lease_live: lease_live.to_path_buf(),
-        base_live,
-        csr_live,
-        staged_rebound_base,
+        base_dir,
+        private_rebound_base,
+        shared,
         updated_lease: lease,
     })
 }
 
+/// Commits a prepared stack rebind: a Format-2 lane's rebound private base, or
+/// a Format-3 lane's registry record (its blob was published by the caller,
+/// which holds the shared bases lock), then the lease, restamped from the base
+/// it now points at.
 fn commit_rebind_stack_lease(mut plan: StagedStackRebind) -> Result<(), String> {
-    if let Some(ref staged_base) = plan.staged_rebound_base {
-        atomic_install_file(staged_base, &plan.base_live, Some(0o444))?;
-        remove_sqlite_sidecars(&plan.base_live);
+    let base_live = plan.base_dir.join(BASE_SQLITE_NAME);
+    if let Some(ref staged_base) = plan.private_rebound_base {
+        atomic_install_file(staged_base, &base_live, Some(0o444))?;
+        remove_sqlite_sidecars(&base_live);
+    }
+    if let Some(shared) = &plan.shared {
+        shared.register()?;
     }
 
     // Stat the placed base.sqlite (and optional CSR) AFTER any rename so
     // ctime_ns, mtime_ns, ino, dev, and len match the live file exactly.
-    let base_file = File::open(&plan.base_live).map_err(|e| {
+    let base_file = File::open(&base_live).map_err(|e| {
         format!(
             "cannot open placed base.sqlite {}: {e}",
-            plan.base_live.display()
+            base_live.display()
         )
     })?;
     plan.updated_lease.base =
         compute_file_record(&base_file, plan.updated_lease.base.sha256.clone())?;
 
-    if let (Some(ref csr_live), Some(ref mut csr_rec)) =
-        (&plan.csr_live, &mut plan.updated_lease.csr)
-    {
-        let csr_file = File::open(csr_live)
+    if let Some(ref mut csr_rec) = plan.updated_lease.csr {
+        let csr_live = plan.base_dir.join(BASE_CSR_NAME);
+        let csr_file = File::open(&csr_live)
             .map_err(|e| format!("cannot open base.sqlite.csr {}: {e}", csr_live.display()))?;
         *csr_rec = compute_file_record(&csr_file, csr_rec.sha256.clone())?;
     }
@@ -2152,4 +2851,18 @@ pub fn verify_persisted_trust_at(
     repo_path: &Path,
 ) -> Result<crate::repository_trust::TrustScope, String> {
     crate::repository_trust::check_persisted_trust_at(trust_root, repo_path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::MAX_SUPPORTED_WORKBENCH_VERSION;
+
+    #[test]
+    fn a_vendored_workbench_schema_is_one_this_rebind_has_reviewed() {
+        assert_eq!(
+            MAX_SUPPORTED_WORKBENCH_VERSION,
+            crate::workbench::WORKBENCH_SCHEMA,
+            "the vendored WORKBENCH_SCHEMA moved: review what the new schema stores before rebinding it"
+        );
+    }
 }

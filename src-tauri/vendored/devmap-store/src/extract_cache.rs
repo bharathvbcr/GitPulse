@@ -110,11 +110,23 @@ pub fn extract_selective_for_generation(
     progress: Option<&devmap_extract::progress::FileProgress>,
     cancel: Option<&AtomicBool>,
 ) -> anyhow::Result<Vec<Extraction>> {
-    let selected: Vec<&(String, String)> = scanned
+    let selected: Vec<(String, String)> = scanned
         .sources
         .iter()
         .filter(|(path, _)| target_paths.contains(path))
+        .cloned()
         .collect();
+    extract_selective_from_sources(store, &selected, progress, cancel)
+}
+
+/// Extract ONLY the pre-selected `(path, source)` pairs for a delta build,
+/// without requiring unchanged files' source bytes to be loaded in memory.
+pub fn extract_selective_from_sources(
+    store: &Store,
+    selected: &[(String, String)],
+    progress: Option<&devmap_extract::progress::FileProgress>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<Vec<Extraction>> {
     if let Some(progress) = progress {
         progress.start(selected.len());
     }

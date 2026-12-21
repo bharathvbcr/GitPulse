@@ -48,4 +48,17 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("runInstallStack");
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
+
+  it("guards Quick Install and single-tool install buttons while a stack install is active", () => {
+    expect(source).toContain("{#if $stackState.active || $installingTool !== null}");
+    expect(source).toContain("disabled={$stackState.active || $installingTool !== null || !anyInstallable}");
+    expect(source).toContain("disabled={$stackState.active || $installingTool !== null || !canInstallSingle}");
+  });
+
+  it("branches blocked-tool copy on source_checkout instead of always claiming a missing toolchain", () => {
+    expect(source).toContain("!statusEntry?.source_checkout");
+    expect(source).toContain("No local checkout detected — open Set up optional tools and clone in the Source step.");
+    expect(source).toContain("Needs Rust/Cargo — open Set up optional tools to review prerequisites.");
+    expect(source).toContain("Needs Go — open Set up optional tools to review prerequisites.");
+  });
 });

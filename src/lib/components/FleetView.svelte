@@ -51,7 +51,7 @@
 
 <script lang="ts">
   import { untrack } from "svelte";
-  import { recomputeWhileActive } from "../runtime/recomputeWhileActive";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import GlobalCleaner from "./GlobalCleaner.svelte";
   import LazyView, { type ViewLoader } from "./LazyView.svelte";
   const loadRunnersPanel: ViewLoader = () => import("./runners/RunnersPanel.svelte");
@@ -161,47 +161,40 @@
    * when it turns true they recompute, so the grid is current when shown.
    */
   let { active = true }: { active?: boolean } = $props();
+  const surface = createSurfaceActivity(() => active);
 
   const openFacts = $derived.by(
-    recomputeWhileActive(
-      () => active,
-      () => {
-        // Touch the session fields the facts are derived from so this re-runs
-        // whenever any of them changes.
-        void $repoStore.openTabs;
-        void $repoStore.statuses;
-        void $repoStore.operation;
-        void $repoStore.stashEntries;
-        void $repoStore.watch;
-        return repoStore.repoFacts();
-      },
-    ),
+    surface.derive(() => {
+      // Touch the session fields the facts are derived from so this re-runs
+      // whenever any of them changes.
+      void $repoStore.openTabs;
+      void $repoStore.statuses;
+      void $repoStore.operation;
+      void $repoStore.stashEntries;
+      void $repoStore.watch;
+      return repoStore.repoFacts();
+    }),
   );
 
   const recents = $derived.by(
-    recomputeWhileActive(
-      () => active,
-      () => {
-        const openPaths = openFacts.map((facts) => facts.path);
-        const paths = $repoStore.recentRepos.filter((path) => !isPathAmong(path, openPaths, pathOpts));
-        const labels = disambiguateLabels(paths);
-        return paths.map((path) => ({ path, label: labels.get(path) ?? displayName(path) }));
-      },
-    ),
+    surface.derive(() => {
+      const openPaths = openFacts.map((facts) => facts.path);
+      const paths = $repoStore.recentRepos.filter((path) => !isPathAmong(path, openPaths, pathOpts));
+      const labels = disambiguateLabels(paths);
+      return paths.map((path) => ({ path, label: labels.get(path) ?? displayName(path) }));
+    }),
   );
 
   const rows = $derived.by(
-    recomputeWhileActive(
-      () => active,
-      () =>
-        buildFleetRows({
-          open: openFacts,
-          recents,
-          snapshot: $fleetStore.snapshot,
-          snapshotError: $fleetStore.snapshotError,
-          scanFailures: $fleetStore.scanFailures,
-          now: Date.now(),
-        }),
+    surface.derive(() =>
+      buildFleetRows({
+        open: openFacts,
+        recents,
+        snapshot: $fleetStore.snapshot,
+        snapshotError: $fleetStore.snapshotError,
+        scanFailures: $fleetStore.scanFailures,
+        now: Date.now(),
+      }),
     ),
   );
 

@@ -4,10 +4,12 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
+  appendHarnessCssSource,
   evaluateBundleBudget,
   gitpulseBundleBudget,
+  gitpulseHarnessCssSource,
   gitpulseManualChunk,
   gitpulseTauriFullReload,
   MAX_EAGER_CSS_BYTES,
@@ -197,5 +199,99 @@ describe("gitpulseBundleBudget", () => {
     expect(report.violations.some((v) => v.includes("assets/main.js"))).toBe(true);
     expect(report.violations.some((v) => v.includes("eager JS"))).toBe(true);
     expect(report.violations.some((v) => v.includes("eager CSS"))).toBe(true);
+  });
+
+  it("enforces MAX_PRODUCTION_CHUNK_BYTES, MAX_EAGER_JS_BYTES, and MAX_EAGER_CSS_BYTES in generateBundle", () => {
+    const plugin = gitpulseBundleBudget();
+    const hook = plugin.generateBundle;
+    const runHook = typeof hook === "function" ? hook : hook?.handler;
+    expect(typeof runHook).toBe("function");
+
+    const okCtx = { info: vi.fn(), error: vi.fn() };
+    runHook!.call(
+      okCtx as never,
+      {} as never,
+      {
+        "assets/main.js": chunk("assets/main.js", 300_000, {
+          name: "main",
+          isEntry: true,
+          importedCss: ["assets/app.css"],
+        }),
+        "assets/app.css": cssAsset("assets/app.css", 100_000),
+      } as never,
+      false,
+    );
+    expect(okCtx.info).toHaveBeenCalledTimes(1);
+    expect(okCtx.error).not.toHaveBeenCalled();
+
+    const failCtx = { info: vi.fn(), error: vi.fn() };
+    runHook!.call(
+      failCtx as never,
+      {} as never,
+      {
+        "assets/main.js": chunk("assets/main.js", MAX_PRODUCTION_CHUNK_BYTES + 1, {
+          name: "main",
+          isEntry: true,
+          imports: ["assets/shared.js"],
+          importedCss: ["assets/app.css"],
+        }),
+        "assets/shared.js": chunk("assets/shared.js", MAX_EAGER_JS_BYTES, {}),
+        "assets/app.css": cssAsset("assets/app.css", MAX_EAGER_CSS_BYTES + 1),
+      } as never,
+      false,
+    );
+    expect(failCtx.error).toHaveBeenCalledTimes(1);
+    const errorMsg = String(failCtx.error.mock.calls[0]?.[0] ?? "");
+    expect(errorMsg).toContain(String(MAX_PRODUCTION_CHUNK_BYTES));
+    expect(errorMsg).toContain(String(MAX_EAGER_JS_BYTES));
+    expect(errorMsg).toContain(String(MAX_EAGER_CSS_BYTES));
+  });
+});
+
+describe("gitpulseHarnessCssSource", () => {
+  const sampleAppCss = [
+    '@import "tailwindcss" source(none);',
+    '@source "./";',
+    '@source "../index.html";',
+    "",
+    "@theme {}",
+  ].join("\n");
+
+  it("registers as a serve-only pre-order Vite plugin", () => {
+    const plugin = gitpulseHarnessCssSource();
+    expect(plugin.name).toBe("gitpulse-harness-css-source");
+    expect(plugin.apply).toBe("serve");
+    expect(plugin.enforce).toBe("pre");
+  });
+
+  it('appends @source "../harness" to src/app.css across Unix, Windows, and query-string ids', () => {
+    for (const id of [
+      "/repo/src/app.css",
+      "/repo/src/app.css?direct",
+      "C:\\repo\\src\\app.css",
+    ]) {
+      const transformed = appendHarnessCssSource(sampleAppCss, id);
+      expect(transformed, id).not.toBeNull();
+      expect(transformed, id).toContain('@source "../index.html";\n@source "../harness";');
+    }
+  });
+
+  it("leaves non-app.css files and already-annotated stylesheets untouched", () => {
+    expect(appendHarnessCssSource(sampleAppCss, "/repo/src/other.css")).toBeNull();
+    expect(appendHarnessCssSource(sampleAppCss, "/repo/src/App.svelte")).toBeNull();
+    const already = `${sampleAppCss}\n@source "../harness";\n`;
+    expect(appendHarnessCssSource(already, "/repo/src/app.css")).toBeNull();
+  });
+
+  it("transforms src/app.css through the plugin transform hook", () => {
+    const plugin = gitpulseHarnessCssSource();
+    const transform = typeof plugin.transform === "function" ? plugin.transform : plugin.transform?.handler;
+    expect(typeof transform).toBe("function");
+    const result = transform!.call({} as never, sampleAppCss, "/repo/src/app.css", {} as never);
+    expect(result).toMatchObject({
+      code: expect.stringContaining('@source "../harness";'),
+      map: null,
+    });
+    expect(transform!.call({} as never, sampleAppCss, "/repo/src/other.css", {} as never)).toBeNull();
   });
 });

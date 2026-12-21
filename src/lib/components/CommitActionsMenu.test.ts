@@ -20,6 +20,7 @@ describe("CommitActionsMenu", () => {
     expect(source).toContain("await resetKeepTo(id, actionLabel)");
     expect(source).toContain("await repoStore.checkoutDetached(id)");
     expect(source).toContain("void repoStore.cherryPick([id])");
+    expect(source).toContain("void repoStore.cherryPick([id], false, true)");
     expect(source).toContain("void repoStore.revertCommits([id])");
   });
 
@@ -39,6 +40,7 @@ describe("CommitActionsMenu", () => {
     });
     expect(body).toContain("Check out commit");
     expect(body).toContain("Cherry-pick onto current branch");
+    expect(body).toContain("Cherry-pick with origin (-x)");
     expect(body).toContain("Revert this commit");
     expect(body).toContain("Create branch here…");
     expect(body).toContain("Reset Branch Here (keep changes)…");

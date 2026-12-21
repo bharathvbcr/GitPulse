@@ -58,6 +58,12 @@ export interface ManviInstallCommandInput {
 
 export interface InstallCommand {
   command: string;
+  /**
+   * Direct argv for `cmd_terminal_run`, bypassing POSIX `tokenizeCommand`.
+   * Preserves Windows paths containing apostrophes that PowerShell
+   * single-quoting escapes as `''`.
+   */
+  argv?: string[];
   label: string;
   timeoutSecs: number;
   /** True when the command is a single argv-runnable line (Console can run it). */
@@ -228,9 +234,20 @@ const REMOTE_DCSTORE = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --
 const REMOTE_DCVERIFY = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcverify dc-verify`;
 const REMOTE_DCGREP = `cargo install --git ${PUBLIC_DEVCOUNCIL_GIT} --locked --force --bin dcgrep dc-grep`;
 
+function remoteCommands(preset: Exclude<DevcouncilPreset, "all">): string[] {
+  if (preset === "devmap") return [REMOTE_DEVMAP];
+  return [REMOTE_DEVMAP, REMOTE_DCSTORE, REMOTE_DCVERIFY, REMOTE_DCGREP];
+}
+
 function remoteChain(preset: Exclude<DevcouncilPreset, "all">): string {
-  if (preset === "devmap") return REMOTE_DEVMAP;
-  return [REMOTE_DEVMAP, REMOTE_DCSTORE, REMOTE_DCVERIFY, REMOTE_DCGREP].join(" && ");
+  return remoteCommands(preset).join(" && ");
+}
+
+function windowsPowerShellChain(commands: string[]): string {
+  return [
+    "$ErrorActionPreference = 'Stop'",
+    ...commands.map((cmd) => `${cmd}; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }`),
+  ].join("; ");
 }
 
 export function buildDevcouncilInstallCommand(input: InstallCommandInput): InstallCommand {
@@ -258,15 +275,18 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
             : "all";
       return {
         command: `powershell -NoProfile -File ${quoteWin(script)} -Components ${components}`,
+        argv: ["powershell", "-NoProfile", "-File", script, "-Components", components],
         label,
         timeoutSecs,
         runnable: true,
       };
     }
-    const installScript = quoteUnix(joinUnix(checkout, "scripts", "install.sh"));
+    const installScriptPath = joinUnix(checkout, "scripts", "install.sh");
+    const installScript = quoteUnix(installScriptPath);
     if (input.preset === "all") {
       return {
         command: `bash ${installScript}`,
+        argv: ["bash", installScriptPath],
         label,
         timeoutSecs,
         runnable: true,
@@ -275,6 +295,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
     if (input.preset === "analysis") {
       return {
         command: `bash ${installScript} analysis`,
+        argv: ["bash", installScriptPath, "analysis"],
         label,
         timeoutSecs,
         runnable: true,
@@ -282,6 +303,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
     }
     return {
       command: `bash ${installScript} --only=devmap`,
+      argv: ["bash", installScriptPath, "--only=devmap"],
       label,
       timeoutSecs,
       runnable: true,
@@ -300,8 +322,10 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
 
   const chain = remoteChain(input.preset);
   if (windows) {
+    const psScript = windowsPowerShellChain(remoteCommands(input.preset));
     return {
-      command: `powershell -NoProfile -Command ${quoteWin(chain.replace(/ && /g, "; "))}`,
+      command: `powershell -NoProfile -Command ${quoteWin(psScript)}`,
+      argv: ["powershell", "-NoProfile", "-Command", psScript],
       label,
       timeoutSecs,
       runnable: true,
@@ -312,6 +336,7 @@ export function buildDevcouncilInstallCommand(input: InstallCommandInput): Insta
   }
   return {
     command: `bash -c ${quoteUnix(chain)}`,
+    argv: ["bash", "-c", chain],
     label,
     timeoutSecs,
     runnable: true,
@@ -337,6 +362,7 @@ export function buildManviInstallCommand(input: ManviInstallCommandInput): Insta
     const quoted = windows ? quoteWin(moduleDir) : quoteUnix(moduleDir);
     return {
       command: `go -C ${quoted} install ./cmd/manvi`,
+      argv: ["go", "-C", moduleDir, "install", "./cmd/manvi"],
       label: "Install Manvi from local checkout",
       timeoutSecs,
       runnable: true,

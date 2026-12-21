@@ -5,11 +5,16 @@
 //! foreground spawn, and how the background spawn scales with the parent's
 //! resident size.
 //!
-//! `cargo bench --bench adv_w4b_fork_aftermath` (macOS only; the rest prints why
-//! there is nothing to measure). `ADV_RESIDENT_MIB` sets the block the parent
-//! holds (default 128); `ADV_VM_ENTRIES` adds that many unmergeable regions;
-//! `ADV_NO_BG` makes every "background" spawn a plain
-//! foreground one, the control for whether the fork is what slows the rest.
+//! `cargo bench --bench adv_w4b_fork_aftermath` (macOS only; on non-macOS
+//! platforms this prints why there is nothing to measure and exits 0 without
+//! writing a JSON report). Uses `benches/common/mod.rs` for `--smoke`, full
+//! mode, and schema-1 JSON output (`--json <path>` / `GITPULSE_BENCH_JSON_DIR`).
+//!
+//! Environment knobs:
+//! * `ADV_RESIDENT_MIB` sets the block the parent holds (default 128).
+//! * `ADV_VM_ENTRIES` adds that many unmergeable regions (default 0).
+//! * `ADV_NO_BG` makes every "background" spawn a plain foreground one.
+//! * `ADV_CONTEND=n` runs the contention stress mode with `n` background threads.
 //!
 //! Rounds are interleaved, one of each per round, so drift hits every series
 //! alike. Every series times only the `procguard::spawn` call of a foreground
@@ -20,16 +25,22 @@
 //!   of this process) was spawned and reaped.
 //! * `fg after bg, 5 ms later`: the same with a pause between them, to see
 //!   whether the cost is a transient of the fork.
-//! * `bg`: the background spawn call itself.
+//! * `bg spawn call`: the background spawn call itself.
+
+mod common;
 
 #[cfg(target_os = "macos")]
 fn main() {
+    use common::{Report, Row};
+    use std::collections::BTreeMap;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
     use waylode_lib::procguard;
 
-    const ROUNDS: usize = 400;
-    const WARMUP: usize = 30;
+    let mut report = Report::new("adv_w4b_fork_aftermath");
+    let rounds = report.opts.samples(7);
+    let warmup = report.opts.warmup(2);
+
     let mib: usize = std::env::var("ADV_RESIDENT_MIB")
         .ok()
         .and_then(|v| v.parse().ok())
@@ -98,8 +109,9 @@ fn main() {
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
     {
+        let contend_rounds = report.opts.samples(400);
         let stop = std::sync::atomic::AtomicBool::new(false);
-        let mut waits = Vec::with_capacity(ROUNDS);
+        let mut waits = Vec::with_capacity(contend_rounds);
         let background_spawns = std::sync::atomic::AtomicUsize::new(0);
         std::thread::scope(|scope| {
             for _ in 0..threads {
@@ -111,30 +123,38 @@ fn main() {
                 });
             }
             std::thread::sleep(Duration::from_millis(200));
-            for _ in 0..ROUNDS {
+            for _ in 0..contend_rounds {
                 waits.push(spawn_timed(false));
                 std::thread::sleep(Duration::from_millis(2));
             }
             stop.store(true, std::sync::atomic::Ordering::Relaxed);
         });
-        waits.sort_unstable();
-        println!(
-            "\nforeground spawn call beside {threads} threads of background spawns, {} entries, {mib} MiB held\n\
-             min {:.3?}  p50 {:.3?}  p95 {:.3?}  max {:.3?}  ({} background spawns completed)",
-            entries,
-            waits[0],
-            waits[waits.len() / 2],
-            waits[waits.len() * 95 / 100],
-            waits[waits.len() - 1],
-            background_spawns.load(std::sync::atomic::Ordering::Relaxed)
-        );
+        let mut ns: Vec<u64> = waits
+            .into_iter()
+            .map(|d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX))
+            .collect();
+        ns.sort_unstable();
+        let bg_total = background_spawns.load(std::sync::atomic::Ordering::Relaxed);
+        report.note(format!(
+            "ADV_CONTEND={threads}, entries={entries}, resident_mib={mib}, bg_spawns={bg_total}"
+        ));
+        report.push(Row {
+            name: format!("fg spawn beside {threads} bg threads"),
+            time_gated: false,
+            ns,
+            counters: BTreeMap::from([("threads", threads as u64)]),
+            metrics: BTreeMap::from([("background_spawns", bg_total as f64)]),
+            metric_ranges: BTreeMap::new(),
+        });
+        report.finish();
         return;
     }
-    let mut fg_after_fg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg = Vec::with_capacity(ROUNDS);
-    let mut fg_after_bg_later = Vec::with_capacity(ROUNDS);
-    let mut bg = Vec::with_capacity(ROUNDS);
-    for round in 0..ROUNDS + WARMUP {
+
+    let mut fg_after_fg = Vec::with_capacity(rounds);
+    let mut fg_after_bg = Vec::with_capacity(rounds);
+    let mut fg_after_bg_later = Vec::with_capacity(rounds);
+    let mut bg = Vec::with_capacity(rounds);
+    for round in 0..rounds + warmup {
         spawn_timed(false);
         let a = spawn_timed(false);
         let b_spawn = spawn_timed(true);
@@ -142,31 +162,37 @@ fn main() {
         spawn_timed(true);
         std::thread::sleep(Duration::from_millis(5));
         let c = spawn_timed(false);
-        if round >= WARMUP {
-            fg_after_fg.push(a);
-            bg.push(b_spawn);
-            fg_after_bg.push(b);
-            fg_after_bg_later.push(c);
+        if round >= warmup {
+            fg_after_fg.push(u64::try_from(a.as_nanos()).unwrap_or(u64::MAX));
+            bg.push(u64::try_from(b_spawn.as_nanos()).unwrap_or(u64::MAX));
+            fg_after_bg.push(u64::try_from(b.as_nanos()).unwrap_or(u64::MAX));
+            fg_after_bg_later.push(u64::try_from(c.as_nanos()).unwrap_or(u64::MAX));
         }
     }
-    let figures = |mut v: Vec<Duration>| {
-        v.sort_unstable();
-        (v[0], v[v.len() / 2], v[v.len() * 95 / 100])
+
+    let make_row = |name: &str, mut ns: Vec<u64>| {
+        ns.sort_unstable();
+        Row {
+            name: name.to_string(),
+            time_gated: false,
+            ns,
+            counters: BTreeMap::from([("reaped", 1), ("resident_mib", mib as u64)]),
+            metrics: BTreeMap::new(),
+            metric_ranges: BTreeMap::new(),
+        }
     };
-    println!(
-        "\nforeground spawn call after a background fork, {ROUNDS} interleaved rounds, {mib} MiB held\n"
-    );
-    println!("{:<34} {:>10} {:>10} {:>10}", "", "min", "p50", "p95");
-    for (name, series) in [
-        ("fg after fg", fg_after_fg),
-        ("fg after bg", fg_after_bg),
-        ("fg after bg, 5 ms later", fg_after_bg_later),
-        ("bg spawn call", bg),
-    ] {
-        let (min, p50, p95) = figures(series);
-        println!("{name:<34} {min:>10.3?} {p50:>10.3?} {p95:>10.3?}");
-    }
+
+    report.note(format!(
+        "foreground spawn call after a background fork, {rounds} interleaved rounds, {mib} MiB held, {entries} VM entries"
+    ));
+    report.extend(vec![
+        make_row("fg after fg", fg_after_fg),
+        make_row("fg after bg", fg_after_bg),
+        make_row("fg after bg, 5 ms later", fg_after_bg_later),
+        make_row("bg spawn call", bg),
+    ]);
     std::hint::black_box(&resident);
+    report.finish();
 }
 
 #[cfg(not(target_os = "macos"))]

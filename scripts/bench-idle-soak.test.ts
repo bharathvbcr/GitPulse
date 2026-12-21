@@ -40,9 +40,10 @@ describe("bench-idle-soak", () => {
     expect(merged.rows["post_hibernation run_idle_trim"].metrics.phys_footprint_delta_bytes).toBeLessThan(0);
   });
 
-  it("parses CLI flags", () => {
-    const opts = parseArgs(["--smoke", "--soak-ms", "200"]);
+  it("parses CLI flags including --live-footprint", () => {
+    const opts = parseArgs(["--smoke", "--soak-ms", "200", "--live-footprint"]);
     expect(opts.smoke).toBe(true);
     expect(opts.soakMs).toBe(200);
+    expect(opts.liveFootprint).toBe(true);
   });
 });

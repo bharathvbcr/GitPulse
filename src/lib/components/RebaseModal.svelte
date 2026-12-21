@@ -12,7 +12,8 @@
     cardScale,
     cardScaleOut,
   } from "../ui/transitions";
-  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, type RebaseStep } from "../rebase/planner";
+  import { rebasePlanProblem, moveRebaseItem, seedRebasePlan, autosquashRebasePlan, type RebaseStep } from "../rebase/planner";
+  import Checkbox from "./Checkbox.svelte";
   import { trapFocus } from "../ui/focusTrap";
   import { LAYERS } from "../ui/layers";
   import { scrollEdgeFade } from "../ui/scrollEdgeFade";
@@ -41,6 +42,7 @@
   let isLoadingRange = $state(false);
   let rangeError = $state<string | null>(null);
   let isExecuting = $state(false);
+  let updateRefs = $state(false);
   let errorMsg = $state<string | null>(null);
 
   let planRepoPath = $state<string | null>(null);
@@ -193,6 +195,7 @@
         loadedOnto = "";
         items = [];
         planDirty = false;
+        updateRefs = false;
         void loadRangeCommits(initialOnto);
       });
     } else if (!isOpen && wasOpen) {
@@ -228,7 +231,7 @@
         };
       });
 
-      const result = await repoStore.rebaseInteractive(targetOnto, steps);
+      const result = await repoStore.rebaseInteractive(targetOnto, steps, updateRefs);
       if (!result.ok) {
         const failure = describeFailure({ verb: "complete", object: "the rebase" }, result.error ?? "");
         errorMsg = result.error ? `${failure.headline} ${failure.detail ?? result.error}` : failure.headline;
@@ -249,6 +252,18 @@
   }
 
   let listEl: HTMLDivElement | undefined = $state();
+
+  function applyAutosquash() {
+    if (isExecuting || isLoadingRange || items.length === 0) return;
+    const next = autosquashRebasePlan(items);
+    const changed = next.some(
+      (item, idx) => item.id !== items[idx]?.id || item.action !== items[idx]?.action,
+    );
+    items = next;
+    if (changed) {
+      planDirty = true;
+    }
+  }
 
   function reorderCommit(index: number, delta: -1 | 1) {
     if (isExecuting) return;
@@ -308,6 +323,17 @@
               <option value={branch}></option>
             {/each}
           </datalist>
+          <button
+            type="button"
+            onclick={applyAutosquash}
+            disabled={isExecuting || isLoadingRange || items.length === 0}
+            title="Reorder fixup! and squash! commits after their target commits"
+            data-testid="rebase-autosquash-btn"
+            class="gp-btn shrink-0"
+            data-variant="secondary"
+          >
+            Autosquash
+          </button>
         </div>
       </div>
 
@@ -428,18 +454,29 @@
       </div>
       </div>
 
-      <div class="p-4 bg-surfaceHover/30 flex justify-end gap-2">
-        <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
-        <button
-          type="button"
-          onclick={executeRebase}
-          disabled={isExecuting || isLoadingRange || rangeError !== null || pendingOnto !== null || items.length === 0 || !planCurrent || planProblem !== null}
-          class="gp-btn"
-          data-variant="primary"
-        >
-          <Check size={14} />
-          <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
-        </button>
+      <div class="p-4 bg-surfaceHover/30 flex items-center justify-between gap-3">
+        <div class="min-w-0">
+          <Checkbox
+            label="Update stacked branch refs"
+            checked={updateRefs}
+            disabled={isExecuting}
+            testId="rebase-update-refs"
+            onchange={(next) => (updateRefs = next)}
+          />
+        </div>
+        <div class="flex items-center gap-2 shrink-0">
+          <button type="button" onclick={requestClose} disabled={isExecuting} class="gp-btn" data-variant="secondary">Cancel</button>
+          <button
+            type="button"
+            onclick={executeRebase}
+            disabled={isExecuting || isLoadingRange || rangeError !== null || pendingOnto !== null || items.length === 0 || !planCurrent || planProblem !== null}
+            class="gp-btn"
+            data-variant="primary"
+          >
+            <Check size={14} />
+            <span>{isExecuting ? "Rebasing…" : "Start rebase"}</span>
+          </button>
+        </div>
       </div>
     </div>
   </div>
