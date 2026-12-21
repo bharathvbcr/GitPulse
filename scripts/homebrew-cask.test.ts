@@ -83,14 +83,20 @@ describe("publish-homebrew.yml", () => {
   const workflow = read(".github/workflows/publish-homebrew.yml");
   const [verify, publish] = workflow.split("\n  publish:\n");
 
-  it("checks notarization of the DMG and the app before the job that can write to the tap", () => {
+  it("checks notarization of the DMG and the app before the job that can write to the repository", () => {
     expect(verify).toContain('xcrun stapler validate "$dmg"');
     expect(verify).toContain("spctl --assess --type execute --verbose=2 mnt/Waylode.app");
-    expect(verify).not.toContain("HOMEBREW_TAP_TOKEN");
+    expect(verify).not.toMatch(/(contents|pull-requests): write/);
     expect(verify).not.toContain("continue-on-error");
     expect(publish).toContain("needs: [verify]");
-    expect(publish).toContain("environment: package-publishing");
     expect(publish).not.toMatch(/if: .*always\(\)/);
+  });
+
+  it("changes the cask through a pull request, never a push to main", () => {
+    expect(publish).toContain("ref: main");
+    expect(publish).toContain('gh pr create --base main --head "$branch"');
+    expect(publish.match(/\bpush\b.*origin.*/g)).toEqual(['push --force origin "HEAD:refs/heads/${branch}"']);
+    expect(workflow).not.toMatch(/secrets\.(?!GITHUB_TOKEN)/);
   });
 
   it("is the only workflow that writes the cask", () => {

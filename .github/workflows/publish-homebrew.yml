@@ -1,7 +1,8 @@
-# Publishes Casks/waylode.rb to the Homebrew tap for a PUBLISHED release.
+# Opens a pull request that points Casks/waylode.rb at a PUBLISHED release. This
+# repository is its own Homebrew tap, so the cask is live once that is merged.
 # The DMG is downloaded and must carry a stapled notarization ticket and pass
 # Gatekeeper first, so an ad-hoc signed build never reaches `brew install`.
-# scripts/homebrew-cask.mjs renders the cask and decides whether the tap moves.
+# scripts/homebrew-cask.mjs renders the cask and decides whether it moves.
 name: Publish Homebrew Cask
 
 on:
@@ -74,16 +75,19 @@ jobs:
           retention-days: 7
 
   publish:
-    name: Update The Tap
+    name: Open The Cask Pull Request
     needs: [verify]
     runs-on: ubuntu-latest
     timeout-minutes: 10
-    # Holds HOMEBREW_TAP_TOKEN: Contents read/write on the tap repository only.
-    environment: package-publishing
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
+      # main, not the release tag: the cask is compared with the one users have now.
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          ref: main
           persist-credentials: false
 
       - name: Setup Node.js
@@ -97,31 +101,31 @@ jobs:
           name: homebrew-checksums
           path: ${{ runner.temp }}/checksums
 
-      - name: Render And Push The Cask
+      - name: Render The Cask And Open A Pull Request
         env:
-          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          HOMEBREW_TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'bharathvbcr/homebrew-waylode' }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ needs.verify.outputs.version }}
         run: |
           set -euo pipefail
-          if [ -z "$HOMEBREW_TAP_TOKEN" ]; then
-            echo "::error::HOMEBREW_TAP_TOKEN is not set in the package-publishing environment."
-            exit 1
-          fi
-          tap="$RUNNER_TEMP/tap"
-          git clone --depth 1 "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${HOMEBREW_TAP_REPO}.git" "$tap"
           node scripts/homebrew-cask.mjs \
             --version "$VERSION" \
             --checksums "$RUNNER_TEMP/checksums/Waylode_${VERSION}_SHA256SUMS.txt" \
-            --tap "$tap"
-          cp LICENSE LICENSE-MIT LICENSE-APACHE "$tap/"
-          cd "$tap"
-          git add Casks LICENSE LICENSE-MIT LICENSE-APACHE
+            --tap .
+          git add Casks
           if git diff --cached --quiet; then
-            echo "The tap is up to date."
+            echo "Casks/waylode.rb needs no change."
             exit 0
           fi
-          git config user.name "waylode-release-bot"
-          git config user.email "waylode-release-bot@users.noreply.github.com"
-          git commit -m "waylode $VERSION"
-          git push origin HEAD
+          branch="chore/homebrew-cask-v${VERSION}"
+          title="chore(cask): waylode ${VERSION}"
+          body="Points \`Casks/waylode.rb\` at v${VERSION}. The DMG and the app passed the notarization and Gatekeeper checks in [this run](${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}). GitHub starts no checks for a pull request opened by a workflow: close and reopen it to run them."
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git commit -s -m "$title"
+          # Only this workflow writes this branch, so a rerun replaces it.
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force origin "HEAD:refs/heads/${branch}"
+          if [ -z "$(gh pr list --head "$branch" --state open --json number --jq '.[].number')" ]; then
+            gh pr create --base main --head "$branch" --title "$title" --body "$body"
+          fi

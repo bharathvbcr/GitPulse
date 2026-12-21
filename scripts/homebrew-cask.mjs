@@ -3,7 +3,8 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 /**
- * Render distribution/homebrew/waylode.rb for one release into a tap checkout.
+ * Render distribution/homebrew/waylode.rb for one release into Casks/waylode.rb.
+ * This repository is the tap; the file appears with the first notarized release.
  *
  * The digest comes from the release's own `Waylode_<version>_SHA256SUMS.txt`.
  * The tap has one cask, so it only moves forward: a version older than the one
