@@ -1288,6 +1288,107 @@ pub fn run_bounded(command: &mut Command, bounds: Bounds) -> Result<Captured, Fa
     })
 }
 
+/// Run `command` to completion within `bounds`, writing `stdin_bytes` to its
+/// standard input and then closing stdin so the child sees EOF.
+///
+/// Stdin is written on a dedicated thread while stdout and stderr are drained
+/// concurrently, preventing pipe-buffer deadlocks on large batch inputs (such
+/// as `git merge-tree --stdin`). On deadline expiry the child's entire process
+/// group is killed and reaped.
+pub fn run_bounded_with_stdin(
+    command: &mut Command,
+    stdin_bytes: &[u8],
+    bounds: Bounds,
+) -> Result<Captured, Failure> {
+    let program = command.get_program().to_string_lossy().into_owned();
+    let started = Instant::now();
+    command
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = spawn_with_retry(|| command.spawn(), &program, started, bounds.deadline)?;
+
+    let stdin_pipe = child.stdin.take();
+    let payload = stdin_bytes.to_vec();
+    let stdin_writer = thread::spawn(move || {
+        if let Some(mut pipe) = stdin_pipe {
+            use std::io::Write;
+            let _ = pipe.write_all(&payload);
+            let _ = pipe.flush();
+        }
+    });
+
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_done, stdout_rx) = mpsc::channel();
+    let (stderr_done, stderr_rx) = mpsc::channel();
+    thread::spawn(move || {
+        let _ = stdout_done.send(drain(stdout_pipe, bounds.stdout_cap));
+    });
+    thread::spawn(move || {
+        let _ = stderr_done.send(drain(stderr_pipe, bounds.stderr_cap));
+    });
+
+    let deadline = started + bounds.deadline;
+    let stdout = match stdout_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(drained) => drained,
+        Err(_) => {
+            kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
+            let _ = stdin_writer.join();
+            return Err(Failure::Deadline {
+                program,
+                deadline: bounds.deadline,
+            });
+        }
+    };
+    let stderr = match stderr_rx.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
+        Ok(drained) => drained,
+        Err(_) => {
+            kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
+            let _ = stdin_writer.join();
+            return Err(Failure::Deadline {
+                program,
+                deadline: bounds.deadline,
+            });
+        }
+    };
+
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) if Instant::now() >= deadline => {
+                kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
+                let _ = stdin_writer.join();
+                return Err(Failure::Deadline {
+                    program,
+                    deadline: bounds.deadline,
+                });
+            }
+            Ok(None) => thread::sleep(Duration::from_millis(1)),
+            Err(error) => {
+                kill_and_reap(&mut child, &stdout_rx, &stderr_rx);
+                let _ = stdin_writer.join();
+                return Err(Failure::Wait { program, error });
+            }
+        }
+    };
+    let _ = stdin_writer.join();
+
+    Ok(Captured {
+        status,
+        stdout: stdout.bytes,
+        stdout_truncated: stdout.truncated,
+        stderr: stderr.bytes,
+        stderr_truncated: stderr.truncated,
+        elapsed: started.elapsed(),
+    })
+}
+
 /// A long-lived child the caller converses with over its pipes: a language
 /// server, anything that answers requests rather than running to exit.
 ///

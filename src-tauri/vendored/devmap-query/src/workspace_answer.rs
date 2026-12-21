@@ -451,6 +451,44 @@ pub fn answer_within(
     };
     let all_repos_examined = unavailable.is_empty();
     let complete = all_repos_examined && !truncated && !honesty.has_warnings();
+    let has_stale = body
+        .get("stale")
+        .and_then(Value::as_array)
+        .is_some_and(|arr| !arr.is_empty())
+        || body
+            .get("repos_degraded")
+            .and_then(Value::as_array)
+            .is_some_and(|arr| !arr.is_empty());
+    let (index_state, recovery_action) = if workspace.repos_total() > 0
+        && unavailable.len() >= workspace.repos_total()
+    {
+        (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::new(
+                "devmap workspace list",
+                "Inspect unavailable workspace repositories and build missing DevMap indexes.",
+            )),
+        )
+    } else if !all_repos_examined || honesty.has_warnings() {
+        (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::new(
+                "devmap workspace list",
+                "Inspect degraded or unavailable workspace repositories and refresh missing indexes.",
+            )),
+        )
+    } else if has_stale {
+        (
+            devmap_store::IndexState::Stale,
+            Some(devmap_store::RecoveryAction::build_index()),
+        )
+    } else {
+        (devmap_store::IndexState::Ready, None)
+    };
+    body.insert("index_state".into(), json!(index_state.as_str()));
+    if let Some(action) = recovery_action {
+        body.insert("recovery_action".into(), serde_json::to_value(action)?);
+    }
     body.insert("registry_root".into(), json!(owner.display().to_string()));
     body.insert("registry".into(), json!(registry.display().to_string()));
     body.insert(
