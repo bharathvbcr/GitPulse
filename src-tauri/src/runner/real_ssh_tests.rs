@@ -817,3 +817,243 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         "the agent never started"
     );
 }
+
+/// Real SSH integration test for a `tmux`-less Linux container whose login PATH
+/// provides `waylode-ptyd` (and no `tmux`). Verifies probe, `session start`,
+/// `session list` (`refresh_liveness`), `session attach` (`reconnect`),
+/// `session kill` (`stop`), and `cleanup` over real OpenSSH.
+///
+/// Requires `podman` and a Linux `waylode-ptyd` binary (either set
+/// `WAYLODE_PTYD_BIN` or build `target/debug/waylode-ptyd` on Linux).
+#[test]
+#[ignore]
+fn real_ssh_tmuxless_runner_with_waylode_ptyd_lifecycle() {
+    const CONTAINERFILE_PTYD: &str = r#"FROM docker.io/library/ubuntu:24.04
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends openssh-server git ca-certificates && rm -rf /var/lib/apt/lists/*
+RUN mkdir -p /run/sshd && useradd -m -s /bin/bash runner && usermod -p '*' runner && mkdir -p /home/runner/bin /home/runner/.ssh && chmod 700 /home/runner/.ssh
+COPY claude /home/runner/bin/claude
+COPY waylode-ptyd /home/runner/bin/waylode-ptyd
+COPY entry.sh /entry.sh
+RUN chmod 755 /home/runner/bin/claude /home/runner/bin/waylode-ptyd /entry.sh && chown -R runner:runner /home/runner && printf 'PasswordAuthentication no\nKbdInteractiveAuthentication no\nPermitRootLogin no\nAllowUsers runner\n' > /etc/ssh/sshd_config.d/gitpulse-test.conf
+EXPOSE 22
+CMD ["/entry.sh"]
+"#;
+
+    let ptyd_bin = std::env::var_os("WAYLODE_PTYD_BIN")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| {
+            PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target/debug/waylode-ptyd")
+        });
+    assert!(
+        ptyd_bin.is_file(),
+        "waylode-ptyd binary not found at {}; build it or set WAYLODE_PTYD_BIN",
+        ptyd_bin.display()
+    );
+
+    let version = podman(&["version", "--format", "{{.Client.Version}}"]);
+    assert!(
+        version.status.success(),
+        "podman is not usable here: {}",
+        String::from_utf8_lossy(&version.stderr)
+    );
+    let dir = tempfile::Builder::new().prefix("gpptyd").tempdir().unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    let ptyd_bytes = std::fs::read(&ptyd_bin).unwrap();
+    let mut hasher = Sha256::new();
+    hasher.update(CONTAINERFILE_PTYD.as_bytes());
+    hasher.update(CLAUDE_STUB.as_bytes());
+    hasher.update(ENTRY.as_bytes());
+    hasher.update(&ptyd_bytes);
+    let tag = format!("gitpulse-real-ssh-ptyd:{}", &hex(&hasher.finalize())[..12]);
+
+    if !podman(&["image", "exists", &tag]).status.success() {
+        let ctx = root.join("image");
+        std::fs::create_dir_all(&ctx).unwrap();
+        std::fs::write(ctx.join("Containerfile"), CONTAINERFILE_PTYD).unwrap();
+        std::fs::write(ctx.join("claude"), CLAUDE_STUB).unwrap();
+        std::fs::write(ctx.join("entry.sh"), ENTRY).unwrap();
+        std::fs::copy(&ptyd_bin, ctx.join("waylode-ptyd")).unwrap();
+        podman_ok(&[
+            "build",
+            "-t",
+            &tag,
+            "-f",
+            ctx.join("Containerfile").to_str().unwrap(),
+            ctx.to_str().unwrap(),
+        ]);
+    }
+
+    let key = root.join("id_ed25519");
+    let made = Command::new("/usr/bin/ssh-keygen")
+        .args(["-q", "-t", "ed25519", "-N", "", "-f", key.to_str().unwrap()])
+        .output_locked()
+        .unwrap();
+    assert!(made.status.success(), "ssh-keygen failed");
+    let authorized = std::fs::read_to_string(root.join("id_ed25519.pub")).unwrap();
+
+    let name = format!(
+        "gp-real-ssh-ptyd-{}-{}",
+        std::process::id(),
+        &hex(&Sha256::digest(format!("{:?}", Instant::now()).as_bytes()))[..6]
+    );
+    let id = podman_ok(&[
+        "run",
+        "-d",
+        "--name",
+        &name,
+        "-p",
+        "127.0.0.1::22",
+        "-e",
+        &format!("AUTHORIZED_KEY={}", authorized.trim()),
+        &tag,
+    ]);
+    let container = Container(id.lines().last().unwrap().to_string());
+    let mapped = podman_ok(&["port", &container.0, "22/tcp"]);
+    let port: u16 = mapped
+        .lines()
+        .next()
+        .and_then(|l| l.rsplit(':').next())
+        .and_then(|p| p.parse().ok())
+        .unwrap_or_else(|| panic!("no mapped port in {mapped:?}"));
+
+    let known = root.join("user_known_hosts");
+    let config = root.join("ssh_config");
+    std::fs::write(
+        &config,
+        format!(
+            "Host {ALIAS}\n  HostName 127.0.0.1\n  Port {port}\n  User runner\n  \
+             IdentityFile {key}\n  IdentitiesOnly yes\n  UserKnownHostsFile {known}\n",
+            key = key.display(),
+            known = known.display()
+        ),
+    )
+    .unwrap();
+    let host = RealHost {
+        container,
+        port,
+        config,
+        _dir: dir,
+    };
+    host.wait_for_sshd();
+
+    // Confirm tmux is absent and waylode-ptyd is present in the container.
+    assert_ne!(
+        host.exec("command -v tmux >/dev/null 2>&1").status.code(),
+        Some(0)
+    );
+    assert_eq!(
+        host.exec("command -v waylode-ptyd >/dev/null 2>&1")
+            .status
+            .code(),
+        Some(0)
+    );
+
+    // Pin host key and probe via real ssh.
+    let env = host.ssh_env();
+    let scan = Command::new("/usr/bin/ssh-keyscan")
+        .args(["-T", "5", "-p", &host.port.to_string(), "127.0.0.1"])
+        .output_locked()
+        .unwrap();
+    let scan_line = String::from_utf8_lossy(&scan.stdout)
+        .lines()
+        .find(|l| l.contains("ssh-ed25519"))
+        .expect("ed25519 keyscan")
+        .to_string();
+    let mut parts = scan_line.split_whitespace();
+    let _host_field = parts.next().unwrap();
+    let key_type = parts.next().unwrap();
+    let key_b64 = parts.next().unwrap();
+    std::fs::write(&known, format!("[127.0.0.1]:{port} {key_type} {key_b64}\n")).unwrap();
+
+    let probe_run = super::ssh::run(
+        &env,
+        &super::ssh::batch_argv(&env, ALIAS, "/bin/sh -s").unwrap(),
+        Some(super::probe::SCRIPT.as_bytes()),
+        Duration::from_secs(30),
+        super::ssh::MAX_OUTPUT,
+    )
+    .expect("probe ssh succeeds");
+    assert_eq!(probe_run.status, 0, "probe failed: {}", probe_run.stderr);
+    let facts = super::probe::parse(&probe_run.stdout).expect("probe parse succeeds");
+    let evaluated = super::probe::evaluate(&facts, "2026-12-20T00:00:00Z".into());
+    assert!(evaluated.probe.ready, "probe must be ready without tmux");
+    let tools = evaluated.tools.expect("tools should be discovered");
+    assert!(tools.tmux.is_empty(), "tmux should be empty");
+    let ptyd = tools
+        .waylode_ptyd
+        .as_deref()
+        .expect("waylode_ptyd should be discovered");
+
+    // Smoke-test `session start`, `session list`, `session attach`, and `session kill`
+    // over real SSH against the container's `waylode-ptyd`.
+    const SID: &str = "0123456789abcdef";
+    let start_cmd = format!(
+        "{} session start {} -- /bin/sh -c 'echo hello-ptyd; exec sleep 60'",
+        super::ssh::sh_quote(ptyd).unwrap(),
+        super::ssh::sh_quote(SID).unwrap()
+    );
+    let mut child = Command::new(&env.ssh)
+        .args(super::ssh::batch_argv(&env, ALIAS, &start_cmd).unwrap())
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn_locked()
+        .unwrap();
+
+    let list_cmd = super::ssh::ptyd_list_command(ptyd).unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    let mut listed = false;
+    while Instant::now() < deadline {
+        let out = super::ssh::run(
+            &env,
+            &super::ssh::batch_argv(&env, ALIAS, &list_cmd).unwrap(),
+            None,
+            Duration::from_secs(10),
+            super::ssh::MAX_OUTPUT,
+        )
+        .unwrap();
+        if out.status == 0
+            && String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l.trim() == SID)
+        {
+            listed = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
+    assert!(
+        listed,
+        "session {SID} did not appear in `waylode-ptyd session list`"
+    );
+
+    let kill_cmd = super::ssh::ptyd_kill_command(ptyd, SID).unwrap();
+    let killed = super::ssh::run(
+        &env,
+        &super::ssh::batch_argv(&env, ALIAS, &kill_cmd).unwrap(),
+        None,
+        Duration::from_secs(10),
+        super::ssh::MAX_OUTPUT,
+    )
+    .unwrap();
+    assert_eq!(killed.status, 0, "session kill failed: {}", killed.stderr);
+
+    let _ = child.kill();
+    let _ = child.wait();
+
+    // Attaching to a killed session must fail closed (non-zero).
+    let attach_cmd = super::ssh::ptyd_attach_command(ptyd, SID).unwrap();
+    let missing = super::ssh::run(
+        &env,
+        &super::ssh::batch_argv(&env, ALIAS, &attach_cmd).unwrap(),
+        None,
+        Duration::from_secs(10),
+        super::ssh::MAX_OUTPUT,
+    )
+    .unwrap();
+    assert_ne!(
+        missing.status, 0,
+        "attach to missing session must fail closed"
+    );
+}

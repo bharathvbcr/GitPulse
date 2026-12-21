@@ -365,6 +365,47 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// The remote command of a session's first tab on a `tmux`-less runner backed
+/// by `waylode-ptyd session start`: starts (or attaches to) the session running
+/// `start.sh`.
+pub fn ptyd_start_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
+    Ok(format!(
+        "{} session start {} -- {} {}",
+        sh_quote(ptyd)?,
+        sh_quote(sid)?,
+        sh_quote("/bin/sh")?,
+        sh_quote(&format!("{}/start.sh", wire::session_dir(sid)))?
+    ))
+}
+
+/// The remote command of every later tab on a `tmux`-less runner backed by
+/// `waylode-ptyd session attach`: attaches to an existing session and fails
+/// closed if absent, never launching `start.sh` a second time.
+pub fn ptyd_attach_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
+    Ok(format!(
+        "{} session attach {}",
+        sh_quote(ptyd)?,
+        sh_quote(sid)?
+    ))
+}
+
+/// Stateless batch command listing live runner sessions on a `tmux`-less host.
+pub fn ptyd_list_command(ptyd: &str) -> Result<String, RunnerRefusal> {
+    Ok(format!("{} session list", sh_quote(ptyd)?))
+}
+
+/// Stateless batch command killing a runner session on a `tmux`-less host.
+pub fn ptyd_kill_command(ptyd: &str, sid: &str) -> Result<String, RunnerRefusal> {
+    check_session_id(sid)?;
+    Ok(format!(
+        "{} session kill {}",
+        sh_quote(ptyd)?,
+        sh_quote(sid)?
+    ))
+}
+
 /// What one ssh call came back with.
 #[derive(Debug)]
 pub struct Run {
@@ -1137,6 +1178,57 @@ mod tests {
         for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
             assert!(attach_command("/opt/tmux", bad_sid).is_err(), "{bad_sid:?}");
         }
+    }
+
+    #[test]
+    fn ptyd_session_commands_quote_paths_and_keep_attach_strict() {
+        let start = ptyd_start_command("/usr/local/bin/waylode-ptyd", "0123456789abcdef").unwrap();
+        assert_eq!(
+            start,
+            "'/usr/local/bin/waylode-ptyd' session start '0123456789abcdef' -- '/bin/sh' \
+             '.waylode-runner/sessions/0123456789abcdef/start.sh'"
+        );
+
+        let attach =
+            ptyd_attach_command("/usr/local/bin/waylode-ptyd", "0123456789abcdef").unwrap();
+        assert_eq!(
+            attach,
+            "'/usr/local/bin/waylode-ptyd' session attach '0123456789abcdef'"
+        );
+        for forbidden in ["start", "start.sh", "/bin/sh"] {
+            assert!(!attach.contains(forbidden), "{forbidden} in {attach}");
+        }
+
+        let list = ptyd_list_command("/opt/bin/waylode-ptyd; id").unwrap();
+        assert_eq!(list, "'/opt/bin/waylode-ptyd; id' session list");
+
+        let kill = ptyd_kill_command("/opt/bin/waylode-ptyd; id", "0123456789abcdef").unwrap();
+        assert_eq!(
+            kill,
+            "'/opt/bin/waylode-ptyd; id' session kill '0123456789abcdef'"
+        );
+
+        // Bad session IDs are refused.
+        for bad_sid in ["x'y", "", "0123456789ABCDEF", "0123456789abcdef0"] {
+            assert!(
+                ptyd_start_command("/usr/bin/waylode-ptyd", bad_sid).is_err(),
+                "{bad_sid:?}"
+            );
+            assert!(
+                ptyd_attach_command("/usr/bin/waylode-ptyd", bad_sid).is_err(),
+                "{bad_sid:?}"
+            );
+            assert!(
+                ptyd_kill_command("/usr/bin/waylode-ptyd", bad_sid).is_err(),
+                "{bad_sid:?}"
+            );
+        }
+
+        // Empty binary path fails closed.
+        assert!(ptyd_list_command("").is_err());
+        assert!(ptyd_start_command("", "0123456789abcdef").is_err());
+        assert!(ptyd_attach_command("", "0123456789abcdef").is_err());
+        assert!(ptyd_kill_command("", "0123456789abcdef").is_err());
     }
 }
 

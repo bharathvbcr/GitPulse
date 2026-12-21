@@ -62,6 +62,7 @@ const ALL_ON: GateConfig = GateConfig {
 const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
 const FAKE_KEYSCAN: &str = include_str!("testdata/fake-ssh-keyscan");
 const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
+const FAKE_WAYLODE_PTYD: &str = include_str!("testdata/fake-waylode-ptyd");
 const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
 const FAKE_DF: &str = include_str!("testdata/fake-df");
 const FAKE_LOGIN_SHELL: &str = include_str!("testdata/fake-login-shell");
@@ -312,6 +313,41 @@ impl World {
         std::fs::create_dir_all(base.join("home")).unwrap();
     }
 
+    /// A `tmux`-less machine whose login PATH provides `waylode-ptyd` instead.
+    /// Uses a private `sysbin` directory symlinking standard utilities except
+    /// `tmux` so the test is hermetic even when `/usr/bin/tmux` exists on the
+    /// test host.
+    fn machine_ptyd_only(&self, alias: &str, df: &str) {
+        let base = self.root().join("runners").join(alias);
+        write_exec(&base.join("bin/waylode-ptyd"), FAKE_WAYLODE_PTYD);
+        write_exec(&base.join("bin/claude"), FAKE_CLAUDE);
+        write_exec(&base.join("bin/df"), df);
+        let sysbin = base.join("sysbin");
+        std::fs::create_dir_all(&sysbin).unwrap();
+        #[cfg(unix)]
+        for dir in ["/usr/bin", "/bin"] {
+            if let Ok(entries) = std::fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let name = entry.file_name();
+                    if name == "tmux" {
+                        continue;
+                    }
+                    let dest = sysbin.join(&name);
+                    if !dest.exists() {
+                        let _ = std::os::unix::fs::symlink(entry.path(), &dest);
+                    }
+                }
+            }
+        }
+        let login_shell = format!(
+            "#!/bin/sh\nshift\nPATH=\"{}:{}\"\nexport PATH\nexec /bin/sh -c \"$@\"\n",
+            base.join("bin").display(),
+            sysbin.display()
+        );
+        write_exec(&base.join("bin/login-shell"), &login_shell);
+        std::fs::create_dir_all(base.join("home")).unwrap();
+    }
+
     /// Makes `alias` a strict host: its key is `<type> <base64>`, ssh refuses it
     /// until that key is in the known_hosts it is given, and a key scan offers it.
     fn host_key(&self, alias: &str, line: &str) {
@@ -468,6 +504,26 @@ impl World {
         std::fs::create_dir_all(&state).unwrap();
         std::fs::write(state.join(format!("wl-{sid}.pid")), child.id().to_string()).unwrap();
         self.sleepers.push(child);
+    }
+
+    /// Makes `<sid>` live on a `waylode-ptyd` runner by writing a sleeper pid.
+    fn make_ptyd_live(&mut self, alias: &str, sid: &str) {
+        let child = Command::new("sleep")
+            .arg("120")
+            .stdout(Stdio::null())
+            .spawn_locked()
+            .unwrap();
+        let state = self.home(alias).join(".fake-ptyd");
+        std::fs::create_dir_all(&state).unwrap();
+        std::fs::write(state.join(format!("{sid}.pid")), child.id().to_string()).unwrap();
+        self.sleepers.push(child);
+    }
+
+    fn is_ptyd_live(&self, alias: &str, sid: &str) -> bool {
+        self.home(alias)
+            .join(".fake-ptyd")
+            .join(format!("{sid}.pid"))
+            .exists()
     }
 
     fn is_live(&self, alias: &str, sid: &str) -> bool {
@@ -5197,4 +5253,150 @@ fn turning_the_switch_off_forgets_the_account() {
     w.start(repo.path(), &runner, &tabs).unwrap();
     assert!(tabs.finish());
     assert_eq!(token_check(&w), token_proof(FAKE_TOKEN));
+}
+
+/// A `tmux`-less runner with `waylode-ptyd` runs the full remote session
+/// lifecycle: probe/add, start, refresh_liveness, reconnect, stop, tick_once,
+/// and cleanup.
+#[cfg(unix)]
+#[test]
+fn tmuxless_runner_with_waylode_ptyd_runs_full_session_lifecycle() {
+    let mut w = World::new();
+    w.machine_ptyd_only("ptyd-box", FAKE_DF);
+    w.yes.store(true, Ordering::SeqCst);
+
+    let runner = w
+        .service
+        .add("ptyd-box", Some("Headless PTYD"), None)
+        .expect("tmux-less runner with waylode-ptyd should be added");
+
+    // Verify stored tools record empty tmux and a populated waylode_ptyd path.
+    let stored = w
+        .registry()
+        .runners
+        .into_iter()
+        .find(|r| r.id == runner.id)
+        .expect("runner in registry");
+    let tools = stored.tools.as_ref().expect("tools must be recorded");
+    assert!(tools.tmux.is_empty(), "tmux must be empty");
+    let ptyd_path = tools
+        .waylode_ptyd
+        .as_deref()
+        .expect("waylode_ptyd must be recorded");
+    assert!(ptyd_path.ends_with("/waylode-ptyd"), "{ptyd_path}");
+
+    let repo = laptop();
+    let rec = Recorder::new();
+    let sid = w
+        .start(repo.path(), &runner, &rec)
+        .expect("start succeeds on tmux-less runner");
+
+    // First tab uses `waylode-ptyd session start <sid> -- /bin/sh .waylode-runner/sessions/<sid>/start.sh`.
+    let start_tab = rec.last();
+    let start_remote = start_tab.args.last().expect("remote command arg");
+    assert!(
+        start_remote.contains("session start")
+            && start_remote.contains(&format!("'{sid}'"))
+            && start_remote.contains(&format!(".waylode-runner/sessions/{sid}/start.sh")),
+        "unexpected start remote command: {start_remote}"
+    );
+    assert!(
+        !start_remote.contains("tmux"),
+        "must not invoke tmux: {start_remote}"
+    );
+
+    // While the session is live on the runner, tick_once / list keeps it Active.
+    w.make_ptyd_live("ptyd-box", &sid);
+    w.service.tick_once();
+    assert_eq!(w.session_state(&sid), Some(SessionState::Active));
+
+    // Reconnect uses `waylode-ptyd session attach <sid>` and never runs start.sh.
+    w.service
+        .reconnect(&sid, &rec)
+        .expect("reconnect succeeds on live ptyd session");
+    let attach_tab = rec.last();
+    let attach_remote = attach_tab.args.last().expect("remote command arg");
+    assert!(
+        attach_remote.contains("session attach") && attach_remote.contains(&format!("'{sid}'")),
+        "unexpected reconnect remote command: {attach_remote}"
+    );
+    assert!(
+        !attach_remote.contains("start.sh"),
+        "reconnect must not invoke start.sh: {attach_remote}"
+    );
+
+    // Stop kills the session via `waylode-ptyd session kill <sid>` and marks it Ended.
+    let stopped = w.service.stop(&sid).expect("stop succeeds on ptyd session");
+    assert_eq!(stopped.result, "stopped");
+    assert!(
+        !w.is_ptyd_live("ptyd-box", &sid),
+        "ptyd session should have been killed"
+    );
+    assert_eq!(w.session_state(&sid), Some(SessionState::Ended));
+
+    // tick_once runs cleanly against the tmux-less runner with zero live sessions.
+    w.service.tick_once();
+
+    // Cleanup removes the ended session's remote artifacts and registry entry.
+    w.service
+        .cleanup(&sid)
+        .expect("cleanup succeeds on tmux-less runner");
+    assert_eq!(w.session_state(&sid), None);
+}
+
+/// If a runner record has neither `tmux` nor `waylode_ptyd`, registry
+/// persistence refuses it and all session operations fail closed with
+/// `Code::RunnerNotReady` when `tools` is absent.
+#[cfg(unix)]
+#[test]
+fn tmuxless_runner_without_waylode_ptyd_fails_closed() {
+    let w = World::new();
+    w.machine_ptyd_only("ptyd-broken", FAKE_DF);
+    w.yes.store(true, Ordering::SeqCst);
+
+    let runner = w
+        .service
+        .add("ptyd-broken", Some("Broken PTYD"), None)
+        .expect("runner added");
+    let repo = laptop();
+    w.inject_session(
+        &runner.id,
+        "0123456789abcdef",
+        repo.path(),
+        SessionState::Active,
+    );
+
+    // Registry validation refuses a Tools record with empty tmux and no waylode_ptyd.
+    let path = w.root().join(registry::FILE_NAME);
+    let mut file = registry::load(Some(&path)).unwrap();
+    {
+        let stored = file.runners.iter_mut().find(|r| r.id == runner.id).unwrap();
+        let tools = stored.tools.as_mut().expect("tools");
+        tools.tmux.clear();
+        tools.waylode_ptyd = None;
+    }
+    assert!(
+        registry::save(Some(&path), &file).is_err(),
+        "registry must refuse empty tmux without waylode_ptyd"
+    );
+
+    // With tools cleared to None, start, reconnect, and stop all fail closed
+    // with Code::RunnerNotReady and spawn no tabs.
+    {
+        let stored = file.runners.iter_mut().find(|r| r.id == runner.id).unwrap();
+        stored.tools = None;
+    }
+    registry::save(Some(&path), &file).unwrap();
+
+    let rec = Recorder::new();
+    let start_err = w.start(repo.path(), &runner, &rec).unwrap_err();
+    assert_eq!(start_err.code(), Some(Code::RunnerNotReady));
+
+    let reconnect_err = w.service.reconnect("0123456789abcdef", &rec).unwrap_err();
+    assert_eq!(reconnect_err.code(), Some(Code::RunnerNotReady));
+
+    let stop_err = w.service.stop("0123456789abcdef").unwrap_err();
+    assert_eq!(stop_err.code(), Some(Code::RunnerNotReady));
+
+    assert_eq!(rec.count(), 0, "no tab should ever be spawned");
 }

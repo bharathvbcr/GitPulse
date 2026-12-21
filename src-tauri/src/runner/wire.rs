@@ -170,6 +170,7 @@ pub const PROBE_WAYLODE_MCP_VERSION: &str = "waylode_mcp_version";
 pub const PROBE_WAYLODE_PTYD_PATH: &str = "waylode_ptyd_path";
 pub const PROBE_WAYLODE_PTYD_VERSION: &str = "waylode_ptyd_version";
 pub const PROBE_WAYLODE_PTYD_CONNECT: &str = "waylode_ptyd_connect";
+pub const PROBE_WAYLODE_PTYD_SESSION: &str = "waylode_ptyd_session";
 /// `ok`, or `missing:<names>`: whether PATH set to the login PATH alone finds
 /// the helpers `start.sh` runs.
 pub const PROBE_LOGIN_PATH_HELPERS: &str = "login_path_helpers";
@@ -269,6 +270,7 @@ mod tests {
         assert_eq!(PROBE_WAYLODE_PTYD_PATH, "waylode_ptyd_path");
         assert_eq!(PROBE_WAYLODE_PTYD_VERSION, "waylode_ptyd_version");
         assert_eq!(PROBE_WAYLODE_PTYD_CONNECT, "waylode_ptyd_connect");
+        assert_eq!(PROBE_WAYLODE_PTYD_SESSION, "waylode_ptyd_session");
 
         let sid = "0123456789abcdef";
         assert!(is_session_id(sid) && !is_session_id("0123456789ABCDEF") && !is_session_id("x'y"));
@@ -351,6 +353,7 @@ mod tests {
                     PROBE_WAYLODE_PTYD_PATH.to_string(),
                     PROBE_WAYLODE_PTYD_VERSION.to_string(),
                     PROBE_WAYLODE_PTYD_CONNECT.to_string(),
+                    PROBE_WAYLODE_PTYD_SESSION.to_string(),
                     PROBE_LOGIN_PATH_HELPERS.to_string(),
                     format!("runner_dir=\"$HOME/{RUNNER_DIR}\""),
                     format!("printf '{PROBE_BEGIN}\\n'"),

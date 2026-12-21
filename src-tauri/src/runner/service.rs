@@ -772,33 +772,58 @@ impl RunnerService {
         Ok(())
     }
 
-    /// The tmux session names (`gp-<sid>` without the prefix) the runner holds.
+    /// The live runner session ids the runner holds, queried via `tmux` when
+    /// available or `waylode-ptyd session list` on `tmux`-less runners.
     fn list_tmux(
         &self,
         env: &SshEnv,
         alias: &str,
         tools: &Tools,
     ) -> Result<BTreeSet<String>, RunnerRefusal> {
-        let remote = format!(
-            "{} -L {} list-sessions",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET
-        );
+        if !tools.tmux.is_empty() {
+            let remote = format!(
+                "{} -L {} list-sessions",
+                sh_quote(&tools.tmux)?,
+                wire::TMUX_SOCKET
+            );
+            let argv = ssh::batch_argv(env, alias, &remote)?;
+            let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
+            return match run.status {
+                0 => Ok(String::from_utf8_lossy(&run.stdout)
+                    .lines()
+                    .filter_map(|line| line.split(':').next())
+                    .filter_map(wire::sid_of_tmux_session)
+                    .filter(|sid| is_session_id(sid))
+                    .map(str::to_string)
+                    .collect()),
+                1 if no_tmux_server(&run.stderr) => Ok(BTreeSet::new()),
+                _ => Err(run.check("Listing tmux sessions").err().unwrap_or_else(|| {
+                    refuse(Code::RemoteFailed, "Listing tmux sessions failed.")
+                })),
+            };
+        }
+        let Some(ptyd) = tools.waylode_ptyd.as_deref().filter(|p| !p.is_empty()) else {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "Neither tmux nor waylode-ptyd is recorded for this runner; probe it again.",
+            ));
+        };
+        let remote = ssh::ptyd_list_command(ptyd)?;
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?;
         match run.status {
             0 => Ok(String::from_utf8_lossy(&run.stdout)
                 .lines()
-                .filter_map(|line| line.split(':').next())
-                .filter_map(wire::sid_of_tmux_session)
+                .map(str::trim)
                 .filter(|sid| is_session_id(sid))
                 .map(str::to_string)
                 .collect()),
-            1 if no_tmux_server(&run.stderr) => Ok(BTreeSet::new()),
             _ => Err(run
-                .check("Listing tmux sessions")
+                .check("Listing waylode-ptyd sessions")
                 .err()
-                .unwrap_or_else(|| refuse(Code::RemoteFailed, "Listing tmux sessions failed."))),
+                .unwrap_or_else(|| {
+                    refuse(Code::RemoteFailed, "Listing waylode-ptyd sessions failed.")
+                })),
         }
     }
 
@@ -809,16 +834,50 @@ impl RunnerService {
         tools: &Tools,
         sid: &str,
     ) -> Result<StopFound, RunnerRefusal> {
-        let remote = format!(
-            "{} -L {} kill-session -t {}",
-            sh_quote(&tools.tmux)?,
-            wire::TMUX_SOCKET,
-            sh_quote(&wire::tmux_session(sid))?
-        );
+        if !tools.tmux.is_empty() {
+            let remote = format!(
+                "{} -L {} kill-session -t {}",
+                sh_quote(&tools.tmux)?,
+                wire::TMUX_SOCKET,
+                sh_quote(&wire::tmux_session(sid))?
+            );
+            let argv = ssh::batch_argv(env, alias, &remote)?;
+            let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
+                Ok(run) => run,
+                // ssh could not run or timed out: the runner was not reached.
+                Err(error) => return Ok(StopFound::Unreachable(error.message)),
+            };
+            return match run.status {
+                0 => Ok(StopFound::Stopped),
+                255 => Ok(StopFound::Unreachable(
+                    ssh::classify_failure(&run.stderr).message,
+                )),
+                1 if no_tmux_server(&run.stderr)
+                    || run
+                        .stderr
+                        .to_ascii_lowercase()
+                        .contains("can't find session") =>
+                {
+                    Ok(StopFound::NotRunning)
+                }
+                _ => Err(run
+                    .check("Stopping the tmux session")
+                    .err()
+                    .unwrap_or_else(|| {
+                        refuse(Code::RemoteFailed, "Stopping the tmux session failed.")
+                    })),
+            };
+        }
+        let Some(ptyd) = tools.waylode_ptyd.as_deref().filter(|p| !p.is_empty()) else {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "Neither tmux nor waylode-ptyd is recorded for this runner; probe it again.",
+            ));
+        };
+        let remote = ssh::ptyd_kill_command(ptyd, sid)?;
         let argv = ssh::batch_argv(env, alias, &remote)?;
         let run = match ssh::run(env, &argv, None, KILL_TIMEOUT, ssh::MAX_OUTPUT) {
             Ok(run) => run,
-            // ssh could not run or timed out: the runner was not reached.
             Err(error) => return Ok(StopFound::Unreachable(error.message)),
         };
         match run.status {
@@ -826,19 +885,15 @@ impl RunnerService {
             255 => Ok(StopFound::Unreachable(
                 ssh::classify_failure(&run.stderr).message,
             )),
-            1 if no_tmux_server(&run.stderr)
-                || run
-                    .stderr
-                    .to_ascii_lowercase()
-                    .contains("can't find session") =>
-            {
-                Ok(StopFound::NotRunning)
-            }
+            1 if no_ptyd_session(&run.stderr) => Ok(StopFound::NotRunning),
             _ => Err(run
-                .check("Stopping the tmux session")
+                .check("Stopping the waylode-ptyd session")
                 .err()
                 .unwrap_or_else(|| {
-                    refuse(Code::RemoteFailed, "Stopping the tmux session failed.")
+                    refuse(
+                        Code::RemoteFailed,
+                        "Stopping the waylode-ptyd session failed.",
+                    )
                 })),
         }
     }
@@ -2139,9 +2194,21 @@ impl RunnerService {
         current: Option<&approval::Current>,
     ) -> Result<TabSpec, RunnerRefusal> {
         let env = self.env_for(runner);
-        let remote = match tab {
-            TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
-            TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+        let remote = if !tools.tmux.is_empty() {
+            match tab {
+                TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
+                TabKind::Later => ssh::reattach_command(&tools.tmux, &session.id)?,
+            }
+        } else if let Some(ptyd) = tools.waylode_ptyd.as_deref().filter(|p| !p.is_empty()) {
+            match tab {
+                TabKind::First => ssh::ptyd_start_command(ptyd, &session.id)?,
+                TabKind::Later => ssh::ptyd_attach_command(ptyd, &session.id)?,
+            }
+        } else {
+            return Err(refuse(
+                Code::RunnerNotReady,
+                "Neither tmux nor waylode-ptyd is recorded for this runner; probe it again.",
+            ));
         };
         let mut args: Vec<String> = Vec::new();
         // `env -u` for every GITPULSE_* name the terminal sets and every one the
@@ -4099,6 +4166,15 @@ fn no_tmux_server(stderr: &str) -> bool {
     let lower = stderr.to_ascii_lowercase();
     lower.contains("no server running on")
         || (lower.contains("error connecting to") && lower.contains("(no such file or directory)"))
+}
+
+/// Whether `waylode-ptyd session kill`'s stderr says the target session is not
+/// running (missing daemon socket or session already ended/not found).
+fn no_ptyd_session(stderr: &str) -> bool {
+    let lower = stderr.to_ascii_lowercase();
+    lower.contains("not found")
+        || lower.contains("has ended")
+        || lower.contains("no such file or directory")
 }
 
 /// A failed git transfer over ssh, mapped to the code that names why.

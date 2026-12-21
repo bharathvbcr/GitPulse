@@ -1,0 +1,93 @@
+#!/bin/sh
+# Test double for waylode-ptyd session subcommands, enough for GitPulse's
+# tmux-less runner tests. Used only by the runner tests.
+#
+# State is one pid file per session under $HOME/.fake-ptyd. A session is live
+# while the pid in its file is.
+
+state="$HOME/.fake-ptyd"
+mkdir -p "$state"
+
+if [ "$1" = "--help" ] || [ "$1" = "-h" ]; then
+  cat <<'EOF'
+waylode-ptyd — Waylode terminal host daemon
+
+USAGE:
+    waylode-ptyd --dir <path> [--idle-exit <secs>] [--runner-sessions]
+    waylode-ptyd connect --dir <path>
+    waylode-ptyd session start <sid> -- <cmd> [args...]
+    waylode-ptyd session attach <sid>
+    waylode-ptyd session list
+    waylode-ptyd session kill <sid>
+EOF
+  exit 0
+fi
+
+alive() {
+  [ -f "$state/$1.pid" ] && kill -0 "$(cat "$state/$1.pid")" 2>/dev/null
+}
+
+if [ "$1" != "session" ]; then
+  echo "fake-waylode-ptyd: unsupported command $1" >&2
+  exit 2
+fi
+shift
+
+sub=$1
+shift
+
+case "$sub" in
+  start)
+    sid=$1
+    shift
+    if [ "$1" = "--" ]; then
+      shift
+    fi
+    if alive "$sid"; then
+      echo "attached $sid"
+      exit 0
+    fi
+    echo $$ > "$state/$sid.pid"
+    "$@"
+    rc=$?
+    rm -f "$state/$sid.pid"
+    exit $rc
+    ;;
+  attach)
+    sid=$1
+    if alive "$sid"; then
+      echo "attached $sid"
+      exit 0
+    fi
+    echo "waylode-ptyd: session not found: $sid" >&2
+    exit 1
+    ;;
+  list)
+    if [ -f "$HOME/.fake-ptyd-error" ]; then
+      cat "$HOME/.fake-ptyd-error" >&2
+      exit 1
+    fi
+    for f in "$state"/*.pid; do
+      [ -e "$f" ] || continue
+      sid=$(basename "$f" .pid)
+      if alive "$sid"; then
+        echo "$sid"
+      fi
+    done
+    exit 0
+    ;;
+  kill)
+    sid=$1
+    if alive "$sid"; then
+      kill "$(cat "$state/$sid.pid")"
+      rm -f "$state/$sid.pid"
+      exit 0
+    fi
+    echo "waylode-ptyd: session not found: $sid" >&2
+    exit 1
+    ;;
+  *)
+    echo "fake-waylode-ptyd: unsupported session subcommand $sub" >&2
+    exit 2
+    ;;
+esac

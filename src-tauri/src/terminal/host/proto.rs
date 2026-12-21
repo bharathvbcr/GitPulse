@@ -160,6 +160,27 @@ pub enum Request {
     /// Returns orchestration lineage, session token hashes (RAM-only), telemetry,
     /// and `AgentSessionMeta` for live sessions held by `gitpulse-ptyd`.
     OrchestrationSnapshot,
+    /// Runner CLI: start a detached-capable session and attach this connection
+    /// directly as its sole view (only admitted by runner-mode daemons).
+    CliStart {
+        session: String,
+        cwd: String,
+        rows: u16,
+        cols: u16,
+        program: String,
+        #[serde(default)]
+        args: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        env: Option<std::collections::HashMap<String, String>>,
+    },
+    /// Runner CLI: attach this connection to an existing session, replacing
+    /// any stale CLI attachment for that session (only admitted by runner-mode
+    /// daemons).
+    CliAttach {
+        session: String,
+        rows: u16,
+        cols: u16,
+    },
 }
 
 /// A request with the id its reply will carry.

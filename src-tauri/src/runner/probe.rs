@@ -22,7 +22,7 @@ use super::wire::{
     PROBE_CLAUDE_AUTH_EXIT, PROBE_CLAUDE_PLUGINS, PROBE_CLAUDE_PLUGIN_EXIT,
     PROBE_LOGIN_PATH_HELPERS, PROBE_WAYLODE_HOOK_PATH, PROBE_WAYLODE_HOOK_VERSION,
     PROBE_WAYLODE_MCP_PATH, PROBE_WAYLODE_MCP_VERSION, PROBE_WAYLODE_PTYD_CONNECT,
-    PROBE_WAYLODE_PTYD_PATH, PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
+    PROBE_WAYLODE_PTYD_PATH, PROBE_WAYLODE_PTYD_SESSION, PROBE_WAYLODE_PTYD_VERSION, RUNNER_DIR,
 };
 use std::collections::BTreeMap;
 
@@ -229,43 +229,55 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
     };
     checks.push(git_check);
 
-    // waylode-ptyd connect: when present and supporting `connect`, it serves as
-    // the remote terminal transport so tmux becomes optional.
+    // waylode-ptyd: when present and supporting both `connect` and `session`,
+    // it serves as the remote terminal transport so tmux becomes optional.
     let ptyd_path = facts.get(PROBE_WAYLODE_PTYD_PATH);
     let ptyd_connect = facts.get(PROBE_WAYLODE_PTYD_CONNECT);
-    let has_ptyd_connect = ptyd_path.is_some_and(|p| !p.is_empty()) && ptyd_connect == Some("yes");
-    checks.push(match (ptyd_path, ptyd_connect) {
-        (None, _) => not_reported("waylode_ptyd", false, "waylode-ptyd"),
-        (Some(""), _) => check(
+    let ptyd_session = facts.get(PROBE_WAYLODE_PTYD_SESSION);
+    let has_ptyd_session = ptyd_path.is_some_and(|p| !p.is_empty())
+        && ptyd_connect == Some("yes")
+        && ptyd_session == Some("yes");
+    checks.push(match (ptyd_path, ptyd_connect, ptyd_session) {
+        (None, _, _) => not_reported("waylode_ptyd", false, "waylode-ptyd"),
+        (Some(""), _, _) => check(
             "waylode_ptyd",
             false,
             CheckStatus::NotRun,
             "waylode-ptyd was not found on the runner's login PATH; tmux is required.",
         ),
-        (Some(_), Some("yes")) => {
+        (Some(_), Some("yes"), Some("yes")) => {
             let detail = match facts
                 .get(PROBE_WAYLODE_PTYD_VERSION)
                 .filter(|v| !v.is_empty())
             {
-                Some(version) => format!("waylode-ptyd ({}) supports `connect`.", clip(version)),
-                None => "waylode-ptyd supports `connect`.".to_string(),
+                Some(version) => format!(
+                    "waylode-ptyd ({}) supports `connect` and `session`.",
+                    clip(version)
+                ),
+                None => "waylode-ptyd supports `connect` and `session`.".to_string(),
             };
             check("waylode_ptyd", false, CheckStatus::Pass, detail)
         }
-        (Some(_), Some("no")) => check(
+        (Some(_), Some("no"), _) => check(
             "waylode_ptyd",
             false,
             CheckStatus::Fail,
             "waylode-ptyd was found but does not support `waylode-ptyd connect`.",
         ),
-        (Some(_), _) => not_reported(
+        (Some(_), Some("yes"), Some("no")) => check(
             "waylode_ptyd",
             false,
-            "whether waylode-ptyd supports `connect`",
+            CheckStatus::Fail,
+            "waylode-ptyd was found but does not support `waylode-ptyd session` subcommands; update waylode-ptyd or install tmux.",
+        ),
+        (Some(_), _, _) => not_reported(
+            "waylode_ptyd",
+            false,
+            "whether waylode-ptyd supports `connect` and `session`",
         ),
     });
 
-    let tmux_required = !has_ptyd_connect;
+    let tmux_required = !has_ptyd_session;
     checks.push(match (facts.get("tmux_path"), facts.get("tmux_version")) {
         (None, _) => not_reported("tmux", tmux_required, "tmux"),
         (Some(""), _) => check(
@@ -279,7 +291,7 @@ pub fn evaluate(facts: &Facts, at: String) -> Evaluated {
             if tmux_required {
                 "tmux was not found on the runner's login PATH."
             } else {
-                "tmux was not found, but waylode-ptyd connect is available."
+                "tmux was not found, but waylode-ptyd session transport is available."
             },
         ),
         (Some(_), None) => not_reported("tmux", tmux_required, "tmux's version"),
@@ -682,11 +694,12 @@ fn tools_from(facts: &Facts) -> Result<Tools, String> {
         Some(value) if is_remote_text(value) => value.to_string(),
         other => return Err(format!("login_path is '{}'", clip(other.unwrap_or("")))),
     };
-    let has_ptyd_connect = facts
+    let has_ptyd_session = facts
         .get(PROBE_WAYLODE_PTYD_PATH)
         .is_some_and(|p| !p.is_empty())
-        && facts.get(PROBE_WAYLODE_PTYD_CONNECT) == Some("yes");
-    let waylode_ptyd = if has_ptyd_connect {
+        && facts.get(PROBE_WAYLODE_PTYD_CONNECT) == Some("yes")
+        && facts.get(PROBE_WAYLODE_PTYD_SESSION) == Some("yes");
+    let waylode_ptyd = if has_ptyd_session {
         optional(PROBE_WAYLODE_PTYD_PATH)?
     } else {
         None
@@ -1306,6 +1319,7 @@ mod tests {
         pairs.push((PROBE_WAYLODE_PTYD_PATH, "/usr/local/bin/waylode-ptyd"));
         pairs.push((PROBE_WAYLODE_PTYD_VERSION, "waylode-ptyd 0.1.0"));
         pairs.push((PROBE_WAYLODE_PTYD_CONNECT, "yes"));
+        pairs.push((PROBE_WAYLODE_PTYD_SESSION, "yes"));
 
         let e = eval(&pairs);
         assert!(e.probe.ready, "{:?}", e.probe.checks);
@@ -1313,7 +1327,7 @@ mod tests {
         let tmux = e.probe.checks.iter().find(|c| c.id == "tmux").unwrap();
         assert!(
             !tmux.required,
-            "tmux must be optional when waylode-ptyd connect is present"
+            "tmux must be optional when waylode-ptyd connect and session are present"
         );
         let tools = e
             .tools
@@ -1326,12 +1340,36 @@ mod tests {
     }
 
     #[test]
+    fn waylode_ptyd_without_session_keeps_tmux_required() {
+        for session_val in [Some("no"), None] {
+            let mut pairs = without(&without(&good(), "tmux_path"), "tmux_version");
+            pairs.push(("tmux_path", ""));
+            pairs.push((PROBE_WAYLODE_PTYD_PATH, "/usr/local/bin/waylode-ptyd"));
+            pairs.push((PROBE_WAYLODE_PTYD_VERSION, "waylode-ptyd 0.1.0"));
+            pairs.push((PROBE_WAYLODE_PTYD_CONNECT, "yes"));
+            if let Some(val) = session_val {
+                pairs.push((PROBE_WAYLODE_PTYD_SESSION, val));
+            }
+
+            let e = eval(&pairs);
+            assert!(
+                !e.probe.ready,
+                "without session support ({session_val:?}), tmux must stay required"
+            );
+            let tmux = e.probe.checks.iter().find(|c| c.id == "tmux").unwrap();
+            assert!(tmux.required);
+            assert!(e.tools.is_none());
+        }
+    }
+
+    #[test]
     fn waylode_ptyd_without_connect_keeps_tmux_required() {
         let mut pairs = without(&without(&good(), "tmux_path"), "tmux_version");
         pairs.push(("tmux_path", ""));
         pairs.push((PROBE_WAYLODE_PTYD_PATH, "/usr/local/bin/waylode-ptyd"));
         pairs.push((PROBE_WAYLODE_PTYD_VERSION, "waylode-ptyd 0.1.0"));
         pairs.push((PROBE_WAYLODE_PTYD_CONNECT, "no"));
+        pairs.push((PROBE_WAYLODE_PTYD_SESSION, "yes"));
 
         let e = eval(&pairs);
         assert!(

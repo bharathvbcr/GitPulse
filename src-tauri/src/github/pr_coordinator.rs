@@ -1296,6 +1296,23 @@ mod tests {
             pending_checks: Vec::new(),
             warnings: Vec::new(),
             blockers: Vec::new(),
+            collision_radar: crate::github::pr_preflight::PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: crate::github::pr_preflight::PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
+                reason: None,
+            },
         }
     }
 

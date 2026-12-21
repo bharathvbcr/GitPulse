@@ -2443,6 +2443,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             launcher_kind,
             provider.to_owned(),
             args,
+            None,
             crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
             observer,
             None,

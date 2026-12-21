@@ -107,9 +107,14 @@ home="$FAKE_RUNNERS/$alias_/home"
 mkdir -p "$home"
 cd "$home" || exit 255
 HOME="$home"
-PATH="$FAKE_RUNNERS/$alias_/bin:$PATH"
+if [ -d "$FAKE_RUNNERS/$alias_/sysbin" ]; then
+  PATH="$FAKE_RUNNERS/$alias_/bin:$FAKE_RUNNERS/$alias_/sysbin"
+  FAKE_LOGIN_PATH="$PATH"
+else
+  PATH="$FAKE_RUNNERS/$alias_/bin:$PATH"
+  FAKE_LOGIN_PATH="$FAKE_RUNNERS/$alias_/bin:/usr/bin:/bin"
+fi
 SHELL="$FAKE_RUNNERS/$alias_/bin/login-shell"
-FAKE_LOGIN_PATH="$FAKE_RUNNERS/$alias_/bin:/usr/bin:/bin"
 export HOME PATH SHELL FAKE_LOGIN_PATH
 # A machine whose tmux must not share the person's own tmux socket (the one
 # test that runs a real tmux) names a private directory for it.

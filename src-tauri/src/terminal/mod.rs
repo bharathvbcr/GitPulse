@@ -5773,7 +5773,7 @@ pub(in crate::terminal) fn engine_start_session(
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<dyn SessionObserver>>,
 ) -> Result<Started, CommandError> {
-    start_session_with(engine, request, output, events, observer)
+    start_session_with(engine, request, output, events, observer, false)
 }
 
 /// [`engine_start_session`] for a session nobody observes: the terminal host's.
@@ -5786,7 +5786,45 @@ pub(in crate::terminal) fn engine_start_unobserved(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
 ) -> Result<Started, CommandError> {
-    start_session_with::<NoObserver>(engine, request, output, events, None)
+    start_session_with::<NoObserver>(engine, request, output, events, None, false)
+}
+
+/// Starts a remote runner CLI session (`waylode-ptyd session start`) in an
+/// existing absolute working directory without requiring desktop
+/// `repository_trust` entries on a headless host. Only reachable from the
+/// runner-mode `waylode-ptyd` daemon (`serve_runner`).
+#[cfg(unix)]
+pub(in crate::terminal) fn engine_start_runner_session(
+    engine: &Engine,
+    request: SpawnRequest,
+    output: OutputSink,
+    events: Arc<dyn SessionEvents>,
+) -> Result<Started, CommandError> {
+    start_session_with::<NoObserver>(engine, request, output, events, None, true)
+}
+
+#[cfg(unix)]
+fn resolve_runner_cwd(
+    place: &Place,
+) -> Result<(std::path::PathBuf, std::path::PathBuf), CommandError> {
+    let raw = match place {
+        Place::Task { cwd } => cwd.as_str(),
+        Place::Repo { repo_path, .. } => repo_path.as_str(),
+    };
+    if raw.is_empty() || raw.contains('\0') || raw.chars().any(|c| c.is_control()) {
+        return Err("Invalid working directory".into());
+    }
+    let path = std::path::Path::new(raw);
+    if !path.is_absolute() {
+        return Err("Working directory must be absolute".into());
+    }
+    let canonical = path
+        .canonicalize()
+        .map_err(|e| format!("Cannot access directory '{raw}': {e}"))?;
+    if !canonical.is_dir() {
+        return Err(format!("Not a directory: {}", canonical.display()).into());
+    }
+    Ok((canonical.clone(), canonical))
 }
 
 fn start_session_with<O: SessionObserver + ?Sized + 'static>(
@@ -5795,6 +5833,7 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     output: OutputSink,
     events: Arc<dyn SessionEvents>,
     observer: Option<Arc<O>>,
+    allow_runner_cwd: bool,
 ) -> Result<Started, CommandError> {
     let SpawnRequest {
         session_id,
@@ -5833,7 +5872,19 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         return Err("Invalid task run id".into());
     }
     validate_pty_options(program.as_deref(), args.as_deref(), env.as_ref())?;
-    let (repo, start) = place.resolve()?;
+    let (repo, start) = {
+        #[cfg(unix)]
+        if allow_runner_cwd {
+            resolve_runner_cwd(&place)?
+        } else {
+            place.resolve()?
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = allow_runner_cwd;
+            place.resolve()?
+        }
+    };
     if engine.lock_sessions().contains_key(&session_id) {
         return Err(format!("Terminal session '{session_id}' already exists").into());
     }
@@ -8147,8 +8198,9 @@ pub(in crate::terminal) mod engine {
     #[cfg(unix)]
     pub(in crate::terminal) use super::{
         engine_hosted_session_snapshot as hosted_session_snapshot,
-        engine_session_telemetry as session_telemetry, engine_start_unobserved as start_unobserved,
-        engine_write_pty_bytes as write_pty_bytes,
+        engine_session_telemetry as session_telemetry,
+        engine_start_runner_session as start_runner_session,
+        engine_start_unobserved as start_unobserved, engine_write_pty_bytes as write_pty_bytes,
     };
 }
 

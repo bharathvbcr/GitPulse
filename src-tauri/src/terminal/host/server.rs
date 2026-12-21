@@ -316,6 +316,26 @@ fn link_sink(link: Arc<Link>) -> OutputSink {
     .relayed_to_views()
 }
 
+/// Output sink bound to a single CLI session connection, allowing multiple
+/// concurrent SSH tabs to attach to distinct sessions on one runner daemon.
+fn conn_sink(conn: Arc<Conn>) -> OutputSink {
+    OutputSink::from_fn(move |session, data| match data {
+        Some(bytes) => conn.send(
+            &HostFrame::Output {
+                session: session.to_owned(),
+            },
+            bytes,
+        ),
+        None => conn.send(
+            &HostFrame::End {
+                session: session.to_owned(),
+            },
+            &[],
+        ),
+    })
+    .relayed_to_views()
+}
+
 /// What a session stopped by the host's own signal hook ended with. The
 /// system (a restart, a logout, `kill`) stopped the host, so the session
 /// ended without the person asking: the ledger offers it to reopen.
@@ -334,6 +354,7 @@ fn mark_signalled(payload: &mut crate::terminal::TerminalExitPayload, signalled:
 /// One session's events, as frames to the app, and its exit on disk first.
 struct HostEvents {
     link: Arc<Link>,
+    cli_attachments: Arc<Mutex<HashMap<String, Arc<Conn>>>>,
     receipts: Arc<Receipts>,
     run_id: Option<String>,
     /// Set by the signal hook before it stops the sessions.
@@ -369,7 +390,15 @@ impl SessionEvents for HostEvents {
         if let Err(error) = self.receipts.exited(&ended) {
             log::error!(target: "terminal_host", "a session's exit could not be recorded: {error}");
         }
-        if let Err(error) = self.link.send(&HostFrame::Exit { ended }, &[]) {
+        let cli_conn = self
+            .cli_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&ended.payload.id)
+            .cloned();
+        if let Some(conn) = cli_conn {
+            let _ = conn.send(&HostFrame::Exit { ended }, &[]);
+        } else if let Err(error) = self.link.send(&HostFrame::Exit { ended }, &[]) {
             log::info!(target: "terminal_host", "a session ended with no app to tell; its receipt is kept: {error}");
         }
     }
@@ -378,6 +407,11 @@ impl SessionEvents for HostEvents {
 struct Host {
     engine: Engine,
     link: Arc<Link>,
+    /// Whether this daemon serves runner CLI subcommands (`list`/`kill`/
+    /// `CliStart`/`CliAttach`) in addition to the single desktop app.
+    allow_cli_sessions: bool,
+    /// Per-session active CLI connections (`session_id -> Conn`).
+    cli_attachments: Arc<Mutex<HashMap<String, Arc<Conn>>>>,
     receipts: Arc<Receipts>,
     /// Each session's saved output, or why the store could not be opened: a
     /// host that cannot keep transcripts still holds terminals, and says so
@@ -395,6 +429,16 @@ struct Host {
     /// Set by the signal hook before it stops every session, so their exits
     /// say the system stopped them ([`HOST_SIGNALLED`]).
     signalled: Arc<AtomicBool>,
+}
+
+struct CliStartSpec {
+    session: String,
+    cwd: String,
+    rows: u16,
+    cols: u16,
+    program: String,
+    args: Vec<String>,
+    env: Option<HashMap<String, String>>,
 }
 
 impl Host {
@@ -443,6 +487,7 @@ impl Host {
                 }
                 let events = Arc::new(HostEvents {
                     link: self.link.clone(),
+                    cli_attachments: self.cli_attachments.clone(),
                     receipts: self.receipts.clone(),
                     run_id: request.run_id.clone(),
                     signalled: self.signalled.clone(),
@@ -552,6 +597,8 @@ impl Host {
             }
             Request::Hello { .. }
             | Request::Retire
+            | Request::CliStart { .. }
+            | Request::CliAttach { .. }
             | Request::Write { .. }
             | Request::Resize { .. }
             | Request::Ack { .. }
@@ -566,7 +613,10 @@ impl Host {
     /// close waiting out its hangup grace never holds up typing.
     fn dispatch(self: &Arc<Self>, conn: &Arc<Conn>, id: u64, request: Request, payload: Vec<u8>) {
         match request {
-            Request::Hello { .. } | Request::Retire => conn.reply(
+            Request::Hello { .. }
+            | Request::Retire
+            | Request::CliStart { .. }
+            | Request::CliAttach { .. } => conn.reply(
                 id,
                 Err("this connection has already introduced itself".into()),
             ),
@@ -686,6 +736,191 @@ impl Host {
         }
         log::info!(target: "terminal_host", "the app disconnected; {detached} session(s) left running");
     }
+
+    fn cli_has_attachments(&self) -> bool {
+        !self
+            .cli_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .is_empty()
+    }
+
+    fn cli_start(&self, conn: &Arc<Conn>, spec: CliStartSpec) -> Result<serde_json::Value, String> {
+        let CliStartSpec {
+            session,
+            cwd,
+            rows,
+            cols,
+            program,
+            args,
+            env,
+        } = spec;
+        if self.engine.lock_sessions().contains_key(&session) {
+            return Err(format!("Terminal session '{session}' already exists"));
+        }
+        self.receipts.spawned(&session, None, &program, &cwd)?;
+        if let Ok(transcripts) = &self.transcripts {
+            match transcripts.arm(&session, None) {
+                Ok(tap) => self.engine.ring_taps.arm(&session, tap),
+                Err(ArmError::Duplicate) => {
+                    return Err(format!("Terminal session '{session}' already exists"))
+                }
+                Err(ArmError::Closed) => {
+                    log::warn!(target: "terminal_host", "a session starts without a transcript: the store has stopped")
+                }
+            }
+        }
+        // Register the CLI connection before starting so an immediate exit
+        // still routes `HostFrame::Exit` to this connection.
+        self.cli_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session.clone(), conn.clone());
+        let events = Arc::new(HostEvents {
+            link: self.link.clone(),
+            cli_attachments: self.cli_attachments.clone(),
+            receipts: self.receipts.clone(),
+            run_id: None,
+            signalled: self.signalled.clone(),
+        });
+        let request = crate::terminal::SpawnRequest {
+            session_id: session.clone(),
+            place: Place::Task { cwd },
+            rows,
+            cols,
+            program: Some(program),
+            args: Some(args),
+            env,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+        match engine::start_runner_session(&self.engine, request, conn_sink(conn.clone()), events) {
+            Ok(started) => {
+                let (process, process_error) = match started.process {
+                    Ok(process) => (Some(process), None),
+                    Err(error) => (None, Some(error)),
+                };
+                json(proto::SpawnReply {
+                    spawned: started.spawned,
+                    process,
+                    process_error,
+                })
+            }
+            Err(error) => {
+                self.cli_attachments
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .remove(&session);
+                self.engine.ring_taps.disarm(&session);
+                if !self.engine.lock_sessions().contains_key(&session) {
+                    self.receipts.discard(&session);
+                    if let Ok(transcripts) = &self.transcripts {
+                        transcripts.discard(&session);
+                    }
+                }
+                Err(error.into_message())
+            }
+        }
+    }
+
+    fn cli_attach(
+        &self,
+        conn: &Arc<Conn>,
+        session: &str,
+        rows: u16,
+        cols: u16,
+    ) -> Result<serde_json::Value, String> {
+        let prev = self
+            .cli_attachments
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(session.to_string(), conn.clone());
+        if let Some(prev_conn) = prev {
+            prev_conn.close();
+            let _ = engine::detach_session(&self.engine, session);
+        }
+        match engine::attach_session(&self.engine, session, rows, cols, conn_sink(conn.clone())) {
+            Ok(spawned) => json(spawned),
+            Err(err) => {
+                let mut map = self
+                    .cli_attachments
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if map.get(session).is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                    map.remove(session);
+                }
+                Err(err)
+            }
+        }
+    }
+
+    fn cli_disconnected(&self, conn: &Arc<Conn>, session: &str) {
+        conn.close();
+        let was_owner = {
+            let mut map = self
+                .cli_attachments
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            if map.get(session).is_some_and(|c| Arc::ptr_eq(c, conn)) {
+                map.remove(session);
+                true
+            } else {
+                false
+            }
+        };
+        if was_owner {
+            let _ = engine::detach_session(&self.engine, session);
+        }
+        self.wake.notify();
+    }
+
+    fn dispatch_cli(
+        self: &Arc<Self>,
+        conn: &Arc<Conn>,
+        bound_session: &str,
+        id: u64,
+        request: Request,
+        payload: Vec<u8>,
+    ) {
+        match request {
+            Request::Write { session } if session == bound_session => {
+                self.dispatch(conn, id, Request::Write { session }, payload);
+            }
+            Request::Resize {
+                session,
+                rows,
+                cols,
+            } if session == bound_session => {
+                self.dispatch(
+                    conn,
+                    id,
+                    Request::Resize {
+                        session,
+                        rows,
+                        cols,
+                    },
+                    payload,
+                );
+            }
+            Request::Ack { session, bytes } if session == bound_session => {
+                self.dispatch(conn, id, Request::Ack { session, bytes }, payload);
+            }
+            Request::Detach { session } if session == bound_session => {
+                self.dispatch(conn, id, Request::Detach { session }, payload);
+            }
+            _ => conn.reply(
+                id,
+                Err(
+                    "only Write, Resize, Ack, and Detach for the attached session are allowed"
+                        .into(),
+                ),
+            ),
+        }
+    }
 }
 
 fn operation_label(request: &Request) -> &'static str {
@@ -723,46 +958,84 @@ fn serve_connection(host: Arc<Host>, stream: UnixStream, introducing: Introducin
         }
     };
     let mut reader = BufReader::new(stream);
-    let introduced = introduce(&host, &conn, &mut reader);
+    let mode = introduce(&host, &conn, &mut reader);
     drop(introducing);
-    if !introduced {
-        conn.close();
-        return;
-    }
-    struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
-    impl Drop for ActiveConn<'_> {
-        fn drop(&mut self) {
-            self.0.disconnected(self.1);
+    match mode {
+        IntroMode::Done => {
+            conn.close();
+        }
+        IntroMode::App => {
+            struct ActiveConn<'a>(&'a Host, &'a Arc<Conn>);
+            impl Drop for ActiveConn<'_> {
+                fn drop(&mut self) {
+                    self.0.disconnected(self.1);
+                }
+            }
+            let _active = ActiveConn(&host, &conn);
+            loop {
+                let frame = match proto::read_frame(&mut reader) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::warn!(target: "terminal_host", "the app's connection ended: {error}");
+                        break;
+                    }
+                };
+                match proto::decode::<Envelope>(&frame.0) {
+                    Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
+                    Err(error) => {
+                        // A frame this host cannot read means the two do not speak the
+                        // same protocol after all; carrying on would guess.
+                        log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
+                        break;
+                    }
+                }
+            }
+        }
+        IntroMode::CliSession(session) => {
+            struct ActiveCliConn<'a>(&'a Host, &'a Arc<Conn>, &'a str);
+            impl Drop for ActiveCliConn<'_> {
+                fn drop(&mut self) {
+                    self.0.cli_disconnected(self.1, self.2);
+                }
+            }
+            let _active = ActiveCliConn(&host, &conn, &session);
+            loop {
+                let frame = match proto::read_frame(&mut reader) {
+                    Ok(Some(frame)) => frame,
+                    Ok(None) => break,
+                    Err(error) => {
+                        log::debug!(target: "terminal_host", "CLI session connection ended: {error}");
+                        break;
+                    }
+                };
+                match proto::decode::<Envelope>(&frame.0) {
+                    Ok(envelope) => {
+                        host.dispatch_cli(&conn, &session, envelope.id, envelope.request, frame.1)
+                    }
+                    Err(error) => {
+                        log::warn!(target: "terminal_host", "an unreadable CLI request ended the connection: {error}");
+                        break;
+                    }
+                }
+            }
         }
     }
-    let _active = ActiveConn(&host, &conn);
-    loop {
-        let frame = match proto::read_frame(&mut reader) {
-            Ok(Some(frame)) => frame,
-            Ok(None) => break,
-            Err(error) => {
-                log::warn!(target: "terminal_host", "the app's connection ended: {error}");
-                break;
-            }
-        };
-        match proto::decode::<Envelope>(&frame.0) {
-            Ok(envelope) => host.dispatch(&conn, envelope.id, envelope.request, frame.1),
-            Err(error) => {
-                // A frame this host cannot read means the two do not speak the
-                // same protocol after all; carrying on would guess.
-                log::warn!(target: "terminal_host", "an unreadable request ended the connection: {error}");
-                break;
-            }
-        }
-    }
+}
+
+enum IntroMode {
+    Done,
+    App,
+    CliSession(String),
 }
 
 /// What a host that has been granted a `Retire` answers a late hello with. The
 /// app tells it from a refusal of the app itself, and starts another host.
 pub(super) const RETIRING: &str = "This terminal host is retiring.";
 
-/// The first frame: `hello` (become the connected app) or `retire`.
-fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> bool {
+/// The first frame: `hello` (become the connected app), `retire`, or (in runner
+/// mode) one-shot `list`/`kill` or a per-session `CliStart`/`CliAttach`.
+fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStream>) -> IntroMode {
     let _ = reader.get_ref().set_read_timeout(Some(HELLO_DEADLINE));
     let first = proto::read_frame(reader)
         .ok()
@@ -770,7 +1043,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
         .and_then(|(header, _)| proto::decode::<Envelope>(&header).ok());
     let _ = reader.get_ref().set_read_timeout(None);
     let Some(Envelope { id, request }) = first else {
-        return false;
+        return IntroMode::Done;
     };
     match request {
         Request::Hello { protocol, build } => {
@@ -778,7 +1051,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             if host.retire.load(Ordering::Acquire) {
                 drop(state);
                 conn.reply(id, Err(RETIRING.into()));
-                return false;
+                return IntroMode::Done;
             }
             if state.disconnecting || state.current.is_some() {
                 drop(state);
@@ -786,7 +1059,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                     id,
                     Err("Another Waylode window is connected to this terminal host.".into()),
                 );
-                return false;
+                return IntroMode::Done;
             }
             conn.reply(
                 id,
@@ -799,7 +1072,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             );
             if protocol != PROTOCOL {
                 log::warn!(target: "terminal_host", "an app speaking protocol {protocol} (build {build}) was turned away; this host speaks {PROTOCOL}");
-                return false;
+                return IntroMode::Done;
             }
             if build != crate::updates::CURRENT_VERSION {
                 log::info!(target: "terminal_host", "app build {build} connected to host build {}", crate::updates::CURRENT_VERSION);
@@ -808,7 +1081,7 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             host.link.visits.fetch_add(1, Ordering::Release);
             host.link.changed.notify_all();
             drop(state);
-            true
+            IntroMode::App
         }
         Request::Retire => {
             // Decided under the link lock, which a hello also takes before it
@@ -816,7 +1089,8 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
             // refused, or the retire is set and the hello is.
             let state = host.link.wait_for_departing();
             let sessions = host.session_count();
-            let connected = state.disconnecting || state.current.is_some();
+            let connected =
+                state.disconnecting || state.current.is_some() || host.cli_has_attachments();
             let retired = sessions == 0 && !connected;
             if retired {
                 host.retire.store(true, Ordering::Release);
@@ -826,11 +1100,89 @@ fn introduce(host: &Arc<Host>, conn: &Arc<Conn>, reader: &mut BufReader<UnixStre
                 host.wake.notify();
             }
             conn.reply(id, json(Retired { retired, sessions }));
-            false
+            IntroMode::Done
+        }
+        Request::List if host.allow_cli_sessions => {
+            if host.retire.load(Ordering::Acquire) {
+                conn.reply(id, Err(RETIRING.into()));
+                return IntroMode::Done;
+            }
+            host.link.visits.fetch_add(1, Ordering::Release);
+            conn.reply(id, engine::list_sessions(&host.engine).and_then(json));
+            IntroMode::Done
+        }
+        Request::Kill { session } if host.allow_cli_sessions => {
+            if host.retire.load(Ordering::Acquire) {
+                conn.reply(id, Err(RETIRING.into()));
+                return IntroMode::Done;
+            }
+            host.link.visits.fetch_add(1, Ordering::Release);
+            conn.reply(
+                id,
+                engine::kill_session(&host.engine, &session).and_then(json),
+            );
+            IntroMode::Done
+        }
+        Request::CliStart {
+            session,
+            cwd,
+            rows,
+            cols,
+            program,
+            args,
+            env,
+        } if host.allow_cli_sessions => {
+            if host.retire.load(Ordering::Acquire) {
+                conn.reply(id, Err(RETIRING.into()));
+                return IntroMode::Done;
+            }
+            host.link.visits.fetch_add(1, Ordering::Release);
+            match host.cli_start(
+                conn,
+                CliStartSpec {
+                    session: session.clone(),
+                    cwd,
+                    rows,
+                    cols,
+                    program,
+                    args,
+                    env,
+                },
+            ) {
+                Ok(val) => {
+                    conn.reply(id, Ok(val));
+                    IntroMode::CliSession(session)
+                }
+                Err(err) => {
+                    conn.reply(id, Err(err));
+                    IntroMode::Done
+                }
+            }
+        }
+        Request::CliAttach {
+            session,
+            rows,
+            cols,
+        } if host.allow_cli_sessions => {
+            if host.retire.load(Ordering::Acquire) {
+                conn.reply(id, Err(RETIRING.into()));
+                return IntroMode::Done;
+            }
+            host.link.visits.fetch_add(1, Ordering::Release);
+            match host.cli_attach(conn, &session, rows, cols) {
+                Ok(val) => {
+                    conn.reply(id, Ok(val));
+                    IntroMode::CliSession(session)
+                }
+                Err(err) => {
+                    conn.reply(id, Err(err));
+                    IntroMode::Done
+                }
+            }
         }
         _ => {
             conn.reply(id, Err("the first request must be hello".into()));
-            false
+            IntroMode::Done
         }
     }
 }
@@ -857,15 +1209,31 @@ fn prepare(stream: &UnixStream) -> std::io::Result<()> {
 /// Runs the host until it is idle long enough, retired, or signalled. Returns
 /// the process exit code.
 pub fn serve(config: ServeConfig) -> i32 {
-    serve_with(config, Engine::default(), true)
+    serve_with(config, Engine::default(), true, false)
+}
+
+/// Runs the host with runner CLI session subcommands enabled (`session start`,
+/// `session attach`, `session list`, `session kill`).
+pub fn serve_runner(config: ServeConfig) -> i32 {
+    serve_with(config, Engine::default(), true, true)
 }
 
 #[cfg(test)]
 pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engine) -> i32 {
-    serve_with(config, engine, false)
+    serve_with(config, engine, false, false)
 }
 
-fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
+#[cfg(test)]
+pub(in crate::terminal) fn serve_runner_for_unit_test(config: ServeConfig, engine: Engine) -> i32 {
+    serve_with(config, engine, false, true)
+}
+
+fn serve_with(
+    config: ServeConfig,
+    engine: Engine,
+    install_shutdown_hook: bool,
+    allow_cli_sessions: bool,
+) -> i32 {
     if let Err(error) = crate::local_socket::private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
         return exit_code::FAILED;
@@ -926,6 +1294,8 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
     let host = Arc::new(Host {
         engine,
         link: Arc::default(),
+        allow_cli_sessions,
+        cli_attachments: Arc::default(),
         receipts,
         transcripts,
         holds: Mutex::default(),
@@ -965,7 +1335,7 @@ fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) 
             log::info!(target: "terminal_host", "retired by a newer app");
             break exit_code::IDLE;
         }
-        let idle = host.link.is_idle() && host.session_count() == 0;
+        let idle = host.link.is_idle() && !host.cli_has_attachments() && host.session_count() == 0;
         let idle_for = clock.look(
             host.link.visits.load(Ordering::Acquire),
             idle,

@@ -62,11 +62,25 @@ pub fn run_connect(dir: Option<PathBuf>, idle_exit: Option<Duration>) -> i32 {
 /// Connects to `<dir>/ptyd-v<PROTOCOL>.sock`, spawning a detached `waylode-ptyd`
 /// daemon when the socket is not yet listening.
 pub fn connect_or_spawn(dir: &Path, idle_exit: Option<Duration>) -> io::Result<UnixStream> {
+    connect_or_spawn_with(dir, idle_exit, false)
+}
+
+/// Connects to `<dir>/ptyd-v<PROTOCOL>.sock`, spawning a detached runner-mode
+/// `waylode-ptyd --runner-sessions` daemon when the socket is not yet listening.
+pub fn connect_or_spawn_runner(dir: &Path, idle_exit: Option<Duration>) -> io::Result<UnixStream> {
+    connect_or_spawn_with(dir, idle_exit, true)
+}
+
+fn connect_or_spawn_with(
+    dir: &Path,
+    idle_exit: Option<Duration>,
+    runner_sessions: bool,
+) -> io::Result<UnixStream> {
     let socket = dir.join(super::socket_name(super::PROTOCOL));
     if let Ok(stream) = UnixStream::connect(&socket) {
         return Ok(stream);
     }
-    spawn_detached_daemon(dir, idle_exit)?;
+    spawn_detached_daemon(dir, idle_exit, runner_sessions)?;
     let deadline = Instant::now() + CONNECT_SPAWN_TIMEOUT;
     loop {
         match UnixStream::connect(&socket) {
@@ -87,11 +101,18 @@ pub fn connect_or_spawn(dir: &Path, idle_exit: Option<Duration>) -> io::Result<U
     }
 }
 
-fn spawn_detached_daemon(dir: &Path, idle_exit: Option<Duration>) -> io::Result<()> {
+fn spawn_detached_daemon(
+    dir: &Path,
+    idle_exit: Option<Duration>,
+    runner_sessions: bool,
+) -> io::Result<()> {
     use std::os::unix::process::CommandExt as _;
     let exe = std::env::current_exe()?;
     let mut cmd = Command::new(exe);
     cmd.arg("--dir").arg(dir);
+    if runner_sessions {
+        cmd.arg("--runner-sessions");
+    }
     if let Some(idle) = idle_exit {
         cmd.arg("--idle-exit-ms").arg(idle.as_millis().to_string());
     }
