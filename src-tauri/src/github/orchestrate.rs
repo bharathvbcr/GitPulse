@@ -5,10 +5,13 @@
 //! against fetched Git objects (`refs/waylode/pr/<n>/head` and `refs/remotes/pr/<n>`)
 //! inside an [`ObjectQuarantine`], writing zero bytes into `.git/objects` or
 //! `.git/refs`.
-//! Remote mutations (`execute_plan`) fail closed unless the caller supplies both
-//! an explicit approval receipt and a verified `plan_hash` matching the current
-//! pinned head SHAs, never pass `--admin`, never force-push PR heads, preserve
-//! locked-in branches, and respect forge rate limits.
+//! Remote mutations (`execute_plan`) fail closed unless the repository is
+//! trusted, the caller supplies an approval receipt naming the plan, a verified
+//! `plan_hash` matching the current state, and a pinned head SHA for every PR it
+//! changes, and every merge and close command line passes the command gate
+//! (`harness::guard_command`) and every merge the fresh preflight merge gate the
+//! single-PR merge uses. They never pass `--admin`, never force-push PR heads,
+//! preserve locked-in branches, and respect forge rate limits.
 
 use crate::engine::git_cli::{
     git, git_text, git_text_network, git_with_stdin, validate_repo, validate_repo_git_safe,
@@ -91,6 +94,14 @@ pub enum PrRefusalCode {
     MissingPlanHash,
     PlanHashMismatch,
     StaleHeadSha,
+    /// A PR the plan would merge or close has no `expected_head_shas` entry:
+    /// the same reviewed-head pin a single `waylode_pr_merge` requires.
+    UnpinnedHeadSha,
+    /// The command gate (`harness::guard_command`) refused a merge or close
+    /// command line, or could not judge it.
+    CommandGateRefused,
+    /// The fail-closed preflight merge gate refused a merge, or could not run.
+    PreflightGateRefused,
     AdminBypassForbidden,
     LockedBranchDeletionForbidden,
     EmptyPlan,
@@ -345,24 +356,61 @@ pub struct PrExecuteResult {
     pub refusal: Option<PrExecutionRefusal>,
 }
 
-/// Remote mutation command abstraction so tests can verify approval gating and
-/// rate limiting without touching GitHub.
-pub trait RemotePrExecutor {
-    fn merge_pr(
-        &mut self,
-        repo: &Path,
-        pr_number: u64,
-        method: PrMergeMethod,
-        pinned_head_sha: &str,
-        delete_branch: bool,
-    ) -> Result<String, PrExecutionRefusal>;
+/// The exact `gh pr merge` command line, program name included, that merging
+/// one planned PR runs. Built once per action: the command gate judges this
+/// value and the executor runs this same value, never a rebuild of it.
+fn merge_argv(
+    pr_number: u64,
+    method: PrMergeMethod,
+    pinned_head_sha: &str,
+    delete_branch: bool,
+) -> Vec<String> {
+    let pr = pr_number.to_string();
+    let mut argv: Vec<String> = [
+        "gh",
+        "pr",
+        "merge",
+        pr.as_str(),
+        method.as_gh_flag(),
+        "--match-head-commit",
+        pinned_head_sha,
+    ]
+    .map(String::from)
+    .to_vec();
+    if delete_branch {
+        argv.push("--delete-branch".into());
+    }
+    argv
+}
 
-    fn close_duplicate_pr(
+/// The exact `gh pr close` command line that closing one duplicate runs, with
+/// the same build-once contract as [`merge_argv`].
+fn close_duplicate_argv(pr_number: u64, canonical_pr: u64, patch_id: &str) -> Vec<String> {
+    let comment = format!(
+        "Closing as duplicate of #{canonical_pr} (identical canonical git patch-id `{patch_id}`)."
+    );
+    let pr = pr_number.to_string();
+    [
+        "gh",
+        "pr",
+        "close",
+        pr.as_str(),
+        "--comment",
+        comment.as_str(),
+    ]
+    .map(String::from)
+    .to_vec()
+}
+
+/// Runs one remote PR mutation, so tests can verify approval gating and rate
+/// limiting without touching GitHub. `argv` is the program and its arguments
+/// exactly as the command gate judged them.
+pub trait RemotePrExecutor {
+    fn run_mutation(
         &mut self,
         repo: &Path,
         pr_number: u64,
-        canonical_pr: u64,
-        patch_id: &str,
+        argv: &[String],
     ) -> Result<String, PrExecutionRefusal>;
 }
 
@@ -370,48 +418,66 @@ pub trait RemotePrExecutor {
 pub struct GhRemotePrExecutor;
 
 impl RemotePrExecutor for GhRemotePrExecutor {
-    fn merge_pr(
+    fn run_mutation(
         &mut self,
         repo: &Path,
         pr_number: u64,
-        method: PrMergeMethod,
-        pinned_head_sha: &str,
-        delete_branch: bool,
+        argv: &[String],
     ) -> Result<String, PrExecutionRefusal> {
-        let pr_str = pr_number.to_string();
-        let mut args = vec![
-            "pr",
-            "merge",
-            pr_str.as_str(),
-            method.as_gh_flag(),
-            "--match-head-commit",
-            pinned_head_sha,
-        ];
-        if delete_branch {
-            args.push("--delete-branch");
-        }
+        let Some(("gh", args)) = argv.split_first().map(|(p, a)| (p.as_str(), a)) else {
+            return Err(PrExecutionRefusal {
+                code: PrRefusalCode::ExecutionFailed,
+                message: "Refused remote mutation: not a gh command.".to_string(),
+                pr_number: Some(pr_number),
+                expected_plan_hash: None,
+                actual_plan_hash: None,
+            });
+        };
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
         run_gh_mutation(repo, &args, pr_number)
     }
+}
 
-    fn close_duplicate_pr(
+/// The checks every remote PR mutation in a plan must pass, injected so tests
+/// can drive refusals without a harness sidecar or a `gh` login.
+///
+/// Repository trust is not here: [`execute_plan_with`] checks it first, through
+/// `validate_repo`, before it plans or judges anything.
+pub trait PrMutationGates {
+    /// Judges the exact command line through the command gate. `Err` when a
+    /// rule refuses it, or when the gate could not run.
+    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String>;
+
+    /// Runs the fresh fail-closed preflight merge gate for one PR pinned at
+    /// `pinned_head_sha`. `Err` when it refuses, or when it could not run.
+    fn merge_gate(
         &mut self,
-        repo: &Path,
+        repo_path: &str,
         pr_number: u64,
-        canonical_pr: u64,
-        patch_id: &str,
-    ) -> Result<String, PrExecutionRefusal> {
-        let pr_str = pr_number.to_string();
-        let comment = format!(
-            "Closing as duplicate of #{canonical_pr} (identical canonical git patch-id `{patch_id}`)."
-        );
-        let args = vec![
-            "pr",
-            "close",
-            pr_str.as_str(),
-            "--comment",
-            comment.as_str(),
-        ];
-        run_gh_mutation(repo, &args, pr_number)
+        pinned_head_sha: &str,
+    ) -> Result<(), CommandError>;
+}
+
+/// The production gates: the same seams a single-PR merge goes through.
+/// [`crate::harness::guard_command`] is the command gate (which also refuses a
+/// gate that could not run), and the merge gate is
+/// [`crate::github::PrCoordinator::enforce_merge_gate`] with no override, via
+/// [`crate::github::pr_preflight::verify_merge_preflight`].
+pub struct HarnessPrGates;
+
+impl PrMutationGates for HarnessPrGates {
+    fn guard(&mut self, repo_path: &str, argv: &[&str]) -> Result<(), String> {
+        crate::harness::guard_command(repo_path, argv).map(|_| ())
+    }
+
+    fn merge_gate(
+        &mut self,
+        repo_path: &str,
+        pr_number: u64,
+        pinned_head_sha: &str,
+    ) -> Result<(), CommandError> {
+        crate::github::pr_preflight::verify_merge_preflight(repo_path, pr_number, pinned_head_sha)
+            .map(|_| ())
     }
 }
 
@@ -1029,25 +1095,41 @@ fn stacked_parent_block_reason(
     }
 }
 
-/// Executes an approved PR plan using the default `gh` CLI executor.
+/// How many leading hex characters of `plan_hash` an approval receipt must
+/// name. Mirrored by `PrOrchestrationPanel.svelte`.
+pub const APPROVAL_RECEIPT_PLAN_PREFIX: usize = 12;
+
+/// Executes an approved PR plan using the default `gh` CLI executor and the
+/// production gates. The one entry the MCP tool, the desktop command and
+/// `wl pr execute` all call.
 pub fn execute_plan(req: &PrExecuteRequest) -> Result<PrExecuteResult, CommandError> {
-    let mut executor = GhRemotePrExecutor;
-    execute_plan_with(req, &mut executor)
+    execute_plan_with(req, &mut GhRemotePrExecutor, &mut HarnessPrGates)
 }
 
-/// Executes an approved PR plan with an injected [`RemotePrExecutor`].
+/// Executes an approved PR plan with an injected [`RemotePrExecutor`] and
+/// [`PrMutationGates`].
 ///
+/// Returns `Err` before planning anything when the repository is not trusted.
 /// Fails closed with a typed [`PrExecutionRefusal`] and performs zero remote
 /// mutations if:
 /// - `admin` is true;
-/// - `approval_receipt` is missing or whitespace-only;
+/// - `approval_receipt` is missing, or does not name the plan it approves
+///   (the first [`APPROVAL_RECEIPT_PLAN_PREFIX`] characters of `plan_hash`);
 /// - `plan_hash` is missing or does not match the freshly computed plan hash;
-/// - any `expected_head_shas` entry does not match the current local ref OID;
-/// - `delete_branch` is requested for a locked-in branch.
-pub fn execute_plan_with<E: RemotePrExecutor>(
+/// - any `expected_head_shas` entry does not match the current local ref OID,
+///   or a PR the plan would merge or close has no entry at all;
+/// - the command gate refuses, or cannot judge, any merge or close command
+///   line in the plan (every one is judged before the first runs).
+///
+/// Each merge is then preceded by the fresh preflight merge gate for that PR
+/// at its pinned head; a refusal, or a gate that could not run, stops the plan
+/// there and reports what already ran.
+pub fn execute_plan_with<E: RemotePrExecutor, G: PrMutationGates>(
     req: &PrExecuteRequest,
     executor: &mut E,
+    gates: &mut G,
 ) -> Result<PrExecuteResult, CommandError> {
+    // Repository trust: `validate_repo` requires a person's approval.
     let repo = validate_repo(&req.repo_path)?;
     let repo_str = repo.to_string_lossy().to_string();
 
@@ -1081,19 +1163,6 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
             },
         ));
     }
-    if receipt.len() < 4 {
-        return Ok(refused_result(
-            repo_str,
-            req,
-            PrExecutionRefusal {
-                code: PrRefusalCode::InvalidApprovalReceipt,
-                message: "Refused: approval_receipt must be at least 4 characters.".to_string(),
-                pr_number: None,
-                expected_plan_hash: None,
-                actual_plan_hash: None,
-            },
-        ));
-    }
 
     let supplied_hash = req.plan_hash.trim();
     if supplied_hash.is_empty() {
@@ -1107,6 +1176,28 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
                         .to_string(),
                 pr_number: None,
                 expected_plan_hash: None,
+                actual_plan_hash: None,
+            },
+        ));
+    }
+
+    // The receipt must say which plan it approves. A free-text label such as
+    // `rcpt-1` approves nothing in particular, so it is refused. This binds a
+    // confirmation to the plan; it does not authenticate who typed it. That is
+    // the command gate's job below, where only a signed approval ticket clears
+    // the hard `command.remote_pr_mutation` rule.
+    if !receipt_names_plan(receipt, supplied_hash) {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::InvalidApprovalReceipt,
+                message: format!(
+                    "Refused: approval_receipt must name the plan it approves; include `{}` (the first {APPROVAL_RECEIPT_PLAN_PREFIX} characters of plan_hash).",
+                    plan_prefix(supplied_hash)
+                ),
+                pr_number: None,
+                expected_plan_hash: Some(supplied_hash.to_string()),
                 actual_plan_hash: None,
             },
         ));
@@ -1177,13 +1268,97 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
         ));
     }
 
+    // The reviewed-head pin a single `waylode_pr_merge` requires (`head_oid`)
+    // is required here for every PR the plan would change. The loop above
+    // already refused a pin that disagrees with the plan.
+    if let Some(unpinned) = plan.actions.iter().find(|a| {
+        matches!(
+            a.action,
+            PrPlanActionKind::Merge | PrPlanActionKind::CloseDuplicate
+        ) && !req.expected_head_shas.contains_key(&a.pr_number)
+    }) {
+        return Ok(refused_result(
+            repo_str,
+            req,
+            PrExecutionRefusal {
+                code: PrRefusalCode::UnpinnedHeadSha,
+                message: format!(
+                    "Refused: PR #{} would be {} but expected_head_shas does not pin its head (expected {}). Pin every merged or closed PR to the head that was reviewed.",
+                    unpinned.pr_number,
+                    if unpinned.action == PrPlanActionKind::Merge {
+                        "merged"
+                    } else {
+                        "closed"
+                    },
+                    unpinned.head_sha
+                ),
+                pr_number: Some(unpinned.pr_number),
+                expected_plan_hash: Some(supplied_hash.to_string()),
+                actual_plan_hash: Some(plan.plan_hash.clone()),
+            },
+        ));
+    }
+
+    // Every remote mutation, rendered once. The command gate judges each of
+    // these, and the executor later runs exactly these.
+    let mutations: Vec<(&PrPlanAction, Vec<String>)> = plan
+        .actions
+        .iter()
+        .filter_map(|action| match action.action {
+            PrPlanActionKind::Merge => Some((
+                action,
+                merge_argv(
+                    action.pr_number,
+                    action.merge_method,
+                    &action.head_sha,
+                    action.delete_branch && !action.is_locked_in,
+                ),
+            )),
+            PrPlanActionKind::CloseDuplicate => Some((
+                action,
+                close_duplicate_argv(
+                    action.pr_number,
+                    action.duplicate_of.unwrap_or(0),
+                    &action.patch_id,
+                ),
+            )),
+            PrPlanActionKind::SkipConflict
+            | PrPlanActionKind::SkipEmpty
+            | PrPlanActionKind::SkipUnknown => None,
+        })
+        .collect();
+
+    // All judged before any runs, so a refused close cannot follow a merge
+    // that already landed.
+    for (action, argv) in &mutations {
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        if let Err(refused) = gates.guard(&repo_str, &refs) {
+            return Ok(refused_result(
+                repo_str,
+                req,
+                PrExecutionRefusal {
+                    code: PrRefusalCode::CommandGateRefused,
+                    message: format!(
+                        "Refused: the command gate did not admit `{}` for PR #{}: {refused}",
+                        refs[..refs.len().min(3)].join(" "),
+                        action.pr_number
+                    ),
+                    pr_number: Some(action.pr_number),
+                    expected_plan_hash: Some(supplied_hash.to_string()),
+                    actual_plan_hash: Some(plan.plan_hash.clone()),
+                },
+            ));
+        }
+    }
+
     let delay = Duration::from_millis(req.rate_limit_delay_ms.unwrap_or(500));
     let mut executed = Vec::new();
     let mut executed_count = 0usize;
     let mut skipped_count = 0usize;
+    let mut argvs = mutations.iter().map(|(_, argv)| argv);
 
     for action in &plan.actions {
-        match action.action {
+        let status = match action.action {
             PrPlanActionKind::SkipConflict
             | PrPlanActionKind::SkipEmpty
             | PrPlanActionKind::SkipUnknown => {
@@ -1195,77 +1370,55 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
                     status: "skipped".to_string(),
                     detail: action.reason.clone(),
                 });
+                continue;
             }
-            PrPlanActionKind::Merge => {
-                if executed_count > 0 && !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                let delete_branch = action.delete_branch && !action.is_locked_in;
-                match executor.merge_pr(
-                    &repo,
-                    action.pr_number,
-                    action.merge_method,
-                    &action.head_sha,
-                    delete_branch,
-                ) {
-                    Ok(detail) => {
-                        executed_count += 1;
-                        executed.push(PrExecutedAction {
-                            pr_number: action.pr_number,
-                            action: action.action,
-                            head_sha: action.head_sha.clone(),
-                            status: "merged".to_string(),
-                            detail,
-                        });
-                    }
-                    Err(refusal) => {
-                        return Ok(PrExecuteResult {
-                            ok: false,
-                            repo_path: repo_str,
-                            plan_hash: plan.plan_hash,
-                            approval_receipt: receipt.to_string(),
-                            executed_count,
-                            skipped_count,
-                            actions: executed,
-                            refusal: Some(refusal),
-                        });
-                    }
-                }
+            PrPlanActionKind::Merge => "merged",
+            PrPlanActionKind::CloseDuplicate => "closed_duplicate",
+        };
+        let argv = argvs
+            .next()
+            .expect("one rendered command line per merge or close action");
+        if executed_count > 0 && !delay.is_zero() {
+            thread::sleep(delay);
+        }
+        // Fresh for each merge: an earlier merge in this plan moves the base,
+        // so a verdict taken before it says nothing about this one.
+        let outcome = if action.action == PrPlanActionKind::Merge {
+            gates
+                .merge_gate(&repo_str, action.pr_number, &action.head_sha)
+                .map_err(|refused| PrExecutionRefusal {
+                    code: PrRefusalCode::PreflightGateRefused,
+                    message: refused.into_message(),
+                    pr_number: Some(action.pr_number),
+                    expected_plan_hash: None,
+                    actual_plan_hash: None,
+                })
+        } else {
+            Ok(())
+        }
+        .and_then(|()| executor.run_mutation(&repo, action.pr_number, argv));
+        match outcome {
+            Ok(detail) => {
+                executed_count += 1;
+                executed.push(PrExecutedAction {
+                    pr_number: action.pr_number,
+                    action: action.action,
+                    head_sha: action.head_sha.clone(),
+                    status: status.to_string(),
+                    detail,
+                });
             }
-            PrPlanActionKind::CloseDuplicate => {
-                if executed_count > 0 && !delay.is_zero() {
-                    thread::sleep(delay);
-                }
-                let canonical = action.duplicate_of.unwrap_or(0);
-                match executor.close_duplicate_pr(
-                    &repo,
-                    action.pr_number,
-                    canonical,
-                    &action.patch_id,
-                ) {
-                    Ok(detail) => {
-                        executed_count += 1;
-                        executed.push(PrExecutedAction {
-                            pr_number: action.pr_number,
-                            action: action.action,
-                            head_sha: action.head_sha.clone(),
-                            status: "closed_duplicate".to_string(),
-                            detail,
-                        });
-                    }
-                    Err(refusal) => {
-                        return Ok(PrExecuteResult {
-                            ok: false,
-                            repo_path: repo_str,
-                            plan_hash: plan.plan_hash,
-                            approval_receipt: receipt.to_string(),
-                            executed_count,
-                            skipped_count,
-                            actions: executed,
-                            refusal: Some(refusal),
-                        });
-                    }
-                }
+            Err(refusal) => {
+                return Ok(PrExecuteResult {
+                    ok: false,
+                    repo_path: repo_str,
+                    plan_hash: plan.plan_hash,
+                    approval_receipt: receipt.to_string(),
+                    executed_count,
+                    skipped_count,
+                    actions: executed,
+                    refusal: Some(refusal),
+                });
             }
         }
     }
@@ -1280,6 +1433,19 @@ pub fn execute_plan_with<E: RemotePrExecutor>(
         actions: executed,
         refusal: None,
     })
+}
+
+/// The leading characters of `plan_hash` an approval receipt must name.
+fn plan_prefix(plan_hash: &str) -> &str {
+    plan_hash
+        .get(..APPROVAL_RECEIPT_PLAN_PREFIX)
+        .unwrap_or(plan_hash)
+}
+
+/// Whether `receipt` names the plan `plan_hash` identifies, ignoring case.
+fn receipt_names_plan(receipt: &str, plan_hash: &str) -> bool {
+    let prefix = plan_prefix(plan_hash).to_ascii_lowercase();
+    !prefix.is_empty() && receipt.to_ascii_lowercase().contains(&prefix)
 }
 
 fn refused_result(
@@ -1712,9 +1878,10 @@ mod tests {
         sha
     }
 
+    /// Records every command line it is asked to run, and runs none.
     struct RecordingExecutor {
-        merges: Vec<(u64, PrMergeMethod, String, bool)>,
-        closures: Vec<(u64, u64, String)>,
+        merges: Vec<(u64, Vec<String>)>,
+        closures: Vec<(u64, Vec<String>)>,
     }
 
     impl RecordingExecutor {
@@ -1727,36 +1894,70 @@ mod tests {
     }
 
     impl RemotePrExecutor for RecordingExecutor {
-        fn merge_pr(
+        fn run_mutation(
             &mut self,
             _repo: &Path,
             pr_number: u64,
-            method: PrMergeMethod,
-            pinned_head_sha: &str,
-            delete_branch: bool,
+            argv: &[String],
         ) -> Result<String, PrExecutionRefusal> {
-            self.merges.push((
-                pr_number,
-                method,
-                pinned_head_sha.to_string(),
-                delete_branch,
-            ));
-            Ok(format!("merged #{pr_number}"))
+            match argv.get(2).map(String::as_str) {
+                Some("merge") => self.merges.push((pr_number, argv.to_vec())),
+                Some("close") => self.closures.push((pr_number, argv.to_vec())),
+                other => panic!("unexpected mutation {other:?} in {argv:?}"),
+            }
+            Ok(format!("ran {}", argv.join(" ")))
+        }
+    }
+
+    /// The value after `flag` in `argv`.
+    fn flag_value<'a>(argv: &'a [String], flag: &str) -> Option<&'a str> {
+        argv.iter()
+            .position(|a| a == flag)
+            .and_then(|i| argv.get(i + 1))
+            .map(String::as_str)
+    }
+
+    /// Gates that record what they were asked and answer as configured.
+    #[derive(Default)]
+    struct FakeGates {
+        guarded: Vec<Vec<String>>,
+        merge_gated: Vec<(u64, String)>,
+        /// Refuse any command line whose gh subcommand (`merge`, `close`) is this.
+        refuse_command: Option<&'static str>,
+        /// Refuse every merge gate with this message.
+        refuse_merge_gate: Option<&'static str>,
+    }
+
+    impl PrMutationGates for FakeGates {
+        fn guard(&mut self, _repo_path: &str, argv: &[&str]) -> Result<(), String> {
+            self.guarded
+                .push(argv.iter().map(|s| s.to_string()).collect());
+            match self.refuse_command {
+                Some(sub) if argv.get(2) == Some(&sub) => {
+                    Err(format!("command gate refused gh pr {sub}"))
+                }
+                _ => Ok(()),
+            }
         }
 
-        fn close_duplicate_pr(
+        fn merge_gate(
             &mut self,
-            _repo: &Path,
+            _repo_path: &str,
             pr_number: u64,
-            canonical_pr: u64,
-            patch_id: &str,
-        ) -> Result<String, PrExecutionRefusal> {
-            self.closures
-                .push((pr_number, canonical_pr, patch_id.to_string()));
-            Ok(format!(
-                "closed #{pr_number} as duplicate of #{canonical_pr}"
-            ))
+            pinned_head_sha: &str,
+        ) -> Result<(), CommandError> {
+            self.merge_gated
+                .push((pr_number, pinned_head_sha.to_string()));
+            match self.refuse_merge_gate {
+                Some(message) => Err(CommandError::plain(message)),
+                None => Ok(()),
+            }
         }
+    }
+
+    /// A receipt that names `plan`, as a person approving it would write.
+    fn receipt_for(plan: &PrDryRunPlan) -> String {
+        format!("owner approved plan {}", &plan.plan_hash[..12])
     }
 
     #[test]
@@ -1873,32 +2074,16 @@ mod tests {
 
     #[test]
     fn execute_plan_fails_closed_without_receipt_or_with_stale_sha() {
-        let dir = init_repo();
-        let sha1 = create_pr_ref(dir.path(), "main", 1, "a.txt", "a\n", "PR 1");
-        let _sha2 = create_pr_ref(dir.path(), "main", 2, "a.txt", "a\n", "PR 2 dup");
-
-        let plan = plan_dry_run(&PrPlanRequest {
-            repo_path: dir.path().to_string_lossy().to_string(),
-            base_ref: Some("main".to_string()),
-            merge_method: PrMergeMethod::Squash,
-            delete_branch: false,
-            locked_branches: vec![],
-        })
-        .expect("plan");
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        let receipt = receipt_for(&plan);
 
         // 1. Missing approval receipt -> refused, zero remote mutations.
         let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates::default();
         let res = execute_plan_with(
-            &PrExecuteRequest {
-                repo_path: dir.path().to_string_lossy().to_string(),
-                plan_hash: plan.plan_hash.clone(),
-                approval_receipt: "   ".to_string(),
-                base_ref: Some("main".to_string()),
-                merge_method: PrMergeMethod::Squash,
-                rate_limit_delay_ms: Some(0),
-                ..Default::default()
-            },
+            &approved_request(&dir, &plan, &pins, "   "),
             &mut exec,
+            &mut gates,
         )
         .expect("execute");
         assert!(!res.ok);
@@ -1909,20 +2094,12 @@ mod tests {
         assert!(exec.merges.is_empty() && exec.closures.is_empty());
 
         // 2. Stale head SHA -> refused, zero remote mutations.
-        let mut expected_shas = BTreeMap::new();
-        expected_shas.insert(1, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
+        let mut stale = pins.clone();
+        stale.insert(1, "deadbeefdeadbeefdeadbeefdeadbeefdeadbeef".to_string());
         let res = execute_plan_with(
-            &PrExecuteRequest {
-                repo_path: dir.path().to_string_lossy().to_string(),
-                plan_hash: plan.plan_hash.clone(),
-                approval_receipt: "owner-approved-1234".to_string(),
-                base_ref: Some("main".to_string()),
-                merge_method: PrMergeMethod::Squash,
-                expected_head_shas: expected_shas,
-                rate_limit_delay_ms: Some(0),
-                ..Default::default()
-            },
+            &approved_request(&dir, &plan, &stale, &receipt),
             &mut exec,
+            &mut gates,
         )
         .expect("execute");
         assert!(!res.ok);
@@ -1935,16 +2112,11 @@ mod tests {
         // 3. Admin bypass -> refused, zero remote mutations.
         let res = execute_plan_with(
             &PrExecuteRequest {
-                repo_path: dir.path().to_string_lossy().to_string(),
-                plan_hash: plan.plan_hash.clone(),
-                approval_receipt: "owner-approved-1234".to_string(),
-                base_ref: Some("main".to_string()),
-                merge_method: PrMergeMethod::Squash,
                 admin: true,
-                rate_limit_delay_ms: Some(0),
-                ..Default::default()
+                ..approved_request(&dir, &plan, &pins, &receipt)
             },
             &mut exec,
+            &mut gates,
         )
         .expect("execute");
         assert!(!res.ok);
@@ -1953,32 +2125,243 @@ mod tests {
             PrRefusalCode::AdminBypassForbidden
         );
         assert!(exec.merges.is_empty() && exec.closures.is_empty());
+        assert!(gates.guarded.is_empty() && gates.merge_gated.is_empty());
 
-        // 4. Valid receipt + matching plan_hash + matching head SHA -> executes merge + duplicate close.
-        let mut good_shas = BTreeMap::new();
-        good_shas.insert(1, sha1.clone());
+        // 4. Receipt naming the plan + matching plan_hash + every head pinned
+        //    -> executes merge + duplicate close, each through the gates.
         let res = execute_plan_with(
-            &PrExecuteRequest {
-                repo_path: dir.path().to_string_lossy().to_string(),
-                plan_hash: plan.plan_hash.clone(),
-                approval_receipt: "owner-approved-1234".to_string(),
-                base_ref: Some("main".to_string()),
-                merge_method: PrMergeMethod::Squash,
-                expected_head_shas: good_shas,
-                rate_limit_delay_ms: Some(0),
-                ..Default::default()
-            },
+            &approved_request(&dir, &plan, &pins, &receipt),
             &mut exec,
+            &mut gates,
         )
         .expect("execute");
         assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
         assert_eq!(res.executed_count, 2);
         assert_eq!(exec.merges.len(), 1);
         assert_eq!(exec.merges[0].0, 1);
-        assert_eq!(exec.merges[0].2, sha1);
+        assert_eq!(
+            flag_value(&exec.merges[0].1, "--match-head-commit"),
+            Some(pins[&1].as_str())
+        );
         assert_eq!(exec.closures.len(), 1);
         assert_eq!(exec.closures[0].0, 2);
-        assert_eq!(exec.closures[0].1, 1);
+        assert!(
+            flag_value(&exec.closures[0].1, "--comment")
+                .is_some_and(|c| c.contains("duplicate of #1")),
+            "{:?}",
+            exec.closures[0].1
+        );
+        assert_eq!(gates.merge_gated, vec![(1, pins[&1].clone())]);
+    }
+
+    /// A repository with one PR ready to merge (#1) and its duplicate (#2),
+    /// planned, with every mutated head pinned.
+    fn planned_merge_and_duplicate() -> (TempDir, PrDryRunPlan, BTreeMap<u64, String>) {
+        let dir = init_repo();
+        let sha1 = create_pr_ref(dir.path(), "main", 1, "a.txt", "a\n", "PR 1");
+        let sha2 = create_pr_ref(dir.path(), "main", 2, "a.txt", "a\n", "PR 2 dup");
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("plan");
+        let pins = BTreeMap::from([(1, sha1), (2, sha2)]);
+        (dir, plan, pins)
+    }
+
+    fn approved_request(
+        dir: &TempDir,
+        plan: &PrDryRunPlan,
+        pins: &BTreeMap<u64, String>,
+        receipt: &str,
+    ) -> PrExecuteRequest {
+        PrExecuteRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            plan_hash: plan.plan_hash.clone(),
+            approval_receipt: receipt.to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            expected_head_shas: pins.clone(),
+            rate_limit_delay_ms: Some(0),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn execute_plan_rejects_a_receipt_that_does_not_name_the_plan() {
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        for receipt in [
+            "rcpt-1",
+            "abcd",
+            "owner-approved-1234",
+            &plan.plan_hash[..11],
+        ] {
+            let mut exec = RecordingExecutor::new();
+            let mut gates = FakeGates::default();
+            let res = execute_plan_with(
+                &approved_request(&dir, &plan, &pins, receipt),
+                &mut exec,
+                &mut gates,
+            )
+            .expect("execute");
+            assert!(!res.ok, "{receipt:?} was accepted as an approval");
+            assert_eq!(
+                res.refusal.as_ref().unwrap().code,
+                PrRefusalCode::InvalidApprovalReceipt,
+                "{receipt:?}"
+            );
+            assert!(
+                exec.merges.is_empty() && exec.closures.is_empty(),
+                "{receipt:?} reached the forge"
+            );
+        }
+
+        // Naming the plan, in either case, is what approves it.
+        let upper = format!("APPROVED {}", plan.plan_hash[..12].to_ascii_uppercase());
+        let mut exec = RecordingExecutor::new();
+        let res = execute_plan_with(
+            &approved_request(&dir, &plan, &pins, &upper),
+            &mut exec,
+            &mut FakeGates::default(),
+        )
+        .expect("execute");
+        assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
+    }
+
+    #[test]
+    fn execute_plan_requires_every_merged_or_closed_head_pinned() {
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        // #1 (merge) pinned, #2 (close) not: the close is what is refused.
+        let only_merge = BTreeMap::from([(1, pins[&1].clone())]);
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates::default();
+        let res = execute_plan_with(
+            &approved_request(&dir, &plan, &only_merge, &receipt_for(&plan)),
+            &mut exec,
+            &mut gates,
+        )
+        .expect("execute");
+        assert!(!res.ok);
+        let refusal = res.refusal.unwrap();
+        assert_eq!(refusal.code, PrRefusalCode::UnpinnedHeadSha);
+        assert_eq!(refusal.pr_number, Some(2));
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+        assert!(gates.guarded.is_empty());
+    }
+
+    #[test]
+    fn execute_plan_guards_the_exact_close_and_merge_command_lines() {
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        let req = approved_request(&dir, &plan, &pins, &receipt_for(&plan));
+
+        // Every command line is judged, and what runs is what was judged.
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates::default();
+        let res = execute_plan_with(&req, &mut exec, &mut gates).expect("execute");
+        assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
+        let ran: Vec<Vec<String>> = exec
+            .merges
+            .iter()
+            .chain(&exec.closures)
+            .map(|(_, argv)| argv.clone())
+            .collect();
+        assert_eq!(gates.guarded.len(), 2, "{:?}", gates.guarded);
+        for argv in &ran {
+            assert!(gates.guarded.contains(argv), "{argv:?} ran unjudged");
+        }
+        assert!(gates
+            .guarded
+            .iter()
+            .any(|argv| argv[..4] == ["gh", "pr", "close", "2"]));
+        assert!(gates
+            .guarded
+            .iter()
+            .any(|argv| argv[..4] == ["gh", "pr", "merge", "1"]));
+
+        // A refused close stops the plan before anything runs: the merge, which
+        // the gate would have admitted, does not land either.
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates {
+            refuse_command: Some("close"),
+            ..FakeGates::default()
+        };
+        let res = execute_plan_with(&req, &mut exec, &mut gates).expect("execute");
+        assert!(!res.ok);
+        let refusal = res.refusal.unwrap();
+        assert_eq!(refusal.code, PrRefusalCode::CommandGateRefused);
+        assert_eq!(refusal.pr_number, Some(2));
+        assert!(refusal.message.contains("command gate refused gh pr close"));
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+        assert!(gates.merge_gated.is_empty());
+    }
+
+    #[test]
+    fn execute_plan_refuses_a_merge_whose_preflight_gate_fails() {
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates {
+            refuse_merge_gate: Some(
+                "Preflight gate refused merge for PR #1: 1 CI check run(s) failed: test",
+            ),
+            ..FakeGates::default()
+        };
+        let res = execute_plan_with(
+            &approved_request(&dir, &plan, &pins, &receipt_for(&plan)),
+            &mut exec,
+            &mut gates,
+        )
+        .expect("execute");
+        assert!(!res.ok);
+        let refusal = res.refusal.unwrap();
+        assert_eq!(refusal.code, PrRefusalCode::PreflightGateRefused);
+        assert_eq!(refusal.pr_number, Some(1));
+        assert!(refusal.message.contains("CI check run(s) failed"));
+        // Asked about #1 at its pinned head, and #1 never reached the forge.
+        assert_eq!(gates.merge_gated, vec![(1, pins[&1].clone())]);
+        assert!(exec.merges.is_empty());
+        assert_eq!(res.executed_count, 0);
+    }
+
+    #[test]
+    fn execute_plan_refuses_when_a_gate_cannot_run() {
+        let (dir, plan, pins) = planned_merge_and_duplicate();
+        let req = approved_request(&dir, &plan, &pins, &receipt_for(&plan));
+
+        // The command gate could not judge the line (a wedged harness): the
+        // same refusal as a rule firing, never a pass.
+        struct UnjudgedGates;
+        impl PrMutationGates for UnjudgedGates {
+            fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
+                Err("The command gate could not run, so this was not checked".to_string())
+            }
+            fn merge_gate(&mut self, _: &str, _: u64, _: &str) -> Result<(), CommandError> {
+                panic!("no merge gate runs after the command gate refused")
+            }
+        }
+        let mut exec = RecordingExecutor::new();
+        let res = execute_plan_with(&req, &mut exec, &mut UnjudgedGates).expect("execute");
+        assert!(!res.ok);
+        assert_eq!(res.refusal.unwrap().code, PrRefusalCode::CommandGateRefused);
+        assert!(exec.merges.is_empty() && exec.closures.is_empty());
+
+        // The preflight could not read the pull request (gh missing): the
+        // production merge gate's own words for that, refused.
+        let report_that_read_nothing = "Preflight gate refused merge for PR #1: preflight could not read the head commit of PR #1 (gh is not installed)";
+        let mut exec = RecordingExecutor::new();
+        let mut gates = FakeGates {
+            refuse_merge_gate: Some(report_that_read_nothing),
+            ..FakeGates::default()
+        };
+        let res = execute_plan_with(&req, &mut exec, &mut gates).expect("execute");
+        assert!(!res.ok);
+        assert_eq!(
+            res.refusal.unwrap().code,
+            PrRefusalCode::PreflightGateRefused
+        );
+        assert!(exec.merges.is_empty());
     }
 
     #[test]

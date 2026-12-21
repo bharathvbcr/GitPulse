@@ -2922,7 +2922,7 @@ tool_args! {
             128,
         ),
         approval_receipt: Option<String> = Spec::chars(
-            "Explicit human approval receipt identifier (required; omitting returns a typed missing_approval_receipt refusal)",
+            "Explicit human approval receipt naming the plan it approves: it must contain the first 12 characters of plan_hash (required; omitting returns missing_approval_receipt, not naming the plan returns invalid_approval_receipt)",
             0,
             256,
         ),
@@ -2947,7 +2947,7 @@ tool_args! {
             256,
         ),
         expected_head_shas: Option<Vec<PrExpectedHeadShaArgs>> = Spec::ObjArray {
-            desc: "Optional pinned PR head SHAs to verify in addition to plan_hash before executing remote mutations",
+            desc: "Pinned PR head SHAs verified in addition to plan_hash; every PR the plan merges or closes must be pinned to its reviewed head (an unpinned one returns an unpinned_head_sha refusal)",
             min_items: 0,
             max_items: 256,
             item: PrExpectedHeadShaArgs::object_schema,
@@ -6052,7 +6052,7 @@ fn build_tools() -> Vec<Value> {
         destructive_tool(
             "waylode_pr_execute_plan",
             "Execute approved PR orchestration plan",
-            "Execute a previously dry-run PR merge/duplicate-closure plan via `gh` under repository trust and `harness::guard_command`. Fails closed with a typed `PrExecutionRefusal` and zero forge calls on missing/mismatched `approval_receipt`, `plan_hash`, stale `expected_head_shas`, locked-branch deletion, or `admin: true`.",
+            "Execute a previously dry-run PR merge/duplicate-closure plan via `gh` under repository trust. Every merge and close command line is judged by `harness::guard_command` exactly as it will run, all before the first runs, and every merge passes the same fresh fail-closed preflight merge gate as `waylode_pr_merge` (no override). Fails closed with a typed `PrExecutionRefusal` and zero forge calls on a missing `approval_receipt` or one that does not name the plan, a missing/mismatched `plan_hash`, a stale or missing `expected_head_shas` pin for any PR the plan merges or closes, a refused or unjudged command line, or `admin: true`; a refused merge gate stops the plan at that PR.",
             PrExecutePlanArgs::properties(),
             &PrExecutePlanArgs::required(),
             json!({
@@ -8820,12 +8820,9 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 rate_limit_delay_ms: a.rate_limit_delay_ms,
                 admin: a.admin.unwrap_or(false),
             };
-            if !req.admin
-                && !req.approval_receipt.trim().is_empty()
-                && !req.plan_hash.trim().is_empty()
-            {
-                let _policy = crate::harness::guard_command(&a.repo_path, &["gh", "pr", "merge"])?;
-            }
+            // The command gate, the merge gate and the receipt check all live in
+            // `execute_plan`, the one function every surface calls: each merge
+            // and close command line is judged exactly as it will run.
             let res = crate::github::orchestrate::execute_plan(&req)
                 .map_err(CommandError::into_message)?;
             serde_json::to_value(res)
