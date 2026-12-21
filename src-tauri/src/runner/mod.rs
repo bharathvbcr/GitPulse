@@ -17,6 +17,7 @@ pub mod launch;
 pub mod mac_signin;
 pub mod probe;
 pub mod provision;
+pub mod ptyd;
 pub mod registry;
 pub mod service;
 pub mod ssh;
@@ -33,7 +34,9 @@ mod runner_tests;
 pub use error::{Code, RunnerError, RunnerRefusal};
 pub use provision::BudgetCapConfig;
 pub use registry::{Origin, Runner, Session, SessionState, SshRef};
-pub use service::{start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec};
+pub use service::{
+    start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec, TabTransport,
+};
 pub use types::{
     ApprovalList, ApprovalView, CheckStatus, CloudVmView, EndedApproval, ProbeCheck,
     ProvisionBudgetView, RunnerProbe, RunnerSession, RunnerStarted, RunnerStatus, RunnerView,

@@ -297,7 +297,7 @@
             {@render unlistedWarning(row.kind, "commit_models")}
           {/if}
           {#if errors[row.kind]}
-            <div class="flex items-start gap-1.5 text-warn text-micro">
+            <div role="alert" class="flex items-start gap-1.5 text-warn text-micro">
               <AlertTriangle size={12} class="shrink-0 mt-px" />
               <span data-testid={`agent-models-${row.kind}-error`}>{errors[row.kind]}</span>
             </div>

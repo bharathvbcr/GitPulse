@@ -1281,6 +1281,7 @@
     {@const c = ctx}
     {#if actionNotice || actionError}
       <div
+        role={actionError ? "alert" : "status"}
         class="gp-notice flex-col! gap-0!"
         data-tone={actionError ? "danger" : "ok"}
       >

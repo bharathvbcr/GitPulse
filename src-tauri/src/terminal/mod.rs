@@ -1521,6 +1521,15 @@ impl Engine {
     }
 }
 
+/// Direct stream binding for a remote `waylode-ptyd` session attached to a local tab.
+#[cfg(unix)]
+pub trait RemoteTerminalHandle: Send + Sync {
+    fn write(&self, data: &[u8]) -> Result<(), String>;
+    fn resize(&self, rows: u16, cols: u16) -> Result<(), String>;
+    fn ack(&self, bytes: usize) -> Result<(), String>;
+    fn detach(&self) -> Result<bool, String>;
+}
+
 /// Thread-safe registry of live PTY sessions.
 ///
 /// On Unix, PTYs always live in `gitpulse-ptyd` behind `host` (with an embedded
@@ -1535,6 +1544,8 @@ pub struct TerminalSessions {
     /// host call never stalls other IPC commands.
     control: Executor,
     host: host::client::HostClient,
+    /// Remote `waylode-ptyd` tab handles keyed by local tab session id.
+    remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     /// Whether this app's quit leaves the host's sessions running. Starts
     /// `true` for a live host (updated from the quit choice); `false` when the
     /// host directory itself is unavailable.
@@ -1643,6 +1654,7 @@ impl Default for TerminalSessions {
                 CONTROL_IDLE,
             ),
             host,
+            remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
             orchestration,
@@ -1669,6 +1681,7 @@ struct SessionParts {
     output_stall_ms: Arc<AtomicU64>,
     incidents: Arc<incident::Recorder>,
     control: Executor,
+    remote_sessions: Arc<Mutex<HashMap<String, Arc<dyn RemoteTerminalHandle>>>>,
     leave_running: Arc<AtomicBool>,
     agent_meta: Arc<Mutex<HashMap<String, AgentSessionMeta>>>,
     session_ledger: Arc<session_ledger::SessionLedger>,
@@ -1689,6 +1702,7 @@ impl TerminalSessions {
                 output_stall_ms: self.output_stall_ms.clone(),
                 incidents: self.incidents.clone(),
                 control: self.control.clone(),
+                remote_sessions: self.remote_sessions.clone(),
                 leave_running: self.leave_running.clone(),
                 agent_meta: self.agent_meta.clone(),
                 session_ledger: self.session_ledger.clone(),
@@ -1712,6 +1726,7 @@ impl WeakTerminalSessions {
             incidents: rest.incidents.clone(),
             control: rest.control.clone(),
             host: self.host.upgrade()?,
+            remote_sessions: rest.remote_sessions.clone(),
             leave_running: rest.leave_running.clone(),
             agent_meta: rest.agent_meta.clone(),
             orchestration: self.orchestration.upgrade()?,
@@ -1877,6 +1892,7 @@ impl TerminalSessions {
                 orchestration.clone(),
                 agent_meta.clone(),
             ),
+            remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(true)),
             agent_meta,
             orchestration,
@@ -1906,6 +1922,7 @@ impl TerminalSessions {
                 orchestration.clone(),
                 agent_meta.clone(),
             ),
+            remote_sessions: Arc::default(),
             leave_running: Arc::new(AtomicBool::new(false)),
             agent_meta,
             orchestration,
@@ -1920,6 +1937,38 @@ impl TerminalSessions {
     /// Option A orchestration registry shared across hosted PTYs.
     pub fn orchestration(&self) -> &Arc<orchestrate::OrchestrationRegistry> {
         &self.orchestration
+    }
+
+    /// Registers a remote `waylode-ptyd` handle under `local_id`.
+    pub(crate) fn register_remote_session(
+        &self,
+        local_id: String,
+        handle: Arc<dyn RemoteTerminalHandle>,
+    ) {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(local_id, handle);
+    }
+
+    /// Removes a remote `waylode-ptyd` handle for `local_id`, returning it if present.
+    pub(crate) fn unregister_remote_session(
+        &self,
+        local_id: &str,
+    ) -> Option<Arc<dyn RemoteTerminalHandle>> {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(local_id)
+    }
+
+    /// Looks up a remote `waylode-ptyd` handle for `local_id`.
+    pub(crate) fn remote_session(&self, local_id: &str) -> Option<Arc<dyn RemoteTerminalHandle>> {
+        self.remote_sessions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(local_id)
+            .cloned()
     }
 
     /// The app's registry: unconditionally backed by the terminal host on Unix
@@ -4157,6 +4206,81 @@ pub fn spawn_session_recorded<R: tauri::Runtime>(
     )
 }
 
+/// Binds a desktop terminal tab directly to a runner's multiplexed
+/// `RemotePtydClient` stream (spawning `start.sh` on `create == true`, or
+/// attaching to the live remote session on `create == false`) instead of
+/// spawning a nested local PTY over `ssh -t`.
+#[allow(clippy::too_many_arguments)]
+#[cfg(all(unix, feature = "gui"))]
+pub fn attach_remote_ptyd_session<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    state: &TerminalSessions,
+    repo_path: &str,
+    client: &crate::runner::ptyd::RemotePtydClient,
+    remote_session_id: &str,
+    remote_worktree: Option<&str>,
+    remote_start_script: Option<&str>,
+    create: bool,
+    rows: u16,
+    cols: u16,
+    output: OutputSink,
+    hints: session_ledger::SpawnHints,
+) -> Result<TerminalSpawned, CommandError> {
+    let local_id = next_session_id();
+    let cleanup_state = state.clone();
+    let binding = crate::runner::ptyd::ViewBinding {
+        local_id: local_id.clone(),
+        sink: output,
+        events: Some(Arc::new(AppEvents::new(
+            app,
+            state.incidents.clone(),
+            state.session_ledger.clone(),
+        ))),
+        on_exit: Some(Arc::new(move |id| {
+            let _ = cleanup_state.unregister_remote_session(id);
+        })),
+    };
+    let spawned = if create {
+        let worktree = remote_worktree.ok_or_else(|| {
+            CommandError::plain("Remote worktree path is missing for waylode-ptyd spawn.")
+        })?;
+        let start_script = remote_start_script.ok_or_else(|| {
+            CommandError::plain("Remote start.sh path is missing for waylode-ptyd spawn.")
+        })?;
+        let request = SpawnRequest {
+            session_id: remote_session_id.to_string(),
+            place: Place::Repo {
+                repo_path: worktree.to_string(),
+                start_dir: None,
+            },
+            rows,
+            cols,
+            program: Some("/bin/sh".to_string()),
+            args: Some(vec![start_script.to_string()]),
+            env: None,
+            run_id: None,
+            parent_session_id: None,
+            child_launcher: None,
+            child_title: None,
+            token_hash_hex: None,
+            isolation: None,
+        };
+        client
+            .spawn(request, binding)
+            .map_err(|err| CommandError::plain(err.message))?
+    } else {
+        client
+            .attach(remote_session_id, rows, cols, binding)
+            .map_err(|err| CommandError::plain(err.message))?
+    };
+    state.register_remote_session(
+        local_id.clone(),
+        client.handle_for(remote_session_id.to_string()),
+    );
+    let _ = (repo_path, hints);
+    Ok(spawned)
+}
+
 #[allow(clippy::too_many_arguments)]
 #[cfg(feature = "gui")]
 pub fn spawn_session_recorded_isolated<R: tauri::Runtime>(
@@ -4974,6 +5098,14 @@ impl Takeover {
 pub fn detach_session(state: &TerminalSessions, session_id: &str) -> Result<bool, String> {
     #[cfg(unix)]
     {
+        if let Some(remote) = state.unregister_remote_session(session_id) {
+            let detached = remote.detach()?;
+            state.session_ledger().record_lifecycle(
+                "detach",
+                serde_json::json!({ "session_id": session_id, "was_live": detached }),
+            );
+            return Ok(detached);
+        }
         let detached = state.host.detach(session_id)?;
         state.session_ledger().record_lifecycle(
             "detach",
@@ -5435,9 +5567,13 @@ pub(crate) fn next_session_id() -> String {
     format!("term-{}-{:x}", std::process::id(), count)
 }
 
-/// Whether `id` is one [`next_session_id`] could have minted. The host takes
-/// ids from the app; one it could not have made is refused, not stored.
+/// Whether `id` is one [`next_session_id`] could have minted or a deterministic
+/// remote runner session id (`wl-<16 lowercase hex>`). The host takes ids from
+/// the app; one it could not have made is refused, not stored.
 pub(crate) fn is_session_id(id: &str) -> bool {
+    if let Some(sid) = id.strip_prefix(crate::runner::wire::TMUX_SESSION_PREFIX) {
+        return crate::runner::wire::is_session_id(sid);
+    }
     let Some(rest) = id.strip_prefix("term-") else {
         return false;
     };
@@ -7496,6 +7632,9 @@ pub(crate) fn write_input_with_origin(
                 data.len()
             ));
         }
+        if let Some(remote) = state.remote_session(session_id) {
+            return remote.write(data);
+        }
         state
             .host
             .write_blocking_with_origin(session_id, data, origin)
@@ -7648,6 +7787,9 @@ pub fn resize_session(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
+        if let Some(remote) = state.remote_session(session_id) {
+            return remote.resize(rows, cols);
+        }
         let out = state.host.resize_blocking(session_id, rows, cols);
         if out.is_ok() {
             state.orchestration.resize(session_id, rows, cols);
@@ -7950,6 +8092,14 @@ pub fn kill_session_as(
     );
     #[cfg(unix)]
     {
+        // Closing a remote runner tab detaches the local view while leaving
+        // the remote session running (matching tmux tab-close semantics so
+        // reopening a tab reattaches via `Request::Attach`).
+        if let Some(remote) = state.unregister_remote_session(session_id) {
+            let _ = remote.detach();
+            state.orchestration.mark_ended(session_id, None);
+            return Ok(KillOutcome::Killed);
+        }
         state.host.kill(session_id)?;
     }
     #[cfg(not(unix))]
@@ -8124,6 +8274,9 @@ pub fn acknowledge_output(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
+        if let Some(remote) = state.remote_session(session_id) {
+            return remote.ack(bytes);
+        }
         state.host.ack(session_id, bytes)
     }
     #[cfg(not(unix))]

@@ -989,20 +989,21 @@ pub fn list_conflicted_paths(repo_path: &str) -> Result<Vec<String>, CommandErro
     Ok(paths)
 }
 
+/// A conflict file key with its `base`, `ours` and `theirs` stage blobs, each
+/// `None` when that index stage is absent.
+pub type StageBlobs = (
+    ConflictFileKey,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+    Option<Vec<u8>>,
+);
+
 /// Reads the 3-way index stage blobs (`base`, `ours`, `theirs`) for a conflict
 /// snapshot and builds the corresponding [`ConflictFileKey`].
 pub fn extract_stage_blobs(
     repo_path: &str,
     snap: &ConflictSnapshot,
-) -> Result<
-    (
-        ConflictFileKey,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-        Option<Vec<u8>>,
-    ),
-    CommandError,
-> {
+) -> Result<StageBlobs, CommandError> {
     let repo = validate_repo(repo_path)?;
     let stage = |num: u8| snap.stages.iter().find(|s| s.stage == num);
     let read_stage = |entry: Option<&ConflictStage>| -> Result<Option<Vec<u8>>, CommandError> {

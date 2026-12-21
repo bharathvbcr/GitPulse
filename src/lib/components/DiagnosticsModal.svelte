@@ -638,10 +638,10 @@
               {/if}
             </div>
             {#if $diagnosticHealth.persistenceError}
-              <p class="text-meta text-warn wrap-break-word">{$diagnosticHealth.persistenceError}</p>
+              <p role="alert" class="text-meta text-warn wrap-break-word">{$diagnosticHealth.persistenceError}</p>
             {/if}
             {#if $diagnosticHealth.restorationError}
-              <p class="text-meta text-warn wrap-break-word">Saved history incomplete: {$diagnosticHealth.restorationError}</p>
+              <p role="alert" class="text-meta text-warn wrap-break-word">Saved history incomplete: {$diagnosticHealth.restorationError}</p>
             {/if}
             {#if $diagnosticHealth.suppressedRuntimeEvents > 0}
               <p class="text-meta text-textMuted">{$diagnosticHealth.suppressedRuntimeEvents} runtime notifications suppressed this session.</p>
@@ -649,7 +649,7 @@
           </div>
 
           {#if memoryReadError}
-            <p class="text-meta text-warn wrap-break-word">Current-session log couldn't be read: {memoryReadError}</p>
+            <p role="alert" class="text-meta text-warn wrap-break-word">Current-session log couldn't be read: {memoryReadError}</p>
           {/if}
           {#if daemonNotice}
             <p class="text-meta text-warn wrap-break-word">{daemonNotice}</p>

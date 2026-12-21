@@ -232,6 +232,158 @@ fn crossing_aware_allocation_reduces_crossings_while_preserving_optimal_width() 
     );
 }
 
+/// Deterministic fixture where closing-row occupancy differs from birth-row occupancy.
+///
+/// At `s_tip`'s birth (row 8), columns 1 and 6 are free while columns 2, 3, 4, 5
+/// are live. Columns 2 and 3 (`ea`, `eb`) end before `s_tip` closes into `t1`
+/// (col 4, row 11), while column 5 (`persist`) remains live through row 12.
+///
+/// Scoring `close_into` against birth-row occupancy picks column 6 (1 crossing
+/// over col 5 instead of 2 over cols 2 & 3 at birth), producing 1 real crossing
+/// at row 11. Scoring `close_into` against closing-row occupancy sees cols 2 & 3
+/// are already gone at row 11 and picks column 1 with 0 crossings and the exact
+/// same optimal peak width (7).
+fn closing_row_occupancy_differs_from_birth_fixture() -> Vec<RawCommitNode> {
+    vec![
+        // Row 0: mainline (col 0)
+        make_commit("m0", vec!["m1"]),
+        // Row 1: short_left (col 1), ends at row 7
+        make_commit("sl0", vec!["sl1"]),
+        // Row 2: ephemeral_a (col 2), live at birth (row 8), ends at row 9 (< row 11)
+        make_commit("ea0", vec!["ea1"]),
+        // Row 3: ephemeral_b (col 3), live at birth (row 8), ends at row 10 (< row 11)
+        make_commit("eb0", vec!["eb1"]),
+        // Row 4: target branch (col 4), live through row 11
+        make_commit("t0", vec!["t1"]),
+        // Row 5: persistent_right (col 5), live at birth AND across row 11
+        make_commit("p0", vec!["p1"]),
+        // Row 6: short_right (col 6), ends immediately -> col 6 freed before row 8
+        make_commit("sr0", vec![]),
+        // Row 7: sl1 ends col 1 -> col 1 freed before row 8
+        make_commit("sl1", vec![]),
+        // Row 8: s_tip born with free={1, 6}, closes into t1 (col 4) at row 11
+        make_commit("s_tip", vec!["t1"]),
+        // Row 9: ea1 ends col 2
+        make_commit("ea1", vec![]),
+        // Row 10: eb1 ends col 3
+        make_commit("eb1", vec![]),
+        // Row 11: t1 (closing row for s_tip; only cols 0, 4, 5 are active)
+        make_commit("t1", vec!["m1"]),
+        // Row 12: p1 closes col 5 into m1
+        make_commit("p1", vec!["m1"]),
+        // Row 13: m1 root
+        make_commit("m1", vec![]),
+    ]
+}
+
+#[test]
+fn closing_row_occupancy_eliminates_false_birth_row_crossing() {
+    let commits = closing_row_occupancy_differs_from_birth_fixture();
+    let rows = LaneSolver::new(12).solve(commits);
+    assert_no_cell_collisions(&rows);
+
+    let s_tip = rows.iter().find(|r| r.id == "s_tip").expect("s_tip row");
+    assert_eq!(
+        s_tip.lane, 1,
+        "s_tip should pick column 1 (0 crossings at closing row 11) instead of column 6 (crosses persistent col 5)"
+    );
+
+    // Verify s_tip's closing connector itself incurs 0 crossings at t1's row.
+    let t1_idx = rows.iter().position(|r| r.id == "t1").expect("t1 row");
+    let lo = s_tip.lane.min(rows[t1_idx].lane);
+    let hi = s_tip.lane.max(rows[t1_idx].lane);
+    let s_tip_crossings = rows[t1_idx]
+        .active_lanes
+        .iter()
+        .filter(|&&c| c > lo && c < hi)
+        .count();
+    assert_eq!(
+        s_tip_crossings, 0,
+        "s_tip closing connector into t1 must have 0 crossings"
+    );
+
+    // Optimal peak width (7 columns: 0..=6) is preserved.
+    assert_eq!(max_lane_used(&rows) + 1, 7);
+}
+
+/// Deterministic fixture where segment `s` (`s0 -> s1 -> shared_a`) is born
+/// before segment `t` (`t0 -> shared_a`), yet `t0` visits `shared_a` first so
+/// `s.close_into = Some(t)` with `t` unallocated when `s` is initially placed.
+///
+/// Without refinement, `s` falls back to lowest free column 1 and crosses the
+/// persistent `blocker` (col 2) when closing into `shared_a` (col 3). With the
+/// bounded refinement pass, `s` relocates to existing free column 4 with 0
+/// crossings while preserving optimal peak width (5).
+fn unallocated_close_into_refinement_fixture() -> Vec<RawCommitNode> {
+    vec![
+        // Row 0: mainline (col 0)
+        make_commit("m0", vec!["m1"]),
+        // Row 1: sl0 (col 1), freed after row 5
+        make_commit("sl0", vec!["sl1"]),
+        // Row 2: blocker (col 2), alive across shared_a (row 10)
+        make_commit("blocker0", vec!["blocker1"]),
+        // Row 3: sr0 (col 3), freed after row 6
+        make_commit("sr0", vec!["sr1"]),
+        // Row 4: sr2 (col 4), freed immediately after row 4
+        make_commit("sr2", vec![]),
+        // Row 5: sl1 ends col 1
+        make_commit("sl1", vec![]),
+        // Row 6: sr1 ends col 3
+        make_commit("sr1", vec![]),
+        // Row 7: s0 born (free={1, 3, 4}); close_into target `t` is not yet allocated
+        make_commit("s0", vec!["s1"]),
+        // Row 8: t0 born (takes col 3) and reserves shared_a before s1 reaches it
+        make_commit("t0", vec!["shared_a"]),
+        // Row 9: s1 closes into shared_a (owned by t0's segment -> close_into = Some(t))
+        make_commit("s1", vec!["shared_a"]),
+        // Row 10: shared_a (on col 3; blocker on col 2 is still active)
+        make_commit("shared_a", vec!["m1"]),
+        // Row 11: blocker1 closes col 2 into m1
+        make_commit("blocker1", vec!["m1"]),
+        // Row 12: m1 root
+        make_commit("m1", vec![]),
+    ]
+}
+
+#[test]
+fn deferred_close_refinement_eliminates_crossing_for_unallocated_target() {
+    let commits = unallocated_close_into_refinement_fixture();
+    let rows = LaneSolver::new(12).solve(commits);
+    assert_no_cell_collisions(&rows);
+
+    let s0 = rows.iter().find(|r| r.id == "s0").expect("s0 row");
+    let s1 = rows.iter().find(|r| r.id == "s1").expect("s1 row");
+    let shared_idx = rows
+        .iter()
+        .position(|r| r.id == "shared_a")
+        .expect("shared_a row");
+
+    assert_eq!(s0.lane, s1.lane, "s0 and s1 share a segment");
+    assert_eq!(
+        s1.lane, 4,
+        "deferred refinement should relocate s from col 1 to free col 4 to avoid crossing blocker (col 2)"
+    );
+
+    let lo = s1.lane.min(rows[shared_idx].lane);
+    let hi = s1.lane.max(rows[shared_idx].lane);
+    let s1_crossings = rows[shared_idx]
+        .active_lanes
+        .iter()
+        .filter(|&&c| c > lo && c < hi)
+        .count();
+    assert_eq!(
+        s1_crossings, 0,
+        "s1 closing connector into shared_a must have 0 crossings after refinement"
+    );
+
+    // Peak width stays strictly optimal (5 columns: 0..=4).
+    assert_eq!(
+        max_lane_used(&rows) + 1,
+        5,
+        "refinement must not widen peak column count"
+    );
+}
+
 fn git_with_date(cwd: &Path, args: &[&str], date: &str) {
     let out = std::process::Command::new("git")
         .args(args)

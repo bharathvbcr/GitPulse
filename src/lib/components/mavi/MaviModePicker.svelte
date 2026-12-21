@@ -189,7 +189,7 @@
     >
       {#if confirmingBypass}
         <div class="p-2.5 flex flex-col gap-2.5">
-          <div class="gp-notice mx-0 flex flex-col gap-2" data-tone="danger">
+          <div role="alert" class="gp-notice mx-0 flex flex-col gap-2" data-tone="danger">
             <div class="flex items-center gap-1.5 text-xs font-medium text-danger">
               <ShieldAlert size={13} class="shrink-0" aria-hidden="true" />
               <span>Switch to Bypass</span>

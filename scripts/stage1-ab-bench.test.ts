@@ -3,12 +3,14 @@
 
 import { spawn } from "node:child_process";
 import { randomBytes } from "node:crypto";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createConnection, createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
+import { parseStage1BenchParams } from "../src/lib/terminal/stage1Bench";
 import {
   ARMS,
   buildInterleavedSchedule,
@@ -37,10 +39,12 @@ import {
   PtydFrameDecoder,
   PtydUnixClient,
   renderMarkdownReport,
+  sampleProcessTelemetry,
   STAGE1_GPUI_TRADEOFFS,
   startXtermWebglBridge,
   terminateChildProcess,
   waitForFileOrAbort,
+  waitForLiveDsrReady,
   type AbRunRecord,
 } from "./stage1-ab-bench.mjs";
 
@@ -178,6 +182,113 @@ describe("stage1-ab-bench: cross-platform CPU, RSS, and PID parsers", () => {
     expect(discoverRendererPid("gpui", PS_DISCOVERY, { sessionHint: "sess-gpui-1" })).toBe(2001);
     expect(discoverRendererPid("xterm-webgl", PS_DISCOVERY, { parentPid: 3001 })).toBe(3003);
     expect(discoverRendererPid("xterm-webgl", PS_DISCOVERY)).toBe(4001);
+  });
+
+  it("enforces strict WebKit/renderer PID discovery and never falls back to unready parentPid", () => {
+    // Before WebKitWebProcess spawns, only the Tauri parent and NetworkProcess exist -> must return null.
+    const psBeforeSpawn = [
+      "  101     1 systemd          /sbin/init",
+      " 5001   101 waylode          /app/src-tauri/target/release/waylode",
+      " 5002  5001 WebKitNetworkPro /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitNetworkProcess 10 20",
+    ].join("\n");
+    expect(discoverRendererPid("xterm-webgl", psBeforeSpawn, { parentPid: 5001 })).toBeNull();
+
+    // Once WebKitWebProcess spawns as a child of the Tauri app, resolve it strictly.
+    const psAfterSpawn = [
+      psBeforeSpawn,
+      " 5003  5001 WebKitWebProcess /usr/lib/x86_64-linux-gnu/webkit2gtk-4.1/WebKitWebProcess 11 21",
+    ].join("\n");
+    expect(discoverRendererPid("xterm-webgl", psAfterSpawn, { parentPid: 5001 })).toBe(5003);
+
+    // On macOS WKWebView, com.apple.WebKit.WebContent is an XPC service parented to launchd (PID 1).
+    // Pre-existing WebContent PIDs in excludePids must be ignored until the new one spawns.
+    const psMacBefore = [
+      "    1     0 launchd          /sbin/launchd",
+      " 4001     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+      " 6001     1 waylode          /Applications/Waylode.app/Contents/MacOS/waylode",
+    ].join("\n");
+    expect(
+      discoverRendererPid("xterm-webgl", psMacBefore, {
+        parentPid: 6001,
+        excludePids: [4001],
+        allowUnparentedWebKit: true,
+      }),
+    ).toBeNull();
+
+    const psMacAfter = [
+      psMacBefore,
+      " 6099     1 com.apple.WebKit /System/Library/Frameworks/WebKit.framework/Versions/A/XPCServices/com.apple.WebKit.WebContent.xpc/Contents/MacOS/com.apple.WebKit.WebContent",
+    ].join("\n");
+    expect(
+      discoverRendererPid("xterm-webgl", psMacAfter, {
+        parentPid: 6001,
+        excludePids: [4001],
+        allowUnparentedWebKit: true,
+      }),
+    ).toBe(6099);
+  });
+});
+
+describe("stage1-ab-bench: DSR live-readiness handshake & gated Tauri mode", () => {
+  it("ignores detached ptyd 1;1R replies and feed_replay silence until live 2;3R CPR arrives", async () => {
+    const fakeStdin = new EventEmitter();
+    const sent: string[] = [];
+    const fakeStdout = {
+      write(chunk: string) {
+        sent.push(chunk);
+        // Probe 1: simulate detached waylode-ptyd cursor_query.rs answering HOME_REPORT (\x1b[1;1R).
+        if (sent.length === 1) {
+          setTimeout(() => {
+            fakeStdin.emit("data", Buffer.from("\u001b[1;1R"));
+          }, 2);
+        }
+        // Probe 2: simulate feed_replay suppressing replies completely.
+        // Probe 3: simulate live attached renderer answering the CUP(2,3)+DSR probe.
+        if (sent.length === 3) {
+          setTimeout(() => {
+            fakeStdin.emit("data", Buffer.from("\u001b[2;3R"));
+          }, 5);
+        }
+        return true;
+      },
+    };
+
+    const result = await waitForLiveDsrReady(fakeStdin, fakeStdout, {
+      timeoutMs: 2_000,
+      probeIntervalMs: 20,
+      settleMs: 15,
+    });
+    expect(result.ready).toBe(true);
+    expect(result.replies).toBeGreaterThanOrEqual(1);
+    const probes = sent.filter((chunk) => chunk === "\u001b[2;3H\u001b[6n");
+    expect(probes.length).toBeGreaterThanOrEqual(3);
+    expect(sent[sent.length - 1]).toBe("\u001b[H");
+    // Listener is cleaned up after handshake completes.
+    expect(fakeStdin.listenerCount("data")).toBe(0);
+  });
+
+  it("times out cleanly when no renderer answers the DSR readiness handshake", async () => {
+    const fakeStdin = new EventEmitter();
+    const fakeStdout = { write: () => true };
+    await expect(
+      waitForLiveDsrReady(fakeStdin, fakeStdout, {
+        timeoutMs: 80,
+        probeIntervalMs: 20,
+        settleMs: 10,
+      }),
+    ).rejects.toThrow(/Timed out after 80ms waiting for live DSR readiness handshake/);
+    expect(fakeStdin.listenerCount("data")).toBe(0);
+  });
+
+  it("keeps gated Stage 1 benchmark attach mode inactive by default and parses explicit params", () => {
+    expect(parseStage1BenchParams("")).toBeNull();
+    expect(parseStage1BenchParams("?wake=1")).toBeNull();
+    expect(parseStage1BenchParams("?stage1BenchSession=")).toBeNull();
+    expect(parseStage1BenchParams("?stage1BenchSession=term-42-1&cols=80&rows=24")).toEqual({
+      sessionId: "term-42-1",
+      cols: 80,
+      rows: 24,
+    });
   });
 });
 
@@ -441,6 +552,44 @@ describe("stage1-ab-bench: single-client handoff & arm error surfacing", () => {
       ).rejects.toThrow(/waylode-gpui-term exited unexpectedly \(exit code 1\)[\s\S]*Another Waylode window is connected/);
     } finally {
       await terminateChildProcess(proc);
+      rmSync(workDir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects clean exit code 0 before resultFile appears and samples live renderer telemetry safely", async () => {
+    const workDir = mkdtempSync(path.join(tmpdir(), "stage1-ab-lifecycle-"));
+    const missingFile = path.join(workDir, "missing.json");
+    const readyFile = path.join(workDir, "ready.json");
+
+    // A renderer that exits early with code 0 before resultFile appears must fail fast
+    // rather than returning and crashing sampleProcessTelemetry on a dead PID.
+    const exitingProc = spawn(process.execPath, ["-e", "process.exit(0);"], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const exitingMonitor = createChildProcessMonitor(exitingProc, "waylode-gpui-term");
+
+    // A renderer kept alive until after resultFile appears allows sampleProcessTelemetry to succeed.
+    const liveProc = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000);"], {
+      stdio: ["ignore", "ignore", "pipe"],
+    });
+    const liveMonitor = createChildProcessMonitor(liveProc, "waylode-gpui-term");
+
+    try {
+      await expect(
+        waitForFileOrAbort(missingFile, 5_000, { processMonitor: exitingMonitor }),
+      ).rejects.toThrow(/waylode-gpui-term exited unexpectedly \(exit code 0\)/);
+
+      setTimeout(() => writeFileSync(readyFile, '{"wall_s":0.1}\n', "utf8"), 40);
+      await waitForFileOrAbort(readyFile, 5_000, { processMonitor: liveMonitor });
+
+      if (process.platform === "linux" || process.platform === "darwin") {
+        const telemetry = sampleProcessTelemetry(liveProc.pid as number);
+        expect(telemetry.totalCpuS).toBeGreaterThanOrEqual(0);
+        expect(telemetry.rssMib).not.toBeNull();
+      }
+    } finally {
+      await terminateChildProcess(exitingProc);
+      await terminateChildProcess(liveProc);
       rmSync(workDir, { recursive: true, force: true });
     }
   });

@@ -127,9 +127,11 @@ describe("devmap pin contract", () => {
       expect(pin, `${path} builds devmap from ${pin}, the vendored devmap crates come from ${vendored}`).toBe(vendored);
     }
 
-    const sidecarPins = JSON.parse(read("sidecar-pins.json")) as { devmap_rev?: string; manvi_rev?: string };
+    const sidecarPins = JSON.parse(read("sidecar-pins.json")) as { devmap_rev?: string; dc_compat_rev?: string; manvi_rev?: string };
     expect(sidecarPins.devmap_rev, "sidecar-pins.json missing 40-char devmap_rev").toMatch(/^[0-9a-f]{40}$/);
     expect(sidecarPins.devmap_rev, "sidecar-pins.json devmap_rev diverges from VENDOR.json").toBe(vendored);
+    expect(sidecarPins.dc_compat_rev, "sidecar-pins.json missing 40-char dc_compat_rev").toMatch(/^[0-9a-f]{40}$/);
+    expect(sidecarPins.dc_compat_rev, "sidecar-pins.json dc_compat_rev diverges from VENDOR.json").toBe(vendored);
     expect(sidecarPins.manvi_rev, "sidecar-pins.json missing 40-char manvi_rev").toMatch(/^[0-9a-f]{40}$/);
     const manviPins: [string, string | undefined][] = [
       ...[".github/workflows/ci.yml", ".github/workflows/coverage.yml", ".github/workflows/test-parallel.yml", ".github/workflows/release.yml"].map(

@@ -52,6 +52,10 @@ research-task-routing = []
 # `crates/waylode-gpui-views` isolated from default and headless builds until
 # Stages 1 & 2 receive owner sign-off.
 gpui-views = []
+# Opt-in host coordinator for two-way GitHub issue synchronization and the
+# durable outbox (`src/workbench/github_sync.rs`). Disabled in both default
+# (`gui`) and `--no-default-features` headless builds until its UI lands on `main`.
+github-sync = []
 
 [lib]
 name = "waylode_lib"
@@ -134,6 +138,10 @@ rustc-hash = "2.1.3"
 # Hashes a transcript row's identity into its ulid (ledger::ids::identity_ulid).
 # Already in the lock through other crates, so it adds no package.
 sha2 = "0.10"
+# Pure-Rust gzip decompression for headless Linux suite `.tar.gz` self-updates
+# without external shell dependencies (`tar`/`gzip`). Already in Cargo.lock via
+# `syntect` with `rust_backend` enabled, so this adds zero packages.
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 # Headless-safe core extension traits for command registration, remote capabilities,
 # and settings surfaces. Zero GUI/Tauri dependencies so headless builds stay clean.
 waylode-core-lib = { path = "crates/waylode-core-lib" }
@@ -714,6 +722,11 @@ name = "divergence_50_worktrees"
 harness = false
 test = false
 
+[[bench]]
+name = "sqlite_contention_ab"
+harness = false
+test = false
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"
@@ -814,6 +827,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "custom_updater_e2e"
+required-features = ["gui"]
+
+[[test]]
+name = "incremental_graph_session_parity"
 required-features = ["gui"]
 
 
