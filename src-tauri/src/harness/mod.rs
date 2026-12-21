@@ -1360,10 +1360,9 @@ fn resolve_existing_prefix_and_tail_inner(path: &Path) -> (PathBuf, bool) {
                         expanded.reverse();
                         remaining.extend(expanded);
                     }
-                    Err(_) => {
-                        ok = false;
-                        break;
-                    }
+                    // Not followed, but the rest of the path is still walked: a
+                    // caller that ignores `ok` must not lose the segments below.
+                    Err(_) => ok = false,
                 }
             }
         }
