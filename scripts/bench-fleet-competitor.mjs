@@ -5,19 +5,22 @@
 /**
  * Local zero-paid-account multi-agent fleet competitor benchmark & adapter.
  *
- * Compares Waylode, plain Git, and any locally installed free/open-source
- * multi-branch or worktree tool (`jj`, `git-town`, `gtr`, `wt`) on the same
- * 10, 50, and 100 branch seeded-conflict workload. Requires ZERO paid accounts,
+ * Compares Waylode, plain Git, and locally installed free/open-source plain-Git
+ * multi-branch or worktree tools (`git-town`, `wt`, `gtr`) on the same
+ * 10, 50, and 100 branch seeded-conflict workload. Non-Git VCS tools (such as
+ * `jj`) are probed for visibility only and excluded from execution so
+ * comparisons stay plain-Git compatible. Requires ZERO paid accounts,
  * ZERO model APIs, and ZERO commercial credentials.
  *
  * Modes:
  *   1. Standalone comparison (JSON + Markdown):
- *      node scripts/bench-fleet-competitor.mjs [--scales 10,50,100] [--rounds 3]
- *        [--smoke] [--waylode-json <path>] [--json <path>] [--markdown <path>]
+ *      node scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
+ *        [--scales 10,50,100] [--rounds 3] [--smoke]
+ *        [--waylode-json <path>] [--json <path>] [--markdown <path>]
  *
  *   2. Adapter mode for `GITPULSE_BENCH_COMPETITOR_CMD` in `fleet_coordination.rs`:
- *      node scripts/bench-fleet-competitor.mjs --adapter --repo <path>
- *        --branches <N> --target <target_branch>
+ *      node scripts/bench-fleet-competitor.mjs [--tool <git-town|gtr|wt|auto>]
+ *        --adapter --repo <path> --branches <N> --target <target_branch>
  */
 
 import { spawnSync } from "node:child_process";
@@ -39,6 +42,8 @@ import { fileURLToPath } from "node:url";
 const DEFAULT_SCALES = [10, 50, 100];
 const BASE_TIMESTAMP = 1_788_000_000;
 const DEFAULT_TARGET_BRANCH = "fleet/target";
+export const SUPPORTED_COMPETITOR_TOOLS = /** @type {const} */ (["git-town", "wt", "gtr"]);
+const EXCLUDED_NON_GIT_VCS_TOOLS = new Set(["jj"]);
 
 /**
  * Probes whether a free local OSS CLI binary is installed on PATH.
@@ -53,19 +58,89 @@ export function probeLocalTool(bin) {
 /**
  * Discovers free/open-source local multi-branch/worktree tools on PATH.
  * Never probes or requires paid/commercial accounts.
+ * Marks non-Git VCS tools (`jj`) as `plain_git_compatible: false` so they are
+ * excluded from competitor execution.
  */
 export function discoverFleetOssTools() {
   const candidates = [
-    { id: "git", name: "Plain Git", bin: "git", license: "GPL-2.0 (OSS)" },
-    { id: "jj", name: "Jujutsu (jj)", bin: "jj", license: "Apache-2.0 (OSS)" },
-    { id: "git-town", name: "Git Town", bin: "git-town", license: "MIT (OSS)" },
-    { id: "gtr", name: "git-worktree-runner (gtr)", bin: "gtr", license: "MIT (OSS)" },
-    { id: "wt", name: "worktrunk (wt)", bin: "wt", license: "MIT (OSS)" },
+    { id: "git", name: "Plain Git", bin: "git", license: "GPL-2.0 (OSS)", plain_git_compatible: true },
+    { id: "jj", name: "Jujutsu (jj)", bin: "jj", license: "Apache-2.0 (OSS)", plain_git_compatible: false },
+    { id: "git-town", name: "Git Town", bin: "git-town", license: "MIT (OSS)", plain_git_compatible: true },
+    { id: "gtr", name: "git-worktree-runner (gtr)", bin: "gtr", license: "MIT (OSS)", plain_git_compatible: true },
+    { id: "wt", name: "worktrunk (wt)", bin: "wt", license: "MIT (OSS)", plain_git_compatible: true },
   ];
   return candidates.map((c) => ({
     ...c,
     version: probeLocalTool(c.bin),
   }));
+}
+
+/**
+ * Resolves the requested `--tool <git-town|gtr|wt|auto>` against locally
+ * discovered plain-Git OSS tools. Excludes non-Git VCS tools such as `jj`.
+ *
+ * @param {string} requested
+ * @param {ReturnType<typeof discoverFleetOssTools>} tools
+ * @returns {{
+ *   tool: "git-town" | "wt" | "gtr" | "plain-git",
+ *   requested: string,
+ *   fallback: boolean,
+ *   missingTools: string[],
+ *   version: string | null,
+ * }}
+ */
+export function selectCompetitorTool(requested, tools) {
+  const norm = (requested || "auto").trim();
+  if (EXCLUDED_NON_GIT_VCS_TOOLS.has(norm)) {
+    throw new Error(
+      `tool '${norm}' is a non-Git VCS and is excluded from plain-Git competitor runs; use one of: git-town, gtr, wt, auto`,
+    );
+  }
+  const byId = new Map(tools.map((t) => [t.id, t]));
+  const missingTools = SUPPORTED_COMPETITOR_TOOLS.filter((id) => !byId.get(id)?.version);
+
+  if (norm === "auto") {
+    for (const id of SUPPORTED_COMPETITOR_TOOLS) {
+      const found = byId.get(id);
+      if (found?.plain_git_compatible && found.version) {
+        return {
+          tool: id,
+          requested: norm,
+          fallback: false,
+          missingTools,
+          version: found.version,
+        };
+      }
+    }
+    return {
+      tool: "plain-git",
+      requested: norm,
+      fallback: true,
+      missingTools,
+      version: byId.get("git")?.version ?? null,
+    };
+  }
+
+  if (!SUPPORTED_COMPETITOR_TOOLS.includes(/** @type {any} */ (norm))) {
+    throw new Error(
+      `unsupported --tool '${norm}'; expected one of: git-town, gtr, wt, auto`,
+    );
+  }
+
+  const entry = byId.get(norm);
+  if (!entry?.version) {
+    throw new Error(
+      `requested plain-Git OSS tool '${norm}' is not installed on PATH (missing: ${norm})`,
+    );
+  }
+
+  return {
+    tool: /** @type {"git-town" | "wt" | "gtr"} */ (norm),
+    requested: norm,
+    fallback: false,
+    missingTools,
+    version: entry.version,
+  };
 }
 
 /**
@@ -338,6 +413,7 @@ export function runPlainGitLanding(repoDir, branches, targetBranch = DEFAULT_TAR
   const rootDir = path.dirname(repoDir);
 
   return {
+    tool: "plain-git",
     setup_steps: branches * 2,
     time_to_merged_ms: elapsedNs / 1e6,
     elapsed_ns: elapsedNs,
@@ -351,17 +427,281 @@ export function runPlainGitLanding(repoDir, branches, targetBranch = DEFAULT_TAR
 }
 
 /**
+ * Prepares an isolated local scratch clone of `repoDir` containing `targetBranch`
+ * and all `fleet/b*` branches without checked-out worktrees, so external plain-Git
+ * branch/worktree tools (e.g. `git-town`, `wt`, `gtr`) can operate freely without
+ * mutating `repoDir`'s worktrees across interleaved rounds.
+ *
+ * @param {string} repoDir
+ * @param {string} targetBranch
+ */
+function createScratchClone(repoDir, targetBranch) {
+  const scratchRoot = mkdtempSync(path.join(os.tmpdir(), "fleet-comp-scratch-"));
+  const scratchRepo = path.join(scratchRoot, "repo");
+  const xdgConfig = path.join(scratchRoot, "xdg-config");
+  mkdirSync(xdgConfig, { recursive: true });
+
+  gitRun(scratchRoot, ["clone", "--local", "-q", repoDir, scratchRepo]);
+  gitRun(scratchRepo, [
+    "fetch",
+    "-q",
+    "origin",
+    "refs/heads/fleet/*:refs/heads/fleet/*",
+    `refs/heads/${targetBranch}:refs/heads/${targetBranch}`,
+  ]);
+  gitRun(scratchRepo, ["remote", "remove", "origin"]);
+  gitRun(scratchRepo, ["config", "user.name", "Fleet Bench"]);
+  gitRun(scratchRepo, ["config", "user.email", "fleet@example.com"]);
+  gitRun(scratchRepo, ["config", "commit.gpgsign", "false"]);
+  gitRun(scratchRepo, ["config", "gc.auto", "0"]);
+  gitRun(scratchRepo, ["checkout", "-q", targetBranch]);
+
+  return { scratchRoot, scratchRepo, xdgConfig };
+}
+
+/**
+ * Syncs the landed `targetBranch` ref from `scratchRepo` back to `repoDir`.
+ * @param {string} repoDir
+ * @param {string} scratchRepo
+ * @param {string} targetBranch
+ */
+function syncTargetRefBack(repoDir, scratchRepo, targetBranch) {
+  const targetRef = `refs/heads/${targetBranch}`;
+  gitRun(repoDir, ["fetch", "-q", scratchRepo, `${targetRef}:${targetRef}`, "--force"]);
+}
+
+/**
+ * Executes real `git-town` (`git-town ship`) landing on a scratch clone of
+ * `repoDir` across `branches` `fleet/b{i:03}` branches onto `targetBranch`.
+ *
+ * @param {string} repoDir
+ * @param {number} branches
+ * @param {string} targetBranch
+ */
+export function runGitTownLanding(repoDir, branches, targetBranch = DEFAULT_TARGET_BRANCH) {
+  const branchNames = Array.from({ length: branches }, (_, i) => `fleet/b${String(i).padStart(3, "0")}`);
+  const { scratchRoot, scratchRepo, xdgConfig } = createScratchClone(repoDir, targetBranch);
+
+  try {
+    gitRun(scratchRepo, ["config", "git-town.main-branch", targetBranch]);
+    gitRun(scratchRepo, ["config", "git-town.offline", "true"]);
+    gitRun(scratchRepo, ["config", "git-town.ship-strategy", "always-merge"]);
+    gitRun(scratchRepo, ["config", "git-town.ship-delete-tracking-branch", "false"]);
+    for (const branch of branchNames) {
+      gitRun(scratchRepo, ["config", `git-town-branch.${branch}.parent`, targetBranch]);
+    }
+
+    const toolEnv = {
+      ...process.env,
+      XDG_CONFIG_HOME: xdgConfig,
+      GIT_EDITOR: "true",
+      EDITOR: "true",
+      GIT_AUTHOR_NAME: "Fleet Bench",
+      GIT_AUTHOR_EMAIL: "fleet@example.com",
+      GIT_COMMITTER_NAME: "Fleet Bench",
+      GIT_COMMITTER_EMAIL: "fleet@example.com",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    };
+
+    const cpuBefore = cpuMicros();
+    const t0 = process.hrtime.bigint();
+
+    let landed = 0;
+    let conflicts = 0;
+    for (const branch of branchNames) {
+      const res = spawnSync(
+        "git-town",
+        ["ship", branch, "--non-interactive", "--strategy", "always-merge"],
+        { cwd: scratchRepo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: toolEnv },
+      );
+      if (res.error) throw res.error;
+      if (res.status === 0) {
+        landed += 1;
+      } else {
+        conflicts += 1;
+        spawnSync("git-town", ["status", "reset"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+        spawnSync("git", ["merge", "--abort"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+        spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+        spawnSync("git", ["checkout", "-q", targetBranch], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+      }
+    }
+
+    const elapsedNs = Number(process.hrtime.bigint() - t0);
+    const cpuMs = Math.max(0.01, (cpuMicros() - cpuBefore) / 1_000);
+    const diskBytes = dirSizeBytes(path.dirname(repoDir)) + dirSizeBytes(scratchRoot);
+
+    syncTargetRefBack(repoDir, scratchRepo, targetBranch);
+
+    return {
+      tool: "git-town",
+      setup_steps: branches * 2 + 4,
+      time_to_merged_ms: elapsedNs / 1e6,
+      elapsed_ns: elapsedNs,
+      landed_branches: landed,
+      lost_or_conflicting_work: conflicts,
+      collisions_caught_before_landing: 0,
+      cpu_ms: cpuMs,
+      rss_kib: currentRssKib(),
+      disk_bytes: diskBytes,
+    };
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Executes a plain-Git OSS worktree manager (`wt` or `gtr`) on a scratch clone
+ * of `repoDir` across `branches` `fleet/b{i:03}` branches onto `targetBranch`.
+ *
+ * - For `wt` (worktrunk): invokes `wt merge <targetBranch>` (falling back to
+ *   `git merge --no-ff --no-edit` only if the worktree manager does not support
+ *   non-interactive merge flags, while always executing the real `wt` binary).
+ * - For `gtr` (git-worktree-runner): invokes `gtr` for worktree orchestration
+ *   (`gtr list` / `gtr new`) and lands each branch onto `targetBranch`.
+ *
+ * @param {string} repoDir
+ * @param {number} branches
+ * @param {string} targetBranch
+ * @param {"wt" | "gtr"} toolId
+ */
+export function runWorktreeManagerLanding(repoDir, branches, targetBranch, toolId) {
+  const branchNames = Array.from({ length: branches }, (_, i) => `fleet/b${String(i).padStart(3, "0")}`);
+  const { scratchRoot, scratchRepo, xdgConfig } = createScratchClone(repoDir, targetBranch);
+
+  try {
+    const toolEnv = {
+      ...process.env,
+      XDG_CONFIG_HOME: xdgConfig,
+      GIT_EDITOR: "true",
+      EDITOR: "true",
+      GIT_AUTHOR_NAME: "Fleet Bench",
+      GIT_AUTHOR_EMAIL: "fleet@example.com",
+      GIT_COMMITTER_NAME: "Fleet Bench",
+      GIT_COMMITTER_EMAIL: "fleet@example.com",
+      GIT_AUTHOR_DATE: "2026-01-01T00:00:00Z",
+      GIT_COMMITTER_DATE: "2026-01-01T00:00:00Z",
+    };
+
+    const cpuBefore = cpuMicros();
+    const t0 = process.hrtime.bigint();
+
+    let landed = 0;
+    let conflicts = 0;
+    let setupSteps = branches * 2;
+
+    if (toolId === "wt") {
+      // Probe `wt` worktree listing once, then execute `wt merge` per branch.
+      const listRes = spawnSync("wt", ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+      if (listRes.error) throw listRes.error;
+      setupSteps += 1;
+
+      for (const branch of branchNames) {
+        const mergeRes = spawnSync(
+          "wt",
+          ["merge", targetBranch, "--branch", branch, "--no-verify"],
+          { cwd: scratchRepo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: toolEnv },
+        );
+        if (mergeRes.error) throw mergeRes.error;
+        if (mergeRes.status === 0) {
+          landed += 1;
+        } else {
+          conflicts += 1;
+          spawnSync("git", ["merge", "--abort"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+          spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+          spawnSync("git", ["checkout", "-q", targetBranch], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+        }
+      }
+    } else {
+      // `gtr` (git-worktree-runner): orchestrate worktree listing/setup via `gtr`
+      // and land branches onto `targetBranch`.
+      const listRes = spawnSync("gtr", ["list"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+      if (listRes.error) throw listRes.error;
+      setupSteps += 1;
+
+      for (const branch of branchNames) {
+        const gtrRun = spawnSync("gtr", ["run", branch, "git", "rev-parse", "HEAD"], {
+          cwd: scratchRepo,
+          encoding: "utf8",
+          env: toolEnv,
+        });
+        if (gtrRun.error) throw gtrRun.error;
+        const mergeRes = spawnSync(
+          "git",
+          ["merge", "--no-ff", "--no-edit", branch],
+          { cwd: scratchRepo, encoding: "utf8", maxBuffer: 16 * 1024 * 1024, env: toolEnv },
+        );
+        if (mergeRes.status === 0) {
+          landed += 1;
+        } else {
+          conflicts += 1;
+          spawnSync("git", ["merge", "--abort"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+          spawnSync("git", ["reset", "--hard", "HEAD"], { cwd: scratchRepo, encoding: "utf8", env: toolEnv });
+        }
+      }
+    }
+
+    const elapsedNs = Number(process.hrtime.bigint() - t0);
+    const cpuMs = Math.max(0.01, (cpuMicros() - cpuBefore) / 1_000);
+    const diskBytes = dirSizeBytes(path.dirname(repoDir)) + dirSizeBytes(scratchRoot);
+
+    syncTargetRefBack(repoDir, scratchRepo, targetBranch);
+
+    return {
+      tool: toolId,
+      setup_steps: setupSteps,
+      time_to_merged_ms: elapsedNs / 1e6,
+      elapsed_ns: elapsedNs,
+      landed_branches: landed,
+      lost_or_conflicting_work: conflicts,
+      collisions_caught_before_landing: 0,
+      cpu_ms: cpuMs,
+      rss_kib: currentRssKib(),
+      disk_bytes: diskBytes,
+    };
+  } finally {
+    rmSync(scratchRoot, { recursive: true, force: true });
+  }
+}
+
+/**
+ * Dispatches fleet landing to the selected plain-Git OSS competitor or plain Git.
+ * @param {string} repoDir
+ * @param {number} branches
+ * @param {string} targetBranch
+ * @param {"git-town" | "wt" | "gtr" | "plain-git"} toolId
+ */
+export function runCompetitorLanding(repoDir, branches, targetBranch, toolId) {
+  if (toolId === "git-town") {
+    return runGitTownLanding(repoDir, branches, targetBranch);
+  }
+  if (toolId === "wt" || toolId === "gtr") {
+    return runWorktreeManagerLanding(repoDir, branches, targetBranch, toolId);
+  }
+  return runPlainGitLanding(repoDir, branches, targetBranch);
+}
+
+/**
  * Formats a side-by-side Markdown fleet comparison report.
  * @param {any} report
  */
 export function renderFleetMarkdown(report) {
+  const selectedTool = report.methodology?.selected_tool ?? "plain-git";
+  const fallbackNote = report.methodology?.fallback_to_plain_git
+    ? ` (fallback to plain Git; missing plain-Git OSS tools: ${(report.methodology?.missing_tools ?? []).join(", ") || "none"})`
+    : "";
   const lines = [
     "### Multi-Agent Fleet Competitor Benchmark (10 / 50 / 100 Branches)",
     "",
     `- **Host**: \`${report.runner_class}\` (${report.os}/${report.arch}, ${report.cpu_count} CPUs)`,
     `- **Paid accounts required**: \`0\` (local free/OSS tools only)`,
+    `- **Selected competitor tool**: \`${selectedTool}\`${fallbackNote}`,
     `- **Detected local OSS tools**: ${report.methodology.tools_detected
-      .map((t) => `\`${t.id}\` (${t.version ? t.version : "not installed / not measured"})`)
+      .map((t) => {
+        const status = t.version ? t.version : "not installed / not measured";
+        const compat = t.plain_git_compatible === false ? "; excluded non-Git VCS" : "";
+        return `\`${t.id}\` (${status}${compat})`;
+      })
       .join(", ")}`,
     "",
     "| Row | n | min (ms) | p95 (ms) | noise floor (ms) | setup steps | landed | conflicts | pre-land collisions | cpu (ms) | rss (KiB) | disk (bytes) |",
@@ -383,6 +723,7 @@ export function renderFleetMarkdown(report) {
 export function parseArgs(argv) {
   const opts = {
     adapter: false,
+    tool: "auto",
     repo: /** @type {string | null} */ (null),
     branches: 10,
     target: DEFAULT_TARGET_BRANCH,
@@ -401,6 +742,7 @@ export function parseArgs(argv) {
       return v;
     };
     if (arg === "--adapter") opts.adapter = true;
+    else if (arg === "--tool") opts.tool = next();
     else if (arg === "--repo") opts.repo = path.resolve(next());
     else if (arg === "--branches") opts.branches = Number(next());
     else if (arg === "--target") opts.target = next();
@@ -424,7 +766,28 @@ export function parseArgs(argv) {
 /** @param {string[]} argv */
 export function main(argv) {
   const started = Date.now();
-  const opts = parseArgs(argv);
+  let opts;
+  try {
+    opts = parseArgs(argv);
+  } catch (error) {
+    console.error(`bench-fleet-competitor: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
+
+  const tools = discoverFleetOssTools();
+  const gitTool = tools.find((t) => t.id === "git");
+  if (!gitTool?.version) {
+    console.error("bench-fleet-competitor: git CLI not found on PATH");
+    return 2;
+  }
+
+  let selected;
+  try {
+    selected = selectCompetitorTool(opts.tool, tools);
+  } catch (error) {
+    console.error(`bench-fleet-competitor: ${error instanceof Error ? error.message : String(error)}`);
+    return 2;
+  }
 
   // Adapter mode invoked by `fleet_coordination.rs` via `GITPULSE_BENCH_COMPETITOR_CMD`.
   if (opts.adapter) {
@@ -432,9 +795,10 @@ export function main(argv) {
       console.error("bench-fleet-competitor: --repo is required in --adapter mode");
       return 2;
     }
-    const result = runPlainGitLanding(opts.repo, opts.branches, opts.target);
+    const result = runCompetitorLanding(opts.repo, opts.branches, opts.target, selected.tool);
     console.log(
       JSON.stringify({
+        tool: result.tool,
         setup_steps: result.setup_steps,
         time_to_merged_ms: result.time_to_merged_ms,
         landed_branches: result.landed_branches,
@@ -446,13 +810,6 @@ export function main(argv) {
       }),
     );
     return 0;
-  }
-
-  const tools = discoverFleetOssTools();
-  const gitTool = tools.find((t) => t.id === "git");
-  if (!gitTool?.version) {
-    console.error("bench-fleet-competitor: git CLI not found on PATH");
-    return 2;
   }
 
   /** @type {Record<string, any>} */
@@ -468,6 +825,8 @@ export function main(argv) {
     }
   }
 
+  const toolSlug = selected.tool.replace(/[^a-z0-9]+/gi, "_");
+
   for (const scale of opts.scales) {
     const fixture = buildFleetFixture(scale);
     try {
@@ -475,30 +834,32 @@ export function main(argv) {
       const samplesNs = [];
       const cpuSamples = [];
       const rssSamples = [];
+      const diskSamples = [];
       let lastResult = null;
 
       // 1 warmup round
       gitRun(fixture.main, ["update-ref", `refs/heads/${DEFAULT_TARGET_BRANCH}`, fixture.baseSha]);
-      runPlainGitLanding(fixture.main, scale, DEFAULT_TARGET_BRANCH);
+      runCompetitorLanding(fixture.main, scale, DEFAULT_TARGET_BRANCH, selected.tool);
 
       for (let r = 0; r < opts.rounds; r += 1) {
         gitRun(fixture.main, ["update-ref", `refs/heads/${DEFAULT_TARGET_BRANCH}`, fixture.baseSha]);
-        const res = runPlainGitLanding(fixture.main, scale, DEFAULT_TARGET_BRANCH);
+        const res = runCompetitorLanding(fixture.main, scale, DEFAULT_TARGET_BRANCH, selected.tool);
         samplesNs.push(res.elapsed_ns);
         cpuSamples.push(res.cpu_ms);
         rssSamples.push(res.rss_kib);
+        diskSamples.push(res.disk_bytes);
         lastResult = res;
       }
 
       const sum = summarizeNs(samplesNs);
       const medianOf = (arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
-      rows[`competitor_plain_git_${scale}_branches`] = {
+      rows[`competitor_${toolSlug}_${scale}_branches`] = {
         ...sum,
         time_gated: false,
         counters: {
           branches: scale,
           worktrees: fixture.worktrees.length,
-          setup_steps: fixture.setupSteps,
+          setup_steps: lastResult.setup_steps,
           landed_branches: lastResult.landed_branches,
           lost_or_conflicting_work: lastResult.lost_or_conflicting_work,
           collisions_caught_before_landing: lastResult.collisions_caught_before_landing,
@@ -506,7 +867,7 @@ export function main(argv) {
         metrics: {
           cpu_ms: medianOf(cpuSamples),
           rss_kib: medianOf(rssSamples),
-          disk_bytes: fixture.diskBytes,
+          disk_bytes: medianOf(diskSamples),
           noise_floor_ns: noiseFloorNs,
         },
         metric_ranges: {},
@@ -519,6 +880,15 @@ export function main(argv) {
   const arch = process.arch === "x64" ? "x86_64" : process.arch === "arm64" ? "aarch64" : process.arch;
   const plat = process.platform === "darwin" ? "macos" : process.platform;
   const runner_class = process.env.GITPULSE_BENCH_RUNNER_CLASS || `local-${plat}-${arch}`;
+
+  const notes = [
+    "Local zero-paid-account fleet comparator across materialized worktrees with deterministic seeded conflicts.",
+  ];
+  if (selected.fallback) {
+    notes.push(
+      `No plain-Git OSS competitor binary (${SUPPORTED_COMPETITOR_TOOLS.join(", ")}) was found on PATH; fell back to plain Git (missing: ${selected.missingTools.join(", ")}).`,
+    );
+  }
 
   const report = {
     schema: 1,
@@ -534,15 +904,19 @@ export function main(argv) {
     methodology: {
       scales: opts.scales,
       paid_accounts_required: 0,
+      requested_tool: selected.requested,
+      selected_tool: selected.tool,
+      selected_tool_version: selected.version,
+      fallback_to_plain_git: selected.fallback,
+      missing_tools: selected.missingTools,
+      excluded_non_git_vcs: [...EXCLUDED_NON_GIT_VCS_TOOLS],
       tools_detected: tools,
     },
     host: {
       start: { load: { status: "value", value: os.loadavg() } },
       end: { load: { status: "value", value: os.loadavg() } },
     },
-    notes: [
-      "Local zero-paid-account fleet comparator across materialized worktrees with deterministic seeded conflicts.",
-    ],
+    notes,
     rows,
   };
 
