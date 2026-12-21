@@ -11289,6 +11289,28 @@ qa = "require_full_suite"
             "expected verified planner report, got status={} degraded_reason={:?}",
             report.status, report.degraded_reason
         );
+        // The planner itself, before any landing, must keep the callee in an earlier
+        // batch than both callers. Waylode links devmap-query without `parse`, so a
+        // touched callee counts as declaration drift and its 1-hop links stay hard
+        // conflicts, never `advisory_links` merged into one batch.
+        assert!(
+            report.advisory_links.is_empty(),
+            "no-parse planner must not soften a touched callee's 1-hop links: {:?}",
+            report.advisory_links
+        );
+        let batch_of = |oid: &str| {
+            report
+                .compatible_batches
+                .iter()
+                .position(|b| b.targets.iter().any(|t| t == oid))
+                .unwrap_or_else(|| panic!("{oid} missing from compatible_batches"))
+        };
+        assert!(
+            batch_of(&callee_oid) < batch_of(&caller_1_oid)
+                && batch_of(&callee_oid) < batch_of(&caller_2_oid),
+            "callee must be planned ahead of both callers: {:?}",
+            report.compatible_batches
+        );
         let callee_risk = report
             .targets
             .iter()
