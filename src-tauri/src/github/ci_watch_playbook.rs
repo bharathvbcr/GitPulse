@@ -482,6 +482,27 @@ fn slug(raw: &str) -> String {
 mod tests {
     use super::*;
 
+    #[test]
+    fn extract_framed_log_snippet_scrubs_multiline_pem_private_key_body() {
+        let raw_log = concat!(
+            "error: deployment failed while loading signing key\n",
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "MIIE_DUMMY_KEY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----\n",
+            "exit code 1\n"
+        );
+        let snippet = extract_framed_log_snippet(raw_log, 4096);
+        assert!(snippet.redacted_secrets >= 1);
+        for leaked in ["MIIE_DUMMY_KEY_LINE_1", "MIIE_DUMMY_KEY_LINE_2"] {
+            assert!(
+                !snippet.framed_text.contains(leaked),
+                "PEM body `{leaked}` leaked in:\n{}",
+                snippet.framed_text
+            );
+        }
+    }
+
     fn sample_playbook() -> CiAutoFixPlaybook {
         CiAutoFixPlaybook {
             id: "rust-test-fix".into(),

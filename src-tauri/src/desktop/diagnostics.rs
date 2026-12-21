@@ -734,6 +734,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scrubs_tab_separated_bearer_and_gitlab_private_token_headers() {
+        let ctx = RedactionContext::default();
+        let input = concat!(
+            "Authorization:\tBearer\tdummy_secret_token_value_123456\n",
+            "PRIVATE-TOKEN: glpat-DUMMY_TEST_TOKEN_123456\n",
+            "PRIVATE-TOKEN: dummy_unprefixed_token_987654\n",
+        );
+        let (scrubbed, count, _kinds) = scrub_diagnostics_text(input, &ctx);
+        assert!(count >= 3, "expected at least 3 redactions, got {count}");
+        for leaked in [
+            "dummy_secret_token_value_123456",
+            "DUMMY_TEST_TOKEN_123456",
+            "dummy_unprefixed_token_987654",
+        ] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "leaked `{leaked}` in:\n{scrubbed}"
+            );
+        }
+    }
+
+    #[test]
     fn adversarial_secret_and_username_redaction_strips_all_tokens_headers_and_paths() {
         let ctx = RedactionContext {
             home_dirs: vec![

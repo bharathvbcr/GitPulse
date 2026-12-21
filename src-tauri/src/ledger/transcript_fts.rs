@@ -677,6 +677,23 @@ mod tests {
     use super::*;
 
     #[test]
+    fn scrub_for_index_removes_full_multiline_pem_private_key_body() {
+        let pem = concat!(
+            "-----BEGIN RSA PRIVATE KEY-----\n",
+            "MIIE_DUMMY_KEY_LINE_1\n",
+            "MIIE_DUMMY_KEY_LINE_2\n",
+            "-----END RSA PRIVATE KEY-----"
+        );
+        let scrubbed = scrub_for_index(&format!("key dump:\n{pem}\ndone"));
+        for leaked in ["MIIE_DUMMY_KEY_LINE_1", "MIIE_DUMMY_KEY_LINE_2"] {
+            assert!(
+                !scrubbed.contains(leaked),
+                "PEM body `{leaked}` leaked in:\n{scrubbed}"
+            );
+        }
+    }
+
+    #[test]
     fn fts5_answers_natural_language_file_provenance_query_with_bm25_and_snippets() {
         let mut store = TranscriptFtsStore::open_in_memory().expect("in-memory FTS5");
         let docs = vec![
