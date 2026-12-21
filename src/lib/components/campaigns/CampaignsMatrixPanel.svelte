@@ -30,6 +30,7 @@
     createCampaign,
     exportCampaignReplayBundle,
     formatDurationMs,
+    formatPromotionOutcome,
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
     listBestOfNRaces,
@@ -84,6 +85,7 @@
   let loading = $state(false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+  let warning = $state<string | null>(null);
   let notice = $state<string | null>(null);
   let replayExport = $state<ReplayBundleExport | null>(null);
 
@@ -118,6 +120,7 @@
     matrices = {};
     replayExport = null;
     error = null;
+    warning = null;
     notice = null;
     verifyingKey = null;
     comparingRaceId = null;
@@ -548,8 +551,9 @@
     if (!repo) return;
     busy = true;
     error = null;
+    warning = null;
     try {
-      const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      const { race: updated, report } = await promoteBestOfNWinner(repo, raceId, candidateId);
       if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
@@ -557,7 +561,9 @@
       if (refreshed) {
         matrices = { ...matrices, [raceId]: refreshed };
       }
-      notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
+      const outcome = formatPromotionOutcome(updated.title, report);
+      notice = outcome.notice;
+      warning = outcome.warning;
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -615,8 +621,11 @@
   {#if error}
     <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
   {/if}
+  {#if warning}
+    <div class="gp-notice text-meta" data-tone="warn" role="status" data-testid="promotion-removal-warning">{warning}</div>
+  {/if}
   {#if notice}
-    <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>
+    <div class="gp-notice text-meta" data-tone="ok" role="status" data-testid="promotion-notice">{notice}</div>
   {/if}
 
   {#if tab === "campaigns"}
