@@ -768,6 +768,14 @@ where
             let s = canon.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
         }
+        // The read-only binds below protect paths inside `.git`. Bound onto itself
+        // it is a mount point, which cannot be renamed, so it cannot be moved aside
+        // for a new one with hooks of its own. It stays writable: commits need it.
+        let git_dir = canon.join(".git");
+        if std::fs::symlink_metadata(&git_dir).is_ok_and(|meta| meta.is_dir()) {
+            let s = git_dir.to_string_lossy().into_owned();
+            bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+        }
     }
     for extra in &spec.allow_write {
         let canon = canonicalize_for_sandbox(Path::new(extra));
@@ -2510,6 +2518,32 @@ mod tests {
 
         let empty = tempfile::tempdir().unwrap();
         assert!(host_broker_mask_args(empty.path(), 1234).is_empty());
+    }
+
+    /// Only `.git/hooks` and `.git/config` were mounted, so `mv .git old && git
+    /// init` left the sandbox writing hooks the host would later run.
+    #[test]
+    fn bwrap_pins_the_git_directory_before_protecting_what_is_inside_it() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
+        let spec = sample_spec(&repo, &repo.join(".git"), &tmp.path().join("ssh"));
+
+        let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
+        let canon = canonicalize_for_sandbox(&repo);
+        let bind = |flag: &str, path: &Path| {
+            let path = path.to_string_lossy().into_owned();
+            args.windows(3)
+                .position(|w| w == [flag, path.as_str(), path.as_str()])
+                .unwrap_or_else(|| panic!("no {flag} of {path}: {args:?}"))
+        };
+        let root = bind("--bind", &canon);
+        let git = bind("--bind", &canon.join(".git"));
+        let hooks = bind("--ro-bind", &canon.join(".git").join("hooks"));
+        assert!(
+            root < git && git < hooks,
+            "a later bind covers an earlier one"
+        );
     }
 
     #[test]
