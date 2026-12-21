@@ -78,6 +78,48 @@ export function coverageOrderProblems(coverage: string): string[] {
   return [];
 }
 
+/**
+ * Every CI job that builds `manvi` must verify Manvi shared-contract parity
+ * via `check-sidecar-smoke.mjs --manvi-root` after checking out Manvi and
+ * before caching the built binary.
+ */
+export function manviContractParityProblems(ci: string): string[] {
+  const problems: string[] = [];
+  const jobs = [...ci.matchAll(/\n {2}([a-z][a-z-]*):\n/g)]
+    .map((m) => m[1])
+    .filter((id) => jobText(ci, id).includes("name: Install manvi"));
+  if (jobs.length === 0) {
+    problems.push("no job installs manvi");
+    return problems;
+  }
+  for (const id of jobs) {
+    const job = jobText(ci, id);
+    const checkout = job.indexOf("name: Check out Manvi at MANVI_REV");
+    const smoke = job.indexOf("node scripts/check-sidecar-smoke.mjs");
+    const save = [...job.matchAll(/actions\/cache\/save@[^\n]*\n(?:(?! {6}- name:)[^\n]*\n)*?\s+key: manvi-/g)][0]?.index ?? -1;
+    if (checkout === -1) {
+      problems.push(`${id} installs manvi without checking out Manvi at MANVI_REV`);
+      continue;
+    }
+    if (smoke === -1) {
+      problems.push(`${id} installs manvi without running check-sidecar-smoke.mjs`);
+      continue;
+    }
+    if (smoke < checkout) {
+      problems.push(`${id} runs check-sidecar-smoke.mjs before checking out Manvi`);
+    }
+    const smokeEnd = job.indexOf("\n      - name:", smoke);
+    const smokeStep = job.slice(smoke, smokeEnd === -1 ? job.length : smokeEnd);
+    if (!smokeStep.includes("--manvi-root")) {
+      problems.push(`${id} runs check-sidecar-smoke.mjs without --manvi-root contract parity check`);
+    }
+    if (save !== -1 && save < smoke) {
+      problems.push(`${id} caches manvi before check-sidecar-smoke.mjs has verified Manvi contract parity`);
+    }
+  }
+  return problems;
+}
+
 describe("devmap pin contract", () => {
   const ci = read(".github/workflows/ci.yml");
   // The coverage workflow runs the same lib suite, so it installs the same CLI.
@@ -85,6 +127,10 @@ describe("devmap pin contract", () => {
 
   it("pins devmap to one full commit, installs it from that pin, and checks it against the vendored schema", () => {
     expect(devmapPinProblems(ci)).toEqual([]);
+  });
+
+  it("verifies Manvi shared-contract parity in every ci.yml job that builds manvi before caching it", () => {
+    expect(manviContractParityProblems(ci)).toEqual([]);
   });
 
   it("holds the coverage workflow to the same rules and the same pin as ci.yml", () => {
@@ -205,6 +251,18 @@ describe("devmap pin contract", () => {
       has(broken(/(\n {6}- name: Cache devmap\n)/, "\n      - name: Early\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/devmap\n          key: devmap-${{ runner.os }}-${{ runner.arch }}-${{ env.DEVMAP_REV }}\n$1"), "before check:vendor-schema has passed");
       // Another build's save does not stand in for devmap's.
       has(broken(/\n {6}- name: Keep the verified devmap build\n[\s\S]*?\n\n/, "\n\n      - name: Keep another build\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/other\n          key: other-1\n\n"), "never saves its devmap build");
+    });
+    it("a manvi job that omits --manvi-root or caches manvi before the parity check", () => {
+      const noFlag = ci.replace('            --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \\\n', "");
+      expect(noFlag).not.toBe(ci);
+      has(manviContractParityProblems(noFlag), "without --manvi-root");
+
+      const earlyCache = ci.replace(
+        "      - name: Sidecar Rung 3 compatibility smoke check\n",
+        "      - name: Early manvi save\n        uses: actions/cache/save@x\n        with:\n          path: ~/.cache/gitpulse-ci/manvi\n          key: manvi-${{ runner.os }}-${{ runner.arch }}-${{ env.MANVI_REV }}\n      - name: Sidecar Rung 3 compatibility smoke check\n",
+      );
+      expect(earlyCache).not.toBe(ci);
+      has(manviContractParityProblems(earlyCache), "caches manvi before check-sidecar-smoke.mjs");
     });
   });
 });
