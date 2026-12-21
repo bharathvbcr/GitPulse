@@ -526,6 +526,11 @@ pub fn build_macos_sbpl_profile(spec: &IsolationSpawnSpec) -> Result<String, Str
             // Even under Open IP egress, deny outbound AF_UNIX sockets so
             // sandboxed lanes cannot connect to host SSH/GPG/Docker sockets.
             sbpl.push_str("(deny network-outbound (remote unix-socket))\n");
+            // macOS resolves names over this one socket, so without it every
+            // lookup fails while IP egress is open. The last match wins.
+            sbpl.push_str(
+                "(allow network-outbound (literal \"/private/var/run/mDNSResponder\"))\n",
+            );
         }
     }
 
@@ -3361,6 +3366,12 @@ print("PROXIED_ALLOWED_OK")
         assert!(
             sbpl.contains("(deny network-outbound (remote unix-socket))"),
             "Seatbelt Open mode must deny outbound AF_UNIX sockets:\n{sbpl}"
+        );
+        let denied = sbpl.find("(deny network-outbound (remote unix-socket))");
+        let resolver = sbpl.find("(literal \"/private/var/run/mDNSResponder\")");
+        assert!(
+            resolver > denied,
+            "names must still resolve, and the last match wins:\n{sbpl}"
         );
 
         #[cfg(any(target_os = "macos", target_os = "linux"))]
