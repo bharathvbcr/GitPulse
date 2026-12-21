@@ -61,6 +61,23 @@ pub const LEGACY_LOCKED_BRANCH_CONFIG_KEY: &str = "gitpulse.lockedBranch";
 /// Branch families that are locked-in in every repository.
 const ALWAYS_LOCKED_BRANCHES: &[&str] = &["archive"];
 
+/// Reads both `waylode.lockedBranch` and legacy `gitpulse.lockedBranch` in a
+/// single `git config --null --get-regexp` spawn and returns their normalised
+/// values. An unset config returns `Ok(Vec::new())`; any other failure or
+/// truncated output is an error so callers fail closed.
+pub(crate) fn locked_branch_config_values(repo: &Path) -> Result<Vec<String>, CommandError> {
+    let config = git_captured(
+        repo,
+        &[
+            "config",
+            "--null",
+            "--get-regexp",
+            r"^(waylode|gitpulse)\.lockedbranch$",
+        ],
+    )?;
+    locked_values(&config)
+}
+
 /// Full refs of the repository's locked-in branches: every local branch under
 /// `waylode.lockedBranch` or legacy `gitpulse.lockedBranch` or under `archive/`,
 /// and the same names under each of `remotes`.
@@ -76,11 +93,7 @@ pub(crate) fn locked_in_refs(
     repo: &Path,
     remotes: &[String],
 ) -> Result<HashSet<String>, CommandError> {
-    let mut configured = Vec::new();
-    for key in [LOCKED_BRANCH_CONFIG_KEY, LEGACY_LOCKED_BRANCH_CONFIG_KEY] {
-        let config = git_captured(repo, &["config", "--get-all", key])?;
-        configured.extend(locked_values(&config)?);
-    }
+    let configured = locked_branch_config_values(repo)?;
     let values = ALWAYS_LOCKED_BRANCHES
         .iter()
         .map(|v| v.to_string())
@@ -101,14 +114,22 @@ pub(crate) fn locked_in_refs(
         .collect())
 }
 
-/// The values a `git config --get-all gitpulse.lockedBranch` run listed,
-/// normalised. Exit 1 with no output is git's answer for an unset key; any
-/// other failure, or a cut-short answer, is an error.
+/// The values a `git config --null --get-regexp` (or `--get-all`) run listed,
+/// normalised. For `--null --get-regexp`, each NUL-terminated entry is
+/// `<key>\n<value>`. Exit 1 with no output is git's answer for an unset key;
+/// any other failure, or a cut-short answer, is an error.
 fn locked_values(run: &crate::engine::process::BoundedRun) -> Result<Vec<String>, CommandError> {
     if run.success && run.incomplete.is_none() {
-        return Ok(String::from_utf8_lossy(&run.stdout)
-            .lines()
-            .map(str::trim)
+        let raw = String::from_utf8_lossy(&run.stdout);
+        let values: Vec<&str> = if run.stdout.contains(&0) {
+            raw.split('\0')
+                .filter_map(|entry| entry.split_once('\n').map(|(_, value)| value.trim()))
+                .collect()
+        } else {
+            raw.lines().map(str::trim).collect()
+        };
+        return Ok(values
+            .into_iter()
             .filter(|value| !value.is_empty())
             .map(|value| {
                 value
@@ -2108,6 +2129,16 @@ mod tests {
             err.message()
         );
         assert!(locked_values(&run(false, 1, "labs\n")).is_err());
+        // `--null --get-regexp` output is `<key>\n<value>\0` per match.
+        assert_eq!(
+            locked_values(&run(
+                true,
+                0,
+                "waylode.lockedbranch\nlabs\0gitpulse.lockedbranch\nrefs/heads/keep\0waylode.lockedbranch\nheads/x/y\0"
+            ))
+            .unwrap(),
+            vec!["labs".to_string(), "keep".to_string(), "x/y".to_string()]
+        );
     }
 
     /// A refused clean deletes nothing, so it journals no deletion.
