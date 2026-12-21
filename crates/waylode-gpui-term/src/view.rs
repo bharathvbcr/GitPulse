@@ -529,8 +529,274 @@ impl Future for RepaintWaitFuture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Minimum pointer travel (in pixels) before a single-click press promotes
+/// into an active cell selection drag while still on the same cell.
+const SELECTION_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+/// Maximum number of lines scrolled per mouse-move event during edge drag-scroll.
+const EDGE_DRAG_SCROLL_MAX_LINES: isize = 5;
+
+/// Outcome of routing an IME commit through [`route_ime_commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImeCommitAction {
+    /// Committed text was appended to the Find Bar query (do not forward to PTY).
+    AppendedToFindBar,
+    /// Committed text should be forwarded to the PTY.
+    WriteToPty(Vec<u8>),
+    /// Nothing to forward (empty commit).
+    None,
+}
+
+/// Routes a committed IME string either into the Find Bar query (stripping
+/// carriage returns and newlines and rerunning search) when the Find Bar is
+/// open, or to the PTY when closed.
+fn route_ime_commit(state: &mut TerminalPaneState, text: &str) -> ImeCommitAction {
+    let committed = state.ime.commit(text);
+    if committed.is_empty() {
+        return ImeCommitAction::None;
+    }
+    if state.find_bar.open {
+        let mut q = state.find_bar.query.clone();
+        for ch in committed.chars() {
+            if ch != '\r' && ch != '\n' {
+                q.push(ch);
+            }
+        }
+        state.find_bar.set_query(&q);
+        state.run_search();
+        ImeCommitAction::AppendedToFindBar
+    } else {
+        ImeCommitAction::WriteToPty(committed.into_bytes())
+    }
+}
+
+/// Toggles Find Bar case sensitivity and reruns the active search.
+fn toggle_find_case_sensitive(state: &mut TerminalPaneState) {
+    let next = !state.find_bar.case_sensitive;
+    state.find_bar.set_case_sensitive(next);
+    state.run_search();
+}
+
+/// Pure snapshot of keyboard modifiers used by [`dispatch_key_down`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeyModifiersSnapshot {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+}
+
+/// Outcome of [`dispatch_key_down`] for a key-down event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyDispatchAction {
+    /// Event was consumed (or suppressed during IME composition / Find Bar focus).
+    Consumed { notify: bool },
+    /// Copy the active selection to the clipboard.
+    CopySelection,
+    /// Paste clipboard text into the Find Bar (if open) or PTY.
+    PasteClipboard,
+    /// Write encoded terminal bytes to the PTY.
+    WriteToPty(Vec<u8>),
+}
+
+/// Pure key-down dispatcher separating IME preedit guard, clipboard/find-bar
+/// shortcuts, Find Bar input trapping, viewport page-scrolling, and PTY encoding.
+fn dispatch_key_down(
+    state: &mut TerminalPaneState,
+    key: &str,
+    key_char: Option<&str>,
+    mods: KeyModifiersSnapshot,
+) -> KeyDispatchAction {
+    // Never dispatch keystrokes while an OS IME composition is active so
+    // candidate-navigation and confirmation keys cannot leak to the PTY.
+    if !state.ime.preedit.is_empty() {
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Explicit Copy action: Cmd+C (macOS) or Ctrl+Shift+C (Linux/Windows).
+    // Keeps automatic select-to-copy opt-in while allowing users to copy selections.
+    if key.eq_ignore_ascii_case("c")
+        && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+    {
+        return KeyDispatchAction::CopySelection;
+    }
+
+    // Explicit Paste action: Cmd+V (macOS) or Ctrl+Shift+V (Linux/Windows).
+    if key.eq_ignore_ascii_case("v")
+        && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+    {
+        return KeyDispatchAction::PasteClipboard;
+    }
+
+    // Toggle in-pane Find Bar with Cmd+F (macOS) or Ctrl+Shift+F.
+    if key.eq_ignore_ascii_case("f") && (mods.platform || (mods.control && mods.shift)) {
+        if state.find_bar.open {
+            state.find_bar.close();
+        } else {
+            state.find_bar.open();
+        }
+        return KeyDispatchAction::Consumed { notify: true };
+    }
+
+    // Escape closes Find Bar if open.
+    if key == "escape" && state.find_bar.open {
+        state.find_bar.close();
+        return KeyDispatchAction::Consumed { notify: true };
+    }
+
+    // When Find Bar is open, trap all remaining keystrokes so arrows, Tab,
+    // Delete, Ctrl+C, etc. never fall through to the PTY.
+    if state.find_bar.open {
+        if key == "enter" {
+            if mods.shift {
+                state.find_previous_match();
+            } else {
+                state.find_next_match();
+            }
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        if key == "backspace" {
+            let mut q = state.find_bar.query.clone();
+            q.pop();
+            state.find_bar.set_query(&q);
+            state.run_search();
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        // Alt+C toggles case-sensitive search inside the Find Bar.
+        if key.eq_ignore_ascii_case("c") && mods.alt && !mods.control && !mods.platform {
+            toggle_find_case_sensitive(state);
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        if !mods.control && !mods.platform {
+            if let Some(ch) = key_char {
+                let mut q = state.find_bar.query.clone();
+                let mut appended = false;
+                for c in ch.chars() {
+                    if c != '\r' && c != '\n' {
+                        q.push(c);
+                        appended = true;
+                    }
+                }
+                if appended {
+                    state.find_bar.set_query(&q);
+                    state.run_search();
+                    return KeyDispatchAction::Consumed { notify: true };
+                }
+            }
+        }
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Shift+PageUp / Shift+PageDown scroll the primary screen viewport by one page
+    // and leave the alternate screen untouched.
+    if mods.shift
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && (key == "pageup" || key == "pagedown")
+    {
+        if !state.is_alt_screen() {
+            let delta_pages = if key == "pageup" { 1 } else { -1 };
+            state.scroll_page(delta_pages);
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Ordinary terminal keystrokes -> PTY.
+    let bytes = encode_key_to_pty(
+        key,
+        key_char,
+        mods.control,
+        mods.alt,
+        mods.shift,
+        mods.platform,
+        state.app_cursor_mode(),
+    );
+    match bytes {
+        Some(payload) => KeyDispatchAction::WriteToPty(payload),
+        None => KeyDispatchAction::Consumed { notify: false },
+    }
+}
+
+/// Returns `true` when pointer motion from a single-click anchor has either
+/// entered a different grid cell or travelled at least [`SELECTION_DRAG_THRESHOLD_PX`].
+fn should_promote_pending_drag(
+    anchor: GridPoint,
+    down_x: f32,
+    down_y: f32,
+    cur_point: GridPoint,
+    cur_x: f32,
+    cur_y: f32,
+) -> bool {
+    if cur_point != anchor {
+        return true;
+    }
+    let dx = cur_x - down_x;
+    let dy = cur_y - down_y;
+    (dx * dx + dy * dy) >= (SELECTION_DRAG_THRESHOLD_PX * SELECTION_DRAG_THRESHOLD_PX)
+}
+
+/// Computes the clamped scrollback line delta (positive = up into history,
+/// negative = down toward live output) when a selection drag moves above or
+/// below the terminal viewport bounds on the primary screen.
+///
+/// Returns `0` inside the viewport, on the alternate screen, or for degenerate bounds.
+fn edge_drag_scroll_delta(
+    pointer_y: f32,
+    bounds_top: f32,
+    bounds_height: f32,
+    cell_height_px: u32,
+    is_alt_screen: bool,
+) -> isize {
+    if is_alt_screen
+        || !pointer_y.is_finite()
+        || !bounds_top.is_finite()
+        || !bounds_height.is_finite()
+        || bounds_height <= 0.0
+    {
+        return 0;
+    }
+    let bounds_bottom = bounds_top + bounds_height;
+    let cell_h = (cell_height_px as f32).max(1.0);
+    if pointer_y < bounds_top {
+        let overshoot = bounds_top - pointer_y;
+        let lines = (overshoot / cell_h).ceil() as isize;
+        lines.clamp(1, EDGE_DRAG_SCROLL_MAX_LINES)
+    } else if pointer_y > bounds_bottom {
+        let overshoot = pointer_y - bounds_bottom;
+        let lines = (overshoot / cell_h).ceil() as isize;
+        -lines.clamp(1, EDGE_DRAG_SCROLL_MAX_LINES)
+    } else {
+        0
+    }
+}
+
+fn pixel_to_grid_with_state(
+    state: &TerminalPaneState,
+    last_bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+) -> GridPoint {
+    let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
+    let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
+    let rel_x = (f32::from(pos.x - last_bounds.origin.x)).max(0.0);
+    let rel_y = (f32::from(pos.y - last_bounds.origin.y)).max(0.0);
+    let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
+    let screen_row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
+    let offset = state.display_offset() as i32;
+    GridPoint {
+        line: (screen_row as i32) - offset,
+        col,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum SelectionDragMode {
+    PendingCell {
+        anchor: GridPoint,
+        down_x: f32,
+        down_y: f32,
+    },
     Cell(GridPoint),
     Word(SelectionRange),
     Line(SelectionRange),
@@ -694,17 +960,7 @@ impl TerminalPaneView {
 
     fn pixel_to_grid(&self, pos: Point<Pixels>) -> GridPoint {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
-        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
-        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
-        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
-        let screen_row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
-        let offset = state.display_offset() as i32;
-        GridPoint {
-            line: (screen_row as i32) - offset,
-            col,
-        }
+        pixel_to_grid_with_state(&state, self.last_bounds, pos)
     }
 
     fn pixel_to_screen_cell_1based(&self, pos: Point<Pixels>) -> (usize, usize) {
@@ -725,153 +981,71 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-
-        // Explicit Copy action: Cmd+C (macOS) or Ctrl+Shift+C (Linux/Windows).
-        // Keeps automatic select-to-copy opt-in while allowing users to copy selections.
-        if key.eq_ignore_ascii_case("c")
-            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
-        {
-            let selected = {
-                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.selected_text()
-            };
-            if let Some(text) = selected.filter(|s| !s.is_empty()) {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            }
-            return;
-        }
-
-        // Explicit Paste action: Cmd+V (macOS) or Ctrl+Shift+V (Linux/Windows).
-        // Pastes into the find bar when open; otherwise forwards to PTY with
-        // bracketed-paste framing and embedded ESC[201~ sanitization.
-        if key.eq_ignore_ascii_case("v")
-            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
-        {
-            let Some(text) = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .filter(|s| !s.is_empty())
-            else {
-                return;
-            };
-
-            let (find_open, bracketed_paste) = {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.find_bar.open {
-                    let mut q = state.find_bar.query.clone();
-                    for ch in text.chars() {
-                        if ch != '\r' && ch != '\n' {
-                            q.push(ch);
-                        }
-                    }
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    (true, false)
-                } else {
-                    (false, state.bracketed_paste_mode())
-                }
-            };
-
-            if find_open {
-                cx.notify();
-            } else {
-                let payload = encode_paste_to_pty(&text, bracketed_paste);
-                if !payload.is_empty() {
-                    (self.pty_write)(&payload);
-                }
-            }
-            return;
-        }
-
-        // Toggle in-pane Find Bar with Cmd+F (macOS) or Ctrl+Shift+F.
-        if key.eq_ignore_ascii_case("f") && (mods.platform || (mods.control && mods.shift)) {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                state.find_bar.close();
-            } else {
-                state.find_bar.open();
-            }
-            cx.notify();
-            return;
-        }
-
-        // Escape closes Find Bar if open.
-        if key == "escape" {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                state.find_bar.close();
-                cx.notify();
-                return;
-            }
-        }
-
-        // When Find Bar is open, Enter / Shift+Enter navigate matches.
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                if key == "enter" {
-                    if mods.shift {
-                        state.find_previous_match();
-                    } else {
-                        state.find_next_match();
-                    }
-                    cx.notify();
-                    return;
-                }
-                if key == "backspace" {
-                    let mut q = state.find_bar.query.clone();
-                    q.pop();
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    cx.notify();
-                    return;
-                }
-                if let Some(ch) = &event.keystroke.key_char {
-                    let mut q = state.find_bar.query.clone();
-                    q.push_str(ch);
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-
-        // Shift+PageUp / Shift+PageDown scroll the primary screen viewport by one page
-        // and leave the alternate screen untouched.
-        if mods.shift
-            && !mods.control
-            && !mods.alt
-            && !mods.platform
-            && (key == "pageup" || key == "pagedown")
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.is_alt_screen() {
-                let delta_pages = if key == "pageup" { 1 } else { -1 };
-                state.scroll_page(delta_pages);
-                cx.notify();
-            }
-            return;
-        }
-
-        // Ordinary terminal keystrokes -> PTY.
-        let app_cursor = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.app_cursor_mode()
+        let mods = KeyModifiersSnapshot {
+            control: event.keystroke.modifiers.control,
+            alt: event.keystroke.modifiers.alt,
+            shift: event.keystroke.modifiers.shift,
+            platform: event.keystroke.modifiers.platform,
         };
-        let bytes = encode_key_to_pty(
-            key,
-            event.keystroke.key_char.as_deref(),
-            mods.control,
-            mods.alt,
-            mods.shift,
-            mods.platform,
-            app_cursor,
-        );
 
-        if let Some(payload) = bytes {
-            (self.pty_write)(&payload);
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods)
+        };
+
+        match action {
+            KeyDispatchAction::Consumed { notify } => {
+                if notify {
+                    cx.notify();
+                }
+            }
+            KeyDispatchAction::CopySelection => {
+                let selected = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.selected_text()
+                };
+                if let Some(text) = selected.filter(|s| !s.is_empty()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            KeyDispatchAction::PasteClipboard => {
+                let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+
+                let (find_open, bracketed_paste) = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.find_bar.open {
+                        let mut q = state.find_bar.query.clone();
+                        for ch in text.chars() {
+                            if ch != '\r' && ch != '\n' {
+                                q.push(ch);
+                            }
+                        }
+                        state.find_bar.set_query(&q);
+                        state.run_search();
+                        (true, false)
+                    } else {
+                        (false, state.bracketed_paste_mode())
+                    }
+                };
+
+                if find_open {
+                    cx.notify();
+                } else {
+                    let payload = encode_paste_to_pty(&text, bracketed_paste);
+                    if !payload.is_empty() {
+                        (self.pty_write)(&payload);
+                    }
+                }
+            }
+            KeyDispatchAction::WriteToPty(payload) => {
+                (self.pty_write)(&payload);
+            }
         }
     }
 
@@ -975,8 +1149,12 @@ impl TerminalPaneView {
                         .on_selection_change(sel_text.as_deref());
                 }
                 _ => {
-                    self.selection_drag = Some(SelectionDragMode::Cell(pt));
-                    state.set_selection(Some(SelectionRange::ordered(pt, pt)));
+                    self.selection_drag = Some(SelectionDragMode::PendingCell {
+                        anchor: pt,
+                        down_x: f32::from(event.position.x),
+                        down_y: f32::from(event.position.y),
+                    });
+                    state.set_selection(None);
                 }
             }
             cx.notify();
@@ -990,10 +1168,48 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         if let Some(drag_mode) = self.selection_drag {
-            let cur = self.pixel_to_grid(event.position);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let range = match drag_mode {
-                SelectionDragMode::Cell(anchor) => SelectionRange::ordered(anchor, cur),
+            let active_mode = match drag_mode {
+                SelectionDragMode::PendingCell {
+                    anchor,
+                    down_x,
+                    down_y,
+                } => {
+                    let cur_before_scroll =
+                        pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+                    if !should_promote_pending_drag(
+                        anchor,
+                        down_x,
+                        down_y,
+                        cur_before_scroll,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    ) {
+                        return;
+                    }
+                    let promoted = SelectionDragMode::Cell(anchor);
+                    self.selection_drag = Some(promoted);
+                    promoted
+                }
+                other => other,
+            };
+
+            let scroll_delta = edge_drag_scroll_delta(
+                f32::from(event.position.y),
+                f32::from(self.last_bounds.origin.y),
+                f32::from(self.last_bounds.size.height),
+                state.cell_height_px,
+                state.is_alt_screen(),
+            );
+            if scroll_delta != 0 {
+                state.scroll_lines(scroll_delta);
+            }
+
+            let cur = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+            let range = match active_mode {
+                SelectionDragMode::PendingCell { anchor, .. } | SelectionDragMode::Cell(anchor) => {
+                    SelectionRange::ordered(anchor, cur)
+                }
                 SelectionDragMode::Word(anchor_word) => {
                     let cur_word = state.word_selection_at(cur);
                     SelectionRange {
@@ -1014,6 +1230,7 @@ impl TerminalPaneView {
             let _ = state
                 .select_to_copy
                 .on_selection_change(sel_text.as_deref());
+            drop(state);
             cx.notify();
             return;
         }
@@ -1153,12 +1370,12 @@ impl EntityInputHandler for TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let committed = {
+        let action = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.ime.commit(text)
+            route_ime_commit(&mut state, text)
         };
-        if !committed.is_empty() {
-            (self.pty_write)(committed.as_bytes());
+        if let ImeCommitAction::WriteToPty(payload) = action {
+            (self.pty_write)(&payload);
         }
         cx.notify();
     }
@@ -1209,7 +1426,7 @@ impl EntityInputHandler for TerminalPaneView {
 
 impl Render for TerminalPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (find_open, find_summary, scrolled_back, session_status) = {
+        let (find_open, find_case_sensitive, find_query_and_counts, scrolled_back, session_status) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let count = state.find_bar.matches.len();
             let active = state.find_bar.active_index.map(|i| i + 1).unwrap_or(0);
@@ -1218,15 +1435,11 @@ impl Render for TerminalPaneView {
             } else {
                 count.to_string()
             };
-            let mode = if state.find_bar.case_sensitive {
-                "Aa"
-            } else {
-                "aa"
-            };
-            let summary = format!("Find [{mode}]: {} ({active}/{cap})", state.find_bar.query);
+            let query_and_counts = format!(": {} ({active}/{cap})", state.find_bar.query);
             (
                 state.find_bar.open,
-                summary,
+                state.find_bar.case_sensitive,
+                query_and_counts,
                 state.is_scrolled_back(),
                 state.session_status.clone(),
             )
@@ -1258,13 +1471,43 @@ impl Render for TerminalPaneView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up));
 
         if find_open {
+            let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
+                ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
+            } else {
+                ("[aa]", rgb(0x21262d), rgb(0x8b949e))
+            };
+            let case_badge = div()
+                .id("waylode-find-case-toggle")
+                .px_1()
+                .rounded_sm()
+                .bg(badge_bg)
+                .text_color(badge_fg)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        {
+                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            toggle_find_case_sensitive(&mut state);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(badge_label);
+
             root = root.child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .px_3()
                     .py_1()
                     .bg(rgb(0x161b22))
                     .text_color(rgb(0xe6edf3))
-                    .child(SharedString::from(find_summary)),
+                    .child("Find ")
+                    .child(case_badge)
+                    .child(SharedString::from(find_query_and_counts)),
             );
         }
 
@@ -1897,5 +2140,211 @@ mod tests {
         signal.close();
         let mut fut3 = signal.wait();
         assert_eq!(Pin::new(&mut fut3).poll(&mut cx), Poll::Ready(false));
+    }
+
+    #[test]
+    fn route_ime_commit_targets_find_bar_when_open_and_pty_when_closed() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.feed(b"hello \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e world\r\n");
+
+        // Closed Find Bar: committed IME text goes straight to PTY and clears preedit.
+        state.ime.set_marked("nihon", None);
+        assert_eq!(
+            route_ime_commit(&mut state, "日本語"),
+            ImeCommitAction::WriteToPty("日本語".as_bytes().to_vec())
+        );
+        assert!(state.ime.preedit.is_empty());
+        assert!(state.find_bar.query.is_empty());
+
+        // Open Find Bar: committed IME text strips \r/\n, appends to query, reruns search,
+        // and never writes to PTY.
+        state.find_bar.open();
+        state.ime.set_marked("nihongo", None);
+        assert_eq!(
+            route_ime_commit(&mut state, "日本\r\n語"),
+            ImeCommitAction::AppendedToFindBar
+        );
+        assert!(state.ime.preedit.is_empty());
+        assert_eq!(state.find_bar.query, "日本語");
+        assert_eq!(state.find_bar.matches.len(), 1);
+
+        // Empty commit is a no-op.
+        assert_eq!(route_ime_commit(&mut state, ""), ImeCommitAction::None);
+    }
+
+    #[test]
+    fn dispatch_key_down_blocks_keys_during_ime_preedit() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.ime.set_marked("かんじ", None);
+
+        for (key, key_char, mods) in [
+            ("enter", None, KeyModifiersSnapshot::default()),
+            ("escape", None, KeyModifiersSnapshot::default()),
+            ("backspace", None, KeyModifiersSnapshot::default()),
+            ("down", None, KeyModifiersSnapshot::default()),
+            (
+                "c",
+                None,
+                KeyModifiersSnapshot {
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+            ("a", Some("a"), KeyModifiersSnapshot::default()),
+        ] {
+            assert_eq!(
+                dispatch_key_down(&mut state, key, key_char, mods),
+                KeyDispatchAction::Consumed { notify: false },
+                "key {key} should be suppressed while IME preedit is active"
+            );
+        }
+
+        // Clearing preedit restores normal PTY dispatch.
+        state.ime.commit("漢字");
+        assert_eq!(
+            dispatch_key_down(&mut state, "enter", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::WriteToPty(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn dispatch_key_down_traps_unhandled_keys_and_toggles_case_in_find_bar() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.feed(b"Alpha alpha ALPHA\r\n");
+        state.find_bar.open();
+        state.find_bar.set_query("Alpha");
+        state.run_search();
+        assert!(!state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.matches.len(), 3);
+
+        // Arrows, Tab, Delete, and Ctrl+C stay trapped and never leak to PTY.
+        for (key, mods) in [
+            ("up", KeyModifiersSnapshot::default()),
+            ("down", KeyModifiersSnapshot::default()),
+            ("left", KeyModifiersSnapshot::default()),
+            ("right", KeyModifiersSnapshot::default()),
+            ("tab", KeyModifiersSnapshot::default()),
+            ("delete", KeyModifiersSnapshot::default()),
+            (
+                "c",
+                KeyModifiersSnapshot {
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                dispatch_key_down(&mut state, key, None, mods),
+                KeyDispatchAction::Consumed { notify: false },
+                "key {key} must not leak to PTY while Find Bar is open"
+            );
+        }
+
+        // Alt+C (including macOS Option+C non-ASCII key_char) toggles case sensitivity
+        // and reruns search without mutating the query.
+        let alt_mods = KeyModifiersSnapshot {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_key_down(&mut state, "c", Some("ç"), alt_mods),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.query, "Alpha");
+        assert_eq!(state.find_bar.matches.len(), 1);
+
+        // Toggling again via helper restores case-insensitive matches.
+        toggle_find_case_sensitive(&mut state);
+        assert!(!state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.matches.len(), 3);
+
+        // Cmd+F closes the Find Bar cleanly.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "f",
+                Some("f"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+
+        // Ctrl+Shift+F re-opens and closes the Find Bar cleanly.
+        let ctrl_shift = KeyModifiersSnapshot {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+    }
+
+    #[test]
+    fn pending_drag_requires_cell_change_or_four_pixel_threshold() {
+        let anchor = GridPoint { line: 2, col: 5 };
+        // Sub-threshold jitter within the same cell does not promote.
+        assert!(!should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 42.0, 34.0
+        ));
+        assert!(!should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 43.9, 32.0
+        ));
+        // Reaching 4px Euclidean distance within the same cell promotes.
+        assert!(should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 44.0, 32.0
+        ));
+        assert!(should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 43.0, 35.0
+        ));
+        // Crossing into an adjacent cell promotes even under 4px travel.
+        let next_cell = GridPoint { line: 2, col: 6 };
+        assert!(should_promote_pending_drag(
+            anchor, 47.5, 32.0, next_cell, 48.5, 32.0
+        ));
+    }
+
+    #[test]
+    fn edge_drag_scroll_delta_clamps_and_skips_alt_screen() {
+        // Inside viewport -> no scroll.
+        assert_eq!(edge_drag_scroll_delta(100.0, 20.0, 320.0, 16, false), 0);
+        assert_eq!(edge_drag_scroll_delta(20.0, 20.0, 320.0, 16, false), 0);
+        assert_eq!(edge_drag_scroll_delta(340.0, 20.0, 320.0, 16, false), 0);
+
+        // Above top edge -> positive scroll up into history, clamped to max step.
+        assert_eq!(edge_drag_scroll_delta(19.0, 20.0, 320.0, 16, false), 1);
+        assert_eq!(edge_drag_scroll_delta(-10.0, 20.0, 320.0, 16, false), 2);
+        assert_eq!(
+            edge_drag_scroll_delta(-200.0, 20.0, 320.0, 16, false),
+            EDGE_DRAG_SCROLL_MAX_LINES
+        );
+
+        // Below bottom edge -> negative scroll down toward live output, clamped.
+        assert_eq!(edge_drag_scroll_delta(341.0, 20.0, 320.0, 16, false), -1);
+        assert_eq!(edge_drag_scroll_delta(370.0, 20.0, 320.0, 16, false), -2);
+        assert_eq!(
+            edge_drag_scroll_delta(600.0, 20.0, 320.0, 16, false),
+            -EDGE_DRAG_SCROLL_MAX_LINES
+        );
+
+        // Alternate screen never auto-scrolls.
+        assert_eq!(edge_drag_scroll_delta(-50.0, 20.0, 320.0, 16, true), 0);
+        assert_eq!(edge_drag_scroll_delta(500.0, 20.0, 320.0, 16, true), 0);
+
+        // Degenerate bounds never auto-scroll.
+        assert_eq!(edge_drag_scroll_delta(-10.0, 0.0, 0.0, 16, false), 0);
+        assert_eq!(edge_drag_scroll_delta(f32::NAN, 20.0, 320.0, 16, false), 0);
     }
 }

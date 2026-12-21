@@ -99,7 +99,7 @@
 
 <div class="space-y-2" data-testid="host-load-leases">
   {#if error}
-    <p class="text-warn">{error.headline}{#if error.detail} {error.detail}{/if}</p>
+    <p role="alert" class="text-warn">{error.headline}{#if error.detail} {error.detail}{/if}</p>
   {/if}
 
   {#if leases}
@@ -108,7 +108,7 @@
       {capacityLine(leases)}
     </p>
     {#if leases.error}
-      <p class="text-warn" data-testid="host-load-lease-error">
+      <p role="alert" class="text-warn" data-testid="host-load-lease-error">
         The slot directory couldn't be read: {leases.error}. Builds are not being counted.
       </p>
     {/if}
@@ -158,7 +158,7 @@
   {#if idle}
     <h4 class="gp-label">Idle sessions</h4>
     {#if idle.error}
-      <p class="text-warn" data-testid="host-load-idle-error">Sessions couldn't be classified: {idle.error}.</p>
+      <p role="alert" class="text-warn" data-testid="host-load-idle-error">Sessions couldn't be classified: {idle.error}.</p>
     {:else}
       <p class="text-textMuted" data-testid="host-load-idle-summary">
         {idle.idle} idle for {Math.round(idle.idle_after_s / 60)} min or more, {idle.unknown} not known either way.

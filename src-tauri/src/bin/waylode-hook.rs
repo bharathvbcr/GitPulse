@@ -594,6 +594,9 @@ fn parse_term_cli_with(
             let mut isolate_worktree = None;
             let mut worktree_branch = None;
             let mut pool_id = None;
+            let mut claimed_files: Vec<String> = Vec::new();
+            let mut claimed_symbols: Vec<String> = Vec::new();
+            let mut force = None;
             while let Some(raw) = iter.next() {
                 let (flag, inline) = split_flag(raw);
                 match flag {
@@ -642,6 +645,18 @@ fn parse_term_cli_with(
                         worktree_branch = Some(next_flag_value(flag, inline, &mut iter)?)
                     }
                     "--pool-id" => pool_id = Some(next_flag_value(flag, inline, &mut iter)?),
+                    "--claimed-file" => {
+                        claimed_files.push(next_flag_value(flag, inline, &mut iter)?);
+                    }
+                    "--claimed-symbol" => {
+                        claimed_symbols.push(next_flag_value(flag, inline, &mut iter)?);
+                    }
+                    "--force" => {
+                        if inline.is_some() {
+                            return Err("--force takes no value".into());
+                        }
+                        force = Some(true);
+                    }
                     "--split" => {
                         if inline.is_some() {
                             return Err("--split takes no value (use --split or --no-split)".into());
@@ -704,6 +719,9 @@ fn parse_term_cli_with(
                 isolate_worktree,
                 worktree_branch,
                 pool_id,
+                claimed_files: (!claimed_files.is_empty()).then_some(claimed_files),
+                claimed_symbols: (!claimed_symbols.is_empty()).then_some(claimed_symbols),
+                force,
             }
         }
         "exec" => {
@@ -1713,6 +1731,53 @@ mod tests {
                 isolate_worktree: None,
                 worktree_branch: None,
                 pool_id: None,
+                claimed_files: None,
+                claimed_symbols: None,
+                force: None,
+            })
+        );
+
+        let forced_spawn = parse_term_cli(
+            &vec_args(&[
+                "spawn",
+                "--launcher=claude",
+                "--prompt",
+                "Fix src/main.rs",
+                "--claimed-file",
+                "src/main.rs",
+                "--claimed-symbol=evaluate_launch_preflight",
+                "--force",
+            ]),
+            Some(REPO_ROOT),
+            Some("term-100-1"),
+            Some(SAMPLE_TOKEN),
+        )
+        .expect("forced spawn parse");
+        assert_eq!(
+            forced_spawn,
+            TermCliOutcome::Call(OrchestrateCall::Spawn {
+                repo_path: REPO_ROOT.into(),
+                caller_session_id: Some("term-100-1".into()),
+                caller_token: Some(SAMPLE_TOKEN.into()),
+                external_caller_id: None,
+                launcher: Some("claude".into()),
+                cwd: None,
+                command: None,
+                prompt: Some("Fix src/main.rs".into()),
+                title: None,
+                split: None,
+                rows: None,
+                cols: None,
+                agent: None,
+                name: None,
+                labels: None,
+                outlive_parent: None,
+                isolate_worktree: None,
+                worktree_branch: None,
+                pool_id: None,
+                claimed_files: Some(vec!["src/main.rs".into()]),
+                claimed_symbols: Some(vec!["evaluate_launch_preflight".into()]),
+                force: Some(true),
             })
         );
 

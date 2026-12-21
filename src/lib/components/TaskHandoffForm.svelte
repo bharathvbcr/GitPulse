@@ -718,6 +718,11 @@
   {#if preflightVerdict?.blocked}
     <div class="preflight-box" role="status" data-testid="handoff-preflight-conflicts">
       <p class="warn">{preflightVerdict.summary}</p>
+      {#if preflightVerdict.scope_source === "inferred"}
+        <p class="meta">Scope inferred automatically from task context.</p>
+      {:else if preflightVerdict.scope_source === "empty"}
+        <p class="meta">No file or symbol scope was declared or inferred for this launch.</p>
+      {/if}
       {#if preflightVerdict.offending_paths.length}
         <p class="meta">Affected files: {preflightVerdict.offending_paths.slice(0, 6).join(", ")}{preflightVerdict.offending_paths.length > 6 ? ` (+${preflightVerdict.offending_paths.length - 6} more)` : ""}</p>
       {/if}
@@ -743,10 +748,23 @@
         Override conflict check and run anyway
       </label>
     </div>
+  {:else if preflightStatus === "checking"}
+    <p role="status" class="meta" data-testid="handoff-preflight-checking">Checking for preflight conflicts…</p>
   {:else if preflightVerdict?.degraded}
     <p role="status" class="meta" data-testid="handoff-preflight-degraded">{preflightVerdict.summary}</p>
   {:else if preflightStatus === "error" && preflightError}
-    <p role="status" class="meta" data-testid="handoff-preflight-error">Preflight conflict check was unavailable ({preflightError}).</p>
+    <div class="preflight-box" role="alert" data-testid="handoff-preflight-error">
+      <p class="warn">Preflight conflict check failed ({preflightError}).</p>
+      <label class="ack">
+        <Checkbox
+          ariaLabel="Override failed preflight check for this run"
+          checked={overrideConflicts}
+          disabled={locked}
+          onchange={(next) => { overrideConflicts = next; }}
+        />
+        Override failed preflight check and run anyway
+      </label>
+    </div>
   {/if}
 
   {#if pending}
