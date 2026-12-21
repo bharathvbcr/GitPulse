@@ -484,12 +484,23 @@ fn active_agent_terminals_in_ledger(ledger_path: &Path) -> bool {
 fn active_agent_terminals_present(dir: &Path) -> bool {
     #[cfg(unix)]
     {
+        // Agents run in this build's host and in any previous protocol's host
+        // an update left running (its sessions outlive the app that started
+        // them). A lock that could not be examined counts as held: letting
+        // the machine sleep under a running agent costs more than staying up.
         let host_dir = dir.join("pty-host");
-        let lock = crate::terminal::host::lock_name(crate::terminal::host::PROTOCOL);
-        if !matches!(
-            crate::daemon_lock::running_named(&host_dir, &lock),
-            Ok(Some(_))
-        ) {
+        let protocols = std::iter::once(crate::terminal::host::PROTOCOL).chain(
+            crate::terminal::host::legacy::COMPAT_PROTOCOLS
+                .iter()
+                .copied(),
+        );
+        let mut held = protocols.map(|protocol| {
+            crate::daemon_lock::running_named(
+                &host_dir,
+                &crate::terminal::host::lock_name(protocol),
+            )
+        });
+        if !held.any(|owner| !matches!(owner, Ok(None))) {
             return false;
         }
     }
@@ -2779,6 +2790,53 @@ mod tests {
         assert!(APP_HIBERNATED.load(Ordering::Acquire));
         set_app_hibernated(false);
         assert!(!APP_HIBERNATED.load(Ordering::Acquire));
+    }
+
+    /// The defect: only this build's host lock was looked at, so an agent
+    /// still running in the host of the protocol before an update (left up
+    /// across it, as hosts are) let the machine sleep under it.
+    #[cfg(unix)]
+    #[test]
+    fn an_agent_in_a_previous_protocols_host_keeps_the_machine_awake() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir.path()
+                .join(crate::terminal::session_ledger::SESSION_LEDGER_FILE),
+            "{\"row_id\":\"r1\",\"end_state\":\"running\",\"launcher\":\"claude\"}\n",
+        )
+        .unwrap();
+        assert!(
+            !active_agent_terminals_present(dir.path()),
+            "no host holds anything"
+        );
+        for protocol in crate::terminal::host::legacy::COMPAT_PROTOCOLS
+            .iter()
+            .copied()
+            .chain([crate::terminal::host::PROTOCOL])
+        {
+            let lock = crate::daemon_lock::acquire_named(
+                &dir.path().join("pty-host"),
+                &crate::terminal::host::lock_name(protocol),
+                "test",
+            );
+            assert!(matches!(lock, crate::daemon_lock::Acquire::Held(_)));
+            assert!(
+                active_agent_terminals_present(dir.path()),
+                "an agent in a protocol-{protocol} host was not counted"
+            );
+            drop(lock);
+            assert!(!active_agent_terminals_present(dir.path()));
+        }
+        // A lock that cannot be examined counts as held.
+        use std::os::unix::fs::PermissionsExt;
+        let unreadable = dir
+            .path()
+            .join("pty-host")
+            .join(crate::terminal::host::lock_name(6));
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o000)).unwrap();
+        let counted = active_agent_terminals_present(dir.path());
+        std::fs::set_permissions(&unreadable, std::fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(counted, "an unreadable host lock was read as no host");
     }
 
     #[test]
