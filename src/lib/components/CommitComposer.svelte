@@ -587,7 +587,7 @@
       onDismiss={() => { commitError = null; void focusMessage(); }}
     />
   {:else if commitError}
-    <div class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
+    <div aria-live="off" class="text-micro text-danger whitespace-pre-wrap font-mono leading-relaxed">{commitError.message}</div>
   {:else if lastVerdict}
     <div
       class="text-micro flex flex-col gap-0.5 {lastVerdict.status === 'unchecked'

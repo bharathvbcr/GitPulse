@@ -56,7 +56,7 @@
     "detail": { "editor": "cursor" }
   },
   {
-    "kind": "preflight_conflict",
-    "message": "Preflight blocked launch: 1 active claim overlap. Affected: src/main.rs. Held by: agent-a. Resolve conflicts or pass override to continue."
+    "kind": "preflight_blocked",
+    "message": "Launch blocked by preflight conflict check: unscoped isolated launch while sibling lane holds src/a.rs. Declare explicit scope or pass override."
   }
 ]

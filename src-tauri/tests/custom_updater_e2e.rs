@@ -442,7 +442,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     }
 
     // 4. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
-    let keyring = UpdaterKeyring::single(&pubkey).expect("test keyring");
+    let keyring = UpdaterKeyring::single(&pubkey).expect("valid test keyring");
     let install_target = tmp.path().join("Waylode.AppImage");
     std::fs::write(&install_target, old_bytes).unwrap();
     let busy_err = apply_staged_update_with_health_check(
@@ -645,7 +645,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         format!("untrusted comment: minisign public key: e2e-next\n{next_pub_body}\n");
     let next_pub = base64::engine::general_purpose::STANDARD.encode(next_pub_text.as_bytes());
 
-    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub))
+    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub.clone()))
         .expect("rotated keyring with active + next must construct");
 
     let base_url = "https://github.com/bharathvbcr/GitPulse";
@@ -786,7 +786,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         channel: ReleaseChannel::OssStable,
         platform: "linux-x86_64-appimage".to_string(),
         file_name: "Waylode_0.4.1_amd64.AppImage".to_string(),
-        url: "https://github.com/bharathvbcr/GitPulse/releases/download/v0.4.1/Waylode_0.4.1_amd64.AppImage".to_string(),
+        url: "https://github.com/bharathvbcr/waylode-releases/releases/download/v0.4.1/Waylode_0.4.1_amd64.AppImage".to_string(),
         sha256: sha256_hex(oss_payload),
         signature: oss_sig,
         critical: false,

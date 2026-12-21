@@ -93,11 +93,10 @@ pub enum IpcErrorKind {
     /// none of the supported ones for `Auto`. `detail.editor` is the choice
     /// that was asked for; the frontend points at the editor setting.
     EditorNotFound,
-    /// An agent terminal launch was refused by the preflight conflict gate
-    /// because active claims, dirty worktree files, semantic collisions, or
-    /// merge conflicts were detected (or preflight could not run). The
-    /// frontend shows the conflict summary and offers an explicit override.
-    PreflightConflict,
+    /// An agent launch was refused by the preflight conflict gate (overlap,
+    /// strict unscoped isolated block, or preflight scan error). The frontend
+    /// offers an explicit override path to launch anyway.
+    PreflightBlocked,
 }
 
 impl IpcErrorKind {
@@ -115,7 +114,7 @@ impl IpcErrorKind {
         Self::ReadCancelled,
         Self::SecretScanBlocked,
         Self::EditorNotFound,
-        Self::PreflightConflict,
+        Self::PreflightBlocked,
     ];
 }
 

@@ -374,11 +374,12 @@ fn check_task_readiness(
 fn check_launch_preflight(
     state: &WorkbenchState,
     input: &Preparation,
+    repo_root: &str,
 ) -> Result<(), WorkbenchError> {
     if input.override_conflicts {
         return Ok(());
     }
-    let description = state
+    let task_item = state
         .with_store(|store| {
             query(
                 store,
@@ -386,24 +387,32 @@ fn check_launch_preflight(
                 &json!({"id": input.task_id}).to_string(),
             )
         })
-        .ok()
-        .and_then(|task| task["item"]["description"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let candidate_files =
-        super::intake::declared_paths(&input.repo_path, &input.task_id, &description);
-    let candidate_symbols = super::intake::declared_symbols(&input.repo_path, &input.task_id);
-    let Some(git_root) = crate::engine::git_cli::find_git_root(Path::new(&input.repo_path)) else {
-        // Non-git or missing paths are reported with `repository_unavailable`
-        // by `checkout()` right below.
-        return Ok(());
-    };
-    let git_root_str = git_root.to_string_lossy().into_owned();
+        .ok();
+    let title = task_item
+        .as_ref()
+        .and_then(|task| task["item"]["title"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let description = task_item
+        .as_ref()
+        .and_then(|task| task["item"]["description"].as_str())
+        .unwrap_or_default()
+        .to_owned();
+    let declared_files = super::intake::declared_paths(repo_root, &input.task_id, &description);
+    let declared_symbols = super::intake::declared_symbols(repo_root, &input.task_id);
+    let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+        repo_root,
+        &declared_files,
+        &declared_symbols,
+        &[&title, &description],
+    );
     let req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: git_root_str.clone(),
-        checkout_path: Some(git_root_str),
+        repo_path: repo_root.to_string(),
+        checkout_path: Some(input.repo_path.clone()),
         target_branch: None,
-        candidate_files,
-        candidate_symbols,
+        candidate_files: resolved_scope.candidate_files,
+        candidate_symbols: resolved_scope.candidate_symbols,
+        scope_source: resolved_scope.source,
         exclude_agent_id: None,
         exclude_session_id: None,
         exclude_run_id: Some(input.id.clone()),
@@ -415,20 +424,13 @@ fn check_launch_preflight(
             crate::engine::agent_bus::format_preflight_refusal(&verdict),
         )),
         Ok(_) => Ok(()),
-        Err(err) => {
-            // Non-git, bare, missing, or corrupt-HEAD checkouts are still
-            // reported with `repository_unavailable` by `checkout()` right below.
-            if checkout(&input.repo_path).is_err() {
-                return Ok(());
-            }
-            Err(WorkbenchError::new(
-                "preflight_unavailable",
-                format!(
-                    "Launch preflight check failed: {}. Confirm override to launch anyway.",
-                    err.message()
-                ),
-            ))
-        }
+        Err(err) => Err(WorkbenchError::new(
+            "preflight_error",
+            format!(
+                "Preflight conflict check failed ({}). Confirm override_conflicts to launch anyway.",
+                err.message()
+            ),
+        )),
     }
 }
 
@@ -468,7 +470,19 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         managed_adapter_gate(state, &input.provider)?;
     }
     let model_choice = recorded_model_choice(&input, kind)?;
-    check_launch_preflight(state, &input)?;
+    // Shed launches under severe host pressure before any git probe or worktree.
+    let pressure_site = if input.worktree {
+        crate::sysload::Site::EnsureRoom
+    } else {
+        crate::sysload::Site::CheckoutProbe
+    };
+    admit_launch(pressure_site, &input.repo_path)?;
+    // Verify the repository checkout is valid before running preflight so
+    // missing, bare, or broken checkouts still report `repository_unavailable`.
+    let _ = checkout(&input.repo_path)?;
+    let checkout_info = crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    let repo_root = native_path(&checkout_info.1)?;
+    check_launch_preflight(state, &input, &repo_root)?;
     // Two retries can both find nothing above and both send; the store
     // commits one and refuses the other, whose host-read fields differ, as
     // an idempotency conflict. That loser's attempt is the winner's.
@@ -483,8 +497,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     if !input.worktree && kind != "managed" {
         return finish_declared(state, &input, in_place());
     }
-    let (_, root, inside) =
-        crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    let (_, root, inside) = checkout_info;
     if kind == "managed" {
         if let Some(inside) = inside {
             // Manvi is handed one directory as the provider's workspace and
@@ -1145,10 +1158,16 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
-        let mut blocked_req = prepare(&blocked_root);
-        blocked_req["override_conflicts"] = json!(true);
+        let failed = blocked_state
+            .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
+            .unwrap_err();
+        assert_eq!(failed.code, "preflight_error");
+        let mut overridden = prepare(&blocked_root);
+        overridden["id"] = json!("run-override-blocked-store");
+        overridden["request_id"] = json!("prepare-override-blocked-store");
+        overridden["override_conflicts"] = json!(true);
         let still = blocked_state
-            .request("runs.prepare_terminal", &blocked_req.to_string())
+            .request("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(still["item"]["state"], "prepared");
     }
@@ -2978,36 +2997,90 @@ mod tests {
     }
 
     #[test]
-    fn prepare_kind_fails_closed_with_preflight_unavailable_when_preflight_errors_on_git_repo() {
+    fn prepare_kind_infers_scope_from_task_description_and_blocks_unscoped_isolated_launch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         init(&root);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(root.join("src/inferred.rs"), "pub fn target() {}\n").unwrap();
+        git_text(&root, &["add", "src/inferred.rs"]).unwrap();
         commit(&root);
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
 
-        // Corrupt `.git/gitpulse/lanes/claims.json` so `evaluate_launch_preflight`
-        // returns an Err on an otherwise valid, trusted Git checkout.
-        let lanes_dir = root.join(".git").join("gitpulse").join("lanes");
-        std::fs::create_dir_all(&lanes_dir).unwrap();
-        std::fs::write(lanes_dir.join("claims.json"), "{not-valid-json").unwrap();
-
-        // 1. Without override_conflicts, prepare_terminal fails closed with `preflight_unavailable`.
-        let mut req = prepare(&root);
-        req["id"] = json!("run-preflight-err");
-        req["request_id"] = json!("prepare-preflight-err");
-        let err = state
-            .request("runs.prepare_terminal", &req.to_string())
-            .unwrap_err();
-        assert_eq!(err.code, "preflight_unavailable", "{err:?}");
-
-        // 2. With override_conflicts = true, prepare_terminal proceeds.
-        req["id"] = json!("run-preflight-err-override");
-        req["request_id"] = json!("prepare-preflight-err-override");
-        req["override_conflicts"] = json!(true);
-        let run = state
-            .request("runs.prepare_terminal", &req.to_string())
+        // Task description mentions `src/inferred.rs` in prose (no `## Planned files` heading).
+        state
+            .request(
+                "items.put",
+                &json!({
+                    "id": "task",
+                    "request_id": "put-task-inferred",
+                    "expected_revision": 1,
+                    "title": "Fix src/inferred.rs",
+                    "description": "Please refactor `src/inferred.rs` to eliminate panics.",
+                    "repository_ids": ["repo"],
+                    "primary_repository_id": "repo"
+                })
+                .to_string(),
+            )
             .unwrap();
-        assert_eq!(run["item"]["state"], "prepared");
+
+        crate::engine::agent_bus::register_or_update_lane(
+            root.to_str().unwrap(),
+            "agent-other",
+            "feat/other",
+            None,
+            &[],
+            &["src/inferred.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. Inferred file overlap blocks prepare_terminal.
+        let mut inferred_req = prepare(&root);
+        inferred_req["id"] = json!("run-inferred-blocked");
+        inferred_req["request_id"] = json!("prepare-inferred-blocked");
+        inferred_req["source_revision"] = json!(2);
+        inferred_req["worktree"] = json!(true);
+        let err = state
+            .request("runs.prepare_terminal", &inferred_req.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "preflight_conflict");
+        assert!(
+            err.message.contains("src/inferred.rs"),
+            "inferred overlap must cite src/inferred.rs: {}",
+            err.message
+        );
+
+        // 2. Unscoped isolated task with no file mentions is still strictly blocked while sibling holds claims.
+        state
+            .request(
+                "items.put",
+                &json!({
+                    "id": "task",
+                    "request_id": "put-task-empty",
+                    "expected_revision": 2,
+                    "title": "General cleanup",
+                    "description": "Review open performance issues.",
+                    "repository_ids": ["repo"],
+                    "primary_repository_id": "repo"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let mut unscoped_req = prepare(&root);
+        unscoped_req["id"] = json!("run-unscoped-blocked");
+        unscoped_req["request_id"] = json!("prepare-unscoped-blocked");
+        unscoped_req["source_revision"] = json!(3);
+        unscoped_req["worktree"] = json!(true);
+        let unscoped_err = state
+            .request("runs.prepare_terminal", &unscoped_req.to_string())
+            .unwrap_err();
+        assert_eq!(unscoped_err.code, "preflight_conflict");
+        assert!(
+            unscoped_err.message.contains("agent-other"),
+            "strict unscoped block must name holding lane: {}",
+            unscoped_err.message
+        );
     }
 }

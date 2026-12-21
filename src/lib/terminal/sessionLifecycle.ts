@@ -85,12 +85,10 @@ export interface SessionHooks {
    */
   trustRefused?(path: string | null): void;
   /**
-   * The backend refused to start an agent session because the preflight
-   * conflict gate blocked it (`preflight_conflict`), called right after the
-   * error state. The view shows the conflict summary and offers an explicit
-   * override.
+   * The backend refused to start an agent session because preflight blocked
+   * the launch (`preflight_blocked`). The view offers an explicit override path.
    */
-  preflightRefused?(message: string, detail: unknown): void;
+  preflightRefused?(message: string): void;
 }
 
 /** One canonical owner of a tab's native process, even after its view is gone. */
@@ -198,7 +196,7 @@ export function createSessionLifecycle(options: {
     id = null;
     resizeWarned = false;
   }
-  /** Tells the view when a failed start was a typed refusal (trust or preflight), by its kind. */
+  /** Tells the view when a failed start was a trust or preflight refusal, by its kind. */
   function noteTrustRefusal(error: unknown) {
     const refusal = readIpcError(error);
     if (!refusal || disposed) return;
@@ -206,10 +204,8 @@ export function createSessionLifecycle(options: {
       const detail = refusal.detail;
       const named = detail && typeof detail === "object" ? (detail as { path?: unknown }).path : undefined;
       hooks.trustRefused?.(typeof named === "string" && named ? named : null);
-      return;
-    }
-    if (refusal.kind === "preflight_conflict") {
-      hooks.preflightRefused?.(refusal.message, refusal.detail);
+    } else if (refusal.kind === "preflight_blocked") {
+      hooks.preflightRefused?.(refusal.message);
     }
   }
   function fail(message: string, retain = false) {

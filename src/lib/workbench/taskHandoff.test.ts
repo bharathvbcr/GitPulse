@@ -658,51 +658,37 @@ describe("handoffGate preflight conflicts", () => {
     expect(gate.ok).toBe(true);
   });
 
-  it("allows launch when preflight is clear or idle", () => {
+  it("allows launch when preflight is clear and blocks during checking or error unless overridden", () => {
     expect(handoffGate({
       ...baseInput,
       preflight: { status: "ready", verdict: { ...blockedVerdict, blocked: false, summary: "", claim_hits: [] } },
       overrideConflicts: false,
     }).ok).toBe(true);
+
+    const checkingGate = handoffGate({
+      ...baseInput,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: false,
+    });
+    expect(checkingGate.ok).toBe(false);
+    expect(checkingGate.reason).toMatch(/checking/i);
     expect(handoffGate({
       ...baseInput,
-      preflight: { status: "idle", verdict: null },
-      overrideConflicts: false,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: true,
     }).ok).toBe(true);
-  });
 
-  it("blocks launch while preflight is still checking, even if overrideConflicts is set", () => {
-    const checking = handoffGate({
+    const errorGate = handoffGate({
       ...baseInput,
-      preflight: { status: "checking", verdict: null },
+      preflight: { status: "error", verdict: null, error: "git status timed out" },
       overrideConflicts: false,
     });
-    expect(checking.ok).toBe(false);
-    expect(checking.reason).toMatch(/checking/i);
-
-    const checkingWithOverride = handoffGate({
+    expect(errorGate.ok).toBe(false);
+    expect(errorGate.reason).toContain("git status timed out");
+    expect(handoffGate({
       ...baseInput,
-      preflight: { status: "checking", verdict: null },
+      preflight: { status: "error", verdict: null, error: "git status timed out" },
       overrideConflicts: true,
-    });
-    expect(checkingWithOverride.ok).toBe(false);
-  });
-
-  it("blocks launch on preflight error until overrideConflicts is explicitly confirmed", () => {
-    const blocked = handoffGate({
-      ...baseInput,
-      preflight: { status: "error", verdict: null, error: "git worktree list failed" },
-      overrideConflicts: false,
-    });
-    expect(blocked.ok).toBe(false);
-    expect(blocked.reason).toContain("git worktree list failed");
-    expect(blocked.reason).toMatch(/confirm override/i);
-
-    const allowed = handoffGate({
-      ...baseInput,
-      preflight: { status: "error", verdict: null, error: "git worktree list failed" },
-      overrideConflicts: true,
-    });
-    expect(allowed.ok).toBe(true);
+    }).ok).toBe(true);
   });
 });

@@ -675,7 +675,7 @@
         {#if !cardInfo || cardInfo.body.state === "loading"}
           <p class="text-textMuted">Reading the commit message…</p>
         {:else if cardInfo.body.state === "error"}
-          <p class="text-warn">Couldn't read the message body. {cardInfo.body.error}</p>
+          <p role="alert" class="text-warn">Couldn't read the message body. {cardInfo.body.error}</p>
         {:else if cardInfo.body.value.trim().length > 0}
           <div class="max-h-28 overflow-hidden text-textPrimary" data-card-body>
             <MarkdownBody source={cardInfo.body.value} />
@@ -690,7 +690,7 @@
             <p class="whitespace-pre-wrap break-words text-textPrimary">{cardInfo.note.value}</p>
           </div>
         {:else if cardInfo && cardInfo.note.state === "error"}
-          <p class="mt-2 text-warn" data-card-note-error>
+          <p role="alert" class="mt-2 text-warn" data-card-note-error>
             Couldn't read the notes. {cardInfo.note.error}
           </p>
         {/if}

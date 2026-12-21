@@ -37,6 +37,7 @@ pub async fn cmd_terminal_spawn(
     session_id: Option<String>,
     reopen_row_id: Option<String>,
     purpose: Option<String>,
+    prompt: Option<String>,
     override_conflicts: Option<bool>,
     on_output: crate::terminal::OutputChannel,
 ) -> Result<crate::terminal::TerminalSpawned, IpcError> {
@@ -76,10 +77,13 @@ pub async fn cmd_terminal_spawn(
                 None => base,
             }
         };
-        if let Err(error) = check_terminal_spawn_preflight(
+        if let Err(error) = enforce_terminal_spawn_preflight(
             &repo_path,
             &checkout_for_resume,
             program.as_deref(),
+            args.as_deref(),
+            prompt.as_deref(),
+            session_id.as_deref(),
             override_conflicts.unwrap_or(false),
         ) {
             if let Some(ref row_id) = reopen_row_id {
@@ -934,24 +938,24 @@ pub async fn cmd_terminal_grant_to_parent(
     .map_err(|e| e.to_string())?
 }
 
-/// Evaluates launch preflight for interactive desktop spawns when `program`
-/// resolves to a known agent launcher (`claude`, `codex`, `agy`, `manvi`,
-/// `grok`). Plain interactive shells (`None`, `"shell"`, or any arbitrary shell
-/// binary) bypass preflight so shell workflows stay fast.
-pub(crate) fn check_terminal_spawn_preflight(
+/// Enforces 3-layer launch preflight for agent launchers spawned through
+/// `cmd_terminal_spawn`. Plain interactive shells (`None`, `"shell"`, or any
+/// arbitrary shell binary where `Launcher::from_name` is `None`) remain
+/// ungated.
+pub(crate) fn enforce_terminal_spawn_preflight(
     repo_path: &str,
     checkout_path: &std::path::Path,
     program: Option<&str>,
+    args: Option<&[String]>,
+    prompt: Option<&str>,
+    session_id: Option<&str>,
     override_conflicts: bool,
 ) -> Result<(), CommandError> {
-    if override_conflicts {
-        return Ok(());
-    }
     let is_agent_launcher = program
         .map(str::trim)
         .and_then(crate::terminal::session_identity::Launcher::from_name)
         .is_some_and(|l| l != crate::terminal::session_identity::Launcher::Shell);
-    if !is_agent_launcher {
+    if !is_agent_launcher || override_conflicts {
         return Ok(());
     }
     // Non-Git directories have no worktrees, claims, or branches to inspect.
@@ -960,25 +964,31 @@ pub(crate) fn check_terminal_spawn_preflight(
     else {
         return Ok(());
     };
-    let req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: git_root.to_string_lossy().into_owned(),
-        checkout_path: Some(checkout_path.to_string_lossy().into_owned()),
+    let git_root_str = git_root.to_string_lossy().into_owned();
+    let checkout_str = checkout_path.to_string_lossy().into_owned();
+    let args_joined = args.map(|items| items.join(" ")).unwrap_or_default();
+    let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
+        &git_root_str,
+        &[],
+        &[],
+        &[prompt.unwrap_or(""), args_joined.as_str()],
+    );
+    let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+        repo_path: git_root_str,
+        checkout_path: Some(checkout_str),
         target_branch: None,
-        candidate_files: Vec::new(),
-        candidate_symbols: Vec::new(),
+        candidate_files: resolved_scope.candidate_files,
+        candidate_symbols: resolved_scope.candidate_symbols,
+        scope_source: resolved_scope.source,
         exclude_agent_id: None,
-        exclude_session_id: None,
+        exclude_session_id: session_id.map(str::to_owned),
         exclude_run_id: None,
         isolate_worktree: false,
     };
-    match crate::engine::agent_bus::evaluate_launch_preflight(&req) {
-        Ok(verdict) if verdict.blocked => Err(CommandError::typed_with_detail(
-            crate::ipc_error::IpcErrorKind::PreflightConflict,
+    match crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req) {
+        Ok(verdict) if verdict.blocked => Err(CommandError::typed(
+            crate::ipc_error::IpcErrorKind::PreflightBlocked,
             crate::engine::agent_bus::format_preflight_refusal(&verdict),
-            serde_json::json!({
-                "code": "preflight_conflict",
-                "preflight": verdict,
-            }),
         )),
         Ok(_) => Ok(()),
         Err(err)
@@ -986,70 +996,101 @@ pub(crate) fn check_terminal_spawn_preflight(
         {
             Err(err)
         }
-        Err(err) => Err(CommandError::typed_with_detail(
-            crate::ipc_error::IpcErrorKind::PreflightConflict,
+        Err(err) => Err(CommandError::typed(
+            crate::ipc_error::IpcErrorKind::PreflightBlocked,
             format!(
-                "Preflight conflict check failed: {}. Confirm override to launch anyway.",
+                "Preflight conflict check failed ({}). Override preflight to launch anyway.",
                 err.message()
             ),
-            serde_json::json!({
-                "code": "preflight_unavailable",
-            }),
         )),
     }
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
+mod preflight_tests {
+    use super::enforce_terminal_spawn_preflight;
     use crate::ipc_error::IpcErrorKind;
 
     #[test]
-    fn terminal_spawn_preflight_blocks_agent_on_conflict_allows_override_and_skips_plain_shell() {
+    fn terminal_spawn_preflight_gates_agents_but_leaves_plain_shells_ungated() {
         let repo = crate::test_support::git_repo();
         let repo_path = repo.path().to_str().unwrap();
+        std::fs::create_dir_all(repo.path().join("src")).unwrap();
+        std::fs::write(repo.path().join("src/guarded.rs"), "pub fn guarded() {}\n").unwrap();
+        crate::test_support::git_in(repo.path(), &["add", "src/guarded.rs"]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed guarded.rs"]);
 
-        // Register an active claim in this checkout's branch so an in-place
-        // agent launch collides on Layer 1.
-        let branch =
-            crate::engine::git_cli::git_text(repo.path(), &["symbolic-ref", "--short", "HEAD"])
-                .map(|s| s.trim().to_string())
-                .unwrap_or_else(|_| "main".to_string());
         crate::engine::agent_bus::register_or_update_lane(
             repo_path,
-            "agent-other",
-            &branch,
-            Some(repo_path),
+            "agent-active",
+            "feat/active",
+            None,
             &[],
-            &["src/main.rs".to_string()],
+            &["src/guarded.rs".to_string()],
             &[],
         )
         .unwrap();
 
-        // 1. Plain shell (`None` or `"shell"`) skips preflight even with active conflicts.
-        assert!(
-            check_terminal_spawn_preflight(repo_path, repo.path(), None, false).is_ok(),
-            "plain shell (None) must bypass preflight"
-        );
-        assert!(
-            check_terminal_spawn_preflight(repo_path, repo.path(), Some("shell"), false).is_ok(),
-            "explicit shell launcher must bypass preflight"
-        );
+        // Plain interactive shells remain ungated even when prompt mentions claimed files.
+        assert!(enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            None,
+            None,
+            Some("Edit src/guarded.rs"),
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            Some("bash"),
+            None,
+            Some("Edit src/guarded.rs"),
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            Some("shell"),
+            None,
+            Some("Edit src/guarded.rs"),
+            None,
+            false,
+        )
+        .is_ok());
 
-        // 2. Known agent launcher blocks with typed PreflightConflict error.
-        let err = check_terminal_spawn_preflight(repo_path, repo.path(), Some("claude"), false)
-            .expect_err("agent launcher must block on active conflict");
-        assert_eq!(err.kind(), IpcErrorKind::PreflightConflict);
+        // Agent launchers are blocked when prompt infers an overlapping file.
+        let err = enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            Some("claude"),
+            None,
+            Some("Refactor `src/guarded.rs` to fix the race"),
+            None,
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), IpcErrorKind::PreflightBlocked);
         assert!(
-            err.message().contains("src/main.rs"),
-            "refusal must include offending path: {}",
+            err.message().contains("src/guarded.rs"),
+            "expected src/guarded.rs in refusal: {}",
             err.message()
         );
 
-        // 3. Explicit override_conflicts=true allows the agent launch.
-        assert!(
-            check_terminal_spawn_preflight(repo_path, repo.path(), Some("claude"), true).is_ok(),
-            "override_conflicts=true must allow agent launch"
-        );
+        // Explicit override_conflicts bypasses the block.
+        assert!(enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            Some("claude"),
+            None,
+            Some("Refactor `src/guarded.rs` to fix the race"),
+            None,
+            true,
+        )
+        .is_ok());
     }
 }
