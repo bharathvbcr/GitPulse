@@ -53,6 +53,11 @@ mod profile;
 pub mod relief;
 pub(crate) mod relief_status;
 pub(crate) mod sampler;
+#[doc(hidden)]
+pub use sampler::{
+    bench_active_workbench_runs_cached, bench_active_workbench_runs_uncached,
+    bench_trim_idle_workbench_runs_cache, bench_workbench_runs_open_count,
+};
 mod sensor;
 mod snapshot;
 mod thresholds;

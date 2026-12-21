@@ -1671,6 +1671,7 @@ mod tests {
         assert!(merged.contains("name = \"gamma\""));
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn seed_devmap_generation(
         db_path: &Path,
         repo_root: &Path,

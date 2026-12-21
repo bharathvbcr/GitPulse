@@ -82,7 +82,7 @@ describe("call sites see one spelling", () => {
   it.each(MANVI_479)("hostRequest() surfaces an ok:false %s / %s reply under one code", async (legacy, serve) => {
     for (const code of [legacy, serve]) {
       native.mockResolvedValueOnce(JSON.stringify({ ok: false, code, message: "refused" }));
-      await expect(hostRequest("outbox.list", {})).rejects.toMatchObject({ code: legacy, message: "refused" });
+      await expect(hostRequest("items.readiness", {})).rejects.toMatchObject({ code: legacy, message: "refused" });
     }
   });
 });

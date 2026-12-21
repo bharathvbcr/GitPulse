@@ -40,6 +40,10 @@ $Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPuls
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
     throw "Invalid WAYLODE_REPO '$Repo'. Expected owner/repo."
 }
+$AllowedRepos = @("bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")
+if (-not $env:WAYLODE_REPO -and ($AllowedRepos -notcontains $Repo)) {
+    throw "Refusing unallowlisted default repository '$Repo'."
+}
 
 $LockIsLocal = $false
 if ($Lockfile) {
@@ -54,34 +58,49 @@ if ($Lockfile) {
 
 if ([string]::IsNullOrWhiteSpace($Version)) {
     if (-not $LockIsLocal) {
-        $ApiHeaders = @{
-            Accept       = "application/vnd.github+json"
+        $ManifestAsset = if ($Channel -eq "stable") { "stable.json" } else { "beta.json" }
+        $ManifestUrl = "https://github.com/$Repo/releases/download/update-channels/$ManifestAsset"
+        $ManifestHeaders = @{
+            Accept       = "application/json"
             "User-Agent" = "waylode-suite-installer"
         }
-        if ($Channel -eq "stable") {
-            $ApiUrl = "https://api.github.com/repos/$Repo/releases/latest"
-            try {
-                $Release = Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -Method Get
-            } catch {
-                throw "No published stable release was found for $Repo (only prereleases may exist). Retry with -Channel preview or pass -Version vX.Y.Z. ($($_.Exception.Message))"
+        try {
+            $ManifestResponse = Invoke-WebRequest -Uri $ManifestUrl -Headers $ManifestHeaders -UseBasicParsing
+            $Manifest = $ManifestResponse.Content | ConvertFrom-Json
+        } catch {
+            if ($Channel -eq "stable") {
+                throw "Failed to fetch channel manifest $ManifestUrl. Retry with -Channel preview or pass -Version vX.Y.Z. ($($_.Exception.Message))"
+            } else {
+                throw "Failed to fetch channel manifest $ManifestUrl. Pass -Version vX.Y.Z explicitly. ($($_.Exception.Message))"
             }
-            if ($null -eq $Release -or $Release.draft -or $Release.prerelease -or [string]::IsNullOrWhiteSpace($Release.tag_name)) {
-                throw "No published stable release was found for $Repo (only prereleases may exist). Retry with -Channel preview or pass -Version vX.Y.Z."
-            }
-            $Version = "$($Release.tag_name)".Trim()
-        } else {
-            $ApiUrl = "https://api.github.com/repos/$Repo/releases?per_page=20"
-            try {
-                $Releases = @(Invoke-RestMethod -Uri $ApiUrl -Headers $ApiHeaders -Method Get)
-            } catch {
-                throw "Failed to query GitHub releases for $Repo on channel '$Channel'. Pass -Version vX.Y.Z explicitly. ($($_.Exception.Message))"
-            }
-            $Selected = $Releases | Where-Object { $_ -and (-not $_.draft) -and (-not [string]::IsNullOrWhiteSpace($_.tag_name)) } | Select-Object -First 1
-            if ($null -eq $Selected) {
-                throw "No published preview release was found for $Repo. Pass -Version vX.Y.Z explicitly."
-            }
-            $Version = "$($Selected.tag_name)".Trim()
         }
+        if ($null -eq $Manifest) {
+            throw "Channel manifest $ManifestUrl was empty. Pass -Version vX.Y.Z explicitly."
+        }
+        if ($Manifest.PSObject.Properties["waylode"] -and $null -ne $Manifest.waylode) {
+            $WaylodeMeta = $Manifest.waylode
+            if ($WaylodeMeta.PSObject.Properties["halted"] -and $WaylodeMeta.halted -eq $true) {
+                $HaltReason = if ($WaylodeMeta.PSObject.Properties["halt_reason"] -and -not [string]::IsNullOrWhiteSpace("$($WaylodeMeta.halt_reason)")) {
+                    "$($WaylodeMeta.halt_reason)".Trim()
+                } else {
+                    ""
+                }
+                if ($HaltReason) {
+                    throw "Channel '$Channel' is currently halted ($HaltReason). Wait for the channel to resume or pass -Version vX.Y.Z explicitly."
+                } else {
+                    throw "Channel '$Channel' is currently halted. Wait for the channel to resume or pass -Version vX.Y.Z explicitly."
+                }
+            }
+        }
+        if (-not $Manifest.PSObject.Properties["version"] -or [string]::IsNullOrWhiteSpace("$($Manifest.version)")) {
+            if ($Channel -eq "stable") {
+                throw "Channel manifest $ManifestUrl did not contain a valid version. Retry with -Channel preview or pass -Version vX.Y.Z."
+            } else {
+                throw "Channel manifest $ManifestUrl did not contain a valid version. Pass -Version vX.Y.Z explicitly."
+            }
+        }
+        $RawVersion = "$($Manifest.version)".Trim()
+        $Version = if ($RawVersion -match '^[0-9]') { "v$RawVersion" } else { $RawVersion }
     } elseif (Test-Path $Lockfile) {
         try {
             $LocalLock = Get-Content -Path $Lockfile -Raw | ConvertFrom-Json
@@ -123,7 +142,7 @@ $BinDir = Join-Path $InstallDir "bin"
 
 $SuiteBinaries = @(
     "wl", "wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd",
-    "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact",
+    "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact", "dc-compat",
     "manvi", "manvi-desktop", "anthropic-account"
 )
 

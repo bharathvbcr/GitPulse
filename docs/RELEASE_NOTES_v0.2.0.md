@@ -3,7 +3,7 @@
 <!-- BEGIN GENERATED: gitpulse-v020-stack-status -->
 > **Stack manifest parity (`protocols/release-train/v1.json`):**
 > - Latest published GitHub pre-release: [`v0.2.0-beta.1`](https://github.com/bharathvbcr/GitPulse/releases/tag/v0.2.0-beta.1) (macos only); `v0.2.0-beta.2` is pending cross-platform release publication.
-> - Current `main` schemas: workbench schema **19**, `dc-store` schema **11**, `MIN_READER_SCHEMA_VERSION` **30** (DevMap store **45**), and host contract **3**.
+> - Current `main` schemas: workbench schema **19**, `dc-store` schema **11**, `MIN_READER_SCHEMA_VERSION` **30** (DevMap store **45**), and host contract **4**.
 > - Upstream published tags: DevCouncil `v0.2.3` (target `v0.2.5`), Manvi `v0.0.5` (target `v0.1.0`).
 <!-- END GENERATED: gitpulse-v020-stack-status -->
 

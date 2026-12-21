@@ -12181,7 +12181,7 @@ qa = "require_full_suite"
             ],
         );
         let cli_fixture_db =
-            devmap_extract::paths::store_path(&cli_fixture_dir.path().canonicalize().unwrap());
+            devmap_extract::paths::store_path(cli_fixture_dir.path().canonicalize().unwrap());
 
         let rel_store = devmap_extract::paths::store_path(Path::new("."));
         let rel_store_parent = rel_store.parent().unwrap();

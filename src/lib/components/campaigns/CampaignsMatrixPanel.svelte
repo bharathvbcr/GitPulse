@@ -691,7 +691,7 @@
                         {#if node.depends_on.length > 0}· after {node.depends_on.join(", ")}{/if}
                       </div>
                       {#if node.error}
-                        <div class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
+                        <div role="alert" class="text-micro text-danger truncate" title={node.error}>{node.error}</div>
                       {/if}
                       <button
                         type="button"

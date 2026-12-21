@@ -162,6 +162,7 @@
   import { LAYERS } from "../ui/layers";
   import OperationBanner from "./OperationBanner.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { repoScope } from "../repos/repoScope.svelte";
   import { formatError } from "../ui/formatError";
   import { reportPanelError } from "../diagnostics/report";
   import {
@@ -449,6 +450,7 @@
   });
   $effect(() => () => {
     loadGuard?.cancel(); previewGuard?.cancel(); saveGuard?.cancel(); reviewGuard?.cancel(); mergetoolGuard?.cancel();
+    proposalLoadGuard?.cancel(); proposalListGuard?.cancel();
     for (const timer of customTimers.values()) clearTimeout(timer);
     conflictSessions.flush();
   });
@@ -764,22 +766,26 @@
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
   let landedProposal = $state<ResolvedProposalLandOutcome | null>(null);
   let proposalLoadGuard: AsyncGuard | null = null;
+  let proposalListGuard: AsyncGuard | null = null;
 
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
+    proposalListGuard?.cancel();
     if (!repo) {
       proposalItems = [];
       return;
     }
+    const guard = createAsyncGuard();
+    proposalListGuard = guard;
     try {
       const report = await listConflictProposals(repo);
-      if ($currentRepoPath !== repo) return;
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       proposalItems = report.proposals ?? [];
       if (!selectedProposalRef && proposalItems.length > 0) {
         selectedProposalRef = proposalItems[0].ref_name;
       }
     } catch (e) {
-      if (surfaceError && $currentRepoPath === repo) {
+      if (surfaceError && guard.isLive() && $currentRepoPath === repo) {
         proposalError = formatError(e);
       }
     }
@@ -896,14 +902,25 @@
     }
   }
 
+  repoScope(() => $currentRepoPath, () => {
+    proposalLoadGuard?.cancel();
+    proposalListGuard?.cancel();
+    proposalLoading = false;
+    proposalItems = [];
+    selectedProposalRef = "";
+    proposalSnapshot = null;
+    proposalTargetBranch = "";
+    proposalChoices = {};
+    proposalError = null;
+    resolvedProposalTree = null;
+    landedProposal = null;
+  });
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
-      proposalLoadGuard?.cancel(); proposalLoading = false;
-      proposalItems = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
-      proposalChoices = {}; proposalError = null; resolvedProposalTree = null; landedProposal = null;
       void refreshProposalRefs(false);
     });
   });
