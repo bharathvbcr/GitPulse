@@ -113,7 +113,7 @@
 
 {#snippet feedback()}
   {#if statusMsg}<div class="text-micro text-ok">{statusMsg}</div>{/if}
-  {#if errorMsg}<div class="text-micro text-danger">{errorMsg}</div>{/if}
+  {#if errorMsg}<div role="alert" class="text-micro text-danger">{errorMsg}</div>{/if}
 {/snippet}
 
 {#if part === "presets"}

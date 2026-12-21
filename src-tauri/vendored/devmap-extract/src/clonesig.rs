@@ -253,6 +253,42 @@ mod parse_impl {
         })
     }
 
+    /// Computes a comment-immune, whitespace-immune Type-1 exact AST hash over
+    /// an arbitrary tree-sitter node (such as a file's root node) with no
+    /// minimum node floor.
+    pub fn exact_hash_of_node(node: Node, source: &str) -> u64 {
+        let bytes = source.as_bytes();
+        let mut exact = FNV_OFFSET_BASIS;
+        let mut stack = vec![WalkEvent::Enter(node)];
+        let mut cursor = node.walk();
+        while let Some(event) = stack.pop() {
+            match event {
+                WalkEvent::Exit => {
+                    exact = mix(exact, &[TAG_EXIT]);
+                }
+                WalkEvent::Enter(current) => {
+                    let kind = current.kind();
+                    if is_comment_kind(kind) {
+                        continue;
+                    }
+                    exact = mix_delimited(exact, TAG_ENTER, kind.as_bytes());
+                    if current.child_count() == 0 {
+                        let range = current.byte_range();
+                        if let Some(text) = bytes.get(range.start..range.end) {
+                            exact = mix_delimited(exact, TAG_LEAF_TEXT, text);
+                        }
+                        exact = mix(exact, &[TAG_EXIT]);
+                        continue;
+                    }
+                    stack.push(WalkEvent::Exit);
+                    let children: Vec<Node> = current.children(&mut cursor).collect();
+                    stack.extend(children.into_iter().rev().map(WalkEvent::Enter));
+                }
+            }
+        }
+        exact
+    }
+
     /// Isolate the body subtree of a declaration node so that the symbol's own
     /// name, visibility modifiers, decorators, and return type do not leak into
     /// its body identity.
@@ -617,7 +653,7 @@ mod parse_impl {
 
 #[cfg(feature = "parse")]
 pub use parse_impl::{
-    body_node_of, declaration_hash_of, extract_clone_blocks, signature_of,
+    body_node_of, declaration_hash_of, exact_hash_of_node, extract_clone_blocks, signature_of,
     stamp_declaration_hashes, stamp_signatures,
 };
 

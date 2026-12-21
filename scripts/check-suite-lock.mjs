@@ -39,6 +39,7 @@ export const SUITE_BINARIES = [
   "dcverify",
   "dcgrep",
   "dcredact",
+  "dc-compat",
   "manvi",
   "manvi-desktop",
   "anthropic-account",
@@ -49,8 +50,8 @@ export const LINUX_SUITE_BINARIES = ["manvi-proxy-bridge"];
 
 /**
  * Returns the exact required binary list for `target`:
- * 15 binaries (14 cross-platform + `manvi-proxy-bridge`) on Linux targets,
- * 14 cross-platform binaries on macOS and Windows targets.
+ * 16 binaries (15 cross-platform + `manvi-proxy-bridge`) on Linux targets,
+ * 15 cross-platform binaries on macOS and Windows targets.
  *
  * @param {string} target
  * @returns {string[]}
@@ -163,10 +164,16 @@ export function readSidecarPins(repoRoot = REPO_ROOT) {
   if (typeof doc.devmap_rev !== "string" || !COMMIT_SHA_RE.test(doc.devmap_rev)) {
     throw new Error(`sidecar-pins.json missing valid 40-char devmap_rev (got ${JSON.stringify(doc.devmap_rev)})`);
   }
+  if (typeof doc.dc_compat_rev !== "string" || !COMMIT_SHA_RE.test(doc.dc_compat_rev)) {
+    throw new Error(`sidecar-pins.json missing valid 40-char dc_compat_rev (got ${JSON.stringify(doc.dc_compat_rev)})`);
+  }
+  if (doc.dc_compat_rev !== doc.devmap_rev) {
+    throw new Error(`sidecar-pins.json dc_compat_rev (${doc.dc_compat_rev}) must match devmap_rev (${doc.devmap_rev})`);
+  }
   if (typeof doc.manvi_rev !== "string" || !COMMIT_SHA_RE.test(doc.manvi_rev)) {
     throw new Error(`sidecar-pins.json missing valid 40-char manvi_rev (got ${JSON.stringify(doc.manvi_rev)})`);
   }
-  return { devmap_rev: doc.devmap_rev, manvi_rev: doc.manvi_rev };
+  return { devmap_rev: doc.devmap_rev, dc_compat_rev: doc.dc_compat_rev, manvi_rev: doc.manvi_rev };
 }
 
 /**

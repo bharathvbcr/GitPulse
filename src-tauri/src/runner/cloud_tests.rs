@@ -826,7 +826,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     let err = ssh_driver.provision(&req()).unwrap_err();
     assert!(err.contains("first connection"), "{err}");
 
-    // 3. cloud_init dispatches and renders secret-free user-data.
+    // 3. cloud_init dispatches and renders secret-free user-data into state dir.
     let mut ci_cfg = ssh_cfg.clone();
     ci_cfg.provider = PROVIDER_CLOUD_INIT.into();
     save_config(&config_path(&fx.state), &ci_cfg).unwrap();
@@ -834,7 +834,16 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     assert_eq!(ci_driver.kind(), PROVIDER_CLOUD_INIT);
     let ci_out = ci_driver.provision(&req()).unwrap();
     assert!(ci_out.resource_id.starts_with("cloud-init/"));
+    let ci_yaml_path = cloud_init_user_data_path(&fx.state, &req().alias).unwrap();
+    let ci_written = std::fs::read_to_string(&ci_yaml_path).unwrap();
+    assert!(ci_written.starts_with("#cloud-config"));
+    assert!(ci_written.contains("write_files:"));
+    assert!(ci_written.contains("path: /usr/local/share/waylode/bootstrap.sh"));
+    assert!(ci_written.contains("permissions: '0755'"));
+    assert!(ci_written.contains("xz-utils"));
+    assert!(!ci_written.contains("PRIVATE-KEY-MUST-NEVER-BE-SENT"));
     assert_eq!(ci_driver.teardown(&ci_out.resource_id), Teardown::Destroyed);
+    assert!(!ci_yaml_path.exists());
 
     let userdata = render_cloud_init_user_data(
         "waylode",
@@ -843,6 +852,8 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     )
     .unwrap();
     assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("write_files:"));
+    assert!(userdata.contains("/usr/local/share/waylode/bootstrap.sh"));
     assert!(userdata.contains("--trust-folder '/workspace'"));
     assert!(!userdata.contains("PRIVATE KEY"));
     assert!(render_cloud_init_user_data("root", "ssh-ed25519 AAAA", None).is_err());
@@ -861,12 +872,6 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     save_config(&config_path(&fx.state), &oci_local_cfg).unwrap();
     let oci_local = configured(Some(&fx.state), None).unwrap();
     assert_eq!(oci_local.kind(), PROVIDER_OCI_LOCAL);
-    let oci_local_out = oci_local.provision(&req()).unwrap();
-    assert_eq!(oci_local_out.registration.host, "127.0.0.1");
-    assert_eq!(
-        oci_local.teardown(&oci_local_out.resource_id),
-        Teardown::Destroyed
-    );
 
     let mut oci_remote_cfg = oci_local_cfg.clone();
     oci_remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
@@ -875,15 +880,219 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     save_config(&config_path(&fx.state), &oci_remote_cfg).unwrap();
     let oci_remote = configured(Some(&fx.state), None).unwrap();
     assert_eq!(oci_remote.kind(), PROVIDER_OCI_REMOTE);
-    let oci_remote_out = oci_remote.provision(&req()).unwrap();
-    assert_eq!(oci_remote_out.registration.host, "oci-host.internal");
-    assert_eq!(
-        oci_remote.teardown(&oci_remote_out.resource_id),
-        Teardown::Destroyed
-    );
 
     // Reject unallowlisted OCI runtime.
     let mut bad_rt = oci_local_cfg;
     bad_rt.oci_runtime = Some("runc;rm".into());
     assert!(bad_rt.validate().is_err());
+}
+
+#[cfg(unix)]
+fn write_fake_oci_runtime(dir: &Path, name: &str, host_key: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = dir.join(name);
+    let state_dir = dir.join(format!("{name}-containers"));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let log_file = dir.join(format!("{name}.log"));
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' \"$*\" >> '{log}'\n\
+         cmd=\"${{1:-}}\"\n\
+         shift || true\n\
+         case \"$cmd\" in\n\
+           run)\n\
+             cname=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = '--name' ]; then cname=\"${{2:-}}\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf '%s\\n' '{key}' > '{state}'/\"$cname\"\n\
+             printf 'cid-%s\\n' \"$cname\"\n\
+             ;;\n\
+           exec)\n\
+             cname=\"${{1:-}}\"\n\
+             if [ ! -f '{state}'/\"$cname\" ]; then\n\
+               printf 'Error: no such container: %s\\n' \"$cname\" >&2\n\
+               exit 1\n\
+             fi\n\
+             cat '{state}'/\"$cname\"\n\
+             ;;\n\
+           rm)\n\
+             cname=''\n\
+             for arg in \"$@\"; do cname=\"$arg\"; done\n\
+             if [ ! -f '{state}'/\"$cname\" ]; then\n\
+               printf 'Error: No such container: %s\\n' \"$cname\" >&2\n\
+               exit 1\n\
+             fi\n\
+             rm -f '{state}'/\"$cname\"\n\
+             printf '%s\\n' \"$cname\"\n\
+             ;;\n\
+           *)\n\
+             printf 'unexpected subcommand: %s\\n' \"$cmd\" >&2\n\
+             exit 2\n\
+             ;;\n\
+         esac\n",
+        log = log_file.display(),
+        key = host_key,
+        state = state_dir.display(),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    log_file
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_provisioner_runs_podman_and_docker_pins_host_key_and_tears_down() {
+    let fx = Fx::new();
+    let rt_dir = fx.dir.path().join("fake-oci");
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let podman_log = write_fake_oci_runtime(&rt_dir, "podman", GOOD_KEY);
+    let docker_log = write_fake_oci_runtime(&rt_dir, "docker", GOOD_KEY);
+
+    let id_file = fx
+        .dir
+        .path()
+        .join("ssh/id_ed25519")
+        .to_str()
+        .unwrap()
+        .to_string();
+
+    // 1. oci_local with podman: binds 127.0.0.1:<port>:2222, mounts pubkey :ro, pins host key.
+    let local_cfg = CloudConfig {
+        version: 1,
+        provider: PROVIDER_OCI_LOCAL.into(),
+        region: "local".into(),
+        profile: None,
+        owner_tag: "team:infra".into(),
+        monthly_budget_cap_cents: 0,
+        identity_file: Some(id_file.clone()),
+        user: Some("waylode".into()),
+        arch: Some("x86_64".into()),
+        subnet_id: None,
+        security_group_ids: vec![],
+        instance_type: None,
+        idle_destroy_after_s: Some(1800),
+        max_lifetime_s: None,
+        endpoint: None,
+        host_public_key: None,
+        oci_image: Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into()),
+        oci_runtime: Some("podman".into()),
+    };
+    save_config(&config_path(&fx.state), &local_cfg).unwrap();
+
+    let oci_local = OciProvisioner::new(fx.state.clone(), false).with_runtime_dir(rt_dir.clone());
+    let outcome = oci_local.provision(&req()).unwrap();
+    assert_eq!(outcome.registration.host, "127.0.0.1");
+    let mapped_port = outcome
+        .registration
+        .port
+        .expect("oci_local sets mapped port");
+    assert!(mapped_port > 0);
+    assert_eq!(outcome.registration.host_public_key, GOOD_KEY);
+    assert_eq!(outcome.registration.user, "waylode");
+
+    let log = std::fs::read_to_string(&podman_log).unwrap();
+    assert!(
+        log.contains(&format!("-p 127.0.0.1:{mapped_port}:2222")),
+        "{log}"
+    );
+    assert!(
+        log.contains(&format!("-v {id_file}.pub:/run/waylode/authorized_keys:ro")),
+        "{log}"
+    );
+    assert!(
+        log.contains("exec waylode-gp-aws-1 cat /home/waylode/.ssh/ssh_host_ed25519_key.pub"),
+        "{log}"
+    );
+
+    // Wire through RunnerService to verify ssh_config Port and bracketed known_hosts entry.
+    let service = RunnerService::new(Deps {
+        state_path: Some(fx.state.clone()),
+        ssh: SshEnv {
+            ssh: PathBuf::from("/usr/bin/false"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: Some(Arc::new(
+            OciProvisioner::new(fx.state.clone(), false).with_runtime_dir(rt_dir.clone()),
+        )),
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+    });
+    let mut svc_req = req();
+    svc_req.alias = "gp-oci-svc".into();
+    let runner_view = service.provision_vm(svc_req.clone()).unwrap();
+    let stored = registry::load(Some(&fx.state))
+        .unwrap()
+        .runners
+        .into_iter()
+        .find(|r| r.id == runner_view.id)
+        .unwrap();
+    let ssh_cfg_text = std::fs::read_to_string(stored.ssh.config_file.as_deref().unwrap()).unwrap();
+    let known_hosts_text =
+        std::fs::read_to_string(stored.ssh.known_hosts_file.as_deref().unwrap()).unwrap();
+    let svc_port: u16 = stored.target.rsplit_once(':').unwrap().1.parse().unwrap();
+    assert_ne!(svc_port, 22);
+    assert!(
+        ssh_cfg_text.contains(&format!("Port {svc_port}")),
+        "{ssh_cfg_text}"
+    );
+    assert!(
+        known_hosts_text.starts_with(&format!("[127.0.0.1]:{svc_port} {GOOD_KEY}")),
+        "{known_hosts_text}"
+    );
+
+    // Teardown removes container, repeat teardown returns AlreadyGone.
+    assert_eq!(
+        oci_local.teardown(&outcome.resource_id),
+        Teardown::Destroyed
+    );
+    assert_eq!(
+        oci_local.teardown(&outcome.resource_id),
+        Teardown::AlreadyGone
+    );
+    assert_eq!(
+        oci_local.teardown(&format!("oci-local/local/{}", svc_req.alias)),
+        Teardown::Destroyed
+    );
+
+    // 2. oci_remote with docker: binds 2222:2222 on remote endpoint.
+    let mut remote_cfg = local_cfg.clone();
+    remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
+    remote_cfg.endpoint = Some("oci-host.internal".into());
+    remote_cfg.oci_runtime = Some("docker".into());
+    save_config(&config_path(&fx.state), &remote_cfg).unwrap();
+
+    let oci_remote = OciProvisioner::new(fx.state.clone(), true).with_runtime_dir(rt_dir.clone());
+    let remote_out = oci_remote.provision(&req()).unwrap();
+    assert_eq!(remote_out.registration.host, "oci-host.internal");
+    assert_eq!(remote_out.registration.port, Some(2222));
+    assert_eq!(remote_out.registration.host_public_key, GOOD_KEY);
+    let dlog = std::fs::read_to_string(&docker_log).unwrap();
+    assert!(dlog.contains("-p 2222:2222"), "{dlog}");
+    assert_eq!(
+        oci_remote.teardown(&remote_out.resource_id),
+        Teardown::Destroyed
+    );
+    assert_eq!(
+        oci_remote.teardown(&remote_out.resource_id),
+        Teardown::AlreadyGone
+    );
+
+    // 3. Invalid host key from container fails closed and cleans up the container.
+    let bad_dir = fx.dir.path().join("bad-oci");
+    std::fs::create_dir_all(&bad_dir).unwrap();
+    let bad_log = write_fake_oci_runtime(&bad_dir, "podman", "not-a-valid-host-key");
+    save_config(&config_path(&fx.state), &local_cfg).unwrap();
+    let bad_oci = OciProvisioner::new(fx.state.clone(), false).with_runtime_dir(bad_dir);
+    let err = bad_oci.provision(&req()).unwrap_err();
+    assert!(err.contains("first connection"), "{err}");
+    let blog = std::fs::read_to_string(&bad_log).unwrap();
+    assert!(blog.contains("rm -f waylode-gp-aws-1"), "{blog}");
 }

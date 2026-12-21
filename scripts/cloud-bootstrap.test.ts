@@ -686,11 +686,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(refused.stderr).toMatch(/refusing to seed repository trust inside an agent session/);
   });
 
-  it("cloud-init.yaml installs git and openssh-server without tmux or embedded secrets", () => {
+  it("cloud-init.yaml installs git and openssh-server, embeds bootstrap.sh, and has no tmux or secrets", () => {
     const yaml = readFileSync(cloudInit, "utf8");
     expect(yaml.startsWith("#cloud-config")).toBe(true);
     expect(yaml).toContain("git");
     expect(yaml).toContain("openssh-server");
+    expect(yaml).toContain("write_files:");
+    expect(yaml).toContain("path: /usr/local/share/waylode/bootstrap.sh");
+    expect(yaml).toContain("permissions: '0755'");
+    expect(yaml).toContain("/usr/local/share/waylode/bootstrap.sh --bin-dir /usr/local/bin");
+    expect(yaml).not.toContain("/opt/waylode/bootstrap.sh");
     expect(yaml).not.toMatch(/^\s*-\s*tmux\b/m);
     expect(yaml).not.toMatch(/BEGIN (OPENSSH|RSA|EC) PRIVATE KEY/);
     expect(yaml).not.toMatch(/ghp_|sk-ant-|AKIA/);
@@ -702,15 +707,16 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     const mockAssets = path.join(s.dir, "mock-assets");
     mkdirSync(mockAssets, { recursive: true });
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
-    const manviAsset = `manvi-linux-${arch}`;
-    const bridgeAsset = `manvi-proxy-bridge-linux-${arch}`;
+    const manviVer = "v0.2.0";
+    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
+    const bridgeAsset = `manvi-proxy-bridge-${manviVer}-linux-${arch}`;
     writeFileSync(path.join(mockAssets, manviAsset), "#!/bin/sh\necho manvi\n", { mode: 0o755 });
     writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho bridge\n", { mode: 0o755 });
 
     const sha = (p: string) =>
       spawnSync("/bin/sh", ["-c", `sha256sum "${p}" | awk '{print $1}'`], { encoding: "utf8" }).stdout.trim();
     const sums = `${sha(path.join(mockAssets, manviAsset))}  ${manviAsset}\n${sha(path.join(mockAssets, bridgeAsset))}  ${bridgeAsset}\n`;
-    writeFileSync(path.join(mockAssets, "SHA256SUMS.txt"), sums, "utf8");
+    writeFileSync(path.join(mockAssets, "SHA256SUMS"), sums, "utf8");
 
     s.stub(
       "curl",
@@ -719,7 +725,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
 
     const res = spawnSync(
       "/bin/sh",
-      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap"],
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
       { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
     );
     expect(res.status, res.stdout + res.stderr).toBe(0);
@@ -727,7 +733,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(existsSync(path.join(binDir, "manvi-proxy-bridge"))).toBe(true);
   });
 
-  it("Containerfile.headless packages all 11 headless binaries including manvi-proxy-bridge without GUI/display deps", () => {
+  it("Containerfile.headless builds with rust 1.100, copies workspace crates, runs sshd on 2222, and aligns companion assets", () => {
     const df = readFileSync(containerfile, "utf8");
     const nonComments = df
       .split("\n")
@@ -748,8 +754,174 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     ]) {
       expect(nonComments, bin).toContain(bin);
     }
+    expect(nonComments).toContain("rust:1.100-bookworm");
+    expect(nonComments).toContain("COPY src-tauri/crates ./src-tauri/crates");
+    expect(nonComments).toContain("COPY src-tauri/vendored ./src-tauri/vendored");
+    expect(nonComments).toContain("COPY src-tauri/framework ./src-tauri/framework");
+    expect(nonComments).toContain("COPY src-tauri/build_support ./src-tauri/build_support");
+    expect(nonComments).toContain("openssh-server");
+    expect(nonComments).toContain("sshd -D -e");
+    expect(nonComments).toContain("EXPOSE 2222");
+    expect(nonComments).toContain("devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz");
+    expect(nonComments).toContain("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}");
+    expect(nonComments).not.toContain("SHA256SUMS.txt");
     expect(nonComments).toContain("--no-default-features");
-    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston/i);
+    expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux/i);
+  });
+
+  it("bootstrap.sh verifies DevCouncil flat tar.gz and Manvi SHA256SUMS and fails closed on mismatch", () => {
+    const s = sandbox();
+    const arch = process.arch === "arm64" ? "arm64" : "amd64";
+    const devmapVer = "v0.3.2";
+    const manviVer = "v0.2.0";
+
+    const devDir = path.join(s.dir, "releases/devcouncil", devmapVer);
+    const devStage = path.join(s.dir, "dev-stage");
+    const manviDir = path.join(s.dir, "releases/manvi", manviVer);
+    const binDir = path.join(s.dir, "out-bin");
+    mkdirSync(devDir, { recursive: true });
+    mkdirSync(devStage, { recursive: true });
+    mkdirSync(manviDir, { recursive: true });
+    mkdirSync(binDir, { recursive: true });
+
+    for (const bin of ["devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact"]) {
+      const p = path.join(devStage, bin);
+      writeFileSync(p, `#!/bin/sh\necho "${bin}"\n`);
+      chmodSync(p, 0o755);
+    }
+    const devArchive = `devcouncil_${devmapVer}_linux_${arch}.tar.gz`;
+    const tarRes = spawnSync(
+      "tar",
+      ["-czf", path.join(devDir, devArchive), "-C", devStage, "devcouncil", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact"],
+      { encoding: "utf8" },
+    );
+    expect(tarRes.status).toBe(0);
+    const devSha = spawnSync("sha256sum", [devArchive], { cwd: devDir, encoding: "utf8" });
+    expect(devSha.status).toBe(0);
+    writeFileSync(path.join(devDir, `${devArchive}.sha256`), devSha.stdout);
+
+    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
+    const manviBridgeAsset = `manvi-proxy-bridge-${manviVer}-linux-${arch}`;
+    const manviPath = path.join(manviDir, manviAsset);
+    const manviBridgePath = path.join(manviDir, manviBridgeAsset);
+    writeFileSync(manviPath, "#!/bin/sh\necho manvi\n");
+    chmodSync(manviPath, 0o755);
+    writeFileSync(manviBridgePath, "#!/bin/sh\necho manvi-proxy-bridge\n");
+    chmodSync(manviBridgePath, 0o755);
+    const manviSha = spawnSync("sha256sum", [manviAsset, manviBridgeAsset], { cwd: manviDir, encoding: "utf8" });
+    expect(manviSha.status).toBe(0);
+    writeFileSync(path.join(manviDir, "SHA256SUMS"), manviSha.stdout);
+
+    const ok = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--devmap-version", devmapVer, "--manvi-version", manviVer],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: s.home,
+          DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}`,
+          MANVI_RELEASE_BASE: `file://${path.join(s.dir, "releases/manvi")}`,
+        },
+      },
+    );
+    expect(ok.status, ok.stderr).toBe(0);
+    for (const bin of ["devmap", "dcstore", "dcverify", "dcgrep", "manvi", "manvi-proxy-bridge"]) {
+      expect(existsSync(path.join(binDir, bin)), bin).toBe(true);
+    }
+
+    // Tamper with Manvi SHA256SUMS and confirm fail-closed refusal.
+    const badBinDir = path.join(s.dir, "out-bin-bad");
+    mkdirSync(badBinDir, { recursive: true });
+    writeFileSync(path.join(manviDir, "SHA256SUMS"), `${"0".repeat(64)}  ${manviAsset}\n`);
+    const bad = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", badBinDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: "/usr/bin:/bin",
+          HOME: s.home,
+          MANVI_RELEASE_BASE: `file://${path.join(s.dir, "releases/manvi")}`,
+        },
+      },
+    );
+    expect(bad.status).not.toBe(0);
+    expect(existsSync(path.join(badBinDir, "manvi"))).toBe(false);
+  });
+
+  it("bootstrap.sh --from-source builds and installs all nine headless binaries", () => {
+    const s = sandbox();
+    const fakeBin = path.join(s.dir, "fake-tools");
+    const outBin = path.join(s.dir, "out-bin");
+    const waylodeSrc = path.join(s.dir, "src-waylode");
+    const devmapSrc = path.join(s.dir, "src-devcouncil");
+    const manviSrc = path.join(s.dir, "src-manvi/manvi");
+    mkdirSync(fakeBin, { recursive: true });
+    mkdirSync(outBin, { recursive: true });
+    mkdirSync(waylodeSrc, { recursive: true });
+    mkdirSync(devmapSrc, { recursive: true });
+    mkdirSync(manviSrc, { recursive: true });
+
+    const fakeCargo = path.join(fakeBin, "cargo");
+    writeFileSync(
+      fakeCargo,
+      `#!/bin/sh
+set -eu
+target_dir=""
+bins=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --target-dir) target_dir="$2"; shift 2 ;;
+    --bin) bins="$bins $2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+mkdir -p "$target_dir/release"
+for b in $bins; do
+  printf '#!/bin/sh\\necho %s\\n' "$b" > "$target_dir/release/$b"
+  chmod 0755 "$target_dir/release/$b"
+done
+`,
+    );
+    chmodSync(fakeCargo, 0o755);
+
+    const fakeGo = path.join(fakeBin, "go");
+    writeFileSync(
+      fakeGo,
+      `#!/bin/sh
+set -eu
+out=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    -o) out="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+printf '#!/bin/sh\\necho manvi\\n' > "$out"
+chmod 0755 "$out"
+`,
+    );
+    chmodSync(fakeGo, 0o755);
+
+    const res = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--from-source", "--bin-dir", outBin],
+      {
+        encoding: "utf8",
+        env: {
+          PATH: `${fakeBin}:/usr/bin:/bin`,
+          HOME: s.home,
+          WAYLODE_SRC_DIR: waylodeSrc,
+          DEVMAP_SRC_DIR: devmapSrc,
+          MANVI_SRC_DIR: path.join(s.dir, "src-manvi"),
+        },
+      },
+    );
+    expect(res.status, res.stderr).toBe(0);
+    for (const bin of ["wayloded", "waylode-mcp", "waylode-hook", "waylode-ptyd", "devmap", "dcstore", "dcverify", "dcgrep", "manvi"]) {
+      expect(existsSync(path.join(outBin, bin)), bin).toBe(true);
+    }
   });
 });
 

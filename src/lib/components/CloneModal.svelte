@@ -134,7 +134,7 @@
 
       <div class="p-4 space-y-3">
         {#if errorMsg}
-          <div class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
+          <div role="alert" class="p-2 bg-danger/10 border border-danger/35 rounded-xl text-danger text-xs">
             {errorMsg}
           </div>
         {/if}
@@ -163,6 +163,7 @@
             <button
               onclick={pickTargetDir}
               title="Choose directory"
+              aria-label="Choose directory"
               class="gp-btn px-2.5! shrink-0"
             >
               <FolderOpen size={14} />
@@ -180,7 +181,7 @@
             <div>
               <label for="clone-depth" class="block text-textMuted text-meta mb-1">History depth (optional)</label>
               <input id="clone-depth" type="text" inputmode="numeric" bind:value={depthText} disabled={isCloning} placeholder="Full history" class="gp-field w-full font-mono" />
-              {#if depth === "invalid"}<p class="mt-1 text-micro text-warn">Enter a whole number from 1 to {MAX_CLONE_DEPTH.toLocaleString()}, or leave empty for full history.</p>
+              {#if depth === "invalid"}<p role="alert" class="mt-1 text-micro text-warn">Enter a whole number from 1 to {MAX_CLONE_DEPTH.toLocaleString()}, or leave empty for full history.</p>
               {:else if depth !== null}<p class="mt-1 text-micro text-textMuted">Shallow clone: only the last {depth} {depth === 1 ? "commit" : "commits"}.</p>{/if}
             </div>
             <label class="inline-flex items-center gap-1.5"><Checkbox ariaLabel="Also clone submodules" checked={recurseSubmodules} disabled={isCloning} onchange={(next) => (recurseSubmodules = next)} />Also clone submodules</label>

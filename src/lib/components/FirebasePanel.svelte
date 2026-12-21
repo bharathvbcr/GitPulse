@@ -658,7 +658,7 @@
   {#if statusError}
     <!-- Rose: the status read is local and free, so a failure here is a fault,
          not a configuration gap. -->
-    <div class="gp-notice" data-tone="danger">
+    <div role="alert" class="gp-notice" data-tone="danger">
       Firebase status couldn't be read: {statusError}
     </div>
   {:else if statusLoading && !status}
@@ -672,12 +672,12 @@
     />
   {:else if status}
     {#if status.firebaserc_error}
-      <div class="gp-notice mb-2" data-tone="warn">
+      <div role="alert" class="gp-notice mb-2" data-tone="warn">
         .firebaserc couldn't be read: {status.firebaserc_error}
       </div>
     {/if}
     {#if status.firebasejson_error}
-      <div class="gp-notice mb-2" data-tone="warn">
+      <div role="alert" class="gp-notice mb-2" data-tone="warn">
         firebase.json couldn't be read: {status.firebasejson_error}
       </div>
     {/if}
@@ -808,7 +808,7 @@
       {/if}
 
       {#if backendsError}
-        <div class="gp-notice mb-2" data-tone="warn">
+        <div role="alert" class="gp-notice mb-2" data-tone="warn">
           Backend listing unavailable: {backendsError}
         </div>
       {:else if backends && !backends.checked && backends.failure}
@@ -841,7 +841,7 @@
       {/if}
 
       {#if rolloutsError}
-        <div class="gp-notice" data-tone="warn">
+        <div role="alert" class="gp-notice" data-tone="warn">
           <div class="min-w-0 flex-1">Rollout listing unavailable: {rolloutsError}</div>
           <button type="button" class="gp-btn shrink-0" data-size="sm" disabled={rolloutsLoading} onclick={() => void loadRollouts()}>Rescan</button>
         </div>
@@ -948,7 +948,7 @@
                   {item.commit?.message ?? item.id}
                 </span>
                 {#if item.error}
-                  <span class="text-danger text-micro truncate">{item.error}</span>
+                  <span role="alert" class="text-danger text-micro truncate">{item.error}</span>
                 {/if}
               </div>
             {/each}
@@ -1029,7 +1029,7 @@
           {/if}
 
           {#if deployArmed}
-            <div class="gp-notice mt-2 text-meta" data-tone="danger">
+            <div role="alert" class="gp-notice mt-2 text-meta" data-tone="danger">
               <div class="min-w-0 flex-1">
                 This starts a build of <span class="font-mono">{shortSha(deploySha.trim())}</span>
                 and moves production traffic on
@@ -1043,7 +1043,7 @@
           {/if}
 
           {#if deployError}
-            <div class="gp-notice mt-2" data-tone="danger">
+            <div role="alert" class="gp-notice mt-2" data-tone="danger">
               Rollout was not created: {deployError}
             </div>
           {:else if deployOutcome && !deployOutcome.created}
@@ -1065,7 +1065,7 @@
                   Rollout outcome unknown: {deployOutcome.unconfirmed}
                 </div>
               {:else}
-                <div class="gp-notice" data-tone="danger">
+                <div role="alert" class="gp-notice" data-tone="danger">
                   Rollout was not created: {deployOutcome.error ?? "the Firebase CLI gave no reason"}
                 </div>
               {/if}

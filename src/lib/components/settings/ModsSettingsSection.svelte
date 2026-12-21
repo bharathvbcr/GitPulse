@@ -137,10 +137,10 @@
       <div class="text-micro text-ok">{feedback}</div>
     {/if}
     {#if errorMsg}
-      <div class="text-micro text-danger">{errorMsg}</div>
+      <div role="alert" class="text-micro text-danger">{errorMsg}</div>
     {/if}
     {#if $modStore.stateError}
-      <div class="text-micro text-warn" data-testid="mods-state-error">
+      <div role="alert" class="text-micro text-warn" data-testid="mods-state-error">
         {$modStore.stateError}. Every mod is off until you enable it again.
       </div>
     {/if}
@@ -198,6 +198,7 @@
                 type="button"
                 class="gp-icon-btn text-textMuted hover:text-danger"
                 title="Uninstall {mod.manifest.name}"
+                aria-label="Uninstall {mod.manifest.name}"
                 disabled={busy}
                 onclick={() => void modStore.uninstall(mod.manifest.id)}
               >
@@ -279,7 +280,7 @@
           {/if}
 
           {#if mod.error}
-            <div class="text-micro text-danger">{mod.error}</div>
+            <div role="alert" class="text-micro text-danger">{mod.error}</div>
           {/if}
           {#if mod.cssWarnings.length > 0}
             <div class="text-micro text-warn">

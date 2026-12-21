@@ -100,6 +100,12 @@ impl StoreVerdict for ExploreReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.definitions.stamp_index_health(state, recovery);
         for definition in &mut self.definitions.items {
             definition.callers.stamp_index_health(state, recovery);
@@ -116,6 +122,12 @@ impl StoreVerdict for AffectedTestsReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.tests.stamp_index_health(state, recovery);
         self.blast_radius.stamp_index_health(state, recovery);
     }
@@ -127,6 +139,12 @@ impl StoreVerdict for CloneReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.groups.stamp_index_health(state, recovery);
     }
 }
@@ -138,6 +156,12 @@ impl StoreVerdict for crate::model::BloatReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.oversized_symbols.stamp_index_health(state, recovery);
         self.god_files.stamp_index_health(state, recovery);
     }
@@ -151,6 +175,12 @@ impl StoreVerdict for crate::model::GraphIntelReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.god_nodes.stamp_index_health(state, recovery);
         self.circular_imports.stamp_index_health(state, recovery);
         self.hotspots.stamp_index_health(state, recovery);
@@ -207,6 +237,12 @@ impl StoreVerdict for EvidencePack {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.related_tests.stamp_index_health(state, recovery);
     }
 }
@@ -217,6 +253,12 @@ impl StoreVerdict for crate::model::PreviewReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.broken_callers.stamp_index_health(state, recovery);
     }
 }
@@ -226,10 +268,14 @@ impl StoreVerdict for crate::architecture::ArchitectureReport {
         self.source_freshness = verdict.clone();
     }
 
-    /// The architecture report holds no `Response` and carries no
-    /// `index_state` of its own; an index with no persisted generation is
-    /// reported through `ArchitectureReport::unavailable` instead.
-    fn stamp_index_health(&mut self, _state: IndexState, _recovery: Option<&RecoveryAction>) {}
+    fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
+    }
 }
 
 impl StoreVerdict for crate::model::DiagnosticsReport {
@@ -240,6 +286,12 @@ impl StoreVerdict for crate::model::DiagnosticsReport {
     }
 
     fn stamp_index_health(&mut self, state: IndexState, recovery: Option<&RecoveryAction>) {
+        apply_health(
+            &mut self.index_state,
+            &mut self.recovery_action,
+            state,
+            recovery,
+        );
         self.dead.stamp_index_health(state, recovery);
         self.clones.stamp_index_health(state, recovery);
     }

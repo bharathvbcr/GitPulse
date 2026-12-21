@@ -166,13 +166,37 @@ fn resolve_verified_checkout(
     terminal_launch::checkout(repo_path)
 }
 
-fn resolve_run_checkout_head(store: &Store, run_id: &str) -> Option<String> {
+fn lookup_run_cwd(store: &Store, run_id: &str) -> Option<String> {
     let run = query(store, "runs.get", &json!({ "id": run_id }).to_string()).ok()?;
-    let cwd = run["item"]["cwd"]
+    run["item"]["cwd"]
         .as_str()
         .map(str::trim)
-        .filter(|s| !s.is_empty())?;
-    let observed = terminal_launch::checkout(cwd).ok()?;
+        .filter(|s| !s.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+#[cfg(test)]
+type CheckoutHook = Box<dyn Fn(&str) + Send + Sync>;
+
+#[cfg(test)]
+fn checkout_hook_slot() -> &'static std::sync::Mutex<Option<CheckoutHook>> {
+    static HOOK: std::sync::OnceLock<std::sync::Mutex<Option<CheckoutHook>>> =
+        std::sync::OnceLock::new();
+    HOOK.get_or_init(|| std::sync::Mutex::new(None))
+}
+
+fn resolve_run_checkout_head(state: &WorkbenchState, run_id: &str) -> Option<String> {
+    let cwd = state
+        .with_store(|store| Ok(lookup_run_cwd(store, run_id)))
+        .ok()
+        .flatten()?;
+    #[cfg(test)]
+    if let Ok(guard) = checkout_hook_slot().lock() {
+        if let Some(hook) = guard.as_ref() {
+            hook(&cwd);
+        }
+    }
+    let observed = terminal_launch::checkout(&cwd).ok()?;
     optional_hex_oid(observed.head_oid.as_deref())
 }
 
@@ -394,10 +418,7 @@ pub(super) fn verify_combined(
                         .and_then(|o| o.clone())
                         .or_else(|| {
                             let run_id = member["run_id"].as_str()?;
-                            state
-                                .with_store(|store| Ok(resolve_run_checkout_head(store, run_id)))
-                                .ok()
-                                .flatten()
+                            resolve_run_checkout_head(state, run_id)
                         }),
                 };
                 let mut forwarded = row.clone();
@@ -419,10 +440,7 @@ pub(super) fn verify_combined(
                     .and_then(|o| o.clone())
                     .or_else(|| {
                         let run_id = member["run_id"].as_str()?;
-                        state
-                            .with_store(|store| Ok(resolve_run_checkout_head(store, run_id)))
-                            .ok()
-                            .flatten()
+                        resolve_run_checkout_head(state, run_id)
                     });
 
                 let (ok, summary, head_oid) = if member_state != "passed" {
@@ -1071,5 +1089,172 @@ mod tests {
         let shared_cd = record_queue_rate_limit(shared_provider, Some(Duration::from_millis(10)));
         assert!(shared_cd >= Duration::from_millis(1));
         record_queue_success(shared_provider);
+    }
+
+    #[test]
+    fn verify_combined_releases_store_mutex_before_checkout_and_preserves_verdict_parity() {
+        use std::sync::{Arc, Condvar, Mutex};
+
+        let dir = tempfile::tempdir().unwrap();
+        let repo_a = dir.path().join("repo-a");
+        git_init(&repo_a);
+        let head_a = git_commit(&repo_a, "a.txt");
+
+        let state = host_state(&dir.path().join("profile.sqlite"));
+        register_repo(&state, "repo-a", &repo_a);
+        create_task(&state, "task-a", "repo-a");
+
+        let queued = state
+            .request(
+                "queue.enqueue_host",
+                &json!({
+                    "id": "q-conc",
+                    "request_id": "req-q-conc",
+                    "expected_revision": 0,
+                    "title": "Concurrency verification",
+                    "concurrency_limit": 2,
+                    "members": [{
+                        "member_id": "m-a",
+                        "repository_id": "repo-a",
+                        "repo_path": repo_a,
+                        "task_id": "task-a",
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let acquired = state
+            .request(
+                "queue.acquire",
+                &json!({
+                    "id": "q-conc",
+                    "request_id": "req-acq-conc",
+                    "expected_revision": queued["item"]["revision"],
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        // Prepare a real run row pointing at `repo_a` under the acquired queue lease
+        // so `verify_combined` resolves its checkout head via `resolve_run_checkout_head`.
+        let _prepared_run = state
+            .request(
+                "runs.prepare_terminal",
+                &json!({
+                    "id": "run-a",
+                    "request_id": "req-run-a",
+                    "task_id": "task-a",
+                    "source_revision": 1,
+                    "repository_id": "repo-a",
+                    "repository_revision": 1,
+                    "provider": "claude",
+                    "permission_mode": "ask",
+                    "repo_path": repo_a,
+                    "queue_id": "q-conc",
+                    "member_id": "m-a",
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let run_id = "run-a";
+        let updated = state
+            .request(
+                "queue.member.update",
+                &json!({
+                    "id": "q-conc",
+                    "request_id": "req-upd-conc",
+                    "expected_revision": acquired["item"]["revision"],
+                    "member_id": "m-a",
+                    "state": "passed",
+                    "run_id": run_id,
+                })
+                .to_string(),
+            )
+            .unwrap();
+        record_verification_evidence(&state, "task-a", &repo_a, &head_a, "passed", "A ok");
+
+        // Gate inside `resolve_run_checkout_head` right before `terminal_launch::checkout`.
+        // Before the fix, `WorkbenchState`'s store mutex was held across this point, so
+        // the concurrent `with_store` caller below would block until timeout and fail.
+        let gate = Arc::new((Mutex::new((false, false)), Condvar::new()));
+        let gate_hook = Arc::clone(&gate);
+        {
+            let mut slot = checkout_hook_slot().lock().unwrap();
+            *slot = Some(Box::new(move |_cwd| {
+                let (lock, cvar) = &*gate_hook;
+                let mut guard = lock.lock().unwrap();
+                guard.0 = true;
+                cvar.notify_all();
+                let (guard, _) = cvar
+                    .wait_timeout_while(guard, Duration::from_secs(3), |s| !s.1)
+                    .unwrap();
+                assert!(
+                    guard.1,
+                    "concurrent with_store caller was blocked while verify_combined ran checkout"
+                );
+            }));
+        }
+
+        let state_bg = state.clone();
+        let rev = updated["item"]["revision"].as_i64().unwrap();
+        let handle = std::thread::spawn(move || {
+            state_bg
+                .request(
+                    "queue.verify_combined",
+                    &json!({
+                        "id": "q-conc",
+                        "request_id": "verify-conc",
+                        "expected_revision": rev,
+                    })
+                    .to_string(),
+                )
+                .unwrap()
+        });
+
+        // Wait until `verify_combined` has entered the checkout phase.
+        {
+            let (lock, cvar) = &*gate;
+            let guard = lock.lock().unwrap();
+            let (guard, _) = cvar
+                .wait_timeout_while(guard, Duration::from_secs(5), |s| !s.0)
+                .unwrap();
+            assert!(guard.0, "verify_combined did not reach checkout hook");
+        }
+
+        // Another `with_store` caller must complete immediately while checkout is paused.
+        let t0 = std::time::Instant::now();
+        let concurrent_ok = state
+            .with_store(|store| query(store, "repositories.list", "{}"))
+            .is_ok();
+        let concurrent_elapsed = t0.elapsed();
+        assert!(concurrent_ok);
+        assert!(
+            concurrent_elapsed < crate::test_support::coverage_relaxed(Duration::from_millis(500)),
+            "concurrent with_store stalled for {:?}",
+            concurrent_elapsed
+        );
+
+        // Release checkout hook and verify final verdict parity.
+        {
+            let (lock, cvar) = &*gate;
+            let mut guard = lock.lock().unwrap();
+            guard.1 = true;
+            cvar.notify_all();
+        }
+        let verdict = handle.join().unwrap();
+        {
+            let mut slot = checkout_hook_slot().lock().unwrap();
+            *slot = None;
+        }
+        assert_eq!(verdict["item"]["state"], "passed", "{verdict}");
+        assert_eq!(verdict["item"]["verification"]["ok"], true);
+        assert_eq!(
+            verdict["item"]["verification"]["publication"],
+            "manual_per_repository"
+        );
+        assert_eq!(
+            verdict["item"]["verification"]["results"][0]["head_oid"],
+            head_a
+        );
     }
 }

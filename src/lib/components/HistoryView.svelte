@@ -15,6 +15,7 @@
     getActivePickaxe,
     parseGraphFilterTokens,
     setPickaxeFilter,
+    stripInertGrepFlags,
     toggleFilterFlag,
     type GraphFilterFlag,
     type PickaxeMode,
@@ -98,17 +99,17 @@
     {
       flag: "grep-regex",
       label: "Regex",
-      title: "Use extended regular expressions (--extended-regexp) for grep: commit message search",
+      title: "Use regular expressions for grep: (--extended-regexp) and free-text searches",
     },
     {
       flag: "grep-case",
       label: "Case",
-      title: "Match case-sensitively (omits --regexp-ignore-case for grep: and author:)",
+      title: "Match case-sensitively for grep:, author:, and free-text searches",
     },
     {
       flag: "invert-grep",
       label: "Invert",
-      title: "Show commits that do NOT match grep: (--invert-grep)",
+      title: "Show commits that do NOT match grep: (--invert-grep) or free-text searches",
     },
   ];
 
@@ -180,8 +181,9 @@
     registerStandingFilter("history", () => {
       if (asksSuspects) return null;
       const { searchQuery, selectedBranch } = $filterStore;
-      if (!searchQuery && !selectedBranch) return null;
-      const parts = [searchQuery && `“${searchQuery}”`, selectedBranch].filter(Boolean).join(" · ");
+      const effectiveQuery = stripInertGrepFlags(searchQuery);
+      if (!effectiveQuery && !selectedBranch) return null;
+      const parts = [effectiveQuery && `“${effectiveQuery}”`, selectedBranch].filter(Boolean).join(" · ");
       return { label: `Commits: ${parts}`, title: "The commit filter applied in Graph. Clear it", clear: () => filterStore.clear() };
     }),
   );
