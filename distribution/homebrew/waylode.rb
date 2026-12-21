@@ -4,8 +4,7 @@ cask "waylode" do
   version "0.0.0"
   sha256 "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
-  url "https://github.com/bharathvbcr/GitPulse/releases/download/v#{version}/Waylode_#{version}_universal.dmg",
-      verified: "github.com/bharathvbcr/GitPulse/"
+  url "https://github.com/bharathvbcr/GitPulse/releases/download/v#{version}/Waylode_#{version}_universal.dmg"
   name "Waylode"
   desc "Local-first command centre for agentic coding, worktrees, and native Git"
   homepage "https://waylode.vbcr.dev/"

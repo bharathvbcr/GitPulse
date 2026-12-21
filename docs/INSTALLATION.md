@@ -47,9 +47,11 @@ With [Homebrew](https://brew.sh), from the first notarized release on:
 
 ```sh
 brew tap bharathvbcr/waylode https://github.com/bharathvbcr/GitPulse
+brew trust --cask bharathvbcr/waylode/waylode
 brew install --cask waylode
 ```
 
+Homebrew asks you to trust any cask outside its own repositories once, which is the second line.
 The cask installs `Waylode.app` and links `waylode-mcp`, `waylode-hook` and
 `waylode-ptyd` onto your `PATH`. Only a release that Apple has notarized gets a
 cask, so 0.2.0-beta.1 is not available this way. While Waylode has no stable release the
