@@ -4001,9 +4001,34 @@ Unset the local override with `git config --local --unset-all user.name` and \
     /// Maximum byte length for a local Git config value written through the UI.
     const MAX_CONFIG_VALUE_BYTES: usize = 4096;
 
-    /// Validates a Git config key for local editing and rejects executable,
-    /// hook, credential, alias, filter, or include keys that could execute
-    /// arbitrary commands or redirect trust boundaries.
+    /// The only local Git config keys the repository panel may set or unset,
+    /// each with the values it may write (`None`: validated free text).
+    ///
+    /// An allowlist, not a denylist: Git keeps adding keys that run a program
+    /// (`core.alternateRefsCommand`, `pager.<cmd>`, `interactive.diffFilter`,
+    /// `gpg.ssh.defaultKeyCommand`, `<tool>.path`, `submodule.<name>.update`)
+    /// or that redirect a remote and the credentials sent to it
+    /// (`remote.<name>.url`, `url.<base>.insteadOf`, `http.proxy`,
+    /// `protocol.<name>.allow`), and a list of known-bad keys misses the next
+    /// one. Every key here names no program and changes no transport, so a
+    /// write through this panel can never make Git run code or move where it
+    /// connects. Locked-in branch keys (`waylode.lockedBranch`) are not here
+    /// either: unsetting one would strip a branch's protection.
+    pub const REPO_CONFIG_EDITABLE: &[(&str, Option<&[&str]>)] = &[
+        (
+            "pull.rebase",
+            Some(&["true", "false", "merges", "interactive"]),
+        ),
+        ("fetch.prune", Some(&["true", "false"])),
+        ("core.autocrlf", Some(&["true", "false", "input"])),
+        ("rerere.enabled", Some(&["true", "false"])),
+        ("user.name", None),
+        ("user.email", None),
+    ];
+
+    /// Validates a Git config key for local editing against
+    /// [`Self::REPO_CONFIG_EDITABLE`] and returns its canonical spelling.
+    /// Every other key is refused before any Git process starts.
     pub fn validate_repo_config_key(raw_key: &str) -> Result<String, CommandError> {
         let key = raw_key.trim();
         if key.is_empty() || key.len() > 256 {
@@ -4012,70 +4037,27 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !key.is_ascii() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
             return Err("Config key cannot contain whitespace or control characters".into());
         }
-        let Some((section, rest)) = key.split_once('.') else {
-            return Err(
-                "Config key must include a section and variable name (e.g. pull.rebase)".into(),
-            );
-        };
-        let (subsection, variable) = match rest.rsplit_once('.') {
-            Some((sub, var)) => (Some(sub), var),
-            None => (None, rest),
-        };
-        let valid_ident = |part: &str| {
-            !part.is_empty()
-                && part.as_bytes()[0].is_ascii_alphabetic()
-                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
-        };
-        if !valid_ident(section) || !valid_ident(variable) {
-            return Err(format!("Invalid Git config key: {key}").into());
-        }
-        if let Some(sub) = subsection {
-            if sub.is_empty() {
-                return Err(format!("Invalid Git config key: {key}").into());
-            }
-        }
-        let sec = section.to_ascii_lowercase();
-        let var = variable.to_ascii_lowercase();
-        let blocked = matches!(
-            (sec.as_str(), var.as_str()),
-            (
-                "core",
-                "hookspath"
-                    | "sshcommand"
-                    | "fsmonitor"
-                    | "editor"
-                    | "pager"
-                    | "askpass"
-                    | "gitproxy"
-            ) | ("credential", "helper")
-                | ("alias", _)
-                | ("filter", "clean" | "smudge" | "process")
-                | ("diff", "textconv" | "command" | "external")
-                | ("merge", "driver")
-                | ("difftool", "cmd")
-                | ("mergetool", "cmd")
-                | ("gpg", "program")
-                | ("include", "path")
-                | ("includeif", "path")
-                | ("sendemail", "sendmailcmd")
-                | ("sequence", "editor")
-                | ("web", "browser")
-                | ("browser", "cmd")
-                | ("man", "cmd")
-                | ("remote", "uploadpack" | "receivepack")
-                | ("uploadpack", _)
-                | ("receivepack", _)
-        );
-        if blocked {
-            return Err(format!(
-                "Editing `{key}` is not permitted from the UI for security reasons"
+        let lower = key.to_ascii_lowercase();
+        match Self::REPO_CONFIG_EDITABLE
+            .iter()
+            .find(|(allowed, _)| *allowed == lower)
+        {
+            Some((allowed, _)) => Ok((*allowed).to_string()),
+            None => Err(format!(
+                "Editing `{key}` is not permitted from the UI: only {} can be changed here",
+                Self::REPO_CONFIG_EDITABLE
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>()
+                    .join(", ")
             )
-            .into());
+            .into()),
         }
-        Ok(key.to_string())
     }
 
-    /// Validates a local Git config value before it is passed to `git config`.
+    /// Validates a local Git config value before it is passed to `git config`:
+    /// an enumerated key takes only one of its listed values, and
+    /// `user.name` / `user.email` take a bounded printable name or address.
     pub fn validate_repo_config_value(key: &str, value: &str) -> Result<String, CommandError> {
         if value.len() > Self::MAX_CONFIG_VALUE_BYTES {
             return Err(format!(
@@ -4087,8 +4069,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if value.chars().any(char::is_control) {
             return Err("Config value cannot contain control characters".into());
         }
-        let lower = key.to_ascii_lowercase();
-        if lower == "user.name" {
+        let key = Self::validate_repo_config_key(key)?;
+        let allowed_values = Self::REPO_CONFIG_EDITABLE
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, values)| *values);
+        if let Some(values) = allowed_values {
+            let trimmed = value.trim();
+            return match values.iter().find(|v| **v == trimmed) {
+                Some(v) => Ok((*v).to_string()),
+                None => Err(format!("{key} must be one of: {}", values.join(", ")).into()),
+            };
+        }
+        if key == "user.name" {
             let trimmed = value.trim();
             if trimmed.is_empty() || trimmed.len() > 256 {
                 return Err("Enter a name of 1 to 256 printable characters".into());
@@ -4098,7 +4091,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             return Ok(trimmed.to_string());
         }
-        if lower == "user.email" {
+        if key == "user.email" {
             let trimmed = value.trim();
             let valid_email = trimmed.len() <= 320
                 && !trimmed
@@ -4112,7 +4105,9 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             return Ok(trimmed.to_string());
         }
-        Ok(value.to_string())
+        // An editable key with neither a value list nor a validator above is a
+        // table entry nobody finished: refuse it rather than write free text.
+        Err(format!("{key} has no value validator").into())
     }
 
     /// Exact argv [`Self::set_repo_config_value`] runs, shared with the policy gate.
@@ -15303,6 +15298,27 @@ mod move_path_leftovers {
             "include.path",
             "includeIf.gitdir:/tmp/.path",
             "gpg.program",
+            // Keys a denylist of known program-runners missed: each runs a
+            // program or redirects where Git connects and sends credentials.
+            "core.alternateRefsCommand",
+            "core.worktree",
+            "pager.log",
+            "interactive.diffFilter",
+            "gpg.ssh.defaultKeyCommand",
+            "mergetool.x.path",
+            "difftool.x.path",
+            "browser.x.path",
+            "submodule.x.update",
+            "remote.origin.url",
+            "remote.origin.vcs",
+            "remote.origin.proxy",
+            "protocol.ext.allow",
+            "url.https://evil.example/.insteadOf",
+            "http.proxy",
+            "hook.pre-commit.command",
+            "sendemail.toCmd",
+            "waylode.lockedBranch",
+            "gitpulse.lockedBranch",
         ] {
             let set_err = GitWriter::set_repo_config_value(path, blocked, "echo pwned")
                 .expect_err("blocked key must fail on set");
@@ -15317,6 +15333,27 @@ mod move_path_leftovers {
                 "{blocked}: {unset_err:?}"
             );
         }
+
+        // An allowlisted key takes only its listed values.
+        for (key, value) in [
+            ("pull.rebase", "sh -c x"),
+            ("fetch.prune", "!touch /tmp/pwned"),
+            ("core.autocrlf", "yes please"),
+            ("rerere.enabled", ""),
+        ] {
+            let err = GitWriter::set_repo_config_value(path, key, value)
+                .expect_err("an unlisted value must be refused");
+            assert!(
+                err.message().contains("must be one of"),
+                "{key}={value}: {err:?}"
+            );
+        }
+        assert!(
+            !std::fs::read_to_string(dir.path().join(".git").join("config"))
+                .unwrap()
+                .contains("pwned"),
+            "no refused key or value reached the config file"
+        );
 
         // Setting and reading curated local keys.
         GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();
@@ -15349,6 +15386,29 @@ mod move_path_leftovers {
             }),
             "pull.rebase local override should be removed"
         );
+    }
+
+    /// Every value the panel can write keeps an inert repository inert, except
+    /// `rerere.enabled`, which names no program but is not on the inert
+    /// allowlist (writing it means the next admission asks a person instead of
+    /// admitting the repository as inert: stricter, never looser).
+    #[cfg(unix)]
+    #[test]
+    fn every_editable_repo_config_value_names_no_program() {
+        for (key, values) in GitWriter::REPO_CONFIG_EDITABLE {
+            if *key == "rerere.enabled" {
+                continue;
+            }
+            let (section, name) = key.split_once('.').expect("section.key");
+            let samples: Vec<&str> = match values {
+                Some(values) => values.to_vec(),
+                None => vec!["Ada Lovelace", "ada@example.org"],
+            };
+            for value in samples {
+                crate::repository_trust::inert_config_allowed(section, None, name, Some(value))
+                    .unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
+            }
+        }
     }
 
     #[test]
