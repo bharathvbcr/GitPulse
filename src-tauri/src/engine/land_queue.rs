@@ -1551,8 +1551,10 @@ impl LandQueueRegistry {
             Some(&pkg.summary.source_commit_oid),
             &message,
         )?;
-        quarantine.pack_and_migrate()?;
-        drop(quarantine);
+        // Defer pack_and_migrate() until after scratch verification, decide_land,
+        // and target-tip re-verification so failures or stale tips drop the
+        // quarantine cleanly without leaking orphaned packs into `<common>/objects/pack/`.
+        quarantine.close_stream();
 
         // Fail-closed scratch verification on the quarantined merge commit.
         let policy = self
@@ -1565,9 +1567,12 @@ impl LandQueueRegistry {
                 ))
             }
             ScratchVerificationPolicy::AcceptNarrowed
-            | ScratchVerificationPolicy::PromoteToFullSuite => {
-                pre_resolve_affected_manifest(&req.repo, &actual_tip, &candidate_commit_oid, None)
-            }
+            | ScratchVerificationPolicy::PromoteToFullSuite => pre_resolve_affected_manifest(
+                &req.repo,
+                &actual_tip,
+                &candidate_commit_oid,
+                Some(&quarantine),
+            ),
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
@@ -1576,10 +1581,11 @@ impl LandQueueRegistry {
             verify_outcome = Some(outcome);
             Ok(())
         };
-        let report = verify_candidate_in_scratch_in_slot(
+        let report = verify_candidate_in_scratch_in_slot_with_alternates(
             &req.repo,
             &candidate_commit_oid,
             0,
+            Some(quarantine.path()),
             &mut verifier,
             &mut gate,
         )
@@ -1591,32 +1597,10 @@ impl LandQueueRegistry {
             });
         }
 
-        let verified_tree_run = git_captured(
-            &req.repo,
-            &[
-                "rev-parse",
-                "--verify",
-                &format!("{candidate_commit_oid}^{{tree}}"),
-            ],
-        )
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?
-        .require_complete("git rev-parse")
-        .map_err(|e| LandError::Failed {
-            message: e.into_message(),
-        })?;
-        if !verified_tree_run.success {
-            return Err(LandError::Failed {
-                message: format!(
-                    "failed to resolve verified tree for {candidate_commit_oid}: {}",
-                    String::from_utf8_lossy(&verified_tree_run.stderr).trim()
-                ),
-            });
-        }
-        let verified_tree_oid = String::from_utf8_lossy(&verified_tree_run.stdout)
-            .trim()
-            .to_string();
+        // Refresh the quarantine deadline after potentially long scratch verification
+        // before querying the quarantined tree or packing objects.
+        quarantine.deadline = Instant::now() + DEFAULT_TIMEOUT;
+        let verified_tree_oid = quarantine.tree_of(&candidate_commit_oid)?;
 
         let decision = decide_land(&LandDecisionInput {
             answer: Some(&req.answer),
@@ -1631,6 +1615,20 @@ impl LandQueueRegistry {
                     .unwrap_or_else(|| "decide_land blocked resolved proposal".to_string()),
             });
         }
+
+        // Re-verify the target branch tip immediately before migrating quarantined
+        // objects so stale-tip races drop the quarantine cleanly without leaking packs.
+        let current_tip = read_target_tip(&req.repo, &target_branch)?;
+        if current_tip != actual_tip {
+            return Err(LandError::CasExhausted {
+                message: format!(
+                    "target branch {target_branch} moved from {actual_tip} to {current_tip} during verification"
+                ),
+            });
+        }
+
+        quarantine.pack_and_migrate()?;
+        drop(quarantine);
 
         let green_ref_advanced =
             matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed));
@@ -5926,20 +5924,6 @@ fn verify_candidate_in_scratch_pooled_with_alternates(
 }
 
 /// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
-/// against it.
-fn verify_candidate_in_scratch_in_slot(
-    repo: &Path,
-    candidate: &str,
-    slot_index: usize,
-    verifier: &mut CandidateVerifier<'_>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
-) -> Result<ScratchReport, IntegrateFailure> {
-    verify_candidate_in_scratch_in_slot_with_alternates(
-        repo, candidate, slot_index, None, verifier, gate,
-    )
-}
-
-/// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
 /// against it, optionally exposing a temporary quarantine object directory via
 /// `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
 fn verify_candidate_in_scratch_in_slot_with_alternates(
@@ -6321,6 +6305,24 @@ fn attempt_tiered_conflict_resolution(
     Some((candidate_tree_oid, verdicts))
 }
 
+/// Reads a single 3-way stage blob safely from the local Git ODB for proposal
+/// parking without triggering lazy fetches or exceeding `MAX_PROPOSAL_FILE_BYTES`.
+fn read_stage_blob_for_proposal(repo: &Path, oid: &str) -> Option<Vec<u8>> {
+    use crate::engine::land_proposals::{is_full_lowercase_oid, MAX_PROPOSAL_FILE_BYTES};
+
+    if !is_full_lowercase_oid(oid) {
+        return None;
+    }
+    let run = without_lazy_fetch(|| git_captured(repo, &["cat-file", "blob", oid]))
+        .ok()?
+        .require_complete("git cat-file blob")
+        .ok()?;
+    if !run.success || run.stdout.len() > MAX_PROPOSAL_FILE_BYTES {
+        return None;
+    }
+    Some(run.stdout)
+}
+
 fn create_conflict_proposal_best_effort(
     repo: &Path,
     target_branch: &str,
@@ -6415,27 +6417,45 @@ fn create_conflict_proposal_best_effort(
             }
         }
 
-        if let Some(resolved) =
-            mechanical_resolver::try_resolve_mechanical_conflict(repo, &conflict)
-        {
-            log::debug!(
-                target: "land_queue",
-                "mechanically pre-resolved {} via rule {}",
-                conflict.key.path,
-                resolved.rule
-            );
-            new_verdicts.push(FileResolutionVerdict::resolved_by_rule(
-                conflict.key.clone(),
-                Some(resolved.mode.clone()),
-                Some(resolved.bytes.clone()),
-            ));
-            any_mechanically_resolved = true;
-            files.push(ProposedFileInput {
-                path: conflict.key.path,
-                mode: resolved.mode,
-                bytes: resolved.bytes,
-            });
-            continue;
+        let base_bytes = read_stage_blob_for_proposal(repo, &conflict.key.base_oid);
+        let ours_bytes = read_stage_blob_for_proposal(repo, &conflict.key.ours_oid);
+        let theirs_bytes = read_stage_blob_for_proposal(repo, &conflict.key.theirs_oid);
+        let outcome = resolve_conflict_file(
+            repo,
+            &conflict.key,
+            base_bytes.as_deref(),
+            ours_bytes.as_deref(),
+            theirs_bytes.as_deref(),
+        );
+        if outcome.verdict.is_resolved_by_rule() {
+            if let (Some(mode), Some(bytes)) = (
+                outcome
+                    .verdict
+                    .resolved_mode
+                    .as_ref()
+                    .filter(|m| matches!(m.as_str(), "100644" | "100755")),
+                outcome.verdict.resolved_bytes.as_ref(),
+            ) {
+                if bytes.len() <= MAX_PROPOSAL_FILE_BYTES
+                    && mechanical_resolver::validate_resolved_bytes(repo, &conflict.key.path, bytes)
+                        .is_some()
+                {
+                    log::debug!(
+                        target: "land_queue",
+                        "pre-resolved {} via tiered resolver {:?}",
+                        conflict.key.path,
+                        outcome.tier
+                    );
+                    new_verdicts.push(outcome.verdict.clone());
+                    any_mechanically_resolved = true;
+                    files.push(ProposedFileInput {
+                        path: conflict.key.path,
+                        mode: mode.clone(),
+                        bytes: bytes.clone(),
+                    });
+                    continue;
+                }
+            }
         }
 
         let Some(bytes) = conflict.conflict_blob_bytes else {
@@ -14151,5 +14171,462 @@ qa = "require_full_suite"
                 "discarded speculative train commit {spec_oid} leaked into main ODB"
             );
         }
+    }
+
+    #[test]
+    fn proposal_parking_resolves_tier1_manifests_yarn_lock_and_tier2_devmap_on_cold_cache() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let canon = std::fs::canonicalize(repo).unwrap();
+
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let base_json =
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"base\": \"1.0.0\"\n  }\n}\n";
+        let base_toml =
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = \"1.0\"\n";
+        let base_yarn = "# yarn lockfile v1\n\nbase@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/base/-/base-1.0.0.tgz\"\n";
+        let base_rs = "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n";
+        let base_overlap = "shared = 0\n";
+
+        std::fs::write(repo.join("package.json"), base_json).unwrap();
+        std::fs::write(repo.join("Cargo.toml"), base_toml).unwrap();
+        std::fs::write(repo.join("yarn.lock"), base_yarn).unwrap();
+        std::fs::write(repo.join("src/lib.rs"), base_rs).unwrap();
+        std::fs::write(repo.join("src/overlap.txt"), base_overlap).unwrap();
+        git(
+            repo,
+            &[
+                "add",
+                "package.json",
+                "Cargo.toml",
+                "yarn.lock",
+                "src/lib.rs",
+                "src/overlap.txt",
+            ],
+        );
+        git(repo, &["commit", "-m", "base tiered proposal fixture"]);
+        let base_oid = git(repo, &["rev-parse", "refs/heads/main"]);
+
+        // Seed DevMap store for base `src/lib.rs` so Tier 2 symbol-disjoint merge is eligible.
+        let alpha_start = base_rs.find("pub fn alpha").unwrap();
+        let alpha_end = base_rs.find("\npub fn beta").unwrap();
+        let beta_start = base_rs.find("pub fn beta").unwrap();
+        let beta_end = base_rs.len();
+        let db_path = devmap_extract::paths::store_path(&canon);
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).unwrap();
+        }
+        {
+            let store = devmap_store::Store::open(&db_path).unwrap();
+            store.bind_repo_root(&canon).unwrap();
+        }
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT OR IGNORE INTO paths (id, path) VALUES (1, 'src/lib.rs')",
+                [],
+            )
+            .unwrap();
+            let analysis = r#"{"total_files":1,"total_symbols":2,"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}"#;
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root) VALUES (1, 1.0, ?1, ?2, ?3)",
+                (&base_oid, analysis, canon.to_string_lossy().as_ref()),
+            )
+            .unwrap();
+            let (grammar_ver, analyzer_ver) =
+                devmap_extract::cache::current_payload_identity("rust");
+            crate::test_support::stamp_current_resolver_epoch(&conn);
+            let content_hash = devmap_extract::source_identity(base_rs) as i64;
+            let engine_json =
+                serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+                    grammar: "rust".to_string(),
+                    grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+                })
+                .unwrap();
+            let extraction_json = serde_json::json!({
+                "file_path": "src/lib.rs",
+                "language": "rust",
+                "content_hash": content_hash as u64,
+                "parse_outcome": "Clean",
+                "symbols": [
+                    {
+                        "name": "alpha",
+                        "qualified_name": "src/lib.rs::alpha",
+                        "kind": "Function",
+                        "span": { "start_byte": alpha_start, "end_byte": alpha_end },
+                        "is_exported": true
+                    },
+                    {
+                        "name": "beta",
+                        "qualified_name": "src/lib.rs::beta",
+                        "kind": "Function",
+                        "span": { "start_byte": beta_start, "end_byte": beta_end },
+                        "is_exported": true
+                    }
+                ],
+                "imports": [],
+                "calls": []
+            })
+            .to_string();
+            conn.execute(
+                "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json, entry_wiring_json, grammar_version, analyzer_version) VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5)",
+                (content_hash, &engine_json, &extraction_json, &grammar_ver, &analyzer_ver),
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to) VALUES (1, 1, 1, NULL)",
+                [],
+            )
+            .unwrap();
+            for (ord, (name, start, end)) in [
+                ("alpha", alpha_start, alpha_end),
+                ("beta", beta_start, beta_end),
+            ]
+            .iter()
+            .enumerate()
+            {
+                let qname = format!("src/lib.rs::{name}");
+                conn.execute(
+                    "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported) VALUES (1, ?1, ?2, ?3, 'Function', ?4, ?5, 1)",
+                    (ord as i64, *name, &qname, *start as i64, *end as i64),
+                )
+                .unwrap();
+            }
+        }
+
+        // Advance main (ours) with disjoint additions/edits on adjacent lines so merge-tree conflicts.
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"base\": \"1.0.0\",\n    \"ours-pkg\": \"1.1.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = \"1.0\"\nours_dep = \"1.1\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("yarn.lock"),
+            "# yarn lockfile v1\n\nbase@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/base/-/base-1.0.0.tgz\"\n\nours-pkg@^1.1.0:\n  version \"1.1.0\"\n  resolved \"https://registry.yarnpkg.com/ours-pkg/-/ours-pkg-1.1.0.tgz\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 10 }\npub fn beta() -> i32 { 2 }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src/overlap.txt"), "shared = 1\n").unwrap();
+        git(
+            repo,
+            &[
+                "add",
+                "package.json",
+                "Cargo.toml",
+                "yarn.lock",
+                "src/lib.rs",
+                "src/overlap.txt",
+            ],
+        );
+        git(repo, &["commit", "-m", "ours changes"]);
+
+        // Create theirs branch off base with disjoint manifest/lockfile/symbol edits + overlapping txt.
+        git(repo, &["checkout", "-q", "-b", "theirs-tiered", &base_oid]);
+        std::fs::write(
+            repo.join("package.json"),
+            "{\n  \"name\": \"demo\",\n  \"dependencies\": {\n    \"base\": \"1.0.0\",\n    \"theirs-pkg\": \"2.0.0\"\n  }\n}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("Cargo.toml"),
+            "[package]\nname = \"demo\"\nversion = \"0.1.0\"\n\n[dependencies]\nbase = \"1.0\"\ntheirs_dep = \"2.0\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("yarn.lock"),
+            "# yarn lockfile v1\n\nbase@^1.0.0:\n  version \"1.0.0\"\n  resolved \"https://registry.yarnpkg.com/base/-/base-1.0.0.tgz\"\n\ntheirs-pkg@^2.0.0:\n  version \"2.0.0\"\n  resolved \"https://registry.yarnpkg.com/theirs-pkg/-/theirs-pkg-2.0.0.tgz\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            repo.join("src/lib.rs"),
+            "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 20 }\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("src/overlap.txt"), "shared = 2\n").unwrap();
+        git(
+            repo,
+            &[
+                "add",
+                "package.json",
+                "Cargo.toml",
+                "yarn.lock",
+                "src/lib.rs",
+                "src/overlap.txt",
+            ],
+        );
+        git(repo, &["commit", "-m", "theirs changes"]);
+        let theirs_oid = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-q", "main"]);
+
+        // Cold verdict cache: create_conflict_proposal_best_effort must resolve all 4 tiered files.
+        let cold_cache = Mutex::new(ConflictVerdictCache::new());
+        let cache_hits = std::sync::atomic::AtomicUsize::new(0);
+        let proposal_ref = create_conflict_proposal_best_effort(
+            repo,
+            "main",
+            &theirs_oid,
+            "tester",
+            Some(&cold_cache),
+            &cache_hits,
+        )
+        .expect("proposal must be parked");
+        assert_eq!(
+            cache_hits.load(Ordering::Acquire),
+            0,
+            "cold cache has 0 hits"
+        );
+
+        let session = crate::diff::conflict_session::load_proposal_for_session(
+            repo.to_str().unwrap(),
+            &proposal_ref,
+        )
+        .expect("load proposal session");
+
+        let by_path = |p: &str| {
+            session
+                .files
+                .iter()
+                .find(|f| f.file_path == p)
+                .unwrap_or_else(|| panic!("missing file {p} in proposal"))
+        };
+
+        let json_f = by_path("package.json");
+        assert!(
+            json_f.proposed_marker_free,
+            "package.json must resolve marker-free"
+        );
+        let json_val: serde_json::Value =
+            serde_json::from_str(json_f.proposed_text.as_deref().unwrap()).unwrap();
+        assert_eq!(json_val["dependencies"]["ours-pkg"], "1.1.0");
+        assert_eq!(json_val["dependencies"]["theirs-pkg"], "2.0.0");
+
+        let toml_f = by_path("Cargo.toml");
+        assert!(
+            toml_f.proposed_marker_free,
+            "Cargo.toml must resolve marker-free"
+        );
+        let toml_txt = toml_f.proposed_text.as_deref().unwrap();
+        assert!(toml_txt.contains("ours_dep"), "{toml_txt}");
+        assert!(toml_txt.contains("theirs_dep"), "{toml_txt}");
+
+        let yarn_f = by_path("yarn.lock");
+        assert!(
+            yarn_f.proposed_marker_free,
+            "yarn.lock must resolve marker-free"
+        );
+        let yarn_txt = yarn_f.proposed_text.as_deref().unwrap();
+        assert!(yarn_txt.contains("ours-pkg@^1.1.0:"), "{yarn_txt}");
+        assert!(yarn_txt.contains("theirs-pkg@^2.0.0:"), "{yarn_txt}");
+
+        let rs_f = by_path("src/lib.rs");
+        assert!(
+            rs_f.proposed_marker_free,
+            "src/lib.rs must resolve via Tier 2 DevMap"
+        );
+        let rs_txt = rs_f.proposed_text.as_deref().unwrap();
+        assert!(rs_txt.contains("10"), "ours alpha edit missing: {rs_txt}");
+        assert!(rs_txt.contains("20"), "theirs beta edit missing: {rs_txt}");
+
+        let overlap_f = by_path("src/overlap.txt");
+        assert!(
+            !overlap_f.proposed_marker_free,
+            "genuinely overlapping file must fail closed with conflict markers"
+        );
+
+        // Second call with the now-warmed cache must reuse all 4 cached verdicts.
+        let _ = create_conflict_proposal_best_effort(
+            repo,
+            "main",
+            &theirs_oid,
+            "tester",
+            Some(&cold_cache),
+            &cache_hits,
+        );
+        assert_eq!(
+            cache_hits.load(Ordering::Acquire),
+            4,
+            "warm cache must hit all 4 resolved verdicts"
+        );
+    }
+
+    #[test]
+    fn land_resolved_proposal_defers_quarantine_migration_on_verify_policy_and_stale_tip_failures()
+    {
+        use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer, ResolutionOrigin};
+
+        fn list_pack_entries(repo: &Path) -> Vec<String> {
+            let common = resolve_git_common_dir(repo).unwrap();
+            let pack_dir = common.join("objects").join("pack");
+            let mut entries: Vec<String> = std::fs::read_dir(pack_dir)
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .filter(|name| name.ends_with(".pack") || name.ends_with(".idx"))
+                .collect();
+            entries.sort();
+            entries
+        }
+
+        let dir = init_repo();
+        let repo = dir.path();
+        let (main_oid, _feat_oid, summary, built) = setup_conflict_proposal_fixture(repo);
+        let ok_answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| FileResolutionVerdict::proposed_by_model(k, None, None))
+                .collect(),
+        };
+
+        let baseline_packs = list_pack_entries(repo);
+
+        // 1. Failing scratch verification: verify runs against quarantine alternate
+        //    (candidate commit is not yet in main ODB) and leaves zero new packs.
+        let candidate_seen = Arc::new(Mutex::new(None::<String>));
+        let candidate_seen_v = Arc::clone(&candidate_seen);
+        let repo_for_v = repo.to_path_buf();
+        let failing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |scratch, candidate| {
+                // Scratch worktree was checked out using the quarantine alternate.
+                let content = std::fs::read_to_string(scratch.join("shared.txt"))
+                    .map_err(|e| e.to_string())?;
+                assert_eq!(content, "line1\nmerged-by-proposal\nline3\n");
+                // Candidate commit must NOT exist in the main ODB during verification.
+                let in_main = git_captured(
+                    &repo_for_v,
+                    &["cat-file", "-e", &format!("{candidate}^{{commit}}")],
+                )
+                .unwrap();
+                assert!(
+                    !in_main.success,
+                    "candidate commit {candidate} was migrated into main ODB before scratch verification"
+                );
+                *candidate_seen_v.lock().unwrap() = Some(candidate.to_string());
+                Err("scratch tests failed".to_string())
+            }),
+        );
+
+        let err = failing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: ok_answer.clone(),
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("failing scratch verification must abort landing");
+        assert!(err.to_string().contains("scratch tests failed"), "{err}");
+        assert!(candidate_seen.lock().unwrap().is_some());
+        assert_eq!(
+            list_pack_entries(repo),
+            baseline_packs,
+            "failed scratch verification must leave zero new .pack/.idx files"
+        );
+
+        // 2. Rejected decide_land (held verdict): leaves zero new packs.
+        let held_answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| {
+                    FileResolutionVerdict::held(k, ResolutionOrigin::Model, "policy rejection")
+                })
+                .collect(),
+        };
+        let passing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| Ok(())),
+        );
+        let held_err = passing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: held_answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("held verdict must be rejected");
+        assert!(
+            held_err.to_string().contains("policy rejection"),
+            "{held_err}"
+        );
+        assert_eq!(
+            list_pack_entries(repo),
+            baseline_packs,
+            "decide_land rejection must leave zero new .pack/.idx files"
+        );
+
+        // 3. Target branch advances during scratch verification: stale-tip re-check
+        //    aborts before pack_and_migrate and leaves zero new packs.
+        let stale_candidate = Arc::new(Mutex::new(None::<String>));
+        let stale_candidate_v = Arc::clone(&stale_candidate);
+        let repo_for_race = repo.to_path_buf();
+        let racing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(move |_scratch, candidate| {
+                *stale_candidate_v.lock().unwrap() = Some(candidate.to_string());
+                std::fs::write(repo_for_race.join("concurrent.txt"), "raced\n").unwrap();
+                git(&repo_for_race, &["add", "concurrent.txt"]);
+                git(&repo_for_race, &["commit", "-m", "concurrent tip advance"]);
+                Ok(())
+            }),
+        );
+        let race_err = racing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: ok_answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                cancel: None,
+            })
+            .expect_err("stale tip during verification must fail before migration");
+        assert!(race_err.to_string().contains("moved from"), "{race_err}");
+        assert_eq!(
+            list_pack_entries(repo),
+            baseline_packs,
+            "stale-tip failure must leave zero new .pack/.idx files"
+        );
+        let leaked_oid = stale_candidate.lock().unwrap().clone().unwrap();
+        let check = git_captured(
+            repo,
+            &["cat-file", "-e", &format!("{leaked_oid}^{{commit}}")],
+        )
+        .unwrap();
+        assert!(
+            !check.success,
+            "stale-tip candidate commit {leaked_oid} must not exist in main ODB"
+        );
     }
 }
