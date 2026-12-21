@@ -155,10 +155,7 @@ fn adv2_unreadable_recheck_continues_silently() {
         vec![1u8; EVERY as usize + 1],
     )
     .unwrap();
-    let selection = CacheSelection {
-        free_space: readable_once,
-        ..CacheSelection::default()
-    };
+    let selection = CacheSelection::unbounded_for_tests().with_free_space(readable_once);
     let report = with_recheck_every(EVERY, || {
         with_forced_byte_copy(|| clone_ignored_caches(&anchor, &worktree, &selection))
     })

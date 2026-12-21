@@ -1,6 +1,7 @@
 //! Tauri IPC commands for the custom Rust updater engine.
 
 use super::*;
+use crate::desktop::labs_entitlement::resolve_oss_labs_entitlement as resolve_stored_oss_labs_entitlement;
 use crate::desktop::updater::{
     apply_staged_update_with_health_check, channel_status,
     check_channel_manifest_with_broker_async, compiled_updater_keyring, configured_broker_config,
@@ -27,9 +28,25 @@ async fn resolve_oss_entitlement(
         if !matches!(token_state, LabsEntitlementState::NotEntitled { .. }) {
             return (token_state, Some(broker));
         }
+        if entitlement_token.is_none() {
+            let stored_state = resolve_stored_oss_labs_entitlement();
+            if !matches!(stored_state, LabsEntitlementState::NotEntitled { .. }) {
+                return (stored_state, Some(broker));
+            }
+        }
         return (state, Some(broker));
     }
-    (resolve_oss_labs_entitlement(entitlement_token), None)
+    let token_state = resolve_oss_labs_entitlement(entitlement_token);
+    if !matches!(token_state, LabsEntitlementState::NotEntitled { .. })
+        || entitlement_token.is_some()
+    {
+        return (token_state, None);
+    }
+    let stored_state = resolve_stored_oss_labs_entitlement();
+    if !matches!(stored_state, LabsEntitlementState::NotEntitled { .. }) {
+        return (stored_state, None);
+    }
+    (token_state, None)
 }
 
 #[tauri::command(async)]

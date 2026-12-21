@@ -4,39 +4,37 @@
 //! Composite local snapshot for the Work view (`cmd_work_snapshot`).
 //!
 //! Consolidates the local facets the Work view joins — worktrees (at
-//! `ScanDepth::Dirty`), tasks/leases, ledger tail, grants, per-worktree parked
+//! `ScanDepth::Dirty`), embedded dirty-file collision risk computed from that
+//! same dirty scan, tasks/leases, ledger tail, grants, per-worktree parked
 //! operations, batched anchor-ledger task bindings, and task scopes — into one
 //! repository authentication pass and one IPC round trip.
 //!
-//! GitHub context (`cmd_github_context`) and dirty-file collision risk
-//! (`cmd_collision_risk`) deliberately stay outside this snapshot so network
-//! latency and deep overlap scans never delay local row paint.
+//! GitHub context (`cmd_github_context`) stays outside this snapshot so
+//! network latency never delays local row paint.
 //!
 //! Every facet carries its own `ok` / `error` state so a failure in one facet
 //! degrades only that facet instead of blanking the whole screen.
 
 use crate::engine::git_cli::validate_repo;
 use crate::engine::repo_op;
-use crate::engine::worktree::{list_worktrees_scanned, ScanDepth};
+use crate::engine::worktree::{list_worktrees_scanned, ScanDeadline, ScanDepth};
 use crate::engine::{RepoOperation, WorktreeInfo};
 use crate::grants::GrantView;
+use crate::insights::{collision_risk_from_worktrees, CollisionRisk, COLLISION_RISK_DEADLINE};
 use crate::ledger::LedgerEvent;
 use crate::tasks::{TaskScope, TaskView};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Default ledger window read for the Work view verdict tally.
 pub const LEDGER_WINDOW: u32 = 500;
 
-/// Maximum non-bare worktrees probed for parked git operations.
-pub const MAX_OPERATION_PROBES: usize = 32;
-
-/// Maximum worktrees whose task binding is resolved from the anchor ledger.
-pub const MAX_BINDING_LOOKUPS: usize = 64;
-
-/// Maximum task IDs whose scopes/titles are fetched.
-pub const MAX_TITLE_LOOKUPS: usize = 32;
+/// Strict deadline for the embedded collision facet inside [`build_work_snapshot`]
+/// so slow live-session or file-claim reads degrade only `collisions` without
+/// blocking local row paint.
+pub const WORK_SNAPSHOT_COLLISION_DEADLINE: Duration = COLLISION_RISK_DEADLINE;
 
 /// Bounded worker count for parallel per-worktree parked-operation probes.
 const MAX_PROBE_WORKERS: usize = 4;
@@ -80,7 +78,7 @@ impl<T> FacetResult<T> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OperationsFacet {
     /// Probed worktree path -> parked operation (or `None` when idle).
-    /// Worktrees whose probe failed or exceeded [`MAX_OPERATION_PROBES`] are
+    /// Worktrees whose probe failed or exceeded the configured `max_snapshot_worktrees` probe limit are
     /// omitted so the projection can distinguish "idle" from "unchecked".
     pub by_path: HashMap<String, Option<RepoOperation>>,
     pub failed: usize,
@@ -136,6 +134,7 @@ pub struct WorkSnapshot {
     pub scopes: FacetResult<ScopesFacet>,
     pub ledger: FacetResult<Vec<LedgerEvent>>,
     pub grants: FacetResult<GrantView>,
+    pub collisions: FacetResult<CollisionRisk>,
     pub truncation: WorkSnapshotTruncation,
 }
 
@@ -158,16 +157,16 @@ fn deduplicate_worktrees(worktrees: Vec<WorktreeInfo>) -> Vec<WorktreeInfo> {
 /// One worktree path and what probing it for a parked operation found.
 type ProbeOutcome = (String, Result<Option<RepoOperation>, String>);
 
-/// Probes up to [`MAX_OPERATION_PROBES`] non-bare worktrees for parked git
+/// Probes up to `max_probes` non-bare worktrees for parked git
 /// operations using a bounded worker pool.
-fn probe_operations(worktrees: &[WorktreeInfo]) -> FacetResult<OperationsFacet> {
+fn probe_operations(worktrees: &[WorktreeInfo], max_probes: usize) -> FacetResult<OperationsFacet> {
     let candidates: Vec<&str> = worktrees
         .iter()
         .filter(|w| !w.is_bare)
         .map(|w| w.path.as_str())
         .collect();
     let total_candidates = candidates.len();
-    let probes = &candidates[..total_candidates.min(MAX_OPERATION_PROBES)];
+    let probes = &candidates[..total_candidates.min(max_probes)];
     let probed = probes.len();
     let truncated = total_candidates > probed;
 
@@ -252,14 +251,15 @@ fn probe_operations(worktrees: &[WorktreeInfo]) -> FacetResult<OperationsFacet> 
     }
 }
 
-/// Resolves task bindings for up to [`MAX_BINDING_LOOKUPS`] worktrees in one
+/// Resolves task bindings for up to `max_lookups` worktrees in one
 /// anchor-ledger pass.
 fn lookup_bindings(
     anchor: Result<&str, &str>,
     worktrees: &[WorktreeInfo],
+    max_lookups: usize,
 ) -> FacetResult<BindingsFacet> {
     let total_worktrees = worktrees.len();
-    let looked_up = total_worktrees.min(MAX_BINDING_LOOKUPS);
+    let looked_up = total_worktrees.min(max_lookups);
     let truncated = total_worktrees > looked_up;
 
     if looked_up == 0 {
@@ -328,11 +328,30 @@ fn lookup_bindings(
 /// Builds a complete local [`WorkSnapshot`] for `repo_path`.
 ///
 /// Validates the repository and resolves its worktree family once, runs the
-/// four independent local reads concurrently (`list_worktrees_scanned`,
+/// independent local reads concurrently (`list_worktrees_scanned`,
 /// `tasks::view`, `ledger::tail`, `grants::view`), then immediately runs
-/// parked-operation probes and batched anchor-ledger binding lookups in
-/// parallel, and finally fetches task scopes for all leased and bound task IDs.
+/// parked-operation probes, batched anchor-ledger binding lookups, and
+/// embedded single-pass collision detection in parallel, and finally fetches
+/// task scopes for all leased and bound task IDs.
 pub fn build_work_snapshot(repo_path: &str, ledger_limit: u32) -> WorkSnapshot {
+    build_work_snapshot_with_collision_deadline(
+        repo_path,
+        ledger_limit,
+        WORK_SNAPSHOT_COLLISION_DEADLINE,
+    )
+}
+
+/// [`build_work_snapshot`] with an explicit collision-facet deadline budget.
+pub fn build_work_snapshot_with_collision_deadline(
+    repo_path: &str,
+    ledger_limit: u32,
+    collision_budget: Duration,
+) -> WorkSnapshot {
+    let limits = crate::tool_config::fleet_limits();
+    let max_operation_probes = limits.max_snapshot_worktrees;
+    let max_binding_lookups = limits.max_snapshot_worktrees;
+    let max_title_lookups = limits.max_snapshot_worktrees;
+
     // 1. Validate repo and resolve worktree family ONCE for all anchor-backed reads.
     let anchor_result: Result<String, String> = validate_repo(repo_path)
         .map_err(|e| e.into_message())
@@ -345,62 +364,91 @@ pub fn build_work_snapshot(repo_path: &str, ledger_limit: u32) -> WorkSnapshot {
 
     // 2. Run independent local reads concurrently on bounded worker threads.
     // As soon as `list_worktrees_scanned` finishes on the current thread, run
-    // per-worktree operation probes and batched anchor-ledger binding lookups
-    // in parallel without waiting for `tasks`, `ledger`, or `grants`.
-    let (tasks, ledger, grants, worktrees, operations, bindings) = std::thread::scope(|scope| {
-        let tasks_handle = scope.spawn(|| match anchor_ref {
-            Ok(anchor) => FacetResult::ok(crate::tasks::view(anchor)),
-            Err(err) => FacetResult::err(err),
-        });
-        let ledger_handle = scope.spawn(|| match anchor_ref {
-            Ok(anchor) => match crate::ledger::tail(anchor, 0, ledger_limit) {
-                Ok(events) => FacetResult::ok(events),
-                Err(err) => FacetResult::err(err.to_string()),
-            },
-            Err(err) => FacetResult::err(err),
-        });
-        let grants_handle = scope.spawn(|| FacetResult::ok(crate::grants::view(repo_path)));
+    // per-worktree operation probes, batched anchor-ledger binding lookups,
+    // and embedded collision detection (reusing the in-memory `StatusRead`
+    // results from `ScanDepth::Dirty`) in parallel without waiting for
+    // `tasks`, `ledger`, or `grants`.
+    let (tasks, ledger, grants, worktrees, operations, bindings, collisions) =
+        std::thread::scope(|scope| {
+            let tasks_handle = scope.spawn(|| match anchor_ref {
+                Ok(anchor) => FacetResult::ok(crate::tasks::view(anchor)),
+                Err(err) => FacetResult::err(err),
+            });
+            let ledger_handle = scope.spawn(|| match anchor_ref {
+                Ok(anchor) => match crate::ledger::tail(anchor, 0, ledger_limit) {
+                    Ok(events) => FacetResult::ok(events),
+                    Err(err) => FacetResult::err(err.to_string()),
+                },
+                Err(err) => FacetResult::err(err),
+            });
+            let grants_handle = scope.spawn(|| FacetResult::ok(crate::grants::view(repo_path)));
 
-        let (worktrees, operations, bindings) =
-            match list_worktrees_scanned(repo_path, ScanDepth::Dirty) {
-                Ok(raw) => {
-                    let distinct = deduplicate_worktrees(raw);
-                    let (ops, binds) = std::thread::scope(|wt_scope| {
-                        let ops_handle = wt_scope.spawn(|| probe_operations(&distinct));
-                        let binds = lookup_bindings(anchor_ref, &distinct);
-                        let ops = ops_handle.join().unwrap_or_else(|_| {
-                            FacetResult::err("parked-operation probe worker panicked")
+            let (worktrees, operations, bindings, collisions) =
+                match list_worktrees_scanned(repo_path, ScanDepth::Dirty) {
+                    Ok(raw) => {
+                        let distinct = deduplicate_worktrees(raw);
+                        let (ops, binds, cols) = std::thread::scope(|wt_scope| {
+                            let ops_handle = wt_scope
+                                .spawn(|| probe_operations(&distinct, max_operation_probes));
+                            let cols_handle = wt_scope.spawn(|| {
+                                let deadline =
+                                    ScanDeadline::after(Instant::now(), collision_budget);
+                                let risk = collision_risk_from_worktrees(
+                                    repo_path,
+                                    &distinct,
+                                    Some(&deadline),
+                                );
+                                if risk.ok {
+                                    FacetResult::ok(risk)
+                                } else {
+                                    let err = if risk.error.is_empty() {
+                                        "collision check failed".to_string()
+                                    } else {
+                                        risk.error.clone()
+                                    };
+                                    FacetResult::partial(risk, err)
+                                }
+                            });
+                            let binds = lookup_bindings(anchor_ref, &distinct, max_binding_lookups);
+                            let ops = ops_handle.join().unwrap_or_else(|_| {
+                                FacetResult::err("parked-operation probe worker panicked")
+                            });
+                            let cols = cols_handle.join().unwrap_or_else(|_| {
+                                FacetResult::err("collision scan worker panicked")
+                            });
+                            (ops, binds, cols)
                         });
-                        (ops, binds)
-                    });
-                    (FacetResult::ok(distinct), ops, binds)
-                }
-                Err(err) => {
-                    let msg = err.into_message();
-                    (
-                        FacetResult::err(msg.clone()),
-                        FacetResult::err(msg.clone()),
-                        FacetResult::err(msg),
-                    )
-                }
-            };
+                        (FacetResult::ok(distinct), ops, binds, cols)
+                    }
+                    Err(err) => {
+                        let msg = err.into_message();
+                        (
+                            FacetResult::err(msg.clone()),
+                            FacetResult::err(msg.clone()),
+                            FacetResult::err(msg.clone()),
+                            FacetResult::err(msg),
+                        )
+                    }
+                };
 
-        let tasks = tasks_handle
-            .join()
-            .unwrap_or_else(|_| FacetResult::err("task view worker panicked"));
-        let ledger = ledger_handle
-            .join()
-            .unwrap_or_else(|_| FacetResult::err("ledger tail worker panicked"));
-        let grants = grants_handle
-            .join()
-            .unwrap_or_else(|_| FacetResult::err("grants view worker panicked"));
+            let tasks = tasks_handle
+                .join()
+                .unwrap_or_else(|_| FacetResult::err("task view worker panicked"));
+            let ledger = ledger_handle
+                .join()
+                .unwrap_or_else(|_| FacetResult::err("ledger tail worker panicked"));
+            let grants = grants_handle
+                .join()
+                .unwrap_or_else(|_| FacetResult::err("grants view worker panicked"));
 
-        (tasks, ledger, grants, worktrees, operations, bindings)
-    });
+            (
+                tasks, ledger, grants, worktrees, operations, bindings, collisions,
+            )
+        });
 
     // 3. Collect unique task IDs from active leases and resolved bindings
     // (preserving lease order then worktree order to match JS `loadWork`),
-    // cap at `MAX_TITLE_LOOKUPS`, and fetch `tasks::scopes` once.
+    // cap at `max_title_lookups`, and fetch `tasks::scopes` once.
     let mut seen_task_ids: HashSet<String> = HashSet::new();
     let mut all_task_ids: Vec<String> = Vec::new();
     if tasks.ok {
@@ -415,7 +463,7 @@ pub fn build_work_snapshot(repo_path: &str, ledger_limit: u32) -> WorkSnapshot {
         }
     }
     if let (Some(ref wt_list), Some(ref bind_facet)) = (&worktrees.value, &bindings.value) {
-        let looked_len = wt_list.len().min(MAX_BINDING_LOOKUPS);
+        let looked_len = wt_list.len().min(max_binding_lookups);
         for wt in &wt_list[..looked_len] {
             if let Some(task_id) = bind_facet.by_path.get(&wt.path) {
                 if seen_task_ids.insert(task_id.clone()) {
@@ -426,7 +474,7 @@ pub fn build_work_snapshot(repo_path: &str, ledger_limit: u32) -> WorkSnapshot {
     }
 
     let total_task_ids = all_task_ids.len();
-    let requested = total_task_ids.min(MAX_TITLE_LOOKUPS);
+    let requested = total_task_ids.min(max_title_lookups);
     let titles_truncated = total_task_ids > requested;
     let wanted_ids = &all_task_ids[..requested];
 
@@ -500,6 +548,7 @@ pub fn build_work_snapshot(repo_path: &str, ledger_limit: u32) -> WorkSnapshot {
         scopes,
         ledger,
         grants,
+        collisions,
         truncation,
     }
 }
@@ -594,11 +643,12 @@ mod tests {
             crate::ledger::tail(&address.anchor, 0, LEDGER_WINDOW).expect("ledger::tail");
         let ind_grants = crate::grants::view(&repo_str);
 
+        let limits = crate::tool_config::fleet_limits();
         let mut ind_operations: HashMap<String, Option<RepoOperation>> = HashMap::new();
         for wt in ind_worktrees
             .iter()
             .filter(|w| !w.is_bare)
-            .take(MAX_OPERATION_PROBES)
+            .take(limits.max_snapshot_worktrees)
         {
             let wt_repo = validate_repo(&wt.path).expect("validate wt");
             let op = repo_op::detect(&wt_repo).expect("repo_op::detect");
@@ -606,7 +656,7 @@ mod tests {
         }
 
         let mut ind_bindings: HashMap<String, String> = HashMap::new();
-        for wt in ind_worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+        for wt in ind_worktrees.iter().take(limits.max_snapshot_worktrees) {
             if let Some(task_id) =
                 crate::ledger::bindings::resolve(&repo_str, &wt.path).expect("resolve binding")
             {
@@ -623,7 +673,7 @@ mod tests {
                 }
             }
         }
-        for wt in ind_worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+        for wt in ind_worktrees.iter().take(limits.max_snapshot_worktrees) {
             if let Some(task_id) = ind_bindings.get(&wt.path) {
                 if seen.insert(task_id.clone()) {
                     ind_task_ids.push(task_id.clone());
@@ -718,5 +768,101 @@ mod tests {
         // Grants facet still succeeded independently.
         assert!(snap.grants.ok);
         assert!(snap.grants.value.as_ref().unwrap().available);
+        assert!(!snap.collisions.ok);
+    }
+
+    #[test]
+    fn work_snapshot_50_worktrees_single_pass_and_untruncated() {
+        let _env = crate::test_support::env::env_serial();
+        let (_dir, main_path, worktrees) = make_multi_worktree_fixture(49);
+        assert_eq!(worktrees.len(), 50);
+        let repo_str = main_path.to_string_lossy().into_owned();
+
+        // Bind all 50 worktrees to distinct tasks so operations, bindings, and scopes
+        // all exercise 50-worktree FleetLimits ceilings (previously truncated at 32).
+        for (i, wt) in worktrees.iter().enumerate() {
+            let wt_str = wt.to_string_lossy().into_owned();
+            crate::ledger::bindings::bind(&repo_str, &wt_str, &format!("TASK-{i:02}"))
+                .expect("bind task");
+        }
+
+        // Measure exact status scans across a single build_work_snapshot call.
+        let before = crate::engine::worktree::status_scan_count();
+        let snap = build_work_snapshot(&repo_str, LEDGER_WINDOW);
+        let after = crate::engine::worktree::status_scan_count();
+        let scans = after.saturating_sub(before);
+
+        assert!(
+            snap.worktrees.ok,
+            "worktrees facet failed: {:?}",
+            snap.worktrees.error
+        );
+        assert_eq!(snap.worktrees.value.as_ref().unwrap().len(), 50);
+
+        assert!(
+            snap.collisions.ok,
+            "collisions facet failed: {:?}",
+            snap.collisions.error
+        );
+        let risk = snap.collisions.value.as_ref().unwrap();
+        assert!(risk.ok);
+        assert_eq!(risk.scanned_worktrees, 50);
+        assert_eq!(risk.unscanned_worktrees, 0);
+        // Every linked worktree writes dirty.txt, so dirty.txt is an overlapping file.
+        assert!(
+            risk.items.iter().any(|item| item.path == "dirty.txt"),
+            "expected overlapping dirty.txt in embedded collisions"
+        );
+
+        // Single pass: at most one status scan per worktree (never 2x = 100).
+        assert_eq!(
+            scans, 50,
+            "expected exactly 50 status scans (1 pass per worktree), got {scans}"
+        );
+
+        let ops = snap.operations.value.as_ref().unwrap();
+        assert!(
+            !ops.truncated,
+            "50-worktree operations must not truncate under default FleetLimits"
+        );
+        assert_eq!(ops.probed, 50);
+        assert_eq!(ops.total_candidates, 50);
+
+        let binds = snap.bindings.value.as_ref().unwrap();
+        assert!(
+            !binds.truncated,
+            "50-worktree bindings must not truncate under default FleetLimits"
+        );
+        assert_eq!(binds.looked_up, 50);
+
+        let scopes = snap.scopes.value.as_ref().unwrap();
+        assert!(
+            !scopes.truncated,
+            "50-worktree scopes must not truncate under default FleetLimits"
+        );
+        assert_eq!(scopes.requested, 50);
+        assert_eq!(scopes.total_task_ids, 50);
+
+        assert!(!snap.truncation.operations_truncated);
+        assert!(!snap.truncation.bindings_truncated);
+        assert!(!snap.truncation.titles_truncated);
+    }
+
+    #[test]
+    fn expired_collision_deadline_degrades_only_collisions_facet() {
+        let _env = crate::test_support::env::env_serial();
+        let (_dir, main_path, _worktrees) = make_multi_worktree_fixture(2);
+        let repo_str = main_path.to_string_lossy().into_owned();
+
+        let snap =
+            build_work_snapshot_with_collision_deadline(&repo_str, LEDGER_WINDOW, Duration::ZERO);
+        // Worktrees and other local facets remain healthy.
+        assert!(snap.worktrees.ok);
+        assert_eq!(snap.worktrees.value.as_ref().unwrap().len(), 3);
+        assert!(snap.operations.ok);
+        assert!(snap.bindings.ok);
+        // Only the collisions facet degrades on deadline expiry.
+        assert!(!snap.collisions.ok);
+        assert!(snap.collisions.error.is_some());
     }
 }

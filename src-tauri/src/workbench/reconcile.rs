@@ -243,6 +243,9 @@ fn live_worker(state: &WorkbenchState) -> Option<Arc<crate::harness::sidecar::Pr
 /// child answered used to say so, which a run that ends on its own never gets,
 /// and a child that "hosts" a run that is over is never replaced when it wedges.
 fn note_ended(state: &WorkbenchState, run: &Value) {
+    if run["state"].as_str().is_some_and(is_terminal) {
+        super::terminal_launch::release_declared_lane_claim(run);
+    }
     let Some(id) = run["id"].as_str().filter(|_| run["kind"] == "managed") else {
         return;
     };

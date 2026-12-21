@@ -13,6 +13,7 @@ import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
 import type { CommitTarget, DiffPayload, RepoSession } from "./storeTypes";
+import type { CommitSessionSelection } from "../commit/sessionAttribution";
 
 export type ViewSessionPatch =
   | Partial<RepoSession>
@@ -472,6 +473,11 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
         commitTarget,
         ...(commitTarget ? { isAmending: false } : {}),
       });
+    },
+    setSelectedCommitSession: (selectedCommitSession: CommitSessionSelection) => {
+      const session = deps.activeSession();
+      if (!session) return;
+      deps.applyToSession(session.id, session.generation, { selectedCommitSession });
     },
   };
 }

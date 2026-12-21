@@ -38,11 +38,16 @@ import { describeError } from "../ui/copy/describeFailure";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
+export interface StackInstallFailure {
+  tool: ExternalTool;
+  reason: string;
+}
+
 export interface StackInstallState {
   active: boolean;
   currentLabel: string | null;
   completed: ExternalTool[];
-  failed: { tool: ExternalTool; reason: string } | null;
+  failures: StackInstallFailure[];
 }
 
 export interface SetupWizardState {
@@ -70,14 +75,18 @@ const lastOutcome = writable<InstallOutcome | null>(null);
 const progressLine = writable<string | null>(null);
 const preflight = writable<PreflightReport | null>(null);
 const ladder = writable<LadderAssessment | null>(null);
-const verify = writable<VerifyReport | null>(null);
+const verifyByTool = writable<Record<ExternalTool, VerifyReport | null>>({
+  devmap: null,
+  manvi: null,
+});
+const verify = derived([verifyByTool, wizard], ([$verifyByTool, $wizard]) => $verifyByTool[$wizard.tool]);
 /** DevCouncil suite component inventory (devmap, dcstore, dcverify, dcgrep, manvi). */
 const suite = writable<SuiteReport | null>(null);
 const stackInstall = writable<StackInstallState>({
   active: false,
   currentLabel: null,
   completed: [],
-  failed: null,
+  failures: [],
 });
 /** True while a verify run is out, so the button can say so and not stack runs. */
 const verifying = writable<boolean>(false);
@@ -107,6 +116,7 @@ export const onboardingStore = {
   progressLine,
   preflight,
   ladder,
+  verifyByTool,
   verify,
   verifying,
   actionError,
@@ -276,7 +286,8 @@ export async function runInstall(
       void loadLadderAndPreflight(tool);
     }
     if (outcome.ok) {
-      verify.set(await verifyTool(tool));
+      const report = await verifyTool(tool);
+      verifyByTool.update((current) => ({ ...current, [tool]: report }));
     }
     return outcome;
   } catch (e) {
@@ -317,24 +328,31 @@ function needsDevcouncilComponents(
 }
 
 /**
- * Installs any missing DevCouncil components (Analysis suite by default) and Manvi
- * sequentially from Waylode setup, updating progress and running verification.
+ * Installs any missing DevCouncil components (`devmap` by default, or the
+ * optional `analysis` suite when explicitly requested and `analysis_install_ready`
+ * is true) and Manvi sequentially from Waylode setup.
+ *
+ * Non-cancellation failures are isolated per tool so a DevCouncil install
+ * failure never prevents Manvi from installing; user cancellation still stops
+ * the remaining stack immediately.
  */
 export async function runInstallStack(
   options?: { devcouncilPreset?: DevcouncilInAppPreset },
 ): Promise<boolean> {
-  if (get(installing)) return false;
-  const preset = options?.devcouncilPreset ?? "analysis";
+  if (get(stackInstall).active || get(installing)) return false;
   stackInstall.set({
     active: true,
     currentLabel: "Checking installed tools…",
     completed: [],
-    failed: null,
+    failures: [],
   });
 
   try {
     const currentStatus = get(status) ?? (await refreshToolsStatus());
     const currentSuite = get(suite) ?? (await refreshSuiteStatus());
+    const analysisReady = Boolean(currentStatus?.devmap?.analysis_install_ready);
+    const preset: DevcouncilInAppPreset =
+      options?.devcouncilPreset === "analysis" && analysisReady ? "analysis" : "devmap";
     const needDevcouncil = needsDevcouncilComponents(currentStatus, currentSuite, preset);
     const needManvi = !currentStatus?.manvi?.installed;
 
@@ -345,17 +363,18 @@ export async function runInstallStack(
         active: false,
         currentLabel: null,
         completed: ["devmap", "manvi"],
-        failed: null,
+        failures: [],
       });
       return true;
     }
 
     const completed: ExternalTool[] = [];
+    const failures: StackInstallFailure[] = [];
     const installOne = async (
       tool: ExternalTool,
       label: string,
       toolPreset?: DevcouncilInAppPreset,
-    ): Promise<boolean> => {
+    ): Promise<"ok" | "failed" | "cancelled"> => {
       stackInstall.update((s) => ({ ...s, currentLabel: label }));
       let rung: InstallRung | null = null;
       try {
@@ -368,33 +387,44 @@ export async function runInstallStack(
         const reason = outcome?.cancelled
           ? "Cancelled."
           : (outcome?.reason ?? (outcome?.stderr || `Couldn't install ${tool}.`));
-        stackInstall.update((s) => ({ ...s, failed: { tool, reason } }));
-        return false;
+        failures.push({ tool, reason });
+        stackInstall.update((s) => ({ ...s, failures: [...failures] }));
+        return outcome?.cancelled ? "cancelled" : "failed";
       }
       completed.push(tool);
       stackInstall.update((s) => ({ ...s, completed: [...completed] }));
-      return true;
+      return "ok";
     };
 
+    let cancelled = false;
     if (needDevcouncil) {
       const label =
         preset === "analysis"
-          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
+          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep, dcredact)…"
           : "Installing DevMap…";
-      if (!(await installOne("devmap", label, preset))) {
-        return false;
+      const result = await installOne("devmap", label, preset);
+      if (result === "cancelled") {
+        cancelled = true;
       }
+    } else {
+      stackInstall.update((s) => ({ ...s, currentLabel: "Verifying DevMap…" }));
+      await runVerify("devmap");
+      completed.push("devmap");
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
-    if (needManvi) {
-      if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
-        return false;
-      }
+    if (needManvi && !cancelled) {
+      await installOne("manvi", "Installing Manvi (manvi)…");
+    } else if (!needManvi && !cancelled) {
+      stackInstall.update((s) => ({ ...s, currentLabel: "Verifying Manvi (manvi)…" }));
+      await runVerify("manvi");
+      completed.push("manvi");
+      stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
     await refreshToolsStatus();
     await refreshSuiteStatus();
-    return true;
+    return failures.length === 0;
   } finally {
     stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
   }
@@ -409,22 +439,29 @@ export async function cancelInstall() {
   }
 }
 
-export async function dismissFirstRun() {
+export async function dismissFirstRun(): Promise<boolean> {
+  actionError.set(null);
   const current = get(config)?.config ?? {
     version: 1,
     devmap: {},
     manvi: {},
     onboarding: { skipped_tools: [], dismissed: false },
   };
-  const next = await saveToolConfig({
-    ...current,
-    onboarding: {
-      ...current.onboarding,
-      dismissed: true,
-      skipped_tools: current.onboarding.skipped_tools ?? [],
-    },
-  });
-  config.set(next);
+  try {
+    const next = await saveToolConfig({
+      ...current,
+      onboarding: {
+        ...current.onboarding,
+        dismissed: true,
+        skipped_tools: current.onboarding.skipped_tools ?? [],
+      },
+    });
+    config.set(next);
+    return true;
+  } catch (e) {
+    actionError.set(formatError(e));
+    return false;
+  }
 }
 
 /**
@@ -459,6 +496,25 @@ export function setupOutcome(report: VerifyReport | null, tool: ExternalTool): "
   return report.ok ? "passed" : "failed";
 }
 
+/**
+ * Evaluates verification across multiple tools (e.g. after Quick Install).
+ * Fails if any checked tool failed verification, passes only when every
+ * checked tool has a passing report, and returns skipped otherwise.
+ */
+export function setupStackOutcome(
+  reports: Record<ExternalTool, VerifyReport | null>,
+  tools: ExternalTool[],
+): "passed" | "failed" | "skipped" {
+  if (tools.length === 0) return "skipped";
+  let allPassed = true;
+  for (const tool of tools) {
+    const result = setupOutcome(reports[tool] ?? null, tool);
+    if (result === "failed") return "failed";
+    if (result !== "passed") allPassed = false;
+  }
+  return allPassed ? "passed" : "skipped";
+}
+
 /** Completes setup and closes the wizard; stays open and says why when it cannot. */
 export async function finishSetup(): Promise<boolean> {
   actionError.set(null);
@@ -477,8 +533,10 @@ export async function runVerify(tool: ExternalTool) {
   verifying.set(true);
   actionError.set(null);
   try {
-    verify.set(await verifyTool(tool));
+    const report = await verifyTool(tool);
+    verifyByTool.update((current) => ({ ...current, [tool]: report }));
   } catch (e) {
+    verifyByTool.update((current) => ({ ...current, [tool]: null }));
     actionError.set(`Verify couldn't run: ${formatError(e)}`);
   } finally {
     verifying.set(false);

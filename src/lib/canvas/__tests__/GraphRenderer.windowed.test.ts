@@ -111,4 +111,124 @@ describe("GraphRenderer windowed slice support", () => {
     const rows = [makeSliceRow(0)];
     expect(renderer.measureWidth(rows, 5)).toBe(16 + 5 * 16 + 4 + 16);
   });
+
+  it("renders bottom-exiting long closing connectors via crossingEdges without duplication and resolves hover hits", () => {
+    const renderer = new GraphRenderer({ rowHeight: 32, originX: 16, laneWidth: 16 });
+    const rowOffset = 100;
+    const sliceLen = 30;
+    const sliceEnd = rowOffset + sliceLen;
+    const rows = Array.from({ length: sliceLen }, (_, i) => makeSliceRow(rowOffset + i));
+
+    // Commit at abs row 105 (local 5) owns a long closing branch connector on lane 3
+    // targeting abs row 200 (span = 95 > LOOKBACK_ROWS = 60, below sliceEnd = 130).
+    rows[5].lane = 3;
+    rows[5].color_index = 3;
+    rows[5].connections = [
+      {
+        from_lane: 3,
+        to_lane: 0,
+        to_row_offset: 95,
+        color_index: 3,
+        is_merge: false,
+        is_dangling: false,
+      },
+    ];
+
+    // Commit at abs row 120 (local 20) owns a short closing connector on lane 4
+    // targeting abs row 135 (span = 15 <= LOOKBACK_ROWS, below sliceEnd = 130).
+    rows[20].lane = 4;
+    rows[20].color_index = 4;
+    rows[20].connections = [
+      {
+        from_lane: 4,
+        to_lane: 0,
+        to_row_offset: 15,
+        color_index: 4,
+        is_merge: false,
+        is_dangling: false,
+      },
+    ];
+
+    const crossingEdges: CrossingEdge[] = [
+      {
+        child_row: 105,
+        target_row: 200,
+        from_lane: 3,
+        to_lane: 0,
+        color_index: 3,
+        is_merge: false,
+      },
+      {
+        child_row: 120,
+        target_row: 135,
+        from_lane: 4,
+        to_lane: 0,
+        color_index: 4,
+        is_merge: false,
+      },
+    ];
+
+    const scrollOffset = rowOffset * 32;
+
+    // 1. drawLongConnectors must render the bottom-exiting long edge (lane 3 -> 0)
+    //    and NOT render the short bottom-exiting edge (lane 4 -> 0).
+    const longCtx = makeMockCtx();
+    renderer.drawLongConnectors(longCtx, rows, rowOffset, sliceEnd, scrollOffset, 960, {
+      crossingEdges,
+      rowOffset,
+      totalRows: 500,
+    });
+    const longMoveTo = (longCtx.moveTo as ReturnType<typeof vi.fn>).mock.calls;
+    const longLane3Starts = longMoveTo.filter(([x]) => x === renderer.getLaneX(3));
+    const longLane4Starts = longMoveTo.filter(([x]) => x === renderer.getLaneX(4));
+    expect(longLane3Starts).toHaveLength(1);
+    expect(longLane4Starts).toHaveLength(0);
+
+    // 2. Static strip render() with skipLongConnectors must draw the short bottom-exiting
+    //    edge on lane 4 exactly once (from the row loop, not duplicated via crossingEdges)
+    //    and skip the long edge on lane 3.
+    const stripCtx = makeMockCtx();
+    renderer.render(stripCtx, rows, rowOffset, sliceEnd, scrollOffset, undefined, {
+      viewportHeight: 960,
+      skipLongConnectors: true,
+      crossingEdges,
+      rowOffset,
+      totalRows: 500,
+    });
+    const stripMoveTo = (stripCtx.moveTo as ReturnType<typeof vi.fn>).mock.calls;
+    expect(stripMoveTo.filter(([x]) => x === renderer.getLaneX(3))).toHaveLength(0);
+    expect(stripMoveTo.filter(([x]) => x === renderer.getLaneX(4))).toHaveLength(1);
+
+    // 3. Hover hit testing on lane 3 at abs row 115 (inside (105, 200)) resolves to c105.
+    const longHit = renderer.getGraphHitAtPoint(
+      renderer.getLaneX(3),
+      15 * 32 + 16,
+      rows,
+      rowOffset,
+      sliceEnd,
+      scrollOffset,
+      null,
+      rowOffset,
+      crossingEdges,
+    );
+    expect(longHit?.kind).toBe("connector");
+    expect(longHit?.row.id).toBe("c105");
+    expect(longHit?.connectorTarget).toBeNull();
+
+    // 4. Hover hit testing on lane 4 at abs row 125 (inside (120, 135)) resolves to c120.
+    const shortHit = renderer.getGraphHitAtPoint(
+      renderer.getLaneX(4),
+      25 * 32 + 16,
+      rows,
+      rowOffset,
+      sliceEnd,
+      scrollOffset,
+      null,
+      rowOffset,
+      crossingEdges,
+    );
+    expect(shortHit?.kind).toBe("connector");
+    expect(shortHit?.row.id).toBe("c120");
+    expect(shortHit?.connectorTarget).toBeNull();
+  });
 });

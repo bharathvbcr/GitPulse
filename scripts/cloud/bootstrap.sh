@@ -42,9 +42,9 @@ MANVI_RELEASE_BASE="${MANVI_RELEASE_BASE:-https://github.com/bharathvbcr/Manvi/r
 WAYLODE_REPO_URL="${WAYLODE_REPO_URL:-https://github.com/bharathvbcr/GitPulse.git}"
 DEVMAP_REPO_URL="${DEVMAP_REPO_URL:-https://github.com/bharathvbcr/DevCouncil.git}"
 MANVI_REPO_URL="${MANVI_REPO_URL:-https://github.com/bharathvbcr/Manvi.git}"
-WAYLODE_SRC_DIR="${WAYLODE_SRC_DIR:-}"
-DEVMAP_SRC_DIR="${DEVMAP_SRC_DIR:-}"
-MANVI_SRC_DIR="${MANVI_SRC_DIR:-}"
+WAYLODE_SOURCE_DIR="${WAYLODE_SOURCE_DIR:-${WAYLODE_SRC_DIR:-}}"
+DEVMAP_SOURCE_DIR="${DEVMAP_SOURCE_DIR:-${DEVMAP_SRC_DIR:-}}"
+MANVI_SOURCE_DIR="${MANVI_SOURCE_DIR:-${MANVI_SRC_DIR:-}}"
 DOWNLOAD_TIMEOUT="${WAYLODE_DOWNLOAD_TIMEOUT:-120}"
 TRUST_FOLDER=""
 SKIP_WAYLODE=0
@@ -133,6 +133,10 @@ esac
 
 verify_sha256() {
   checksum_file="$1"
+  if [ ! -s "$checksum_file" ]; then
+    printf 'bootstrap.sh: checksum file missing or empty: %s\n' "$checksum_file" >&2
+    return 1
+  fi
   if command -v sha256sum >/dev/null 2>&1; then
     sha256sum -c "$checksum_file"
   elif command -v shasum >/dev/null 2>&1; then
@@ -159,7 +163,8 @@ fetch_file() {
 prepare_source_tree() {
   override_dir="$1"
   repo_url="$2"
-  clone_dest="$3"
+  ref="$3"
+  clone_dest="$4"
   if [ -n "$override_dir" ]; then
     printf '%s\n' "$override_dir"
     return 0
@@ -168,7 +173,13 @@ prepare_source_tree() {
     printf 'bootstrap.sh: --from-source requested but git is not installed\n' >&2
     return 1
   fi
-  git clone --depth 1 "$repo_url" "$clone_dest" >/dev/null
+  # Build exactly the pinned ref. A ref that cannot be cloned is an error,
+  # never a silent build of whatever the default branch holds today.
+  if ! git clone --depth 1 --branch "$ref" "$repo_url" "$clone_dest" >/dev/null; then
+    rm -rf "$clone_dest"
+    printf 'bootstrap.sh: --from-source could not clone %s at the pinned ref %s; refusing to build another revision\n' "$repo_url" "$ref" >&2
+    return 1
+  fi
   printf '%s\n' "$clone_dest"
 }
 
@@ -186,44 +197,57 @@ if [ "$FROM_SOURCE" = "1" ]; then
       exit 1
     fi
   fi
-  if [ "$SKIP_WAYLODE" = "0" ]; then
-    waylode_src="$(prepare_source_tree "$WAYLODE_SRC_DIR" "$WAYLODE_REPO_URL" "$TMP_DIR/src-waylode")"
-    cargo build \
-      --manifest-path "$waylode_src/src-tauri/Cargo.toml" \
-      --locked \
-      --release \
-      --no-default-features \
-      --target-dir "$TMP_DIR/waylode-target" \
-      --bin wayloded \
-      --bin waylode-mcp \
-      --bin waylode-hook \
-      --bin waylode-ptyd
-    for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do
-      install -m 0755 "$TMP_DIR/waylode-target/release/${bin}" "$BIN_DIR/${bin}"
-    done
-  fi
-  if [ "$SKIP_DEVMAP" = "0" ]; then
-    devmap_src="$(prepare_source_tree "$DEVMAP_SRC_DIR" "$DEVMAP_REPO_URL" "$TMP_DIR/src-devcouncil")"
-    cargo build \
-      --manifest-path "$devmap_src/rust/Cargo.toml" \
-      --locked \
-      --release \
-      --target-dir "$TMP_DIR/devmap-target" \
-      -p devmap-cli --bin devmap \
-      -p dc-store --bin dcstore \
-      -p dc-verify --bin dcverify \
-      -p dc-grep --bin dcgrep
-    for bin in devmap dcstore dcverify dcgrep; do
-      install -m 0755 "$TMP_DIR/devmap-target/release/${bin}" "$BIN_DIR/${bin}"
-    done
-  fi
   if [ "$SKIP_MANVI" = "0" ]; then
     if ! command -v go >/dev/null 2>&1; then
       printf 'bootstrap.sh: --from-source requested for manvi but go is not installed\n' >&2
       exit 1
     fi
-    manvi_src="$(prepare_source_tree "$MANVI_SRC_DIR" "$MANVI_REPO_URL" "$TMP_DIR/src-manvi")"
-    (cd "$manvi_src/manvi" && CGO_ENABLED=0 go build -trimpath -o "$TMP_DIR/manvi" ./cmd/manvi)
+  fi
+
+  if [ "$SKIP_WAYLODE" = "0" ]; then
+    waylode_src="$(prepare_source_tree "$WAYLODE_SOURCE_DIR" "$WAYLODE_REPO_URL" "$WAYLODE_VERSION" "$TMP_DIR/src-waylode")"
+    cargo build \
+      --manifest-path "$waylode_src/src-tauri/Cargo.toml" \
+      --locked \
+      --release \
+      --no-default-features \
+      --target-dir "$TMP_DIR/target-waylode" \
+      --bin wayloded \
+      --bin waylode-mcp \
+      --bin waylode-hook \
+      --bin waylode-ptyd
+    for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do
+      install -m 0755 "$TMP_DIR/target-waylode/release/${bin}" "$BIN_DIR/${bin}"
+    done
+  fi
+
+  if [ "$SKIP_DEVMAP" = "0" ]; then
+    devmap_src="$(prepare_source_tree "$DEVMAP_SOURCE_DIR" "$DEVMAP_REPO_URL" "$DEVMAP_VERSION" "$TMP_DIR/src-devcouncil")"
+    devmap_manifest="$devmap_src/rust/Cargo.toml"
+    if [ ! -f "$devmap_manifest" ] && [ -f "$devmap_src/Cargo.toml" ]; then
+      devmap_manifest="$devmap_src/Cargo.toml"
+    fi
+    cargo build \
+      --manifest-path "$devmap_manifest" \
+      --locked \
+      --release \
+      --target-dir "$TMP_DIR/target-devmap" \
+      -p devmap-cli --bin devmap \
+      -p dc-store --bin dcstore \
+      -p dc-verify --bin dcverify \
+      -p dc-grep --bin dcgrep
+    for bin in devmap dcstore dcverify dcgrep; do
+      install -m 0755 "$TMP_DIR/target-devmap/release/${bin}" "$BIN_DIR/${bin}"
+    done
+  fi
+
+  if [ "$SKIP_MANVI" = "0" ]; then
+    manvi_src="$(prepare_source_tree "$MANVI_SOURCE_DIR" "$MANVI_REPO_URL" "$MANVI_VERSION" "$TMP_DIR/src-manvi")"
+    manvi_mod="$manvi_src/manvi"
+    if [ ! -d "$manvi_mod" ]; then
+      manvi_mod="$manvi_src"
+    fi
+    (cd "$manvi_mod" && CGO_ENABLED=0 go build -trimpath -o "$TMP_DIR/manvi" ./cmd/manvi)
     install -m 0755 "$TMP_DIR/manvi" "$BIN_DIR/manvi"
   fi
   printf 'bootstrap.sh: source build completed into %s\n' "$BIN_DIR"

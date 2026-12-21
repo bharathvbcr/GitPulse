@@ -27,13 +27,13 @@ struct CliArgs {
     agent: bool,
     cols: u16,
     rows: u16,
+    font_family: Option<String>,
+    font_size: Option<f32>,
     exit_on_session_end: bool,
     json_out: Option<PathBuf>,
     md_out: Option<PathBuf>,
     socket: Option<PathBuf>,
     session: Option<String>,
-    font_family: Option<String>,
-    font_size: Option<f32>,
 }
 
 fn parse_args() -> Result<CliArgs, String> {
@@ -52,13 +52,13 @@ where
         agent: false,
         cols: 80,
         rows: 24,
+        font_family: None,
+        font_size: None,
         exit_on_session_end: false,
         json_out: None,
         md_out: None,
         socket: None,
         session: None,
-        font_family: None,
-        font_size: None,
     };
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -104,6 +104,26 @@ where
                     .filter(|&v| v > 0)
                     .ok_or_else(|| format!("invalid --rows value {val:?}"))?;
             }
+            "--font-family" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--font-family requires a font family name".to_owned())?;
+                if val.trim().is_empty() {
+                    return Err("--font-family cannot be empty".to_owned());
+                }
+                out.font_family = Some(val);
+            }
+            "--font-size" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--font-size requires a positive number".to_owned())?;
+                let parsed = val
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("invalid --font-size value {val:?}"))?;
+                out.font_size = Some(parsed);
+            }
             "--bench-runs" => {
                 let val = args
                     .next()
@@ -135,26 +155,6 @@ where
                     args.next()
                         .ok_or_else(|| "--session requires a session id".to_owned())?,
                 );
-            }
-            "--font-family" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--font-family requires a font family name".to_owned())?;
-                if val.trim().is_empty() {
-                    return Err("--font-family cannot be empty".to_owned());
-                }
-                out.font_family = Some(val);
-            }
-            "--font-size" => {
-                let val = args
-                    .next()
-                    .ok_or_else(|| "--font-size requires a positive number".to_owned())?;
-                let parsed = val
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|&v| v.is_finite() && v > 0.0)
-                    .ok_or_else(|| format!("invalid --font-size value {val:?}"))?;
-                out.font_size = Some(parsed);
             }
             "--help" | "-h" => {
                 println!(
@@ -439,25 +439,29 @@ fn main() {
             )
         };
 
-    let font_config = TerminalFontConfig::with_overrides(cli.font_family, cli.font_size);
+    let default_font = TerminalFontConfig::default();
+    let font_config = TerminalFontConfig::new(
+        cli.font_family
+            .map(gpui::SharedString::from)
+            .unwrap_or(default_font.family),
+        cli.font_size.unwrap_or(default_font.font_size_px),
+    );
 
     gpui_platform::application().run(move |cx| {
         let state = Arc::clone(&state);
+        let font_config = font_config.clone();
         let pty_write = Arc::clone(&pty_write);
         let pty_resize = Arc::clone(&pty_resize);
         let repaint_signal = Arc::clone(&repaint_signal);
         let font_config = font_config.clone();
         let open_task = cx.open_window(WindowOptions::default(), move |_window, cx| {
             cx.new(|cx| {
-                TerminalPaneView::with_resize_and_repaint_signal(
-                    state,
-                    pty_write,
-                    pty_resize,
-                    Some(repaint_signal),
-                    exit_on_session_end,
-                    cx,
-                )
-                .with_font_config(font_config)
+                TerminalPaneView::with_font_config(
+                        state,
+                        font_config,
+                        pty_write,
+                        pty_resize,
+                        Some(repaint_signal)
             })
         });
         cx.spawn(async move |_cx| {

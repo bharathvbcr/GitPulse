@@ -57,6 +57,9 @@ export interface ToolStatus {
   install_ready: boolean;
   install_block: string | null;
   install_command: string;
+  /** Whether the optional DevCouncil analysis suite can be installed in-app. */
+  analysis_install_ready?: boolean;
+  analysis_install_block?: string | null;
   selected_rung?: InstallRung | null;
   ladder?: RungStatus[];
   stale_config?: string | null;

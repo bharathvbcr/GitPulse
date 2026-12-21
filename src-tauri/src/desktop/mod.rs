@@ -13,6 +13,7 @@ pub mod hibernate;
 pub mod identity_migration;
 #[cfg(unix)]
 pub mod instance;
+pub mod labs_entitlement;
 #[cfg(target_os = "macos")]
 pub mod launch;
 pub mod launch_agent;
@@ -653,6 +654,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                     "could not emit terminal-agent-meta event: {error}"
                 );
             }
+            crate::insights::collision_push::schedule_all_watched(&handle);
         }
         instance::Request::AgentTouchedFile {
             terminal_id,
@@ -669,6 +671,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                 );
                 return;
             }
+            let repo_for_collision = repo.clone();
             let payload = crate::terminal::TerminalAgentTouchedFilePayload {
                 id: terminal_id,
                 repo_path: repo,
@@ -681,6 +684,7 @@ pub fn answer_forwarded(app: &AppHandle, request: instance::Request) {
                     "could not emit terminal-agent-touched-file event: {error}"
                 );
             }
+            crate::insights::collision_push::schedule(&handle, &repo_for_collision);
         }
         instance::Request::Notification { id, snooze } => {
             let main_was_live = !should_queue_for_main(&handle);

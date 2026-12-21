@@ -45,4 +45,16 @@ describe("consoleLaunchRequests", () => {
     enqueueConsoleLaunch({ command: "b", label: "b" });
     expect(() => enqueueConsoleLaunch({ command: "c", label: "c" })).toThrow(/Two console/);
   });
+
+  it("preserves optional pre-tokenized argv across enqueue and consume", () => {
+    const argv = ["go", "-C", "C:\\Users\\O'Brien\\Manvi\\manvi", "install", "./cmd/manvi"];
+    enqueueConsoleLaunch({
+      command: "go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi",
+      argv,
+      label: "Install Manvi",
+    });
+    const got = consumeConsoleLaunch();
+    expect(got?.argv).toEqual(argv);
+    expect(got?.argv).not.toBe(argv);
+  });
 });

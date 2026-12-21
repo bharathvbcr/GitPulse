@@ -20,10 +20,11 @@ use waylode_lib::desktop::updater::{
     evaluate_channel_manifest_with_keyring, evaluate_channel_manifest_with_options,
     load_swap_journal, preflight_verify_channel_manifest_with_options, rollback_last_swap,
     set_channel_with_policy_and_entitlement, stage_verified_payload,
-    stage_verified_payload_with_space_check, updater_http_client, BusyWorkloadSnapshot,
-    ChannelCheckMode, ChannelManifest, DowngradePolicy, DowngradeReason, InstallKind,
-    LabsEntitlementState, PlatformTarget, PreflightDecision, ReleaseChannel, RolloutConfig,
-    SignedPlatformHash, SignedUpdateMeta, UpdaterError, UpdaterKeyring, WaylodeManifestBlock,
+    stage_verified_payload_with_keyring, stage_verified_payload_with_space_check,
+    updater_http_client, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
+    ChannelUpdateDecision, DowngradePolicy, DowngradeReason, InstallKind, LabsEntitlementState,
+    PlatformTarget, PreflightDecision, ReleaseChannel, RolloutConfig, SignedPlatformHash,
+    SignedUpdateMeta, UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, WaylodeManifestBlock,
     EMBEDDED_UPDATER_PUBKEY,
 };
 use waylode_lib::enterprise_policy::{EnterprisePolicy, PolicyLoadOutcome};
@@ -715,13 +716,61 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     assert!(active_decision.offer_update);
     assert_eq!(active_decision.validated.version, "0.5.1");
 
-    // Verify both staging AND applying payloads signed by either the active OSS key
-    // or the peer/next Labs key succeed with the dual-key keyring.
-    let tmp = tempfile::tempdir().unwrap();
+    // Stage and apply payloads signed by BOTH the `next` rotation key and the `active` key.
+    let tmp = tempfile::TempDir::new().unwrap();
     let staging_dir = tmp.path().join("staging");
     let install_target = tmp.path().join("Waylode.AppImage");
-    std::fs::write(&install_target, b"initial-oss-binary").unwrap();
+    std::fs::write(&install_target, b"old-appimage").unwrap();
 
+    for (label, decision) in [
+        (
+            "next",
+            next_decision_target(
+                decision,
+                next_manifest.platforms["linux-x86_64-appimage"]
+                    .signature
+                    .clone(),
+            ),
+        ),
+        (
+            "active",
+            next_decision_target(
+                active_decision,
+                active_manifest.platforms["linux-x86_64-appimage"]
+                    .signature
+                    .clone(),
+            ),
+        ),
+    ] {
+        let staged = stage_verified_payload_with_keyring(
+            &staging_dir,
+            &decision,
+            payload,
+            &rotated_keyring,
+            &not_entitled,
+            false,
+            None,
+        )
+        .unwrap_or_else(|e| panic!("staging payload signed by {label} key must succeed: {e}"));
+
+        let applied = apply_staged_update_with_health_check(
+            &staging_dir,
+            &staged,
+            InstallKind::LinuxAppImage,
+            &install_target,
+            "0.4.0",
+            &rotated_keyring,
+            &BusyWorkloadSnapshot::default(),
+            &PolicyLoadOutcome::Absent,
+            |_| Ok(()),
+        )
+        .unwrap_or_else(|e| panic!("apply payload signed by {label} key must succeed: {e}"));
+        assert!(applied.applied);
+        assert_eq!(std::fs::read(&install_target).unwrap(), payload);
+    }
+
+    // Verify both staging AND applying payloads signed by either the active OSS key
+    // or the peer/next Labs key succeed with the dual-key keyring.
     let labs_payload = b"signed-labs-upgrade-payload";
     let labs_sig = minisign_ed(
         &next_signing,
@@ -818,4 +867,122 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     .expect("active key payload must apply with dual-key keyring");
     assert!(applied_oss.applied);
     assert_eq!(std::fs::read(&install_target).unwrap(), oss_payload);
+}
+
+fn next_decision_target(
+    decision: ChannelUpdateDecision,
+    signature: String,
+) -> VerifiedUpdaterTarget {
+    VerifiedUpdaterTarget {
+        version: decision.validated.version,
+        channel: decision.validated.channel,
+        platform: "linux-x86_64-appimage".to_string(),
+        url: decision.validated.url,
+        signature,
+        sha256: decision.validated.sha256,
+        file_name: decision.installer_file,
+        notes_url: decision.notes_url,
+        critical: decision.critical,
+    }
+}
+
+#[test]
+fn oss_with_valid_signed_labs_entitlement_token_upgrades_to_labs_stable() {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use waylode_lib::desktop::labs_entitlement::verify_labs_entitlement_token_with_key;
+
+    let (signing, key_id, pubkey) = test_minisign_keypair();
+    let keyring = UpdaterKeyring::single(&pubkey).expect("keyring must construct");
+
+    // Sign a short-lived Labs entitlement JWS token and verify it offline.
+    let ent_sk = SigningKey::from_bytes(&[0x5Au8; 32]);
+    let ent_vk = ent_sk.verifying_key();
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let h = URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","kid":"labs-v1"}"#);
+    let payload_json = format!(
+        r#"{{"sub":"acct_oss_upgrade_123456","labs_entitled":true,"iat":{},"exp":{}}}"#,
+        now.saturating_sub(60),
+        now + 3600
+    );
+    let p = URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+    let sig = ent_sk.sign(format!("{h}.{p}").as_bytes());
+    let s = URL_SAFE_NO_PAD.encode(sig.to_bytes());
+    let token = format!("{h}.{p}.{s}");
+
+    let entitlement = verify_labs_entitlement_token_with_key(&token, &ent_vk, now);
+    assert!(entitlement.is_entitled(now));
+
+    let tmp = tempfile::TempDir::new().unwrap();
+    let chan_path = tmp.path().join("channel.json");
+    set_channel_with_policy_and_entitlement(
+        &chan_path,
+        ReleaseChannel::LabsStable,
+        &PolicyLoadOutcome::Absent,
+        &entitlement,
+    )
+    .expect("entitled OSS install must be able to select labs-stable");
+
+    let labs_payload = b"waylode-labs-binary-bytes";
+    let manifest = build_signed_manifest(
+        &signing,
+        &key_id,
+        "0.6.0-labs.1",
+        "labs-stable",
+        &["labs-stable"],
+        "linux-x86_64-appimage",
+        "Waylode_0.6.0-labs.1_amd64.AppImage",
+        labs_payload,
+        "https://github.com/bharathvbcr/GitPulse",
+    );
+    let decision = evaluate_channel_manifest_with_keyring(
+        &serde_json::to_string(&manifest).unwrap(),
+        "0.5.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::LabsStable,
+        "linux-x86_64-appimage",
+        &keyring,
+        "install-oss-to-labs",
+        ChannelCheckMode::Manual,
+        &PolicyLoadOutcome::Absent,
+        &entitlement,
+        DowngradePolicy::Disallow,
+    )
+    .expect("entitled OSS install must verify labs-stable manifest");
+    assert!(decision.offer_update);
+
+    let staging_dir = tmp.path().join("staging");
+    let install_target = tmp.path().join("Waylode.AppImage");
+    std::fs::write(&install_target, b"old-oss-appimage").unwrap();
+    let staged = stage_verified_payload_with_keyring(
+        &staging_dir,
+        &next_decision_target(
+            decision,
+            manifest.platforms["linux-x86_64-appimage"]
+                .signature
+                .clone(),
+        ),
+        labs_payload,
+        &keyring,
+        &entitlement,
+        false,
+        None,
+    )
+    .expect("labs-stable payload must stage");
+    let applied = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.5.0",
+        &keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("labs-stable payload must apply");
+    assert!(applied.applied);
+    assert_eq!(std::fs::read(&install_target).unwrap(), labs_payload);
 }

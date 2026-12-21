@@ -1436,6 +1436,11 @@ pub(crate) fn read_status_since(
     status_cell::read(dir, deadline, not_before)
 }
 
+/// Monotonic count of uncached worktree status scans executed through `status_cell`.
+pub fn status_scan_count() -> u64 {
+    status_cell::scan_count()
+}
+
 pub(crate) use status_cell::PorcelainRead;
 
 /// How long ago `dir`'s status was last read and kept in the cell it is shared
@@ -1508,8 +1513,15 @@ mod status_cell {
     use crate::watcher::vouch::{voucher_for, Voucher};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
     use std::time::{Duration, Instant};
+
+    static STATUS_CELL_SCANS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn scan_count() -> u64 {
+        STATUS_CELL_SCANS.load(Ordering::Relaxed)
+    }
 
     pub(super) const MAX_CELLS: usize = 512;
     /// The most one cell keeps. A status of a thousand changed files is a few
@@ -1890,6 +1902,7 @@ mod status_cell {
             fill: &fill,
             settled: false,
         };
+        STATUS_CELL_SCANS.fetch_add(1, Ordering::Relaxed);
         let outcome = spawn_porcelain(dir, deadline, None).map(|text| PorcelainRead {
             bytes: Arc::from(text),
             started: fill.started,
@@ -3340,10 +3353,14 @@ fn scan_listing(
     } else {
         Base::none()
     };
-    // Routes belong to the machine, not to a worktree: one read and one probe
-    // per port for the whole listing.
+    // Routes belong to the machine, not to a worktree: one read and one
+    // budgeted batch probe across routes.json and worktree fallback ports.
     if depth == ScanDepth::Full {
-        base.routes = Some(PortlessSnapshot::load());
+        base.routes = Some(PortlessSnapshot::load_for_worktrees(
+            scan_targets
+                .iter()
+                .map(|&idx| (parsed[idx].path.as_str(), parsed[idx].branch.as_deref())),
+        ));
     }
     let mut metrics = scan_in_waves(&scan_targets, &caller, None, |idx| {
         scan_worktree(&repo, &parsed[idx], depth, &base, None, &pass)
@@ -3397,42 +3414,52 @@ where
     }
     let workers = DIRTY_SCAN_FAN_OUT.min(targets.len());
     let next = AtomicUsize::new(0);
+    #[cfg(test)]
+    let probe_owner = crate::engine::portless::probe_log::current_owner();
     std::thread::scope(|scope| {
         let handles: Vec<_> = (0..workers)
             .map(|_| {
                 let scan = &scan;
                 let next = &next;
                 scope.spawn(move || {
-                    caller.run(|| {
-                        let mut local = Vec::new();
-                        loop {
-                            if deadline.is_some_and(ScanDeadline::expired)
-                                || read_cancel::current()
-                                    .as_ref()
-                                    .is_some_and(ReadCancel::is_cancelled)
-                            {
-                                break;
-                            }
-                            let pos = next.fetch_add(1, Ordering::Relaxed);
-                            let Some(&idx) = targets.get(pos) else {
-                                break;
-                            };
-                            let result =
-                                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                    scan(idx)
-                                }))
-                                .unwrap_or_else(|_| {
-                                    WorktreeScan {
+                    let run =
+                        || {
+                            caller.run(|| {
+                                let mut local = Vec::new();
+                                loop {
+                                    if deadline.is_some_and(ScanDeadline::expired)
+                                        || read_cancel::current()
+                                            .as_ref()
+                                            .is_some_and(ReadCancel::is_cancelled)
+                                    {
+                                        break;
+                                    }
+                                    let pos = next.fetch_add(1, Ordering::Relaxed);
+                                    let Some(&idx) = targets.get(pos) else {
+                                        break;
+                                    };
+                                    let result = std::panic::catch_unwind(
+                                        std::panic::AssertUnwindSafe(|| scan(idx)),
+                                    )
+                                    .unwrap_or_else(|_| WorktreeScan {
                                         note: Some(
                                             "the scan panicked; nothing was measured".into(),
                                         ),
                                         ..WorktreeScan::default()
-                                    }
-                                });
-                            local.push((idx, result));
-                        }
-                        local
-                    })
+                                    });
+                                    local.push((idx, result));
+                                }
+                                local
+                            })
+                        };
+                    #[cfg(test)]
+                    {
+                        crate::engine::portless::probe_log::with_owner(probe_owner, run)
+                    }
+                    #[cfg(not(test))]
+                    {
+                        run()
+                    }
                 })
             })
             .collect();
@@ -5384,7 +5411,7 @@ pub fn add_worktree_with_devmap(
         let report = crate::engine::cow_clone::copy_worktree_include(
             &repo,
             target,
-            &crate::engine::cow_clone::CacheSelection::default(),
+            &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
         );
         created.cache_error = report.error();
         created.low_disk = report.low_disk;
@@ -14670,6 +14697,74 @@ some-future-field whatever
         assert_eq!(
             claimed,
             vec![(Some("agent/01"), vec!["agent-01.app.localhost"])]
+        );
+    }
+
+    /// A 50-worktree `ScanDepth::Full` listing must batch fallback port probes
+    /// into the snapshot under `PROBE_BUDGET`, run zero probes inside `detect`,
+    /// and run zero live TCP probes on a warm rescan within the probe cache TTL.
+    #[test]
+    fn a_50_worktree_full_listing_batches_caches_and_runs_zero_detect_probes() {
+        let (main, _parent, _linked) = repo_with_worktrees(49);
+        let root = plain(main.path());
+        let state = tempfile::tempdir().unwrap();
+        let serial = crate::test_support::env::env_serial();
+        let _env =
+            crate::test_support::env::bind_env(&serial).set("PORTLESS_STATE_DIR", state.path());
+
+        crate::engine::portless::clear_probe_cache();
+        crate::engine::portless::probe_log::reset();
+
+        let cold = list_worktrees_scanned(root.to_str().unwrap(), ScanDepth::Full).expect("cold");
+        assert_eq!(cold.len(), 50);
+        assert_eq!(
+            crate::engine::portless::probe_log::detect_probes(),
+            0,
+            "ScanDepth::Full must not run uncached probes inside PortlessSnapshot::detect"
+        );
+
+        let distinct_ports: std::collections::HashSet<u16> = cold
+            .iter()
+            .filter_map(|w| {
+                let candidate = w
+                    .branch
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .map(str::to_owned)
+                    .or_else(|| {
+                        std::path::Path::new(&w.path)
+                            .file_name()
+                            .map(|f| f.to_string_lossy().into_owned())
+                    })
+                    .unwrap_or_default();
+                (!candidate.is_empty()).then(|| crate::engine::portless::hash_port(&candidate))
+            })
+            .collect();
+        let cold_probes = crate::engine::portless::probe_log::live_probes();
+        assert!(
+            cold_probes > 0 && cold_probes <= distinct_ports.len(),
+            "expected cold probes in 1..={}, got {cold_probes}",
+            distinct_ports.len()
+        );
+        assert_eq!(
+            crate::engine::portless::read_log::routes_reads(state.path()),
+            1
+        );
+
+        // Second full scan immediately within TTL must run 0 live TCP probes.
+        crate::engine::portless::probe_log::reset();
+        let warm = list_worktrees_scanned(root.to_str().unwrap(), ScanDepth::Full).expect("warm");
+        assert_eq!(warm.len(), 50);
+        assert_eq!(
+            crate::engine::portless::probe_log::detect_probes(),
+            0,
+            "warm scan must not probe inside detect"
+        );
+        assert_eq!(
+            crate::engine::portless::probe_log::live_probes(),
+            0,
+            "warm scan within probe cache TTL must run 0 live TCP probes"
         );
     }
 

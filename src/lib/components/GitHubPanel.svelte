@@ -53,6 +53,7 @@
   import { openExternal as openExternalUrl } from "../desktop/openExternal";
   import PullRequestDetail from "./github/PullRequestDetail.svelte";
   import PullRequestCreate from "./github/PullRequestCreate.svelte";
+  import PrOrchestrationPanel from "./github/PrOrchestrationPanel.svelte";
   import FreshnessBadge from "./FreshnessBadge.svelte";
   import FirebasePanel from "./FirebasePanel.svelte";
   import OutgoingCommitReview from "./OutgoingCommitReview.svelte";
@@ -1358,6 +1359,20 @@
                 oldest {formatAge(velocity.oldestOpenHours)}
               </span>
             </div>
+
+            {#if $repoStore.currentPath}
+              <div class="mb-3" data-testid="repo-merge-queue-orchestration">
+                <PrOrchestrationPanel
+                  repoPath={$repoStore.currentPath}
+                  baseRef={ctx.pull_requests[0]?.base_ref ?? $repoStore.defaultBranch ?? null}
+                  sharedPrOrder={prOrder}
+                  sharedPrOrderLoading={prOrderLoading}
+                  sharedPrOrderError={prOrderError}
+                  onRefreshPrOrder={loadPrOrder}
+                  onExecuted={(message) => void reloadThenNotice(message)}
+                />
+              </div>
+            {/if}
 
             <!-- The queue's own counts, as the way into it. "4 awaiting
                  review" used to be a number the reader then had to go find. -->

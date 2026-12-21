@@ -163,6 +163,8 @@ fn cmd_land_resolved_proposal_verifies_and_lands_end_to_end() {
             resolver: None,
             requested_by: None,
             commit_message: None,
+            session: None,
+            resolver_session: None,
         },
     ))
     .expect("cmd_land_resolved_proposal");

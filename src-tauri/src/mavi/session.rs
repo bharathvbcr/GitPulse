@@ -269,6 +269,90 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Resolves the effective isolation policy (or uses `policy_override` in tests)
+/// and applies [`crate::workbench::terminal_command::apply_isolation_posture`]
+/// to a local Mavi subprocess's arguments.
+pub(crate) fn apply_local_isolation(
+    provider: &str,
+    mode: &str,
+    root: &std::path::Path,
+    args: Vec<String>,
+    policy_override: Option<&crate::isolation::policy::IsolationPolicy>,
+) -> Result<
+    (
+        Vec<String>,
+        Option<crate::isolation::policy::IsolationSpawnSpec>,
+    ),
+    String,
+> {
+    let policy = match policy_override {
+        Some(p) => p.clone(),
+        None => crate::isolation::effective::effective_isolation_policy()?,
+    };
+    let (updated_args, spec) = crate::workbench::terminal_command::apply_isolation_posture(
+        Some(provider),
+        Some(mode),
+        root,
+        &policy,
+        Some(args),
+    )?;
+    Ok((updated_args.unwrap_or_default(), spec))
+}
+
+/// Applies an optional [`crate::isolation::policy::IsolationSpawnSpec`] to a
+/// prepared local Mavi [`Command`] without double-sandboxing provider-owned
+/// containment specs (`ProviderClaude`, `ProviderCodex`, `ProviderAgy`).
+pub(crate) fn apply_command_isolation(
+    program: &str,
+    args: &[String],
+    cwd: &std::path::Path,
+    spec: Option<&crate::isolation::policy::IsolationSpawnSpec>,
+    mut command: Command,
+) -> Result<Command, String> {
+    let Some(spec) = spec else {
+        command.args(args).current_dir(cwd);
+        return Ok(command);
+    };
+    if spec.owner.is_provider_owned() {
+        // Provider-owned containment flags (e.g. Claude `--settings` JSON or
+        // Codex `--sandbox`) are already merged into `args` by
+        // `apply_isolation_posture`; never nest an outer OS sandbox.
+        command.args(args).current_dir(cwd);
+        return Ok(command);
+    }
+    if spec.owner.is_waylode_os_sandbox() {
+        let wrapped = crate::isolation::os_sandbox::wrap_command(program, args, spec)?;
+        let mut isolated = Command::new(&wrapped.program);
+        isolated.args(&wrapped.args).current_dir(cwd);
+        for key in crate::isolation::os_sandbox::SANDBOX_STRIPPED_ENV_VARS
+            .iter()
+            .copied()
+            .chain(wrapped.env_remove.iter().copied())
+        {
+            isolated.env_remove(key);
+        }
+        for (k, v) in command.get_envs() {
+            match v {
+                Some(val) => {
+                    isolated.env(k, val);
+                }
+                None => {
+                    isolated.env_remove(k);
+                }
+            }
+        }
+        for (k, v) in &wrapped.env {
+            isolated.env(k, v);
+        }
+        return Ok(isolated);
+    }
+    Err(format!(
+        "Mavi local subprocesses do not support isolation posture '{}' with owner '{}'; switch to Contained or Native posture.",
+        spec.posture.as_str(),
+        spec.owner.as_str()
+    ))
+}
+
 impl Session {
     /// Starts `command` and the threads that serve it. Its tests drive a
     /// shell script, so they run on unix only.

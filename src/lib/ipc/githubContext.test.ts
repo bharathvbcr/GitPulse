@@ -177,9 +177,6 @@ describe("Work's Refresh button", () => {
   function refresher() {
     const refresh = createWorkRefresh({
       load: loadWork,
-      collisions: async () => {
-        throw new Error("collision check not part of this test");
-      },
     });
     return (options?: { force?: boolean }) =>
       new Promise<void>((resolve) => {
