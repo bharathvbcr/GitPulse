@@ -1,11 +1,12 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
+use super::binary::LaneSegment;
+use super::{CollapsedLinearRun, SupernodeMetadata};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::cmp::Reverse;
-use std::collections::{BTreeSet, BinaryHeap, HashMap};
-use std::ops::Bound::Excluded;
+use std::collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap};
 
 /// Conversion trait allowing [`LaneSolver::solve`],
 /// [`LaneSolver::solve_with_mainline`], and [`LaneSolver::solve_with_hints`]
@@ -105,6 +106,252 @@ pub struct VisualCommitRow {
     /// byte-for-byte compatible with older payloads.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supernode: Option<super::SupernodeMetadata>,
+}
+
+/// Compact solved commit row without dense per-row `active_lanes` and
+/// `active_lane_colors` vectors.
+///
+/// Stored alongside sorted [`LaneSegment`] intervals inside [`SolvedGraph`] so
+/// binary encoding and viewport-sliced session caching avoid `O(N × width)`
+/// per-row lane allocations.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SolvedCommitRow {
+    pub id: String,
+    pub parent_ids: Vec<String>,
+    pub summary: String,
+    pub author_name: String,
+    pub author_email: String,
+    pub timestamp: i64,
+    pub lane: u32,
+    pub color_index: u32,
+    pub connections: Vec<LaneConnection>,
+    pub is_merge: bool,
+    pub is_root: bool,
+    pub is_mainline: bool,
+    pub collapsed_run: Option<crate::graph::collapse::CollapsedLinearRun>,
+    pub supernode: Option<super::SupernodeMetadata>,
+}
+
+impl SolvedCommitRow {
+    /// Converts this compact row into a [`VisualCommitRow`] by attaching its
+    /// materialized `active_lanes` and `active_lane_colors`.
+    pub fn into_visual_row(
+        self,
+        active_lanes: Vec<u32>,
+        active_lane_colors: Vec<u32>,
+    ) -> VisualCommitRow {
+        VisualCommitRow {
+            id: self.id,
+            parent_ids: self.parent_ids,
+            summary: self.summary,
+            author_name: self.author_name,
+            author_email: self.author_email,
+            timestamp: self.timestamp,
+            lane: self.lane,
+            color_index: self.color_index,
+            active_lanes,
+            active_lane_colors,
+            connections: self.connections,
+            is_merge: self.is_merge,
+            is_root: self.is_root,
+            is_mainline: self.is_mainline,
+            collapsed_run: self.collapsed_run,
+            supernode: self.supernode,
+        }
+    }
+
+    /// Clones this compact row into a [`VisualCommitRow`] with the supplied
+    /// `active_lanes` and `active_lane_colors`.
+    pub fn to_visual_row(
+        &self,
+        active_lanes: Vec<u32>,
+        active_lane_colors: Vec<u32>,
+    ) -> VisualCommitRow {
+        VisualCommitRow {
+            id: self.id.clone(),
+            parent_ids: self.parent_ids.clone(),
+            summary: self.summary.clone(),
+            author_name: self.author_name.clone(),
+            author_email: self.author_email.clone(),
+            timestamp: self.timestamp,
+            lane: self.lane,
+            color_index: self.color_index,
+            active_lanes,
+            active_lane_colors,
+            connections: self.connections.clone(),
+            is_merge: self.is_merge,
+            is_root: self.is_root,
+            is_mainline: self.is_mainline,
+            collapsed_run: self.collapsed_run.clone(),
+            supernode: self.supernode.clone(),
+        }
+    }
+}
+
+impl From<VisualCommitRow> for SolvedCommitRow {
+    fn from(row: VisualCommitRow) -> Self {
+        Self {
+            id: row.id,
+            parent_ids: row.parent_ids,
+            summary: row.summary,
+            author_name: row.author_name,
+            author_email: row.author_email,
+            timestamp: row.timestamp,
+            lane: row.lane,
+            color_index: row.color_index,
+            connections: row.connections,
+            is_merge: row.is_merge,
+            is_root: row.is_root,
+            is_mainline: row.is_mainline,
+            collapsed_run: row.collapsed_run,
+            supernode: row.supernode,
+        }
+    }
+}
+
+/// Compact output of [`LaneSolver`]: per-commit rows without dense
+/// `active_lanes` / `active_lane_colors` paired with sorted, coalesced
+/// [`LaneSegment`] lifecycle intervals emitted directly from Pass 2.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct SolvedGraph {
+    pub rows: Vec<SolvedCommitRow>,
+    /// Contiguous `(start_row, end_row_excl, column, color)` lane intervals
+    /// sorted by `(start_row, column)` ascending.
+    pub segments: Vec<LaneSegment>,
+    /// Total allocated column width (`max_lane + 1`, or `0` for an empty graph).
+    pub width: u32,
+}
+
+/// Lightweight view over a previously solved commit row used to borrow
+/// `(lane, color_index)` hints without allocating a `HashMap<String, LaneHint>`.
+pub trait LaneRowHint {
+    fn commit_id(&self) -> &str;
+    fn lane_hint(&self) -> LaneHint;
+}
+
+impl LaneRowHint for VisualCommitRow {
+    #[inline]
+    fn commit_id(&self) -> &str {
+        self.id.as_str()
+    }
+
+    #[inline]
+    fn lane_hint(&self) -> LaneHint {
+        LaneHint {
+            column: self.lane,
+            color: self.color_index,
+        }
+    }
+}
+
+impl LaneRowHint for SolvedCommitRow {
+    #[inline]
+    fn commit_id(&self) -> &str {
+        self.id.as_str()
+    }
+
+    #[inline]
+    fn lane_hint(&self) -> LaneHint {
+        LaneHint {
+            column: self.lane,
+            color: self.color_index,
+        }
+    }
+}
+
+impl SolvedGraph {
+    /// Materializes dense [`VisualCommitRow`]s by sweeping `self.segments` once
+    /// into per-row `active_lanes` and `active_lane_colors`, moving commit
+    /// strings out of `self.rows` without cloning.
+    pub fn into_visual_rows(self) -> Vec<VisualCommitRow> {
+        let n = self.rows.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        const NONE_SEG: usize = usize::MAX;
+        let mut start_head: Vec<usize> = vec![NONE_SEG; n + 1];
+        let mut start_next: Vec<usize> = vec![NONE_SEG; self.segments.len()];
+        let mut end_head: Vec<usize> = vec![NONE_SEG; n + 1];
+        let mut end_next: Vec<usize> = vec![NONE_SEG; self.segments.len()];
+        let mut max_seg_col = 0usize;
+        for (s, seg) in self.segments.iter().enumerate() {
+            let sr = (seg.start_row as usize).min(n);
+            start_next[s] = start_head[sr];
+            start_head[sr] = s;
+            let er = (seg.end_row_excl as usize).min(n);
+            end_next[s] = end_head[er];
+            end_head[er] = s;
+            max_seg_col = max_seg_col.max(seg.column as usize);
+        }
+
+        let dense_width = (max_seg_col + 1).max(self.width as usize);
+        let mut visual_rows = Vec::with_capacity(n);
+
+        if dense_width <= 4096 {
+            const INACTIVE_COL: u32 = u32::MAX;
+            let mut active_color: Vec<u32> = vec![INACTIVE_COL; dense_width];
+            let mut active_count: usize = 0;
+
+            for (i, row) in self.rows.into_iter().enumerate() {
+                let mut s = end_head[i];
+                while s != NONE_SEG {
+                    let col = self.segments[s].column as usize;
+                    if active_color[col] != INACTIVE_COL {
+                        active_color[col] = INACTIVE_COL;
+                        active_count -= 1;
+                    }
+                    s = end_next[s];
+                }
+                let mut s = start_head[i];
+                while s != NONE_SEG {
+                    let col = self.segments[s].column as usize;
+                    if active_color[col] == INACTIVE_COL {
+                        active_count += 1;
+                    }
+                    active_color[col] = self.segments[s].color;
+                    s = start_next[s];
+                }
+
+                let mut active_lanes = Vec::with_capacity(active_count);
+                let mut active_lane_colors = Vec::with_capacity(active_count);
+                for (col, &lane_color) in active_color.iter().enumerate() {
+                    if lane_color != INACTIVE_COL {
+                        active_lanes.push(col as u32);
+                        active_lane_colors.push(lane_color);
+                    }
+                }
+                visual_rows.push(row.into_visual_row(active_lanes, active_lane_colors));
+            }
+        } else {
+            let mut active: BTreeMap<u32, u32> = BTreeMap::new();
+            for (i, row) in self.rows.into_iter().enumerate() {
+                let mut s = end_head[i];
+                while s != NONE_SEG {
+                    active.remove(&self.segments[s].column);
+                    s = end_next[s];
+                }
+                let mut s = start_head[i];
+                while s != NONE_SEG {
+                    active.insert(self.segments[s].column, self.segments[s].color);
+                    s = start_next[s];
+                }
+                let mut active_lanes = Vec::with_capacity(active.len());
+                let mut active_lane_colors = Vec::with_capacity(active.len());
+                for (&col, &lane_color) in &active {
+                    active_lanes.push(col);
+                    active_lane_colors.push(lane_color);
+                }
+                visual_rows.push(row.into_visual_row(active_lanes, active_lane_colors));
+            }
+        }
+
+        visual_rows
+    }
+
+    /// Materializes dense [`VisualCommitRow`]s without consuming `self`.
+    pub fn to_visual_rows(&self) -> Vec<VisualCommitRow> {
+        self.clone().into_visual_rows()
+    }
 }
 
 /// The column the mainline is pinned to for the whole window.
@@ -469,8 +716,66 @@ impl LaneSolver {
         hint: &MainlineHint,
         lane_hints: &HashMap<String, LaneHint>,
     ) -> Vec<VisualCommitRow> {
-        self.solve_internal(commits.into_commit_vec(), hint, lane_hints)
+        self.solve_sparse_internal(commits.into_commit_vec(), hint, lane_hints)
             .0
+            .into_visual_rows()
+    }
+
+    /// Solves the DAG layout into a compact [`SolvedGraph`] without materializing
+    /// dense per-row `active_lanes` / `active_lane_colors` vectors.
+    pub fn solve_sparse(&mut self, commits: impl IntoCommitVec) -> SolvedGraph {
+        self.solve_sparse_with_mainline(commits, &MainlineHint::default())
+    }
+
+    /// Solves the DAG layout into a compact [`SolvedGraph`] with a pinned
+    /// [`MainlineHint`].
+    pub fn solve_sparse_with_mainline(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+    ) -> SolvedGraph {
+        self.solve_sparse_with_hints(commits, hint, &HashMap::new())
+    }
+
+    /// Solves the DAG layout into a compact [`SolvedGraph`] with a pinned
+    /// [`MainlineHint`] and cross-reload `lane_hints`, emitting sorted, coalesced
+    /// [`LaneSegment`] intervals directly from Pass 2.
+    pub fn solve_sparse_with_hints(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        lane_hints: &HashMap<String, LaneHint>,
+    ) -> SolvedGraph {
+        self.solve_sparse_internal(commits.into_commit_vec(), hint, lane_hints)
+            .0
+    }
+
+    /// Like [`LaneSolver::solve_sparse_with_hints`], and also returns compact
+    /// [`SolverFrontier`] metadata for subsequent incremental prefix re-solves.
+    pub fn solve_sparse_with_hints_and_frontier(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        lane_hints: &HashMap<String, LaneHint>,
+    ) -> (SolvedGraph, SolverFrontier) {
+        self.solve_sparse_internal(commits.into_commit_vec(), hint, lane_hints)
+    }
+
+    /// Like [`LaneSolver::solve_sparse_with_hints_and_frontier`], reading prior
+    /// `(lane, color_index)` hints directly from cached rows without allocating
+    /// an owned `HashMap<String, LaneHint>`.
+    pub fn solve_sparse_with_row_hints(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        prior_rows: &[impl LaneRowHint],
+    ) -> (SolvedGraph, SolverFrontier) {
+        let mut borrowed_hints: FxHashMap<&str, LaneHint> =
+            FxHashMap::with_capacity_and_hasher(prior_rows.len(), Default::default());
+        for row in prior_rows {
+            borrowed_hints.insert(row.commit_id(), row.lane_hint());
+        }
+        self.solve_sparse_internal(commits.into_commit_vec(), hint, &borrowed_hints)
     }
 
     /// Like [`LaneSolver::solve_with_hints`], and also returns compact
@@ -481,42 +786,35 @@ impl LaneSolver {
         hint: &MainlineHint,
         lane_hints: &HashMap<String, LaneHint>,
     ) -> (Vec<VisualCommitRow>, SolverFrontier) {
-        self.solve_internal(commits.into_commit_vec(), hint, lane_hints)
+        let (solved, frontier) =
+            self.solve_sparse_internal(commits.into_commit_vec(), hint, lane_hints);
+        (solved.into_visual_rows(), frontier)
     }
 
     /// Like [`LaneSolver::solve_with_hints_and_frontier`], reading prior
-    /// `(lane, color_index)` hints directly from a slice of cached
-    /// [`VisualCommitRow`]s without allocating an owned `HashMap<String, LaneHint>`.
+    /// `(lane, color_index)` hints directly from a slice of cached rows
+    /// (`VisualCommitRow` or `SolvedCommitRow`) without allocating an owned
+    /// `HashMap<String, LaneHint>`.
     pub fn solve_with_row_hints(
         &mut self,
         commits: impl IntoCommitVec,
         hint: &MainlineHint,
-        prior_rows: &[VisualCommitRow],
+        prior_rows: &[impl LaneRowHint],
     ) -> (Vec<VisualCommitRow>, SolverFrontier) {
-        let mut borrowed_hints: FxHashMap<&str, LaneHint> =
-            FxHashMap::with_capacity_and_hasher(prior_rows.len(), Default::default());
-        for row in prior_rows {
-            borrowed_hints.insert(
-                row.id.as_str(),
-                LaneHint {
-                    column: row.lane,
-                    color: row.color_index,
-                },
-            );
-        }
-        self.solve_internal(commits.into_commit_vec(), hint, &borrowed_hints)
+        let (solved, frontier) = self.solve_sparse_with_row_hints(commits, hint, prior_rows);
+        (solved.into_visual_rows(), frontier)
     }
 
-    fn solve_internal(
+    fn solve_sparse_internal(
         &mut self,
         commits: Vec<RawCommitNode>,
         hint: &MainlineHint,
         lane_hints: &impl LaneHintLookup,
-    ) -> (Vec<VisualCommitRow>, SolverFrontier) {
+    ) -> (SolvedGraph, SolverFrontier) {
         let n = commits.len();
         if n == 0 {
             return (
-                Vec::new(),
+                SolvedGraph::default(),
                 SolverFrontier {
                     palette_size: self.palette_size,
                     max_lane: 0,
@@ -726,6 +1024,13 @@ impl LaneSolver {
             segments[MAINLINE_SEGMENT].column = MAINLINE_COLUMN;
             allocated[MAINLINE_SEGMENT] = true;
 
+            // Per-column sorted placed segment indices (kept in ascending
+            // `alloc_from` order and pairwise disjoint in `[alloc_from, alloc_until]`).
+            // Tracks both Phase 2a hinted placements and Phase 2b placements so
+            // crossing costs can be scored against exact occupancy at each
+            // anchor's own row (`alloc_from` for spawns, `close_target` for closes).
+            let mut placed_cols: Vec<Vec<usize>> = vec![vec![MAINLINE_SEGMENT]];
+
             // Per-column sorted disjoint intervals `(alloc_from, alloc_until)`
             // reserved by Phase 2a hinted segments.
             let mut hinted_intervals: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
@@ -750,26 +1055,32 @@ impl LaneSolver {
                         seg.column = prior.column;
                         allocated[s] = true;
                         width = width.max(prior.column.saturating_add(1));
+                        if placed_cols.len() < width as usize {
+                            placed_cols.resize_with(width as usize, Vec::new);
+                        }
+                        placed_cols[prior.column as usize].push(s);
                     }
                 }
             }
 
             let mut free: BTreeSet<u32> = BTreeSet::new();
-            let mut busy_cols: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
             // Mainline holds column 0 for the whole window.
-            busy_cols.insert(MAINLINE_COLUMN);
             busy.push(Reverse((
                 segments[MAINLINE_SEGMENT].alloc_until(window_end),
                 MAINLINE_COLUMN,
             )));
             if !hinted_intervals.is_empty() {
-                // Any column in 1..width not yet in `busy_cols` starts in `free`
+                // Any column in 1..width not yet active starts in `free`
                 // (conflict checks against `hinted_intervals` guard its spans).
                 for col in 1..width {
                     free.insert(col);
                 }
             }
+
+            // Unhinted segments whose `close_into` target had not yet been
+            // allocated when the segment was born; refined once all columns exist.
+            let mut deferred_close: Vec<usize> = Vec::new();
 
             for s in 1..seg_count {
                 let start = segments[s].alloc_from;
@@ -777,7 +1088,6 @@ impl LaneSolver {
                 while let Some(&Reverse((exp_until, column))) = busy.peek() {
                     if exp_until < start {
                         busy.pop();
-                        busy_cols.remove(&column);
                         free.insert(column);
                     } else {
                         break;
@@ -787,30 +1097,42 @@ impl LaneSolver {
                 if allocated[s] {
                     let column = segments[s].column;
                     free.remove(&column);
-                    busy_cols.insert(column);
                     busy.push(Reverse((until, column)));
                     continue;
                 }
 
-                // Collect anchor columns for crossing-aware selection.
-                let mut anchors = [0u32; 2];
+                // Collect `(anchor_column, check_row)` pairs for crossing-aware
+                // selection: `spawn_from` crosses at `alloc_from`, while
+                // `close_into` crosses at `close_target`.
+                let mut anchors = [(0u32, 0usize); 2];
                 let mut anchor_len = 0usize;
                 if let Some(p) = segments[s].spawn_from {
                     if allocated[p] {
-                        anchors[anchor_len] = segments[p].column;
+                        anchors[anchor_len] = (segments[p].column, start);
                         anchor_len += 1;
                     }
                 }
                 if let Some(t) = segments[s].close_into {
                     if allocated[t] {
-                        anchors[anchor_len] = segments[t].column;
+                        let close_row = segments[s].close_target.unwrap_or(segments[s].last_row);
+                        anchors[anchor_len] = (segments[t].column, close_row);
                         anchor_len += 1;
+                    } else {
+                        deferred_close.push(s);
                     }
                 }
                 let anchors = &anchors[..anchor_len];
 
-                let column =
-                    choose_free_column(&free, &busy_cols, &hinted_intervals, anchors, start, until);
+                let column = choose_free_column(
+                    &free,
+                    &placed_cols,
+                    &segments,
+                    window_end,
+                    &hinted_intervals,
+                    anchors,
+                    start,
+                    until,
+                );
                 let column = match column {
                     Some(c) => {
                         free.remove(&c);
@@ -819,13 +1141,124 @@ impl LaneSolver {
                     None => {
                         let c = width;
                         width += 1;
+                        placed_cols.push(Vec::new());
                         c
                     }
                 };
                 segments[s].column = column;
                 allocated[s] = true;
-                busy_cols.insert(column);
+                insert_placed_segment(&mut placed_cols[column as usize], s, &segments);
                 busy.push(Reverse((until, column)));
+            }
+
+            // Bounded, deterministic refinement for segments whose `close_into`
+            // target was unallocated at birth. Only relocates into existing
+            // free columns in `1..width` (preserving optimal peak width) and
+            // never moves Phase 2a hinted segments or overlaps `placed_cols`.
+            if !deferred_close.is_empty() {
+                const MAX_REFINEMENT_PASSES: usize = 2;
+                for _pass in 0..MAX_REFINEMENT_PASSES {
+                    let mut moved_any = false;
+                    for &s in &deferred_close {
+                        let cur_col = segments[s].column;
+                        let start = segments[s].alloc_from;
+                        let until = segments[s].alloc_until(window_end);
+
+                        let mut anchors = [(0u32, 0usize); 2];
+                        let mut anchor_len = 0usize;
+                        if let Some(p) = segments[s].spawn_from {
+                            anchors[anchor_len] = (segments[p].column, start);
+                            anchor_len += 1;
+                        }
+                        if let Some(t) = segments[s].close_into {
+                            let close_row =
+                                segments[s].close_target.unwrap_or(segments[s].last_row);
+                            anchors[anchor_len] = (segments[t].column, close_row);
+                            anchor_len += 1;
+                        }
+                        if anchor_len == 0 {
+                            continue;
+                        }
+                        let anchors = &anchors[..anchor_len];
+
+                        let cur_cost = crossing_cost_at_rows(
+                            cur_col,
+                            anchors,
+                            &placed_cols,
+                            &segments,
+                            window_end,
+                        );
+                        if cur_cost == 0 {
+                            continue;
+                        }
+
+                        let mut best: Option<(usize, u32)> = None;
+                        let mut consider = |cand: u32| {
+                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
+                                return;
+                            }
+                            if col_overlaps(
+                                &placed_cols[cand as usize],
+                                &segments,
+                                window_end,
+                                start,
+                                until,
+                            ) {
+                                return;
+                            }
+                            let cost = crossing_cost_at_rows(
+                                cand,
+                                anchors,
+                                &placed_cols,
+                                &segments,
+                                window_end,
+                            );
+                            if cost < cur_cost {
+                                match best {
+                                    None => best = Some((cost, cand)),
+                                    Some((best_cost, best_col))
+                                        if cost < best_cost
+                                            || (cost == best_cost && cand < best_col) =>
+                                    {
+                                        best = Some((cost, cand));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+
+                        if width <= 64 {
+                            for cand in 1..width {
+                                consider(cand);
+                            }
+                        } else {
+                            for cand in 1..64.min(width) {
+                                consider(cand);
+                            }
+                            for &(anchor_col, _) in anchors {
+                                let lo = anchor_col.saturating_sub(16).max(1);
+                                let hi = anchor_col.saturating_add(16).min(width - 1);
+                                for cand in lo..=hi {
+                                    consider(cand);
+                                }
+                            }
+                        }
+
+                        if let Some((_, best_col)) = best {
+                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
+                            insert_placed_segment(
+                                &mut placed_cols[best_col as usize],
+                                s,
+                                &segments,
+                            );
+                            segments[s].column = best_col;
+                            moved_any = true;
+                        }
+                    }
+                    if !moved_any {
+                        break;
+                    }
+                }
             }
         }
         debug_assert_eq!(segments[MAINLINE_SEGMENT].column, MAINLINE_COLUMN);
@@ -950,61 +1383,47 @@ impl LaneSolver {
             MAINLINE_COLOR % self.palette_size
         );
 
-        // ---- Pass 3: emit rows. ------------------------------------------
-        // Sweep the visual spans using flat intrusive index lists (zero per-row
-        // Vec allocations) and a column-indexed color array (naturally sorted
-        // ascending without BTreeMap node churn), moving commit strings out of
-        // `commits` directly into each `VisualCommitRow`.
-        let mut start_head: Vec<usize> = vec![NONE_SEG; n + 1];
-        let mut start_next: Vec<usize> = vec![NONE_SEG; segments.len()];
-        let mut end_head: Vec<usize> = vec![NONE_SEG; n + 1];
-        let mut end_next: Vec<usize> = vec![NONE_SEG; segments.len()];
-        for (s, seg) in segments.iter().enumerate() {
-            let start_row = seg.visual_from.min(n);
-            start_next[s] = start_head[start_row];
-            start_head[start_row] = s;
-            let end_row = (seg.last_row + 1).min(n);
-            end_next[s] = end_head[end_row];
-            end_head[end_row] = s;
+        // ---- Pass 3: emit compact rows + sparse LaneSegments. -----------
+        // Emit sorted, coalesced `LaneSegment` intervals directly from Pass 2
+        // segments without allocating per-row `active_lanes` / `active_lane_colors`.
+        // Because segments are in ascending `alloc_from` order and intervals on
+        // each column are pairwise disjoint, consecutive segments on the same
+        // column appear in ascending `start_row` order and can be coalesced in
+        // O(1) when touching with the same color.
+        let mut lane_segments: Vec<LaneSegment> = Vec::with_capacity(segments.len());
+        let mut last_seg_for_col: Vec<usize> = vec![NONE_SEG; width as usize];
+        for seg in &segments {
+            let start_row = seg.visual_from.min(n) as u32;
+            let end_row_excl = (seg.last_row + 1).min(n) as u32;
+            if start_row >= end_row_excl {
+                continue;
+            }
+            let col = seg.column;
+            let color = seg.color;
+            let prev_idx = last_seg_for_col[col as usize];
+            if prev_idx != NONE_SEG
+                && lane_segments[prev_idx].end_row_excl == start_row
+                && lane_segments[prev_idx].color == color
+            {
+                lane_segments[prev_idx].end_row_excl = end_row_excl;
+            } else {
+                let idx = lane_segments.len();
+                lane_segments.push(LaneSegment {
+                    start_row,
+                    end_row_excl,
+                    column: col,
+                    color,
+                });
+                last_seg_for_col[col as usize] = idx;
+            }
         }
+        lane_segments.sort_unstable_by_key(|s| (s.start_row, s.column));
 
-        const INACTIVE_COL: u32 = u32::MAX;
-        let mut active_color: Vec<u32> = vec![INACTIVE_COL; width as usize];
-        let mut active_count: usize = 0;
-        let mut visual_rows = Vec::with_capacity(n);
-
+        let mut solved_rows = Vec::with_capacity(n);
         for (i, commit) in commits.into_iter().enumerate() {
-            let mut s = end_head[i];
-            while s != NONE_SEG {
-                let col = segments[s].column as usize;
-                if active_color[col] != INACTIVE_COL {
-                    active_color[col] = INACTIVE_COL;
-                    active_count -= 1;
-                }
-                s = end_next[s];
-            }
-            let mut s = start_head[i];
-            while s != NONE_SEG {
-                let col = segments[s].column as usize;
-                if active_color[col] == INACTIVE_COL {
-                    active_count += 1;
-                }
-                active_color[col] = segments[s].color;
-                s = start_next[s];
-            }
-
             let seg = &segments[seg_of_row[i]];
             let lane = seg.column;
             let color = seg.color;
-
-            let mut active_lanes = Vec::with_capacity(active_count);
-            let mut active_lane_colors = Vec::with_capacity(active_count);
-            for (col, &lane_color) in active_color.iter().enumerate() {
-                if lane_color != INACTIVE_COL {
-                    active_lanes.push(col as u32);
-                    active_lane_colors.push(lane_color);
-                }
-            }
 
             let specs = &conn_specs_flat[conn_offsets[i]..conn_offsets[i + 1]];
             let mut connections = Vec::with_capacity(specs.len());
@@ -1043,7 +1462,7 @@ impl LaneSolver {
 
             let is_merge = commit.parent_ids.len() > 1;
             let is_root = commit.parent_ids.is_empty();
-            visual_rows.push(VisualCommitRow {
+            solved_rows.push(SolvedCommitRow {
                 id: commit.id,
                 parent_ids: commit.parent_ids,
                 summary: commit.summary,
@@ -1052,8 +1471,6 @@ impl LaneSolver {
                 timestamp: commit.timestamp,
                 lane,
                 color_index: color,
-                active_lanes,
-                active_lane_colors,
                 connections,
                 is_merge,
                 is_root,
@@ -1068,7 +1485,14 @@ impl LaneSolver {
             max_lane: width.saturating_sub(1),
             has_color_collisions,
         };
-        (visual_rows, frontier)
+        (
+            SolvedGraph {
+                rows: solved_rows,
+                segments: lane_segments,
+                width,
+            },
+            frontier,
+        )
     }
 
     /// Incrementally solves `prefix` prepended onto `cached_rows` by re-solving
@@ -1088,8 +1512,56 @@ impl LaneSolver {
         old_mainline_id: Option<&str>,
         frontier: Option<&SolverFrontier>,
     ) -> Option<PrefixSolveResult> {
+        self.solve_incremental_prefix_source(
+            prefix,
+            &DenseCachedRows(cached_rows),
+            max_commits,
+            hint,
+            old_mainline_id,
+            frontier,
+        )
+    }
+
+    /// Sparse counterpart to [`LaneSolver::solve_incremental_prefix`] operating
+    /// directly on [`SolvedCommitRow`]s and sorted [`LaneSegment`] intervals
+    /// without materializing dense per-row `active_lanes` vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_incremental_prefix_sparse(
+        &mut self,
+        prefix: &[RawCommitNode],
+        cached_rows: &[SolvedCommitRow],
+        cached_segments: &[LaneSegment],
+        cached_max_end_prefix: &[u32],
+        max_commits: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
+        self.solve_incremental_prefix_source(
+            prefix,
+            &SparseCachedRows {
+                rows: cached_rows,
+                segments: cached_segments,
+                max_end_prefix: cached_max_end_prefix,
+            },
+            max_commits,
+            hint,
+            old_mainline_id,
+            frontier,
+        )
+    }
+
+    fn solve_incremental_prefix_source<C: CachedPrefixSource>(
+        &mut self,
+        prefix: &[RawCommitNode],
+        cached: &C,
+        max_commits: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
         let k = prefix.len();
-        let m = cached_rows.len();
+        let m = cached.len();
         if k == 0 || m == 0 || max_commits == 0 || k >= max_commits {
             return None;
         }
@@ -1115,14 +1587,15 @@ impl LaneSolver {
 
         let mut cached_prefix_map: FxHashMap<&str, usize> =
             FxHashMap::with_capacity_and_hasher(scan_limit, Default::default());
-        for (idx, row) in cached_rows.iter().enumerate().take(scan_limit) {
-            if !row.id.is_empty() {
-                cached_prefix_map.entry(row.id.as_str()).or_insert(idx);
+        for idx in 0..scan_limit {
+            let id = cached.row(idx).id;
+            if !id.is_empty() {
+                cached_prefix_map.entry(id).or_insert(idx);
             }
         }
 
         // Verify no duplicate IDs between prefix and cached window, and find the
-        // deepest row in `cached_rows` referenced by any parent of `prefix`.
+        // deepest row in `cached` referenced by any parent of `prefix`.
         let mut max_attach_old_row: Option<usize> = None;
         for (i, commit) in prefix.iter().enumerate() {
             if cached_prefix_map.contains_key(commit.id.as_str()) {
@@ -1142,7 +1615,7 @@ impl LaneSolver {
                     max_attach_old_row =
                         Some(max_attach_old_row.map_or(old_r, |cur| cur.max(old_r)));
                 } else if scan_limit < m_kept {
-                    // Parent might sit deeper than `scan_limit` in `cached_rows`;
+                    // Parent might sit deeper than `scan_limit` in `cached`;
                     // fall back to full solve rather than risking a false dangling stub.
                     return None;
                 }
@@ -1153,7 +1626,7 @@ impl LaneSolver {
         // at `old_mainline_id` or extend strictly forward through `prefix` into
         // `old_mainline_id`.
         let old_ml_row = *cached_prefix_map.get(old_mainline_id)?;
-        if !cached_rows[old_ml_row].is_mainline {
+        if !cached.row(old_ml_row).is_mainline {
             return None;
         }
         let lookup_combined = |id: &str| -> Option<usize> {
@@ -1169,7 +1642,7 @@ impl LaneSolver {
             let parent = if row < k {
                 prefix[row].parent_ids.first()?
             } else {
-                cached_rows[row - k].parent_ids.first()?
+                cached.row(row - k).parent_ids.first()?
             };
             lookup_combined(parent).filter(|&r| r > row)
         };
@@ -1222,7 +1695,7 @@ impl LaneSolver {
         for _attempt in 0..4 {
             match self.try_solve_prefix_at(
                 prefix,
-                cached_rows,
+                cached,
                 c,
                 m_kept,
                 ml_tip,
@@ -1241,10 +1714,10 @@ impl LaneSolver {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn try_solve_prefix_at(
+    fn try_solve_prefix_at<C: CachedPrefixSource>(
         &mut self,
         prefix: &[RawCommitNode],
-        cached_rows: &[VisualCommitRow],
+        cached: &C,
         c: usize,
         m_kept: usize,
         ml_tip: usize,
@@ -1316,7 +1789,7 @@ impl LaneSolver {
                 let parent_opt = if cur < k {
                     prefix[cur].parent_ids.first()
                 } else {
-                    cached_rows[cur - k].parent_ids.first()
+                    cached.row(cur - k).parent_ids.first()
                 };
                 let Some(parent_id) = parent_opt else {
                     break;
@@ -1324,15 +1797,15 @@ impl LaneSolver {
                 if let Some(next_row) = lookup_local(parent_id).filter(|&r| r > cur) {
                     cur = next_row;
                 } else {
-                    // Check if mainline continues across `c` into `cached_rows[c..m_kept]`.
+                    // Check if mainline continues across `c` into `cached[c..m_kept]`.
                     if cur >= k {
                         let old_j = cur - k;
-                        if let Some(conn) = cached_rows[old_j].connections.first() {
+                        if let Some(conn) = cached.row(old_j).connections.first() {
                             if !conn.is_dangling {
                                 let old_target = old_j + conn.to_row_offset as usize;
                                 if old_target >= c
                                     && old_target < m_kept
-                                    && cached_rows[old_target].is_mainline
+                                    && cached.row(old_target).is_mainline
                                 {
                                     mainline_crosses = true;
                                 }
@@ -1376,7 +1849,7 @@ impl LaneSolver {
             segments[seg_id].last_row = i;
 
             if i >= k {
-                let old_row = &cached_rows[i - k];
+                let old_row = cached.row(i - k);
                 if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() {
                     segments[seg_id].hint = Some(LaneHint {
                         column: old_row.lane,
@@ -1388,7 +1861,7 @@ impl LaneSolver {
             let parent_ids: &[String] = if i < k {
                 &prefix[i].parent_ids
             } else {
-                &cached_rows[i - k].parent_ids
+                cached.row(i - k).parent_ids
             };
             let mut continues_below = false;
 
@@ -1462,7 +1935,8 @@ impl LaneSolver {
                 // For `i >= k`, inspect the cached row's connection to check
                 // whether this edge crosses `c` into `cached_rows[c..m_kept]`.
                 let old_j = i - k;
-                let Some(old_conn) = cached_rows[old_j].connections.get(k_idx) else {
+                let old_row = cached.row(old_j);
+                let Some(old_conn) = old_row.connections.get(k_idx) else {
                     conn_specs_flat.push(LocalConnSpec::Dangling);
                     continue;
                 };
@@ -1477,11 +1951,10 @@ impl LaneSolver {
                 }
 
                 let target_row = k + old_target;
-                let target_visual = &cached_rows[old_target];
+                let target_visual = cached.row(old_target);
                 let target_lane = target_visual.lane;
                 let target_color = target_visual.color_index;
                 let target_is_mainline = target_visual.is_mainline;
-                let old_row = &cached_rows[old_j];
 
                 if k_idx == 0 {
                     if old_row.lane == target_lane && old_row.is_mainline == target_is_mainline {
@@ -1533,7 +2006,7 @@ impl LaneSolver {
                         target_row,
                     });
                     continues_below = true;
-                } else if !target_is_mainline && !old_row.active_lanes.contains(&target_lane) {
+                } else if !target_is_mainline && !cached.is_lane_active_at(old_j, target_lane) {
                     // Merge row `i` spawned a new branch segment whose first
                     // commit is `old_target >= c`.
                     let mut spawned_seg = Segment::new(i, i + 1, local_n);
@@ -1598,6 +2071,8 @@ impl LaneSolver {
             allocated[MAINLINE_SEGMENT] = true;
 
             let mut hinted_intervals: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+            let mut placed_cols: Vec<Vec<usize>> = vec![Vec::new()];
+            placed_cols[MAINLINE_COLUMN as usize].push(MAINLINE_SEGMENT);
             for s in 1..seg_count {
                 let Some(prior) = segments[s].hint else {
                     continue;
@@ -1618,13 +2093,15 @@ impl LaneSolver {
                     segments[s].column = prior.column;
                     allocated[s] = true;
                     width = width.max(prior.column.saturating_add(1));
+                    if placed_cols.len() < width as usize {
+                        placed_cols.resize_with(width as usize, Vec::new);
+                    }
+                    placed_cols[prior.column as usize].push(s);
                 }
             }
 
             let mut free: BTreeSet<u32> = BTreeSet::new();
-            let mut busy_cols: BTreeSet<u32> = BTreeSet::new();
             let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
-            busy_cols.insert(MAINLINE_COLUMN);
             busy.push(Reverse((
                 effective_until(MAINLINE_SEGMENT, &segments[MAINLINE_SEGMENT]),
                 MAINLINE_COLUMN,
@@ -1635,13 +2112,14 @@ impl LaneSolver {
                 }
             }
 
+            let mut deferred_close: Vec<usize> = Vec::new();
+
             for s in 1..seg_count {
                 let start = segments[s].alloc_from;
                 let until = effective_until(s, &segments[s]);
                 while let Some(&Reverse((exp_until, column))) = busy.peek() {
                     if exp_until < start {
                         busy.pop();
-                        busy_cols.remove(&column);
                         free.insert(column);
                     } else {
                         break;
@@ -1650,28 +2128,38 @@ impl LaneSolver {
                 if allocated[s] {
                     let column = segments[s].column;
                     free.remove(&column);
-                    busy_cols.insert(column);
                     busy.push(Reverse((until, column)));
                     continue;
                 }
 
-                let mut anchors = [0u32; 2];
+                let mut anchors = [(0u32, 0usize); 2];
                 let mut anchor_len = 0usize;
                 if let Some(p) = segments[s].spawn_from {
                     if allocated[p] {
-                        anchors[anchor_len] = segments[p].column;
+                        anchors[anchor_len] = (segments[p].column, start);
                         anchor_len += 1;
                     }
                 }
                 if let Some(t) = segments[s].close_into {
                     if allocated[t] {
-                        anchors[anchor_len] = segments[t].column;
+                        let close_row = segments[s].close_target.unwrap_or(segments[s].last_row);
+                        anchors[anchor_len] = (segments[t].column, close_row);
                         anchor_len += 1;
+                    } else {
+                        deferred_close.push(s);
                     }
                 }
                 let anchors = &anchors[..anchor_len];
-                let column =
-                    choose_free_column(&free, &busy_cols, &hinted_intervals, anchors, start, until);
+                let column = choose_free_column(
+                    &free,
+                    &placed_cols,
+                    &segments,
+                    window_end,
+                    &hinted_intervals,
+                    anchors,
+                    start,
+                    until,
+                );
                 let column = match column {
                     Some(col) => {
                         free.remove(&col);
@@ -1680,13 +2168,120 @@ impl LaneSolver {
                     None => {
                         let col = width;
                         width += 1;
+                        placed_cols.push(Vec::new());
                         col
                     }
                 };
                 segments[s].column = column;
                 allocated[s] = true;
-                busy_cols.insert(column);
+                insert_placed_segment(&mut placed_cols[column as usize], s, &segments);
                 busy.push(Reverse((until, column)));
+            }
+
+            if !deferred_close.is_empty() {
+                const MAX_REFINEMENT_PASSES: usize = 2;
+                for _pass in 0..MAX_REFINEMENT_PASSES {
+                    let mut moved_any = false;
+                    for &s in &deferred_close {
+                        let cur_col = segments[s].column;
+                        let start = segments[s].alloc_from;
+                        let until = effective_until(s, &segments[s]);
+
+                        let mut anchors = [(0u32, 0usize); 2];
+                        let mut anchor_len = 0usize;
+                        if let Some(p) = segments[s].spawn_from {
+                            anchors[anchor_len] = (segments[p].column, start);
+                            anchor_len += 1;
+                        }
+                        if let Some(t) = segments[s].close_into {
+                            let close_row =
+                                segments[s].close_target.unwrap_or(segments[s].last_row);
+                            anchors[anchor_len] = (segments[t].column, close_row);
+                            anchor_len += 1;
+                        }
+                        if anchor_len == 0 {
+                            continue;
+                        }
+                        let anchors = &anchors[..anchor_len];
+
+                        let cur_cost = crossing_cost_at_rows(
+                            cur_col,
+                            anchors,
+                            &placed_cols,
+                            &segments,
+                            window_end,
+                        );
+                        if cur_cost == 0 {
+                            continue;
+                        }
+
+                        let mut best: Option<(usize, u32)> = None;
+                        let mut consider = |cand: u32| {
+                            if cand == MAINLINE_COLUMN || cand == cur_col || cand >= width {
+                                return;
+                            }
+                            if col_overlaps(
+                                &placed_cols[cand as usize],
+                                &segments,
+                                window_end,
+                                start,
+                                until,
+                            ) {
+                                return;
+                            }
+                            let cost = crossing_cost_at_rows(
+                                cand,
+                                anchors,
+                                &placed_cols,
+                                &segments,
+                                window_end,
+                            );
+                            if cost < cur_cost {
+                                match best {
+                                    None => best = Some((cost, cand)),
+                                    Some((best_cost, best_col))
+                                        if cost < best_cost
+                                            || (cost == best_cost && cand < best_col) =>
+                                    {
+                                        best = Some((cost, cand));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        };
+
+                        if width <= 64 {
+                            for cand in 1..width {
+                                consider(cand);
+                            }
+                        } else {
+                            for cand in 1..64.min(width) {
+                                consider(cand);
+                            }
+                            for &(anchor_col, _) in anchors {
+                                let lo = anchor_col.saturating_sub(16).max(1);
+                                let hi = anchor_col.saturating_add(16).min(width - 1);
+                                for cand in lo..=hi {
+                                    consider(cand);
+                                }
+                            }
+                        }
+
+                        if let Some((_, best_col)) = best {
+                            remove_placed_segment(&mut placed_cols[cur_col as usize], s);
+                            insert_placed_segment(
+                                &mut placed_cols[best_col as usize],
+                                s,
+                                &segments,
+                            );
+                            segments[s].column = best_col;
+                            moved_any = true;
+                        }
+                    }
+                    if !moved_any {
+                        break;
+                    }
+                }
             }
         }
 
@@ -1941,13 +2536,13 @@ impl LaneSolver {
                     supernode: None,
                 });
             } else {
-                let old_row = &cached_rows[i - k];
+                let old_row = cached.row(i - k);
                 visual_rows.push(VisualCommitRow {
-                    id: old_row.id.clone(),
-                    parent_ids: old_row.parent_ids.clone(),
-                    summary: old_row.summary.clone(),
-                    author_name: old_row.author_name.clone(),
-                    author_email: old_row.author_email.clone(),
+                    id: old_row.id.to_string(),
+                    parent_ids: old_row.parent_ids.to_vec(),
+                    summary: old_row.summary.to_string(),
+                    author_name: old_row.author_name.to_string(),
+                    author_email: old_row.author_email.to_string(),
                     timestamp: old_row.timestamp,
                     lane,
                     color_index: color,
@@ -1957,8 +2552,8 @@ impl LaneSolver {
                     is_merge: old_row.is_merge,
                     is_root: old_row.is_root,
                     is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
-                    collapsed_run: old_row.collapsed_run.clone(),
-                    supernode: old_row.supernode.clone(),
+                    collapsed_run: old_row.collapsed_run.cloned(),
+                    supernode: old_row.supernode.cloned(),
                 });
             }
         }
@@ -1966,9 +2561,9 @@ impl LaneSolver {
         // Verify exact active-lane convergence at the boundary row `c - 1`.
         if c > 0 {
             let boundary_row = &visual_rows[local_n - 1];
-            let cached_boundary = &cached_rows[c - 1];
-            if boundary_row.active_lanes != cached_boundary.active_lanes
-                || boundary_row.active_lane_colors != cached_boundary.active_lane_colors
+            let (cached_lanes, cached_colors) = cached.active_lanes_at(c - 1);
+            if boundary_row.active_lanes != cached_lanes
+                || boundary_row.active_lane_colors != cached_colors
             {
                 return PrefixAttempt::RetryAt(c + 1);
             }
@@ -1996,6 +2591,223 @@ enum PrefixAttempt {
     Fallback,
 }
 
+struct CachedRowRef<'a> {
+    id: &'a str,
+    parent_ids: &'a [String],
+    summary: &'a str,
+    author_name: &'a str,
+    author_email: &'a str,
+    timestamp: i64,
+    lane: u32,
+    color_index: u32,
+    connections: &'a [LaneConnection],
+    is_merge: bool,
+    is_root: bool,
+    is_mainline: bool,
+    collapsed_run: Option<&'a CollapsedLinearRun>,
+    supernode: Option<&'a SupernodeMetadata>,
+}
+
+trait CachedPrefixSource {
+    fn len(&self) -> usize;
+    fn row(&self, idx: usize) -> CachedRowRef<'_>;
+    fn is_lane_active_at(&self, row_idx: usize, lane: u32) -> bool;
+    fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>);
+}
+
+struct DenseCachedRows<'a>(&'a [VisualCommitRow]);
+
+impl CachedPrefixSource for DenseCachedRows<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> CachedRowRef<'_> {
+        let r = &self.0[idx];
+        CachedRowRef {
+            id: r.id.as_str(),
+            parent_ids: &r.parent_ids,
+            summary: r.summary.as_str(),
+            author_name: r.author_name.as_str(),
+            author_email: r.author_email.as_str(),
+            timestamp: r.timestamp,
+            lane: r.lane,
+            color_index: r.color_index,
+            connections: &r.connections,
+            is_merge: r.is_merge,
+            is_root: r.is_root,
+            is_mainline: r.is_mainline,
+            collapsed_run: r.collapsed_run.as_ref(),
+            supernode: r.supernode.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn is_lane_active_at(&self, row_idx: usize, lane: u32) -> bool {
+        self.0[row_idx].active_lanes.contains(&lane)
+    }
+
+    #[inline]
+    fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>) {
+        let r = &self.0[row_idx];
+        (r.active_lanes.clone(), r.active_lane_colors.clone())
+    }
+}
+
+struct SparseCachedRows<'a> {
+    rows: &'a [SolvedCommitRow],
+    segments: &'a [LaneSegment],
+    max_end_prefix: &'a [u32],
+}
+
+impl CachedPrefixSource for SparseCachedRows<'_> {
+    #[inline]
+    fn len(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> CachedRowRef<'_> {
+        let r = &self.rows[idx];
+        CachedRowRef {
+            id: r.id.as_str(),
+            parent_ids: &r.parent_ids,
+            summary: r.summary.as_str(),
+            author_name: r.author_name.as_str(),
+            author_email: r.author_email.as_str(),
+            timestamp: r.timestamp,
+            lane: r.lane,
+            color_index: r.color_index,
+            connections: &r.connections,
+            is_merge: r.is_merge,
+            is_root: r.is_root,
+            is_mainline: r.is_mainline,
+            collapsed_run: r.collapsed_run.as_ref(),
+            supernode: r.supernode.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn is_lane_active_at(&self, row_idx: usize, lane: u32) -> bool {
+        let target = row_idx as u32;
+        let hi = self.segments.partition_point(|s| s.start_row <= target);
+        let mut idx = hi;
+        while idx > 0 {
+            idx -= 1;
+            if self.max_end_prefix[idx] <= target {
+                break;
+            }
+            let seg = &self.segments[idx];
+            if seg.column == lane && seg.end_row_excl > target {
+                return true;
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>) {
+        let target = row_idx as u32;
+        let hi = self.segments.partition_point(|s| s.start_row <= target);
+        let mut active: Vec<(u32, u32)> = Vec::new();
+        let mut idx = hi;
+        while idx > 0 {
+            idx -= 1;
+            if self.max_end_prefix[idx] <= target {
+                break;
+            }
+            let seg = &self.segments[idx];
+            if seg.end_row_excl > target {
+                active.push((seg.column, seg.color));
+            }
+        }
+        active.sort_unstable_by_key(|&(col, _)| col);
+        let mut lanes = Vec::with_capacity(active.len());
+        let mut colors = Vec::with_capacity(active.len());
+        for (col, color) in active {
+            lanes.push(col);
+            colors.push(color);
+        }
+        (lanes, colors)
+    }
+}
+
+/// Inserts segment `s` into `col_segs`, maintaining ascending `alloc_from` order.
+#[inline]
+fn insert_placed_segment(col_segs: &mut Vec<usize>, s: usize, segments: &[Segment]) {
+    let start = segments[s].alloc_from;
+    if col_segs
+        .last()
+        .is_none_or(|&last| segments[last].alloc_from <= start)
+    {
+        col_segs.push(s);
+    } else {
+        let pos = col_segs.partition_point(|&other| segments[other].alloc_from < start);
+        col_segs.insert(pos, s);
+    }
+}
+
+/// Removes segment `s` from `col_segs`.
+#[inline]
+fn remove_placed_segment(col_segs: &mut Vec<usize>, s: usize) {
+    if let Some(pos) = col_segs.iter().rposition(|&other| other == s) {
+        col_segs.remove(pos);
+    }
+}
+
+/// Returns true if any segment placed on a column overlaps `[start, until]`.
+#[inline]
+fn col_overlaps(
+    col_segs: &[usize],
+    segments: &[Segment],
+    window_end: usize,
+    start: usize,
+    until: usize,
+) -> bool {
+    let idx = col_segs.partition_point(|&s| segments[s].alloc_until(window_end) < start);
+    col_segs
+        .get(idx)
+        .is_some_and(|&s| segments[s].alloc_from <= until)
+}
+
+/// Returns true if a column has a visually active lane on `row`.
+#[inline]
+fn col_active_at(col_segs: &[usize], segments: &[Segment], window_end: usize, row: usize) -> bool {
+    let idx = col_segs.partition_point(|&s| segments[s].alloc_until(window_end) < row);
+    col_segs.get(idx).is_some_and(|&s| {
+        let seg = &segments[s];
+        seg.visual_from <= row && row <= seg.last_row
+    })
+}
+
+/// Counts horizontal crossings for placing a segment on `col` across all
+/// `(anchor_col, check_row)` pairs using exact visual occupancy at each
+/// anchor's own row.
+fn crossing_cost_at_rows(
+    col: u32,
+    anchors: &[(u32, usize)],
+    placed_cols: &[Vec<usize>],
+    segments: &[Segment],
+    window_end: usize,
+) -> usize {
+    let mut cost = 0usize;
+    for &(anchor_col, check_row) in anchors {
+        let lo = col.min(anchor_col) as usize;
+        let hi = col.max(anchor_col) as usize;
+        if lo + 1 < hi {
+            let hi_clamped = hi.min(placed_cols.len());
+            for col_segs in &placed_cols[(lo + 1)..hi_clamped] {
+                if col_active_at(col_segs, segments, window_end, check_row) {
+                    cost += 1;
+                }
+            }
+        }
+    }
+    cost
+}
+
 /// Returns true if any sorted disjoint interval `(a, b)` in `intervals`
 /// overlaps `[start, until]`.
 fn intervals_overlap(intervals: &[(usize, usize)], start: usize, until: usize) -> bool {
@@ -2007,14 +2819,17 @@ fn intervals_overlap(intervals: &[(usize, usize)], start: usize, until: usize) -
 
 /// Picks a free column for a segment spanning `[start, until]` that does not
 /// collide with any pre-assigned hinted interval on that column and minimizes
-/// horizontal edge crossings against currently active columns (`busy_cols`)
-/// for the segment's known `anchors`, breaking ties deterministically by
-/// lowest column index.
+/// horizontal edge crossings against visual occupancy at each anchor's own row
+/// (`alloc_from` for spawns, `close_target` for closes), breaking ties
+/// deterministically by lowest column index.
+#[allow(clippy::too_many_arguments)]
 fn choose_free_column(
     free: &BTreeSet<u32>,
-    busy_cols: &BTreeSet<u32>,
+    placed_cols: &[Vec<usize>],
+    segments: &[Segment],
+    window_end: usize,
     hinted_intervals: &HashMap<u32, Vec<(usize, usize)>>,
-    anchors: &[u32],
+    anchors: &[(u32, usize)],
     start: usize,
     until: usize,
 ) -> Option<u32> {
@@ -2026,20 +2841,47 @@ fn choose_free_column(
             .get(&col)
             .is_none_or(|intervals| !intervals_overlap(intervals, start, until))
     };
+    if free.len() == 1 {
+        let &col = free.iter().next().expect("non-empty free set");
+        return is_usable(col).then_some(col);
+    }
     if anchors.is_empty() {
         return free.iter().copied().find(|&c| is_usable(c));
     }
 
-    let crossing_cost = |col: u32| -> usize {
-        let mut cost = 0usize;
-        for &anchor in anchors {
-            let lo = col.min(anchor);
-            let hi = col.max(anchor);
-            if lo + 1 < hi {
-                cost += busy_cols.range((Excluded(lo), Excluded(hi))).count();
+    // For typical widths (<= 128), precompute per-anchor active-column prefix
+    // sums on the stack so evaluating every free candidate is O(1).
+    let width = placed_cols.len();
+    let use_prefix = width <= 128;
+    let mut prefix = [[0u32; 129]; 2];
+    if use_prefix {
+        for (a_idx, &(_, check_row)) in anchors.iter().enumerate() {
+            let row_prefix = &mut prefix[a_idx];
+            let mut acc = 0u32;
+            row_prefix[0] = 0;
+            for (c, col_segs) in placed_cols.iter().enumerate() {
+                if col_active_at(col_segs, segments, window_end, check_row) {
+                    acc += 1;
+                }
+                row_prefix[c + 1] = acc;
             }
         }
-        cost
+    }
+
+    let crossing_cost = |col: u32| -> usize {
+        if use_prefix {
+            let mut cost = 0usize;
+            for (a_idx, &(anchor_col, _)) in anchors.iter().enumerate() {
+                let lo = col.min(anchor_col) as usize;
+                let hi = (col.max(anchor_col) as usize).min(width);
+                if lo + 1 < hi {
+                    cost += (prefix[a_idx][hi] - prefix[a_idx][lo + 1]) as usize;
+                }
+            }
+            cost
+        } else {
+            crossing_cost_at_rows(col, anchors, placed_cols, segments, window_end)
+        }
     };
 
     let mut best: Option<(usize, u32)> = None;
@@ -2067,11 +2909,11 @@ fn choose_free_column(
         if let Some(&first) = free.iter().next() {
             consider(first);
         }
-        for &anchor in anchors {
-            if let Some(&left) = free.range(..anchor).next_back() {
+        for &(anchor_col, _) in anchors {
+            if let Some(&left) = free.range(..anchor_col).next_back() {
                 consider(left);
             }
-            if let Some(&right) = free.range(anchor..).next() {
+            if let Some(&right) = free.range(anchor_col..).next() {
                 consider(right);
             }
         }

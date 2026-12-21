@@ -6,9 +6,9 @@
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
 use crate::graph::{
-    assemble_commit_graph_full_with_row_hints, encode_commit_graph_slice, global_graph_cache,
-    next_session_handle, CommitGraphSlice, LaneSolver, MainlineHint, SessionKey, SessionMetadata,
-    SolvedGraphSession, VisualCommitRow,
+    assemble_commit_graph_full_solved_with_row_hints, encode_commit_graph_slice,
+    global_graph_cache, next_session_handle, CommitGraphSlice, LaneSolver, MainlineHint,
+    SessionKey, SessionMetadata, SolvedCommitRow, SolvedGraph, SolvedGraphSession,
 };
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
@@ -16,10 +16,12 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use crate::graph::assemble::{
-    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
+    assemble_commit_graph_solved, assemble_commit_graph_with_coarsening,
     assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
-    decode_commit_graph_payload, encode_commit_graph_payload, resolve_mainline_hint,
-    CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
+    decode_commit_graph_payload, encode_commit_graph_payload, encode_solved_commit_graph_payload,
+    resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
+    SolvedCommitGraphPayload, MAINLINE_NAME_FALLBACKS,
 };
 
 /// A failed `git rev-parse HEAD` on a branch with no commits yet (a brand-new
@@ -115,7 +117,7 @@ pub async fn cmd_get_commit_graph(
         // In force on the pool thread; `commit_graph_page` carries it into the
         // walk, whether the walk runs beside the probes or after them.
         let _cancellable = read.enter();
-        let payload = commit_graph_page_full(
+        let payload = commit_graph_page_full_wire(
             repo_path,
             max_commits,
             query,
@@ -131,7 +133,7 @@ pub async fn cmd_get_commit_graph(
             expanded_runs,
             viewport_rows,
         )?;
-        Ok(encode_commit_graph_payload(&payload))
+        Ok(payload.encode_binary())
     })
     .await?;
     Ok(tauri::ipc::Response::new(bytes))
@@ -378,10 +380,10 @@ fn window_key_with_digest(
 }
 
 /// Computes the exact same [`window_key_with_digest`] hash directly from solved
-/// uncoarsened [`VisualCommitRow`]s plus optional `has_more` probe tail,
+/// uncoarsened [`SolvedCommitRow`]s plus optional `has_more` probe tail,
 /// avoiding a duplicate `Vec<RawCommitNode>` clone.
 fn window_key_from_rows(
-    rows: &[VisualCommitRow],
+    rows: &[SolvedCommitRow],
     probe_tail: Option<&RawCommitNode>,
     refs: &[RefDecoration],
     default_branch: Option<&str>,
@@ -503,7 +505,7 @@ fn collect_tip_ids(refs: &[RefDecoration], head_id: Option<&str>) -> Vec<String>
     tips
 }
 
-fn raw_from_visual_row(row: &VisualCommitRow) -> RawCommitNode {
+fn raw_from_solved_row(row: &SolvedCommitRow) -> RawCommitNode {
     RawCommitNode {
         id: row.id.clone(),
         parent_ids: row.parent_ids.clone(),
@@ -511,6 +513,28 @@ fn raw_from_visual_row(row: &VisualCommitRow) -> RawCommitNode {
         author_name: row.author_name.clone(),
         author_email: row.author_email.clone(),
         summary: row.summary.clone(),
+    }
+}
+
+enum CommitGraphWirePayload {
+    Sparse(SolvedCommitGraphPayload),
+    Dense(CommitGraphPayload),
+}
+
+impl CommitGraphWirePayload {
+    fn encode_binary(&self) -> Vec<u8> {
+        match self {
+            Self::Sparse(p) => encode_solved_commit_graph_payload(p),
+            Self::Dense(p) => encode_commit_graph_payload(p),
+        }
+    }
+
+    #[cfg(test)]
+    fn into_payload(self) -> CommitGraphPayload {
+        match self {
+            Self::Sparse(p) => p.into_payload(),
+            Self::Dense(p) => p,
+        }
     }
 }
 
@@ -672,6 +696,7 @@ pub(super) fn commit_graph_page_with_options(
 
 /// Full [`cmd_get_commit_graph`] execution on the calling thread with coarsening,
 /// bounded ref-scope, linear-run collapse, and viewport windowing options.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 pub(super) fn commit_graph_page_full(
     repo_path: String,
@@ -689,6 +714,42 @@ pub(super) fn commit_graph_page_full(
     expanded_runs: Option<Vec<String>>,
     viewport_rows: Option<usize>,
 ) -> Result<CommitGraphPayload, CommandError> {
+    commit_graph_page_full_wire(
+        repo_path,
+        max_commits,
+        query,
+        revision,
+        skip,
+        ref_scope,
+        known_token,
+        coarsen_mode,
+        expanded_span_ids,
+        max_refs,
+        pinned_refs,
+        collapse_linear_runs,
+        expanded_runs,
+        viewport_rows,
+    )
+    .map(CommitGraphWirePayload::into_payload)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn commit_graph_page_full_wire(
+    repo_path: String,
+    max_commits: usize,
+    query: Option<String>,
+    revision: Option<String>,
+    skip: Option<usize>,
+    ref_scope: Option<RefScope>,
+    known_token: Option<String>,
+    coarsen_mode: Option<CoarsenMode>,
+    expanded_span_ids: Option<Vec<String>>,
+    max_refs: Option<usize>,
+    pinned_refs: Option<Vec<String>>,
+    collapse_linear_runs: Option<bool>,
+    expanded_runs: Option<Vec<String>>,
+    viewport_rows: Option<usize>,
+) -> Result<CommitGraphWirePayload, CommandError> {
     {
         // One row over the cap: the extra row is the has_more probe and is
         // dropped before lanes are solved. This arithmetic and the reader's
@@ -997,8 +1058,8 @@ pub(super) fn commit_graph_page_full(
                         .ok()
                         .and_then(|mut cache| cache.touch_by_token(&repo_path, view, known))
                 });
-                return Ok(CommitGraphPayload {
-                    rows: Vec::new(),
+                return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                    graph: SolvedGraph::default(),
                     head_id,
                     refs: Vec::new(),
                     has_more: false,
@@ -1014,7 +1075,7 @@ pub(super) fn commit_graph_page_full(
                     handle: cached_meta.as_ref().map(|s| s.handle.clone()),
                     total_rows: cached_meta.as_ref().map(|s| s.rows.len()),
                     max_lane: cached_meta.as_ref().map(|s| s.max_lane),
-                });
+                }));
             }
         }
 
@@ -1092,8 +1153,8 @@ pub(super) fn commit_graph_page_full(
                         )
                     });
                     notes.notices.extend(cached_notices);
-                    return Ok(CommitGraphPayload {
-                        rows: Vec::new(),
+                    return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                        graph: SolvedGraph::default(),
                         head_id,
                         refs,
                         has_more: false,
@@ -1107,7 +1168,7 @@ pub(super) fn commit_graph_page_full(
                         handle: viewport_rows.and(handle),
                         total_rows: None,
                         max_lane: None,
-                    });
+                    }));
                 }
             }
         }
@@ -1127,9 +1188,11 @@ pub(super) fn commit_graph_page_full(
                 let coarsen_after = coarsen_options.should_activate(effective_after);
                 let collapse_after = collapse_opts.should_collapse(effective_after);
                 let prefix_solved = if !coarsen_after && !collapse_after {
-                    LaneSolver::new(12).solve_incremental_prefix(
+                    LaneSolver::new(12).solve_incremental_prefix_sparse(
                         &prefix,
                         &cached.rows,
+                        cached.segments(),
+                        cached.max_end_prefix(),
                         max_commits,
                         &resolved_mainline.hint,
                         cached.metadata.mainline_id.as_deref(),
@@ -1146,7 +1209,7 @@ pub(super) fn commit_graph_page_full(
                     let new_probe_tail =
                         if prefix.len().saturating_add(cached.rows.len()) > max_commits {
                             let probe_old_idx = max_commits.saturating_sub(prefix.len());
-                            cached.rows.get(probe_old_idx).map(raw_from_visual_row)
+                            cached.rows.get(probe_old_idx).map(raw_from_solved_row)
                         } else {
                             cached.metadata.probe_tail.clone()
                         };
@@ -1230,21 +1293,27 @@ pub(super) fn commit_graph_page_full(
                                 Arc::new(updated_session)
                             };
 
-                            let (rows, handle, payload_total_rows, payload_max_lane) =
-                                if let Some(viewport_count) = viewport_rows {
-                                    let initial = session.slice(0, viewport_count.max(1));
-                                    (
-                                        initial.rows,
-                                        Some(session.handle.clone()),
-                                        Some(total_rows),
-                                        Some(max_lane),
-                                    )
-                                } else {
-                                    (session.rows.clone(), None, None, None)
-                                };
-
-                            return Ok(CommitGraphPayload {
-                                rows,
+                            if let Some(viewport_count) = viewport_rows {
+                                let initial = session.slice(0, viewport_count.max(1));
+                                return Ok(CommitGraphWirePayload::Dense(CommitGraphPayload {
+                                    rows: initial.rows,
+                                    head_id,
+                                    refs,
+                                    has_more: new_has_more,
+                                    warnings: notes.warnings,
+                                    notices: notes.notices,
+                                    mainline_id: new_mainline_id,
+                                    mainline_name: new_mainline_name,
+                                    graph_token,
+                                    unchanged: false,
+                                    window_unchanged: false,
+                                    handle: Some(session.handle.clone()),
+                                    total_rows: Some(total_rows),
+                                    max_lane: Some(max_lane),
+                                }));
+                            }
+                            return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                                graph: session.to_solved_graph(),
                                 head_id,
                                 refs,
                                 has_more: new_has_more,
@@ -1255,10 +1324,10 @@ pub(super) fn commit_graph_page_full(
                                 graph_token,
                                 unchanged: false,
                                 window_unchanged: false,
-                                handle,
-                                total_rows: payload_total_rows,
-                                max_lane: payload_max_lane,
-                            });
+                                handle: None,
+                                total_rows: None,
+                                max_lane: None,
+                            }));
                         }
                         Err(prior_back) => {
                             // Tail-truncation dangling-tail conflict: reconstruct
@@ -1278,7 +1347,7 @@ pub(super) fn commit_graph_page_full(
                                     .rows
                                     .iter()
                                     .take(remaining)
-                                    .map(raw_from_visual_row),
+                                    .map(raw_from_solved_row),
                             );
                             if spliced.len() < fetch_limit {
                                 if let Some(probe) = prior_back.metadata.probe_tail.as_ref() {
@@ -1303,7 +1372,7 @@ pub(super) fn commit_graph_page_full(
                     );
                     spliced.extend(prefix);
                     let remaining = fetch_limit.saturating_sub(spliced.len());
-                    spliced.extend(cached.rows.iter().take(remaining).map(raw_from_visual_row));
+                    spliced.extend(cached.rows.iter().take(remaining).map(raw_from_solved_row));
                     if spliced.len() < fetch_limit {
                         if let Some(probe) = cached.metadata.probe_tail.as_ref() {
                             spliced.push(probe.clone());
@@ -1388,8 +1457,8 @@ pub(super) fn commit_graph_page_full(
                     )
                 });
                 notes.notices.extend(cached_notices);
-                return Ok(CommitGraphPayload {
-                    rows: Vec::new(),
+                return Ok(CommitGraphWirePayload::Sparse(SolvedCommitGraphPayload {
+                    graph: SolvedGraph::default(),
                     head_id,
                     refs,
                     has_more: false,
@@ -1403,7 +1472,7 @@ pub(super) fn commit_graph_page_full(
                     handle: viewport_rows.and(handle),
                     total_rows: None,
                     max_lane: None,
-                });
+                }));
             }
         }
         let probe_tail =
@@ -1411,18 +1480,19 @@ pub(super) fn commit_graph_page_full(
         let prior_rows = cached_session
             .as_deref()
             .map_or(&[][..], |s| s.rows.as_slice());
-        let (mut payload, frontier, assembly_notices) = assemble_commit_graph_full_with_row_hints(
-            raw_commits,
-            max_commits,
-            &post_filter,
-            refs,
-            default_branch.as_deref(),
-            head_id,
-            notes,
-            prior_rows,
-            &coarsen_options,
-            &collapse_opts,
-        );
+        let (mut payload, frontier, assembly_notices) =
+            assemble_commit_graph_full_solved_with_row_hints(
+                raw_commits,
+                max_commits,
+                &post_filter,
+                refs,
+                default_branch.as_deref(),
+                head_id,
+                notes,
+                prior_rows,
+                &coarsen_options,
+                &collapse_opts,
+            );
         // Drop reference to prior session before inserting the replacement.
         drop(cached_session);
 
@@ -1465,39 +1535,41 @@ pub(super) fn commit_graph_page_full(
                 window_hash: window.unwrap_or(0),
                 frontier: Some(frontier),
             };
-            let total_rows = payload.rows.len();
+            let total_rows = payload.graph.rows.len();
             if let Some(viewport_count) = viewport_rows {
                 let slice_count = viewport_count.max(1);
                 if let Ok(mut cache) = global_graph_cache().lock() {
-                    let full_rows = std::mem::take(&mut payload.rows);
-                    let session = cache.insert_with_metadata(
+                    let full_graph = std::mem::take(&mut payload.graph);
+                    let session = cache.insert_solved_with_metadata(
                         SessionKey {
                             repo_path,
                             view_key: view,
                             graph_token: payload.graph_token.clone(),
                         },
-                        full_rows,
+                        full_graph,
                         metadata,
                     );
                     let initial = session.slice(0, slice_count);
-                    payload.rows = initial.rows;
-                    payload.handle = Some(session.handle.clone());
-                    payload.total_rows = Some(total_rows);
-                    payload.max_lane = Some(session.max_lane);
+                    let mut dense = payload.into_payload();
+                    dense.rows = initial.rows;
+                    dense.handle = Some(session.handle.clone());
+                    dense.total_rows = Some(total_rows);
+                    dense.max_lane = Some(session.max_lane);
+                    return Ok(CommitGraphWirePayload::Dense(dense));
                 }
             } else if let Ok(mut cache) = global_graph_cache().lock() {
-                cache.insert_with_metadata(
+                cache.insert_solved_with_metadata(
                     SessionKey {
                         repo_path,
                         view_key: view,
                         graph_token: payload.graph_token.clone(),
                     },
-                    payload.rows.clone(),
+                    payload.graph.clone(),
                     metadata,
                 );
             }
         }
-        Ok(payload)
+        Ok(CommitGraphWirePayload::Sparse(payload))
     }
 }
 

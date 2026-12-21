@@ -12,15 +12,18 @@ pub mod session_cache;
 pub mod simplify;
 
 pub use assemble::{
-    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_with_row_hints,
-    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_hints,
-    assemble_commit_graph_with_options, decode_commit_graph_payload, encode_commit_graph_payload,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
+    assemble_commit_graph_full_solved_with_row_hints, assemble_commit_graph_full_with_row_hints,
+    assemble_commit_graph_solved, assemble_commit_graph_with_coarsening,
+    assemble_commit_graph_with_hints, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, encode_commit_graph_payload, encode_solved_commit_graph_payload,
     resolve_mainline_hint, CommitGraphPayload, GraphNotes, ResolvedMainline,
-    MAINLINE_NAME_FALLBACKS,
+    SolvedCommitGraphPayload, MAINLINE_NAME_FALLBACKS,
 };
 pub use binary::{
     decode_commit_graph_slice, decode_graph_binary, encode_commit_graph_slice, encode_graph_binary,
-    BinaryGraphError, DecodedCommitGraph, GraphPayloadMeta, LaneSegment,
+    encode_solved_graph_binary, BinaryGraphError, DecodedCommitGraph, GraphPayloadMeta,
+    LaneSegment,
 };
 pub use coarsen::{
     coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
@@ -31,9 +34,9 @@ pub use collapse::{
     DEFAULT_COLLAPSE_THRESHOLD,
 };
 pub use lane_solver::{
-    mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneSolver, MainlineHint,
-    PrefixSolveResult, RawCommitNode, SolverFrontier, VisualCommitRow, MAINLINE_COLOR,
-    MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
+    mainline_chain_ids, IntoCommitVec, LaneConnection, LaneHint, LaneRowHint, LaneSolver,
+    MainlineHint, PrefixSolveResult, RawCommitNode, SolvedCommitRow, SolvedGraph, SolverFrontier,
+    VisualCommitRow, MAINLINE_COLOR, MAINLINE_COLUMN, MAX_PREFIX_CONVERGENCE_ROWS, UNKNOWN_PARENT,
 };
 pub use ref_scope::{
     bounded_ref_cap_notice, decoration_patterns, hidden_ref_namespaces, hidden_ref_warning,

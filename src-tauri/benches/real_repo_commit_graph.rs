@@ -29,6 +29,7 @@
 mod common;
 
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use common::fixture::{git, trust_repo};
 use common::{interleave, Case, Report, Sample};
@@ -36,8 +37,8 @@ use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::engine::git_cli::git_text;
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::graph::{
-    assemble_commit_graph, CommitGraphPayload, GraphNotes, LaneSolver, MainlineHint, RawCommitNode,
-    RefScope,
+    assemble_commit_graph, encode_graph_binary, encode_solved_graph_binary, CommitGraphPayload,
+    GraphNotes, GraphPayloadMeta, LaneSolver, MainlineHint, RawCommitNode, RefScope,
 };
 
 const PINNED_OSS_REPO_URL: &str = "https://github.com/python/cpython.git";
@@ -166,6 +167,16 @@ fn main() {
             .collect(),
         fallback_tip: gp_commits.first().map(|c| c.id.clone()),
     };
+    let gp_solved = LaneSolver::new(12).solve_sparse_with_mainline(gp_commits.clone(), &gp_hint);
+    let gp_meta = GraphPayloadMeta {
+        head_id: gp_commits.first().map(|c| c.id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_solved_graph_binary(&gp_solved, &gp_meta),
+        encode_graph_binary(&gp_payload.rows, &gp_meta),
+        "gitpulse sparse binary encoding parity check failed"
+    );
 
     let oss_payload = assemble(&oss_commits);
     let oss_bytes = serde_json::to_vec(&oss_payload).expect("serialize 100k OSS payload");
@@ -177,6 +188,17 @@ fn main() {
             .collect(),
         fallback_tip: oss_commits.first().map(|c| c.id.clone()),
     };
+    let oss_solved = LaneSolver::new(12).solve_sparse_with_mainline(oss_commits.clone(), &oss_hint);
+    let oss_dense_rows = oss_solved.to_visual_rows();
+    let oss_meta = GraphPayloadMeta {
+        head_id: oss_commits.first().map(|c| c.id.clone()),
+        ..Default::default()
+    };
+    assert_eq!(
+        encode_solved_graph_binary(&oss_solved, &oss_meta),
+        encode_graph_binary(&oss_dense_rows, &oss_meta),
+        "oss_100k sparse binary encoding parity check failed"
+    );
 
     // Interleaved null A/A pair to establish the host noise floor in nanoseconds.
     let null_cases = vec![
@@ -246,22 +268,96 @@ fn main() {
     }));
 
     cases.push(Case::new("gitpulse lane_solve", || {
-        let rows = LaneSolver::new(12).solve_with_mainline(gp_commits.clone(), &gp_hint);
+        let owned = gp_commits.clone();
+        let started = Instant::now();
+        let rows = LaneSolver::new(12).solve_with_mainline(owned, &gp_hint);
+        let elapsed = started.elapsed();
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         std::hint::black_box(&rows);
         Sample::default()
+            .elapsed(elapsed)
             .counter("rows", rows.len() as u64)
             .counter("connections", connections as u64)
             .metric("noise_floor_ns", noise_floor_ns)
             .metric("ab_interleaved", 1.0)
     }));
     cases.push(Case::new("oss_100k lane_solve", || {
-        let rows = LaneSolver::new(12).solve_with_mainline(oss_commits.clone(), &oss_hint);
+        let owned = oss_commits.clone();
+        let started = Instant::now();
+        let rows = LaneSolver::new(12).solve_with_mainline(owned, &oss_hint);
+        let elapsed = started.elapsed();
         let connections: usize = rows.iter().map(|r| r.connections.len()).sum();
         std::hint::black_box(&rows);
         Sample::default()
+            .elapsed(elapsed)
             .counter("rows", rows.len() as u64)
             .counter("connections", connections as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("gitpulse lane_solve_sparse", || {
+        let owned = gp_commits.clone();
+        let started = Instant::now();
+        let solved = LaneSolver::new(12).solve_sparse_with_mainline(owned, &gp_hint);
+        let elapsed = started.elapsed();
+        let connections: usize = solved.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&solved);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", solved.rows.len() as u64)
+            .counter("segments", solved.segments.len() as u64)
+            .counter("connections", connections as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("oss_100k lane_solve_sparse", || {
+        let owned = oss_commits.clone();
+        let started = Instant::now();
+        let solved = LaneSolver::new(12).solve_sparse_with_mainline(owned, &oss_hint);
+        let elapsed = started.elapsed();
+        let connections: usize = solved.rows.iter().map(|r| r.connections.len()).sum();
+        std::hint::black_box(&solved);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", solved.rows.len() as u64)
+            .counter("segments", solved.segments.len() as u64)
+            .counter("connections", connections as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("gitpulse binary_encode_dense", || {
+        let out = encode_graph_binary(&gp_payload.rows, &gp_meta);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", gp_payload.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("gitpulse binary_encode_sparse", || {
+        let out = encode_solved_graph_binary(&gp_solved, &gp_meta);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", gp_solved.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("oss_100k binary_encode_dense", || {
+        let out = encode_graph_binary(&oss_dense_rows, &oss_meta);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", oss_dense_rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
+            .metric("noise_floor_ns", noise_floor_ns)
+            .metric("ab_interleaved", 1.0)
+    }));
+    cases.push(Case::new("oss_100k binary_encode_sparse", || {
+        let out = encode_solved_graph_binary(&oss_solved, &oss_meta);
+        std::hint::black_box(&out);
+        Sample::default()
+            .counter("rows", oss_solved.rows.len() as u64)
+            .counter("payload_bytes", out.len() as u64)
             .metric("noise_floor_ns", noise_floor_ns)
             .metric("ab_interleaved", 1.0)
     }));
