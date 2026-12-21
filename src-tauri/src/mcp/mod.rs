@@ -7771,6 +7771,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     );
                 }
                 let op = if a.force_busy.unwrap_or(false) {
+                    a2a::refuse_forced_close(&repo_path, Some(a.child_session_id.trim()))?;
                     "teardown:terminal:force"
                 } else {
                     "teardown:terminal"
@@ -9266,6 +9267,18 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
         );
     }
 
+    if force_busy && !dry_run {
+        let target = a
+            .terminal_session_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if mode == "idle_repo_sessions" {
+            a2a::refuse_forced_close(&a.repo_path, None)?;
+        } else if target.is_some() {
+            a2a::refuse_forced_close(&a.repo_path, target)?;
+        }
+    }
     if !dry_run {
         if let Some(pid) = a
             .peer_id

@@ -1694,6 +1694,32 @@ pub(super) fn require_caller_is(repo_path: &str, from_peer: &str) -> Result<(), 
     refuse_spoofed_sender(&caller, &reconciled, from_peer.trim())
 }
 
+/// Refuses `force_busy` on a terminal that another live agent session is running in:
+/// `target`, or any terminal of the repository when `None`. Without force the desktop
+/// already leaves a busy session alone unless the caller spawned it.
+pub(super) fn refuse_forced_close(repo_path: &str, target: Option<&str>) -> Result<(), String> {
+    let caller = resolve_caller_identity();
+    let reconciled =
+        agent_bus::list_reconciled_peers(repo_path).map_err(CommandError::into_message)?;
+    let held = reconciled.iter().find(|p| {
+        p.record.provider_session_id.is_some()
+            && matches!(p.liveness.as_str(), "live" | "unknown")
+            && p.record
+                .terminal_session_id
+                .as_deref()
+                .is_some_and(|t| target.is_none_or(|wanted| wanted == t))
+            && !caller_is_peer_process(&caller, p)
+    });
+    match held {
+        Some(p) => Err(format!(
+            "force_close_refused: agent '{}' is running in terminal session {}; ask it to finish, or close it without force_busy once it is idle",
+            p.record.peer_id,
+            p.record.terminal_session_id.as_deref().unwrap_or_default()
+        )),
+        None => Ok(()),
+    }
+}
+
 pub(crate) fn handle_agent_send(a: super::AgentSendArgs) -> Result<Value, String> {
     crate::repository_trust::require(Path::new(&a.repo_path))
         .map_err(CommandError::into_message)?;
@@ -4299,6 +4325,24 @@ mod unit_tests {
             })
             .expect_err("claim transfer by victim alias must be refused");
             assert!(err.contains("sender_spoof_refused"), "alias={alias}: {err}");
+        }
+
+        // Forcing its busy terminal closed is refused by id and in a sweep; another
+        // terminal is not its business.
+        assert!(refuse_forced_close(&repo_str, Some("term-other")).is_ok());
+        for (tool, args) in [
+            (
+                "waylode_session_teardown",
+                json!({"repo_path": repo_str, "terminal_session_id": "term-victim-alias", "force_busy": true}),
+            ),
+            (
+                "waylode_session_teardown",
+                json!({"repo_path": repo_str, "mode": "idle_repo_sessions", "force_busy": true}),
+            ),
+        ] {
+            let err = super::super::handle_tool_call(tool, &args)
+                .expect_err("another live agent's terminal must not be forced closed");
+            assert!(err.contains("force_close_refused"), "{args}: {err}");
         }
 
         // 4. waylode_session_teardown with peer_id refuses spoofed caller and allows owning caller.
