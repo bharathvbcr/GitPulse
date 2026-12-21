@@ -443,9 +443,25 @@ export function parseLinuxProcStatmRssMib(text, pageSizeBytes = 4096) {
 
 /**
  * Discovers a renderer PID from `ps -eo pid=,ppid=,comm=,args=` output.
+ *
+ * For `xterm-webgl`, enforces strict renderer process discovery: when
+ * `options.parentPid` is provided, waits for a real WebKit (`WebKit.WebContent`
+ * or `WebKitWebProcess`) or Chromium (`--type=renderer`) child process rather
+ * than falling back immediately to `options.parentPid`. On macOS WKWebView,
+ * `WebKit.WebContent` is an XPC service parented to `launchd` (PID 1); passing
+ * `options.allowUnparentedWebKit: true` with `options.excludePids` matches
+ * only newly spawned `WebKit.WebContent` processes while still never locking
+ * onto `options.parentPid`.
+ *
  * @param {"gpui" | "xterm-webgl"} arm
  * @param {string} psOutput
- * @param {{ parentPid?: number, sessionHint?: string, preferredPid?: number }} [options]
+ * @param {{
+ *   parentPid?: number,
+ *   sessionHint?: string,
+ *   preferredPid?: number,
+ *   excludePids?: Iterable<number>,
+ *   allowUnparentedWebKit?: boolean,
+ * }} [options]
  * @returns {number | null}
  */
 export function discoverRendererPid(arm, psOutput, options = {}) {
@@ -464,6 +480,8 @@ export function discoverRendererPid(arm, psOutput, options = {}) {
     });
   }
 
+  const excluded = new Set(options.excludePids ?? []);
+
   if (options.preferredPid) {
     const found = entries.find((e) => e.pid === options.preferredPid);
     if (found) return found.pid;
@@ -472,8 +490,8 @@ export function discoverRendererPid(arm, psOutput, options = {}) {
   if (arm === "gpui") {
     const candidates = entries.filter(
       (e) =>
-        e.comm.includes("waylode-gpui-term") ||
-        e.args.includes("waylode-gpui-term"),
+        !excluded.has(e.pid) &&
+        (e.comm.includes("waylode-gpui-term") || e.args.includes("waylode-gpui-term")),
     );
     if (options.sessionHint) {
       const exact = candidates.find((e) => e.args.includes(options.sessionHint ?? ""));
@@ -482,13 +500,15 @@ export function discoverRendererPid(arm, psOutput, options = {}) {
     return candidates.length > 0 ? candidates[candidates.length - 1].pid : null;
   }
 
-  // xterm-webgl: prefer child renderer of parentPid if known, else WebKit WebContent
-  // (macOS WKWebView / Linux WebKitGTK) or Chromium renderer process.
-  const isRenderer = (/** @type {{ comm: string, args: string }} */ e) =>
+  // xterm-webgl: strictly require a WebKit WebContent/WebProcess (macOS WKWebView
+  // or Linux WebKitGTK) or Chromium renderer process; never fall back to parentPid.
+  const isWebKitRenderer = (/** @type {{ comm: string, args: string }} */ e) =>
     e.args.includes("WebKit.WebContent") ||
     e.comm.includes("WebKitWebProcess") ||
-    e.args.includes("WebKitWebProcess") ||
-    e.args.includes("--type=renderer");
+    e.args.includes("WebKitWebProcess");
+
+  const isRenderer = (/** @type {{ comm: string, args: string }} */ e) =>
+    isWebKitRenderer(e) || e.args.includes("--type=renderer");
 
   if (options.parentPid) {
     const descendants = new Set([options.parentPid]);
@@ -502,12 +522,24 @@ export function discoverRendererPid(arm, psOutput, options = {}) {
         }
       }
     }
-    const childRenderers = entries.filter((e) => descendants.has(e.pid) && isRenderer(e));
+    const childRenderers = entries.filter(
+      (e) =>
+        e.pid !== options.parentPid &&
+        !excluded.has(e.pid) &&
+        descendants.has(e.pid) &&
+        isRenderer(e),
+    );
     if (childRenderers.length > 0) return childRenderers[childRenderers.length - 1].pid;
-    if (entries.some((e) => e.pid === options.parentPid)) return options.parentPid;
+    if (options.allowUnparentedWebKit) {
+      const unparented = entries.filter(
+        (e) => e.pid !== options.parentPid && !excluded.has(e.pid) && isWebKitRenderer(e),
+      );
+      if (unparented.length > 0) return unparented[unparented.length - 1].pid;
+    }
+    return null;
   }
 
-  const allRenderers = entries.filter(isRenderer);
+  const allRenderers = entries.filter((e) => !excluded.has(e.pid) && isRenderer(e));
   return allRenderers.length > 0 ? allRenderers[allRenderers.length - 1].pid : null;
 }
 
@@ -1314,6 +1346,85 @@ function createFrameProbeDriver(stdin, stdout) {
 }
 
 /**
+ * Performs a bounded `DSR` (`CSI 6 n`) live-readiness handshake on the PTY so
+ * workload probes never begin before the renderer has completed live attach
+ * (and, for `waylode-gpui-term`, finished `feed_replay`, which suppresses VT
+ * query replies during historical replay).
+ *
+ * Positions the cursor at `(2, 3)` before each `DSR` probe and ignores
+ * `CSI 1 ; 1 R` (`HOME_REPORT`) replies because `waylode-ptyd`'s
+ * `cursor_query.rs` synthesizes `\x1b[1;1R` whenever no live terminal view is
+ * attached yet. Only a real attached terminal emulator moves the cursor and
+ * reports a non-home position (`\x1b[2;3R`).
+ *
+ * After the first live `CPR` reply arrives, briefly drains any in-flight
+ * duplicate reply during `settleMs` so stale replies cannot skew the
+ * subsequent `createDsrProbe` or `createFrameProbeDriver` measurements.
+ *
+ * @param {import("node:events").EventEmitter} stdin
+ * @param {{ write: (chunk: string) => unknown }} stdout
+ * @param {{ timeoutMs?: number, probeIntervalMs?: number, settleMs?: number }} [options]
+ * @returns {Promise<{ ready: true, replies: number, elapsedMs: number }>}
+ */
+export async function waitForLiveDsrReady(stdin, stdout, options = {}) {
+  const timeoutMs = options.timeoutMs ?? 20_000;
+  const probeIntervalMs = options.probeIntervalMs ?? 50;
+  const settleMs = options.settleMs ?? 30;
+  const start = performance.now();
+  const deadline = start + timeoutMs;
+  let replies = 0;
+  let buffer = "";
+  const liveProbe = `\u001b[2;3H${DSR}`;
+
+  /** @param {Buffer | string} chunk */
+  const onData = (chunk) => {
+    buffer += Buffer.isBuffer(chunk) ? chunk.toString("latin1") : String(chunk);
+    const re = /\u001b\[(\d+);(\d+)R/g;
+    let lastEnd = 0;
+    let match;
+    while ((match = re.exec(buffer)) !== null) {
+      const row = Number(match[1]);
+      const col = Number(match[2]);
+      if (row !== 1 || col !== 1) {
+        replies += 1;
+      }
+      lastEnd = match.index + match[0].length;
+    }
+    if (lastEnd > 0) {
+      buffer = buffer.slice(lastEnd);
+    }
+    if (buffer.length > 1024) buffer = buffer.slice(-128);
+  };
+
+  stdin.on("data", onData);
+  try {
+    while (performance.now() < deadline) {
+      stdout.write(liveProbe);
+      const nextProbe = Math.min(deadline, performance.now() + probeIntervalMs);
+      while (replies === 0 && performance.now() < nextProbe) {
+        await new Promise((resolve) => setTimeout(resolve, 5));
+      }
+      if (replies > 0) {
+        if (settleMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, settleMs));
+        }
+        stdout.write("\u001b[H");
+        return {
+          ready: true,
+          replies,
+          elapsedMs: round4(performance.now() - start),
+        };
+      }
+    }
+    throw new Error(
+      `Timed out after ${timeoutMs}ms waiting for live DSR readiness handshake from attached terminal renderer`,
+    );
+  } finally {
+    stdin.off("data", onData);
+  }
+}
+
+/**
  * Runs inside the live `waylode-ptyd` PTY slave for one `(mode, arm)` run.
  * @param {Record<string, string>} args
  */
@@ -1338,8 +1449,8 @@ async function runWorkloadChild(args) {
   let payload = {};
   try {
     if (mode === "redraw") {
-      // Wait briefly for renderer attachment, then calibrate idle frame period.
-      await new Promise((resolve) => setTimeout(resolve, 400));
+      // Wait for live renderer attach and post-replay DSR reply before calibrating.
+      await waitForLiveDsrReady(stdin, stdout);
       const calProbe = createFrameProbeDriver(stdin, stdout);
       calProbe.start();
       await new Promise((resolve) => setTimeout(resolve, FRAME_CALIBRATE_MS));
@@ -1400,7 +1511,7 @@ async function runWorkloadChild(args) {
         dropped_frame_fraction: paced?.fraction ?? null,
       };
     } else if (mode === "flood") {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await waitForLiveDsrReady(stdin, stdout);
       const targetBytes = mib * 1024 * 1024;
       const dsr = createDsrProbe(stdin, stdout);
       const start = performance.now();
@@ -1425,6 +1536,7 @@ async function runWorkloadChild(args) {
         dsr_p95_ms: dsrSorted.length ? round4(percentileSorted(dsrSorted, 0.95)) : null,
       };
     } else if (mode === "idle") {
+      await waitForLiveDsrReady(stdin, stdout);
       stdout.write(`stage1-ab idle (${seconds}s)\r\n`);
       const start = performance.now();
       await new Promise((resolve) => setTimeout(resolve, seconds * 1000));
@@ -1566,10 +1678,13 @@ export async function startXtermWebglBridge(socketPath, cols, rows) {
       if (ws.readyState === WebSocket.OPEN) ws.send(new TextEncoder().encode(data));
     });
     ws.onmessage = (ev) => {
-      term.write(new Uint8Array(ev.data));
-    };
-    ws.onclose = () => {
-      try { window.close(); } catch {}
+      const chunk = new Uint8Array(ev.data);
+      const byteLength = chunk.byteLength;
+      term.write(chunk, () => {
+        if (ws.readyState === WebSocket.OPEN && byteLength > 0) {
+          ws.send(JSON.stringify({ op: "ack", bytes: byteLength }));
+        }
+      });
     };
   </script>
 </body>
@@ -1642,7 +1757,6 @@ export async function startXtermWebglBridge(socketPath, cols, rows) {
         client.onFrame((frame, payload) => {
           if (frame.kind === "output" && frame.session === sessionId && payload.length > 0) {
             socket.write(encodeWsFrame(0x2, payload));
-            void client.request({ op: "ack", session: sessionId, bytes: payload.length }).catch(() => {});
           } else if (
             (frame.kind === "end" && frame.session === sessionId) ||
             (frame.kind === "exit" &&
@@ -1698,7 +1812,23 @@ export async function startXtermWebglBridge(socketPath, cols, rows) {
           socket.end();
           return;
         }
-        if ((opcode === 0x1 || opcode === 0x2) && ptydClient && payload.length > 0) {
+        if (opcode === 0x1 && ptydClient && payload.length > 0) {
+          let handledControl = false;
+          try {
+            const msg = JSON.parse(payload.toString("utf8"));
+            if (msg && msg.op === "ack" && typeof msg.bytes === "number" && msg.bytes > 0) {
+              handledControl = true;
+              void ptydClient
+                .request({ op: "ack", session: sessionId, bytes: msg.bytes })
+                .catch(() => {});
+            }
+          } catch {
+            // Not JSON control frame; treat as raw terminal text input below.
+          }
+          if (!handledControl) {
+            void ptydClient.request({ op: "write", session: sessionId }, payload).catch(() => {});
+          }
+        } else if (opcode === 0x2 && ptydClient && payload.length > 0) {
           void ptydClient.request({ op: "write", session: sessionId }, payload).catch(() => {});
         }
       }
@@ -1796,6 +1926,72 @@ function readGpuiBuildInfo(gpuiBin) {
   return /** @type {{ build_profile: string, gpui_version: string, ptyd_protocol: number }} */ (
     JSON.parse(out)
   );
+}
+
+/** @param {string | undefined} override @returns {string} */
+function resolveTauriBinary(override) {
+  if (override) {
+    if (!existsSync(override)) {
+      throw new Error(`Tauri Waylode binary not found at ${override}`);
+    }
+    return override;
+  }
+  const candidates = [
+    path.join(REPO_ROOT, "src-tauri", "target", "release", "waylode"),
+    ...(process.platform === "darwin"
+      ? [
+          path.join(
+            REPO_ROOT,
+            "src-tauri",
+            "target",
+            "release",
+            "bundle",
+            "macos",
+            "Waylode.app",
+            "Contents",
+            "MacOS",
+            "waylode",
+          ),
+        ]
+      : []),
+    path.join(REPO_ROOT, "src-tauri", "target", "debug", "waylode"),
+  ];
+  for (const candidate of candidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  throw new Error(
+    `Waylode Tauri binary not found at ${candidates[0]}; build it with 'bun run build && cargo build --manifest-path src-tauri/Cargo.toml --release --bin waylode' or pass --tauri-bin <path> (or --xterm-browser <path> for standalone browser fallback)`,
+  );
+}
+
+/**
+ * Snapshots existing WebKit renderer PIDs so macOS WKWebView XPC discovery
+ * only matches the process spawned for the current run.
+ * @returns {Set<number>}
+ */
+function snapshotWebKitRendererPids() {
+  const pids = new Set();
+  try {
+    const psOut = execFileSync("ps", ["-eo", "pid=,ppid=,comm=,args="], { encoding: "utf8" });
+    for (const rawLine of psOut.split("\n")) {
+      const line = rawLine.trim();
+      if (!line) continue;
+      const match = /^(\d+)\s+(\d+)\s+(\S+)\s*(.*)$/.exec(line);
+      if (!match) continue;
+      const comm = match[3];
+      const args = match[4] || comm;
+      if (
+        args.includes("WebKit.WebContent") ||
+        comm.includes("WebKitWebProcess") ||
+        args.includes("WebKitWebProcess")
+      ) {
+        pids.add(Number(match[1]));
+      }
+    }
+  } catch {
+    // Best-effort snapshot.
+  }
+  return pids;
 }
 
 /** @param {string | undefined} override @returns {string} */
@@ -1969,12 +2165,6 @@ export async function waitForFileOrAbort(filePath, timeoutMs, options = {}) {
         );
       }
       if (processMonitor?.isExited()) {
-        // On a clean exit (code 0), allow one brief tick in case the workload
-        // child wrote resultFile immediately before triggering renderer exit.
-        if (processMonitor.getCode() === 0 && processMonitor.getSignal() === null) {
-          await new Promise((resolve) => setTimeout(resolve, 50));
-          if (existsSync(filePath)) return;
-        }
         throw processMonitor.formatExitError(`waiting for ${filePath}`);
       }
       await new Promise((resolve) => setTimeout(resolve, 100));
@@ -2003,7 +2193,13 @@ async function waitForFile(filePath, timeoutMs) {
 /**
  * Polls `ps` to discover the renderer PID for an arm.
  * @param {"gpui" | "xterm-webgl"} arm
- * @param {{ parentPid?: number, sessionHint?: string, preferredPid?: number }} options
+ * @param {{
+ *   parentPid?: number,
+ *   sessionHint?: string,
+ *   preferredPid?: number,
+ *   excludePids?: Iterable<number>,
+ *   allowUnparentedWebKit?: boolean,
+ * }} options
  * @param {number} timeoutMs
  * @param {ReturnType<typeof createChildProcessMonitor> | null} [processMonitor]
  */
@@ -2067,7 +2263,9 @@ async function runLiveSuite(args) {
     );
   }
 
-  const browserBin = args.xtermPid ? null : findLiveBrowserBinary(args.xtermBrowser);
+  const useBrowserFallback = Boolean(args.xtermBrowser);
+  const tauriBin = args.xtermPid || useBrowserFallback ? null : resolveTauriBinary(args.tauriBin);
+  const browserBin = args.xtermPid || !useBrowserFallback ? null : findLiveBrowserBinary(args.xtermBrowser);
   const workDir = mkdtempSync(path.join(tmpdir(), "waylode-stage1-ab-"));
   const ptydDir = path.join(workDir, "ptyd");
   mkdirSync(ptydDir, { recursive: true });
@@ -2078,7 +2276,7 @@ async function runLiveSuite(args) {
     stdio: "ignore",
   });
 
-  const bridge = await startXtermWebglBridge(socketPath, cols, rows);
+  const bridge = useBrowserFallback ? await startXtermWebglBridge(socketPath, cols, rows) : null;
   /** @type {PtydUnixClient | null} */
   let controlClient = null;
   /** @type {AbRunRecord[]} */
@@ -2095,7 +2293,7 @@ async function runLiveSuite(args) {
       const resultFile = path.join(workDir, `${runTag}.json`);
       const durationSeconds = step.mode === "idle" ? args.idleSeconds : args.seconds;
 
-      bridge.clearError();
+      bridge?.clearError();
 
       // Connect controlClient only long enough to spawn the PTY session, then
       // release the single waylode-ptyd client slot before launching the renderer.
@@ -2138,12 +2336,15 @@ async function runLiveSuite(args) {
       /** @type {ReturnType<typeof createChildProcessMonitor> | null} */
       let rendererMonitor = null;
       /** @type {string | null} */
-      let browserProfileDir = null;
+      let profileDir = null;
       /** @type {number} */
       let rendererPid;
 
       try {
         if (step.arm === "gpui") {
+          // Intentionally omit `--exit-on-session-end` so `waylode-gpui-term`
+          // stays alive until after `sampleProcessTelemetry(rendererPid)`
+          // completes; `finally` terminates it cleanly.
           const gpuiArgs = [
             "--socket",
             socketPath,
@@ -2153,7 +2354,6 @@ async function runLiveSuite(args) {
             String(cols),
             "--rows",
             String(rows),
-            "--exit-on-session-end",
           ];
           if (!args.noAgent) gpuiArgs.push("--agent");
           rendererProc = spawn(gpuiBin, gpuiArgs, { stdio: ["ignore", "ignore", "pipe"] });
@@ -2166,26 +2366,61 @@ async function runLiveSuite(args) {
           );
         } else if (args.xtermPid) {
           rendererPid = Number(args.xtermPid);
-        } else {
-          browserProfileDir = path.join(workDir, `chrome-${idx}`);
-          mkdirSync(browserProfileDir, { recursive: true });
+        } else if (useBrowserFallback && bridge) {
+          profileDir = path.join(workDir, `chrome-${idx}`);
+          mkdirSync(profileDir, { recursive: true });
           const url = `http://127.0.0.1:${bridge.port}/?session=${encodeURIComponent(sessionId)}`;
           rendererProc = spawn(
             /** @type {string} */ (browserBin),
             [
-              `--user-data-dir=${browserProfileDir}`,
+              `--user-data-dir=${profileDir}`,
               "--no-first-run",
               "--no-default-browser-check",
               "--window-size=900,600",
               `--app=${url}`,
             ],
-            { stdio: "ignore" },
+            { stdio: ["ignore", "ignore", "pipe"] },
           );
           rendererMonitor = createChildProcessMonitor(rendererProc, "xterm-webgl browser");
           rendererPid = await waitForRendererPid(
             "xterm-webgl",
             { parentPid: rendererProc.pid },
             15_000,
+            rendererMonitor,
+          );
+        } else {
+          profileDir = path.join(workDir, `tauri-${idx}`);
+          const tauriConfigDir = path.join(profileDir, "config");
+          const tauriStateDir = path.join(profileDir, "state");
+          const tauriRuntimeDir = path.join(profileDir, "runtime");
+          mkdirSync(tauriConfigDir, { recursive: true });
+          mkdirSync(tauriStateDir, { recursive: true });
+          mkdirSync(tauriRuntimeDir, { recursive: true });
+          const existingWebKitPids = snapshotWebKitRendererPids();
+          rendererProc = spawn(/** @type {string} */ (tauriBin), [], {
+            stdio: ["ignore", "ignore", "pipe"],
+            env: {
+              ...process.env,
+              WAYLODE_STAGE1_BENCH_SESSION: sessionId,
+              WAYLODE_STAGE1_BENCH_SOCKET: socketPath,
+              WAYLODE_STAGE1_BENCH_COLS: String(cols),
+              WAYLODE_STAGE1_BENCH_ROWS: String(rows),
+              WAYLODE_PTYD: ptydBin,
+              WAYLODE_CONFIG_DIR: tauriConfigDir,
+              WAYLODE_STATE_DIR: tauriStateDir,
+              WAYLODE_RUNTIME_DIR: tauriRuntimeDir,
+              WAYLODE_SHELL_INTEGRATION: "0",
+            },
+          });
+          rendererMonitor = createChildProcessMonitor(rendererProc, "waylode tauri xterm");
+          rendererPid = await waitForRendererPid(
+            "xterm-webgl",
+            {
+              parentPid: rendererProc.pid,
+              excludePids: existingWebKitPids,
+              allowUnparentedWebKit: process.platform === "darwin",
+            },
+            20_000,
             rendererMonitor,
           );
         }
@@ -2234,7 +2469,9 @@ async function runLiveSuite(args) {
         if (rendererProc) {
           await terminateChildProcess(rendererProc);
         }
-        await bridge.closeActiveClients();
+        if (bridge) {
+          await bridge.closeActiveClients();
+        }
         try {
           controlClient = await connectPtydWithRetry(socketPath, "stage1-ab-controller");
           await controlClient.request({ op: "kill", session: sessionId }).catch(() => {});
@@ -2246,8 +2483,8 @@ async function runLiveSuite(args) {
             controlClient = null;
           }
         }
-        if (browserProfileDir) {
-          rmSync(browserProfileDir, { recursive: true, force: true });
+        if (profileDir) {
+          rmSync(profileDir, { recursive: true, force: true });
         }
       }
     }
@@ -2256,7 +2493,9 @@ async function runLiveSuite(args) {
       await controlClient.close();
       controlClient = null;
     }
-    await bridge.close();
+    if (bridge) {
+      await bridge.close();
+    }
     await terminateChildProcess(ptydProc);
     // Clean up temporary directory while preserving nothing stray in /tmp.
     if (existsSync(workDir)) {
@@ -2361,7 +2600,8 @@ async function main() {
         "  --rows <N>            Terminal rows (default: 24)",
         "  --ptyd-bin <path>     Path to waylode-ptyd binary",
         "  --gpui-bin <path>     Path to release waylode-gpui-term binary",
-        "  --xterm-browser <p>   Path to headed Chrome/Chromium binary for xterm.js WebGL",
+        "  --tauri-bin <path>    Path to Waylode Tauri binary for live xterm.js pane (default)",
+        "  --xterm-browser <p>   Opt-in standalone headed Chrome/Chromium fallback",
         "  --xterm-pid <pid>     Existing WebContent/renderer PID for xterm.js WebGL",
         "  --skip-build          Skip cargo build --release in crates/waylode-gpui-term",
         "  --json-out <path>     Output JSON report (default: docs/perf-data/stage1-ab-gpui-vs-xterm.json)",
