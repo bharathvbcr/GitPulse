@@ -442,6 +442,22 @@ required-features = ["research-watchdog"]
 name = "unix_agent_deliver"
 required-features = ["gui"]
 
+[[test]]
+name = "graph_placement"
+required-features = ["gui"]
+
+[[test]]
+name = "lane_solver_continuity"
+required-features = ["gui"]
+
+[[test]]
+name = "pr_preflight_order_mcp"
+required-features = ["gui"]
+
+[[test]]
+name = "rebase_range"
+required-features = ["gui"]
+
 [[example]]
 name = "waylode-semantic-collision"
 path = "examples/waylode-semantic-collision.rs"
