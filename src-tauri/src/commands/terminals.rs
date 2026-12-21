@@ -77,7 +77,7 @@ pub async fn cmd_terminal_spawn(
                 None => base,
             }
         };
-        enforce_terminal_spawn_preflight(
+        if let Err(error) = enforce_terminal_spawn_preflight(
             &repo_path,
             &checkout_for_resume,
             program.as_deref(),
@@ -85,7 +85,18 @@ pub async fn cmd_terminal_spawn(
             prompt.as_deref(),
             session_id.as_deref(),
             override_conflicts.unwrap_or(false),
-        )?;
+        ) {
+            if let Some(ref row_id) = reopen_row_id {
+                if state
+                    .session_ledger()
+                    .record_reopen_failure(row_id, error.message().to_owned())
+                    .is_some()
+                {
+                    state.session_ledger().emit_view(&app);
+                }
+            }
+            return Err(error);
+        }
         let env = if let Some(provider) = program.as_deref() {
             let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
                 provider.trim(),
@@ -928,8 +939,9 @@ pub async fn cmd_terminal_grant_to_parent(
 }
 
 /// Enforces 3-layer launch preflight for agent launchers spawned through
-/// `cmd_terminal_spawn`. Plain interactive shells (`Launcher::from_name` is
-/// `None`) remain ungated.
+/// `cmd_terminal_spawn`. Plain interactive shells (`None`, `"shell"`, or any
+/// arbitrary shell binary where `Launcher::from_name` is `None`) remain
+/// ungated.
 pub(crate) fn enforce_terminal_spawn_preflight(
     repo_path: &str,
     checkout_path: &std::path::Path,
@@ -942,20 +954,27 @@ pub(crate) fn enforce_terminal_spawn_preflight(
     let is_agent_launcher = program
         .map(str::trim)
         .and_then(crate::terminal::session_identity::Launcher::from_name)
-        .is_some();
+        .is_some_and(|l| l != crate::terminal::session_identity::Launcher::Shell);
     if !is_agent_launcher || override_conflicts {
         return Ok(());
     }
+    // Non-Git directories have no worktrees, claims, or branches to inspect.
+    let Some(git_root) = crate::engine::git_cli::find_git_root(checkout_path)
+        .or_else(|| crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path)))
+    else {
+        return Ok(());
+    };
+    let git_root_str = git_root.to_string_lossy().into_owned();
     let checkout_str = checkout_path.to_string_lossy().into_owned();
     let args_joined = args.map(|items| items.join(" ")).unwrap_or_default();
     let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
-        repo_path,
+        &git_root_str,
         &[],
         &[],
         &[prompt.unwrap_or(""), args_joined.as_str()],
     );
     let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: repo_path.to_string(),
+        repo_path: git_root_str,
         checkout_path: Some(checkout_str),
         target_branch: None,
         candidate_files: resolved_scope.candidate_files,
@@ -972,6 +991,11 @@ pub(crate) fn enforce_terminal_spawn_preflight(
             crate::engine::agent_bus::format_preflight_refusal(&verdict),
         )),
         Ok(_) => Ok(()),
+        Err(err)
+            if err.origin() == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired) =>
+        {
+            Err(err)
+        }
         Err(err) => Err(CommandError::typed(
             crate::ipc_error::IpcErrorKind::PreflightBlocked,
             format!(
@@ -1022,6 +1046,16 @@ mod preflight_tests {
             repo_path,
             repo.path(),
             Some("bash"),
+            None,
+            Some("Edit src/guarded.rs"),
+            None,
+            false,
+        )
+        .is_ok());
+        assert!(enforce_terminal_spawn_preflight(
+            repo_path,
+            repo.path(),
+            Some("shell"),
             None,
             Some("Edit src/guarded.rs"),
             None,
