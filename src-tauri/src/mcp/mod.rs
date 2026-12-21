@@ -7446,6 +7446,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     .map_err(CommandError::into_message)?;
             }
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.agent_id)?;
             let (claim, claim_conflicts) =
                 crate::engine::agent_bus::register_or_update_lane_with_conflicts(
                     &a.repo_path,
@@ -7470,6 +7471,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.agent_id)?;
             let released = crate::engine::agent_bus::release_lane(&a.repo_path, &a.agent_id)
                 .map_err(CommandError::into_message)?;
             Ok(json!({
@@ -7483,6 +7485,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("note");
             let message = crate::engine::agent_bus::post_thread_message(
                 &a.repo_path,
@@ -7829,6 +7832,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let kind = a.kind.as_deref().unwrap_or("ask");
             let effective_body =
                 if let Some(title) = a.title.as_deref().map(str::trim).filter(|t| !t.is_empty()) {
@@ -7919,6 +7923,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::withdraw_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7938,6 +7943,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             let message = crate::engine::agent_bus::answer_ask(
                 &a.repo_path,
                 crate::engine::agent_bus::MessageOrigin::Agent,
@@ -7980,6 +7986,7 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             crate::repository_trust::require(std::path::Path::new(&a.repo_path))
                 .map_err(CommandError::into_message)?;
             crate::harness::guard_command(&a.repo_path, &["git", "worktree", "list"])?;
+            a2a::require_caller_is(&a.repo_path, &a.from_agent)?;
             // Refuse before the lane claim, worktree creation, and task update below:
             // a kickoff that is refused at the post must not leave them behind.
             crate::engine::agent_bus::require_agent_sender(&a.from_agent)
@@ -9257,6 +9264,17 @@ fn handle_session_teardown(a: SessionTeardownArgs) -> Result<Value, String> {
             "waylode_session_teardown in 'single' mode requires at least one of terminal_session_id, run_id, or peer_id (or pass mode: 'idle_repo_sessions')"
                 .to_string(),
         );
+    }
+
+    if !dry_run {
+        if let Some(pid) = a
+            .peer_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            a2a::require_caller_is(&a.repo_path, pid)?;
+        }
     }
 
     let repo_root = crate::engine::git_cli::find_git_root(std::path::Path::new(&a.repo_path))
