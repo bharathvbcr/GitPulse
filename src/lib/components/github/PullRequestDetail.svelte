@@ -884,7 +884,7 @@
           >{preflightLoading ? "Checking…" : "Re-run"}</button>
         </div>
         {#if preflightError}
-          <div class="text-danger text-meta">{preflightError}</div>
+          <div role="alert" class="text-danger text-meta">{preflightError}</div>
         {:else if preflight}
           <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
             <span>tree: {preflight.working_tree_clean ? "clean" : `${preflight.dirty_files_count} dirty`}</span>
@@ -929,7 +929,7 @@
           >{effectivePrOrderLoading ? "Analyzing…" : "Refresh"}</button>
         </div>
         {#if effectivePrOrderError}
-          <div class="text-danger text-meta">{effectivePrOrderError}</div>
+          <div role="alert" class="text-danger text-meta">{effectivePrOrderError}</div>
         {:else if effectivePrOrder && !effectivePrOrder.available}
           <div class="text-warn text-meta">{effectivePrOrder.error || "Cross-PR ordering unavailable."}</div>
         {:else if effectivePrOrder}

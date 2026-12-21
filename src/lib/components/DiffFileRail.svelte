@@ -424,6 +424,7 @@
         aria-pressed={mode === "list"}
         data-active={mode === "list" ? "true" : "false"}
         title="Flat list, in the order git reports"
+        aria-label="Flat list view"
         onclick={() => (mode = "list")}
       >
         <Rows3 size={11} />
@@ -434,6 +435,7 @@
         aria-pressed={mode === "tree"}
         data-active={mode === "tree" ? "true" : "false"}
         title="Group by directory"
+        aria-label="Directory tree view"
         onclick={() => (mode = "tree")}
       >
         <ListTree size={11} />

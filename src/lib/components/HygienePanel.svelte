@@ -245,7 +245,7 @@
           {#if entry.path}<p class="break-all font-mono text-textMuted">{entry.path}</p>{/if}
           {#if entry.modified_at !== null}<p class="text-textMuted">Modified {new Date(entry.modified_at * 1000).toLocaleString()} · {Math.max(0, Math.floor((Date.now() / 1000 - entry.modified_at) / 86400))} days old</p>{/if}
           <p class="text-textMuted">{entry.note}</p>
-          {#if entry.error}<p class="text-warn">Unavailable: {entry.error}</p>{/if}
+          {#if entry.error}<p role="alert" class="text-warn">Unavailable: {entry.error}</p>{/if}
           {#if entry.action}<button class="gp-btn mt-2" disabled={busy || executing || scanning} onclick={() => preview(`${entry.confirm_only ? "backup" : "cache"}:${entry.id}`)}>{entry.action}…</button>{/if}
         </div>
       {/each}
