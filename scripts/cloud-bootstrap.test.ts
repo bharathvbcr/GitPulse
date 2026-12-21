@@ -702,6 +702,68 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(yaml).not.toMatch(/ghp_|sk-ant-|AKIA/);
   });
 
+  it("cloud-init.yaml embeds bootstrap.sh byte for byte", () => {
+    const yaml = readFileSync(cloudInit, "utf8");
+    // A repeated top-level key is invalid YAML; parsers that accept it keep only one.
+    for (const key of ["packages", "write_files", "runcmd"]) {
+      expect(yaml.match(new RegExp(`^${key}:$`, "gm")), key).toHaveLength(1);
+    }
+    const lines = yaml.split("\n");
+    const start = lines.findIndex((line) => line === "    content: |");
+    expect(start, "cloud-init.yaml has a write_files content block").toBeGreaterThan(-1);
+    const embedded: string[] = [];
+    for (const line of lines.slice(start + 1)) {
+      if (line !== "" && !line.startsWith("      ")) break;
+      embedded.push(line.slice(6));
+    }
+    while (embedded.length > 0 && embedded[embedded.length - 1] === "") embedded.pop();
+    const source = readFileSync(bootstrap, "utf8").replace(/\n+$/, "").split("\n");
+    expect(embedded).toEqual(source);
+  });
+
+  it("bootstrap.sh downloads, SHA-256 verifies, and installs manvi-proxy-bridge beside manvi", () => {
+    const s = sandbox();
+    const binDir = path.join(s.dir, "out-bin");
+    const mockAssets = path.join(s.dir, "mock-assets");
+    mkdirSync(mockAssets, { recursive: true });
+    const arch = process.arch === "arm64" ? "arm64" : "amd64";
+    const manviVer = "v0.2.0";
+    const manviAsset = `manvi-${manviVer}-linux-${arch}`;
+    const bridgeAsset = `manvi-proxy-bridge-${manviVer}-linux-${arch}`;
+    writeFileSync(path.join(mockAssets, manviAsset), "#!/bin/sh\necho manvi\n", { mode: 0o755 });
+    writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho bridge\n", { mode: 0o755 });
+
+    const sha = (p: string) =>
+      spawnSync("/bin/sh", ["-c", `sha256sum "${p}" | awk '{print $1}'`], { encoding: "utf8" }).stdout.trim();
+    const sums = `${sha(path.join(mockAssets, manviAsset))}  ${manviAsset}\n${sha(path.join(mockAssets, bridgeAsset))}  ${bridgeAsset}\n`;
+    writeFileSync(path.join(mockAssets, "SHA256SUMS"), sums, "utf8");
+
+    s.stub(
+      "curl",
+      `OUT=""\nURL=""\nwhile [ "$#" -gt 0 ]; do\n  case "$1" in\n    -o) OUT="$2"; shift 2 ;;\n    --max-time) shift 2 ;;\n    https://*) URL="$1"; shift ;;\n    *) shift ;;\n  esac\ndone\ncp "${mockAssets}/$(basename "$URL")" "$OUT"`,
+    );
+
+    const res = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", binDir, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
+    );
+    expect(res.status, res.stdout + res.stderr).toBe(0);
+    expect(existsSync(path.join(binDir, "manvi"))).toBe(true);
+    expect(existsSync(path.join(binDir, "manvi-proxy-bridge"))).toBe(true);
+
+    // A tampered bridge fails the whole install closed.
+    writeFileSync(path.join(mockAssets, bridgeAsset), "#!/bin/sh\necho tampered\n", { mode: 0o755 });
+    const badBin = path.join(s.dir, "out-bin-bad-bridge");
+    const bad = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", badBin, "--skip-waylode", "--skip-devmap", "--manvi-version", manviVer],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
+    );
+    expect(bad.status).not.toBe(0);
+    expect(existsSync(path.join(badBin, "manvi-proxy-bridge"))).toBe(false);
+  });
+
   it("bootstrap.sh downloads, SHA-256 verifies, and installs DevCouncil, Manvi, and manvi-proxy-bridge and fails closed on mismatch", () => {
     const s = sandbox();
     const arch = process.arch === "arm64" ? "arm64" : "amd64";
@@ -781,6 +843,35 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     );
     expect(bad.status).not.toBe(0);
     expect(existsSync(path.join(badBinDir, "manvi"))).toBe(false);
+
+    // A DevCouncil archive that does not match its .sha256 is refused.
+    const devBad = path.join(s.dir, "out-bin-bad-dev");
+    mkdirSync(devBad, { recursive: true });
+    writeFileSync(path.join(devDir, `${devArchive}.sha256`), `${"0".repeat(64)}  ${devArchive}\n`);
+    const devRefused = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", devBad, "--skip-waylode", "--skip-manvi", "--devmap-version", devmapVer],
+      {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: s.home, DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}` },
+      },
+    );
+    expect(devRefused.status).not.toBe(0);
+    expect(existsSync(path.join(devBad, "devmap"))).toBe(false);
+
+    // An empty checksum file verifies nothing, so it is refused, not passed.
+    writeFileSync(path.join(devDir, `${devArchive}.sha256`), "");
+    const devEmpty = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--bin-dir", devBad, "--skip-waylode", "--skip-manvi", "--devmap-version", devmapVer],
+      {
+        encoding: "utf8",
+        env: { PATH: "/usr/bin:/bin", HOME: s.home, DEVMAP_RELEASE_BASE: `file://${path.join(s.dir, "releases/devcouncil")}` },
+      },
+    );
+    expect(devEmpty.status).not.toBe(0);
+    expect(devEmpty.stderr).toMatch(/checksum file missing or empty/);
+    expect(existsSync(path.join(devBad, "devmap"))).toBe(false);
   });
 
   it("bootstrap.sh --from-source builds all 9 headless binaries", () => {
@@ -826,6 +917,50 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(readFileSync(goLog, "utf8")).toContain("./cmd/manvi");
   });
 
+  it("bootstrap.sh --from-source clones the pinned ref and fails closed when it cannot", () => {
+    const s = sandbox();
+    const gitLog = path.join(s.dir, "git.log");
+    // A git that clones only refs named in GOOD_REFS (one per line); any other
+    // --branch fails the way a missing tag does.
+    const goodRefs = path.join(s.dir, "good-refs");
+    s.stub(
+      "git",
+      `echo "$*" >> "${gitLog}"\nref=""\ndest=""\nwhile [ $# -gt 0 ]; do case "$1" in --branch) ref="$2"; shift 2;; clone|--depth) [ "$1" = --depth ] && shift; shift;; *) dest="$1"; shift;; esac; done\nif [ -z "$ref" ] || ! grep -qx "$ref" "${goodRefs}"; then echo "fatal: Remote branch $ref not found in upstream origin" >&2; exit 128; fi\nmkdir -p "$dest/src-tauri" "$dest/manvi"`,
+    );
+    s.stub(
+      "cargo",
+      `target_dir=""\nbins=""\nwhile [ $# -gt 0 ]; do case "$1" in --target-dir) target_dir="$2"; shift 2;; --bin) bins="$bins $2"; shift 2;; *) shift;; esac; done\nmkdir -p "$target_dir/release"\nfor b in $bins; do printf '#!/bin/sh\\n' > "$target_dir/release/$b"; chmod +x "$target_dir/release/$b"; done`,
+    );
+
+    // The pinned ref exists: it is what gets cloned, with --branch.
+    writeFileSync(goodRefs, "v9.9.9\n");
+    const okBin = path.join(s.dir, "ok-bin");
+    const ok = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--from-source", "--bin-dir", okBin, "--skip-devmap", "--skip-manvi", "--waylode-version", "v9.9.9"],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
+    );
+    expect(ok.status, ok.stderr).toBe(0);
+    expect(readFileSync(gitLog, "utf8")).toContain("--branch v9.9.9");
+    expect(existsSync(path.join(okBin, "wayloded"))).toBe(true);
+
+    // The pinned ref is missing: refuse, name the repo and the ref, clone
+    // nothing else and install nothing.
+    writeFileSync(gitLog, "");
+    const badBin = path.join(s.dir, "bad-bin");
+    const bad = spawnSync(
+      "/bin/sh",
+      [bootstrap, "--from-source", "--bin-dir", badBin, "--skip-devmap", "--skip-manvi", "--waylode-version", "v0.0.0-missing"],
+      { encoding: "utf8", env: { PATH: `${s.stubs}:/usr/bin:/bin`, HOME: s.home } },
+    );
+    expect(bad.status).not.toBe(0);
+    expect(bad.stderr).toMatch(/could not clone https:\/\/github\.com\/bharathvbcr\/GitPulse\.git at the pinned ref v0\.0\.0-missing/);
+    const clones = readFileSync(gitLog, "utf8").trim().split("\n");
+    expect(clones).toHaveLength(1);
+    expect(clones[0]).toContain("--branch v0.0.0-missing");
+    expect(existsSync(path.join(badBin, "wayloded"))).toBe(false);
+  });
+
   it("Containerfile.headless uses rust:1.100, copies workspace dirs, bundles manvi-proxy-bridge, omits openssh-server, and runs long-lived sleep infinity", () => {
     const df = readFileSync(containerfile, "utf8");
     const nonComments = df
@@ -834,7 +969,7 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
       .join("\n");
     expect(nonComments).toContain("rust:1.100-bookworm");
     for (const dir of ["src-tauri/crates", "src-tauri/vendored", "src-tauri/framework", "src-tauri/build_support"]) {
-      expect(nonComments, dir).toContain(dir);
+      expect(nonComments, dir).toContain(`COPY ${dir} ./${dir}`);
     }
     for (const bin of [
       "git",
@@ -856,6 +991,10 @@ describe.skipIf(process.platform === "win32")("scripts/cloud/bootstrap.sh, cloud
     expect(nonComments).not.toContain("SHA256SUMS.txt");
     expect(nonComments).toContain("--no-default-features");
     expect(nonComments).not.toMatch(/webkit2gtk|libgtk-3|xvfb|weston|tmux|openssh-server/i);
+    // Exec transport: no listener, no daemon, no key material in the image.
+    expect(nonComments).not.toMatch(/^\s*EXPOSE\b/m);
+    expect(nonComments).not.toMatch(/sshd|authorized_keys|ssh_host_|ssh-keygen|ENTRYPOINT/);
+    expect(nonComments).toMatch(/^USER waylode$/m);
     expect(nonComments).toContain('CMD ["sleep", "infinity"]');
     expect(nonComments).not.toContain('CMD ["--help"]');
   });

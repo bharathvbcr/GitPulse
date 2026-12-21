@@ -173,9 +173,12 @@ prepare_source_tree() {
     printf 'bootstrap.sh: --from-source requested but git is not installed\n' >&2
     return 1
   fi
-  if ! git clone --depth 1 --branch "$ref" "$repo_url" "$clone_dest" >/dev/null 2>&1; then
+  # Build exactly the pinned ref. A ref that cannot be cloned is an error,
+  # never a silent build of whatever the default branch holds today.
+  if ! git clone --depth 1 --branch "$ref" "$repo_url" "$clone_dest" >/dev/null; then
     rm -rf "$clone_dest"
-    git clone --depth 1 "$repo_url" "$clone_dest" >/dev/null
+    printf 'bootstrap.sh: --from-source could not clone %s at the pinned ref %s; refusing to build another revision\n' "$repo_url" "$ref" >&2
+    return 1
   fi
   printf '%s\n' "$clone_dest"
 }
