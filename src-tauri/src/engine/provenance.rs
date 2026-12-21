@@ -528,6 +528,35 @@ fn read_trailer_sessions_batch(
     .collect()
 }
 
+/// Trailer sessions for `shas` (lowercase commit ids), read in-process through
+/// `gix` where it can answer and through one `git cat-file --batch` for any it
+/// could not, so a freshness read spends no process on the trailer fallback
+/// (its process budget predates the fallback). Both paths parse with
+/// [`parse_raw_commit_trailer_session`].
+fn read_trailer_sessions(repo: &Path, shas: &[String]) -> HashMap<String, SessionEpisodeNote> {
+    let answered = match crate::engine::gix_pool::read_commit_objects(repo, shas, MAX_OUTPUT_BYTES)
+    {
+        Ok(Some(objects)) => objects,
+        Ok(None) | Err(_) => return read_trailer_sessions_batch(repo, shas),
+    };
+    let mut sessions = HashMap::with_capacity(answered.len());
+    let mut unanswered = Vec::new();
+    for sha in shas {
+        match answered.get(sha) {
+            Some(bytes) => {
+                if let Some(note) = parse_raw_commit_trailer_session(bytes) {
+                    sessions.insert(sha.to_ascii_lowercase(), note);
+                }
+            }
+            None => unanswered.push(sha.clone()),
+        }
+    }
+    if !unanswered.is_empty() {
+        sessions.extend(read_trailer_sessions_batch(repo, &unanswered));
+    }
+    sessions
+}
+
 /// Reads `Waylode-Session` / `Waylode-Actor` trailers from a single commit.
 pub(crate) fn read_commit_trailer_session(
     repo: &Path,
@@ -2840,7 +2869,7 @@ fn attach_sessions(repo: &Path, mut rows: Vec<ProvenanceFreshness>) -> Vec<Prove
     let trailer_sessions = if missing_for_trailers.is_empty() {
         HashMap::new()
     } else {
-        read_trailer_sessions_batch(repo, &missing_for_trailers)
+        read_trailer_sessions(repo, &missing_for_trailers)
     };
 
     for row in &mut rows {
@@ -4503,6 +4532,46 @@ mod batch_tests {
         assert_eq!(session.actor_kind, "claude");
         assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
         assert_eq!(session.window_ms, None);
+    }
+
+    /// The in-process trailer read answers exactly what the `cat-file --batch`
+    /// read does, spawns nothing, and falls back to the batch when `gix` is
+    /// refused.
+    #[test]
+    fn trailer_sessions_read_in_process_match_the_batch_and_spawn_nothing() {
+        let repo = Repo::new(1);
+        let mut shas = Vec::new();
+        for (n, message) in [
+            "feat: one\n\nWaylode-Session: sess-a\nWaylode-Actor: claude",
+            "feat: two, no trailer",
+            "feat: three\n\nWaylode-Session: sess-c",
+        ]
+        .iter()
+        .enumerate()
+        {
+            std::fs::write(repo.path().join(format!("t{n}.txt")), "x\n").unwrap();
+            repo.git(&["add", "."]);
+            repo.git(&["commit", "-m", message]);
+            shas.push(repo.rev("HEAD"));
+        }
+        let root = repo.path().canonicalize().unwrap();
+        let spawned = || crate::engine::process::spawn_log::spawns_in(&root).len();
+
+        let batch = read_trailer_sessions_batch(repo.path(), &shas);
+        assert_eq!(batch.len(), 2, "{batch:?}");
+
+        let before = spawned();
+        let in_process = read_trailer_sessions(repo.path(), &shas);
+        assert_eq!(spawned(), before, "the gix read must not spawn");
+        assert_eq!(in_process, batch);
+
+        let refused = crate::engine::process::with_forced_spawn_failure_of("cat-file", || {
+            read_trailer_sessions(repo.path(), &shas)
+        });
+        assert!(
+            refused.is_empty(),
+            "with gix refused the batch read runs, and its forced failure leaves no sessions"
+        );
     }
 
     #[test]
