@@ -56,6 +56,7 @@ pub struct McpDuplicateCheck {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DoctorReport {
     pub ok: bool,
+    pub install_method: String,
     pub fix_requested: bool,
     pub binaries: Vec<BinaryCheck>,
     pub stale_processes: Vec<StaleProcessCheck>,
@@ -682,6 +683,7 @@ pub fn build_doctor_report(fix: bool) -> DoctorReport {
 
     DoctorReport {
         ok,
+        install_method: crate::desktop::updater::detect_install_method().to_string(),
         fix_requested: fix,
         binaries,
         stale_processes,
@@ -706,6 +708,7 @@ pub fn run(fix: bool, json: bool) -> i32 {
             "Waylode Doctor ({})",
             if report.ok { "healthy" } else { "issues found" }
         );
+        let _ = writeln!(out, "Install Method: {}", report.install_method);
         let _ = writeln!(out, "\nBinaries:");
         for b in &report.binaries {
             let status = if b.installed { "OK" } else { "MISSING" };
