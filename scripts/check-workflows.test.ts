@@ -534,6 +534,7 @@ describe("check:workflows", () => {
     const sidecarPins = JSON.parse(
       readFileSync(fileURLToPath(new URL("../sidecar-pins.json", import.meta.url)), "utf8"),
     ) as {
+      dc_compat_rev?: string;
       manvi_rev?: string;
     };
 
@@ -543,6 +544,7 @@ describe("check:workflows", () => {
     expect(vendoredDevmapCommits.size, "VENDOR.json devmap-* crates must agree on one DevCouncil commit").toBe(1);
     const [manifestDevmapRev] = vendoredDevmapCommits;
     expect(manifestDevmapRev, "VENDOR.json devmap commit must be 40-char lowercase hex").toMatch(/^[0-9a-f]{40}$/);
+    expect(sidecarPins.dc_compat_rev, "sidecar-pins.json dc_compat_rev must match VENDOR.json devmap commit").toBe(manifestDevmapRev);
     expect(sidecarPins.manvi_rev, "sidecar-pins.json manvi_rev must be 40-char lowercase hex").toMatch(/^[0-9a-f]{40}$/);
 
     const files = ["ci.yml", "coverage.yml", "test-parallel.yml", "release.yml"];

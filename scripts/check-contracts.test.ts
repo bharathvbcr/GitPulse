@@ -52,7 +52,7 @@ describe("check-contracts", () => {
   it("passes on the real Waylode repository without sibling checkouts", () => {
     const res = checkContracts(REPO_ROOT);
     expect(res.ok, res.errors.join("\n")).toBe(true);
-    expect(res.version).toBe("1.0.0");
+    expect(res.version).toBe("1.1.0");
     expect(res.digest).toMatch(/^[0-9a-f]{64}$/);
   });
 
