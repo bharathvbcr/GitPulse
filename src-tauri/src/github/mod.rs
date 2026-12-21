@@ -3083,6 +3083,64 @@ pub(crate) fn parse_check_run_annotations(
     })
 }
 
+/// Collects check-run annotations via an injected page fetcher `(per_page, page)`.
+///
+/// GitHub's check-run annotations REST endpoint caps `per_page` at 50, so a
+/// single request cannot detect overflow via `per_page=51`. This requests page 1
+/// with `per_page = MAX_CHECK_RUN_ANNOTATIONS` and probes page 2 with the same
+/// `per_page` only when page 1 is full. If the page-2 probe fails transiently,
+/// the 50 page-1 annotations are preserved instead of discarded.
+fn collect_check_run_annotations<F>(
+    check_run_id: u64,
+    mut fetch_page: F,
+) -> CheckRunAnnotationsReport
+where
+    F: FnMut(usize, usize) -> Result<Vec<u8>, String>,
+{
+    let unavailable = |error: String| CheckRunAnnotationsReport {
+        available: false,
+        check_run_id,
+        annotations: Vec::new(),
+        truncated: false,
+        error: Some(bounded_error(error)),
+    };
+    let page1 = match fetch_page(MAX_CHECK_RUN_ANNOTATIONS, 1) {
+        Ok(bytes) => bytes,
+        Err(err) => return unavailable(err),
+    };
+    let mut report = match parse_check_run_annotations(check_run_id, &page1) {
+        Ok(report) => report,
+        Err(err) => return unavailable(err),
+    };
+    if !report.truncated && report.annotations.len() == MAX_CHECK_RUN_ANNOTATIONS {
+        // Keep `per_page = MAX_CHECK_RUN_ANNOTATIONS` on page 2 because GitHub
+        // computes offsets from `per_page` (`per_page=1&page=2` would return
+        // item 2 instead of item 51).
+        match fetch_page(MAX_CHECK_RUN_ANNOTATIONS, 2) {
+            Ok(page2) => match serde_json::from_slice::<Vec<GhCheckRunAnnotation>>(&page2) {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        report.truncated = true;
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        target: "github",
+                        "check-run {check_run_id} page-2 truncation probe could not be parsed: {err}"
+                    );
+                }
+            },
+            Err(err) => {
+                log::warn!(
+                    target: "github",
+                    "check-run {check_run_id} page-2 truncation probe failed: {err}"
+                );
+            }
+        }
+    }
+    report
+}
+
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 ///
 /// Always returns an explicit `available: false` report with a bounded error
@@ -3113,22 +3171,18 @@ pub fn fetch_check_run_annotations(
         Ok(None) => return unavailable("No GitHub remote configured".to_string()),
         Err(err) => return unavailable(err.into_message()),
     };
-    let per_page = MAX_CHECK_RUN_ANNOTATIONS + 1;
-    let endpoint = format!(
-        "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}",
-        remote.owner, remote.name
-    );
-    let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
-        Ok(out) => out,
-        Err(err) => return unavailable(err.into_message()),
-    };
-    if !output.success {
-        return unavailable(gh_api_error_message(&output));
-    }
-    match parse_check_run_annotations(check_run_id, &output.stdout) {
-        Ok(report) => report,
-        Err(err) => unavailable(err),
-    }
+    collect_check_run_annotations(check_run_id, |per_page, page| {
+        let endpoint = format!(
+            "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}&page={page}",
+            remote.owner, remote.name
+        );
+        let output = capture_gh_api(&remote, &endpoint, Duration::from_secs(30))
+            .map_err(CommandError::into_message)?;
+        if !output.success {
+            return Err(gh_api_error_message(&output));
+        }
+        Ok(output.stdout)
+    })
 }
 
 /// One pull request in detail, from `gh pr view`: what a reader needs before
@@ -7320,6 +7374,113 @@ mod non_ascii_tail_tests {
         // A null title is carried as empty text, not dropped with its entry.
         assert_eq!(anns[1].title, "");
         assert_eq!(anns[1].message, "unused import");
+    }
+
+    fn synthetic_annotation_page(count: usize, start_index: usize) -> Vec<u8> {
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                let idx = start_index + i;
+                serde_json::json!({
+                    "path": format!("src/file_{idx}.rs"),
+                    "start_line": idx + 1,
+                    "end_line": idx + 1,
+                    "annotation_level": "failure",
+                    "title": format!("err-{idx}"),
+                    "message": format!("diagnostic {idx}")
+                })
+            })
+            .collect();
+        serde_json::to_vec(&items).unwrap()
+    }
+
+    #[test]
+    fn collect_check_run_annotations_skips_page_two_when_under_limit() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(77, |per_page, page| {
+            calls.push((per_page, page));
+            Ok(synthetic_annotation_page(2, 0))
+        });
+        assert_eq!(calls, vec![(MAX_CHECK_RUN_ANNOTATIONS, 1)]);
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 77);
+        assert_eq!(report.annotations.len(), 2);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_exact_page_with_empty_page_two_is_not_truncated() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(88, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Ok(b"[]".to_vec()),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 88);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_probes_page_two_and_marks_truncated() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(99, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Ok(synthetic_annotation_page(1, MAX_CHECK_RUN_ANNOTATIONS)),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 99);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_keeps_page_one_when_page_two_probe_fails() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(101, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Err("transient GitHub API 502".to_string()),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 101);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
     }
 
     /// Moved from `tests/pr_preflight_order_mcp.rs`, which could not reach these
