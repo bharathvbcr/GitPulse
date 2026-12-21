@@ -894,6 +894,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_watch_repo,
             cmd_unwatch_repo,
             cmd_resolve_repo,
+            cmd_resolve_repo_paths_batch,
             cmd_repository_trust,
             cmd_grant_repository_trust,
             cmd_revoke_repository_trust,

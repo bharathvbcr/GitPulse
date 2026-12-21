@@ -60,7 +60,7 @@ describe("mutation names are derived from repoStore.ts", () => {
       "fetch",
     ];
     expect(floor.filter((name) => !names.has(name))).toEqual([]);
-    for (const read of ["refresh", "openRepo", "closeTab", "selectFileDiff", "trustRepo", "setAmending"]) {
+    for (const read of ["refresh", "openRepo", "closeTab", "selectFileDiff", "trustRepo", "setAmending", "setCommitTarget"]) {
       expect(names.has(read)).toBe(false);
     }
   });

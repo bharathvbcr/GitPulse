@@ -369,6 +369,7 @@
     "allow-cmd-resolve-git-root",
     "allow-cmd-resolve-path-target",
     "allow-cmd-resolve-repo",
+    "allow-cmd-resolve-repo-paths-batch",
     "allow-cmd-restack",
     "allow-cmd-restore-file-from-commit",
     "allow-cmd-restore-turn-checkpoint",

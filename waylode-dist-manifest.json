@@ -2,8 +2,8 @@
   "schema_version": 1,
   "expected_schemas": {
     "devmap_store_schema": 45,
-    "dc_store_schema": 11,
-    "workbench_schema": 19
+    "dc_store_schema": 12,
+    "workbench_schema": 20
   },
   "sidecars": {}
 }

@@ -255,6 +255,24 @@ describe("native shell integration", () => {
     expect(unlistenMenu).toHaveBeenCalledTimes(1);
     expect(unlistenOpenRepo).toHaveBeenCalledTimes(1);
     expect(unlistenOpenError).not.toHaveBeenCalled();
-    expect(unlistenDrag).not.toHaveBeenCalled();
+    expect(unlistenDrag).toHaveBeenCalledTimes(1);
+  });
+
+  it("registers native event listeners and drag-drop handler concurrently", async () => {
+    const started: string[] = [];
+    const resolvers: Array<() => void> = [];
+    vi.spyOn(tauriEvent, "listen").mockImplementation(
+      (channel: string) =>
+        new Promise<() => void>((resolve) => {
+          started.push(channel);
+          resolvers.push(() => resolve(() => {}));
+        }),
+    );
+
+    const pending = subscribeNativeShell(buildHandlers());
+    expect(started).toEqual(["gitpulse-menu", "gitpulse-open-repo", "gitpulse-open-error"]);
+    for (const resolve of resolvers) resolve();
+    const stop = await pending;
+    stop();
   });
 });

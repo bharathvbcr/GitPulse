@@ -2,7 +2,7 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { maviStore } from "../mavi/store.svelte";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
   import { repoStore } from "../stores/repoStore";
   import { harnessStore } from "../stores/harnessStore";
   import { handleTablistKeydown } from "../dom/tablist";
@@ -90,7 +90,7 @@
       $featureStore.disabled,
     ),
   );
-  let maviCounts = $derived(maviStore.attention());
+  let maviCounts = $derived(maviSummary.attention());
   let attention: AttentionContext = $derived({
     conflictedCount,
     verdictStatus: $harnessStore.lastVerdict?.status ?? null,

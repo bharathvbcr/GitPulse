@@ -2,9 +2,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { maviStore } from "../mavi/store.svelte";
-  import { showMaviThread } from "../mavi/navigate";
-  import { STATUS_LABEL, STATUS_PRIORITY } from "../mavi/threads";
+  import { maviSummary } from "../mavi/summaryFacade.svelte";
+  import { STATUS_LABEL } from "../mavi/threads";
   import { repoStore } from "../stores/repoStore";
   import { hostPlatform } from "../stores/platformStore";
   import { describeError } from "../ui/copy/describeFailure";
@@ -455,16 +454,12 @@
   });
 
   /** Mavi threads with a running agent, most urgent first: the pill lists every agent, not only terminals. */
-  let maviLive = $derived(
-    maviStore.records
-      .filter((record) => {
-        const phase = maviStore.summaryOf(record)?.phase;
-        return !!phase && phase !== "ended";
-      })
-      .map((record) => ({ key: record.key, title: record.title, status: maviStore.status(record) }))
-      .sort((a, b) => STATUS_PRIORITY.indexOf(a.status) - STATUS_PRIORITY.indexOf(b.status))
-      .slice(0, 6),
-  );
+  let maviLive = $derived(maviSummary.liveThreads());
+
+  function openMaviThread(key: string) {
+    closeMenu();
+    void import("../mavi/navigate").then(({ showMaviThread }) => showMaviThread(key));
+  }
 </script>
 
 <!-- Justified: pointer enter/leave keep the portaled menu open across
@@ -794,7 +789,7 @@
             type="button"
             class="gp-menu-item text-meta"
             title="Open this conversation in Mavi"
-            onclick={() => { closeMenu(); void showMaviThread(thread.key); }}
+            onclick={() => openMaviThread(thread.key)}
           >
             <MessagesSquare size={13} class="shrink-0 {thread.status === 'needs_you' ? 'text-warn' : 'text-accent'}" />
             <span class="min-w-0 flex-1 truncate">{thread.title}</span>

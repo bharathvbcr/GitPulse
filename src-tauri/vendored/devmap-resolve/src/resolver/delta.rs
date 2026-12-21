@@ -19,7 +19,7 @@
 //! 4. Recomputes fingerprints ONLY for touched buckets (and whole-table buckets
 //!    only for tables where at least one key fingerprint actually changed).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::hash::Hash;
 
 use devmap_extract::model::{
@@ -27,7 +27,7 @@ use devmap_extract::model::{
 };
 
 use super::deps::{self, BucketSet, DetHasher, Fingerprint, TrackedMap, TrackedSet};
-use super::snapshot::{DeltaIndexOutcome, FileIndexMeta};
+use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
 /// Languages whose per-file indexing is supported by `update_extractions_delta`.
@@ -512,9 +512,33 @@ fn stabilize_by_file<T, F: Fn(&T) -> &str>(vec: &mut [T], file_of: F) {
     }
 }
 
+/// Ephemeral per-file shared-table keys computed on demand for changed files
+/// during [`Resolver::update_extractions_delta`]. Never retained inside
+/// [`Resolver`] or serialized into snapshots.
+#[derive(Debug, Default)]
+struct SharedTableKeys {
+    symbol_index_keys: Vec<String>,
+    selector_keys: Vec<String>,
+    entry_name_keys: Vec<String>,
+    type_method_keys: Vec<(LangFamily, String, String)>,
+    type_field_keys: Vec<(LangFamily, String, String)>,
+    go_package_symbol_keys: Vec<(String, String, String)>,
+    go_package_method_keys: Vec<(String, String, String)>,
+    inert_value_keys: Vec<String>,
+}
+
 impl Resolver {
-    /// Compute [`FileIndexMeta`] for an already-indexed extraction.
-    pub(super) fn compute_file_index_meta(&self, ext: &Extraction) -> FileIndexMeta {
+    /// Compute lightweight [`FileSurfaceDigest`] for pre-flight delta validation.
+    pub(super) fn compute_file_surface_digest(ext: &Extraction) -> FileSurfaceDigest {
+        FileSurfaceDigest {
+            language: ext.language.clone(),
+            global_surface_hash: compute_global_surface_hash(ext),
+            exported_names_hash: compute_exported_names_hash(ext),
+        }
+    }
+
+    /// Compute the eight shared-table key lists contributed by `ext` on demand.
+    fn compute_shared_table_keys(&self, ext: &Extraction) -> SharedTableKeys {
         let family = LangFamily::from_lang(&ext.language);
         let mut symbol_index_keys: BTreeSet<String> = BTreeSet::new();
         let mut selector_keys: BTreeSet<String> = BTreeSet::new();
@@ -594,10 +618,7 @@ impl Resolver {
             inert_value_keys.push(k.clone());
         }
 
-        FileIndexMeta {
-            language: ext.language.clone(),
-            global_surface_hash: compute_global_surface_hash(ext),
-            exported_names_hash: compute_exported_names_hash(ext),
+        SharedTableKeys {
             symbol_index_keys: symbol_index_keys.into_iter().collect(),
             selector_keys: selector_keys.into_iter().collect(),
             entry_name_keys: entry_name_keys.into_iter().collect(),
@@ -635,17 +656,19 @@ impl Resolver {
 
     /// Apply a file-scoped delta update to this already-indexed [`Resolver`].
     ///
-    /// Removes prior contributions of `changed` and `deleted` files, inserts
-    /// new contributions of `changed`, and recomputes only mutated bucket
-    /// fingerprints.
+    /// Removes prior contributions of `changed` files (derived on demand from
+    /// `prior_changed`), inserts new contributions of `changed`, and recomputes
+    /// only mutated bucket fingerprints.
     ///
     /// If any invariant required for soundness is violated (new file added,
-    /// unsupported language, deleted file with global/structural impact, or
-    /// mutation of any cross-file global table), returns
-    /// [`DeltaIndexOutcome::FallbackRequired`] **without** mutating `self`.
+    /// missing or mismatched prior extraction for a changed file, unsupported
+    /// language, deleted file with global/structural impact, or mutation of any
+    /// cross-file global table), returns [`DeltaIndexOutcome::FallbackRequired`]
+    /// **without** mutating `self`.
     pub fn update_extractions_delta(
         &mut self,
         changed: &[Extraction],
+        prior_changed: &[Extraction],
         deleted: &[String],
     ) -> DeltaIndexOutcome {
         if !self.fingerprints_built
@@ -676,22 +699,43 @@ impl Resolver {
             ));
         }
 
+        let prior_by_path: HashMap<&str, &Extraction> = prior_changed
+            .iter()
+            .map(|ext| (ext.file_path.as_str(), ext))
+            .collect();
+
         // Pre-flight validation before mutating ANY table.
         let mut new_hashes: Vec<(u64, u64)> = Vec::with_capacity(changed.len());
+        let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
         for ext in changed {
-            let Some(old_meta) = self.file_index_meta.get(&ext.file_path) else {
+            let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
                     "new file added: {}",
                     ext.file_path
                 ));
             };
+            let Some(&prior_ext) = prior_by_path.get(ext.file_path.as_str()) else {
+                return DeltaIndexOutcome::FallbackRequired(format!(
+                    "prior extraction unavailable for {}",
+                    ext.file_path
+                ));
+            };
+            if prior_ext.language != old_digest.language
+                || compute_global_surface_hash(prior_ext) != old_digest.global_surface_hash
+                || compute_exported_names_hash(prior_ext) != old_digest.exported_names_hash
+            {
+                return DeltaIndexOutcome::FallbackRequired(format!(
+                    "prior extraction digest mismatch for {}",
+                    ext.file_path
+                ));
+            }
             if !is_delta_supported_language(&ext.language) {
                 return DeltaIndexOutcome::FallbackRequired(format!(
                     "unsupported language for delta index: {}",
                     ext.language
                 ));
             }
-            if ext.language != old_meta.language {
+            if ext.language != old_digest.language {
                 return DeltaIndexOutcome::FallbackRequired(format!(
                     "file language changed: {}",
                     ext.file_path
@@ -704,14 +748,14 @@ impl Resolver {
                 ));
             }
             let new_global_hash = compute_global_surface_hash(ext);
-            if new_global_hash != old_meta.global_surface_hash {
+            if new_global_hash != old_digest.global_surface_hash {
                 return DeltaIndexOutcome::FallbackRequired(format!(
                     "global surface mutated in {}",
                     ext.file_path
                 ));
             }
             let new_exported_hash = compute_exported_names_hash(ext);
-            if new_exported_hash != old_meta.exported_names_hash
+            if new_exported_hash != old_digest.exported_names_hash
                 && self.is_glob_reexport_target(&ext.file_path)
             {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -720,7 +764,15 @@ impl Resolver {
                 ));
             }
             new_hashes.push((new_global_hash, new_exported_hash));
+            prior_exts.push(prior_ext);
         }
+
+        // Compute prior shared-table keys on demand BEFORE mutating any table
+        // (including `entry_names` and `inert_values`).
+        let prior_keys: Vec<SharedTableKeys> = prior_exts
+            .iter()
+            .map(|ext| self.compute_shared_table_keys(ext))
+            .collect();
 
         // Build Pass2Universe once before mutating per-file entries (file path
         // set is unchanged so `file_symbols.keys()` and `rust_crate_roots` are
@@ -779,12 +831,11 @@ impl Resolver {
         let mut t_py_parametrized_params: BTreeSet<(String, String)> = BTreeSet::new();
 
         // Phase 1: Remove prior contributions of every changed file.
-        for ext in changed {
+        for (ext, old_keys) in changed.iter().zip(&prior_keys) {
             let file = ext.file_path.as_str();
-            let old_meta = self.file_index_meta.get(file).cloned().unwrap_or_default();
 
             // Shared tables keyed by symbol / type / package name.
-            for k in &old_meta.symbol_index_keys {
+            for k in &old_keys.symbol_index_keys {
                 t_symbol_index.insert(k.clone());
                 if let Some(entries) = self.symbol_index.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.0 != file);
@@ -793,7 +844,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.selector_keys {
+            for k in &old_keys.selector_keys {
                 t_selector_symbols.insert(k.clone());
                 if let Some(entries) = self.selector_symbols.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.file != file);
@@ -802,7 +853,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.entry_name_keys {
+            for k in &old_keys.entry_name_keys {
                 t_entry_names.insert(k.clone());
                 if let Some(entries) = self.entry_names.as_mut_untracked().get_mut(k) {
                     entries.retain(|f| f != file);
@@ -811,7 +862,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.type_method_keys {
+            for k in &old_keys.type_method_keys {
                 t_type_methods.insert(k.clone());
                 if let Some(entries) = self.type_methods.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.0 != file);
@@ -820,7 +871,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.type_field_keys {
+            for k in &old_keys.type_field_keys {
                 t_type_fields.insert(k.clone());
                 if let Some(entries) = self.type_fields.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.0 != file);
@@ -829,7 +880,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.go_package_symbol_keys {
+            for k in &old_keys.go_package_symbol_keys {
                 t_go_pkg_syms.insert(k.clone());
                 if let Some(entries) = self.go_package_symbols.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.0 != file);
@@ -838,7 +889,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.go_package_method_keys {
+            for k in &old_keys.go_package_method_keys {
                 t_go_pkg_methods.insert(k.clone());
                 if let Some(entries) = self.go_package_methods.as_mut_untracked().get_mut(k) {
                     entries.retain(|e| e.0 != file);
@@ -847,7 +898,7 @@ impl Resolver {
                     }
                 }
             }
-            for k in &old_meta.inert_value_keys {
+            for k in &old_keys.inert_value_keys {
                 t_inert_values.insert(k.clone());
                 self.inert_values.remove(k);
             }
@@ -988,35 +1039,33 @@ impl Resolver {
 
         // Phase 3: Collect newly inserted keys, stabilize shared `Vec` ordering
         // so fingerprints match cold `index_extractions`, and update
-        // `file_index_meta`.
+        // `file_surface_digests`.
         for (ext, &(global_hash, exported_hash)) in changed.iter().zip(&new_hashes) {
             let file = ext.file_path.as_str();
-            let mut new_meta = self.compute_file_index_meta(ext);
-            new_meta.global_surface_hash = global_hash;
-            new_meta.exported_names_hash = exported_hash;
+            let new_keys = self.compute_shared_table_keys(ext);
 
-            for k in &new_meta.symbol_index_keys {
+            for k in &new_keys.symbol_index_keys {
                 t_symbol_index.insert(k.clone());
             }
-            for k in &new_meta.selector_keys {
+            for k in &new_keys.selector_keys {
                 t_selector_symbols.insert(k.clone());
             }
-            for k in &new_meta.entry_name_keys {
+            for k in &new_keys.entry_name_keys {
                 t_entry_names.insert(k.clone());
             }
-            for k in &new_meta.type_method_keys {
+            for k in &new_keys.type_method_keys {
                 t_type_methods.insert(k.clone());
             }
-            for k in &new_meta.type_field_keys {
+            for k in &new_keys.type_field_keys {
                 t_type_fields.insert(k.clone());
             }
-            for k in &new_meta.go_package_symbol_keys {
+            for k in &new_keys.go_package_symbol_keys {
                 t_go_pkg_syms.insert(k.clone());
             }
-            for k in &new_meta.go_package_method_keys {
+            for k in &new_keys.go_package_method_keys {
                 t_go_pkg_methods.insert(k.clone());
             }
-            for k in &new_meta.inert_value_keys {
+            for k in &new_keys.inert_value_keys {
                 t_inert_values.insert(k.clone());
             }
 
@@ -1117,7 +1166,14 @@ impl Resolver {
                 &mut t_py_parametrized_params,
             );
 
-            self.file_index_meta.insert(file.to_string(), new_meta);
+            self.file_surface_digests.insert(
+                file.to_string(),
+                FileSurfaceDigest {
+                    language: ext.language.clone(),
+                    global_surface_hash: global_hash,
+                    exported_names_hash: exported_hash,
+                },
+            );
         }
 
         // Stabilize ordering inside shared `Vec`s touched by changed files.
@@ -1467,6 +1523,12 @@ mod tests {
             "package main\nfunc work() int { return 2 }\nfunc main() { _ = work() }\n",
         );
 
+        let prior_changed = vec![
+            initial[1].clone(),
+            initial[2].clone(),
+            initial[3].clone(),
+            initial[4].clone(),
+        ];
         let outcome = delta.update_extractions_delta(
             &[
                 edited_b.clone(),
@@ -1474,6 +1536,7 @@ mod tests {
                 edited_py.clone(),
                 edited_go.clone(),
             ],
+            &prior_changed,
             &[],
         );
         match outcome {
@@ -1534,7 +1597,7 @@ mod tests {
             updated_corpus[4].clone(),
         ];
         let changed_set: BTreeSet<String> = changed.iter().map(|e| e.file_path.clone()).collect();
-        let outcome = r1.update_extractions_delta(&changed, &[]);
+        let outcome = r1.update_extractions_delta(&changed, &prior_changed, &[]);
         let mutated = match outcome {
             DeltaIndexOutcome::Applied {
                 mutated_buckets, ..
@@ -1589,7 +1652,7 @@ mod tests {
             "sub.ts",
             "import { Base } from './base';\nexport class Sub extends Base { run() {} }\n",
         );
-        let outcome = resolver.update_extractions_delta(&[edited_sub], &[]);
+        let outcome = resolver.update_extractions_delta(&[edited_sub], &[initial[1].clone()], &[]);
         assert!(
             matches!(outcome, DeltaIndexOutcome::FallbackRequired(_)),
             "heritage change must trigger FallbackRequired"
@@ -1597,17 +1660,109 @@ mod tests {
 
         // Adding a new file must trigger FallbackRequired.
         let added = extract("new.ts", "export function added() {}\n");
-        let outcome = resolver.update_extractions_delta(&[added], &[]);
+        let outcome = resolver.update_extractions_delta(&[added], &[], &[]);
         assert!(
             matches!(outcome, DeltaIndexOutcome::FallbackRequired(_)),
             "new file must trigger FallbackRequired"
         );
 
         // Deleting a file must trigger FallbackRequired.
-        let outcome = resolver.update_extractions_delta(&[], &["sub.ts".to_string()]);
+        let outcome = resolver.update_extractions_delta(&[], &[], &["sub.ts".to_string()]);
         assert!(
             matches!(outcome, DeltaIndexOutcome::FallbackRequired(_)),
             "deleted file must trigger FallbackRequired"
+        );
+    }
+
+    #[test]
+    fn delta_index_falls_back_when_prior_extraction_missing_or_mismatched() {
+        let manifests = devmap_extract::ProjectManifests::default();
+        let initial = vec![
+            extract("a.ts", "export function helper() { return 1; }\n"),
+            extract(
+                "b.ts",
+                "import { helper } from './a';\nexport function run() { return helper(); }\n",
+            ),
+        ];
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&initial);
+        let fps_before = resolver.bucket_fingerprints_sorted();
+
+        let edited_b = extract(
+            "b.ts",
+            "import { helper } from './a';\nfunction localOnly() { return 2; }\nexport function run() { return helper() + localOnly(); }\n",
+        );
+
+        // Missing prior extraction must trigger FallbackRequired without mutating state.
+        let missing = resolver.update_extractions_delta(std::slice::from_ref(&edited_b), &[], &[]);
+        assert!(
+            matches!(missing, DeltaIndexOutcome::FallbackRequired(ref msg) if msg.contains("prior extraction unavailable")),
+            "expected FallbackRequired for missing prior extraction, got {missing:?}"
+        );
+        assert_eq!(resolver.bucket_fingerprints_sorted(), fps_before);
+
+        // Mismatched prior extraction (different global surface / exported names) must also fall back.
+        let stale_prior = extract(
+            "b.ts",
+            "import { helper } from './a';\nexport function renamed() { return helper(); }\n",
+        );
+        let mismatched = resolver.update_extractions_delta(&[edited_b], &[stale_prior], &[]);
+        assert!(
+            matches!(mismatched, DeltaIndexOutcome::FallbackRequired(ref msg) if msg.contains("digest mismatch")),
+            "expected FallbackRequired for mismatched prior extraction, got {mismatched:?}"
+        );
+        assert_eq!(resolver.bucket_fingerprints_sorted(), fps_before);
+    }
+
+    #[test]
+    fn resolver_omits_per_file_key_lists_and_compacts_ts_export_graph() {
+        // Guardrail: Resolver stores only lightweight per-file surface digests,
+        // never the 8 per-file Vec key lists (`FileIndexMeta` was >200 bytes).
+        assert!(
+            std::mem::size_of::<FileSurfaceDigest>() <= 48,
+            "FileSurfaceDigest must stay lightweight (got {} bytes)",
+            std::mem::size_of::<FileSurfaceDigest>()
+        );
+
+        let manifests = devmap_extract::ProjectManifests::default();
+        let corpus = vec![
+            extract("leaf1.ts", "export function alpha() { return 1; }\n"),
+            extract(
+                "leaf2.ts",
+                "const internal = 42;\nfunction beta() { return internal; }\n",
+            ),
+            extract("barrel.ts", "export { alpha } from './leaf1';\n"),
+        ];
+
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&corpus);
+
+        // Only `barrel.ts` has a re-export edge; `leaf1.ts` and `leaf2.ts` must
+        // not allocate empty `TsModuleExportNode` entries in `ts_export_graph`.
+        let ts_graph = resolver.ts_export_graph.as_untracked();
+        assert_eq!(
+            ts_graph.len(),
+            1,
+            "ts_export_graph should only retain modules with re-export edges, got keys: {:?}",
+            ts_graph.keys().collect::<Vec<_>>()
+        );
+        assert!(ts_graph.contains_key("barrel.ts"));
+        assert!(!ts_graph.contains_key("leaf1.ts"));
+        assert!(!ts_graph.contains_key("leaf2.ts"));
+
+        // Verify old DMRSLV02 header is cleanly rejected on load.
+        let mut snap = resolver.to_snapshot_bytes().expect("snapshot bytes");
+        assert_eq!(&snap[..8], b"DMRSLV03");
+        snap[..8].copy_from_slice(b"DMRSLV02");
+        let err = match Resolver::from_snapshot_bytes(&snap, &manifests) {
+            Ok(_) => panic!("DMRSLV02 snapshot must be rejected cleanly"),
+            Err(err) => err,
+        };
+        assert!(
+            !err.is_empty(),
+            "rejected DMRSLV02 snapshot should return a diagnostic error"
         );
     }
 }

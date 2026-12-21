@@ -1047,18 +1047,6 @@ impl OpenedWorkspace {
             .collect()
     }
 
-    /// One opened repository's extractions, abandoned when the bound runs out.
-    /// The workspace index sync builds a whole repository snapshot from them;
-    /// queries that can drop rows as they go use [`Self::visit_extractions`].
-    pub(crate) fn read_extractions(
-        &self,
-        opened: &OpenedRepo,
-    ) -> std::result::Result<Vec<devmap_extract::model::Extraction>, ExtractionsUnread> {
-        let mut extractions = Vec::new();
-        self.visit_extractions(opened, |extraction| extractions.push(extraction))?;
-        Ok(extractions)
-    }
-
     /// Stream one opened repository's extractions one row at a time via
     /// `visit`, abandoned when the bound runs out.
     pub(crate) fn visit_extractions<F>(
@@ -2700,6 +2688,78 @@ fn federate_impact_in_with_bounds(
                 });
             }
         }
+    }
+
+    // When `defining_repos` is empty, the target symbol is not exported by any
+    // admitted repository and therefore may not be in the filtered `symbol_refs`
+    // candidate set. Fall back to a live streaming extraction scan for cached
+    // repositories so undefined-symbol namesake queries match unsynced mode
+    // identically.
+    if defining_repos.is_empty()
+        && queried
+            .iter()
+            .any(|q| matches!(q, QueriedRepo::Cached { .. }))
+    {
+        let mut live_queried: Vec<QueriedRepo<'_>> = Vec::with_capacity(queried.len());
+        for repo_item in queried {
+            match repo_item {
+                QueriedRepo::Live { .. } => live_queried.push(repo_item),
+                QueriedRepo::Cached {
+                    entry,
+                    resolved_root,
+                    db_path,
+                    generation_id,
+                    pending_count,
+                    ..
+                } => {
+                    let opened = match workspace.open_entry_with(entry, Freshness::GenerationOnly) {
+                        Ok(opened) => opened,
+                        Err(refused) => {
+                            repos_unexamined.push(refused.repo.clone());
+                            repos_degraded.push(refused);
+                            continue;
+                        }
+                    };
+                    let keep_scan_files = source_repo.is_none_or(|src| entry.spec.name != src);
+                    let mut files: Vec<ScanFile> = Vec::new();
+                    let visited = workspace.visit_extractions(&opened, |ext| {
+                        if keep_scan_files {
+                            let scan_file = ScanFile::keep(ext, target, bare);
+                            if !scan_file.is_empty() {
+                                files.push(scan_file);
+                            }
+                        }
+                    });
+                    if let Err(unread) = visited {
+                        let degraded_reason = match unread {
+                            ExtractionsUnread::Failed(err) => {
+                                format!("stored extractions could not be decoded: {err}")
+                            }
+                            ExtractionsUnread::Stopped(why) => {
+                                format!("not examined: {why} while its extractions were being read")
+                            }
+                        };
+                        repos_unexamined.push(opened.spec.name.clone());
+                        repos_degraded.push(FederatedDegradedRepo {
+                            repo: opened.spec.name.clone(),
+                            root: opened.resolved_root.display().to_string(),
+                            db_path: opened.db_path.display().to_string(),
+                            degraded_reason,
+                        });
+                        continue;
+                    }
+                    live_queried.push(QueriedRepo::Live {
+                        entry,
+                        resolved_root,
+                        db_path,
+                        generation_id,
+                        pending_count,
+                        files,
+                    });
+                }
+            }
+        }
+        queried = live_queried;
     }
 
     let repos_queried = queried.len();

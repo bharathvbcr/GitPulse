@@ -3,9 +3,9 @@
   "tool": "devmap",
   "version": "v0.3.0",
   "devmap_store_schema": 45,
-  "dc_store_schema": 11,
-  "workbench_schema": 19,
-  "signature": "82ddubkFggCk/QSGR3K9uOjMGV/50o5rT0ljKJMU7U0pec6NFhuWr7ng2/EXsTiqareFQ+hiZ8MeAxRUij5fDQ==",
+  "dc_store_schema": 12,
+  "workbench_schema": 20,
+  "signature": "U6YtpOTQR8xE7gSHyDjlQcr9yqWSK8WFAOQG4NMJemkTMlI2pc+mZWtUN54Tr4I6tIYnm1iF+7XxpGd23/4LBg==",
   "assets": [
     {
       "target": "aarch64-apple-darwin",

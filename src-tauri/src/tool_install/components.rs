@@ -53,12 +53,12 @@ const PROBE_CAP: usize = 64 * 1024;
 
 /// Canonical schema expectations pinned to `DevCouncil/protocols/schema-versions/v1.json`
 /// and vendored DevCouncil crates.
-const EXPECTED_DCSTORE_SCHEMA_VERSION: i64 = dc_store::SCHEMA_VERSION as i64;
-const EXPECTED_DCSTORE_WORKBENCH_SCHEMA: i64 = crate::workbench::WORKBENCH_SCHEMA;
-const EXPECTED_DCVERIFY_SCHEMA_VERSION: i64 = 2;
-const EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION: i64 = 1;
-const EXPECTED_DCGREP_SCHEMA_VERSION: i64 = 1;
-const EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION: i64 = 1;
+pub(super) const EXPECTED_DCSTORE_SCHEMA_VERSION: i64 = dc_store::SCHEMA_VERSION as i64;
+pub(super) const EXPECTED_DCSTORE_WORKBENCH_SCHEMA: i64 = crate::workbench::WORKBENCH_SCHEMA;
+pub(super) const EXPECTED_DCVERIFY_SCHEMA_VERSION: i64 = 2;
+pub(super) const EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION: i64 = 1;
+pub(super) const EXPECTED_DCGREP_SCHEMA_VERSION: i64 = 1;
+pub(super) const EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION: i64 = 1;
 
 const REQUIRED_DCGREP_CAPABILITIES: &[&str] = &[
     "fixed_strings",
@@ -503,32 +503,28 @@ type ProbeAnswer = Result<(bool, String), String>;
 /// found", and a test asserting "not installed" would pass without ever
 /// running the binary it claims to reject.
 fn probe_located(spec: &Spec<'_>, located: Option<String>) -> ComponentStatus {
-    if super::compat::is_managed_by_compat(spec.id) && super::compat::is_available() {
-        let base = |installed: bool,
-                    path: Option<String>,
-                    version: VersionReading,
-                    reason: Option<String>| ComponentStatus {
+    // A component the compatibility verifier manages must pass it first: the
+    // in-process check against the digest-pinned shared manifest, and
+    // `DC_COMPAT_BINARY` too when it is set. Passing it is necessary, not
+    // sufficient: the identity and schema-contract probe below still runs, so
+    // a companion is accepted only when both accept it.
+    if let (true, Some(path)) = (
+        super::compat::is_managed_by_compat(spec.id),
+        located.as_deref(),
+    ) {
+        let refused = |version: VersionReading, reason: String| ComponentStatus {
             id: spec.id.to_string(),
             label: spec.label.to_string(),
             need: spec.need,
             purpose: spec.purpose.to_string(),
-            installed,
-            path,
+            installed: false,
+            path: Some(path.to_string()),
             version,
-            reason,
+            reason: Some(reason),
             presets: spec.presets.iter().map(|p| p.to_string()).collect(),
         };
-        let Some(path) = located else {
-            return base(
-                false,
-                None,
-                VersionReading::Unavailable {
-                    detail: "not found".into(),
-                },
-                Some(format!("`{}` is not on PATH", spec.id)),
-            );
-        };
-        return match super::compat::verify_binary(spec.id, &path) {
+        match super::compat::verify_binary(spec.id, path) {
+            Ok(res) if res.ok => {}
             Ok(res) => {
                 let version = match res.version.as_deref() {
                     Some(v) if !v.trim().is_empty() => VersionReading::Reported {
@@ -538,26 +534,17 @@ fn probe_located(spec: &Spec<'_>, located: Option<String>) -> ComponentStatus {
                         detail: "version not reported".into(),
                     },
                 };
-                if res.ok {
-                    base(true, Some(path), version, None)
-                } else {
-                    base(
-                        false,
-                        Some(path),
-                        version,
-                        Some(super::compat::format_diagnostics(&res)),
-                    )
-                }
+                return refused(version, super::compat::format_diagnostics(&res));
             }
-            Err(err) => base(
-                false,
-                Some(path),
-                VersionReading::Unavailable {
-                    detail: err.clone(),
-                },
-                Some(err),
-            ),
-        };
+            Err(err) => {
+                return refused(
+                    VersionReading::Unavailable {
+                        detail: err.clone(),
+                    },
+                    err,
+                )
+            }
+        }
     }
     probe_located_with(spec, located, &mut |path, id, args| {
         run_probe(path, id, args)
@@ -1724,12 +1711,19 @@ mod tests {
         let _bind =
             crate::test_support::env::bind_env(&serial).set("MANVI_STORE_BINARY", &shim_str);
 
-        // First call probes the shim; second call with unchanged metadata hits cache.
-        assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
+        // First call probes the shim: once for the in-process compatibility
+        // verifier and once for the identity and schema-contract probe, which
+        // must both accept it. A second call with unchanged metadata hits cache.
         assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
         assert_eq!(
             read_count(),
-            1,
+            2,
+            "a fresh verification must run both the compatibility verifier and the contract probe"
+        );
+        assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
+        assert_eq!(
+            read_count(),
+            2,
             "unchanged dcstore metadata must reuse cached verification without re-spawning"
         );
 
@@ -1738,7 +1732,7 @@ mod tests {
         assert_eq!(verified_store_binary().as_deref(), Some(shim_str.as_str()));
         assert_eq!(
             read_count(),
-            2,
+            4,
             "updated dcstore metadata must trigger a fresh probe"
         );
 
@@ -1756,7 +1750,8 @@ mod tests {
             None,
             "incompatible dcstore binary must fail closed"
         );
-        assert_eq!(read_count(), 3);
+        // The compatibility verifier refuses it, so the contract probe never runs.
+        assert_eq!(read_count(), 5);
 
         clear_verified_store_binary_cache();
     }

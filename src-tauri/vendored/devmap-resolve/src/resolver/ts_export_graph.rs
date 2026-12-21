@@ -27,6 +27,14 @@ pub(super) struct TsModuleExportNode {
     pub(super) wildcard_reexports: Vec<String>,
 }
 
+impl TsModuleExportNode {
+    pub(super) fn is_empty(&self) -> bool {
+        self.namespace_reexports.is_empty()
+            && self.named_reexports.is_empty()
+            && self.wildcard_reexports.is_empty()
+    }
+}
+
 impl super::deps::Fingerprint for TsModuleExportNode {
     fn fingerprint(&self, h: &mut super::deps::DetHasher) {
         self.namespace_reexports.fingerprint(h);
@@ -44,10 +52,10 @@ impl Resolver {
         let mut graph: BTreeMap<String, TsModuleExportNode> = BTreeMap::new();
 
         for ext in extractions {
-            if LangFamily::from_lang(&ext.language) != LangFamily::JsTs {
+            if LangFamily::from_lang(&ext.language) != LangFamily::JsTs || ext.exports.is_empty() {
                 continue;
             }
-            let node = graph.entry(ext.file_path.clone()).or_default();
+            let mut node = TsModuleExportNode::default();
             for export in &ext.exports {
                 if export.exported_name.is_empty() {
                     continue;
@@ -128,8 +136,26 @@ impl Resolver {
                     }
                 }
             }
+            if node.is_empty() {
+                continue;
+            }
             node.wildcard_reexports.sort();
             node.wildcard_reexports.dedup();
+            match graph.entry(ext.file_path.clone()) {
+                std::collections::btree_map::Entry::Vacant(slot) => {
+                    slot.insert(node);
+                }
+                std::collections::btree_map::Entry::Occupied(mut slot) => {
+                    let existing = slot.get_mut();
+                    existing
+                        .namespace_reexports
+                        .extend(node.namespace_reexports);
+                    existing.named_reexports.extend(node.named_reexports);
+                    existing.wildcard_reexports.extend(node.wildcard_reexports);
+                    existing.wildcard_reexports.sort();
+                    existing.wildcard_reexports.dedup();
+                }
+            }
         }
 
         self.ts_export_graph.replace(graph);
