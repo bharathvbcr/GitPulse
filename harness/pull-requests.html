@@ -67,6 +67,67 @@
           case "cmd_github_checkout_pr":
             sent.push({ kind: "checkout", number: args.number });
             return { policy: null, output: `Switched to pr/${args.number}` };
+          case "cmd_github_pr_preflight":
+            return {
+              verdict: "ready",
+              number: args.number ?? null,
+              head_ref: "feat/search",
+              base_ref: args.baseRef ?? "main",
+              head_oid: HEAD,
+              base_oid: "b".repeat(40),
+              working_tree_clean: true,
+              dirty_files_count: 0,
+              ci_note: { status: "missing", verdict: null, checked_by: null, verified_at: null, reason: null },
+              mergeability: { state: "clean", conflict_paths: [], conflict_paths_total: 0, reason: null },
+              collision_radar: { state: "clean", odb_conflicts: 0, claim_conflicts: 0, semantic_conflicts: 0, conflict_paths: [], truncated: false, reason: null },
+              devmap_blast: { available: false, changed_files_count: 0, total_impacted: 0, affected_tests_count: 0, truncated: false, reason: null },
+              ci_status: "success",
+              failing_checks: [],
+              pending_checks: [],
+              warnings: [],
+              blockers: [],
+            };
+          case "cmd_github_pr_order":
+            return {
+              ok: true,
+              available: true,
+              error: null,
+              prs_total: 0,
+              prs_analyzed: 0,
+              pairs_total: 0,
+              pairs_checked: 0,
+              truncated: false,
+              devmap_available: false,
+              order: [],
+              conflicts: [],
+              dependencies: [],
+              cycles: [],
+              unindexed_files: [],
+              warnings: [],
+              from_cache: true,
+            };
+          case "cmd_github_pr_check_logs":
+            return {
+              available: false,
+              check_run_id: args.checkRunId ?? 0,
+              head_oid: args.headOid ?? HEAD,
+              cached: false,
+              failed_steps: [],
+              log_tail: "",
+              truncated: false,
+              total_bytes: 0,
+              error: "No Actions job logs available in fixture.",
+            };
+          case "cmd_lappi_pr_triage":
+            return {
+              deterministic_risk: "low",
+              reasons: [],
+              diff: { source: "fixture", base_ref: "main", head_ref: "feat/search", file_count: 2, additions: 12, deletions: 3, truncated: false, files: [] },
+              collisions: { scan_ok: true, scan_error: null, overlapping_pr_files: 0, repo_overlapping_files: 0, worktrees_involved: 0, scanned_worktrees: 0, truncated: false, items: [] },
+              impact: { available: false, reason: null, checked_files: 0, skipped_files: 0, total_impacted_edges: 0, total_impacted_files: 0, items: [] },
+              advisor: { enabled: false, status: "disabled", reason: null, advisory_label: null, backend: null, latency_ms: null },
+              generated_at: "2026-12-20T00:00:00Z",
+            };
           default: throw new Error(`Unimplemented fixture: ${cmd}`);
         }
       }, { shouldMockEvents: true });

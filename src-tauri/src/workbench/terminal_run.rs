@@ -340,7 +340,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
     // Decided once, here, so the build is checked for the flags it is given.
     let hook = claude_hook::for_launch(&source.provider);
     let collision_hook = claude_hook::for_collision_guard(&source.provider);
-    let _ = terminal_command::apply_provider_collision_gate(
+    let collision_env = terminal_command::apply_provider_collision_gate(
         &source.provider,
         std::path::Path::new(&source.cwd),
         collision_hook.binary(),
@@ -361,8 +361,16 @@ pub(super) fn spawn<R: tauri::Runtime>(
     .inspect_err(|e| log::warn!(target: "workbench", "launch {}: refused by the CLI check after {}ms: {}", source.id, began.elapsed().as_millis(), e.code))?;
     log::info!(target: "workbench", "launch {}: checked after {}ms", source.id, began.elapsed().as_millis());
     let id = source.id.clone();
-    let outcome = start(
-        app, terminals, state, launch, source, program, options, output,
+    let outcome = start_with_env(
+        app,
+        terminals,
+        state,
+        launch,
+        source,
+        program,
+        options,
+        collision_env,
+        output,
     );
     match &outcome {
         Ok(_) => {
@@ -375,6 +383,7 @@ pub(super) fn spawn<R: tauri::Runtime>(
     outcome
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn start<R: tauri::Runtime>(
     app: &AppHandle<R>,
@@ -384,6 +393,31 @@ fn start<R: tauri::Runtime>(
     source: Source,
     program: String,
     options: terminal_command::LaunchOptions<'_>,
+    output: terminal::OutputSink,
+) -> Result<TerminalSpawned, WorkbenchError> {
+    start_with_env(
+        app,
+        terminals,
+        state,
+        launch,
+        source,
+        program,
+        options,
+        Vec::new(),
+        output,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn start_with_env<R: tauri::Runtime>(
+    app: &AppHandle<R>,
+    terminals: &TerminalSessions,
+    state: &WorkbenchState,
+    launch: Launch,
+    source: Source,
+    program: String,
+    options: terminal_command::LaunchOptions<'_>,
+    collision_env: Vec<(String, String)>,
     output: terminal::OutputSink,
 ) -> Result<TerminalSpawned, WorkbenchError> {
     let brief_markdown = prepare_brief_markdown(state, &source.task_id, &source.brief.markdown);
@@ -439,6 +473,7 @@ fn start<R: tauri::Runtime>(
     // `terminal_command::check` above); the program is only where it lives.
     let launcher = terminal::session_identity::Launcher::from_name(&source.provider)
         .ok_or_else(|| WorkbenchError::new("launch_error", "That provider is not a launcher."))?;
+    let env = terminal_command::merge_env_overrides(None, collision_env);
     terminal::spawn_tracked_session_isolated(
         app,
         terminals,
@@ -448,6 +483,7 @@ fn start<R: tauri::Runtime>(
         launcher,
         program,
         args,
+        env,
         output,
         observer,
         isolation,

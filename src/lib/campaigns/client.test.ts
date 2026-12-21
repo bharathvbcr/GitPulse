@@ -9,6 +9,8 @@ vi.mock("../ipc/invoke", () => ({
 }));
 
 import {
+  applyBestOfNRaceUpdate,
+  BEST_OF_N_UPDATED_EVENT,
   cancelBestOfNRace,
   compareBestOfNRace,
   computeCampaignDagLayers,
@@ -19,10 +21,16 @@ import {
   getBestOfNCandidateCompareFiles,
   listBestOfNRaces,
   listCampaigns,
+  MAX_RACE_CANDIDATES,
+  MIN_RACE_CANDIDATES,
+  normalizeCandidateSpecs,
   promoteBestOfNWinner,
   recordBestOfNCandidateRun,
   startBestOfNRace,
+  syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
+  type BestOfNRaceView,
+  type ComparisonMatrix,
 } from "./client";
 
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
@@ -144,5 +152,106 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       to: "race/r1/cand-1",
       filePath: "src/lib.rs",
     });
+  });
+
+  it("normalizes blank candidate models to null and enforces Rust candidate limits", () => {
+    expect(MIN_RACE_CANDIDATES).toBe(2);
+    expect(MAX_RACE_CANDIDATES).toBe(8);
+    expect(BEST_OF_N_UPDATED_EVENT).toBe("best-of-n-updated");
+
+    expect(
+      normalizeCandidateSpecs([
+        { label: " Claude ", provider: " claude ", model: "  sonnet  " },
+        { label: " Codex ", provider: " codex ", model: "   " },
+        { label: "Grok", provider: "grok", model: null },
+      ]),
+    ).toEqual([
+      { label: "Claude", provider: "claude", model: "sonnet" },
+      { label: "Codex", provider: "codex", model: null },
+      { label: "Grok", provider: "grok", model: null },
+    ]);
+  });
+
+  it("updates matching races in place and syncs cached matrix rows on push events", () => {
+    const runningRace: BestOfNRaceView = {
+      id: "race-1",
+      repo_path: "/repo",
+      base_oid: "abc1234",
+      title: "Fix bug",
+      prompt: "Fix it",
+      status: "running",
+      winner_id: null,
+      created_at: "100",
+      candidates: [
+        {
+          id: "cand-1",
+          label: "Claude",
+          provider: "claude",
+          model: "sonnet",
+          branch: "race/race-1/cand-1",
+          worktree_path: "/repo/.gitpulse/races/race-1/cand-1",
+          status: "running",
+          ci_passed: null,
+          files_changed: 0,
+          insertions: 0,
+          deletions: 0,
+          duration_ms: 0,
+          cost_usd: 0,
+          score: 200,
+        },
+      ],
+    };
+    const readyRace: BestOfNRaceView = {
+      ...runningRace,
+      status: "ready_for_selection",
+      candidates: [
+        {
+          ...runningRace.candidates[0]!,
+          status: "completed",
+          files_changed: 2,
+          insertions: 12,
+          deletions: 3,
+          duration_ms: 1500,
+          score: 210,
+        },
+      ],
+    };
+
+    expect(applyBestOfNRaceUpdate([runningRace], readyRace)).toEqual([readyRace]);
+    expect(applyBestOfNRaceUpdate([], readyRace)).toEqual([readyRace]);
+
+    const matrices: Record<string, ComparisonMatrix> = {
+      "race-1": {
+        race_id: "race-1",
+        title: "Fix bug",
+        prompt: "Fix it",
+        recommended_winner_id: null,
+        tie_break_rule: "CI > diff > cost > duration",
+        rows: [
+          {
+            rank: 1,
+            candidate_id: "cand-1",
+            label: "Claude",
+            provider: "claude",
+            model: "sonnet",
+            branch: "race/race-1/cand-1",
+            status: "running",
+            ci_passed: null,
+            ci_summary: "not verified",
+            files_changed: 0,
+            insertions: 0,
+            deletions: 0,
+            duration_ms: 0,
+            cost_usd: 0,
+            score: 200,
+            rationale: "pending",
+          },
+        ],
+      },
+    };
+    const synced = syncMatrixWithRaceUpdate(matrices, readyRace);
+    expect(synced["race-1"]?.rows[0]?.status).toBe("completed");
+    expect(synced["race-1"]?.rows[0]?.files_changed).toBe(2);
+    expect(syncMatrixWithRaceUpdate({}, readyRace)).toEqual({});
   });
 });

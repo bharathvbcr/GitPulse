@@ -81,6 +81,10 @@ pub struct ArchitectureEdge {
 /// envelope fields.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ArchitectureReport {
+    #[serde(default)]
+    pub index_state: crate::model::IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<crate::model::RecoveryAction>,
     pub generation_id: u32,
     pub layers: Vec<ArchitectureLayer>,
     pub subsystems: Vec<ArchitectureSubsystem>,
@@ -106,6 +110,8 @@ impl ArchitectureReport {
     /// Unavailable report when no persisted generation exists.
     pub fn unavailable(reason: impl Into<String>) -> Self {
         Self {
+            index_state: crate::model::IndexState::Unbuilt,
+            recovery_action: Some(crate::model::RecoveryAction::build_index()),
             generation_id: 0,
             layers: Vec::new(),
             subsystems: Vec::new(),
@@ -1044,6 +1050,8 @@ pub fn build_architecture_report(
     let walk_incomplete = honesty.legacy_walk_incomplete();
 
     ArchitectureReport {
+        index_state: crate::model::IndexState::Ready,
+        recovery_action: None,
         generation_id: arch.generation_id,
         total_layers: layers.len() as u32,
         layers,

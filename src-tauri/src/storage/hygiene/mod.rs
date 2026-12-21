@@ -213,9 +213,9 @@ fn cache_path(id: &str, home: &Path) -> Result<PathBuf, CommandError> {
 }
 
 /// Resolves the shared host cache directory for a package/build tool (`"pnpm"` or `"uv"`)
-/// for agent PTY environment injection. Queries the tool via [`cache_path`] first and
-/// falls back to the platform's standard cache location when the CLI is not installed.
-pub(crate) fn resolve_shared_tool_cache_dir(id: &str) -> Option<PathBuf> {
+/// for agent PTY and non-PTY CLI environment injection. Queries the tool via [`cache_path`]
+/// first and falls back to the platform's standard cache location when the CLI is not installed.
+pub fn resolve_shared_tool_cache_dir(id: &str) -> Option<PathBuf> {
     let home = home_dir().ok()?;
     resolve_shared_tool_cache_dir_with_home(id, &home)
 }

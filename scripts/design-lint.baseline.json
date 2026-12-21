@@ -1,6 +1,6 @@
 {
   "schema": 1,
-  "commit": "6785a34e1475c7402d0a4e9853f145802317758d",
+  "commit": "aa64f5d7b83e8816cf2c3b5a76b33c01011bf885",
   "retake": "Taken at the commit above. It must be retaken at the overhaul BASE_SHA from a clean checkout (`node scripts/design-lint.mjs --baseline`), so another session's half-finished work never becomes the floor.",
   "rules": {
     "1": {
@@ -110,6 +110,21 @@
     },
     "20": {
       "name": "undefined-color-token",
+      "total": 0,
+      "files": {}
+    },
+    "21": {
+      "name": "icon-button-label",
+      "total": 0,
+      "files": {}
+    },
+    "22": {
+      "name": "clickable-table-row",
+      "total": 0,
+      "files": {}
+    },
+    "23": {
+      "name": "error-banner-role",
       "total": 0,
       "files": {}
     }
