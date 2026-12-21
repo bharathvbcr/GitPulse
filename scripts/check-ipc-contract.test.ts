@@ -434,8 +434,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
     // 524 with cmd_resolve_repo_paths_batch (the boot coordinator's one-call path resolution).
+    // 525 with cmd_research_runtime_status (unified research runtime status snapshot).
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(524);
+    expect(found.size).toBe(525);
+    expect(found.has("cmd_research_runtime_status")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
     expect(found.has("cmd_auto_resolve_conflict")).toBe(true);
