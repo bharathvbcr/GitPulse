@@ -2851,7 +2851,8 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
                 Path::new(wt_str),
                 &checkpoint_ref,
                 force,
-            )?;
+            )
+            .map_err(CommandError::into_message)?;
             Ok(json!({
                 "ok": true,
                 "restore": restore,
