@@ -3261,6 +3261,25 @@ Unset the local override with `git config --local --unset-all user.name` and \
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         let argv = Self::force_move_branch_argv(branch_name, target)?;
+        // A branch the owner kept (`waylode.lockedBranch`, `archive/`) or one of
+        // the never-deleted trunk names is not rewritten by a click: its tip is
+        // what the protection exists to keep. An unreadable locked-branch config
+        // is an error from `check_branch_locked_in`, so this refuses rather than
+        // guesses. Both refusals come before the snapshot, so a refused move
+        // leaves no undo entry behind.
+        if crate::engine::deadbranch::DEFAULT_PROTECTED_BRANCHES.contains(&branch_name) {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is a protected branch. Use Reset Branch Here on a checkout of it instead."
+            )
+            .into());
+        }
+        if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+            )
+            .into());
+        }
         // `record_op_snapshot` acquires `repo_mutation_lock` internally, so it
         // must run before we lock `repo_mutation_lock` to avoid deadlocking.
         Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
@@ -15139,6 +15158,74 @@ mod move_path_leftovers {
                 .contains_key("feat/move-me"),
             "force_move_branch must clear stale stack metadata"
         );
+    }
+
+    #[test]
+    fn force_move_branch_refuses_locked_in_and_protected_branches_before_snapshotting() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Park HEAD elsewhere so `main` is checked out nowhere and only the
+        // protection can refuse it.
+        git_text(repo, &["switch", "-c", "work"]).unwrap();
+        for name in ["kept/topic", "archive/old", "develop"] {
+            GitWriter::create_branch(repo_str, name, Some(&second_sha)).unwrap();
+        }
+        git_text(
+            repo,
+            &[
+                "config",
+                "--local",
+                "--add",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY,
+                "kept",
+            ],
+        )
+        .unwrap();
+        let ops = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let before_ops = ops();
+
+        for branch in ["kept/topic", "archive/old", "main", "develop"] {
+            let err = GitWriter::force_move_branch(repo_str, branch, &first_sha)
+                .expect_err("a protected or locked-in branch must be refused");
+            assert!(
+                err.message().contains("Cannot force-move"),
+                "{branch}: {err:?}"
+            );
+            let tip = git_text(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tip, second_sha, "{branch} was moved");
+        }
+        assert_eq!(
+            ops(),
+            before_ops,
+            "a refused move must not record an undo entry"
+        );
+
+        // An ordinary branch still moves.
+        GitWriter::create_branch(repo_str, "feat/free", Some(&second_sha)).unwrap();
+        GitWriter::force_move_branch(repo_str, "feat/free", &first_sha).unwrap();
     }
 
     #[test]
