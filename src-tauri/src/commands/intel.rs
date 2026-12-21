@@ -396,7 +396,17 @@ pub async fn cmd_insights_snapshot(
 pub async fn cmd_collision_risk(
     repo_path: String,
 ) -> Result<crate::insights::CollisionRisk, IpcError> {
-    off_thread(move || Ok(crate::insights::collision_risk(&repo_path))).await
+    off_thread(move || {
+        let deadline = crate::insights::ScanDeadline::after(
+            std::time::Instant::now(),
+            crate::insights::COLLISION_RISK_DEADLINE,
+        );
+        Ok(crate::insights::collision_risk_memoized(
+            &repo_path,
+            Some(&deadline),
+        ))
+    })
+    .await
 }
 
 /// Evaluates the unified 3-layer pre-execution conflict gate (claims, dirty

@@ -29,7 +29,7 @@ use notify::event::{DataChange, ModifyKind};
 use notify::{Event, EventKind};
 use std::path::{Path, PathBuf};
 use waylode_lib::watcher::bench_seam::{
-    CommonDirFanoutBench, MultiplexBenchHarness, StormClassifier,
+    plan_linux_common_dir_bench, CommonDirFanoutBench, MultiplexBenchHarness, StormClassifier,
 };
 
 const EVENTS: usize = 10_000;
@@ -106,12 +106,55 @@ fn ref_fanout_burst(common_dir: &Path) -> Vec<Event> {
     events
 }
 
+/// Deterministic 500-event git internal noise burst across `.lock` files,
+/// `objects/`, `logs/`, `worktrees/`, and unrecognized `.git/` metadata.
+/// The strict allowlist must produce zero wakeups across all 50 worktrees.
+fn git_noise_burst(common_dir: &Path) -> Vec<Event> {
+    (0..500)
+        .map(|i| {
+            let path = match i % 5 {
+                0 => common_dir.join(format!("refs/heads/wt-{:02}.lock", (i % 49) + 1)),
+                1 => common_dir.join(format!("objects/{:02x}/{i:038x}", i % 256)),
+                2 => common_dir.join(format!("logs/refs/heads/wt-{:02}", (i % 49) + 1)),
+                3 => common_dir.join(format!("worktrees/wt-{:02}/index", (i % 49) + 1)),
+                _ => common_dir.join(format!("tmp-internal-{i}.meta")),
+            };
+            modify(path)
+        })
+        .collect()
+}
+
 fn main() {
     let mut report = Report::new("watcher");
     let worktree = tempfile::tempdir().expect("temp dir");
     let root = worktree.path();
     let git_dir = root.join(".git");
-    std::fs::create_dir_all(git_dir.join("refs/heads")).expect("git dir");
+    std::fs::create_dir_all(git_dir.join("refs/heads/team/feature")).expect("git dir");
+    std::fs::create_dir_all(git_dir.join("refs/remotes/origin")).expect("git remotes");
+    std::fs::create_dir_all(git_dir.join("refs/tags")).expect("git tags");
+    for shard in 0..256u16 {
+        std::fs::create_dir_all(git_dir.join(format!("objects/{shard:02x}")))
+            .expect("git objects shard");
+    }
+    std::fs::create_dir_all(git_dir.join("worktrees/wt-01/logs")).expect("git worktrees");
+    std::fs::create_dir_all(git_dir.join("logs/refs/heads")).expect("git logs");
+    std::fs::create_dir_all(git_dir.join("hooks")).expect("git hooks");
+    std::fs::create_dir_all(git_dir.join("info")).expect("git info");
+    std::fs::create_dir_all(git_dir.join("modules/sub")).expect("git modules");
+
+    let common_dir_plan = plan_linux_common_dir_bench(&git_dir, 2048);
+    assert!(
+        !common_dir_plan.budget_exceeded,
+        "pruned Linux common_dir plan must fit well within the shared budget"
+    );
+    assert_eq!(
+        common_dir_plan.excluded_dirs, 6,
+        "objects, worktrees, logs, hooks, info, and modules must all be pruned"
+    );
+    assert_eq!(
+        common_dir_plan.descriptors_needed, 8,
+        "256 object shards + worktrees/logs/hooks/info/modules must not consume descriptors"
+    );
 
     // `git ls-files -o -i --directory -z` output: NUL-separated, trailing '/'.
     let ignored: String = (0..IGNORED_PREFIXES)
@@ -144,13 +187,19 @@ fn main() {
 
     let fanout = CommonDirFanoutBench::new(&git_dir, FANOUT_WORKTREES, FANOUT_ACTIVE_TABS);
     let ref_events = ref_fanout_burst(&git_dir);
+    let noise_events = git_noise_burst(&git_dir);
 
     report.note(format!(
         "{EVENTS} generated events against {kept} ignored-directory prefixes (IgnoreRules populated); \
          {MULTIPLEX_WORKTREES}-worktree multiplexed dispatch over {} stream; \
-         CommonDirHub fan-out over {FANOUT_WORKTREES} worktrees ({FANOUT_ACTIVE_TABS} active tabs) and {} ref events",
+         CommonDirHub fan-out over {FANOUT_WORKTREES} worktrees ({FANOUT_ACTIVE_TABS} active tabs), \
+         {} ref events, and {} noise events; \
+         Linux common_dir plan: {} descriptors ({} pruned dirs)",
         mux_harness.stream_count(),
-        ref_events.len()
+        ref_events.len(),
+        noise_events.len(),
+        common_dir_plan.descriptors_needed,
+        common_dir_plan.excluded_dirs
     ));
 
     let classifier_case = Case::new(format!("record_event_signal {EVENTS}-event burst"), || {
@@ -212,8 +261,35 @@ fn main() {
         },
     );
 
+    let noise_case = Case::new(
+        format!("common_dir_hub {FANOUT_WORKTREES}-worktree git noise burst"),
+        || {
+            let started = std::time::Instant::now();
+            let outcome = fanout.run_burst(&noise_events, started, 1);
+            let elapsed = started.elapsed();
+            assert_eq!(
+                outcome.wakeups, 0,
+                "git internal noise burst must produce zero wakeups"
+            );
+            assert_eq!(outcome.active_tab_wakeups, 0);
+            assert_eq!(outcome.parked_scan_wakeups, 0);
+            std::hint::black_box(&outcome);
+            Sample::default()
+                .counter("worktrees", FANOUT_WORKTREES as u64)
+                .counter("events", noise_events.len() as u64)
+                .counter("wakeups", outcome.wakeups)
+                .counter("descriptors", common_dir_plan.descriptors_needed as u64)
+                .counter("excluded_dirs", common_dir_plan.excluded_dirs as u64)
+                .metric(
+                    "events_per_s",
+                    noise_events.len() as f64 / elapsed.as_secs_f64(),
+                )
+                .elapsed(elapsed)
+        },
+    );
+
     let rows = interleave(
-        vec![classifier_case, multiplex_case, fanout_case],
+        vec![classifier_case, multiplex_case, fanout_case, noise_case],
         report.opts.samples(60),
         report.opts.warmup(5),
     );

@@ -91,7 +91,8 @@ pub use git_writer::{
     OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
 };
 pub use provenance::{
-    write_session_note, ProvenanceFreshness, SessionEpisodeNote, VerificationNote,
+    hydrate_trailer_session_notes, write_session_note, ProvenanceFreshness, SessionEpisodeNote,
+    TrailerHydrationReport, VerificationNote,
 };
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
 pub use repo_op::{OperationAction, OperationKind, RepoOperation};

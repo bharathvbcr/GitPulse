@@ -87,6 +87,7 @@ RUN set -eu; \
     DEVMAP_ARCHIVE="devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz"; \
     curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}" -o "${DEVMAP_ARCHIVE}"; \
     curl -fsSL "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${DEVMAP_ARCHIVE}.sha256" -o "${DEVMAP_ARCHIVE}.sha256"; \
+    test -s "${DEVMAP_ARCHIVE}.sha256"; \
     sha256sum -c "${DEVMAP_ARCHIVE}.sha256"; \
     mkdir -p devmap-extract; \
     tar -xzf "${DEVMAP_ARCHIVE}" -C devmap-extract; \
@@ -116,47 +117,10 @@ RUN apt-get update \
         ca-certificates \
         git \
         openssh-client \
-        openssh-server \
     && rm -rf /var/lib/apt/lists/* \
     && useradd --create-home --shell /bin/sh waylode \
-    && usermod -p '*' waylode \
-    && mkdir -p /run/sshd /run/waylode /etc/waylode /home/waylode/.ssh \
-    && chmod 0755 /run/sshd /run/waylode /etc/waylode \
-    && chmod 0700 /home/waylode/.ssh \
-    && chown -R waylode:waylode /home/waylode/.ssh /run/waylode
-
-RUN printf '%s\n' \
-    'Port 2222' \
-    'ListenAddress 0.0.0.0' \
-    'HostKey /home/waylode/.ssh/ssh_host_ed25519_key' \
-    'PidFile /home/waylode/.ssh/sshd.pid' \
-    'AuthorizedKeysFile /home/waylode/.ssh/authorized_keys' \
-    'PasswordAuthentication no' \
-    'KbdInteractiveAuthentication no' \
-    'ChallengeResponseAuthentication no' \
-    'PubkeyAuthentication yes' \
-    'PermitRootLogin no' \
-    'UsePAM no' \
-    'StrictModes yes' \
-    'Subsystem sftp internal-sftp' \
-    > /etc/waylode/sshd_config \
-    && chmod 0644 /etc/waylode/sshd_config
-
-RUN printf '%s\n' \
-    '#!/bin/sh' \
-    'set -eu' \
-    'mkdir -p /home/waylode/.ssh' \
-    'chmod 0700 /home/waylode/.ssh' \
-    'if [ -r /run/waylode/authorized_keys ]; then' \
-    '  cp /run/waylode/authorized_keys /home/waylode/.ssh/authorized_keys' \
-    '  chmod 0600 /home/waylode/.ssh/authorized_keys' \
-    'fi' \
-    'if [ ! -f /home/waylode/.ssh/ssh_host_ed25519_key ]; then' \
-    '  ssh-keygen -q -t ed25519 -N "" -f /home/waylode/.ssh/ssh_host_ed25519_key' \
-    'fi' \
-    'exec /usr/sbin/sshd -D -e -f /etc/waylode/sshd_config' \
-    > /usr/local/bin/waylode-sshd-entrypoint \
-    && chmod 0755 /usr/local/bin/waylode-sshd-entrypoint
+    && mkdir -p /home/waylode/workspace \
+    && chown waylode:waylode /home/waylode/workspace
 
 COPY --from=waylode-builder /out/wayloded /usr/local/bin/wayloded
 COPY --from=waylode-builder /out/waylode-mcp /usr/local/bin/waylode-mcp
@@ -169,9 +133,8 @@ COPY --from=companion-fetcher /out/dcgrep /usr/local/bin/dcgrep
 COPY --from=companion-fetcher /out/manvi /usr/local/bin/manvi
 COPY --from=companion-fetcher /out/manvi-proxy-bridge /usr/local/bin/manvi-proxy-bridge
 
-EXPOSE 2222
 USER waylode
 WORKDIR /home/waylode
 ENV PATH="/usr/local/bin:/usr/bin:/bin"
 
-ENTRYPOINT ["/usr/local/bin/waylode-sshd-entrypoint"]
+CMD ["sleep", "infinity"]

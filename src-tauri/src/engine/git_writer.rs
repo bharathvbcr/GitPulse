@@ -1275,6 +1275,15 @@ pub(crate) fn record_commit_session_note(
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
+    /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
+    pub fn hydrate_trailer_session_notes(
+        repo_path: &str,
+        max_commits: Option<usize>,
+    ) -> Result<crate::engine::provenance::TrailerHydrationReport, CommandError> {
+        crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
+    }
+
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         Self::change_index_with(repo_path, &[file_path.into()], IndexAction::Stage, |_| {
             Ok(())
@@ -2660,6 +2669,39 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for `branch -f <name> <target>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::force_move_branch`] so the judged
+    /// line is always the line that executes.
+    pub fn force_move_branch_argv(
+        branch_name: &str,
+        target: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        validate_oid_or_revision(target)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            "-f".into(),
+            branch_name.into(),
+            target.into(),
+        ])
+    }
+
+    /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::create_orphan_branch`] so the
+    /// judged line is always the line that executes.
+    pub fn create_orphan_branch_argv(branch_name: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        Ok(vec![
+            "git".into(),
+            "switch".into(),
+            "--orphan".into(),
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `apply --cached --unidiff-zero --recount -`: the line
     /// both selective stage and selective unstage judge and
     /// [`Self::apply_patch_to_index`] runs. It takes no input, so there is
@@ -3203,6 +3245,97 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::clear_stack_metadata(&repo, old_name)?;
         }
         Ok(())
+    }
+
+    /// Force-moves an unchecked-out local branch to `target` via `git branch -f`,
+    /// recording a pre-operation undo snapshot before acquiring `repo_mutation_lock`.
+    ///
+    /// Refuses branches checked out in the main or any linked worktree (directing
+    /// callers to `Reset Branch Here`), clears stale stack metadata for the moved
+    /// branch, and returns the branch's previous tip SHA so callers can offer an
+    /// immediate undo action.
+    pub fn force_move_branch(
+        repo_path: &str,
+        branch_name: &str,
+        target: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::force_move_branch_argv(branch_name, target)?;
+        // A branch the owner kept (`waylode.lockedBranch`, `archive/`) or one of
+        // the never-deleted trunk names is not rewritten by a click: its tip is
+        // what the protection exists to keep. An unreadable locked-branch config
+        // is an error from `check_branch_locked_in`, so this refuses rather than
+        // guesses. Both refusals come before the snapshot, so a refused move
+        // leaves no undo entry behind.
+        if crate::engine::deadbranch::DEFAULT_PROTECTED_BRANCHES.contains(&branch_name) {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is a protected branch. Use Reset Branch Here on a checkout of it instead."
+            )
+            .into());
+        }
+        if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+            )
+            .into());
+        }
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so it
+        // must run before we lock `repo_mutation_lock` to avoid deadlocking.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_checked_out_in_any_worktree(&repo, branch_name)? {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is checked out in a worktree. Use Reset Branch Here to move the checked-out branch."
+            )
+            .into());
+        }
+        let old_tip = git_text(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch_name}"),
+            ],
+        )?
+        .trim()
+        .to_string();
+        validate_oid(&old_tip)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Ok(old_tip)
+    }
+
+    /// Creates and switches to an unborn orphan branch via `git switch --orphan`.
+    ///
+    /// Acquires `worktree_mutation_lock`, records a pre-operation undo snapshot
+    /// before locking `repo_mutation_lock` (respecting the canonical
+    /// `worktree_mutation_lock` -> `repo_mutation_lock` tier order), runs
+    /// `git switch --orphan`, clears any stale stack metadata for `branch_name`,
+    /// and returns the resulting [`CheckoutOutcome`].
+    pub fn create_orphan_branch(
+        repo_path: &str,
+        branch_name: &str,
+    ) -> Result<CheckoutOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::create_orphan_branch_argv(branch_name)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so call
+        // it while holding only `worktree_mutation_lock`.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Self::checkout_outcome(&repo)
     }
 
     pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
@@ -4895,6 +5028,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &'a str,
         commits: &'a [String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Vec<&'a str> {
         let mut argv = vec!["git", subcommand];
         if no_commit {
@@ -4904,6 +5038,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
             argv.push("--no-edit");
+            // `-x` appends `(cherry picked from commit <sha>)` to the commit
+            // message; only valid when cherry-picking and recording a commit.
+            if subcommand == "cherry-pick" && record_origin {
+                argv.push("-x");
+            }
         }
         for commit in commits {
             argv.push(commit.as_str());
@@ -4934,6 +5073,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// Replays `commits` onto the current branch.
     ///
+    /// When `record_origin` is true, passes `-x` so git appends
+    /// `(cherry picked from commit <sha>)` to each resulting commit message.
+    /// Combining `record_origin` with `no_commit` is rejected rather than
+    /// silently dropping provenance.
+    ///
     /// A conflict leaves the repository parked mid-cherry-pick, which is a
     /// legitimate outcome rather than a corruption: `repo_op` detects it and
     /// the banner offers continue/skip/abort. The error therefore reports the
@@ -4943,8 +5087,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        if record_origin && no_commit {
+            return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
+        }
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4954,7 +5102,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, false)
     }
 
     fn replay(
@@ -4962,6 +5110,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
@@ -4975,7 +5124,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
         git_text(&repo, &argv[1..])
     }
 
@@ -8403,7 +8552,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
         );
         assert_refused(
             dir.path(),
@@ -8465,7 +8614,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -10316,6 +10465,83 @@ mod tests {
         .trim()
         .parse()
         .unwrap()
+    }
+
+    #[test]
+    fn replay_argv_emits_origin_flag_only_for_cherry_pick_commits() {
+        let commits = vec!["1111111".to_string(), "2222222".to_string()];
+
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "1111111",
+                "2222222"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, false, true),
+            vec!["git", "revert", "--no-edit", "1111111", "2222222"]
+        );
+    }
+
+    #[test]
+    fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
+        let (dir, _base, commits) = feature_ahead_of_main(1);
+        let repo = dir.path().to_str().unwrap();
+        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+            .expect_err("record_origin with no_commit must be rejected");
+        assert!(
+            err.message().contains("-x") && err.message().contains("--no-commit"),
+            "unexpected error message: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn cherry_pick_with_record_origin_writes_trailer_and_replays_batch_oldest_first() {
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        let repo = dir.path().to_str().unwrap();
+        // Switch back to main at `base` so all 3 feature commits can be replayed cleanly.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        assert_eq!(head_oid(&dir), base);
+
+        GitWriter::cherry_pick(repo, &commits, false, true)
+            .expect("oldest-first batch cherry-pick with -x should land cleanly");
+
+        let replayed: Vec<String> = git_text(
+            dir.path(),
+            &["rev-list", "--reverse", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(replayed.len(), 3);
+
+        for (index, (replayed_oid, source_oid)) in replayed.iter().zip(commits.iter()).enumerate() {
+            let body = git_text(dir.path(), &["log", "-1", "--format=%B", replayed_oid]).unwrap();
+            let expected_trailer = format!("(cherry picked from commit {source_oid})");
+            assert!(
+                body.contains(&expected_trailer),
+                "commit {index} missing origin trailer {expected_trailer:?}: {body:?}"
+            );
+            assert!(
+                dir.path().join(format!("f{index:02}.txt")).exists(),
+                "expected file f{index:02}.txt from commit {index}"
+            );
+        }
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits
@@ -14819,6 +15045,339 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn force_move_and_orphan_argv_validate_inputs_and_reject_flag_injection() {
+        assert_eq!(
+            GitWriter::force_move_branch_argv("feat/topic", "HEAD~1").unwrap(),
+            vec!["git", "branch", "-f", "feat/topic", "HEAD~1"]
+        );
+        assert_eq!(
+            GitWriter::create_orphan_branch_argv("gh-pages").unwrap(),
+            vec!["git", "switch", "--orphan", "gh-pages"]
+        );
+
+        for bad_branch in [
+            "",
+            "-f",
+            "--orphan",
+            "refs/heads/main",
+            "bad..name",
+            "bad name",
+        ] {
+            assert!(
+                GitWriter::force_move_branch_argv(bad_branch, "HEAD").is_err(),
+                "force_move_branch_argv must reject branch '{bad_branch}'"
+            );
+            assert!(
+                GitWriter::create_orphan_branch_argv(bad_branch).is_err(),
+                "create_orphan_branch_argv must reject branch '{bad_branch}'"
+            );
+        }
+
+        for bad_target in ["", "-f", "--delete", "HEAD@{1}", "a..b", "HEAD^{tree}"] {
+            assert!(
+                GitWriter::force_move_branch_argv("feat/topic", bad_target).is_err(),
+                "force_move_branch_argv must reject target '{bad_target}'"
+            );
+        }
+    }
+
+    fn init_branch_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        crate::test_support::trust_repo(repo);
+        git_text(repo, &["config", "user.name", "Test User"]).unwrap();
+        git_text(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git_text(repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn force_move_branch_moves_ref_records_op_snapshot_clears_stack_and_returns_old_tip() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        GitWriter::create_branch(repo_str, "feat/move-me", Some(&second_sha)).unwrap();
+        GitWriter::set_stack_parent(repo, "feat/move-me", "main", Some(&first_sha)).unwrap();
+
+        let before_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+
+        let prev_tip = GitWriter::force_move_branch(repo_str, "feat/move-me", &first_sha).unwrap();
+        assert_eq!(prev_tip, second_sha);
+
+        let new_tip = git_text(repo, &["rev-parse", "refs/heads/feat/move-me"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(new_tip, first_sha);
+
+        let after_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+        assert!(
+            after_ops > before_ops,
+            "force_move_branch must record a pre-op undo snapshot"
+        );
+        assert!(
+            !GitWriter::read_stack_metadata(repo)
+                .unwrap()
+                .contains_key("feat/move-me"),
+            "force_move_branch must clear stale stack metadata"
+        );
+    }
+
+    #[test]
+    fn force_move_branch_refuses_locked_in_and_protected_branches_before_snapshotting() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Park HEAD elsewhere so `main` is checked out nowhere and only the
+        // protection can refuse it.
+        git_text(repo, &["switch", "-c", "work"]).unwrap();
+        for name in ["kept/topic", "archive/old", "develop"] {
+            GitWriter::create_branch(repo_str, name, Some(&second_sha)).unwrap();
+        }
+        git_text(
+            repo,
+            &[
+                "config",
+                "--local",
+                "--add",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY,
+                "kept",
+            ],
+        )
+        .unwrap();
+        let ops = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let before_ops = ops();
+
+        for branch in ["kept/topic", "archive/old", "main", "develop"] {
+            let err = GitWriter::force_move_branch(repo_str, branch, &first_sha)
+                .expect_err("a protected or locked-in branch must be refused");
+            assert!(
+                err.message().contains("Cannot force-move"),
+                "{branch}: {err:?}"
+            );
+            let tip = git_text(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tip, second_sha, "{branch} was moved");
+        }
+        assert_eq!(
+            ops(),
+            before_ops,
+            "a refused move must not record an undo entry"
+        );
+
+        // An ordinary branch still moves.
+        GitWriter::create_branch(repo_str, "feat/free", Some(&second_sha)).unwrap();
+        GitWriter::force_move_branch(repo_str, "feat/free", &first_sha).unwrap();
+    }
+
+    #[test]
+    fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let head_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let current = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        let err = GitWriter::force_move_branch(repo_str, &current, &head_sha)
+            .expect_err("checked-out main branch must be refused");
+        assert!(
+            err.message().contains("Reset Branch Here"),
+            "error should direct user to Reset Branch Here: {err:?}"
+        );
+
+        // Linked worktree checkout must also be refused.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt-linked");
+        git_text(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked",
+                wt_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let wt_err = GitWriter::force_move_branch(repo_str, "feat/linked", &head_sha)
+            .expect_err("branch checked out in linked worktree must be refused");
+        assert!(
+            wt_err.message().contains("Reset Branch Here"),
+            "linked worktree error should direct user to Reset Branch Here: {wt_err:?}"
+        );
+    }
+
+    #[test]
+    fn create_orphan_branch_creates_unborn_head_with_zero_parents_and_respects_dirty_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let original_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        // Dirty tracked change conflicts with `git switch --orphan` and must leave HEAD unchanged.
+        std::fs::write(repo.join("README.md"), "dirty-uncommitted\n").unwrap();
+        let dirty_err = GitWriter::create_orphan_branch(repo_str, "orphan/dirty");
+        assert!(
+            dirty_err.is_err(),
+            "dirty tracked file should fail orphan switch"
+        );
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some(original_branch.as_str())
+        );
+
+        // Clean working tree succeeds and yields an unborn HEAD with zero parents on first commit.
+        git_text(repo, &["checkout", "--", "README.md"]).unwrap();
+        let outcome = GitWriter::create_orphan_branch(repo_str, "orphan/docs").unwrap();
+        assert!(!outcome.detached);
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some("orphan/docs")
+        );
+        assert!(
+            git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err(),
+            "orphan branch HEAD must be unborn before first commit"
+        );
+
+        std::fs::write(repo.join("orphan.txt"), "root\n").unwrap();
+        git_text(repo, &["add", "orphan.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "orphan root"]).unwrap();
+        let parents = git_text(repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            1,
+            "orphan root commit must have zero parents: {parents}"
+        );
+    }
+
+    #[test]
+    fn force_move_and_orphan_branch_median_latency_under_150ms() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_text(repo, &["add", "b.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let main_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("main branch");
+
+        GitWriter::create_branch(repo_str, "bench/move", Some(&first_sha)).unwrap();
+
+        let mut move_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let target = if i % 2 == 0 { &second_sha } else { &first_sha };
+            let start = std::time::Instant::now();
+            GitWriter::force_move_branch(repo_str, "bench/move", target).unwrap();
+            move_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut move_measured = move_samples_ms[1..].to_vec();
+        move_measured.sort_by(|a, b| a.total_cmp(b));
+        let move_median = move_measured[move_measured.len() / 2];
+
+        let mut orphan_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let name = format!("bench/orphan-{i}");
+            let start = std::time::Instant::now();
+            GitWriter::create_orphan_branch(repo_str, &name).unwrap();
+            orphan_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            git_text(repo, &["switch", &main_branch]).unwrap();
+        }
+        let mut orphan_measured = orphan_samples_ms[1..].to_vec();
+        orphan_measured.sort_by(|a, b| a.total_cmp(b));
+        let orphan_median = orphan_measured[orphan_measured.len() / 2];
+
+        eprintln!(
+            "TIMING: force_move_branch median={move_median:.2}ms (9 measured runs after 1 warmup), create_orphan_branch median={orphan_median:.2}ms (9 measured runs after 1 warmup)"
+        );
+
+        assert!(
+            move_median < 150.0,
+            "force_move_branch median {move_median:.2}ms exceeded 150ms (samples: {move_measured:?})"
+        );
+        assert!(
+            orphan_median < 150.0,
+            "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
     }
 }
 

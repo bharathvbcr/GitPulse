@@ -22,6 +22,13 @@ describe("TerminalPanel lifecycle hygiene", () => {
     expect(source).not.toContain("createListenerTracker");
   });
 
+  it("updates collisionSummary from backend collision-risk-updated events with no 15s polling timer", () => {
+    expect(source).not.toContain("createAdaptiveTimer");
+    expect(source).not.toContain("15_000");
+    expect(source).toContain('from "../insights/collisionEvents"');
+    expect(source).toContain("subscribeCollisionRisk(here,");
+  });
+
   it("clears a pending copy-reset timer on teardown and before re-arming", () => {
     expect(source).toContain("if (copiedResetTimer !== null) clearTimeout(copiedResetTimer);");
     // Teardown clears too: both occurrences live inside the component.

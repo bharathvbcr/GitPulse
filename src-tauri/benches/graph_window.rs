@@ -54,10 +54,11 @@ use waylode_lib::graph::{
     assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
     decode_commit_graph_payload, decode_commit_graph_slice, decode_graph_binary,
     encode_commit_graph_payload, encode_commit_graph_slice, encode_solved_commit_graph_payload,
-    CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint,
-    LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
-    SessionKey, SessionMetadata, SolvedCommitGraphPayload, SolvedGraphSession, VisualCommitRow,
-    DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS, MAX_CACHED_GRAPH_BYTES,
+    window_key_from_session, CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice,
+    GraphNotes, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode,
+    RefDecoration, RefKind, SessionKey, SessionMetadata, SolvedCommitGraphPayload, SolvedCommitRow,
+    SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
+    MAX_CACHED_GRAPH_BYTES,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
@@ -339,7 +340,7 @@ fn main() {
         .collect();
     let slices: Vec<CommitGraphSlice> = sessions
         .iter()
-        .map(|s| s.slice(s.rows.len() / 2, DEFAULT_VIEWPORT_SLICE_ROWS))
+        .map(|s| s.slice(s.len() / 2, DEFAULT_VIEWPORT_SLICE_ROWS))
         .collect();
     let slice_json_encoded: Vec<Vec<u8>> = slices
         .iter()
@@ -466,7 +467,7 @@ fn main() {
         let saved_dense_lane_bytes = dense_row_lane_bytes[index];
         let slice_json_bytes = &slice_json_encoded[index];
         let slice_binary_bytes = &slice_binary_encoded[index];
-        let mid_start = session.rows.len() / 2;
+        let mid_start = session.len() / 2;
         cases.push(Case::new(format!("solve_dense {label}"), move || {
             let owned = commits.to_vec();
             let started = Instant::now();
@@ -703,11 +704,20 @@ fn main() {
             .counter("rows", rows.len() as u64)
             .counter("session_bytes", base_session_100k_bytes)
     }));
+    let row_hints_100k: Vec<SolvedCommitRow> = session_100k_ref.iter_rows().cloned().collect();
+    let base_session_100k_arc = Arc::new(session_100k_ref.clone());
+    let single_refs_100k = vec![RefDecoration {
+        name: "main".to_string(),
+        commit_id: single_prefix_ref[0].id.clone(),
+        kind: RefKind::Local,
+        is_head: true,
+        remote: None,
+    }];
     cases.push(Case::new("ab 100k full solve_with_row_hints", move || {
         let owned = next_commits_100k.clone();
         let started = Instant::now();
         let (rows, _) =
-            LaneSolver::new(8).solve_with_row_hints(owned, single_hint_ref, &session_100k_ref.rows);
+            LaneSolver::new(8).solve_with_row_hints(owned, single_hint_ref, &row_hints_100k);
         let elapsed = started.elapsed();
         std::hint::black_box(&rows);
         Sample::default()
@@ -715,15 +725,14 @@ fn main() {
             .counter("rows", rows.len() as u64)
             .counter("session_bytes", base_session_100k_bytes)
     }));
+    let base_for_single = Arc::clone(&base_session_100k_arc);
     cases.push(Case::new("ab 100k prefix-only single-tip", move || {
-        let prior = Arc::new(session_100k_ref.clone());
+        let prior = Arc::clone(&base_for_single);
         let started = Instant::now();
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix_sparse(
+            .solve_incremental_prefix_session(
                 single_prefix_ref,
-                &prior.rows,
-                prior.segments(),
-                prior.max_end_prefix(),
+                &prior,
                 commits_100k.len(),
                 single_hint_ref,
                 Some(old_mainline_id_100k),
@@ -744,19 +753,123 @@ fn main() {
         std::hint::black_box(&updated);
         Sample::default()
             .elapsed(elapsed)
-            .counter("rows", updated.rows.len() as u64)
+            .counter("rows", updated.len() as u64)
             .counter("converged_at", converged_at)
             .counter("session_bytes", approx_bytes)
     }));
+    let base_for_single_hash = Arc::clone(&base_session_100k_arc);
+    cases.push(Case::new(
+        "ab 100k prefix-only single-tip + window_hash",
+        move || {
+            let prior = Arc::clone(&base_for_single_hash);
+            let started = Instant::now();
+            let solved = LaneSolver::new(8)
+                .solve_incremental_prefix_session(
+                    single_prefix_ref,
+                    &prior,
+                    commits_100k.len(),
+                    single_hint_ref,
+                    Some(old_mainline_id_100k),
+                    prior.metadata.frontier.as_ref(),
+                )
+                .expect("single-tip 100k prefix solve converges");
+            let converged_at = solved.converged_at_old_row as u64;
+            let updated = SolvedGraphSession::apply_incremental_prefix(
+                prior,
+                "gh-bench-100k-single-hash".to_string(),
+                session_100k_ref.key.clone(),
+                solved,
+                SessionMetadata::default(),
+            )
+            .unwrap_or_else(|_| panic!("single-tip apply_incremental_prefix"));
+            let window_hash = window_key_from_session(
+                &updated,
+                &single_refs_100k,
+                Some("main"),
+                Some(single_prefix_ref[0].id.as_str()),
+            );
+            let elapsed = started.elapsed();
+            let approx_bytes = updated.approx_bytes as u64;
+            std::hint::black_box((&updated, window_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", updated.len() as u64)
+                .counter("converged_at", converged_at)
+                .counter("session_bytes", approx_bytes)
+        },
+    ));
+    let base_for_consecutive = Arc::clone(&base_session_100k_arc);
+    cases.push(Case::new(
+        "ab 100k 100-consecutive single-tip + window_hash",
+        move || {
+            let mut cur = Arc::clone(&base_for_consecutive);
+            let mut prev_tip = old_mainline_id_100k.to_string();
+            let mut worst_step_ns = 0u64;
+            let mut last_hash = 0u64;
+            let total_started = Instant::now();
+            for step in 1..=100usize {
+                let next_commit = node(commits_100k.len() + 1000 + step, vec![prev_tip.clone()]);
+                let next_tip = next_commit.id.clone();
+                let next_hint = MainlineHint {
+                    branch_tips: vec![next_tip.clone()],
+                    fallback_tip: None,
+                };
+                let step_refs = [RefDecoration {
+                    name: "main".to_string(),
+                    commit_id: next_tip.clone(),
+                    kind: RefKind::Local,
+                    is_head: true,
+                    remote: None,
+                }];
+                let step_started = Instant::now();
+                let solved = LaneSolver::new(8)
+                    .solve_incremental_prefix_session(
+                        std::slice::from_ref(&next_commit),
+                        &cur,
+                        commits_100k.len(),
+                        &next_hint,
+                        Some(prev_tip.as_str()),
+                        cur.metadata.frontier.as_ref(),
+                    )
+                    .expect("consecutive 100k prefix solve converges");
+                let updated = SolvedGraphSession::apply_incremental_prefix(
+                    cur,
+                    format!("gh-bench-100k-seq-{step}"),
+                    session_100k_ref.key.clone(),
+                    solved,
+                    SessionMetadata::default(),
+                )
+                .unwrap_or_else(|_| panic!("consecutive apply_incremental_prefix step {step}"));
+                last_hash = window_key_from_session(
+                    &updated,
+                    &step_refs,
+                    Some("main"),
+                    Some(next_tip.as_str()),
+                );
+                let step_ns = step_started.elapsed().as_nanos() as u64;
+                worst_step_ns = worst_step_ns.max(step_ns);
+                cur = Arc::new(updated);
+                prev_tip = next_tip;
+            }
+            let elapsed = total_started.elapsed();
+            let approx_bytes = cur.approx_bytes as u64;
+            std::hint::black_box((&cur, last_hash));
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", cur.len() as u64)
+                .counter("blocks", cur.block_count() as u64)
+                .counter("session_bytes", approx_bytes)
+                .metric("worst_step_us", worst_step_ns as f64 / 1_000.0)
+        },
+    ));
+    let base_for_multi = Arc::clone(&base_session_100k_arc);
     cases.push(Case::new("ab 100k prefix-only multi-tip", move || {
-        let prior = Arc::new(session_100k_ref.clone());
+        let prior = Arc::clone(&base_for_multi);
         let started = Instant::now();
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix_sparse(
+            .solve_incremental_prefix_session(
                 multi_prefix_ref,
-                &prior.rows,
-                prior.segments(),
-                prior.max_end_prefix(),
+                &prior,
                 commits_100k.len(),
                 multi_hint_ref,
                 Some(old_mainline_id_100k),
@@ -777,7 +890,7 @@ fn main() {
         std::hint::black_box(&updated);
         Sample::default()
             .elapsed(elapsed)
-            .counter("rows", updated.rows.len() as u64)
+            .counter("rows", updated.len() as u64)
             .counter("converged_at", converged_at)
             .counter("session_bytes", approx_bytes)
     }));
@@ -785,11 +898,9 @@ fn main() {
         cases.push(Case::new(null_label, move || {
             let started = Instant::now();
             let solved = LaneSolver::new(8)
-                .solve_incremental_prefix_sparse(
+                .solve_incremental_prefix_session(
                     single_prefix_ref,
-                    &session_100k_ref.rows,
-                    session_100k_ref.segments(),
-                    session_100k_ref.max_end_prefix(),
+                    session_100k_ref,
                     commits_100k.len(),
                     single_hint_ref,
                     Some(old_mainline_id_100k),

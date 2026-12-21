@@ -112,6 +112,7 @@ export interface CommitSessionContext {
   transcriptPath?: string | null;
   summary?: string | null;
 }
+export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
   createHydrationController,
@@ -140,6 +141,7 @@ import {
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
 import type {
+  CheckoutOutcome,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -1000,6 +1002,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_create_branch", { repoPath: path, branchName, startPoint }),
         { target, facet: "branches" },
       ),
+    createOrphanBranch: async (
+      branchName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<CheckoutOutcome>> =>
+      runMutating<CheckoutOutcome>(
+        "branch-orphan",
+        branchName,
+        (path) => invokeFn("cmd_create_orphan_branch", { repoPath: path, branchName }),
+        { target },
+      ),
     renameBranch: async (
       oldName: string,
       newName: string,
@@ -1009,6 +1021,18 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "branch-rename",
         `${oldName} → ${newName}`,
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
+        { target, facet: "branches" },
+      ),
+    forceMoveBranch: async (
+      branchName: string,
+      targetRef: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<string>> =>
+      runMutating<string>(
+        "branch-force-move",
+        `${branchName} → ${targetRef}`,
+        (path) =>
+          invokeFn("cmd_force_move_branch", { repoPath: path, branchName, target: targetRef }),
         { target, facet: "branches" },
       ),
     deleteBranch: async (
@@ -1037,9 +1061,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false) =>
+    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
       runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit }),
+        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
       ),
     revertCommits: async (commits: string[], noCommit = false) =>
       runMutating("revert", commits.join(", "), (path) =>

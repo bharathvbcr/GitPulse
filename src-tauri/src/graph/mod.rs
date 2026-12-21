@@ -48,9 +48,10 @@ pub use refs::{
     RefKind, RefListing, REFS_OTHER_CAP,
 };
 pub use session_cache::{
-    global_graph_cache, next_session_handle, CommitGraphSlice, CrossingEdge, GraphHandle,
-    GraphSessionCache, SessionKey, SessionMetadata, SolvedGraphSession,
-    DEFAULT_VIEWPORT_SLICE_ROWS, MAX_CACHED_GRAPH_BYTES, MAX_CACHED_GRAPH_SESSIONS,
+    global_graph_cache, next_session_handle, window_key_from_session, window_key_with_digest,
+    CommitGraphSlice, CommitSequenceDigest, CrossingEdge, GraphHandle, GraphSessionCache,
+    SessionKey, SessionMetadata, SolvedGraphSession, DEFAULT_VIEWPORT_SLICE_ROWS,
+    GRAPH_BLOCK_TARGET_ROWS, MAX_CACHED_GRAPH_BYTES, MAX_CACHED_GRAPH_SESSIONS,
 };
 pub use simplify::{
     simplify_history, simplify_history_reporting, Simplified, MAX_REWRITTEN_PARENTS,

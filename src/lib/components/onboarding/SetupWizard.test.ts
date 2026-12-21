@@ -55,6 +55,15 @@ describe("SetupWizard DevCouncil and Manvi install", () => {
     expect(source).toContain("setup-verify-result");
   });
 
+  it("uses per-tool verification reports on the Verify and Done steps", () => {
+    expect(source).toContain("const verifyByTool = onboardingStore.verifyByTool;");
+    expect(source).toContain("const verify = onboardingStore.verify;");
+    expect(source).toContain("setupStackOutcome($verifyByTool, stackTools)");
+    expect(source).toContain("setupOutcome($verify, $wizard.tool)");
+    expect(source).toContain("$verifyByTool[toolId]");
+    expect(source).toContain("{#if $verify && $verify.tool === $wizard.tool}");
+  });
+
   it("runs the documented command through Console, not the Manvi action gate", () => {
     expect(source).toContain("enqueueConsoleLaunch");
     expect(source).toContain("repoStore.setTerminalOpen(true)");
@@ -112,6 +121,20 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("decouples Quick Install preset from analysis_install_ready and gates analysis-only buttons with prerequisite guidance", () => {
+    expect(source).toContain("analysis_install_ready");
+    expect(source).toContain('analysisInstallReady ? "analysis" : "devmap"');
+    expect(source).toContain("runInstallStack({ devcouncilPreset: quickInstallPreset })");
+    expect(source).not.toContain('runInstallStack({ devcouncilPreset: "analysis" })');
+    expect(source).toContain('runInstall("devmap", null, "devmap")');
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !analysisInstallReady}");
+    expect(source).toContain("selectedPresetBlocked");
+    expect(source).toContain('data-testid="setup-analysis-prereq-note"');
+    expect(source).toContain("enables Manvi workbench runs and requires Cargo plus a local checkout");
+    expect(source).toContain("$stackInstall.failures");
+    expect(source).not.toContain("$stackInstall.failed");
+  });
 });
 
 describe("SetupWizard three-rung ladder copy", () => {
@@ -141,5 +164,25 @@ describe("SetupWizard three-rung ladder copy", () => {
     expect(source).toContain(
       "Install Rust/Cargo or Go first in Check prerequisites, or copy a shell command in the Install step.",
     );
+  });
+});
+
+describe("SetupWizard busy guards and error handling", () => {
+  it("guards Quick Install and single-tool install controls while a stack install is active", () => {
+    expect(source).toContain("{#if $stackInstall.active || $installing !== null}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !anyMissingInstallReady}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.devmap.install_ready : false)}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.manvi.install_ready : false)}");
+  });
+
+  it("handles folder-picker errors and guards cloning in the Source step", () => {
+    expect(source).toMatch(/async function pickCloneParent\(\)[\s\S]*?try \{[\s\S]*?cmd_pick_folder[\s\S]*?\} catch \(e\) \{[\s\S]*?cloneNote = describeError\(e, "setup-wizard"\)/);
+    expect(source).toMatch(/async function doClone\(\)[\s\S]*?if \(!cloneParent \|\| cloning\) return;[\s\S]*?cloning = true;[\s\S]*?finally \{[\s\S]*?cloning = false;/);
+    expect(source).toMatch(/disabled=\{cloning\} onclick=\{\(\) => void pickCloneParent\(\)\}/);
+    expect(source).toMatch(/disabled=\{cloning\} onclick=\{\(\) => void doClone\(\)\}/);
+  });
+
+  it("forwards pre-tokenized argv to enqueueConsoleLaunch for terminal installs", () => {
+    expect(source).toMatch(/enqueueConsoleLaunch\(\{[\s\S]*?argv: installSpec\.argv/);
   });
 });

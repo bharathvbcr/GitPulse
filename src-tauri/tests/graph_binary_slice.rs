@@ -232,11 +232,9 @@ fn sparse_incremental_prefix_matches_full_solve_and_slices() {
     let assert_parity =
         |label: &str, prefix: Vec<RawCommitNode>, max_rows: usize, next_hint: MainlineHint| {
             let solved = LaneSolver::new(8)
-                .solve_incremental_prefix_sparse(
+                .solve_incremental_prefix_session(
                     &prefix,
-                    &base_session.rows,
-                    base_session.segments(),
-                    base_session.max_end_prefix(),
+                    &base_session,
                     max_rows,
                     &next_hint,
                     Some(old_mainline_id),
@@ -245,7 +243,7 @@ fn sparse_incremental_prefix_matches_full_solve_and_slices() {
                 .unwrap_or_else(|| panic!("{label}: expected prefix-only convergence"));
 
             let updated = SolvedGraphSession::apply_incremental_prefix(
-                Arc::new((*base_session).clone()),
+                Arc::clone(&base_session),
                 format!("gh-{label}"),
                 base_session.key.clone(),
                 solved,
@@ -264,12 +262,12 @@ fn sparse_incremental_prefix_matches_full_solve_and_slices() {
                 full_rows,
             );
 
-            assert_eq!(updated.rows.len(), fresh.rows.len(), "{label}: row count");
+            assert_eq!(updated.len(), fresh.len(), "{label}: row count");
             assert_eq!(updated.max_lane, fresh.max_lane, "{label}: max_lane");
-            let inc_slice = updated.slice(0, updated.rows.len());
-            let fresh_slice = fresh.slice(0, fresh.rows.len());
+            let inc_slice = updated.slice(0, updated.len());
+            let fresh_slice = fresh.slice(0, fresh.len());
             assert_eq!(inc_slice.rows, fresh_slice.rows, "{label}: full rows");
-            for offset in [0, 1, 2, 12, 25, 150, updated.rows.len() - 1] {
+            for offset in [0, 1, 2, 12, 25, 150, updated.len() - 1] {
                 let s_inc = updated.slice(offset, 32);
                 let s_fresh = fresh.slice(offset, 32);
                 assert_eq!(

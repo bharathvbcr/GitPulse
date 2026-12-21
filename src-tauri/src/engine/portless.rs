@@ -34,6 +34,14 @@ const PROBE_BUDGET: Duration = Duration::from_secs(1);
 /// refuses at once; the bound is for a filtered port.
 const PROBE_TIMEOUT: Duration = Duration::from_millis(50);
 
+/// How long a port probe result stays warm in the process-local cache so
+/// rapid back-to-back listings avoid redundant loopback TCP connects.
+const PROBE_CACHE_TTL: Duration = Duration::from_secs(3);
+
+/// Maximum cached port probe entries before expired entries are pruned so
+/// memory stays bounded across long-running sessions.
+const PROBE_CACHE_MAX_ENTRIES: usize = 1024;
+
 /// The largest `routes.json` read. Portless writes one short object per
 /// running server, so a file past this is not one, and is treated as unreadable.
 const MAX_ROUTES_FILE_BYTES: u64 = 1 << 20;
@@ -241,6 +249,8 @@ fn parse_portless_routes_json(raw: &str) -> Vec<WorktreeRouteInfo> {
 /// loopback or on IPv6 loopback, since a Node >= 17 server bound to
 /// `localhost` listens on `::1` alone.
 pub fn is_port_listening(port: u16) -> bool {
+    #[cfg(test)]
+    probe_log::record_live_probe();
     [
         IpAddr::V4(Ipv4Addr::LOCALHOST),
         IpAddr::V6(Ipv6Addr::LOCALHOST),
@@ -299,47 +309,147 @@ fn hostname_belongs_to(hostname: &str, labels: &[String]) -> bool {
 /// The portless routes of this machine, read, parsed and probed once.
 ///
 /// A listing makes one and asks it about every worktree, so `routes.json` is
-/// read once and each route's port is probed once however many worktrees there
-/// are. The answer is a moment's: a route that starts or stops afterwards is
-/// seen by the next snapshot.
+/// read once and each route or fallback port is probed once however many
+/// worktrees there are. The answer is a moment's: a route that starts or stops
+/// afterwards is seen once the short probe cache TTL expires.
 #[derive(Debug, Clone, Default)]
 pub struct PortlessSnapshot {
     routes: Vec<WorktreeRouteInfo>,
+    probed_ports: HashMap<u16, bool>,
+    fallback_probed: bool,
     omitted_routes: usize,
     unprobed_ports: usize,
+}
+
+static PROBE_CACHE: Mutex<Option<HashMap<u16, (Instant, bool)>>> = Mutex::new(None);
+
+/// Clears the process-local port probe cache so unit tests that bind and close
+/// loopback sockets observe fresh live state deterministically.
+#[cfg(test)]
+pub(crate) fn clear_probe_cache() {
+    let mut cache = PROBE_CACHE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(map) = cache.as_mut() {
+        map.clear();
+    }
+}
+
+/// Computes the deterministic fallback port for a worktree `(path, branch)`
+/// using the same candidate-name rules as [`PortlessSnapshot::detect`].
+fn fallback_port(worktree_path: &str, branch: Option<&str>) -> Option<u16> {
+    let path_name = Path::new(worktree_path)
+        .file_name()
+        .map(|f| f.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let candidate_name = branch
+        .map(str::trim)
+        .filter(|b| !b.is_empty())
+        .unwrap_or(&path_name);
+    (!candidate_name.is_empty()).then(|| hash_port(candidate_name))
 }
 
 /// Probes `ports` on at most [`PROBE_FAN_OUT`] threads and stops starting new
 /// probes once `budget` has passed, so a listing waits at most the budget plus
 /// one probe however many ports there are. Returns each probed port's answer
 /// and how many ports were never probed.
-fn probe_ports(
+fn probe_ports_uncached(
     ports: &[u16],
     budget: Duration,
     probe: impl Fn(u16) -> bool + Sync,
 ) -> (HashMap<u16, bool>, usize) {
+    if ports.is_empty() {
+        return (HashMap::new(), 0);
+    }
     let deadline = Instant::now() + budget;
     let next = AtomicUsize::new(0);
     let answers = Mutex::new(HashMap::new());
+    #[cfg(test)]
+    let owner = probe_log::current_owner();
     std::thread::scope(|scope| {
         for _ in 0..PROBE_FAN_OUT.min(ports.len()) {
             scope.spawn(|| {
-                while Instant::now() < deadline {
-                    let Some(&port) = ports.get(next.fetch_add(1, Ordering::Relaxed)) else {
-                        break;
-                    };
-                    let listening = probe(port);
-                    answers
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(port, listening);
-                }
+                let run = || {
+                    while Instant::now() < deadline {
+                        let Some(&port) = ports.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                            break;
+                        };
+                        let listening = probe(port);
+                        answers
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .insert(port, listening);
+                    }
+                };
+                #[cfg(test)]
+                probe_log::with_owner(owner, run);
+                #[cfg(not(test))]
+                run();
             });
         }
     });
     let answers = answers.into_inner().unwrap_or_else(|e| e.into_inner());
     let unprobed = ports.len() - answers.len();
     (answers, unprobed)
+}
+
+/// Probes `ports` using `cache` with `ttl`: fresh cached answers are returned
+/// immediately without spawning worker threads, and only uncached or expired
+/// ports are probed under `budget`. Prunes expired entries when the cache
+/// exceeds [`PROBE_CACHE_MAX_ENTRIES`].
+fn probe_ports_cached(
+    ports: &[u16],
+    budget: Duration,
+    cache: &Mutex<Option<HashMap<u16, (Instant, bool)>>>,
+    ttl: Duration,
+    probe: impl Fn(u16) -> bool + Sync,
+) -> (HashMap<u16, bool>, usize) {
+    if ports.is_empty() {
+        return (HashMap::new(), 0);
+    }
+    let now = Instant::now();
+    let mut answers = HashMap::with_capacity(ports.len());
+    let mut to_probe = Vec::new();
+    {
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = guard.as_ref() {
+            for &port in ports {
+                if let Some(&(checked_at, listening)) = map.get(&port) {
+                    if now.saturating_duration_since(checked_at) < ttl {
+                        answers.insert(port, listening);
+                        continue;
+                    }
+                }
+                to_probe.push(port);
+            }
+        } else {
+            to_probe.extend_from_slice(ports);
+        }
+    }
+    if to_probe.is_empty() {
+        return (answers, 0);
+    }
+    let (fresh, unprobed) = probe_ports_uncached(&to_probe, budget, probe);
+    if !fresh.is_empty() {
+        let checked_at = Instant::now();
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let map = guard.get_or_insert_with(HashMap::new);
+        for (&port, &listening) in &fresh {
+            map.insert(port, (checked_at, listening));
+        }
+        if map.len() > PROBE_CACHE_MAX_ENTRIES {
+            map.retain(|_, (ts, _)| checked_at.saturating_duration_since(*ts) < ttl);
+        }
+    }
+    answers.extend(fresh);
+    (answers, unprobed)
+}
+
+/// Probes `ports` through the process-local short-TTL cache under `budget`.
+fn probe_ports(
+    ports: &[u16],
+    budget: Duration,
+    probe: impl Fn(u16) -> bool + Sync,
+) -> (HashMap<u16, bool>, usize) {
+    probe_ports_cached(ports, budget, &PROBE_CACHE, PROBE_CACHE_TTL, probe)
 }
 
 impl PortlessSnapshot {
@@ -349,34 +459,87 @@ impl PortlessSnapshot {
         Self::from_text(read_routes_text().as_deref())
     }
 
+    /// Reads `routes.json` and probes every distinct route port together with
+    /// the deterministic fallback ports of `worktrees` (`(worktree_path, branch)`)
+    /// in one budgeted batch, so subsequent [`Self::detect`] calls never block
+    /// workers on uncached loopback connects.
+    pub fn load_for_worktrees<'a>(
+        worktrees: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+    ) -> Self {
+        Self::from_text_with_prober(
+            read_routes_text().as_deref(),
+            worktrees,
+            true,
+            PROBE_BUDGET,
+            |ports, budget| probe_ports(ports, budget, is_port_listening),
+        )
+    }
+
     /// Valid routes past [`MAX_ROUTES`] that the snapshot does not hold. Zero
     /// means the file's routes are all here.
     pub fn omitted_routes(&self) -> usize {
         self.omitted_routes
     }
 
-    /// Distinct route ports the probe budget ran out before reaching; their
-    /// routes read `is_listening: false` without having been asked.
+    /// Distinct route or fallback ports the probe budget ran out before
+    /// reaching; their routes read `is_listening: false` without having been
+    /// asked.
     pub fn unprobed_ports(&self) -> usize {
         self.unprobed_ports
     }
 
     fn from_text(raw: Option<&str>) -> Self {
-        Self::from_text_probed(raw, PROBE_BUDGET, is_port_listening)
+        Self::from_text_with_prober(
+            raw,
+            std::iter::empty(),
+            false,
+            PROBE_BUDGET,
+            |ports, budget| probe_ports(ports, budget, is_port_listening),
+        )
     }
 
+    #[cfg(test)]
     fn from_text_probed(
         raw: Option<&str>,
         budget: Duration,
         probe: impl Fn(u16) -> bool + Sync,
     ) -> Self {
+        Self::from_text_with_prober(raw, std::iter::empty(), false, budget, |ports, budget| {
+            probe_ports_uncached(ports, budget, &probe)
+        })
+    }
+
+    #[cfg(test)]
+    fn from_text_for_worktrees_probed<'a>(
+        raw: Option<&str>,
+        worktrees: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        budget: Duration,
+        probe: impl Fn(u16) -> bool + Sync,
+    ) -> Self {
+        Self::from_text_with_prober(raw, worktrees, true, budget, |ports, budget| {
+            probe_ports_uncached(ports, budget, &probe)
+        })
+    }
+
+    fn from_text_with_prober<'a>(
+        raw: Option<&str>,
+        worktrees: impl IntoIterator<Item = (&'a str, Option<&'a str>)>,
+        fallback_probed: bool,
+        budget: Duration,
+        prober: impl FnOnce(&[u16], Duration) -> (HashMap<u16, bool>, usize),
+    ) -> Self {
         let mut routes = raw.map(parse_portless_routes_json).unwrap_or_default();
         let omitted_routes = routes.len().saturating_sub(MAX_ROUTES);
         routes.truncate(MAX_ROUTES);
         let mut ports: Vec<u16> = routes.iter().map(|r| r.port).collect();
+        for (worktree_path, branch) in worktrees {
+            if let Some(port) = fallback_port(worktree_path, branch) {
+                ports.push(port);
+            }
+        }
         ports.sort_unstable();
         ports.dedup();
-        let (answers, unprobed_ports) = probe_ports(&ports, budget, probe);
+        let (answers, unprobed_ports) = prober(&ports, budget);
         for route in &mut routes {
             route.is_listening = answers.get(&route.port).copied().unwrap_or(false);
         }
@@ -388,6 +551,8 @@ impl PortlessSnapshot {
         }
         Self {
             routes,
+            probed_ports: answers,
+            fallback_probed,
             omitted_routes,
             unprobed_ports,
         }
@@ -412,23 +577,22 @@ impl PortlessSnapshot {
             .cloned()
             .collect();
 
-        // If no portless route matched, check if a dev server is listening on the deterministic hash_port
-        let candidate_name = branch
-            .map(str::trim)
-            .filter(|b| !b.is_empty())
-            .unwrap_or(&path_name);
-        if candidate_name.is_empty() {
+        // Check if a dev server is listening on the deterministic hash_port
+        let Some(assigned_port) = fallback_port(worktree_path, branch) else {
             return matching;
-        }
-        let assigned_port = hash_port(candidate_name);
+        };
         if matching.iter().any(|r| r.port == assigned_port) {
             return matching;
         }
-        let listening = self
-            .routes
-            .iter()
-            .find(|r| r.port == assigned_port)
-            .map_or_else(|| is_port_listening(assigned_port), |r| r.is_listening);
+        let listening = if let Some(&listening) = self.probed_ports.get(&assigned_port) {
+            listening
+        } else if self.fallback_probed || self.routes.iter().any(|r| r.port == assigned_port) {
+            false
+        } else {
+            #[cfg(test)]
+            probe_log::record_detect_probe();
+            is_port_listening(assigned_port)
+        };
         if listening {
             matching.push(WorktreeRouteInfo {
                 hostname: format!("localhost:{assigned_port}"),
@@ -447,7 +611,7 @@ impl PortlessSnapshot {
 /// this call alone; a caller with several worktrees makes one
 /// [`PortlessSnapshot`] and asks it about each.
 pub fn detect_worktree_routes(worktree_path: &str, branch: Option<&str>) -> Vec<WorktreeRouteInfo> {
-    PortlessSnapshot::load().detect(worktree_path, branch)
+    PortlessSnapshot::load_for_worktrees([(worktree_path, branch)]).detect(worktree_path, branch)
 }
 
 /// Filename written inside each provisioned worktree for isolated `PORT` and
@@ -765,6 +929,97 @@ pub(crate) mod read_log {
             .as_ref()
             .and_then(|map| map.get(&(std::thread::current().id(), state_dir.join("routes.json"))))
             .copied()
+            .unwrap_or(0)
+    }
+}
+
+/// Test-only count of live TCP port probes attributed to a calling thread
+/// (including worker threads spawned inside `std::thread::scope`), so tests
+/// can assert probe batching, budgeting, and caching without relying on timing.
+#[cfg(test)]
+pub(crate) mod probe_log {
+    use std::cell::Cell;
+    use std::collections::HashMap;
+    use std::sync::Mutex;
+    use std::thread::ThreadId;
+
+    #[derive(Debug, Default, Clone, Copy)]
+    struct Counts {
+        live: usize,
+        detect: usize,
+    }
+
+    static PROBES: Mutex<Option<HashMap<ThreadId, Counts>>> = Mutex::new(None);
+
+    thread_local! {
+        static OWNER: Cell<Option<ThreadId>> = const { Cell::new(None) };
+    }
+
+    /// The thread ID that owns probes recorded on the current thread.
+    pub(crate) fn current_owner() -> ThreadId {
+        OWNER
+            .with(Cell::get)
+            .unwrap_or_else(|| std::thread::current().id())
+    }
+
+    /// Runs `f` with `owner` as the probe-counting owner on the current thread.
+    pub(crate) fn with_owner<R>(owner: ThreadId, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<ThreadId>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                OWNER.with(|cell| cell.set(self.0));
+            }
+        }
+        let prev = OWNER.with(|cell| cell.replace(Some(owner)));
+        let _guard = Guard(prev);
+        f()
+    }
+
+    pub(super) fn record_live_probe() {
+        let owner = current_owner();
+        let mut map = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_or_insert_with(HashMap::new)
+            .entry(owner)
+            .or_default()
+            .live += 1;
+    }
+
+    pub(super) fn record_detect_probe() {
+        let owner = current_owner();
+        let mut map = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        map.get_or_insert_with(HashMap::new)
+            .entry(owner)
+            .or_default()
+            .detect += 1;
+    }
+
+    /// Resets the current thread's probe counters to zero.
+    pub(crate) fn reset() {
+        let owner = current_owner();
+        let mut map = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(map) = map.as_mut() {
+            map.remove(&owner);
+        }
+    }
+
+    /// Number of live `is_port_listening` probes attributed to the current thread.
+    pub(crate) fn live_probes() -> usize {
+        let owner = current_owner();
+        let map = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()
+            .and_then(|m| m.get(&owner))
+            .map(|c| c.live)
+            .unwrap_or(0)
+    }
+
+    /// Number of unpreprobed fallback probes triggered inside `PortlessSnapshot::detect`
+    /// attributed to the current thread.
+    pub(crate) fn detect_probes() -> usize {
+        let owner = current_owner();
+        let map = PROBES.lock().unwrap_or_else(|e| e.into_inner());
+        map.as_ref()
+            .and_then(|m| m.get(&owner))
+            .map(|c| c.detect)
             .unwrap_or(0)
     }
 }
@@ -1399,5 +1654,230 @@ mod tests {
             assert!(err.contains("symlink"), "{err}");
             assert_eq!(std::fs::read_to_string(&target).unwrap(), "SECRET=1\n");
         }
+    }
+
+    #[test]
+    fn load_for_worktrees_pre_probes_fallback_ports_so_detect_runs_zero_live_probes() {
+        let (_env, _state) = state_with(None);
+        clear_probe_cache();
+
+        // Find a worktree branch whose deterministic hash_port can be bound live.
+        let mut live_listener = None;
+        let mut live_branch = String::new();
+        for idx in 0..200 {
+            let candidate = format!("batch-live-{idx}");
+            let port = hash_port(&candidate);
+            if let Ok(listener) = TcpListener::bind(("127.0.0.1", port)) {
+                live_listener = Some((listener, port));
+                live_branch = candidate;
+                break;
+            }
+        }
+        let (_listener, live_port) = live_listener.expect("could not bind any fallback hash_port");
+
+        let mut worktrees: Vec<(String, String)> = (0..49)
+            .map(|i| (format!("/work/wt-{i:02}"), format!("batch-wt-{i:02}")))
+            .collect();
+        worktrees.push(("/work/wt-live".to_string(), live_branch.clone()));
+
+        let distinct_ports: HashSet<u16> = worktrees
+            .iter()
+            .map(|(_, branch)| hash_port(branch))
+            .collect();
+
+        probe_log::reset();
+        let snapshot = PortlessSnapshot::load_for_worktrees(
+            worktrees
+                .iter()
+                .map(|(path, branch)| (path.as_str(), Some(branch.as_str()))),
+        );
+        let cold_probes = probe_log::live_probes();
+        assert!(cold_probes > 0, "cold scan should probe uncached ports");
+        assert!(
+            cold_probes <= distinct_ports.len(),
+            "expected at most {} probes, got {cold_probes}",
+            distinct_ports.len()
+        );
+        assert_eq!(probe_log::detect_probes(), 0);
+
+        // detect() across all 50 worktrees must perform 0 live probes.
+        probe_log::reset();
+        let mut saw_live = false;
+        for (path, branch) in &worktrees {
+            let routes = snapshot.detect(path, Some(branch.as_str()));
+            if branch == &live_branch {
+                assert!(
+                    routes
+                        .iter()
+                        .any(|r| r.port == live_port && !r.is_portless && r.is_listening),
+                    "expected live fallback route on port {live_port}, got {routes:?}"
+                );
+                saw_live = true;
+            }
+        }
+        assert!(saw_live);
+        assert_eq!(probe_log::live_probes(), 0);
+        assert_eq!(probe_log::detect_probes(), 0);
+
+        // Warm scan within TTL performs 0 live probes.
+        probe_log::reset();
+        let warm = PortlessSnapshot::load_for_worktrees(
+            worktrees
+                .iter()
+                .map(|(path, branch)| (path.as_str(), Some(branch.as_str()))),
+        );
+        assert_eq!(probe_log::live_probes(), 0);
+        let live_routes = warm.detect("/work/wt-live", Some(live_branch.as_str()));
+        assert!(
+            live_routes
+                .iter()
+                .any(|r| r.port == live_port && r.is_listening),
+            "warm scan should preserve live fallback port {live_port}: {live_routes:?}"
+        );
+        assert_eq!(probe_log::live_probes(), 0);
+        assert_eq!(probe_log::detect_probes(), 0);
+    }
+
+    #[test]
+    fn fallback_ports_respect_probe_budget_and_never_block_detect() {
+        // Generate worktrees with 128 distinct fallback hash_ports.
+        let mut seen = HashSet::new();
+        let mut worktrees = Vec::new();
+        for idx in 0..2000 {
+            let branch = format!("budget-branch-{idx}");
+            let port = hash_port(&branch);
+            if seen.insert(port) {
+                worktrees.push((format!("/work/b-{idx}"), branch));
+                if worktrees.len() == 128 {
+                    break;
+                }
+            }
+        }
+        assert_eq!(worktrees.len(), 128);
+
+        let slow = |_port: u16| {
+            std::thread::sleep(Duration::from_millis(100));
+            true
+        };
+        let started = Instant::now();
+        let snapshot = PortlessSnapshot::from_text_for_worktrees_probed(
+            None,
+            worktrees
+                .iter()
+                .map(|(path, branch)| (path.as_str(), Some(branch.as_str()))),
+            Duration::from_millis(150),
+            slow,
+        );
+        let took = started.elapsed();
+        assert!(
+            snapshot.unprobed_ports() > 0,
+            "expected budget expiry to leave some fallback ports unprobed"
+        );
+        let limit = crate::test_support::coverage_relaxed(Duration::from_millis(3000));
+        assert!(took < limit, "budgeted fallback probe took {took:?}");
+
+        probe_log::reset();
+        let mut detected_listening = 0usize;
+        for (path, branch) in &worktrees {
+            let routes = snapshot.detect(path, Some(branch.as_str()));
+            if routes.iter().any(|r| r.is_listening) {
+                detected_listening += 1;
+            }
+        }
+        assert_eq!(
+            probe_log::live_probes(),
+            0,
+            "detect must not run live probes for budget-exhausted fallback ports"
+        );
+        assert_eq!(probe_log::detect_probes(), 0);
+        assert_eq!(detected_listening + snapshot.unprobed_ports(), 128);
+    }
+
+    #[test]
+    fn probe_cache_reuses_within_ttl_expires_after_ttl_and_prunes_over_cap() {
+        let cache = Mutex::new(None);
+        let ttl = Duration::from_millis(80);
+        let calls = AtomicUsize::new(0);
+
+        // Cold probe populates cache.
+        let (first, unprobed) = probe_ports_cached(&[4100, 4101], PROBE_BUDGET, &cache, ttl, |p| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            p == 4100
+        });
+        assert_eq!(unprobed, 0);
+        assert_eq!(first.get(&4100), Some(&true));
+        assert_eq!(first.get(&4101), Some(&false));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // Warm probe within TTL returns cached values without calling probe.
+        let (second, unprobed) =
+            probe_ports_cached(&[4100, 4101], PROBE_BUDGET, &cache, ttl, |_| {
+                calls.fetch_add(1, Ordering::Relaxed);
+                false
+            });
+        assert_eq!(unprobed, 0);
+        assert_eq!(second.get(&4100), Some(&true));
+        assert_eq!(second.get(&4101), Some(&false));
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+
+        // After TTL expires, ports are re-probed.
+        std::thread::sleep(Duration::from_millis(100));
+        let (third, unprobed) = probe_ports_cached(&[4100], PROBE_BUDGET, &cache, ttl, |_| {
+            calls.fetch_add(1, Ordering::Relaxed);
+            false
+        });
+        assert_eq!(unprobed, 0);
+        assert_eq!(third.get(&4100), Some(&false));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+
+        // Pruning removes expired entries once the cache exceeds PROBE_CACHE_MAX_ENTRIES.
+        {
+            let mut guard = cache.lock().unwrap();
+            let map = guard.get_or_insert_with(HashMap::new);
+            map.clear();
+            let expired_at = Instant::now()
+                .checked_sub(Duration::from_secs(10))
+                .unwrap_or_else(Instant::now);
+            for port in 10_000..10_000 + u16::try_from(PROBE_CACHE_MAX_ENTRIES + 10).unwrap() {
+                map.insert(port, (expired_at, false));
+            }
+        }
+        let _ = probe_ports_cached(&[5555], PROBE_BUDGET, &cache, ttl, |_| true);
+        let len_after_prune = cache.lock().unwrap().as_ref().map_or(0, HashMap::len);
+        assert_eq!(
+            len_after_prune, 1,
+            "expired entries should be pruned when cache exceeds {PROBE_CACHE_MAX_ENTRIES}"
+        );
+    }
+
+    #[test]
+    fn is_port_listening_and_is_port_available_stay_uncached() {
+        let (_env, _state) = state_with(None);
+        clear_probe_cache();
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+
+        // Populate global probe cache while port is listening.
+        let (cached, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
+        assert_eq!(cached.get(&port), Some(&true));
+
+        // Close the listener; cache still reports true within TTL, but live checks see closed.
+        drop(listener);
+        let (still_cached, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
+        assert_eq!(still_cached.get(&port), Some(&true));
+        assert!(
+            !is_port_listening(port),
+            "is_port_listening must check live socket state, not cache"
+        );
+        assert!(
+            is_port_available(port),
+            "is_port_available must check live socket state, not cache"
+        );
+
+        // Clearing the probe cache lets probe_ports observe the closed state immediately.
+        clear_probe_cache();
+        let (after_clear, _) = probe_ports(&[port], PROBE_BUDGET, is_port_listening);
+        assert_eq!(after_clear.get(&port), Some(&false));
     }
 }

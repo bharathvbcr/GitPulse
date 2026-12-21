@@ -49,21 +49,113 @@ pub(crate) fn validate_host_public_key(raw: &str) -> Result<(String, String), St
     Ok((parts[0].to_string(), parts[1].to_string()))
 }
 
-/// What a provisioner hands over when a server is ready.
+/// How Waylode communicates with a runner.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum RunnerTransport {
+    /// Pinned OpenSSH transport (default for legacy `runners.json` entries and
+    /// remote hosts/VMs such as `aws_ec2`, `ssh_generic`, `cloud_init`).
+    #[default]
+    Ssh,
+    /// Local OCI container reached directly over `podman exec -i` or `docker exec -i`
+    /// stdio pipes without an in-container SSH daemon or published TCP ports.
+    OciExec {
+        /// Container runtime (`"podman"` or `"docker"`).
+        runtime: String,
+        /// Container name or ID.
+        container: String,
+        /// Optional unprivileged user inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// Optional working directory inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+    },
+    /// OCI container on another host: pinned OpenSSH to that host (the
+    /// runner's own `ssh_config` and `known_hosts`, as for [`Self::Ssh`]), then
+    /// `podman exec -i` or `docker exec -i` into the container there. The
+    /// container publishes no port and runs no SSH daemon; nothing runs on the
+    /// host itself except the runtime's `exec`.
+    OciRemoteExec {
+        /// Container runtime on the host (`"podman"` or `"docker"`).
+        runtime: String,
+        /// The full container ID `run -d` printed on the host.
+        container: String,
+        /// Optional unprivileged user inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        user: Option<String>,
+        /// Optional working directory inside the container.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        workdir: Option<String>,
+    },
+}
+
+impl RunnerTransport {
+    /// Returns `true` when this runner uses pinned OpenSSH transport to run
+    /// commands on the host itself (no container).
+    pub fn is_ssh(&self) -> bool {
+        matches!(self, Self::Ssh)
+    }
+
+    /// Returns `true` when reaching this runner needs ssh at all: a plain SSH
+    /// runner, or a container on another host reached over pinned SSH.
+    pub fn uses_ssh(&self) -> bool {
+        match self {
+            Self::Ssh | Self::OciRemoteExec { .. } => true,
+            Self::OciExec { .. } => false,
+        }
+    }
+
+    /// The validated container `exec` of an OCI transport, `None` for
+    /// [`Self::Ssh`]. For [`Self::OciRemoteExec`] this is the `exec` *as run on
+    /// the remote host*: it must only ever be sent there over the runner's
+    /// pinned ssh (see [`super::ssh::ExecRoute`]), never run on this machine.
+    pub fn container_via(&self) -> Result<Option<super::transport::via::ViaTransport>, String> {
+        match self {
+            Self::Ssh => Ok(None),
+            Self::OciExec {
+                runtime,
+                container,
+                user,
+                workdir,
+            }
+            | Self::OciRemoteExec {
+                runtime,
+                container,
+                user,
+                workdir,
+            } => super::transport::via::ViaTransport::oci_exec(
+                runtime,
+                container.clone(),
+                user.clone(),
+                workdir.clone(),
+            )
+            .map(Some)
+            .map_err(|err| err.message),
+        }
+    }
+}
+
+/// What a provisioner hands over when a server or container is ready.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Registration {
-    /// The `Host` alias GitPulse will write into its own `ssh_config`.
+    /// The `Host` alias GitPulse will write into its own `ssh_config` (or the
+    /// runner alias for exec-backed local containers).
     pub alias: String,
     pub user: String,
-    /// The server's address.
+    /// The server's address (unused for local `OciExec` containers).
     pub host: String,
-    /// SSH port on `host` (defaults to `22` when omitted).
+    /// SSH port on `host` (defaults to `22` when omitted; unused for `OciExec`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub port: Option<u16>,
-    /// A private key under `~/.ssh` that the server accepts.
+    /// A private key under `~/.ssh` that the server accepts (empty for `OciExec`).
     pub identity_file: String,
-    /// The server's public host key, in `known_hosts` form, pinned out of band.
+    /// The server's public host key, in `known_hosts` form, pinned out of band
+    /// (empty for `OciExec`).
     pub host_public_key: String,
+    /// Transport used to execute commands on this runner.
+    #[serde(default)]
+    pub transport: RunnerTransport,
 }
 
 impl Registration {
@@ -72,11 +164,43 @@ impl Registration {
         self.port.unwrap_or(22)
     }
 
-    /// Whether the registration can be accepted: a valid alias and a host key
-    /// that was pinned. Never a registration that would rely on trusting the
-    /// first connection.
+    /// Whether the registration can be accepted: a valid alias and either a
+    /// pinned SSH host key (never trust-on-first-use), a validated local OCI
+    /// exec target, or both for a container on a pinned remote host.
     pub fn validate(&self) -> Result<(), String> {
         super::ssh::validate_alias(&self.alias).map_err(|error| error.message)?;
+        match &self.transport {
+            RunnerTransport::Ssh => self.validate_ssh_host(),
+            RunnerTransport::OciRemoteExec { container, .. } => {
+                // The host is reached exactly as an SSH runner is, and the
+                // container is pinned by the full ID its runtime reported on
+                // that host, never by a name another container could take.
+                if !super::ssh::is_container_id(container) {
+                    return Err(
+                        "The remote container is not pinned by its full 64-character ID."
+                            .to_string(),
+                    );
+                }
+                self.transport.container_via()?;
+                self.validate_ssh_host()
+            }
+            RunnerTransport::OciExec { .. } => {
+                self.transport.container_via()?;
+                if !self.user.is_empty()
+                    && self
+                        .user
+                        .chars()
+                        .any(|c| c.is_control() || c.is_whitespace())
+                {
+                    return Err("The registration contains invalid characters.".to_string());
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// The SSH half of a registration: a pinned host key and a usable login.
+    fn validate_ssh_host(&self) -> Result<(), String> {
         validate_host_public_key(&self.host_public_key)?;
         if self.port == Some(0) {
             return Err("The registration port must be between 1 and 65535.".to_string());
@@ -905,6 +1029,7 @@ mod tests {
             port: None,
             identity_file: "/Users/a/.ssh/id_ed25519".into(),
             host_public_key: key.into(),
+            transport: RunnerTransport::Ssh,
         }
     }
 
@@ -998,6 +1123,7 @@ mod tests {
                     port: None,
                     identity_file: "/Users/a/.ssh/id_ed25519".into(),
                     host_public_key: self.pinned_key.clone(),
+                    transport: RunnerTransport::Ssh,
                 },
                 hourly_cost_cents: req.estimated_hourly_cents,
             })
