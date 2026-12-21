@@ -119,3 +119,9 @@ describe("terminal font family change", () => {
     expect(between(session, "function applyTheme()", "appliedTheme = next;")).toContain('refitAfterMetricsChange("font")');
   });
 });
+
+describe("toast layer", () => {
+  it("stacks toasts above dialogs and prompts", () => {
+    expect(read("ToastContainer.svelte")).toContain("z-index: {LAYERS.TOAST};");
+  });
+});
