@@ -54,6 +54,7 @@
     "check:brand-assets": "node scripts/generate-brand-assets.mjs --check",
     "generate:perf-docs": "node scripts/generate-perf-docs.mjs",
     "check:perf-docs": "node scripts/generate-perf-docs.mjs --check",
+    "check:mcp-docs": "node scripts/check-mcp-docs-contract.mjs",
     "check:fixture-authors": "bash .githooks/lib/fixture-commits.sh",
     "check:dco": "node scripts/check-dco.mjs",
     "check:license-boundary": "bash scripts/check-license-boundary.sh",

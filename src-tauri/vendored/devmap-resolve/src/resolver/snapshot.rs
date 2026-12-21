@@ -14,7 +14,7 @@ use super::{LangFamily, Resolver};
 
 /// Format magic and version header for serialized [`Resolver`] snapshots.
 /// Bump this whenever any serialized field or semantic invariant changes.
-const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV01";
+const RESOLVER_SNAPSHOT_MAGIC: &[u8; 8] = b"DMRSLV02";
 
 /// Per-file index metadata recorded during [`Resolver::index_extractions`] and
 /// maintained by [`Resolver::update_extractions_delta`].
@@ -164,10 +164,19 @@ impl Resolver {
         let was_built = resolver.fingerprints_built;
         resolver.fingerprints_built = false;
         resolver.index_project_manifests(manifests);
-        resolver.fingerprints_built = was_built;
         if resolver.manifests_fingerprint != expected_fp {
             return Err("project manifests changed since resolver snapshot".to_string());
         }
+        if resolver.go_modules.is_empty() {
+            if let Some(prefix) = resolver.synthetic_go_module_prefix.clone() {
+                resolver.go_modules.replace(vec![devmap_extract::GoModule {
+                    prefix,
+                    dir: String::new(),
+                    replaces: Vec::new(),
+                }]);
+            }
+        }
+        resolver.fingerprints_built = was_built;
         // Rehydrate skipped lazy caches.
         resolver.go_model.rehydrate_caches();
         resolver.disabled_rungs = Self::rungs_disabled_by_env();

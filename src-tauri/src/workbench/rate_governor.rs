@@ -4,9 +4,9 @@
 //! Shared Swarm Rate-Limit & Concurrency Governor (`RateGovernor`).
 //!
 //! Coordinates per-provider concurrent lane/agent execution caps and
-//! exponential jittered `429` rate-limit backoff across parallel workbench
-//! queues (`queue_driver`) and child terminal orchestration (`orchestrate`),
-//! preventing synchronized 429 retry storms when launching 10+ parallel lanes.
+//! exponential jittered `429` rate-limit backoff across child terminal
+//! orchestration (`orchestrate`), preventing synchronized 429 retry storms
+//! when launching 10+ parallel lanes.
 
 use serde::Serialize;
 use std::collections::HashMap;

@@ -1512,7 +1512,7 @@
       {/if}
 
       {#if effectiveParseError}
-        <p class="text-micro text-danger font-mono">{effectiveParseError}</p>
+        <p role="alert" class="text-micro text-danger font-mono">{effectiveParseError}</p>
       {/if}
     </div>
   {/if}

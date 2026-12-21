@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 use super::*;
+use crate::procguard::LockedSpawn;
 
 #[test]
 fn proposal_commands_load_and_build_resolved_tree() {
@@ -353,7 +354,7 @@ fn cmd_auto_resolve_all_conflicts_resolves_tier1_and_tier2_leaves_ambiguous_unto
     let merge_out = std::process::Command::new("git")
         .current_dir(repo)
         .args(["merge", "feat/batch"])
-        .output()
+        .output_locked()
         .expect("git merge");
     assert!(!merge_out.status.success(), "merge must conflict");
 

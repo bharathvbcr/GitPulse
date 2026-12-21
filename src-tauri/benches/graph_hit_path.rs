@@ -57,9 +57,15 @@ const BRANCHES: usize = 20;
 /// Rounds run in all; the first `DISCARD` are not reported.
 const ROUNDS: usize = 23;
 const DISCARD: usize = 2;
-/// (label, commits, window) the card names: the frontend's default page on a
-/// small repository, and a "load more" window on a 100,000-commit one.
-const SIZES: [(&str, usize, usize); 2] = [("6k/5k", 6_000, 5_000), ("100k/30k", 100_000, 30_000)];
+/// (label, commits, window, viewport_rows) the card names: the frontend's
+/// default page on a small repository, a "load more" window on a 100,000-commit
+/// one, and a full 100,000-commit viewport-windowed session exercising
+/// prefix-only incremental updates.
+const SIZES: [(&str, usize, usize, Option<usize>); 3] = [
+    ("6k/5k", 6_000, 5_000, None),
+    ("100k/30k", 100_000, 30_000, None),
+    ("100k/100k", 100_000, 100_000, Some(250)),
+];
 
 #[derive(Clone, Copy, PartialEq)]
 enum Arm {
@@ -106,6 +112,7 @@ fn children_cpu_us() -> u64 {
 fn call(
     path: &str,
     window: usize,
+    viewport_rows: Option<usize>,
     arm: Arm,
     token: Option<&str>,
     strict: bool,
@@ -141,13 +148,13 @@ fn call(
         None,
         None,
         known,
+        Some(waylode_lib::graph::CoarsenMode::Off),
         None,
         None,
         None,
+        Some(false),
         None,
-        None,
-        None,
-        None,
+        viewport_rows,
     ))
     .unwrap_or_else(|error| panic!("cmd_get_commit_graph failed: {error}"));
     let body = tauri::ipc::IpcResponse::body(response)
@@ -162,6 +169,7 @@ fn call(
     if !strict {
         return (decoded.meta.graph_token, wire);
     }
+    let expected_rows = viewport_rows.map_or(window, |v| v.min(window));
     match arm {
         Arm::NewHit => {
             assert!(
@@ -173,7 +181,7 @@ fn call(
         Arm::Old | Arm::NewStale | Arm::NewSpliced => {
             assert!(!decoded.meta.unchanged);
             assert_eq!(
-                decoded.row_count, window,
+                decoded.row_count, expected_rows,
                 "a short page would time a partial answer"
             );
             assert!(
@@ -224,10 +232,16 @@ fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> u
         .count()
 }
 
-fn timed(path: &str, window: usize, arm: Arm, token: Option<&str>) -> Obs {
+fn timed(
+    path: &str,
+    window: usize,
+    viewport_rows: Option<usize>,
+    arm: Arm,
+    token: Option<&str>,
+) -> Obs {
     let cpu_before = children_cpu_us();
     let started = Instant::now();
-    std::hint::black_box(call(path, window, arm, token, true));
+    std::hint::black_box(call(path, window, viewport_rows, arm, token, true));
     let ns = u64::try_from(started.elapsed().as_nanos()).unwrap_or(u64::MAX);
     Obs {
         ns,
@@ -361,7 +375,12 @@ fn run_walk(path: &str, window: usize) {
         waylode_lib::graph::RefScope::Named,
     )
     .expect("walk");
-    assert_eq!(rows.len(), window + 1);
+    assert!(
+        rows.len() == window || rows.len() == window + 1,
+        "expected {window} or {} rows from walk, got {}",
+        window + 1,
+        rows.len()
+    );
 }
 
 /// Where a cold reload's time goes: the probes alone and the walk alone, each
@@ -425,8 +444,8 @@ fn main() {
     let mut recorded_rows: Vec<Row> = Vec::new();
     let mut unrecorded_rows: Vec<Row> = Vec::new();
 
-    for (label, commits, window) in SIZES {
-        let source = temp.path().join(format!("src-{commits}"));
+    for (label, commits, window, viewport_rows) in SIZES {
+        let source = temp.path().join(format!("src-{commits}-{window}"));
         let source_path = build_chain(&source, commits, BRANCHES);
         // The fixture's refs and directories must be older than the racy
         // window for a token to be issued at all.
@@ -442,7 +461,7 @@ fn main() {
             let (path, _guard) = if cold {
                 let dest = temp
                     .path()
-                    .join(format!("count-{commits}-{}", Pair::label(arm)));
+                    .join(format!("count-{commits}-{window}-{}", Pair::label(arm)));
                 (clone_repo(&source, &dest), Some(dest))
             } else {
                 (warm_path.clone(), None)
@@ -455,27 +474,48 @@ fn main() {
                 || {
                     if !cold {
                         std::thread::sleep(Duration::from_secs(4));
-                        *token.borrow_mut() = call(&path, window, Arm::Old, None, false).0;
+                        *token.borrow_mut() =
+                            call(&path, window, viewport_rows, Arm::Old, None, false).0;
                     }
                 },
-                || call(&path, window, arm, token.borrow().as_deref(), false),
+                || {
+                    call(
+                        &path,
+                        window,
+                        viewport_rows,
+                        arm,
+                        token.borrow().as_deref(),
+                        false,
+                    )
+                },
             );
             procs.len() as u64
         };
         let moved_spawns = |arm: Arm| -> u64 {
-            let dest = temp
-                .path()
-                .join(format!("count-moved-{commits}-{}", Pair::label(arm)));
+            let dest = temp.path().join(format!(
+                "count-moved-{commits}-{window}-{}",
+                Pair::label(arm)
+            ));
             let path = clone_repo(&source, &dest);
             let token = std::cell::RefCell::new(None);
             let (_, procs) = git_process_profile(
                 || {
                     std::thread::sleep(Duration::from_secs(4));
-                    *token.borrow_mut() = call(&path, window, Arm::Old, None, false).0;
+                    *token.borrow_mut() =
+                        call(&path, window, viewport_rows, Arm::Old, None, false).0;
                     git(&dest, &["commit", "--allow-empty", "-q", "-m", "one more"]);
                     std::thread::sleep(Duration::from_secs(4));
                 },
-                || call(&path, window, arm, token.borrow().as_deref(), false),
+                || {
+                    call(
+                        &path,
+                        window,
+                        viewport_rows,
+                        arm,
+                        token.borrow().as_deref(),
+                        false,
+                    )
+                },
             );
             let _ = std::fs::remove_dir_all(&dest);
             procs.len() as u64
@@ -489,8 +529,9 @@ fn main() {
             ("moved new-spliced", moved_spawns(Arm::NewSpliced)),
         ];
 
-        // Measure crossings and nodes moved on a single-commit ref move.
-        let (old_crossings, old_moved, spliced_crossings, spliced_moved) = {
+        // Measure crossings, nodes moved, and unified session cache memory on a
+        // single-commit ref move.
+        let (old_crossings, old_moved, spliced_crossings, spliced_moved, cache_stats) = {
             let decode_resp = |resp: tauri::ipc::Response| {
                 let body = tauri::ipc::IpcResponse::body(resp)
                     .unwrap_or_else(|error| panic!("ipc response body failed: {error}"));
@@ -501,7 +542,7 @@ fn main() {
                 waylode_lib::commands::decode_commit_graph_payload(raw_bytes)
                     .unwrap_or_else(|error| panic!("decode_commit_graph_payload failed: {error}"))
             };
-            let dest = temp.path().join(format!("metrics-{commits}"));
+            let dest = temp.path().join(format!("metrics-{commits}-{window}"));
             let path = clone_repo(&source, &dest);
             let before = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
@@ -513,13 +554,13 @@ fn main() {
                     None,
                     None,
                     None,
+                    Some(waylode_lib::graph::CoarsenMode::Off),
                     None,
                     None,
                     None,
+                    Some(false),
                     None,
-                    None,
-                    None,
-                    None,
+                    viewport_rows,
                 ))
                 .expect("before load"),
             );
@@ -536,29 +577,44 @@ fn main() {
                     None,
                     None,
                     None,
+                    Some(waylode_lib::graph::CoarsenMode::Off),
                     None,
                     None,
                     None,
+                    Some(false),
                     None,
-                    None,
-                    None,
-                    None,
+                    viewport_rows,
                 ))
                 .expect("after old"),
             );
             let after_spliced = decode_resp(
                 tauri::async_runtime::block_on(waylode_lib::commands::cmd_get_commit_graph(
-                    path, window, None, None, None, None, None, token, None, None, None, None,
-                    None, None, None,
+                    path,
+                    window,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    token,
+                    Some(waylode_lib::graph::CoarsenMode::Off),
+                    None,
+                    None,
+                    None,
+                    Some(false),
+                    None,
+                    viewport_rows,
                 ))
                 .expect("after spliced"),
             );
+            let stats = waylode_lib::commands::graph_window_cache_stats();
             let _ = std::fs::remove_dir_all(&dest);
             (
                 count_horizontal_crossings(&after_old.rows),
                 count_moved_nodes(&before.rows, &after_old.rows),
                 count_horizontal_crossings(&after_spliced.rows),
                 count_moved_nodes(&before.rows, &after_spliced.rows),
+                stats,
             )
         };
 
@@ -578,8 +634,8 @@ fn main() {
                 let (pa, pb) = (clone_repo(&source, &ca), clone_repo(&source, &cb));
                 pair.round(
                     round,
-                    || timed(&pa, window, first, None),
-                    || timed(&pb, window, second, None),
+                    || timed(&pa, window, viewport_rows, first, None),
+                    || timed(&pb, window, viewport_rows, second, None),
                 );
                 let _ = std::fs::remove_dir_all(&ca);
                 let _ = std::fs::remove_dir_all(&cb);
@@ -590,11 +646,11 @@ fn main() {
             for pair in [&mut warm, &mut warm_null] {
                 let (first, second) = (pair.first, pair.second);
                 let path = warm_path.clone();
-                let token = call(&path, window, Arm::Old, None, true).0;
+                let token = call(&path, window, viewport_rows, Arm::Old, None, true).0;
                 pair.round(
                     round,
-                    || timed(&path, window, first, token.as_deref()),
-                    || timed(&path, window, second, token.as_deref()),
+                    || timed(&path, window, viewport_rows, first, token.as_deref()),
+                    || timed(&path, window, viewport_rows, second, token.as_deref()),
                 );
             }
             // One ref moved by one commit after the client's last read, and
@@ -616,7 +672,7 @@ fn main() {
             for at in order {
                 let dir = temp.path().join(format!("{}-{round}", tags[at]));
                 let path = clone_repo(&source, &dir);
-                let token = call(&path, window, Arm::Old, None, true).0;
+                let token = call(&path, window, viewport_rows, Arm::Old, None, true).0;
                 git(&dir, &["commit", "--allow-empty", "-q", "-m", "one more"]);
                 slots[at] = Some((dir, path, token));
             }
@@ -631,8 +687,8 @@ fn main() {
                 let (_, pb, tb) = &prepared[at + 1];
                 pair.round(
                     round,
-                    || timed(pa, window, first, ta.as_deref()),
-                    || timed(pb, window, second, tb.as_deref()),
+                    || timed(pa, window, viewport_rows, first, ta.as_deref()),
+                    || timed(pb, window, viewport_rows, second, tb.as_deref()),
                 );
             }
             for (dir, _, _) in prepared {
@@ -646,6 +702,13 @@ fn main() {
         }
         println!(
             "layout quality, one-commit ref move: old crossings={old_crossings} nodes_moved={old_moved}; new-spliced crossings={spliced_crossings} nodes_moved={spliced_moved}"
+        );
+        println!(
+            "unified session cache after move: sessions={} total_rows={} approx_bytes={} ({:.2} MiB)",
+            cache_stats.0,
+            cache_stats.2,
+            cache_stats.1,
+            cache_stats.1 as f64 / (1024.0 * 1024.0)
         );
         stage_breakdown(&source, temp.path(), window, rounds, label);
         for pair in [&cold_null, &cold, &moved_null, &moved, &warm_null, &warm] {

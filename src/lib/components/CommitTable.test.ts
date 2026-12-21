@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitTable from "./CommitTable.svelte";
+import { scrollTopForSteppedCommit } from "../graph/currentCommit";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitTable.svelte"),
@@ -234,5 +235,60 @@ describe("CommitTable single current commit", () => {
     expect(effect).toContain("graphStore.selectCommit(row)");
     expect(effect).toContain("repoStore.selectCommitDiff(plan.loadDiffId)");
     expect(effect).not.toContain("$repoStore");
+  });
+});
+
+describe("CommitTable keyboard navigation inside scrolled slices", () => {
+  it("routes stepCommitSelection through scrollTopForSteppedCommit with sliceStart instead of local nextIndex", () => {
+    const start = source.indexOf("function stepCommitSelection(");
+    expect(start).toBeGreaterThan(-1);
+    const body = source.slice(start, source.indexOf("\n  }\n", start) + 4);
+    expect(body).toContain("scrollTopForSteppedCommit({");
+    expect(body).toContain("sliceStart,");
+    expect(body).toContain("nextIndex,");
+    expect(body).not.toContain("const targetTop = nextIndex * rowHeight");
+  });
+
+  it("keeps j and k scrollTop anchored to (sliceStart + nextIndex) * rowHeight when sliceStart > 0", () => {
+    const rowHeight = 32;
+    const containerHeight = 480;
+    const sliceStart = 1000;
+
+    // Viewport is currently scrolled around absolute row 1005 (scrollTop = 32160).
+    // Stepping down (j) to local nextIndex 6 (absolute row 1006, targetTop = 32192)
+    // is already visible and must NOT jump back near row 0.
+    const visibleScrollTop = 1005 * rowHeight;
+    expect(
+      scrollTopForSteppedCommit({
+        sliceStart,
+        nextIndex: 6,
+        rowHeight,
+        scrollTop: visibleScrollTop,
+        containerHeight,
+      }),
+    ).toBeNull();
+
+    // Stepping down (j) past the bottom edge to local nextIndex 25 (absolute row 1025)
+    // scrolls to (sliceStart + nextIndex) * rowHeight - floor(containerHeight / 3).
+    const nextDown = scrollTopForSteppedCommit({
+      sliceStart,
+      nextIndex: 25,
+      rowHeight,
+      scrollTop: visibleScrollTop,
+      containerHeight,
+    });
+    expect(nextDown).toBe((sliceStart + 25) * rowHeight - Math.floor(containerHeight / 3));
+
+    // Stepping up (k) above the top edge to local nextIndex 2 (absolute row 1002)
+    // scrolls relative to (sliceStart + 2) * rowHeight, never near row 0.
+    const nextUp = scrollTopForSteppedCommit({
+      sliceStart,
+      nextIndex: 2,
+      rowHeight,
+      scrollTop: visibleScrollTop,
+      containerHeight,
+    });
+    expect(nextUp).toBe((sliceStart + 2) * rowHeight - Math.floor(containerHeight / 3));
+    expect(nextUp!).toBeGreaterThan(sliceStart * rowHeight - containerHeight);
   });
 });

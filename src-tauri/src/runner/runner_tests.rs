@@ -3993,6 +3993,7 @@ fn a_registration_cannot_carry_a_host_ca() {
         alias: "box".into(),
         user: "u".into(),
         host: "10.0.0.1".into(),
+        port: None,
         identity_file: "/Users/a/.ssh/id_ed25519".into(),
         host_public_key: key.into(),
     };

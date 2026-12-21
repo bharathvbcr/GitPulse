@@ -6,10 +6,12 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import {
+  LINUX_SUITE_BINARIES,
   REQUIRED_TARGETS,
   SUITE_BINARIES,
   buildSuiteLock,
   checkRepositorySuiteLock,
+  expectedSuiteBinaries,
   isSyntheticSha256,
   readSidecarPins,
   readSuiteSchemas,
@@ -41,8 +43,21 @@ describe("suite-lock.json contract and validator", () => {
   it("passes full structural, checksum, target, binary, pin, and schema-compatibility validation", () => {
     const lock = makeValidLock();
     expect(validateSuiteLock(lock)).toEqual([]);
-    expect(SUITE_BINARIES).toHaveLength(14);
+    expect(SUITE_BINARIES).toHaveLength(15);
+    expect(SUITE_BINARIES).toContain("dc-compat");
+    expect(LINUX_SUITE_BINARIES).toEqual(["manvi-proxy-bridge"]);
     expect(REQUIRED_TARGETS).toHaveLength(6);
+    for (const target of REQUIRED_TARGETS) {
+      const bins = lock.targets[target].assets[0].binaries;
+      if (target.includes("linux")) {
+        expect(bins).toHaveLength(16);
+        expect(bins).toContain("manvi-proxy-bridge");
+      } else {
+        expect(bins).toHaveLength(15);
+        expect(bins).not.toContain("manvi-proxy-bridge");
+      }
+      expect(bins).toEqual(expectedSuiteBinaries(target));
+    }
     expect(lock.components.devcouncil.rev).toMatch(/^[0-9a-f]{40}$/);
     expect(lock.components.manvi.rev).toMatch(/^[0-9a-f]{40}$/);
     expect(Object.keys(lock.targets).sort()).toEqual([...REQUIRED_TARGETS].sort());
@@ -52,6 +67,7 @@ describe("suite-lock.json contract and validator", () => {
     const result = checkRepositorySuiteLock(REPO_ROOT);
     expect(result.ok).toBe(true);
     expect(result.pins.devmap_rev).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.pins.dc_compat_rev).toBe(result.pins.devmap_rev);
     expect(result.pins.manvi_rev).toMatch(/^[0-9a-f]{40}$/);
   });
 
@@ -99,11 +115,25 @@ describe("suite-lock.json contract and validator", () => {
     expect(errors.some((e) => e.includes("must be an https:// URL"))).toBe(true);
   });
 
-  it("rejects missing required suite binaries", () => {
+  it("rejects missing required suite binaries and enforces Linux-only manvi-proxy-bridge", () => {
     const lock = makeValidLock();
-    lock.targets["x86_64-unknown-linux-musl"].assets[0].binaries = SUITE_BINARIES.filter((b) => b !== "dcredact");
+    lock.targets["x86_64-unknown-linux-musl"].assets[0].binaries = expectedSuiteBinaries(
+      "x86_64-unknown-linux-musl",
+    ).filter((b) => b !== "dcredact");
     const errors = validateSuiteLock(lock);
     expect(errors.some((e) => e.includes('missing required suite binary "dcredact"'))).toBe(true);
+
+    const missingBridge = makeValidLock();
+    missingBridge.targets["aarch64-unknown-linux-musl"].assets[0].binaries = [...SUITE_BINARIES];
+    expect(
+      validateSuiteLock(missingBridge).some((e) => e.includes('missing required suite binary "manvi-proxy-bridge"')),
+    ).toBe(true);
+
+    const extraBridge = makeValidLock();
+    extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES, "manvi-proxy-bridge"];
+    expect(
+      validateSuiteLock(extraBridge).some((e) => e.includes('unexpected binary "manvi-proxy-bridge"')),
+    ).toBe(true);
   });
 
   it("exits non-zero from the CLI when given a lockfile with a synthetic repeated-character SHA-256", () => {

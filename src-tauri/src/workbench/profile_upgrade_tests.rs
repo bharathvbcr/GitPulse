@@ -449,9 +449,9 @@ fn a_profile_newer_than_the_vendored_schema_is_refused_untouched() {
         newer,
         "a refused profile is not rewritten"
     );
-    let ro_err = host_on(&path)
-        .open_readonly_upgraded()
-        .expect_err("readonly gate must also refuse newer schema");
+    let Err(ro_err) = host_on(&path).checkout_readonly_upgraded() else {
+        panic!("pooled readonly gate must also refuse newer schema");
+    };
     assert_eq!(ro_err.code, "schema_unsupported", "{ro_err:?}");
     assert_eq!(profile_version(&path), newer);
 }

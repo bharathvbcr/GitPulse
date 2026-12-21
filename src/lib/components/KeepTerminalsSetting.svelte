@@ -125,7 +125,7 @@
     </p>
   {/if}
   {#if backendError}
-    <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
+    <div role="alert" class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span data-testid="keep-terminals-backend-error">Couldn't read which process holds the terminals. {backendError}</span>
     </div>
@@ -137,7 +137,7 @@
     </div>
   {/each}
   {#if error}
-    <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
+    <div role="alert" class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span data-testid="keep-terminals-error">{error}</span>
     </div>

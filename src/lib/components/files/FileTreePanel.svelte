@@ -1741,7 +1741,7 @@
         {/if}
       </div>
     {:else if parsedQuery.error}
-      <p class="text-meta text-danger px-1">{parsedQuery.error}</p>
+      <p role="alert" class="text-meta text-danger px-1">{parsedQuery.error}</p>
     {:else if filterTruncated}
       <p class="text-meta text-warn px-1">
         Filter stopped at its time budget — showing partial results. Narrow the pattern.
