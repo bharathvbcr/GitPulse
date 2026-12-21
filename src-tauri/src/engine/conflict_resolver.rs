@@ -27,7 +27,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
 use std::path::{Component, Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use devmap_extract::model::Span;
 use serde::{Deserialize, Serialize};
@@ -48,12 +48,62 @@ thread_local! {
     static TEST_FALLBACK_DEADLINE: std::cell::Cell<Option<Duration>> = const { std::cell::Cell::new(None) };
 }
 
+/// Shortens the extraction deadline on this thread, for tests outside this module.
+#[cfg(test)]
+pub(crate) fn set_test_fallback_deadline(deadline: Option<Duration>) {
+    TEST_FALLBACK_DEADLINE.with(|slot| slot.set(deadline));
+}
+
 fn base_extract_fallback_deadline() -> Duration {
     #[cfg(test)]
     if let Some(deadline) = TEST_FALLBACK_DEADLINE.with(std::cell::Cell::get) {
         return deadline;
     }
     BASE_EXTRACT_FALLBACK_DEADLINE
+}
+
+/// Time left for on-demand `devmap` extraction across a set of files.
+///
+/// Each extraction has its own deadline, but a landing can name hundreds of
+/// conflicted files, and its result waits for all of them. Once the shared time
+/// is used, further files that would need an extraction stay unresolved; Tier 1
+/// and spans already in the DevMap store still work.
+#[derive(Debug)]
+pub struct DevMapFallbackBudget {
+    remaining: Duration,
+}
+
+impl DevMapFallbackBudget {
+    /// One file resolved on its own: a single extraction deadline.
+    pub fn single_file() -> Self {
+        Self {
+            remaining: base_extract_fallback_deadline(),
+        }
+    }
+
+    /// Every conflicted file of one landing or parked proposal together: two
+    /// extraction deadlines (10 s).
+    pub fn per_landing() -> Self {
+        Self {
+            remaining: base_extract_fallback_deadline() * 2,
+        }
+    }
+
+    /// Runs `extract` with the time it may take and charges what it used.
+    fn spend<T>(
+        &mut self,
+        extract: impl FnOnce(Duration) -> Result<T, Tier2Failure>,
+    ) -> Result<T, Tier2Failure> {
+        if self.remaining.is_zero() {
+            return Err(Tier2Failure::DevMapCliFailed(
+                "the time allowed for on-demand devmap extraction was used by earlier files".into(),
+            ));
+        }
+        let started = Instant::now();
+        let out = extract(self.remaining.min(base_extract_fallback_deadline()));
+        self.remaining = self.remaining.saturating_sub(started.elapsed());
+        out
+    }
 }
 
 /// Which deterministic tier resolved a conflicted file.
@@ -90,6 +140,18 @@ pub fn resolve_conflict_file(
     resolve_conflict_file_with_reason(repo, key, base_bytes, ours_bytes, theirs_bytes).0
 }
 
+/// [`resolve_conflict_file`] for one file of a set that shares `budget`.
+pub fn resolve_conflict_file_within(
+    repo: &Path,
+    key: &ConflictFileKey,
+    base_bytes: Option<&[u8]>,
+    ours_bytes: Option<&[u8]>,
+    theirs_bytes: Option<&[u8]>,
+    budget: &mut DevMapFallbackBudget,
+) -> DeterministicResolution {
+    resolve_with_budget(repo, key, base_bytes, ours_bytes, theirs_bytes, budget).0
+}
+
 /// Same deterministic Tier 1 -> Tier 2 resolution as [`resolve_conflict_file`],
 /// plus a human-readable fail-closed reason when the file cannot be resolved
 /// deterministically.
@@ -99,6 +161,24 @@ pub fn resolve_conflict_file_with_reason(
     base_bytes: Option<&[u8]>,
     ours_bytes: Option<&[u8]>,
     theirs_bytes: Option<&[u8]>,
+) -> (DeterministicResolution, Option<String>) {
+    resolve_with_budget(
+        repo,
+        key,
+        base_bytes,
+        ours_bytes,
+        theirs_bytes,
+        &mut DevMapFallbackBudget::single_file(),
+    )
+}
+
+fn resolve_with_budget(
+    repo: &Path,
+    key: &ConflictFileKey,
+    base_bytes: Option<&[u8]>,
+    ours_bytes: Option<&[u8]>,
+    theirs_bytes: Option<&[u8]>,
+    budget: &mut DevMapFallbackBudget,
 ) -> (DeterministicResolution, Option<String>) {
     let unresolved = |reason: &str| {
         (
@@ -144,7 +224,7 @@ pub fn resolve_conflict_file_with_reason(
 
     let resolved = match try_tier1(key, base, ours, theirs) {
         Some(res) => Ok(res),
-        None => try_tier2_devmap(repo, &key.path, base, ours, theirs),
+        None => try_tier2_devmap(repo, &key.path, base, ours, theirs, budget),
     };
 
     let (merged, tier) = match resolved {
@@ -1549,6 +1629,7 @@ fn extract_base_symbol_tree_via_devmap_cli(
     rel_path: &str,
     base_text: &str,
     base_hash: u64,
+    deadline: Duration,
 ) -> Result<SymbolTree, Tier2Failure> {
     let norm_path = validate_isolated_rel_path(rel_path).ok_or(Tier2Failure::NotIndexable)?;
     let tmp_dir = IsolatedBaseExtractDir::create().ok_or_else(|| {
@@ -1570,7 +1651,7 @@ fn extract_base_symbol_tree_via_devmap_cli(
         tmp_dir.path(),
         &norm_path,
         base_hash,
-        base_extract_fallback_deadline(),
+        deadline,
     )
     .map_err(Tier2Failure::DevMapCliFailed)?;
     drop(tmp_dir);
@@ -1582,6 +1663,7 @@ fn load_fresh_devmap_symbol_tree(
     repo: &Path,
     rel_path: &str,
     base_text: &str,
+    budget: &mut DevMapFallbackBudget,
 ) -> Result<SymbolTree, Tier2Failure> {
     let base_hash = devmap_extract::source_identity(base_text);
 
@@ -1607,7 +1689,9 @@ fn load_fresh_devmap_symbol_tree(
 
     // Cache miss or pruned generation: bounded on-demand extraction via local
     // `devmap` CLI in an isolated temporary directory.
-    extract_base_symbol_tree_via_devmap_cli(rel_path, base_text, base_hash)
+    budget.spend(|deadline| {
+        extract_base_symbol_tree_via_devmap_cli(rel_path, base_text, base_hash, deadline)
+    })
 }
 
 fn try_tier2_devmap(
@@ -1616,8 +1700,9 @@ fn try_tier2_devmap(
     base: &str,
     ours: &str,
     theirs: &str,
+    budget: &mut DevMapFallbackBudget,
 ) -> Result<(String, ResolutionTier), Tier2Failure> {
-    let tree = load_fresh_devmap_symbol_tree(repo, rel_path, base)?;
+    let tree = load_fresh_devmap_symbol_tree(repo, rel_path, base, budget)?;
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -2470,6 +2555,7 @@ mod tests {
             Path::new("/nonexistent-repo-for-fallback"),
             "src/lib.rs",
             base_src,
+            &mut DevMapFallbackBudget::single_file(),
         );
         let after = count_base_extract_temp_dirs();
         assert_eq!(
@@ -2490,6 +2576,7 @@ mod tests {
             Path::new("/nonexistent-repo-for-missing-cli"),
             "src/lib.rs",
             base_src,
+            &mut DevMapFallbackBudget::single_file(),
         );
         let after = count_base_extract_temp_dirs();
         assert!(matches!(tree, Err(Tier2Failure::DevMapCliFailed(_))));
@@ -2519,6 +2606,7 @@ mod tests {
             Path::new("/nonexistent-repo-for-timeout"),
             "src/lib.rs",
             "fn alpha() -> i32 {\n    1\n}\n",
+            &mut DevMapFallbackBudget::single_file(),
         );
         let elapsed = start.elapsed();
         TEST_FALLBACK_DEADLINE.with(|slot| slot.set(None));
@@ -2580,6 +2668,7 @@ mod tests {
             Path::new("/nonexistent-repo-for-overlap"),
             "src/lib.rs",
             base_src,
+            &mut DevMapFallbackBudget::single_file(),
         );
         assert!(
             matches!(tree, Err(Tier2Failure::InvalidOrStaleSpans(_))),

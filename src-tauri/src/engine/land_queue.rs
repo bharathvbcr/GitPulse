@@ -32,7 +32,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 
-use crate::engine::conflict_resolver::resolve_conflict_file;
+use crate::engine::conflict_resolver::{resolve_conflict_file_within, DevMapFallbackBudget};
 use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
@@ -6497,6 +6497,7 @@ fn attempt_tiered_conflict_resolution(
     }
 
     let mut verdicts: Vec<FileResolutionVerdict> = Vec::with_capacity(inspection.conflicts.len());
+    let mut fallback_budget = DevMapFallbackBudget::per_landing();
     let mut resolved_inputs: Vec<ProposedFileInput> =
         Vec::with_capacity(inspection.conflicts.len());
     let mut all_resolved = true;
@@ -6540,12 +6541,13 @@ fn attempt_tiered_conflict_resolution(
             .ok()
             .flatten();
 
-            let outcome = resolve_conflict_file(
+            let outcome = resolve_conflict_file_within(
                 repo,
                 &conflict.key,
                 base_bytes.as_deref(),
                 ours_bytes.as_deref(),
                 theirs_bytes.as_deref(),
+                &mut fallback_budget,
             );
             if outcome.verdict.is_resolved_by_rule() {
                 let mut cache = conflict_cache
@@ -6687,6 +6689,7 @@ fn create_conflict_proposal_best_effort(
     let mut files: Vec<ProposedFileInput> = Vec::with_capacity(conflict_keys.len());
     let mut new_verdicts: Vec<FileResolutionVerdict> = Vec::new();
     let mut any_mechanically_resolved = false;
+    let mut fallback_budget = DevMapFallbackBudget::per_landing();
 
     for conflict in inspection.conflicts.into_iter().take(MAX_PROPOSAL_FILES) {
         if let Some((mode, bytes)) = cached_hits.get(&conflict.key) {
@@ -6708,12 +6711,13 @@ fn create_conflict_proposal_best_effort(
         let base_bytes = read_stage_blob_for_proposal(repo, &conflict.key.base_oid);
         let ours_bytes = read_stage_blob_for_proposal(repo, &conflict.key.ours_oid);
         let theirs_bytes = read_stage_blob_for_proposal(repo, &conflict.key.theirs_oid);
-        let outcome = resolve_conflict_file(
+        let outcome = resolve_conflict_file_within(
             repo,
             &conflict.key,
             base_bytes.as_deref(),
             ours_bytes.as_deref(),
             theirs_bytes.as_deref(),
+            &mut fallback_budget,
         );
         if outcome.verdict.is_resolved_by_rule() {
             if let (Some(mode), Some(bytes)) = (
@@ -15896,5 +15900,76 @@ qa = "require_full_suite"
             "the concurrent commit must stay main's tip"
         );
         assert_eq!(git(repo, &["rev-parse", "refs/heads/main~1"]), main_oid);
+    }
+
+    /// Parking waits for every file, so the time spent extracting spans has to
+    /// be bounded for all of them together, not only for each.
+    #[cfg(unix)]
+    #[test]
+    fn parking_many_conflicts_bounds_devmap_extraction_across_all_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        const FILES: usize = 6;
+        let dir = init_repo();
+        let repo = dir.path();
+        let write_all = |body: &str| {
+            for n in 0..FILES {
+                std::fs::write(
+                    repo.join(format!("f{n}.rs")),
+                    format!("pub fn value() -> i32 {{\n    {body}\n}}\n"),
+                )
+                .unwrap();
+            }
+            git(repo, &["add", "."]);
+            git(repo, &["commit", "-q", "-m", body]);
+        };
+        write_all("0");
+        git(repo, &["checkout", "-q", "-b", "theirs"]);
+        write_all("2");
+        let theirs = git(repo, &["rev-parse", "HEAD"]);
+        git(repo, &["checkout", "-q", "main"]);
+        write_all("1");
+
+        let tools = tempfile::tempdir().unwrap();
+        let log = tools.path().join("calls");
+        let slow = tools.path().join("slow-devmap.sh");
+        std::fs::write(
+            &slow,
+            format!("#!/bin/sh\necho run >> '{}'\nexec sleep 5\n", log.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&slow, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let _binding = crate::devmap::cli::bind_test_binary_for_worker(slow.to_string_lossy());
+        crate::engine::conflict_resolver::set_test_fallback_deadline(Some(Duration::from_millis(
+            400,
+        )));
+        let parked = create_conflict_proposal_best_effort(
+            repo,
+            "main",
+            &theirs,
+            "tester",
+            None,
+            &std::sync::atomic::AtomicUsize::new(0),
+        );
+        crate::engine::conflict_resolver::set_test_fallback_deadline(None);
+
+        let proposal = parked.expect("the unresolved files are still parked");
+        let pkg = crate::engine::land_proposals::read_proposal_by_ref(repo, &proposal)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            pkg.files.len(),
+            FILES,
+            "no file may be dropped from the proposal"
+        );
+        let calls = std::fs::read_to_string(&log)
+            .unwrap_or_default()
+            .lines()
+            .count();
+        assert!(
+            (1..=3).contains(&calls),
+            "{calls} extractions ran for {FILES} files against a budget of two deadlines"
+        );
     }
 }
