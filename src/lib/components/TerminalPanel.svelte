@@ -2794,7 +2794,7 @@
       const claimed = consumeConsoleLaunch();
       if (!claimed) return;
       setSection("console");
-      void execute(claimed.command, claimed.timeoutSecs ?? 1200);
+      void execute(claimed.command, claimed.timeoutSecs ?? 1200, claimed.argv);
     });
   });
 
@@ -5097,7 +5097,7 @@
     executions = retained;
   }
 
-  async function execute(rawCommand?: string, timeoutSecs = 600) {
+  async function execute(rawCommand?: string, timeoutSecs = 600, rawArgv?: string[]) {
     const textToRun = (rawCommand ?? commandInput).trim();
     if (!textToRun || running) return;
 
@@ -5106,10 +5106,16 @@
       return;
     }
 
-    const tokenized = tokenizeCommand(textToRun);
-    if (!tokenized.ok) {
-      validationError = tokenized.error;
-      return;
+    let argv: string[];
+    if (rawArgv && rawArgv.length > 0) {
+      argv = rawArgv;
+    } else {
+      const tokenized = tokenizeCommand(textToRun);
+      if (!tokenized.ok) {
+        validationError = tokenized.error;
+        return;
+      }
+      argv = tokenized.argv;
     }
 
     if (!boundedCommand(textToRun)) {
@@ -5137,7 +5143,7 @@
     try {
       const response = await invoke<TerminalRunResponse>("cmd_terminal_run", {
         repoPath,
-        args: tokenized.argv,
+        args: argv,
         // Long enough for a cold install/build; the backend clamps to [1s, 30min].
         timeoutSecs,
       });

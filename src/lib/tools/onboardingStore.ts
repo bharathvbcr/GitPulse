@@ -323,7 +323,7 @@ function needsDevcouncilComponents(
 export async function runInstallStack(
   options?: { devcouncilPreset?: DevcouncilInAppPreset },
 ): Promise<boolean> {
-  if (get(installing)) return false;
+  if (get(stackInstall).active || get(installing)) return false;
   const preset = options?.devcouncilPreset ?? "analysis";
   stackInstall.set({
     active: true,
@@ -409,22 +409,29 @@ export async function cancelInstall() {
   }
 }
 
-export async function dismissFirstRun() {
+export async function dismissFirstRun(): Promise<boolean> {
+  actionError.set(null);
   const current = get(config)?.config ?? {
     version: 1,
     devmap: {},
     manvi: {},
     onboarding: { skipped_tools: [], dismissed: false },
   };
-  const next = await saveToolConfig({
-    ...current,
-    onboarding: {
-      ...current.onboarding,
-      dismissed: true,
-      skipped_tools: current.onboarding.skipped_tools ?? [],
-    },
-  });
-  config.set(next);
+  try {
+    const next = await saveToolConfig({
+      ...current,
+      onboarding: {
+        ...current.onboarding,
+        dismissed: true,
+        skipped_tools: current.onboarding.skipped_tools ?? [],
+      },
+    });
+    config.set(next);
+    return true;
+  } catch (e) {
+    actionError.set(formatError(e));
+    return false;
+  }
 }
 
 /**
