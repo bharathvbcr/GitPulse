@@ -15,12 +15,18 @@
 
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gpui::{px, SharedString, TextSystem, WindowTextSystem};
 use portable_pty::{native_pty_system, CommandBuilder, PtySize};
 use serde::{Deserialize, Serialize};
 
 use crate::terminal::TerminalPaneState;
+use crate::view::{
+    build_cell_text_run, measure_monospace_cell_metrics, ShapedCellCache, ShapedCellKey,
+    TerminalFontConfig, DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+};
 
 /// Full distribution spread for a metric across repeated runs.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -617,6 +623,190 @@ pub fn write_reports(
     Ok(())
 }
 
+/// Stage 1 per-cell shaping benchmark report comparing cached per-cell shaping,
+/// uncached per-cell shaping, and row-wide shaping against real GPUI `WindowTextSystem`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PerCellShapingBenchReport {
+    pub frames: usize,
+    pub cols: usize,
+    pub rows: usize,
+    pub font_family: String,
+    pub font_size_px: f32,
+    pub measured_cell_width_px: f32,
+    pub measured_cell_height_px: f32,
+    pub total_cells_shaped_or_hit: u64,
+    pub cache_entries: usize,
+    pub cache_capacity: usize,
+    pub cache_hits: u64,
+    pub cache_misses: u64,
+    pub cache_evictions: u64,
+    pub cache_hit_rate: f64,
+    pub cold_per_cell_ms: f64,
+    pub warm_per_cell_p50_ms: f64,
+    pub warm_per_cell_p95_ms: f64,
+    pub uncached_per_cell_p50_ms: f64,
+    pub row_wide_baseline_p50_ms: f64,
+}
+
+fn build_unicode_redraw_frame(index: usize, cols: usize, rows: usize) -> String {
+    const TOKENS: &[&str] = &[
+        "a",
+        "b",
+        "c",
+        "0",
+        "1",
+        "─",
+        "│",
+        "✓",
+        " ",
+        "e\u{0301}",
+        "世",
+        "🚀",
+    ];
+    let mut out = String::with_capacity(rows * (cols * 2 + 16));
+    for r in 0..rows {
+        let color = 31 + ((index + r) % 6);
+        out.push_str(&format!("\x1b[{};1H\x1b[{color}m", r + 1));
+        let mut col = 0usize;
+        let mut step = 0usize;
+        while col < cols {
+            let tok = TOKENS[(index + r * 5 + step) % TOKENS.len()];
+            let width = if tok == "世" || tok == "🚀" { 2 } else { 1 };
+            if col + width > cols {
+                out.push(' ');
+                col += 1;
+            } else {
+                out.push_str(tok);
+                col += width;
+            }
+            step += 1;
+        }
+    }
+    out.push_str("\x1b[0m");
+    out
+}
+
+/// Benchmarks Stage 1 per-cell cached glyph shaping against uncached per-cell and
+/// row-wide shaping over `frames` full-screen mixed-Unicode redraws using GPUI's
+/// real headless `WindowTextSystem`.
+pub fn run_per_cell_shaping_bench(
+    frames: usize,
+    cols: usize,
+    rows: usize,
+) -> PerCellShapingBenchReport {
+    let frames = frames.max(2);
+    let platform = gpui_platform::current_platform(true);
+    let text_system = Arc::new(TextSystem::new(platform.text_system()));
+    let window_text_system = WindowTextSystem::new(text_system);
+
+    let font_cfg = TerminalFontConfig::default();
+    let base_font = font_cfg.to_gpui_font();
+    let font_size = px(font_cfg.font_size_px);
+    let metrics = measure_monospace_cell_metrics(&window_text_system, &base_font, font_size, 1.0);
+
+    let mut pane = TerminalPaneState::new(rows, cols, true, None);
+    pane.set_cell_metrics(metrics.cell_width_px, metrics.cell_height_px);
+    let mut cache = ShapedCellCache::new(DEFAULT_SHAPED_CELL_CACHE_CAPACITY);
+    cache.sync_metrics(metrics.font_id, metrics.font_size_px, metrics.scale_factor);
+
+    let mut cached_frame_times_ms = Vec::with_capacity(frames);
+    let mut uncached_frame_times_ms = Vec::with_capacity(frames.min(6));
+    let mut row_wide_frame_times_ms = Vec::with_capacity(frames);
+
+    for idx in 0..frames {
+        let frame_seq = build_unicode_redraw_frame(idx, cols, rows);
+        let _ = pane.feed(frame_seq.as_bytes());
+        let snap = pane.styled_viewport_snapshot();
+
+        // 1. Cached per-cell shaping.
+        let t0 = Instant::now();
+        for row in &snap.rows {
+            for cell in &row.cells {
+                let key = ShapedCellKey::new(
+                    SharedString::from(cell.text.clone()),
+                    cell.style,
+                    metrics.font_id,
+                    metrics.font_size_px,
+                    metrics.scale_factor,
+                );
+                let _shaped = cache.get_or_insert_with(key, || {
+                    let run = build_cell_text_run(&base_font, cell.style, cell.text.len());
+                    window_text_system.shape_line(
+                        SharedString::from(cell.text.clone()),
+                        font_size,
+                        &[run],
+                        None,
+                    )
+                });
+            }
+        }
+        cached_frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+
+        // 2. Uncached per-cell shaping (sampled on first 6 frames to keep test runtime fast).
+        if idx < 6 {
+            let t1 = Instant::now();
+            for row in &snap.rows {
+                for cell in &row.cells {
+                    let run = build_cell_text_run(&base_font, cell.style, cell.text.len());
+                    let _shaped = window_text_system.shape_line(
+                        SharedString::from(cell.text.clone()),
+                        font_size,
+                        &[run],
+                        None,
+                    );
+                }
+            }
+            uncached_frame_times_ms.push(t1.elapsed().as_secs_f64() * 1000.0);
+        }
+
+        // 3. Row-wide shaping baseline (one shape_line per non-empty row).
+        let t2 = Instant::now();
+        for row in &snap.rows {
+            if row.cells.is_empty() {
+                continue;
+            }
+            let mut row_text = String::with_capacity(row.cells.len() * 2);
+            let mut runs = Vec::with_capacity(row.cells.len());
+            for cell in &row.cells {
+                row_text.push_str(&cell.text);
+                runs.push(build_cell_text_run(&base_font, cell.style, cell.text.len()));
+            }
+            let _shaped =
+                window_text_system.shape_line(SharedString::from(row_text), font_size, &runs, None);
+        }
+        row_wide_frame_times_ms.push(t2.elapsed().as_secs_f64() * 1000.0);
+    }
+
+    let cold_per_cell_ms = round4(cached_frame_times_ms[0]);
+    let mut warm_sorted = cached_frame_times_ms[1..].to_vec();
+    warm_sorted.sort_by(|a, b| a.total_cmp(b));
+    uncached_frame_times_ms.sort_by(|a, b| a.total_cmp(b));
+    row_wide_frame_times_ms.sort_by(|a, b| a.total_cmp(b));
+
+    let stats = cache.stats();
+    PerCellShapingBenchReport {
+        frames,
+        cols,
+        rows,
+        font_family: font_cfg.family.to_string(),
+        font_size_px: font_cfg.font_size_px,
+        measured_cell_width_px: metrics.cell_width_px,
+        measured_cell_height_px: metrics.cell_height_px,
+        total_cells_shaped_or_hit: stats.hits + stats.misses,
+        cache_entries: stats.entries,
+        cache_capacity: stats.capacity,
+        cache_hits: stats.hits,
+        cache_misses: stats.misses,
+        cache_evictions: stats.evictions,
+        cache_hit_rate: round4(stats.hit_rate()),
+        cold_per_cell_ms,
+        warm_per_cell_p50_ms: round4(percentile_sorted(&warm_sorted, 0.50)),
+        warm_per_cell_p95_ms: round4(percentile_sorted(&warm_sorted, 0.95)),
+        uncached_per_cell_p50_ms: round4(percentile_sorted(&uncached_frame_times_ms, 0.50)),
+        row_wide_baseline_p50_ms: round4(percentile_sorted(&row_wide_frame_times_ms, 0.50)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -631,5 +821,40 @@ mod tests {
         assert_eq!(spread.p75, 55.0);
         assert_eq!(spread.iqr, 30.0);
         assert_eq!(spread.max, 70.0);
+    }
+
+    #[test]
+    fn stage1_per_cell_shaping_benchmark_reports_hit_rate_and_bounded_cache() {
+        let report = run_per_cell_shaping_bench(24, 80, 24);
+        assert!(report.measured_cell_width_px > 1.0);
+        assert!(report.measured_cell_height_px >= report.font_size_px);
+        assert!(report.cache_entries <= report.cache_capacity);
+        assert!(
+            report.cache_hit_rate >= 0.90,
+            "expected >=90% steady-state glyph cache hit rate, got {:.4}",
+            report.cache_hit_rate
+        );
+        assert!(
+            report.warm_per_cell_p50_ms < report.uncached_per_cell_p50_ms,
+            "expected cached warm p50 ({:.4}ms) < uncached per-cell p50 ({:.4}ms)",
+            report.warm_per_cell_p50_ms,
+            report.uncached_per_cell_p50_ms
+        );
+        eprintln!(
+            "Stage 1 per-cell shaping bench (80x24 x {} frames, {}@{}px -> {:.2}x{:.2}px): cold={:.3}ms warm_p50={:.3}ms warm_p95={:.3}ms uncached_p50={:.3}ms row_wide_p50={:.3}ms hit_rate={:.2}% entries={}/{}",
+            report.frames,
+            report.font_family,
+            report.font_size_px,
+            report.measured_cell_width_px,
+            report.measured_cell_height_px,
+            report.cold_per_cell_ms,
+            report.warm_per_cell_p50_ms,
+            report.warm_per_cell_p95_ms,
+            report.uncached_per_cell_p50_ms,
+            report.row_wide_baseline_p50_ms,
+            report.cache_hit_rate * 100.0,
+            report.cache_entries,
+            report.cache_capacity,
+        );
     }
 }
