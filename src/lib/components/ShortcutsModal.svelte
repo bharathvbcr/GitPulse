@@ -480,6 +480,7 @@
                       type="button"
                       class="text-micro text-textMuted hover:text-textPrimary px-1"
                       title="Reset to default"
+                      aria-label="Reset {binding.label} to default"
                       onclick={() => keymapStore.resetActionToDefault(binding.id)}
                     >
                       ↺
