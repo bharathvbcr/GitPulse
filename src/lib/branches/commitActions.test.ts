@@ -13,9 +13,19 @@ import type { ResetPreview } from "./types";
 const state = {
   currentPath: "/r/a" as string | null,
   status: [] as Array<{ path: string }>,
+  branches: [
+    { name: "main", is_current: true, is_remote: false },
+    { name: "feat/old", is_current: false, is_remote: false },
+    { name: "origin/main", is_current: false, is_remote: true },
+  ],
 };
 const order: string[] = [];
 const createBranch = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
+const forceMoveBranch = vi.fn(async (..._args: unknown[]) => ({
+  ok: true,
+  surfaced: false,
+  output: "9".repeat(40),
+}));
 const resetTo = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const restoreFileFromCommit = vi.fn(async (..._args: unknown[]) => ({ ok: true, surfaced: false }));
 const captureTarget = vi.fn(() => {
@@ -40,6 +50,7 @@ const invoke = vi.fn(async (cmd: string, _args: unknown) => {
   return preview;
 });
 const toasts: string[] = [];
+const actionCallbacks: Array<() => void | boolean | Promise<void | boolean>> = [];
 
 vi.mock("../stores/repoStore", () => ({
   repoStore: {
@@ -49,6 +60,7 @@ vi.mock("../stores/repoStore", () => ({
     },
     captureTarget: () => captureTarget(),
     createBranch: (...args: unknown[]) => createBranch(...args),
+    forceMoveBranch: (...args: unknown[]) => forceMoveBranch(...args),
     resetTo: (...args: unknown[]) => resetTo(...args),
     restoreFileFromCommit: (...args: unknown[]) => restoreFileFromCommit(...args),
   },
@@ -61,11 +73,20 @@ vi.mock("../ipc/invoke", () => ({ invoke: (cmd: string, args: unknown) => invoke
 vi.mock("../stores/toastStore", () => ({
   toastStore: {
     success: (m: string) => toasts.push(`ok:${m}`),
+    info: (m: string) => toasts.push(`info:${m}`),
     error: (m: string) => toasts.push(`err:${m}`),
+    action: (m: string, label: string, onClick: () => void | boolean | Promise<void | boolean>) => {
+      toasts.push(`action:${label}:${m}`);
+      actionCallbacks.push(onClick);
+      return "toast-1";
+    },
+    restart: vi.fn(),
   },
 }));
 
-const { createBranchAt, resetKeepTo, restoreFileFromCommitAction } = await import("./commitActions");
+const { createBranchAt, forceMoveBranchTo, resetKeepTo, restoreFileFromCommitAction } = await import(
+  "./commitActions"
+);
 
 const OID = "a".repeat(40);
 const TARGET = "b".repeat(40);
@@ -73,8 +94,14 @@ const TARGET = "b".repeat(40);
 beforeEach(() => {
   state.currentPath = "/r/a";
   state.status = [];
+  state.branches = [
+    { name: "main", is_current: true, is_remote: false },
+    { name: "feat/old", is_current: false, is_remote: false },
+    { name: "origin/main", is_current: false, is_remote: true },
+  ];
   order.length = 0;
   toasts.length = 0;
+  actionCallbacks.length = 0;
   textAnswer = "recovered/work";
   confirmAnswer = true;
   previewError = null;
@@ -89,6 +116,7 @@ beforeEach(() => {
   } as unknown as ResetPreview;
   for (const fn of [
     createBranch,
+    forceMoveBranch,
     resetTo,
     restoreFileFromCommit,
     askText,
@@ -234,5 +262,46 @@ describe("restoreFileFromCommitAction", () => {
     } as never);
     expect(await restoreFileFromCommitAction(OID, "src/app.ts", true)).toBe(false);
     expect(toasts.some((t) => t.startsWith("err:Couldn't restore the file"))).toBe(true);
+  });
+});
+
+describe("forceMoveBranchTo", () => {
+  it("captures target, prompts for a non-current local branch, confirms, moves, and restores previous tip on Undo", async () => {
+    textAnswer = "feat/old";
+    expect(await forceMoveBranchTo(OID, "HEAD~1")).toBe(true);
+    expect(order).toEqual(["capture", "askText", "askConfirm"]);
+
+    const promptOpts = askText.mock.calls[0]![0] as {
+      validate: (value: string) => string | null;
+    };
+    expect(promptOpts.validate("main")).toContain("Reset Branch Here");
+    expect(promptOpts.validate("origin/main")).toContain("not an unchecked-out local branch");
+    expect(promptOpts.validate("feat/old")).toBeNull();
+
+    expect(forceMoveBranch).toHaveBeenCalledWith("feat/old", OID, { tabId: "tab-a", path: "/r/a" });
+    expect(toasts.some((t) => t.startsWith("action:Undo:Moved branch"))).toBe(true);
+    expect(actionCallbacks).toHaveLength(1);
+
+    const undone = await actionCallbacks[0]!();
+    expect(undone).toBe(true);
+    expect(forceMoveBranch).toHaveBeenLastCalledWith("feat/old", "9".repeat(40), {
+      tabId: "tab-a",
+      path: "/r/a",
+    });
+  });
+
+  it("reports info and does not prompt when no unchecked-out local branches exist", async () => {
+    state.branches = [{ name: "main", is_current: true, is_remote: false }];
+    expect(await forceMoveBranchTo(OID)).toBe(false);
+    expect(askText).not.toHaveBeenCalled();
+    expect(forceMoveBranch).not.toHaveBeenCalled();
+    expect(toasts.some((t) => t.startsWith("info:No unchecked-out local branches"))).toBe(true);
+  });
+
+  it("aborts when confirmation is declined", async () => {
+    textAnswer = "feat/old";
+    confirmAnswer = false;
+    expect(await forceMoveBranchTo(OID)).toBe(false);
+    expect(forceMoveBranch).not.toHaveBeenCalled();
   });
 });

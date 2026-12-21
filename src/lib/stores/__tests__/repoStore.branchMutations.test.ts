@@ -118,6 +118,30 @@ function makeBranchHarness(config: BranchFixtureConfig) {
         return null as never;
       }
 
+      case "cmd_force_move_branch": {
+        const branchName = String(args?.branchName ?? "");
+        const target = String(args?.target ?? "");
+        const prev = currentBranches.find((b) => !b.is_remote && b.name === branchName)?.tip_commit_id ?? "0".repeat(40);
+        currentBranches = currentBranches.map((b) =>
+          !b.is_remote && b.name === branchName ? { ...b, tip_commit_id: target } : b,
+        );
+        return { output: prev } as never;
+      }
+
+      case "cmd_create_orphan_branch": {
+        const branchName = String(args?.branchName ?? "");
+        currentBranches = currentBranches.map((b) => ({ ...b, is_current: false }));
+        currentBranches.push(
+          makeBranch({
+            name: branchName,
+            is_current: true,
+            tip_commit_id: "",
+            last_summary: "",
+          }),
+        );
+        return { output: { detached: false } } as never;
+      }
+
       case "cmd_delete_branch": {
         const branchName = String(args?.branchName ?? "");
         currentBranches = currentBranches.filter((b) => b.is_remote || b.name !== branchName);
@@ -588,5 +612,76 @@ describe("repoStore branch ref mutations (faceted refresh & tip-matched churn in
     const first = get(store).branches.find((b) => b.name === "feat/first-from-trunk");
     expect(first?.compared_to).toBe("trunk");
     expect(first?.additions).toBe(0);
+  });
+
+  it("forceMoveBranch sends exact IPC payload, returns previous tip SHA, and refreshes branches facet only", async () => {
+    const oldTip = "2222222222222222222222222222222222222222";
+    const newTip = "1111111111111111111111111111111111111111";
+    const seenArgs: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const harness = makeBranchHarness({
+      branches: [
+        makeBranch({ name: "main", is_current: true, is_default: true, tip_commit_id: newTip }),
+        makeBranch({ name: "feat/move", tip_commit_id: oldTip }),
+      ],
+    });
+    const store = createRepoStore({
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        seenArgs.push({ cmd, args });
+        return harness.invoke<T>(cmd, args);
+      },
+      storage: memoryStorage(),
+    });
+
+    await store.openRepo("/repo");
+    await new Promise((r) => setTimeout(r, 15));
+    harness.resetCounts();
+    seenArgs.length = 0;
+
+    const outcome = await store.forceMoveBranch("feat/move", newTip);
+    expect(outcome.ok).toBe(true);
+    expect(outcome.output).toBe(oldTip);
+    expect(seenArgs[0]).toEqual({
+      cmd: "cmd_force_move_branch",
+      args: { repoPath: "/repo", branchName: "feat/move", target: newTip },
+    });
+    expect(harness.calls.cmd_list_branches).toBe(1);
+    expect(harness.calls.cmd_get_status ?? 0).toBe(0);
+    expect(get(store).branches.find((b) => b.name === "feat/move")?.tip_commit_id).toBe(newTip);
+  });
+
+  it("createOrphanBranch sends exact IPC payload, returns CheckoutOutcome, and runs a full refresh", async () => {
+    const seenArgs: Array<{ cmd: string; args: Record<string, unknown> | undefined }> = [];
+    const harness = makeBranchHarness({
+      branches: [
+        makeBranch({
+          name: "main",
+          is_current: true,
+          is_default: true,
+          tip_commit_id: "1111111111111111111111111111111111111111",
+        }),
+      ],
+    });
+    const store = createRepoStore({
+      invoke: async <T,>(cmd: string, args?: Record<string, unknown>) => {
+        seenArgs.push({ cmd, args });
+        return harness.invoke<T>(cmd, args);
+      },
+      storage: memoryStorage(),
+    });
+
+    await store.openRepo("/repo");
+    await new Promise((r) => setTimeout(r, 15));
+    harness.resetCounts();
+    seenArgs.length = 0;
+
+    const outcome = await store.createOrphanBranch("gh-pages");
+    expect(outcome.ok).toBe(true);
+    expect(outcome.output).toEqual({ detached: false });
+    expect(seenArgs[0]).toEqual({
+      cmd: "cmd_create_orphan_branch",
+      args: { repoPath: "/repo", branchName: "gh-pages" },
+    });
+    expect(harness.calls.cmd_list_branches).toBe(1);
+    expect(harness.calls.cmd_get_status).toBe(1);
   });
 });
