@@ -148,6 +148,17 @@
           reason: null,
         };
       case "content": {
+        // No text came with this file (binary, not UTF-8, or over the snapshot
+        // limit), so an empty box is something nobody chose: landing it would
+        // erase a file the user never saw.
+        if (file.proposed_text == null && state.fullText === "") {
+          return {
+            resolved: false,
+            choice: null,
+            badge: "Choose a side",
+            reason: "This file is binary or too large to show here; choose Ours or Theirs, or enter its full text",
+          };
+        }
         const byteLen = utf8Encoder.encode(state.fullText).length;
         if (byteLen > MAX_PROPOSAL_CONTENT_BYTES) {
           return {
@@ -2189,9 +2200,9 @@
               <section class="result-pane" aria-label="Proposal custom text preview">
                 <div class="result-heading"><div><span class="eyebrow">Pure-ODB result</span><strong>Custom text preview</strong></div><button type="button" class="gp-btn" data-variant="ghost" data-size="sm" aria-pressed={proposalPreviewExpanded} onclick={() => proposalPreviewExpanded = !proposalPreviewExpanded}>{proposalPreviewExpanded ? "Split view" : "Expand"}</button></div>
                 <p class="result-description">{activeProposalStatus.resolved ? "Marker-free custom text will be submitted as ConflictFileChoice::Content." : activeProposalStatus.reason}</p>
-                {#if activeProposalState.fullText === ""}<div class="preview-state">Empty file — this resolution removes all content.</div>
+                {#if activeProposalState.fullText === ""}<div class="preview-state">{activeProposalStatus.resolved ? "Empty file — this resolution removes all content." : activeProposalStatus.reason}</div>
                 {:else}<div class="result-code" role="textbox" aria-readonly="true" aria-multiline="true" tabindex="0" aria-label="Custom proposal file preview">{activeProposalState.fullText}</div>{/if}
-                <div class="result-footer"><span>Custom full-file content</span><span>{activeProposalStatus.resolved ? "Ready for ODB tree" : "Markers remain"}</span></div>
+                <div class="result-footer"><span>Custom full-file content</span><span>{activeProposalStatus.resolved ? "Ready for ODB tree" : activeProposalStatus.badge}</span></div>
               </section>
             </div>
           {:else}

@@ -722,6 +722,33 @@ describe("ConflictEditor unified Pure-ODB proposal workspace", () => {
     expect(malformedEval.badge).toBe("Custom · markers");
   });
 
+  it("never counts an unseen file as resolved to empty text", () => {
+    // The backend sends no text for a binary, non-UTF-8 or over-128 KiB proposal.
+    const large = makeProposalFile({
+      file_path: "src/large.ts",
+      proposed_marker_free: false,
+      proposed_text: null,
+      document: null,
+    });
+    const opened = createInitialProposalFileState(large);
+    const status = evaluateProposalFileResolution(large, opened);
+    expect(status.resolved).toBe(false);
+    expect(status.choice).toBeNull();
+    expect(status.reason).toMatch(/Ours|Theirs/);
+    expect(buildProposalResolutionsPayload(makeProposalSnapshot([large]), { "src/large.ts": opened })).toBeNull();
+
+    // Text the user typed, or a side they picked, still resolves it.
+    expect(evaluateProposalFileResolution(large, { ...opened, fullText: "typed\n" }).choice).toEqual({
+      SessionChoice: { Content: "typed\n" },
+    });
+    expect(evaluateProposalFileResolution(large, { ...opened, mode: "theirs" }).resolved).toBe(true);
+
+    // Emptying a file whose text was shown stays a deliberate choice.
+    const shown = makeProposalFile({ file_path: "src/shown.ts", proposed_marker_free: false });
+    const emptied = { ...createInitialProposalFileState(shown), mode: "content" as const, fullText: "" };
+    expect(evaluateProposalFileResolution(shown, emptied).choice).toEqual({ SessionChoice: { Content: "" } });
+  });
+
   it("builds typed ConflictFileResolution payloads and blocks when any file is unresolved, has markers, or exceeds limits", () => {
     const cleanFile = makeProposalFile({
       file_path: "a.json",
