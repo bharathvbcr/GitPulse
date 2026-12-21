@@ -30,21 +30,37 @@ function bodyOf(source: string, signaturePrefix: string): string {
 }
 
 describe("update check privacy contract", () => {
-  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_with_options_async(");
+  // The one function that fetches a channel manifest; the other entry points
+  // delegate to it.
+  const fetchBody = bodyOf(updater, "pub async fn check_channel_manifest_with_broker_async(");
+  const urlBody = bodyOf(updater, "pub fn validate_updater_url(");
   const clientBody = bodyOf(updater, "pub fn updater_http_client(");
   const curlHeadBody = bodyOf(release, "fn curl_head_args_with_timeout(");
   const httpHeadBody = bodyOf(release, "pub(crate) fn http_head_ok_with_timeout(");
 
   it("contacts only the project's own upstream or enterprise HTTPS base, with HTTPS-only enforced", () => {
     expect(updater).toContain('pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY")');
-    expect(fetchBody).toContain("validate_https_url(&manifest_url)");
+    // Every manifest URL passes the origin allowlist, whose first step refuses
+    // anything but HTTPS, and passes it before the request is built.
+    expect(fetchBody).toContain("validate_updater_url(&manifest_url, effective_channel, custom_base, broker_origin)");
+    expect(fetchBody.indexOf("validate_updater_url(&manifest_url")).toBeLessThan(fetchBody.indexOf("client.get("));
+    expect(urlBody).toMatch(/\) -> Result<String, UpdaterError> \{\n\s+let url = validate_https_url\(raw\)\?;/);
+    expect(bodyOf(updater, "pub async fn check_channel_manifest_with_options_async(")).toMatch(
+      /check_channel_manifest_with_broker_async\([\s\S]*None,\s*\)/,
+    );
     expect(clientBody).toContain(".https_only(true)");
     expect(fetchBody).toContain("MANIFEST_FETCH_TIMEOUT");
   });
 
   it("never sends user tokens, repository paths, or local install IDs over the network", () => {
+    // One exception, pinned to its exact text: a Labs channel with a configured
+    // entitlement broker sends that broker the account session token. No OSS
+    // channel can reach it, because `use_broker` requires a Labs channel.
+    const brokerAuth = /    if use_broker \{\s+if let Some\(cfg\) = broker \{\s+request = request\.bearer_auth\(&cfg\.bearer_token\);\s+\}\s+\}\n/;
+    expect(fetchBody).toContain("let use_broker = effective_channel.requires_labs_entitlement() && custom_base.is_none();");
+    expect(fetchBody).toMatch(brokerAuth);
     for (const leak of ["Authorization", "token", "repo_path", "bearer", "install_id"]) {
-      const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id"));
+      const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id")).replace(brokerAuth, "");
       expect(requestPart, `HTTP fetch must not carry ${leak}`).not.toContain(leak);
     }
     expect(fetchBody).not.toContain(".header(");
