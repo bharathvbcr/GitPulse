@@ -1546,6 +1546,23 @@ impl OciProvisioner {
         let (key_type, key_b64) = validate_host_public_key(&host.host_public_key)?;
         let base = self.config_dir()?;
         let stem = Self::pin_stem(&host.alias);
+        // Pins already here belong to a container on `alias` that has not been
+        // torn down; its teardown needs them, so they are never overwritten,
+        // and never removed by this attempt's cleanup.
+        let held = [
+            base.join(ssh::KNOWN_HOSTS_DIR)
+                .join(format!("{stem}.known_hosts")),
+            base.join(ssh::SSH_CONFIGS_DIR)
+                .join(format!("{stem}.ssh_config")),
+        ];
+        if held.iter().any(|path| path.symlink_metadata().is_ok()) {
+            return Err(format!(
+                "A container provisioned as '{}' has not been torn down; Waylode keeps \
+                 its pinned host key and will not start another under that name until \
+                 it is.",
+                host.alias
+            ));
+        }
         let line = super::hostkey::host_key_line(
             &host.host,
             &host.effective_port().to_string(),

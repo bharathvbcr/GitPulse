@@ -6256,3 +6256,145 @@ fn a_container_runner_with_only_tmux_is_refused_before_anything_is_sent() {
         assert!(w.registry().runners[0].sessions.is_empty());
     }
 }
+
+/// An oci_remote runner with `waylode-ptyd` in its image: start, reconnect and
+/// stop go over the runner's pinned ssh and then the host runtime's `exec -i`
+/// into the pinned container, through one `waylode-ptyd connect` stream. Every
+/// command the host's shell receives is that `exec`, so nothing of the session
+/// runs or lands on the host outside the container, and a changed host key
+/// stops the next start before anything reaches the runtime.
+#[cfg(unix)]
+#[test]
+fn oci_remote_ptyd_session_runs_inside_the_container_over_pinned_ssh() {
+    use super::provision::RunnerTransport;
+    use super::service::TabTransport;
+    use std::time::Duration;
+
+    let w = World::new();
+    setup_tmuxless_ptyd_machine(&w, "headless");
+    w.yes.store(true, Ordering::SeqCst);
+    let runner = w
+        .service
+        .add("headless", Some("Headless Pod"), None)
+        .expect("the probe passes");
+
+    // The host: the fake runtime as `podman`, one container pinned by its ID,
+    // and a strict host key that the runner's own known_hosts pins.
+    let machine = w.root().join("runners/headless");
+    write_exec(
+        &machine.join("bin/podman"),
+        include_str!("testdata/fake-oci-runtime"),
+    );
+    let id = "c0de".repeat(16);
+    let container_home = machine.join("containers").join(&id).join("home");
+    std::fs::create_dir_all(&container_home).unwrap();
+    std::fs::write(machine.join("hostkey"), HOST_KEY).unwrap();
+    let pins = w.root().join("pins");
+    std::fs::create_dir_all(&pins).unwrap();
+    let (config, known_hosts) = (pins.join("r.ssh_config"), pins.join("r.known_hosts"));
+    std::fs::write(&config, "Host headless\n  HostName headless.test\n").unwrap();
+    std::fs::write(&known_hosts, format!("headless {HOST_KEY}\n")).unwrap();
+    {
+        let path = w.root().join(registry::FILE_NAME);
+        let mut file = registry::load(Some(&path)).unwrap();
+        let record = &mut file.runners[0];
+        record.transport = RunnerTransport::OciRemoteExec {
+            runtime: "podman".into(),
+            container: id.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        };
+        record.ssh = SshRef {
+            config: None,
+            config_file: Some(config.to_str().unwrap().into()),
+            known_hosts_file: Some(known_hosts.to_str().unwrap().into()),
+        };
+        record.tools.as_mut().unwrap().tmux = String::new();
+        registry::save(Some(&path), &file).unwrap();
+    }
+    let before = w.log().len();
+
+    let repo = laptop();
+    let spawner = PtydTabSpawner::new();
+    let sid = w
+        .start(repo.path(), &runner, &spawner)
+        .expect("a session starts in the container");
+    assert!(
+        matches!(
+            &spawner.last().transport,
+            TabTransport::RemotePtyd { create: true, .. }
+        ),
+        "{:?}",
+        spawner.last().transport
+    );
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || container_home
+            .join("claude.runs")
+            .exists()),
+        "the agent did not start in the container"
+    );
+    assert!(container_home
+        .join(".waylode-runner/worktrees")
+        .join(&sid)
+        .is_dir());
+    assert!(!w.home("headless").join("claude.runs").exists());
+    assert!(!w
+        .runner_dir("headless")
+        .join("worktrees")
+        .join(&sid)
+        .exists());
+
+    w.service.reconnect(&sid, &spawner).expect("reconnect");
+    assert!(matches!(
+        &spawner.last().transport,
+        TabTransport::RemotePtyd { create: false, .. }
+    ));
+    assert_eq!(w.service.stop(&sid).unwrap().result, "stopped");
+    assert_eq!(w.session_state(&sid), Some(SessionState::Ended));
+
+    // Commands Waylode sends start with `exec`; git's pack programs are the
+    // same words, which git puts in front of the repository path itself.
+    let prefix = format!("'podman' 'exec' '-i' '-u' 'waylode' '-w' '/home/waylode' '{id}' ");
+    let sent: Vec<String> = w.log()[before..]
+        .iter()
+        .map(|(_, command)| command.clone())
+        .filter(|command| !command.is_empty())
+        .collect();
+    assert!(!sent.is_empty());
+    for command in &sent {
+        assert!(
+            command
+                .strip_prefix("exec ")
+                .unwrap_or(command)
+                .starts_with(&prefix),
+            "a command ran on the host outside the container: {command}"
+        );
+    }
+    assert!(
+        sent.iter().any(|c| c.contains("git-receive-pack")),
+        "the push went through the container: {sent:?}"
+    );
+    assert_eq!(
+        sent.iter().filter(|c| c.contains("connect")).count(),
+        1,
+        "one persistent waylode-ptyd connect stream: {sent:?}"
+    );
+
+    // The host answers with another key: the next start is refused and the
+    // runtime is never run.
+    std::fs::write(machine.join("hostkey"), OTHER_HOST_KEY).unwrap();
+    let runtime_calls = std::fs::read_to_string(machine.join("runtime.log"))
+        .unwrap()
+        .lines()
+        .count();
+    let refused = w.start(repo.path(), &runner, &PtydTabSpawner::new());
+    assert!(refused.is_err(), "a changed host key must stop the start");
+    assert_eq!(
+        std::fs::read_to_string(machine.join("runtime.log"))
+            .unwrap()
+            .lines()
+            .count(),
+        runtime_calls,
+        "the runtime ran behind a changed host key"
+    );
+}

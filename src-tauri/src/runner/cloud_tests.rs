@@ -2280,3 +2280,43 @@ fn oci_remote_runner_probes_runs_git_and_tears_down_through_ssh_then_exec() {
     let (prov_kh, prov_cfg) = provisioner_pins(&fx, &alias);
     assert!(!prov_kh.exists() && !prov_cfg.exists());
 }
+
+/// A second oci_remote provision under an alias whose container is still up
+/// is refused before any ssh, and leaves that container's pins as they were,
+/// so its own teardown still reaches it over the key pinned for it.
+#[cfg(unix)]
+#[test]
+fn oci_remote_never_overwrites_the_pins_a_live_container_needs() {
+    let fx = Fx::new();
+    let alias = req().alias;
+    let host = FakeHost::new(&fx, &alias);
+    save_config(&config_path(&fx.state), &oci_remote_cfg(&fx, "docker")).unwrap();
+    let oci = OciProvisioner::new(fx.state.clone(), true).with_ssh(host.ssh.clone());
+    let first = oci.provision(&req()).unwrap();
+    let (known_hosts, config) = provisioner_pins(&fx, &alias);
+    let pinned = (
+        std::fs::read(&known_hosts).unwrap(),
+        std::fs::read(&config).unwrap(),
+    );
+
+    // The same alias, now pointed at another host with another key.
+    let mut moved = oci_remote_cfg(&fx, "docker");
+    moved.endpoint = Some("elsewhere.internal".into());
+    moved.host_public_key = Some(OTHER_KEY.into());
+    save_config(&config_path(&fx.state), &moved).unwrap();
+    let calls = host.ssh_log().len();
+    let err = oci.provision(&req()).unwrap_err();
+    assert!(err.contains("has not been torn down"), "{err}");
+    assert_eq!(host.ssh_log().len(), calls, "the refused provision ran ssh");
+    assert_eq!(
+        (
+            std::fs::read(&known_hosts).unwrap(),
+            std::fs::read(&config).unwrap()
+        ),
+        pinned,
+        "the live container's pins changed"
+    );
+
+    assert_eq!(oci.teardown(&first.resource_id), Teardown::Destroyed);
+    assert!(!known_hosts.exists() && !config.exists());
+}
