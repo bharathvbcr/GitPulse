@@ -365,6 +365,25 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// The remote command for a runner's persistent `waylode-ptyd connect` bridge.
+/// Validates that `waylode_ptyd` is an absolute single-line path and POSIX-quotes
+/// it through [`sh_quote`], ensuring `$HOME/.waylode-runner/ptyd` exists before
+/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`.
+pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal> {
+    if !waylode_ptyd.starts_with('/') || !is_remote_text(waylode_ptyd) {
+        return Err(RunnerRefusal::new(
+            Code::RunnerNotReady,
+            "The recorded waylode-ptyd path is empty, not absolute, or holds a line break.",
+        ));
+    }
+    let quoted_bin = sh_quote(waylode_ptyd)?;
+    Ok(format!(
+        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
+        wire::RUNNER_DIR,
+        wire::RUNNER_DIR,
+    ))
+}
+
 /// What one ssh call came back with.
 #[derive(Debug)]
 pub struct Run {
@@ -623,6 +642,71 @@ pub fn git_exec_command(
     Ok(format!("sh -c {} _", sh_quote(&inner)?))
 }
 
+/// Spawns a long-lived clean-pipe `ssh` child (stdin/stdout/stderr piped) with
+/// all `GITPULSE_*`, `WAYLODE_*`, and [`crate::runner::launch::STRIPPED_ENV`]
+/// variables scrubbed and spawned under `procguard::LockedSpawn`.
+pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child, RunnerRefusal> {
+    use crate::procguard::LockedSpawn as _;
+    use std::process::Stdio;
+
+    if !env.available() {
+        return Err(RunnerRefusal::new(
+            Code::SshUnavailable,
+            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+        ));
+    }
+    let mut cmd = command(env, argv);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn_locked().map_err(|error| {
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("ssh stream could not start: {error}"),
+        )
+    })
+}
+
+/// Spawns a long-lived clean-pipe child for a validated
+/// [`transport::via::TransportCommandSpec`] (such as `podman exec -i` or
+/// `docker exec -i`) with stdin/stdout/stderr piped and scrubbed environment,
+/// spawned under `procguard::LockedSpawn`.
+pub fn spawn_transport_stream(
+    spec: &transport::via::TransportCommandSpec,
+) -> Result<std::process::Child, RunnerRefusal> {
+    use crate::procguard::LockedSpawn as _;
+    use std::process::Stdio;
+
+    let path_var = std::env::var_os("PATH");
+    let home = std::env::var_os("HOME");
+    let arg_refs: Vec<&str> = spec.args.iter().map(String::as_str).collect();
+    let mut cmd = crate::engine::process::build_capture_command(
+        &spec.program,
+        &arg_refs,
+        None,
+        &[],
+        path_var.as_deref(),
+        home.as_deref(),
+    );
+    if spec.windows_no_window {
+        transport::apply_no_window(&mut cmd);
+    }
+    for name in &spec.scrubbed_env {
+        cmd.env_remove(name);
+    }
+    for name in crate::runner::launch::STRIPPED_ENV {
+        cmd.env_remove(name);
+    }
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn_locked().map_err(|error| {
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("{} stream could not start: {error}", spec.program),
+        )
+    })
+}
 /// The last [`MAX_STDERR_TAIL`] bytes of `stderr`, as printable text with
 /// credentials masked.
 pub fn stderr_tail(stderr: &[u8]) -> String {
