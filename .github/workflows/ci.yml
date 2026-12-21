@@ -306,6 +306,12 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
+      # Fail fast when src-tauri/Cargo.toml changes leave crates/waylode-worktree/Cargo.lock
+      # out of sync before spending time on Vite builds or full clippy runs.
+      - name: Worktree Crate Lockfile Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo metadata --manifest-path crates/waylode-worktree/Cargo.toml --locked --format-version 1 > /dev/null
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
