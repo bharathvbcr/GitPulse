@@ -623,10 +623,10 @@ pub(crate) struct ProviderCollisionLaunchPlan {
 /// Computes how collision-guard protection attaches to `provider` for a launch.
 ///
 /// - `claude`: injects inline `--settings '{"hooks": ...}'` (existing behavior).
-/// - `cursor` / `agy`: relies on plugin `preToolUse` / `PreToolUse` hooks plus
-///   local `pre-push` enforcement and `WAYLODE_HOOK_PATH` environment wiring.
-/// - `codex` / `gemini` / `opencode`: attaches a deterministic local git
-///   `pre-push` collision gate without passing unsupported CLI flags.
+/// - `cursor`: relies on plugin `preToolUse` hooks plus local `pre-push`
+///   enforcement and `WAYLODE_HOOK_PATH` environment wiring.
+/// - `agy` / `codex` / `gemini` / `opencode`: attaches a deterministic local
+///   git `pre-push` collision gate without passing unsupported CLI flags.
 pub(crate) fn launch_collision_plan(
     provider: &str,
     options: &LaunchOptions<'_>,
@@ -665,20 +665,6 @@ pub(crate) fn launch_collision_plan(
                     (
                         "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
                         "cursor-pre-tool-use".to_owned(),
-                    ),
-                ],
-                install_pre_push_gate: true,
-            }
-        }
-        claude_hook::CollisionGuardTransport::AntigravityPluginAndPrePush => {
-            ProviderCollisionLaunchPlan {
-                transport,
-                cli_flags: Vec::new(),
-                env_overrides: vec![
-                    ("WAYLODE_HOOK_PATH".to_owned(), bin_str),
-                    (
-                        "WAYLODE_COLLISION_GUARD_MODE".to_owned(),
-                        "agy-pre-tool-use".to_owned(),
                     ),
                 ],
                 install_pre_push_gate: true,
@@ -4218,12 +4204,16 @@ mod hook_launch_tests {
         let agy = super::launch_collision_plan("agy", &with_hook(false))
             .unwrap()
             .expect("agy plan");
-        assert_eq!(
-            agy.transport,
-            CollisionGuardTransport::AntigravityPluginAndPrePush
-        );
+        assert_eq!(agy.transport, CollisionGuardTransport::LocalPrePushGate);
         assert!(agy.cli_flags.is_empty());
         assert!(agy.install_pre_push_gate);
+        assert!(
+            agy.env_overrides
+                .iter()
+                .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"),
+            "agy: {:?}",
+            agy.env_overrides
+        );
 
         for provider in ["codex", "gemini", "gemini-cli", "opencode"] {
             let plan = super::launch_collision_plan(provider, &with_hook(false))
