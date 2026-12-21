@@ -175,14 +175,17 @@ impl RedactionContext {
 }
 
 /// Wave-3 IPC entry point (registered in `lib.rs` at Wave-3 integration).
+///
+/// Returns the bundle and writes nothing. The webview names no path here: a
+/// path argument let any script in the page create directories and overwrite any
+/// file the user can write. Settings saves the returned JSON as a download.
 #[tauri::command(async)]
 pub async fn cmd_export_diagnostics_bundle(
     repo_path: Option<String>,
-    output_path: Option<String>,
 ) -> Result<DiagnosticsBundleReceipt, IpcError> {
     tokio::task::spawn_blocking(move || {
         crate::ipc_error::run_command_as(Some("cmd_export_diagnostics_bundle"), move || {
-            export_diagnostics_bundle(repo_path.as_deref(), output_path.as_deref())
+            export_diagnostics_bundle(repo_path.as_deref(), None)
         })
     })
     .await
@@ -197,8 +200,10 @@ pub fn build_diagnostics_bundle(repo_path: Option<&str>) -> DiagnosticsBundle {
 }
 
 /// Collects, redacts, and optionally writes the bundle to `output_path`
-/// (`.zip` writes a valid PKZIP archive; any other path writes UTF-8 JSON).
-pub fn export_diagnostics_bundle(
+/// (`.zip` writes a valid PKZIP archive; any other path writes UTF-8 JSON). The path
+/// is one the app chose, such as the crash reporter's own directory; no IPC command
+/// passes a caller's.
+pub(crate) fn export_diagnostics_bundle(
     repo_path: Option<&str>,
     output_path: Option<&str>,
 ) -> Result<DiagnosticsBundleReceipt, CommandError> {
