@@ -244,6 +244,28 @@ pub fn evaluate_preflight_gate(
         expected_head_oid,
     } = action
     {
+        // A preflight that could not read the pull request (gh missing or
+        // signed out) has no head to compare with the pin and no mergeability
+        // to judge. That is a check that did not run, so it refuses rather
+        // than reporting what a check that ran and passed reports. No policy
+        // setting relaxes it; like every blocker, only an explicit, recorded
+        // `override_preflight` admits the merge.
+        if report.head_oid.is_empty() {
+            let why = report
+                .mergeability
+                .reason
+                .as_deref()
+                .or(report.warnings.first().map(String::as_str))
+                .unwrap_or("no reason given");
+            blockers.push(format!(
+                "preflight could not read the head commit of PR #{number} ({why}), so the merge cannot be checked"
+            ));
+        }
+        if expected_head_oid.is_empty() {
+            blockers.push(format!(
+                "merge for PR #{number} names no reviewed head commit to pin"
+            ));
+        }
         if policy.block_on_stale_head
             && !report.head_oid.is_empty()
             && !expected_head_oid.is_empty()
@@ -1407,6 +1429,66 @@ mod tests {
         let msg = err.into_message();
         assert!(msg.contains("conflict"));
         assert!(!msg.contains("ci_local"));
+    }
+
+    /// The report `preflight_pull_request` returns when `gh` is missing or
+    /// signed out: nothing about the pull request could be read, so there is
+    /// no head to compare with the pin and no mergeability to judge.
+    fn preflight_that_could_not_run(reason: &str) -> PrPreflightReport {
+        let mut report = sample_preflight();
+        report.verdict = "unknown".into();
+        report.head_ref = String::new();
+        report.head_oid = String::new();
+        report.base_oid = String::new();
+        report.mergeability.state = "unknown".into();
+        report.mergeability.reason = Some(reason.into());
+        report.ci_note.status = "unknown".into();
+        report.ci_status = "unknown".into();
+        report.warnings = vec![reason.into()];
+        report
+    }
+
+    #[test]
+    fn a_merge_gate_that_could_not_run_refuses_instead_of_passing() {
+        let policy = PrGatePolicy::default();
+        let merge = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: "a".repeat(40),
+        };
+        let report = preflight_that_could_not_run("gh is not installed");
+        let err = evaluate_preflight_gate(&report, &policy, &merge, false, None)
+            .expect_err("a preflight that read nothing must not admit a merge");
+        let msg = err.into_message();
+        assert!(msg.contains("#42"), "{msg}");
+        assert!(msg.contains("gh is not installed"), "{msg}");
+
+        // The stale-head rule being switched off does not make an unread head
+        // acceptable: that rule compares two heads, and here there is only one.
+        let relaxed = PrGatePolicy {
+            block_on_stale_head: false,
+            ..PrGatePolicy::default()
+        };
+        assert!(evaluate_preflight_gate(&report, &relaxed, &merge, false, None).is_err());
+
+        // A merge that names no reviewed head has nothing to pin either.
+        let unpinned = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: String::new(),
+        };
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &unpinned, false, None).is_err()
+        );
+
+        // A report that did read the pull request still passes as before.
+        let pinned = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: sample_preflight().head_oid,
+        };
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &pinned, false, None)
+                .unwrap()
+                .allowed
+        );
     }
 
     #[test]

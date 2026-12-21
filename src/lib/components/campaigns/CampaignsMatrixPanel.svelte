@@ -2,7 +2,8 @@
 <!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
 
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
+  import { listen } from "@tauri-apps/api/event";
   import {
     Award,
     Copy,
@@ -19,7 +20,10 @@
     X,
     XCircle,
   } from "@lucide/svelte";
+  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import {
+    applyBestOfNRaceUpdate,
+    BEST_OF_N_UPDATED_EVENT,
     cancelBestOfNRace,
     compareBestOfNRace,
     computeCampaignDagLayers,
@@ -30,11 +34,16 @@
     getBestOfNCandidateCompareFiles,
     listBestOfNRaces,
     listCampaigns,
+    MAX_RACE_CANDIDATES,
+    MIN_RACE_CANDIDATES,
+    normalizeCandidateSpecs,
     promoteBestOfNWinner,
     startBestOfNRace,
+    syncMatrixWithRaceUpdate,
     verifyBestOfNCandidate,
     type BestOfNCandidateSpec,
     type BestOfNRaceView,
+    type BestOfNUpdatedEvent,
     type CampaignDagView,
     type CampaignNodeSpec,
     type ComparisonMatrix,
@@ -42,14 +51,20 @@
     type ReplayBundleExport,
   } from "../../campaigns/client";
   import type { CompareFiles } from "../../diff/compareTypes";
+  import { createListenerTracker } from "../../dom/listenerTracker";
+  import { isTauri } from "../../platform";
   import type { DiffPayload } from "../../repos/storeTypes";
   import { currentRepoPath } from "../../stores/repoStore";
   import { copyText } from "../../desktop/clipboard";
   import { formatError } from "../../ui/formatError";
 
-  let { active = true }: { active?: boolean } = $props();
+  let {
+    active = true,
+    initialTab = "campaigns",
+  }: { active?: boolean; initialTab?: "campaigns" | "races" } = $props();
 
-  let tab = $state<"campaigns" | "races">("campaigns");
+  let selectedTab = $state<"campaigns" | "races" | null>(null);
+  const tab = $derived(selectedTab ?? initialTab);
   let campaigns = $state<CampaignDagView[]>([]);
   let races = $state<BestOfNRaceView[]>([]);
   let matrices = $state<Record<string, ComparisonMatrix>>({});
@@ -88,9 +103,36 @@
     { label: "Codex", provider: "codex", model: null },
   ]);
 
+  let refreshGuard: AsyncGuard | null = null;
+  let diffGuard: AsyncGuard | null = null;
+  let eventCompareGuard: AsyncGuard | null = null;
+  let lastRepoPath: string | null | undefined = undefined;
+
+  function resetRepoState() {
+    refreshGuard?.cancel();
+    refreshGuard = null;
+    eventCompareGuard?.cancel();
+    eventCompareGuard = null;
+    campaigns = [];
+    races = [];
+    matrices = {};
+    replayExport = null;
+    error = null;
+    notice = null;
+    verifyingKey = null;
+    comparingRaceId = null;
+    cancellingRaceId = null;
+    loading = false;
+    busy = false;
+    closeDiffInspector();
+  }
+
   async function refresh() {
     const repo = $currentRepoPath;
     if (!repo) return;
+    refreshGuard?.cancel();
+    const guard = createAsyncGuard();
+    refreshGuard = guard;
     loading = true;
     error = null;
     try {
@@ -98,33 +140,93 @@
         listCampaigns(repo),
         listBestOfNRaces(repo),
       ]);
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       campaigns = nextCampaigns;
       races = nextRaces;
+      const nextMatrices: Record<string, ComparisonMatrix> = {};
       if (nextRaces.length > 0) {
         const settled = await Promise.allSettled(
           nextRaces.map((r) => compareBestOfNRace(repo, r.id)),
         );
-        const nextMatrices: Record<string, ComparisonMatrix> = { ...matrices };
+        if (!guard.isLive() || $currentRepoPath !== repo) return;
         for (const result of settled) {
           if (result.status === "fulfilled") {
             nextMatrices[result.value.race_id] = result.value;
           }
         }
-        matrices = nextMatrices;
       }
+      matrices = nextMatrices;
     } catch (err) {
-      error = formatError(err);
+      if (guard.isLive() && $currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      loading = false;
+      if (guard.isLive()) {
+        loading = false;
+      }
+    }
+  }
+
+  async function refreshMatrixForEvent(repo: string, raceId: string) {
+    eventCompareGuard?.cancel();
+    const guard = createAsyncGuard();
+    eventCompareGuard = guard;
+    try {
+      const matrix = await compareBestOfNRace(repo, raceId);
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
+      matrices = { ...matrices, [raceId]: matrix };
+      applyMatrixToRaces(matrix);
+    } catch {
+      // Best-effort background matrix refresh on live event.
+    }
+  }
+
+  function handleBestOfNUpdated(payload: BestOfNUpdatedEvent) {
+    const repo = $currentRepoPath;
+    const eventRepo = payload.repo_path || payload.race.repo_path;
+    if (!repo || eventRepo !== repo) return;
+    races = applyBestOfNRaceUpdate(races, payload.race);
+    matrices = syncMatrixWithRaceUpdate(matrices, payload.race);
+    if (
+      (payload.race.status === "cancelled" || payload.race.status === "promoted") &&
+      inspectedRaceId === payload.race.id
+    ) {
+      closeDiffInspector();
+    }
+    if (payload.race.status === "ready_for_selection") {
+      void refreshMatrixForEvent(repo, payload.race.id);
     }
   }
 
   $effect(() => {
-    if (active && $currentRepoPath) void refresh();
+    const repo = $currentRepoPath;
+    const isActive = active;
+    if (repo !== lastRepoPath) {
+      lastRepoPath = repo;
+      untrack(() => resetRepoState());
+    }
+    if (isActive && repo) {
+      untrack(() => {
+        void refresh();
+      });
+    }
   });
 
   onMount(() => {
-    if (active && $currentRepoPath) void refresh();
+    const listeners = createListenerTracker();
+    if (isTauri()) {
+      void listen<BestOfNUpdatedEvent>(BEST_OF_N_UPDATED_EVENT, (event) => {
+        handleBestOfNUpdated(event.payload);
+      })
+        .then((unlisten) => listeners.track(unlisten))
+        .catch(() => {});
+    }
+    return () => {
+      listeners.dispose();
+      refreshGuard?.cancel();
+      diffGuard?.cancel();
+      eventCompareGuard?.cancel();
+    };
   });
 
   function addDraftNode() {
@@ -152,13 +254,18 @@
     notice = null;
     try {
       const created = await createCampaign(repo, campTitle.trim(), Math.max(1, campMaxParallel), draftNodes);
+      if ($currentRepoPath !== repo) return;
       campaigns = [created, ...campaigns];
       campTitle = "";
       notice = `Launched campaign "${created.title}" (${created.nodes.length} nodes).`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if ($currentRepoPath === repo) {
+        busy = false;
+      }
     }
   }
 
@@ -168,18 +275,30 @@
     busy = true;
     error = null;
     try {
-      replayExport = await exportCampaignReplayBundle(repo, campaignId, nodeId);
-      notice = `Exported redacted replay bundle ${replayExport.bundle_id} (${replayExport.redacted_secrets_count} secret(s) scrubbed).`;
+      const exported = await exportCampaignReplayBundle(repo, campaignId, nodeId);
+      if ($currentRepoPath !== repo) return;
+      replayExport = exported;
+      notice = `Exported redacted replay bundle ${exported.bundle_id} (${exported.redacted_secrets_count} secret(s) scrubbed).`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if ($currentRepoPath === repo) {
+        busy = false;
+      }
     }
   }
 
   function addCandidateSpec() {
+    if (raceCandidates.length >= MAX_RACE_CANDIDATES) return;
     const n = raceCandidates.length + 1;
     raceCandidates = [...raceCandidates, { label: `Candidate ${n}`, provider: "claude", model: null }];
+  }
+
+  function removeCandidateSpec(index: number) {
+    if (raceCandidates.length <= MIN_RACE_CANDIDATES) return;
+    raceCandidates = raceCandidates.filter((_, idx) => idx !== index);
   }
 
   async function handleStartRace(event: SubmitEvent) {
@@ -190,15 +309,21 @@
     error = null;
     notice = null;
     try {
-      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), raceCandidates);
+      const normalized = normalizeCandidateSpecs(raceCandidates);
+      const created = await startBestOfNRace(repo, raceTitle.trim(), racePrompt.trim(), normalized);
+      if ($currentRepoPath !== repo) return;
       races = [created, ...races];
       raceTitle = "";
       racePrompt = "";
       notice = `Started Best-of-${created.candidates.length} race "${created.title}".`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if ($currentRepoPath === repo) {
+        busy = false;
+      }
     }
   }
 
@@ -234,24 +359,31 @@
     error = null;
     try {
       const matrix = await compareBestOfNRace(repo, raceId);
+      if ($currentRepoPath !== repo) return;
       matrices = { ...matrices, [raceId]: matrix };
       applyMatrixToRaces(matrix);
       notice = `Refreshed comparison matrix for "${matrix.title}".`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      comparingRaceId = null;
+      if ($currentRepoPath === repo && comparingRaceId === raceId) {
+        comparingRaceId = null;
+      }
     }
   }
 
   async function handleVerifyCandidate(raceId: string, candidateId: string) {
     const repo = $currentRepoPath;
     if (!repo) return;
-    verifyingKey = `${raceId}:${candidateId}`;
+    const key = `${raceId}:${candidateId}`;
+    verifyingKey = key;
     error = null;
     notice = null;
     try {
       const matrix = await verifyBestOfNCandidate(repo, raceId, candidateId);
+      if ($currentRepoPath !== repo) return;
       matrices = { ...matrices, [raceId]: matrix };
       applyMatrixToRaces(matrix);
       const row = matrix.rows.find((r) => r.candidate_id === candidateId);
@@ -259,9 +391,13 @@
         ? `Verified ${row.label}: ${row.ci_summary} (rank #${row.rank}).`
         : `Verified candidate ${candidateId}.`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      verifyingKey = null;
+      if ($currentRepoPath === repo && verifyingKey === key) {
+        verifyingKey = null;
+      }
     }
   }
 
@@ -273,19 +409,26 @@
     notice = null;
     try {
       const updated = await cancelBestOfNRace(repo, raceId);
+      if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       if (inspectedRaceId === raceId) {
         closeDiffInspector();
       }
       notice = `Cancelled race "${updated.title}" and retired all candidate worktrees.`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      cancellingRaceId = null;
+      if ($currentRepoPath === repo && cancellingRaceId === raceId) {
+        cancellingRaceId = null;
+      }
     }
   }
 
   function closeDiffInspector() {
+    diffGuard?.cancel();
+    diffGuard = null;
     inspectedRaceId = null;
     inspectedCandidateId = null;
     inspectedCandidateLabel = "";
@@ -295,6 +438,7 @@
     inspectedSelectedFile = null;
     inspectedDiff = null;
     diffError = null;
+    diffLoading = false;
   }
 
   async function handleInspectCandidateDiff(race: BestOfNRaceView, row: ComparisonRow) {
@@ -304,6 +448,9 @@
       closeDiffInspector();
       return;
     }
+    diffGuard?.cancel();
+    const guard = createAsyncGuard();
+    diffGuard = guard;
     inspectedRaceId = race.id;
     inspectedCandidateId = row.candidate_id;
     inspectedCandidateLabel = row.label;
@@ -319,32 +466,48 @@
         getBestOfNCandidateCompareFiles(repo, race.base_oid, row.branch),
         getBestOfNCandidateCompareDiff(repo, race.base_oid, row.branch),
       ]);
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       inspectedFiles = files;
       inspectedDiff = diff;
     } catch (err) {
-      diffError = formatError(err);
+      if (guard.isLive() && $currentRepoPath === repo) {
+        diffError = formatError(err);
+      }
     } finally {
-      diffLoading = false;
+      if (guard.isLive()) {
+        diffLoading = false;
+      }
     }
   }
 
   async function handleSelectDiffFile(filePath: string | null) {
     const repo = $currentRepoPath;
-    if (!repo || !inspectedBaseOid || !inspectedBranch) return;
+    const baseOid = inspectedBaseOid;
+    const branch = inspectedBranch;
+    if (!repo || !baseOid || !branch) return;
+    diffGuard?.cancel();
+    const guard = createAsyncGuard();
+    diffGuard = guard;
     inspectedSelectedFile = filePath;
     diffLoading = true;
     diffError = null;
     try {
-      inspectedDiff = await getBestOfNCandidateCompareDiff(
+      const diff = await getBestOfNCandidateCompareDiff(
         repo,
-        inspectedBaseOid,
-        inspectedBranch,
+        baseOid,
+        branch,
         filePath ?? undefined,
       );
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
+      inspectedDiff = diff;
     } catch (err) {
-      diffError = formatError(err);
+      if (guard.isLive() && $currentRepoPath === repo) {
+        diffError = formatError(err);
+      }
     } finally {
-      diffLoading = false;
+      if (guard.isLive()) {
+        diffLoading = false;
+      }
     }
   }
 
@@ -387,16 +550,22 @@
     error = null;
     try {
       const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
+      if ($currentRepoPath !== repo) return;
       if (refreshed) {
         matrices = { ...matrices, [raceId]: refreshed };
       }
       notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
     } catch (err) {
-      error = formatError(err);
+      if ($currentRepoPath === repo) {
+        error = formatError(err);
+      }
     } finally {
-      busy = false;
+      if ($currentRepoPath === repo) {
+        busy = false;
+      }
     }
   }
 
@@ -422,7 +591,7 @@
           class="gp-seg-btn"
           aria-pressed={tab === "campaigns"}
           data-active={tab === "campaigns"}
-          onclick={() => (tab = "campaigns")}
+          onclick={() => (selectedTab = "campaigns")}
         >
           Campaign DAGs ({campaigns.length})
         </button>
@@ -431,7 +600,7 @@
           class="gp-seg-btn"
           aria-pressed={tab === "races"}
           data-active={tab === "races"}
-          onclick={() => (tab = "races")}
+          onclick={() => (selectedTab = "races")}
         >
           Best-of-N Matrix ({races.length})
         </button>
@@ -564,7 +733,14 @@
       <div class="grid grid-cols-1 sm:grid-cols-2 gap-2">
         <input type="text" class="gp-field" placeholder="Race title" bind:value={raceTitle} aria-label="Race title" data-testid="race-title-input" />
         <div class="flex items-center justify-end gap-2">
-          <button type="button" class="gp-btn" data-size="sm" onclick={addCandidateSpec}>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={raceCandidates.length >= MAX_RACE_CANDIDATES}
+            onclick={addCandidateSpec}
+            data-testid="add-candidate-btn"
+          >
             <Plus size={11} />
             <span>Add candidate</span>
           </button>
@@ -576,10 +752,32 @@
       </div>
       <textarea class="gp-field-multi min-h-16" placeholder="Shared prompt across all candidate worktrees…" bind:value={racePrompt} aria-label="Race prompt" data-testid="race-prompt-input"></textarea>
       <div class="flex flex-wrap gap-2">
-        {#each raceCandidates as _c, idx (`${idx}`)}
-          <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface">
-            <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" />
-            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" />
+        {#each raceCandidates as candidate, idx (`${idx}`)}
+          <div class="gp-card px-2 py-1 text-micro flex items-center gap-1.5 bg-surface" data-testid="race-candidate-row">
+            <input type="text" class="gp-field w-28" bind:value={raceCandidates[idx]!.label} aria-label="Candidate label" data-testid="candidate-label-input" />
+            <input type="text" class="gp-field w-20" bind:value={raceCandidates[idx]!.provider} aria-label="Candidate provider" data-testid="candidate-provider-input" />
+            <input
+              type="text"
+              class="gp-field w-36"
+              placeholder="Model (optional)"
+              value={candidate.model ?? ""}
+              oninput={(e) => {
+                raceCandidates[idx]!.model = (e.currentTarget as HTMLInputElement).value;
+              }}
+              aria-label="Candidate model"
+              data-testid="candidate-model-input"
+            />
+            <button
+              type="button"
+              class="gp-btn"
+              data-size="sm"
+              disabled={raceCandidates.length <= MIN_RACE_CANDIDATES}
+              onclick={() => removeCandidateSpec(idx)}
+              aria-label={`Remove candidate ${candidate.label || idx + 1}`}
+              data-testid="remove-candidate-btn"
+            >
+              <X size={11} />
+            </button>
           </div>
         {/each}
       </div>

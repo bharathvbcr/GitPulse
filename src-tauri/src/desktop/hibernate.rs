@@ -667,6 +667,43 @@ pub fn persist_boot_tray_hint(show_status_icon: bool, hide_dock_when_closed: boo
 /// Builds hidden (`visible: false`), applies saved physical [`WindowGeometry`]
 /// clamped to live monitors so there is no Retina jump, unlocks 120 Hz, and
 /// shows the window when `show_after` is `true`.
+/// Builds the gated Stage 1 A/B benchmark URL when `WAYLODE_STAGE1_BENCH_SESSION`
+/// is explicitly set in the environment. Returns `None` in all normal launches.
+pub(crate) fn stage1_bench_url_from_env(
+    session: Option<&str>,
+    cols: Option<&str>,
+    rows: Option<&str>,
+) -> Option<String> {
+    let session = session.map(str::trim).filter(|s| !s.is_empty())?;
+    let mut encoded = String::with_capacity(session.len());
+    for byte in session.as_bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                encoded.push(*byte as char);
+            }
+            _ => {
+                use std::fmt::Write as _;
+                let _ = write!(&mut encoded, "%{byte:02X}");
+            }
+        }
+    }
+    let mut url = format!("index.html?stage1BenchSession={encoded}");
+    if let Some(c) = cols.and_then(|v| v.trim().parse::<u16>().ok()).filter(|&v| v > 0) {
+        url.push_str(&format!("&cols={c}"));
+    }
+    if let Some(r) = rows.and_then(|v| v.trim().parse::<u16>().ok()).filter(|&v| v > 0) {
+        url.push_str(&format!("&rows={r}"));
+    }
+    Some(url)
+}
+
+fn stage1_bench_url() -> Option<String> {
+    let session = std::env::var("WAYLODE_STAGE1_BENCH_SESSION").ok();
+    let cols = std::env::var("WAYLODE_STAGE1_BENCH_COLS").ok();
+    let rows = std::env::var("WAYLODE_STAGE1_BENCH_ROWS").ok();
+    stage1_bench_url_from_env(session.as_deref(), cols.as_deref(), rows.as_deref())
+}
+
 pub fn build_main_window_with_visibility<R: Runtime>(
     app: &AppHandle<R>,
     wake_from_hibernation: bool,
@@ -680,7 +717,11 @@ pub fn build_main_window_with_visibility<R: Runtime>(
             desktop.hibernation.begin_wake();
         }
     }
-    let url = if wake_from_hibernation {
+    let bench_url = stage1_bench_url();
+    let is_stage1_bench = bench_url.is_some();
+    let url = if let Some(bench_url) = bench_url {
+        WebviewUrl::App(bench_url.into())
+    } else if wake_from_hibernation {
         WebviewUrl::App("index.html?wake=1".into())
     } else {
         WebviewUrl::App("index.html".into())
@@ -697,6 +738,10 @@ pub fn build_main_window_with_visibility<R: Runtime>(
         // Always construct hidden so physical geometry can be applied before first paint.
         cfg.visible = false;
         cfg.url = url;
+        if is_stage1_bench {
+            cfg.width = 900.0;
+            cfg.height = 600.0;
+        }
         cfg.title_bar_style = tauri::TitleBarStyle::Overlay;
         cfg.hidden_title = true;
         cfg.min_width = Some(f64::from(MIN_WINDOW_WIDTH));
@@ -711,7 +756,10 @@ pub fn build_main_window_with_visibility<R: Runtime>(
         let builder = WebviewWindowBuilder::new(app, "main", url)
             .title("Waylode")
             .visible(false)
-            .inner_size(1280.0, 850.0)
+            .inner_size(
+                if is_stage1_bench { 900.0 } else { 1280.0 },
+                if is_stage1_bench { 600.0 } else { 850.0 },
+            )
             .min_inner_size(f64::from(MIN_WINDOW_WIDTH), f64::from(MIN_WINDOW_HEIGHT))
             .resizable(true)
             .accept_first_mouse(true);
@@ -736,11 +784,13 @@ pub fn build_main_window_with_visibility<R: Runtime>(
         }
     };
 
-    if let Some(geom) = app
-        .try_state::<super::DesktopState>()
-        .and_then(|desktop| desktop.hibernation.geometry())
-    {
-        apply_saved_geometry(app, &window, geom);
+    if !is_stage1_bench {
+        if let Some(geom) = app
+            .try_state::<super::DesktopState>()
+            .and_then(|desktop| desktop.hibernation.geometry())
+        {
+            apply_saved_geometry(app, &window, geom);
+        }
     }
 
     super::webview_perf::unlock_window_high_refresh_rate(&window);
@@ -1531,5 +1581,20 @@ mod tests {
         )
         .unwrap();
         assert_eq!(read_boot_tray_hint_from(&v1), Some((true, true)));
+    }
+
+    #[test]
+    fn stage1_bench_url_is_inactive_by_default_and_encodes_session() {
+        assert_eq!(stage1_bench_url_from_env(None, None, None), None);
+        assert_eq!(stage1_bench_url_from_env(Some(""), Some("80"), Some("24")), None);
+        assert_eq!(stage1_bench_url_from_env(Some("   "), None, None), None);
+        assert_eq!(
+            stage1_bench_url_from_env(Some("term-123-1"), Some("80"), Some("24")),
+            Some("index.html?stage1BenchSession=term-123-1&cols=80&rows=24".to_owned())
+        );
+        assert_eq!(
+            stage1_bench_url_from_env(Some("sess with space&x=1"), Some("0"), Some("bad")),
+            Some("index.html?stage1BenchSession=sess%20with%20space%26x%3D1".to_owned())
+        );
     }
 }
