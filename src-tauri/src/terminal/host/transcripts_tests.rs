@@ -36,9 +36,29 @@ fn tail(read: TranscriptRead) -> (Vec<u8>, TranscriptTail) {
 }
 
 /// Bytes whose value says where in the stream they are, so a read that
-/// skipped, repeated or reordered some is caught by comparison.
+/// skipped, repeated or reordered some is caught by comparison. In lines, as
+/// output is: an unfinished one is not saved until it ends.
 fn stream(len: usize) -> Vec<u8> {
-    (0..len).map(|i| b'a' + (i % 26) as u8).collect()
+    (0..len)
+        .map(|i| match i % 27 {
+            26 => b'\n',
+            n => b'a' + n as u8,
+        })
+        .collect()
+}
+
+/// One whole line of `len` bytes: written out as it comes, not held back.
+fn line_of(len: usize) -> Vec<u8> {
+    let mut line = vec![b'x'; len - 1];
+    line.push(b'\n');
+    line
+}
+
+/// A finished session's transcript as a host before this one left it: plain
+/// text, not redacted.
+fn plant(dir: &TempDir, name: &str, output: &[u8]) {
+    std::fs::create_dir_all(files(dir)).unwrap();
+    std::fs::write(files(dir).join(name), [output, ENDED].concat()).unwrap();
 }
 
 fn record(store: &Transcripts, session: &str, bytes: &[u8], chunk: usize) {
@@ -251,7 +271,7 @@ fn output_that_outruns_the_writer_is_dropped_with_a_marker_and_never_stalls_the_
     let stalled = lock(&store.inner.files);
     let tap = store.arm("term-1-1", None).unwrap();
     let started = std::time::Instant::now();
-    let chunk = vec![b'x'; 300];
+    let chunk = line_of(300);
     for _ in 0..200 {
         tap.chunk(&chunk);
     }
@@ -295,7 +315,7 @@ fn a_read_before_the_session_ends_reports_the_bytes_dropped_and_not_yet_marked()
     assert!(store.flush(Duration::from_secs(5)), "the session opens");
     // Stalled only now, with the file open, so a read finds a log to read.
     let stalled = lock(&store.inner.files);
-    let chunk = vec![b'x'; 300];
+    let chunk = line_of(300);
     for _ in 0..200 {
         tap.chunk(&chunk);
     }
@@ -344,7 +364,7 @@ fn a_read_counts_the_drops_whose_marker_is_queued_or_taken_but_not_yet_in_the_fi
     );
     let tap = store.arm("term-1-1", None).unwrap();
     assert!(store.flush(Duration::from_secs(5)), "the session opens");
-    let chunk = vec![b'x'; 300];
+    let chunk = line_of(300);
     let mut printed = 0u64;
     // Drops with no marker queued for them: the writer is held, so nothing
     // that overflowed was freed for a later chunk to follow.
@@ -573,12 +593,12 @@ fn a_write_that_cannot_happen_is_reported_not_called_missing() {
 fn a_read_can_mask_secrets_before_they_leave_the_host() {
     let dir = private_tempdir();
     let store = store(&dir, small());
-    let secret = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
-    record(
-        &store,
-        "term-1-1",
+    let secret = SECRET;
+    // Left by an older host, which saved what was printed.
+    plant(
+        &dir,
+        "term-1-1.log",
         format!("pushing with {secret} now\r\n").as_bytes(),
-        64,
     );
     let (raw, plain) = tail(store.read("term-1-1", 4096, false, None));
     assert!(String::from_utf8(raw).unwrap().contains(secret));
@@ -641,6 +661,7 @@ fn a_recording_failure_is_remembered_by_the_host_that_reads_it_later() {
         std::fs::remove_dir(&previous).unwrap();
         let (_, now) = tail(store.read("term-1-1", 4096, false, None));
         assert!(now.recording_error.is_some(), "the failing host knows");
+        assert_eq!(now.bytes, 256, "nothing is shown after what was lost");
         drop(tap);
     }
     let restarted = store(&dir, small());
@@ -769,11 +790,10 @@ fn a_value_whose_name_is_before_the_window_is_still_masked() {
         },
     );
     let value = "Zq7Lw9Xv2Rk8Tn5Jm3Hs6Bd1Fg0CaPe4Yu";
-    record(
-        &store,
-        "term-1-1",
+    plant(
+        &dir,
+        "term-1-1.log",
         format!("connecting\r\npassword={value}\r\ndone\r\n").as_bytes(),
-        64,
     );
     // The window starts inside the value, after the name that marks it secret.
     let (masked, tail) = tail(store.read("term-1-1", 24, true, None));
@@ -796,12 +816,11 @@ fn the_tail_of_a_private_key_whose_first_line_is_before_the_window_is_masked() {
     let body: String = (0..2000)
         .map(|i| format!("QUJDREVGR0hJSktMTU5PUFFSU1RVVldYWVo{i:04}\r\n"))
         .collect();
-    record(
-        &store,
-        "term-1-1",
+    plant(
+        &dir,
+        "term-1-1.log",
         format!("-----BEGIN PRIVATE KEY-----\r\n{body}-----END PRIVATE KEY-----\r\nafter\r\n")
             .as_bytes(),
-        4096,
     );
     // Both the cut and the lookback land inside the key's body.
     let (masked, tail) = tail(store.read("term-1-1", 1000, true, None));
@@ -1191,4 +1210,95 @@ fn a_run_id_too_long_to_keep_is_clipped_the_same_way_everywhere() {
     record_for(&store, "term-1-1", Some(&long), b"output");
     let (_, tail) = tail(store.read("term-1-1", 100, false, Some(&long)));
     assert_eq!(tail.run_id.as_deref(), Some(clip_run_id(&long)));
+}
+
+// -- secrets are taken out before anything is saved ---------------------------
+
+const SECRET: &str = "ghp_0123456789abcdefghijklmnopqrstuvwxyzA";
+
+/// Every byte in the transcript directory, whatever the file.
+fn on_disk(dir: &TempDir) -> String {
+    names(&files(dir))
+        .iter()
+        .map(|name| {
+            String::from_utf8_lossy(&std::fs::read(files(dir).join(name)).unwrap()).into_owned()
+        })
+        .collect()
+}
+
+#[test]
+fn a_secret_split_across_writes_never_reaches_the_disk() {
+    let dir = private_tempdir();
+    let store = store(
+        &dir,
+        Limits {
+            segment_bytes: 1024 * 1024,
+            ..small()
+        },
+    );
+    let text = format!("pushing with {SECRET} now\r\n");
+    for cut in 1..text.len() {
+        let session = format!("term-1-{cut}");
+        let tap = store.arm(&session, None).unwrap();
+        tap.chunk(&text.as_bytes()[..cut]);
+        // Written out between the two, as a slow program's output is.
+        assert!(store.flush(Duration::from_secs(5)));
+        assert!(!on_disk(&dir).contains(&SECRET[..12]), "cut at {cut}");
+        tap.chunk(&text.as_bytes()[cut..]);
+        drop(tap);
+        let (got, _) = tail(store.read(&session, 4096, false, None));
+        let got = String::from_utf8(got).unwrap();
+        assert!(got.starts_with("pushing with ") && got.ends_with(" now\r\n"));
+        assert!(!got.contains(&SECRET[..12]), "cut at {cut}: {got}");
+    }
+    assert!(!on_disk(&dir).contains(&SECRET[..12]));
+}
+
+/// The host stops while a session is part-way through printing a secret, and
+/// while another is inside a private key.
+#[test]
+fn a_host_that_stops_mid_secret_saves_what_came_before_it_and_not_the_secret() {
+    let dir = private_tempdir();
+    {
+        let store = store(&dir, small());
+        let token = store.arm("term-1-1", None).unwrap();
+        token.chunk(format!("pushing with {SECRET}").as_bytes());
+        let key = store.arm("term-1-2", None).unwrap();
+        key.chunk(b"cat key\r\n-----BEGIN PRIVATE KEY-----\r\nQUJDREVGR0hJSktM");
+        store.shutdown();
+        drop((token, key));
+    }
+    assert!(!on_disk(&dir).contains(&SECRET[..12]));
+    assert!(!on_disk(&dir).contains("QUJDREVG"));
+    let later = store(&dir, small());
+    let (got, _) = tail(later.read("term-1-1", 4096, false, None));
+    assert!(got.starts_with(b"pushing with "), "{got:?}");
+    let (got, _) = tail(later.read("term-1-2", 4096, false, None));
+    assert_eq!(got, b"cat key\r\n<private key redacted>");
+}
+
+/// A prompt has no newline: a read of a running session shows it all the same,
+/// redacted, and counts the output as the session printed it, which is what a
+/// reader lines up with the live stream.
+#[test]
+fn a_live_read_includes_the_unfinished_line_and_counts_what_was_printed() {
+    let dir = private_tempdir();
+    let store = store(&dir, small());
+    let tap = store.arm("term-1-1", None).unwrap();
+    let printed = format!("token {SECRET}\r\n$ ");
+    tap.chunk(printed.as_bytes());
+    let (got, live) = tail(store.read("term-1-1", 4096, false, None));
+    assert!(got.ends_with(b"\r\n$ "), "{got:?}");
+    assert!(!String::from_utf8_lossy(&got).contains(&SECRET[..12]));
+    assert_eq!(live.total_bytes, printed.len() as u64);
+    assert_eq!(live.retained, got.len() as u64);
+    let (clipped, clip) = tail(store.read("term-1-1", 3, false, None));
+    assert_eq!(clipped, b"\n$ ");
+    assert!(clip.clipped);
+    // Looking did not write it, and it is in its place once the line ends.
+    tap.chunk(b"ls\r\n");
+    drop(tap);
+    let (got, ended) = tail(store.read("term-1-1", 4096, false, None));
+    assert!(got.ends_with(b"\r\n$ ls\r\n"), "{got:?}");
+    assert_eq!(ended.total_bytes, printed.len() as u64 + 4);
 }

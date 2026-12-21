@@ -245,7 +245,8 @@ finished while nobody watched lost the output. The host now also writes it down:
 finished task run's output can be reopened after the app quits or the host
 restarts (`cmd_terminal_transcript`, `src/lib/terminal/savedTranscript.ts`).
 
-**What is recorded.** Every byte the reader reads, held or not. The copy is taken
+**What is recorded.** Everything the reader reads, held or not, with credentials
+taken out first (*Redacted before it is saved*, below). The copy is taken
 in `Ring::push` (`terminal/ring.rs`), the one place that sees all of a session's
 output: a detached session's bytes never reach the output sink, so a tap on the
 sink would miss exactly the output this exists for. The tap is armed before the
@@ -278,6 +279,23 @@ after shutdown began. A marker written for the same bytes while the read is
 running can name them in both places; a byte the host dropped is not left out
 of both, unless the recording stopped (`recording_error`), in which case the
 text is known to be incomplete and says so.
+
+**Redacted before it is saved.** The writer passes each session's output through
+a `StreamRedactor` (`terminal/host/transcripts/stream_redact.rs`) on its way to
+the file: the ledger's credential patterns, session capability tokens, and
+private keys, which become `<private key redacted>`. A secret can be cut anywhere
+by the program's writes, so an unfinished line is held in memory until it ends,
+the session closes, a gap marker is due or the host stops. A read of a running
+session includes the held line, redacted, so a prompt is not missing from it. A
+line over 16 KiB is saved in pieces that overlap by 4 KiB; a single secret longer
+than that overlap in such a line can be cut in two and missed. A private key's
+opening line with no closing line within 32 KiB is replaced, and saving resumes
+after it. `total_bytes` counts what the session printed, not what was saved, so
+readers can still line it up with the live stream. A host that is killed loses
+the held line. A mask can land inside an escape sequence, and bytes that are not
+UTF-8 are saved as U+FFFD, so a saved transcript is no longer byte-exact. A
+secret the patterns do not know is saved. Transcripts an older host wrote are not
+rewritten: they stay as printed until they age out.
 
 **Bounds** (`Limits`):
 
@@ -378,11 +396,8 @@ the wire when absent) and the answer's `unrecorded_bytes`, `run_id` and `reused`
 state were added before protocol 3 was released, so they did not bump it: no
 host of protocol 3 exists without them.
 
-**At-rest posture.** The transcript is the raw terminal stream, escape sequences
-and anything a program echoed included, so it can contain secrets. It is stored
-unredacted, deliberately: redaction would corrupt the byte stream (a secret cut
-across a chunk is missed in one place and a mask lands inside an escape
-sequence in another), and the file is reachable only by the user who owns it.
+**At-rest posture.** Output is saved with known credentials taken out (above), but
+the rest of what a program printed is there, so a transcript is still private.
 
 * The directory is `0700` and refused if any component is a symlink; each file is
   created `0600`, opened `O_NOFOLLOW`, checked to be a regular file owned by the

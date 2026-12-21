@@ -45,6 +45,14 @@
 //! that run's files or as [`TranscriptRead::Reused`], never from another
 //! session's.
 //!
+//! **Redacted before it is saved.** What a program prints can hold a password or
+//! a token, and a saved copy outlives the terminal it was typed in. Output goes
+//! through the session's [`StreamRedactor`] on its way to the file, so a file
+//! holds what a masking read would show. An unfinished line is held in memory
+//! until it ends (at most 16 KiB a session); a read of a running session
+//! includes it, and a host that is killed loses it. Transcripts an older host
+//! left are not rewritten: they can still hold what it printed.
+//!
 //! **How it ended is on disk too.** What a host knows only in memory is gone
 //! when it is, and a log that simply stops reads like a log that is complete.
 //! So closing a session appends [`ENDED`] to its newest segment, and a write
@@ -53,6 +61,9 @@
 //! the marker nor a note says its end may be missing (the host that wrote it
 //! died, or was killed, mid-session) instead of answering as if it were whole.
 
+mod stream_redact;
+
+use self::stream_redact::StreamRedactor;
 use crate::terminal::ring::Tap;
 use crate::terminal::{TranscriptRead, TranscriptTail, MAX_TRANSCRIPT_TAIL_BYTES};
 use base64::engine::general_purpose::STANDARD as BASE64;
@@ -92,6 +103,9 @@ const GAP_TAIL: &[u8] = b" bytes of output were not recorded]";
 const OP_COST: usize = 64;
 /// How long a read waits for the writer to catch up with what it was given.
 const SETTLE_DEADLINE: Duration = Duration::from_secs(2);
+/// How long a read waits for the operation the writer is on, to take the file,
+/// what is held back and the count of both from one moment.
+const STEP_DEADLINE: Duration = Duration::from_millis(500);
 /// How long an idle writer holding unsynced output waits before syncing it.
 const SYNC_EVERY: Duration = Duration::from_secs(5);
 /// Most entries one directory scan looks at.
@@ -257,8 +271,14 @@ struct Inner {
     /// Why a session's recording stopped, for the sessions it has. The same
     /// reason is written to the session's `.log.err` for a later host.
     failures: Mutex<HashMap<String, String>>,
-    /// Monotonic content bytes written per session stem during this host's life.
+    /// Bytes of output recorded per session stem during this host's life, as the
+    /// session printed them: redaction changes what is saved, not this count,
+    /// which readers line up with the live stream.
     written: Mutex<HashMap<String, u64>>,
+    /// Each recording session's redactor, with what it holds back.
+    redactors: Mutex<HashMap<String, StreamRedactor>>,
+    /// Held by the writer while it changes a session's file, redactor or count.
+    step: Mutex<()>,
     /// A session whose next data write panics, for the test of what that costs.
     #[cfg(test)]
     panic_on: Mutex<Option<String>>,
@@ -315,6 +335,8 @@ impl Transcripts {
             files: Mutex::default(),
             failures: Mutex::default(),
             written: Mutex::default(),
+            redactors: Mutex::default(),
+            step: Mutex::default(),
             #[cfg(test)]
             panic_on: Mutex::default(),
             #[cfg(test)]
@@ -604,9 +626,11 @@ impl Inner {
         if let Op::Gap(..) = &op {
             drop(lock(&self.gap_hold));
         }
+        let _step = lock(&self.step);
         match op {
             Op::Open(session, run_id) => {
                 lock(&self.failures).remove(&session);
+                lock(&self.redactors).insert(session.clone(), StreamRedactor::default());
                 let kept = self.retire_previous(&session, run_id.as_deref());
                 lock(&self.written).insert(session.clone(), 0);
                 let log = self.create(&session);
@@ -624,7 +648,17 @@ impl Inner {
                     self.enforce();
                 }
             }
-            Op::Data(session, bytes) => self.append(&session, &bytes),
+            Op::Data(session, bytes) => {
+                if self.failed(&session) {
+                    return;
+                }
+                let safe = lock(&self.redactors)
+                    .entry(session.clone())
+                    .or_default()
+                    .push(&bytes);
+                self.append(&session, &safe);
+                self.count_written(&session, bytes.len());
+            }
             Op::Gap(session, dropped) => {
                 // Released only after the append: a read between the two
                 // names the bytes twice, never zero times.
@@ -633,9 +667,16 @@ impl Inner {
                     session: &session,
                     dropped,
                 };
-                self.append(&session, gap_marker(dropped).as_bytes());
+                let held = lock(&self.redactors)
+                    .get_mut(&session)
+                    .map(StreamRedactor::flush);
+                self.append(&session, &held.unwrap_or_default());
+                let marker = gap_marker(dropped);
+                self.append(&session, marker.as_bytes());
+                self.count_written(&session, marker.len());
             }
             Op::Close(session) => {
+                self.write_held(&session);
                 let log = lock(&self.files).remove(&session);
                 if let Some(mut log) = log {
                     // A recording that failed already says why, in its note;
@@ -652,6 +693,7 @@ impl Inner {
                 self.enforce();
             }
             Op::Discard(session) => {
+                lock(&self.redactors).remove(&session);
                 if !lock(&self.files).contains_key(&session) {
                     self.remove_files(&session);
                     lock(&self.failures).remove(&session);
@@ -897,12 +939,28 @@ impl Inner {
         }
     }
 
+    fn count_written(&self, session: &str, bytes: usize) {
+        if !self.failed(session) {
+            let mut written = lock(&self.written);
+            let count = written.entry(session.to_owned()).or_insert(0);
+            *count = count.saturating_add(bytes as u64);
+        }
+    }
+
+    /// Saves what the session's redactor still holds: its output is over.
+    fn write_held(&self, session: &str) {
+        let redactor = lock(&self.redactors).remove(session);
+        if let Some(redactor) = redactor {
+            self.append(session, &redactor.finish());
+        }
+    }
+
+    /// Appends redacted output, or the host's own markers.
     fn append(&self, session: &str, mut bytes: &[u8]) {
-        if self.failed(session) {
+        if bytes.is_empty() || self.failed(session) {
             return;
         }
         let mut rotated = false;
-        let mut appended = 0u64;
         {
             let mut files = lock(&self.files);
             if !files.contains_key(session) {
@@ -927,11 +985,6 @@ impl Inner {
                         Ok(()) => rotated = true,
                         Err(error) => {
                             drop(files);
-                            if appended > 0 {
-                                let mut w = lock(&self.written);
-                                let entry = w.entry(session.to_owned()).or_insert(0);
-                                *entry = entry.saturating_add(appended);
-                            }
                             self.fail(session, error);
                             return;
                         }
@@ -942,24 +995,13 @@ impl Inner {
                 if let Err(error) = log.file.write_all(&bytes[..take]) {
                     let path = self.path(session);
                     drop(files);
-                    if appended > 0 {
-                        let mut w = lock(&self.written);
-                        let entry = w.entry(session.to_owned()).or_insert(0);
-                        *entry = entry.saturating_add(appended);
-                    }
                     self.fail(session, format!("{}: {error}", path.display()));
                     return;
                 }
                 log.len += take as u64;
                 log.dirty = true;
-                appended = appended.saturating_add(take as u64);
                 bytes = &bytes[take..];
             }
-        }
-        if appended > 0 {
-            let mut w = lock(&self.written);
-            let entry = w.entry(session.to_owned()).or_insert(0);
-            *entry = entry.saturating_add(appended);
         }
         if rotated {
             self.enforce();
@@ -997,6 +1039,11 @@ impl Inner {
     }
 
     fn close_all(&self) {
+        let _step = lock(&self.step);
+        let held: Vec<String> = lock(&self.redactors).keys().cloned().collect();
+        for session in held {
+            self.write_held(&session);
+        }
         let logs: Vec<Log> = lock(&self.files).drain().map(|(_, log)| log).collect();
         for log in logs {
             if let Err(error) = log.file.sync_data() {
@@ -1225,8 +1272,29 @@ impl Inner {
         } else {
             max
         };
-        let raw = match self.read_tail(session, want) {
-            Ok(Some(raw)) => raw,
+        // From one moment between two of the writer's operations: the file, what
+        // the redactor holds back, and the count of both. A writer that is stuck
+        // on the disk does not hold up the read; what it holds is then left out
+        // of the text and of the count.
+        let (saved, held, written) = {
+            let step = self.step_within(STEP_DEADLINE);
+            let redactors = lock(&self.redactors);
+            // After a failure what is held no longer follows what is saved.
+            let redactor = redactors.get(session).filter(|_| failure.is_none());
+            let written = lock(&self.written).get(session).copied();
+            let (held, written) = match (&step, redactor) {
+                (Some(_), Some(redactor)) => (redactor.held(), written),
+                (None, Some(redactor)) => (
+                    Vec::new(),
+                    written.map(|n| n.saturating_sub(redactor.held_len() as u64)),
+                ),
+                (_, None) => (Vec::new(), written),
+            };
+            drop(redactors);
+            (self.read_tail(session, want), held, written)
+        };
+        let raw = match saved {
+            Ok(Some(raw)) => raw.with_held(&held, want),
             Ok(None) => {
                 return match failure {
                     Some(error) => TranscriptRead::Unreadable {
@@ -1270,11 +1338,7 @@ impl Inner {
         // unknown, which is not the same as nothing missing.
         let recording_error =
             failure.or_else(|| (!live && !raw.ended).then(|| UNCLOSED.to_owned()));
-        let total_bytes = lock(&self.written)
-            .get(session)
-            .copied()
-            .unwrap_or(raw.retained)
-            .max(raw.retained);
+        let total_bytes = written.unwrap_or(raw.retained);
         TranscriptRead::Found(TranscriptTail {
             data_b64: BASE64.encode(&bytes),
             bytes: bytes.len(),
@@ -1291,6 +1355,23 @@ impl Inner {
             recording_error,
             run_id,
         })
+    }
+
+    /// The writer's `step`, unless it is held for longer than `within`.
+    fn step_within(&self, within: Duration) -> Option<MutexGuard<'_, ()>> {
+        let deadline = std::time::Instant::now() + within;
+        loop {
+            match self.step.try_lock() {
+                Ok(step) => return Some(step),
+                Err(std::sync::TryLockError::Poisoned(step)) => return Some(step.into_inner()),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    if std::time::Instant::now() >= deadline {
+                        return None;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
     }
 
     /// The newest `max` bytes across both segments, with each continuation
@@ -1368,6 +1449,21 @@ struct RawTail {
     clipped: bool,
     /// The newest segment ends with [`ENDED`]: its session was closed.
     ended: bool,
+}
+
+impl RawTail {
+    /// With the output still `held` back from the file after it, and no more
+    /// than `max` bytes in all.
+    fn with_held(mut self, held: &[u8], max: usize) -> Self {
+        self.retained += held.len() as u64;
+        self.bytes.extend_from_slice(held);
+        let over = self.bytes.len().saturating_sub(max);
+        if over > 0 {
+            self.bytes.drain(..over);
+            self.clipped = true;
+        }
+        self
+    }
 }
 
 /// One segment opened to be read.
