@@ -595,6 +595,15 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
+            match idle_trim::start_runtime_resource_reaper() {
+                Ok(reaper) => {
+                    use tauri::Manager as _;
+                    app.manage(reaper);
+                }
+                Err(error) => {
+                    log::warn!(target: "desktop", "runtime resource reaper did not start: {error}");
+                }
+            }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");
                 return Err(e.into());
@@ -841,6 +850,11 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_auto_fetch,
             cmd_pull,
             cmd_pull_rebase_config,
+            cmd_list_repo_config,
+            cmd_set_repo_config,
+            cmd_unset_repo_config,
+            cmd_read_git_exclude,
+            cmd_write_git_exclude,
             cmd_git_preflight,
             cmd_cancel_git_hooks,
             cmd_git_identity,
@@ -1036,6 +1050,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
+            cmd_set_task_planned_symbols,
             cmd_bind_worktree_task,
             cmd_unbind_worktree_task,
             cmd_worktree_task,
@@ -1203,6 +1218,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
+            engine::research_runtime::cmd_research_runtime_status,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,
@@ -1239,6 +1255,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
                     primary.shutdown();
                 }
+                if let Some(reaper) = app.try_state::<idle_trim::RuntimeResourceReaper>() {
+                    reaper.stop();
+                }
+                let _ = devmap::serve::clear_mcp_client_pool();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

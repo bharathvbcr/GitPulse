@@ -17,6 +17,7 @@ import {
   createCampaign,
   exportCampaignReplayBundle,
   formatDurationMs,
+  formatPromotionOutcome,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
   listBestOfNRaces,
@@ -29,8 +30,10 @@ import {
   startBestOfNRace,
   syncMatrixWithRaceUpdate,
   verifyBestOfNCandidate,
+  type BestOfNPromoteResponse,
   type BestOfNRaceView,
   type ComparisonMatrix,
+  type PromotionReport,
 } from "./client";
 
 describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
@@ -95,13 +98,61 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       candidates,
     });
 
-    invokeMock.mockResolvedValueOnce({ id: "race-1", winner_id: "cand-1" });
-    await promoteBestOfNWinner("/repo", "race-1", "cand-1");
+    const promoteResponse: BestOfNPromoteResponse = {
+      race: {
+        id: "race-1",
+        repo_path: "/repo",
+        base_oid: "abc123",
+        title: "Fix bug",
+        prompt: "Fix it cleanly",
+        status: "promoted",
+        winner_id: "cand-1",
+        created_at: "100",
+        candidates: [],
+      },
+      report: {
+        race_id: "race-1",
+        winner_id: "cand-1",
+        winner_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        merge: {
+          merged: true,
+          merged_branch: "race/race-1/cand-1",
+          target_branch: "main",
+          commits_merged: 1,
+          before_oid: "abc123",
+          after_oid: "def456",
+          base_oid: "abc123",
+          worktree_removed: false,
+          removal_error: "Winner worktree has uncommitted changes.",
+          branch_deleted: false,
+          branch_error: null,
+        },
+        retired: [],
+      },
+    };
+    invokeMock.mockResolvedValueOnce(promoteResponse);
+    const promoted = await promoteBestOfNWinner("/repo", "race-1", "cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
     });
+    expect(promoted.race.winner_id).toBe("cand-1");
+    expect(promoted.report.merge.commits_merged).toBe(1);
+    expect(promoted.report.merge.removal_error).toBe("Winner worktree has uncommitted changes.");
+
+    const formattedWithWarn = formatPromotionOutcome("Fix bug", promoted.report);
+    expect(formattedWithWarn.notice).toContain("1 commit merged into main");
+    expect(formattedWithWarn.warning).toContain("Winner worktree has uncommitted changes.");
+
+    const cleanReport: PromotionReport = {
+      ...promoted.report,
+      merge: { ...promoted.report.merge, commits_merged: 3, worktree_removed: true, removal_error: null },
+    };
+    const formattedClean = formatPromotionOutcome("Fix bug", cleanReport);
+    expect(formattedClean.notice).toContain("3 commits merged into main");
+    expect(formattedClean.warning).toBeNull();
 
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
     await verifyBestOfNCandidate("/repo", "race-1", "cand-1");

@@ -21,9 +21,9 @@ use std::collections::VecDeque;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
 use super::client::Outcome;
@@ -319,6 +319,8 @@ struct PrTriageObserved<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
     pr_number: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    duplicate_of: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     detail: Option<&'a str>,
 }
 
@@ -390,7 +392,9 @@ pub fn pr_triage_decision_line(input: &PrTriageDecisionInput<'_>) -> Result<Vec<
     )
 }
 
-/// Structural outcome of a triaged pull request after a review or merge action.
+/// Structural outcome of a triaged pull request after a review, merge, or
+/// duplicate-closure action.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PrTriageObservedAction {
     Review {
         pr_number: u64,
@@ -402,10 +406,15 @@ pub enum PrTriageObservedAction {
         delete_branch: bool,
         override_preflight: bool,
     },
+    CloseDuplicate {
+        pr_number: u64,
+        duplicate_of: Option<u64>,
+    },
 }
 
-/// The `gitpulse.pr_triage` outcome line for a pull request review or merge,
-/// newline excluded. Omits review body text and all raw patch content.
+/// The `gitpulse.pr_triage` outcome line for a pull request review, merge, or
+/// duplicate closure, newline excluded. Omits review body text and all raw
+/// patch content.
 pub fn pr_triage_outcome_line(
     record_id: &str,
     created_at: &str,
@@ -423,6 +432,7 @@ pub fn pr_triage_outcome_line(
             delete_branch: None,
             override_preflight: None,
             pr_number: Some(*pr_number),
+            duplicate_of: None,
             detail: None,
         },
         PrTriageObservedAction::Merge {
@@ -441,6 +451,20 @@ pub fn pr_triage_outcome_line(
             delete_branch: Some(*delete_branch),
             override_preflight: Some(*override_preflight),
             pr_number: Some(*pr_number),
+            duplicate_of: None,
+            detail: None,
+        },
+        PrTriageObservedAction::CloseDuplicate {
+            pr_number,
+            duplicate_of,
+        } => PrTriageObserved {
+            action: "close_duplicate",
+            verdict: None,
+            merge_method: None,
+            delete_branch: None,
+            override_preflight: None,
+            pr_number: Some(*pr_number),
+            duplicate_of: *duplicate_of,
             detail: None,
         },
     };
@@ -648,6 +672,11 @@ impl Store {
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    /// Disk-backed pending index for cross-process PR triage decision pairing.
+    pub fn pending_index(&self) -> PendingIndex {
+        PendingIndex::new(self.dir.clone())
     }
 
     pub fn status(&self) -> StoreStatus {
@@ -873,6 +902,286 @@ impl Default for Pending {
     }
 }
 
+/// Current Unix epoch seconds for cross-process pending-index TTL checks.
+pub fn now_epoch_secs() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |duration| duration.as_secs())
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingIndexEntry {
+    key: String,
+    record_id: String,
+    recorded_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct PendingIndexFile {
+    version: u32,
+    entries: Vec<PendingIndexEntry>,
+}
+
+impl Default for PendingIndexFile {
+    fn default() -> Self {
+        Self {
+            version: PendingIndex::FORMAT_VERSION,
+            entries: Vec::new(),
+        }
+    }
+}
+
+/// Bounded, cross-process disk-backed pending index for PR triage pairing.
+///
+/// Lives inside the held-out caller-record store directory under a `.json`
+/// extension so [`scan_store`] excludes it from `.jsonl` byte accounting.
+/// Serializes updates across processes with an advisory lock file and atomic
+/// temp-file rename (`0700` directory, `0600` files) so triage in MCP, CLI, or
+/// desktop pairs cleanly with a later review, merge, or duplicate closure in
+/// any other process.
+#[derive(Debug, Clone)]
+pub struct PendingIndex {
+    dir: PathBuf,
+}
+
+impl PendingIndex {
+    /// Maximum pending PR triage entries retained across repositories.
+    pub const CAP: usize = 256;
+    /// Maximum age before a pending PR triage entry expires without pairing.
+    pub const TTL: Duration = Duration::from_secs(6 * 60 * 60);
+    /// Non-`.jsonl` index filename so `scan_store` excludes it.
+    pub const FILENAME: &str = "pr_triage_pending.json";
+    const LOCK_FILENAME: &str = "pr_triage_pending.lock";
+    const FORMAT_VERSION: u32 = 1;
+    #[cfg(unix)]
+    const MAX_INDEX_FILE_BYTES: u64 = 1024 * 1024;
+    #[cfg(unix)]
+    const LOCK_WAIT_BUDGET: Duration = Duration::from_millis(200);
+    #[cfg(unix)]
+    const LOCK_RETRY_INTERVAL: Duration = Duration::from_millis(5);
+
+    pub fn new(dir: PathBuf) -> Self {
+        Self { dir }
+    }
+
+    pub fn index_path(&self) -> PathBuf {
+        self.dir.join(Self::FILENAME)
+    }
+
+    #[cfg(unix)]
+    fn lock_path(&self) -> PathBuf {
+        self.dir.join(Self::LOCK_FILENAME)
+    }
+
+    /// Records a single `(key, record_id)` pair in the disk-backed index.
+    ///
+    /// Returns `Ok(true)` if an existing corrupt index file was reset during
+    /// recovery, or `Ok(false)` on a clean update.
+    pub fn remember(&self, key: &str, record_id: String, now_epoch_secs: u64) -> io::Result<bool> {
+        self.remember_many(&[(key.to_string(), record_id)], now_epoch_secs)
+    }
+
+    /// Records a batch of `(key, record_id)` pairs in one locked atomic update.
+    ///
+    /// Returns `Ok(true)` if an existing corrupt index file was reset during
+    /// recovery, or `Ok(false)` on a clean update.
+    #[cfg(unix)]
+    pub fn remember_many(
+        &self,
+        items: &[(String, String)],
+        now_epoch_secs: u64,
+    ) -> io::Result<bool> {
+        use std::fs::DirBuilder;
+        use std::os::unix::fs::DirBuilderExt;
+
+        if items.is_empty() {
+            return Ok(false);
+        }
+        DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(&self.dir)?;
+        let _lock = self.acquire_lock()?;
+        let (mut index, recovered_corrupt) = self.read_or_default();
+        Self::prune_expired(&mut index.entries, now_epoch_secs);
+        for (key, record_id) in items {
+            index.entries.retain(|entry| entry.key != *key);
+            while index.entries.len() >= Self::CAP {
+                index.entries.remove(0);
+            }
+            index.entries.push(PendingIndexEntry {
+                key: key.clone(),
+                record_id: record_id.clone(),
+                recorded_at: now_epoch_secs,
+            });
+        }
+        self.write_atomic(&index)?;
+        Ok(recovered_corrupt)
+    }
+
+    #[cfg(not(unix))]
+    pub fn remember_many(
+        &self,
+        _items: &[(String, String)],
+        _now_epoch_secs: u64,
+    ) -> io::Result<bool> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pending index requires Unix file modes, which this platform does not offer",
+        ))
+    }
+
+    /// Consumes and returns the pending `record_id` for `key`, if unexpired.
+    ///
+    /// Returns `Ok(None)` without creating any directory or file when the
+    /// index file does not exist on disk. If the index file is corrupt, resets
+    /// it to a valid empty index and returns `Err(InvalidData)` so the caller
+    /// can log once without failing the PR action.
+    #[cfg(unix)]
+    pub fn take(&self, key: &str, now_epoch_secs: u64) -> io::Result<Option<String>> {
+        let index_path = self.index_path();
+        if !index_path.exists() {
+            return Ok(None);
+        }
+        let _lock = self.acquire_lock()?;
+        if !index_path.exists() {
+            return Ok(None);
+        }
+        let (mut index, recovered_corrupt) = self.read_or_default();
+        if recovered_corrupt {
+            // Reset corrupt index so future triage calls start cleanly.
+            let _ = self.write_atomic(&PendingIndexFile::default());
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{} was corrupt and has been reset", index_path.display()),
+            ));
+        }
+        let before_len = index.entries.len();
+        Self::prune_expired(&mut index.entries, now_epoch_secs);
+        let found = index
+            .entries
+            .iter()
+            .position(|entry| entry.key == key)
+            .map(|idx| index.entries.remove(idx).record_id);
+        if found.is_some() || index.entries.len() != before_len {
+            self.write_atomic(&index)?;
+        }
+        Ok(found)
+    }
+
+    #[cfg(not(unix))]
+    pub fn take(&self, _key: &str, _now_epoch_secs: u64) -> io::Result<Option<String>> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "pending index requires Unix file modes, which this platform does not offer",
+        ))
+    }
+
+    #[cfg(unix)]
+    fn prune_expired(entries: &mut Vec<PendingIndexEntry>, now_epoch_secs: u64) {
+        let ttl_secs = Self::TTL.as_secs();
+        entries.retain(|entry| now_epoch_secs.saturating_sub(entry.recorded_at) < ttl_secs);
+    }
+
+    #[cfg(unix)]
+    fn acquire_lock(&self) -> io::Result<std::fs::File> {
+        use std::fs::{OpenOptions, Permissions};
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let lock_path = self.lock_path();
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .open(&lock_path)?;
+        let metadata = file.metadata()?;
+        if metadata.permissions().mode() & 0o777 != 0o600 {
+            file.set_permissions(Permissions::from_mode(0o600))?;
+        }
+
+        let deadline = Instant::now() + Self::LOCK_WAIT_BUDGET;
+        loop {
+            match file.try_lock() {
+                Ok(()) => return Ok(file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(
+                            io::ErrorKind::WouldBlock,
+                            format!(
+                                "timed out waiting for pending index lock {}",
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(Self::LOCK_RETRY_INTERVAL);
+                }
+                Err(std::fs::TryLockError::Error(error)) => return Err(error),
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn read_or_default(&self) -> (PendingIndexFile, bool) {
+        let path = self.index_path();
+        let metadata = match std::fs::metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                return (PendingIndexFile::default(), false);
+            }
+            Err(_) => return (PendingIndexFile::default(), true),
+        };
+        if metadata.len() > Self::MAX_INDEX_FILE_BYTES {
+            return (PendingIndexFile::default(), true);
+        }
+        let Ok(bytes) = std::fs::read(&path) else {
+            return (PendingIndexFile::default(), true);
+        };
+        match serde_json::from_slice::<PendingIndexFile>(&bytes) {
+            Ok(parsed) if parsed.version == Self::FORMAT_VERSION => (parsed, false),
+            _ => (PendingIndexFile::default(), true),
+        }
+    }
+
+    #[cfg(unix)]
+    fn write_atomic(&self, index: &PendingIndexFile) -> io::Result<()> {
+        use std::fs::{OpenOptions, Permissions};
+        use std::io::Write;
+        use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+        let bytes = serde_json::to_vec(index)
+            .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))?;
+        let tmp_path = self
+            .dir
+            .join(format!("{}.{}.tmp", Self::FILENAME, std::process::id()));
+        let write_result = (|| -> io::Result<()> {
+            let mut file = OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp_path)?;
+            let metadata = file.metadata()?;
+            if metadata.permissions().mode() & 0o777 != 0o600 {
+                file.set_permissions(Permissions::from_mode(0o600))?;
+            }
+            file.write_all(&bytes)?;
+            file.sync_all()?;
+            Ok(())
+        })();
+        if let Err(error) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        if let Err(error) = std::fs::rename(&tmp_path, self.index_path()) {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(error);
+        }
+        Ok(())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -934,5 +1243,127 @@ mod tests {
         assert!(Store::new(PathBuf::from("/tmp/caller-records/gitpulse")).is_err());
         assert!(Store::new(PathBuf::from("/tmp/Lappi/heldout/caller-records/gitpulse")).is_ok());
         assert!(Store::default_dir().is_none_or(|dir| Store::new(dir).is_ok()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_index_persists_across_instances_bounds_capacity_expires_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store_dir = dir.path().join("heldout/caller-records/gitpulse");
+
+        // Taking from a non-existent store creates no directory or files.
+        let reader = PendingIndex::new(store_dir.clone());
+        assert_eq!(reader.take("/repo#1", 1_000).expect("take missing"), None);
+        assert!(!store_dir.exists(), "take must not create store dir");
+
+        // Write from one instance, consume from a fresh instance.
+        let writer = PendingIndex::new(store_dir.clone());
+        assert!(!writer
+            .remember("/repo#42", "a".repeat(32), 1_000)
+            .expect("remember"));
+        assert!(!writer
+            .remember("/repo#42", "b".repeat(32), 1_010)
+            .expect("replace"));
+        assert_eq!(
+            std::fs::metadata(&store_dir)
+                .expect("dir meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(writer.index_path())
+                .expect("index meta")
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+        assert_eq!(
+            scan_store(&store_dir).expect("scan_store"),
+            0,
+            "pending index files must not count toward .jsonl bytes"
+        );
+
+        let fresh = PendingIndex::new(store_dir.clone());
+        assert_eq!(
+            fresh.take("/repo#42", 1_020).expect("take"),
+            Some("b".repeat(32))
+        );
+        assert_eq!(fresh.take("/repo#42", 1_020).expect("consume once"), None);
+
+        // Capacity >= 256 with FIFO eviction.
+        assert!(PendingIndex::CAP >= 256);
+        let batch: Vec<(String, String)> = (0..(PendingIndex::CAP + 10))
+            .map(|i| (format!("/repo#{i}"), format!("{i:032x}")))
+            .collect();
+        assert!(!writer.remember_many(&batch, 2_000).expect("remember_many"));
+        assert_eq!(fresh.take("/repo#0", 2_010).expect("evicted"), None);
+        assert_eq!(
+            fresh.take("/repo#10", 2_010).expect("oldest retained"),
+            Some(format!("{:032x}", 10))
+        );
+
+        // 6-hour TTL expiration.
+        assert!(!writer
+            .remember("/repo#999", "c".repeat(32), 5_000)
+            .expect("remember expiring"));
+        assert_eq!(
+            fresh
+                .take("/repo#999", 5_000 + PendingIndex::TTL.as_secs())
+                .expect("expired"),
+            None
+        );
+
+        // Corrupt index recovery: take resets and returns Err(InvalidData), next remember succeeds.
+        std::fs::write(writer.index_path(), b"{not-json").expect("corrupt index");
+        let err = fresh
+            .take("/repo#11", 2_020)
+            .expect_err("corrupt index reports error");
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // After take reset, index is valid JSON again.
+        assert_eq!(
+            fresh.take("/repo#11", 2_020).expect("post-reset take"),
+            None
+        );
+
+        // Corrupt again before remember: remember recovers and writes valid index.
+        std::fs::write(writer.index_path(), b"corrupt!!!").expect("corrupt index 2");
+        assert!(
+            writer
+                .remember("/repo#500", "d".repeat(32), 6_000)
+                .expect("recover on remember"),
+            "should report corrupt recovery"
+        );
+        assert_eq!(
+            fresh.take("/repo#500", 6_001).expect("read recovered"),
+            Some("d".repeat(32))
+        );
+    }
+
+    #[test]
+    fn pr_triage_close_duplicate_outcome_line_serializes_without_raw_text() {
+        let line = pr_triage_outcome_line(
+            &"f".repeat(32),
+            "2026-10-06T12:00:00Z",
+            &PrTriageObservedAction::CloseDuplicate {
+                pr_number: 18,
+                duplicate_of: Some(7),
+            },
+        )
+        .expect("close_duplicate outcome line");
+        let parsed: Value = serde_json::from_slice(&line).expect("valid json");
+        assert_eq!(parsed["record"], RECORD);
+        assert_eq!(parsed["record_version"], RECORD_VERSION);
+        assert_eq!(parsed["kind"], "outcome");
+        assert_eq!(parsed["decision_point"], PR_TRIAGE_DECISION_POINT);
+        assert_eq!(parsed["admission"], ADMISSION_NOT_ADMITTED);
+        assert_eq!(parsed["observed"]["action"], "close_duplicate");
+        assert_eq!(parsed["observed"]["pr_number"], 18);
+        assert_eq!(parsed["observed"]["duplicate_of"], 7);
+        assert!(parsed["observed"]["detail"].is_null());
     }
 }

@@ -584,6 +584,10 @@ pub struct Report {
     pub opts: Opts,
     host_start: Value,
     rows: Vec<Row>,
+    /// Optional competitor rows interleaved with the core arms, printed in the
+    /// table and serialized under a dedicated top-level `competitor_rows` JSON
+    /// field so `rows` stays strictly reserved for the gated core rows.
+    competitor_rows: Vec<Row>,
     /// Rows measured and printed but never written to the JSON report; see
     /// [`Report::extend_unrecorded`].
     unrecorded: Vec<Row>,
@@ -617,6 +621,7 @@ impl Report {
             opts,
             host_start,
             rows: Vec::new(),
+            competitor_rows: Vec::new(),
             unrecorded: Vec::new(),
             notes: Vec::new(),
             started: Instant::now(),
@@ -625,6 +630,15 @@ impl Report {
 
     pub fn extend(&mut self, rows: Vec<Row>) {
         self.rows.extend(rows);
+    }
+
+    /// Optional competitor rows measured in the same interleaved schedule as
+    /// core rows. Printed beside core rows and serialized under the dedicated
+    /// top-level `competitor_rows` JSON field without touching `rows`, keeping
+    /// `--strict-new` baseline gating compatible whether or not a competitor
+    /// command is configured.
+    pub fn extend_competitor(&mut self, rows: Vec<Row>) {
+        self.competitor_rows.extend(rows);
     }
 
     /// Rows that are printed beside the others but never written to the JSON,
@@ -652,6 +666,7 @@ impl Report {
         let width = self
             .rows
             .iter()
+            .chain(&self.competitor_rows)
             .chain(&self.unrecorded)
             .map(|r| r.name.len())
             .max()
@@ -662,7 +677,12 @@ impl Report {
             "row", "n", "min", "p50", "p95", "max"
         );
         println!("{}", "-".repeat(width + 60));
-        for row in self.rows.iter().chain(&self.unrecorded) {
+        for row in self
+            .rows
+            .iter()
+            .chain(&self.competitor_rows)
+            .chain(&self.unrecorded)
+        {
             let counters: Vec<String> = row
                 .counters
                 .iter()
@@ -695,7 +715,7 @@ impl Report {
             .iter()
             .map(|row| (row.name.as_str(), row.to_json()))
             .collect();
-        let report = json!({
+        let mut report = json!({
             "schema": 1,
             "bench": self.bench,
             "commit": commit,
@@ -710,6 +730,19 @@ impl Report {
             "notes": self.notes,
             "rows": rows,
         });
+        if !self.competitor_rows.is_empty() {
+            let competitor_rows: BTreeMap<&str, Value> = self
+                .competitor_rows
+                .iter()
+                .map(|row| (row.name.as_str(), row.to_json()))
+                .collect();
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert(
+                    "competitor_rows".to_string(),
+                    serde_json::to_value(competitor_rows).expect("competitor_rows serializes"),
+                );
+            }
+        }
         if let Some(path) = &self.opts.json {
             if let Some(parent) = path.parent() {
                 std::fs::create_dir_all(parent).expect("create the JSON output directory");

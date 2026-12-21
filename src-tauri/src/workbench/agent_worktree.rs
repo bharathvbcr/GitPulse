@@ -729,10 +729,7 @@ mod tests {
     }
 
     fn with_reader(free_space: crate::sysload::FreeSpace) -> CacheSelection {
-        CacheSelection {
-            free_space,
-            ..CacheSelection::default()
-        }
+        CacheSelection::unbounded_for_tests().with_free_space(free_space)
     }
 
     /// Low disk is advice: the worktree is made and the agent is admitted,
@@ -820,7 +817,7 @@ mod tests {
                 ..crate::engine::cow_clone::CowCaps::DEFAULT
             },
             free_space: plenty,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         };
         let made = provision_with(
             root.to_str().unwrap(),
@@ -1356,7 +1353,7 @@ mod tests {
                 ..crate::engine::cow_clone::CowCaps::DEFAULT
             },
             free_space: plenty,
-            ..CacheSelection::default()
+            ..CacheSelection::unbounded_for_tests()
         };
         crate::engine::cow_clone::with_forced_byte_copy(|| {
             provision_with(

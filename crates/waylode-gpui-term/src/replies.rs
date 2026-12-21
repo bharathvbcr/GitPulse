@@ -169,10 +169,10 @@ pub struct QueryContext {
     pub rows: usize,
     /// Viewport columns in cells.
     pub cols: usize,
-    /// Cell width in pixels.
-    pub cell_width_px: u32,
-    /// Cell height in pixels.
-    pub cell_height_px: u32,
+    /// Cell width in pixels (measured floating-point monospace advance).
+    pub cell_width_px: f32,
+    /// Cell height in pixels (measured floating-point monospace line height).
+    pub cell_height_px: f32,
     /// Foreground RGB (8-bit per channel) for OSC 10 `?`.
     pub fg_rgb: (u8, u8, u8),
     /// Background RGB (8-bit per channel) for OSC 11 `?`.
@@ -188,8 +188,8 @@ impl Default for QueryContext {
             cursor_col_1based: 1,
             rows: 24,
             cols: 80,
-            cell_width_px: 8,
-            cell_height_px: 16,
+            cell_width_px: 8.0,
+            cell_height_px: 16.0,
             fg_rgb: (0xe6, 0xed, 0xf3),
             bg_rgb: (0x0d, 0x11, 0x17),
             cursor_rgb: (0x58, 0xa6, 0xff),
@@ -243,12 +243,14 @@ impl TerminalQuery {
                 )
             }
             TerminalQuery::TextAreaPixels => {
-                let h = ctx.rows as u32 * ctx.cell_height_px;
-                let w = ctx.cols as u32 * ctx.cell_width_px;
+                let h = (ctx.rows as f32 * ctx.cell_height_px).round().max(0.0) as u32;
+                let w = (ctx.cols as f32 * ctx.cell_width_px).round().max(0.0) as u32;
                 Some(format!("\x1b[4;{h};{w}t").into_bytes())
             }
             TerminalQuery::CellSizePixels => {
-                Some(format!("\x1b[6;{};{}t", ctx.cell_height_px, ctx.cell_width_px).into_bytes())
+                let h = ctx.cell_height_px.round().max(1.0) as u32;
+                let w = ctx.cell_width_px.round().max(1.0) as u32;
+                Some(format!("\x1b[6;{h};{w}t").into_bytes())
             }
             TerminalQuery::TextAreaCells => {
                 Some(format!("\x1b[8;{};{}t", ctx.rows, ctx.cols).into_bytes())
@@ -471,8 +473,8 @@ mod tests {
             cursor_col_1based: 12,
             rows: 30,
             cols: 100,
-            cell_width_px: 9,
-            cell_height_px: 18,
+            cell_width_px: 9.0,
+            cell_height_px: 18.0,
             ..QueryContext::default()
         };
         assert_eq!(
@@ -531,5 +533,27 @@ mod tests {
         assert_eq!(stats.intervals, 3);
         assert_eq!(stats.dropped, 1);
         assert!((stats.p50_ms - 16.0).abs() < 0.5);
+    }
+
+    #[test]
+    fn xtwinops_pixel_replies_round_fractional_cell_metrics_accurately() {
+        let mut probe = FrameProbe::default();
+        let ctx = QueryContext {
+            rows: 24,
+            cols: 80,
+            cell_width_px: 7.8,
+            cell_height_px: 15.6,
+            ..QueryContext::default()
+        };
+        // 24 * 15.6 = 374.4 -> 374; 80 * 7.8 = 624.0 -> 624.
+        assert_eq!(
+            TerminalQuery::TextAreaPixels.format_reply(&ctx, &mut probe),
+            Some(b"\x1b[4;374;624t".to_vec())
+        );
+        // 15.6 -> 16; 7.8 -> 8.
+        assert_eq!(
+            TerminalQuery::CellSizePixels.format_reply(&ctx, &mut probe),
+            Some(b"\x1b[6;16;8t".to_vec())
+        );
     }
 }

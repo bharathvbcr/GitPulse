@@ -490,7 +490,7 @@ impl CampaignDagSupervisor {
                 }
             }
         }
-        ready
+        crate::engine::research_runtime::select_campaign_ready_nodes(self, ready)
     }
 
     /// Study 010 double-gated blast-radius-aware scheduler extending
@@ -598,6 +598,7 @@ impl CampaignDagSupervisor {
             "node_started",
             &format!("task={} launcher={}", node_mut.task_id, node_mut.launcher),
         )?;
+        crate::engine::research_runtime::on_campaign_node_started(self, node_id, now_ms);
         Ok(entry)
     }
 

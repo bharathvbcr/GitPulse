@@ -140,6 +140,10 @@ pub struct MergeQueueConflictEdge {
     /// Optional 1-hop dependency direction (`"a_calls_b"`, `"b_calls_a"`, or `"bidirectional"`).
     #[serde(default)]
     pub dependency_direction: Option<String>,
+    /// True when this directed dependency edge was intentionally broken during
+    /// topological ordering to resolve a strongly connected component (cycle).
+    #[serde(default)]
+    pub cycle_break_edge: bool,
 }
 
 /// Per-target merge risk breakdown and placement in the recommended queue.
@@ -1006,6 +1010,7 @@ pub fn plan_merge_queue_from_targets(
                 caller_callee_edges,
                 merge_tree_paths,
                 dependency_direction: direction,
+                cycle_break_edge: false,
             };
 
             if has_hard_conflict {
@@ -1086,7 +1091,31 @@ pub fn plan_merge_queue_from_targets(
         .iter()
         .map(|s| (s.risk_score, s.conflict_degree))
         .collect();
-    let topo_order = compute_priority_topological_order(n, &order_topo_edges, targets, &priorities);
+    let (topo_order, broken_edges) =
+        compute_priority_topological_order(n, &order_topo_edges, targets, &priorities);
+    if !broken_edges.is_empty() {
+        let target_to_idx: HashMap<&str, usize> = targets
+            .iter()
+            .enumerate()
+            .map(|(idx, t)| (t.target.as_str(), idx))
+            .collect();
+        for edge in conflict_matrix.iter_mut().chain(advisory_links.iter_mut()) {
+            let directed = match edge.dependency_direction.as_deref() {
+                Some("a_calls_b") => target_to_idx
+                    .get(edge.target_b.as_str())
+                    .zip(target_to_idx.get(edge.target_a.as_str())),
+                Some("b_calls_a") => target_to_idx
+                    .get(edge.target_a.as_str())
+                    .zip(target_to_idx.get(edge.target_b.as_str())),
+                _ => None,
+            };
+            if let Some((&callee_idx, &caller_idx)) = directed {
+                if broken_edges.contains(&(callee_idx, caller_idx)) {
+                    edge.cycle_break_edge = true;
+                }
+            }
+        }
+    }
     let mut scored_by_idx: Vec<Option<ScoredTarget>> = scored.into_iter().map(Some).collect();
     let scored: Vec<ScoredTarget> = topo_order
         .into_iter()
@@ -1396,12 +1425,111 @@ fn collect_declaration_gated_1hop_links(
     }
 }
 
+/// Computes strongly connected components of the induced subgraph on unplaced nodes
+/// using Tarjan's algorithm and returns all nodes belonging to source SCCs (SCCs with
+/// no incoming edges from any other unplaced SCC).
+fn source_scc_members(n: usize, edges: &[BTreeSet<usize>], placed: &[bool]) -> Vec<usize> {
+    struct TarjanState<'a> {
+        edges: &'a [BTreeSet<usize>],
+        placed: &'a [bool],
+        index_counter: usize,
+        indices: Vec<Option<usize>>,
+        lowlink: Vec<usize>,
+        on_stack: Vec<bool>,
+        stack: Vec<usize>,
+        scc_id: Vec<usize>,
+        sccs: Vec<Vec<usize>>,
+    }
+
+    impl<'a> TarjanState<'a> {
+        fn strongconnect(&mut self, v: usize) {
+            let v_idx = self.index_counter;
+            self.indices[v] = Some(v_idx);
+            self.lowlink[v] = v_idx;
+            self.index_counter += 1;
+            self.stack.push(v);
+            self.on_stack[v] = true;
+
+            for &w in &self.edges[v] {
+                if self.placed[w] {
+                    continue;
+                }
+                if self.indices[w].is_none() {
+                    self.strongconnect(w);
+                    self.lowlink[v] = self.lowlink[v].min(self.lowlink[w]);
+                } else if self.on_stack[w] {
+                    if let Some(w_idx) = self.indices[w] {
+                        self.lowlink[v] = self.lowlink[v].min(w_idx);
+                    }
+                }
+            }
+
+            if self.lowlink[v] == v_idx {
+                let cid = self.sccs.len();
+                let mut component = Vec::new();
+                while let Some(w) = self.stack.pop() {
+                    self.on_stack[w] = false;
+                    self.scc_id[w] = cid;
+                    component.push(w);
+                    if w == v {
+                        break;
+                    }
+                }
+                self.sccs.push(component);
+            }
+        }
+    }
+
+    let mut state = TarjanState {
+        edges,
+        placed,
+        index_counter: 0,
+        indices: vec![None; n],
+        lowlink: vec![0; n],
+        on_stack: vec![false; n],
+        stack: Vec::new(),
+        scc_id: vec![usize::MAX; n],
+        sccs: Vec::new(),
+    };
+
+    for v in 0..n {
+        if !placed[v] && state.indices[v].is_none() {
+            state.strongconnect(v);
+        }
+    }
+
+    let mut has_external_incoming = vec![false; state.sccs.len()];
+    for u in 0..n {
+        if placed[u] {
+            continue;
+        }
+        let u_scc = state.scc_id[u];
+        for &v in &edges[u] {
+            if placed[v] {
+                continue;
+            }
+            let v_scc = state.scc_id[v];
+            if u_scc != v_scc {
+                has_external_incoming[v_scc] = true;
+            }
+        }
+    }
+
+    let mut members = Vec::new();
+    for (cid, comp) in state.sccs.into_iter().enumerate() {
+        if !has_external_incoming[cid] {
+            members.extend(comp);
+        }
+    }
+    members
+}
+
 fn compute_priority_topological_order(
     n: usize,
     edges: &[BTreeSet<usize>],
     targets: &[PrecollectedMergeTarget],
     priorities: &[(u64, usize)],
-) -> Vec<usize> {
+) -> (Vec<usize>, BTreeSet<(usize, usize)>) {
     let mut indegree = vec![0usize; n];
     for outs in edges {
         for &v in outs {
@@ -1426,27 +1554,33 @@ fn compute_priority_topological_order(
 
     let mut placed = vec![false; n];
     let mut order: Vec<usize> = Vec::with_capacity(n);
+    let mut broken_edges: BTreeSet<(usize, usize)> = BTreeSet::new();
 
     while order.len() < n {
-        let next = if let Some((_, _, _, u)) = ready.pop_first() {
-            u
+        let (next, broke_cycle) = if let Some((_, _, _, u)) = ready.pop_first() {
+            (u, false)
         } else {
             // Remaining unplaced nodes are in or downstream of a cycle.
-            // Break cycles deterministically by lexical target name, preferring
-            // nodes with outgoing edges so downstream dependents still wait for
-            // their cycle prerequisites.
-            let mut cycle_candidates: Vec<usize> = (0..n)
-                .filter(|&i| !placed[i] && !edges[i].is_empty())
-                .collect();
+            // Compute SCCs of the remaining subgraph and restrict cycle
+            // tie-breaking to members of source SCCs so downstream nodes with
+            // outgoing edges are never selected before their cycle prerequisites.
+            let mut cycle_candidates = source_scc_members(n, edges, &placed);
             if cycle_candidates.is_empty() {
                 cycle_candidates = (0..n).filter(|&i| !placed[i]).collect();
             }
             cycle_candidates.sort_by(|&a, &b| targets[a].target.cmp(&targets[b].target));
-            cycle_candidates[0]
+            (cycle_candidates[0], true)
         };
 
         if placed[next] {
             continue;
+        }
+        if broke_cycle {
+            for (u, outs) in edges.iter().enumerate() {
+                if !placed[u] && outs.contains(&next) {
+                    broken_edges.insert((u, next));
+                }
+            }
         }
         placed[next] = true;
         order.push(next);
@@ -1462,7 +1596,7 @@ fn compute_priority_topological_order(
         }
     }
 
-    order
+    (order, broken_edges)
 }
 
 #[cfg(test)]
@@ -2890,6 +3024,230 @@ pub fn handle(v: i32) -> i32 {
         let decoded: MergeQueuePlanReport =
             serde_json::from_value(value).expect("deserialize legacy json without advisory_links");
         assert!(decoded.advisory_links.is_empty());
+        assert_eq!(decoded, report);
+    }
+
+    #[test]
+    fn cycle_break_edge_marks_only_broken_back_edge_in_3_node_cycle() {
+        // 3-node cycle: 0 (cyc_c) calls 1 (cyc_a), 1 calls 2 (cyc_b), 2 calls 0.
+        // Callee-before-caller edges: cyc_a -> cyc_c -> cyc_b -> cyc_a.
+        // Breaking at lexically smallest `cyc_a` breaks only `cyc_b -> cyc_a` (cyc_a calls cyc_b).
+        let csr = build_csr(6, &[(0, 1), (1, 2), (2, 0)]);
+        let targets = vec![
+            make_target("cyc_c", &[0], &["src/c.rs"], &[], 1),
+            make_target("cyc_a", &[1], &["src/a.rs"], &[], 5),
+            make_target("cyc_b", &[2], &["src/b.rs"], &[], 2),
+        ];
+
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        assert!(report.verified);
+        assert_eq!(report.recommended_order, vec!["cyc_a", "cyc_c", "cyc_b"]);
+        assert_eq!(report.conflict_matrix.len(), 3);
+
+        let broken: Vec<&MergeQueueConflictEdge> = report
+            .conflict_matrix
+            .iter()
+            .filter(|e| e.cycle_break_edge)
+            .collect();
+        assert_eq!(
+            broken.len(),
+            1,
+            "expected exactly one cycle_break_edge in 3-node cycle: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(broken[0].target_a, "cyc_a");
+        assert_eq!(broken[0].target_b, "cyc_b");
+        assert_eq!(broken[0].dependency_direction.as_deref(), Some("a_calls_b"));
+
+        // Verify batch invariant: unmarked edges satisfy callee_batch < caller_batch,
+        // marked cycle-break edges satisfy callee_batch != caller_batch.
+        let batch_of: HashMap<&str, usize> = report
+            .targets
+            .iter()
+            .map(|t| (t.target.as_str(), t.batch_index))
+            .collect();
+        for edge in &report.conflict_matrix {
+            let (callee, caller) = match edge.dependency_direction.as_deref() {
+                Some("a_calls_b") => (edge.target_b.as_str(), edge.target_a.as_str()),
+                Some("b_calls_a") => (edge.target_a.as_str(), edge.target_b.as_str()),
+                _ => continue,
+            };
+            let callee_batch = batch_of[callee];
+            let caller_batch = batch_of[caller];
+            if edge.cycle_break_edge {
+                assert_ne!(callee_batch, caller_batch);
+            } else {
+                assert!(
+                    callee_batch < caller_batch,
+                    "unmarked edge {callee} -> {caller} must satisfy callee_batch ({callee_batch}) < caller_batch ({caller_batch})"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_tie_breaking_uses_source_scc_not_lexically_smaller_downstream_chain() {
+        // 3-node cycle among cyc_b(0), cyc_c(1), cyc_d(2):
+        //   0 calls 1, 1 calls 2, 2 calls 0 => topo cycle: 1 -> 0 -> 2 -> 1.
+        // Downstream chain with lexically smaller names:
+        //   a_mid(3) calls cyc_b(0) => topo edge 0 -> 3
+        //   a_leaf(4) calls a_mid(3) => topo edge 3 -> 4
+        // `a_mid` has an outgoing topo edge (3 -> 4) AND is lexically smaller than `cyc_b`,
+        // but it is NOT in the source SCC, so cycle breaking must pick `cyc_b` first.
+        let csr = build_csr(6, &[(0, 1), (1, 2), (2, 0), (3, 0), (4, 3)]);
+        let targets = vec![
+            make_target("cyc_b", &[0], &["src/b.rs"], &[], 1),
+            make_target("cyc_c", &[1], &["src/c.rs"], &[], 1),
+            make_target("cyc_d", &[2], &["src/d.rs"], &[], 1),
+            make_target("a_mid", &[3], &["src/mid.rs"], &[], 1),
+            make_target("a_leaf", &[4], &["src/leaf.rs"], &[], 1),
+        ];
+
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        assert!(report.verified);
+
+        let pos = |name: &str| {
+            report
+                .recommended_order
+                .iter()
+                .position(|t| t == name)
+                .unwrap()
+        };
+        assert_eq!(
+            report.recommended_order[0], "cyc_b",
+            "source SCC member cyc_b must be broken before lexically smaller downstream a_mid: {:?}",
+            report.recommended_order
+        );
+        assert!(
+            pos("cyc_b") < pos("a_mid") && pos("a_mid") < pos("a_leaf"),
+            "downstream chain must follow cycle prerequisites: {:?}",
+            report.recommended_order
+        );
+
+        let batch_of: HashMap<&str, usize> = report
+            .targets
+            .iter()
+            .map(|t| (t.target.as_str(), t.batch_index))
+            .collect();
+        assert!(batch_of["cyc_b"] < batch_of["a_mid"]);
+        assert!(batch_of["a_mid"] < batch_of["a_leaf"]);
+
+        // Only the intra-SCC back-edge should be marked cycle_break_edge; downstream edges must remain unmarked.
+        let broken: Vec<(&str, &str)> = report
+            .conflict_matrix
+            .iter()
+            .filter(|e| e.cycle_break_edge)
+            .map(|e| (e.target_a.as_str(), e.target_b.as_str()))
+            .collect();
+        assert_eq!(broken.len(), 1, "expected 1 broken edge: {:?}", broken);
+        for edge in &report.conflict_matrix {
+            if edge.target_a == "a_mid"
+                || edge.target_b == "a_mid"
+                || edge.target_a == "a_leaf"
+                || edge.target_b == "a_leaf"
+            {
+                assert!(
+                    !edge.cycle_break_edge,
+                    "downstream acyclic edge must not be marked cycle_break_edge: {:?}",
+                    edge
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn cycle_tie_breaking_breaks_upstream_scc_before_lexically_smaller_downstream_scc() {
+        // Upstream SCC: z1(0), z2(1), z3(2) with calls 0->1->2->0 (topo 1->0->2->1).
+        // Downstream SCC: a1(3), a2(4), a3(5) with calls 3->4->5->3 (topo 4->3->5->4).
+        // Cross-SCC dependency: a1(3) calls z1(0) => topo edge 0 -> 3 (z1 before a1).
+        let csr = build_csr(6, &[(0, 1), (1, 2), (2, 0), (3, 4), (4, 5), (5, 3), (3, 0)]);
+        let targets = vec![
+            make_target("z1", &[0], &["src/z1.rs"], &[], 1),
+            make_target("z2", &[1], &["src/z2.rs"], &[], 1),
+            make_target("z3", &[2], &["src/z3.rs"], &[], 1),
+            make_target("a1", &[3], &["src/a1.rs"], &[], 1),
+            make_target("a2", &[4], &["src/a2.rs"], &[], 1),
+            make_target("a3", &[5], &["src/a3.rs"], &[], 1),
+        ];
+
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        assert!(report.verified);
+        assert_eq!(
+            report.recommended_order[0], "z1",
+            "upstream source SCC must be broken before lexically smaller downstream SCC: {:?}",
+            report.recommended_order
+        );
+
+        let batch_of: HashMap<&str, usize> = report
+            .targets
+            .iter()
+            .map(|t| (t.target.as_str(), t.batch_index))
+            .collect();
+        assert!(
+            batch_of["z1"] < batch_of["a1"],
+            "cross-SCC edge z1 -> a1 must be strictly satisfied: {:?}",
+            batch_of
+        );
+
+        // Exactly two intra-SCC back-edges should be marked; cross-SCC edge z1 -> a1 must remain unmarked.
+        let broken_count = report
+            .conflict_matrix
+            .iter()
+            .filter(|e| e.cycle_break_edge)
+            .count();
+        assert_eq!(broken_count, 2);
+        let cross_edge = report
+            .conflict_matrix
+            .iter()
+            .find(|e| {
+                (e.target_a == "z1" && e.target_b == "a1")
+                    || (e.target_a == "a1" && e.target_b == "z1")
+            })
+            .expect("cross-SCC edge z1/a1");
+        assert!(!cross_edge.cycle_break_edge);
+    }
+
+    #[test]
+    fn cycle_break_edge_deserializes_false_when_omitted_in_legacy_json() {
+        let csr = build_csr(4, &[(1, 2)]);
+        let targets = vec![
+            make_target("caller", &[1], &["src/caller.rs"], &[], 1),
+            make_target("callee", &[2], &["src/callee.rs"], &[], 1),
+        ];
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        assert_eq!(report.conflict_matrix.len(), 1);
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        value["conflict_matrix"][0]
+            .as_object_mut()
+            .expect("edge object")
+            .remove("cycle_break_edge");
+        let decoded: MergeQueuePlanReport = serde_json::from_value(value)
+            .expect("deserialize legacy json without cycle_break_edge");
+        assert!(!decoded.conflict_matrix[0].cycle_break_edge);
         assert_eq!(decoded, report);
     }
 }

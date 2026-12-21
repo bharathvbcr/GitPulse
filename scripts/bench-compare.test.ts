@@ -202,6 +202,63 @@ describe("compare: the regression gate", () => {
     const verdict = compare(baselineOf(base), runOf(loaded));
     expect(verdict.notes.join("\n")).toMatch(/host load 40\.0 on 8 cpus/);
   });
+
+  it("persists cpu_ms, rss_kib, disk_bytes, and noise_floor_ns in baselines (including counter-only) and reports resource deltas", () => {
+    const baseMetrics = {
+      cpu_ms: 100,
+      rss_kib: 50_000,
+      disk_bytes: 1_000_000,
+      noise_floor_ns: 200_000,
+    };
+    const baseFleet = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics from fleet_coordination.rs
+        metrics: { ...baseMetrics, setup_ms: 42.5 },
+      },
+    });
+    const fullBaseline = buildBaseline(runOf(baseFleet));
+    expect(fullBaseline.benches.fleet_coordination.rows.waylode_10_branches.metrics).toEqual(baseMetrics);
+
+    const counterOnlyBaseline = buildBaseline(runOf(baseFleet), { counterOnly: true });
+    expect(counterOnlyBaseline.counter_only).toBe(true);
+    expect(counterOnlyBaseline.benches.fleet_coordination.rows.waylode_10_branches.metrics).toEqual(baseMetrics);
+
+    const regressed = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics from fleet_coordination.rs
+        metrics: {
+          cpu_ms: 180,
+          rss_kib: 55_000,
+          disk_bytes: 1_600_000,
+          noise_floor_ns: 500_000,
+        },
+      },
+    });
+
+    // Without --resource-ratio: reports deltas in notes and summary without failing.
+    const reportOnly = compare(fullBaseline, runOf(regressed));
+    expect(reportOnly.code).toBe(0);
+    expect(reportOnly.notes.join("\n")).toMatch(/resource deltas.*cpu_ms.*1\.80x/);
+    expect(reportOnly.summary.resource_deltas.length).toBe(4);
+
+    // With --resource-ratio 1.5: gates cpu_ms, rss_kib, disk_bytes (not noise_floor_ns).
+    const gated = compare(fullBaseline, runOf(regressed), { resourceRatio: 1.5 });
+    expect(gated.code).toBe(1);
+    const joined = gated.failures.join("\n");
+    expect(joined).toMatch(/resource cpu_ms.*1\.80x/);
+    expect(joined).toMatch(/resource disk_bytes.*1\.60x/);
+    expect(joined).not.toMatch(/resource rss_kib/);
+    expect(joined).not.toMatch(/noise_floor_ns/);
+
+    // Schema-1 backward compatibility: baselines without `metrics` still compare cleanly.
+    const legacyBaseline = JSON.parse(JSON.stringify(fullBaseline));
+    delete legacyBaseline.benches.fleet_coordination.rows.waylode_10_branches.metrics;
+    const legacyVerdict = compare(legacyBaseline, runOf(regressed), { resourceRatio: 1.5 });
+    expect(legacyVerdict.code).toBe(0);
+    expect(legacyVerdict.summary.resource_deltas).toEqual([]);
+  });
 });
 
 describe("report validation and baseline building", () => {
@@ -291,6 +348,36 @@ describe("the CLI", () => {
     expect((await run([])).code).toBe(2);
     expect((await run(["--results", "x", "--baseline", "a", "--write-baseline", "b"])).code).toBe(2);
     expect((await run(["--results", "x", "--baseline", "a", "--ratio", "-1"])).code).toBe(2);
+    expect((await run(["--results", "x", "--baseline", "a", "--resource-ratio", "-1"])).code).toBe(2);
+  });
+
+  it("writes metrics into baseline and gates resource regressions via --resource-ratio", async () => {
+    const baseReport = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 50, rss_kib: 40_000, disk_bytes: 500_000, noise_floor_ns: 100_000 },
+      },
+    });
+    const { dir, results } = await workspace([baseReport]);
+    const baseline = path.join(dir, "baseline.json");
+    expect((await run(["--results", results, "--write-baseline", baseline])).code).toBe(0);
+
+    const regressedReport = report("fleet_coordination", {
+      waylode_10_branches: {
+        min_ns: 10_000_000,
+        // @ts-expect-error schema-1 resource metrics
+        metrics: { cpu_ms: 120, rss_kib: 40_000, disk_bytes: 500_000, noise_floor_ns: 100_000 },
+      },
+    });
+    const slow = await workspace([regressedReport]);
+    const passNoGate = await run(["--results", slow.results, "--baseline", baseline]);
+    expect(passNoGate.code).toBe(0);
+    expect(passNoGate.stdout).toMatch(/resource deltas/);
+
+    const failGated = await run(["--results", slow.results, "--baseline", baseline, "--resource-ratio", "1.5"]);
+    expect(failGated.code).toBe(1);
+    expect(failGated.stderr).toMatch(/FAIL: fleet_coordination \/ waylode_10_branches: resource cpu_ms/);
   });
 });
 

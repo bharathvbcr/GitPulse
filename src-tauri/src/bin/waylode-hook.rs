@@ -199,7 +199,7 @@ fn decide() -> i32 {
 
     if matches!(
         subcommand.as_str(),
-        "check-collisions" | "pre-push" | "install-pre-push"
+        "check-collisions" | "pre-push" | "install-pre-push" | "uninstall-pre-push"
     ) {
         return run_collision_cli(&subcommand, &args[1..]);
     }
@@ -1342,7 +1342,8 @@ const COLLISION_CLI_USAGE: &str = "\
 Usage:
   waylode-hook check-collisions [--repo <path>] [--paths <p1,p2>] [--json]
   waylode-hook pre-push [--repo <path>] [--paths <p1,p2>] [--json]
-  waylode-hook install-pre-push [--repo <path>]
+  waylode-hook install-pre-push [--repo <path>] [--no-activate]
+  waylode-hook uninstall-pre-push [--repo <path>]
 
 Local-only collision, declared-claim, symbol-claim, and committed-divergence gate.
 Zero network calls. Exits 0 when clean, 1 on active conflicts, 2 on incomplete/failed scan.
@@ -1352,6 +1353,7 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
     let mut repo_override: Option<String> = None;
     let mut paths_filter: Vec<String> = Vec::new();
     let mut json_output = false;
+    let mut activate_hook = true;
 
     let mut iter = args.iter();
     while let Some(raw) = iter.next() {
@@ -1363,6 +1365,9 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
             }
             "--json" => {
                 json_output = true;
+            }
+            "--no-activate" if subcommand == "install-pre-push" => {
+                activate_hook = false;
             }
             "--repo" => match next_flag_value(flag, inline, &mut iter) {
                 Ok(v) => repo_override = Some(v),
@@ -1421,12 +1426,23 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
 
     if subcommand == "install-pre-push" {
         let exe = std::env::current_exe().ok();
-        return match hooks::pre_push::install_pre_push_hook(&repo_root, exe.as_deref()) {
+        return match hooks::pre_push::install_pre_push_hook_with_options(
+            &repo_root,
+            exe.as_deref(),
+            activate_hook,
+        ) {
             Ok(installed) => {
-                emit(format!(
-                    "Installed Waylode pre-push collision gate at {}\n",
-                    installed.display()
-                ));
+                if activate_hook {
+                    emit(format!(
+                        "Installed and activated Waylode pre-push collision gate at {}\n",
+                        installed.display()
+                    ));
+                } else {
+                    emit(format!(
+                        "Materialized Waylode pre-push collision gate at {} (core.hooksPath unchanged)\n",
+                        installed.display()
+                    ));
+                }
                 0
             }
             Err(err) => {
@@ -1436,10 +1452,52 @@ fn run_collision_cli(subcommand: &str, args: &[String]) -> i32 {
         };
     }
 
+    if subcommand == "uninstall-pre-push" {
+        return match hooks::pre_push::uninstall_pre_push_hook(&repo_root) {
+            Ok(Some(restored)) => {
+                emit(format!(
+                    "Uninstalled Waylode pre-push collision gate; restored core.hooksPath to {restored}\n"
+                ));
+                0
+            }
+            Ok(None) => {
+                emit(
+                    "Uninstalled Waylode pre-push collision gate; unset local core.hooksPath\n"
+                        .to_owned(),
+                );
+                0
+            }
+            Err(err) => {
+                emit_stderr(format!("waylode-hook uninstall-pre-push: {err}\n"));
+                2
+            }
+        };
+    }
+
     let filter_slice = (!paths_filter.is_empty()).then_some(paths_filter.as_slice());
-    let report = hooks::pre_push::check_collisions(
+    let ref_lines = if subcommand == "pre-push" && filter_slice.is_none() {
+        use std::io::{IsTerminal as _, Read as _};
+        if !std::io::stdin().is_terminal() {
+            let mut buf = String::new();
+            match std::io::stdin().read_to_string(&mut buf) {
+                Ok(_) => (!buf.trim().is_empty()).then_some(buf),
+                Err(err) => {
+                    emit_stderr(format!(
+                        "waylode-hook pre-push: failed to read stdin ref lines: {err}\n"
+                    ));
+                    return 2;
+                }
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let report = hooks::pre_push::check_collisions_for_push(
         &repo_root,
         filter_slice,
+        ref_lines.as_deref(),
         hooks::pre_push::DEFAULT_PRE_PUSH_BUDGET,
     );
     let code = report.exit_code();

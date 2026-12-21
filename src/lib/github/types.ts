@@ -546,6 +546,9 @@ export interface PrPlanAction {
   is_locked_in: boolean;
   delete_branch: boolean;
   reason: string;
+  depends_on: number[];
+  conflicts_with: number[];
+  in_cycle: boolean;
 }
 
 /** Mirrors `PrDryRunPlan` in src-tauri/src/github/orchestrate.rs. */
@@ -561,6 +564,13 @@ export interface PrDryRunPlan {
   duplicate_closures: number;
   skipped: number;
   actions: PrPlanAction[];
+  devmap_available: boolean;
+  dependencies: PrDependencyEdge[];
+  conflicts: PrConflictPair[];
+  cycles: number[][];
+  truncated: boolean;
+  warnings: string[];
+  order_from_cache: boolean;
 }
 
 /** Mirrors `PrExecutedAction` in src-tauri/src/github/orchestrate.rs. */

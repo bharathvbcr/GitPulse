@@ -595,31 +595,81 @@ fn record_declared_claims(state: &WorkbenchState, input: &Preparation, prepared:
         &input.task_id,
         task["item"]["description"].as_str().unwrap_or(""),
     );
-    if paths.is_empty() {
+    let symbols = super::intake::declared_symbols(&input.repo_path, &input.task_id);
+    if paths.is_empty() && symbols.is_empty() {
         return;
     }
-    let Some(common) = prepared["item"]["git_common_dir"].as_str() else {
-        log::warn!(
-            target: "workbench",
-            "declared file claims were not recorded for {}: the preparation named no git common dir",
-            input.id
-        );
-        return;
-    };
     let worktree = prepared["item"]["cwd"]
         .as_str()
         .unwrap_or(input.repo_path.as_str());
-    if let Err(error) = crate::insights::claims::declare(
-        Path::new(common),
-        &input.id,
+    let branch = prepared["item"]["head_ref"]
+        .as_str()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("HEAD");
+    if !paths.is_empty() {
+        if let Some(common) = prepared["item"]["git_common_dir"].as_str() {
+            if let Err(error) = crate::insights::claims::declare(
+                Path::new(common),
+                &input.id,
+                worktree,
+                &paths,
+                crate::insights::claims::now_ms(),
+            ) {
+                log::warn!(
+                    target: "workbench",
+                    "declared file claims were not recorded for {}: {error}",
+                    input.id
+                );
+            }
+        } else {
+            log::warn!(
+                target: "workbench",
+                "declared file claims were not recorded for {}: the preparation named no git common dir",
+                input.id
+            );
+        }
+    }
+    let agent_id = format!("run:{}", input.id);
+    if let Err(error) = crate::engine::agent_bus::register_or_update_lane(
         worktree,
+        &agent_id,
+        branch,
+        Some(worktree),
+        &[],
         &paths,
-        crate::insights::claims::now_ms(),
+        &symbols,
     ) {
         log::warn!(
             target: "workbench",
-            "declared file claims were not recorded for {}: {error}",
-            input.id
+            "declared lane claim was not recorded for {agent_id}: {error:?}"
+        );
+    }
+}
+
+/// Best-effort release of the `AgentLaneClaim` registered for a launched run.
+pub(super) fn release_declared_lane_claim(run: &Value) {
+    let Some(run_id) = run["id"].as_str().filter(|s| !s.is_empty()) else {
+        return;
+    };
+    let agent_id = format!("run:{run_id}");
+    let repo_hint = run["cwd"]
+        .as_str()
+        .filter(|s| !s.is_empty() && Path::new(s).exists())
+        .or_else(|| {
+            run["git_common_dir"]
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .and_then(|common| Path::new(common).parent().and_then(|p| p.to_str()))
+                .filter(|s| !s.is_empty() && Path::new(s).exists())
+        });
+    let Some(repo_path) = repo_hint else {
+        return;
+    };
+    if let Err(error) = crate::engine::agent_bus::release_lane(repo_path, &agent_id) {
+        log::warn!(
+            target: "workbench",
+            "declared lane claim {agent_id} could not be released: {error:?}"
         );
     }
 }
@@ -865,6 +915,9 @@ pub(super) fn cancel(state: &WorkbenchState, input: &str) -> Result<Value, Workb
         .with_store(|store| query(store, "runs.get", &json!({"id":id}).to_string()))
         .ok();
     let mut cancelled = state.with_store(|store| query(store, "runs.cancel", input))?;
+    if cancelled["item"]["state"] == "cancelled" {
+        release_declared_lane_claim(&cancelled["item"]);
+    }
     let unclaimed = before.is_some_and(|before| {
         before["item"]["state"] == "prepared" && before["item"]["owner_id"].is_null()
     });
@@ -3191,5 +3244,96 @@ mod tests {
             crate::preflight_policy::LaunchCoordinator::for_repo(canonical.to_str().unwrap())
                 .override_audit_records();
         assert!(audits.is_empty(), "no override may be recorded: {audits:?}");
+    }
+
+    #[test]
+    fn launch_registers_agent_lane_claim_with_symbols_triggers_preflight_and_releases_on_cancel() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // Initialize per-repo dc-store with planned_symbols for `task` (symbol-only scope).
+        let db = crate::tasks::store_path(root.to_str().unwrap());
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = dc_store::Store::open(&db).unwrap();
+        crate::tasks::plant_task::plant(
+            &store,
+            "task",
+            "ready",
+            r#"{"planned_symbols":["auth::verify_token","session::refresh"]}"#,
+        );
+        drop(store);
+
+        // Prepare a worktree launch for `task`; record_declared_claims should register
+        // `run:sym-run-1` as an AgentLaneClaim carrying `claimed_symbols`.
+        let input = with_worktree(&root, "sym-run-1");
+        let prepared = state
+            .request("runs.prepare_terminal", &input.to_string())
+            .unwrap();
+        assert_eq!(prepared["item"]["state"], "prepared");
+
+        let lanes =
+            crate::engine::agent_bus::list_live_lanes(root.to_str().unwrap()).expect("live lanes");
+        let lane = lanes
+            .iter()
+            .find(|l| l.agent_id == "run:sym-run-1")
+            .expect("AgentLaneClaim registered for launched run");
+        assert!(
+            lane.claimed_symbols
+                .iter()
+                .any(|s| s == "auth::verify_token"),
+            "expected auth::verify_token in {:?}",
+            lane.claimed_symbols
+        );
+
+        // Layer 1 preflight for an overlapping symbol from another run must block.
+        let conflict = crate::engine::agent_bus::evaluate_launch_preflight(
+            &crate::engine::agent_bus::LaunchPreflightRequest {
+                repo_path: root.to_str().unwrap().to_string(),
+                checkout_path: Some(root.to_str().unwrap().to_string()),
+                target_branch: None,
+                candidate_files: Vec::new(),
+                candidate_symbols: vec!["auth::verify_token".to_string()],
+                scope_source: crate::preflight_policy::PreflightScopeSource::Explicit,
+                exclude_agent_id: None,
+                exclude_session_id: None,
+                exclude_run_id: Some("sym-run-2".to_string()),
+                isolate_worktree: true,
+            },
+        )
+        .expect("preflight");
+        assert!(
+            conflict.blocked,
+            "overlapping symbol claim must block Layer 1 preflight: {conflict:?}"
+        );
+        assert!(
+            conflict.holding_lanes.iter().any(|h| h == "run:sym-run-1"),
+            "expected run:sym-run-1 in holding_lanes: {:?}",
+            conflict.holding_lanes
+        );
+
+        // Cancelling the run releases `run:sym-run-1` from agent_bus.
+        let cancelled = state
+            .request(
+                "runs.cancel",
+                &json!({
+                    "id": "sym-run-1",
+                    "request_id": "cancel-sym-run-1",
+                    "expected_revision": 1
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(cancelled["item"]["state"], "cancelled");
+
+        let after_lanes =
+            crate::engine::agent_bus::list_live_lanes(root.to_str().unwrap()).expect("live lanes");
+        assert!(
+            !after_lanes.iter().any(|l| l.agent_id == "run:sym-run-1"),
+            "cancelled run lane claim must be released: {after_lanes:?}"
+        );
     }
 }

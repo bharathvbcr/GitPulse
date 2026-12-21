@@ -84,6 +84,7 @@ pub(crate) fn prepare_params(
     id: &str,
     max_continuations: Option<u32>,
     isolation: Option<&crate::isolation::policy::IsolationPolicy>,
+    git_hooks_path: Option<&str>,
 ) -> Value {
     let request_id = format!("managed_launch_{id}");
     let expected_revision = terminal_launch::PREPARED_REVISION;
@@ -99,6 +100,9 @@ pub(crate) fn prepare_params(
         isolation.filter(|p| p.posture != crate::isolation::policy::IsolationPosture::Native)
     {
         params["isolation"] = json!(policy);
+    }
+    if let Some(hooks_path) = git_hooks_path.map(str::trim).filter(|s| !s.is_empty()) {
+        params["git_hooks_path"] = json!(hooks_path);
     }
     params
 }
@@ -261,7 +265,10 @@ fn release_unclaimed(state: &WorkbenchState, id: &str, error: WorkbenchError) ->
         "expected_revision": revision,
     });
     match state.with_store(|store| query(store, "runs.cancel", &cancel.to_string())) {
-        Ok(_) => error,
+        Ok(_) => {
+            terminal_launch::release_declared_lane_claim(&row["item"]);
+            error
+        }
         // The attempt is still real and still holds the slot. Saying so beats
         // a clean-looking error that leaves the reader wondering why the next
         // launch is refused as "repository busy".
@@ -306,6 +313,15 @@ fn attribute(state: &WorkbenchState, error: WorkbenchError) -> WorkbenchError {
     )
 }
 
+const MANAGED_CAP_GIT_HOOKS_PATH: &str = "git_hooks_path";
+
+fn collision_hooks_path(env: &[(String, String)]) -> Option<&str> {
+    env.iter()
+        .find(|(k, _)| k == super::terminal_command::COLLISION_HOOKS_PATH_ENV)
+        .map(|(_, v)| v.as_str().trim())
+        .filter(|v| !v.is_empty())
+}
+
 fn launch_with(
     state: &WorkbenchState,
     input: &str,
@@ -313,7 +329,18 @@ fn launch_with(
     observe: impl FnOnce(u32) -> Result<String, String>,
 ) -> Result<Value, WorkbenchError> {
     let isolation_policy = crate::isolation::effective::effective_isolation_policy();
-    launch_with_policy(state, input, isolation_policy, call, observe)
+    let supports_git_hooks_path = state
+        .worker_handshake()
+        .ok()
+        .is_some_and(|hello| hello.supports_managed_capability(MANAGED_CAP_GIT_HOOKS_PATH));
+    launch_with_policy_and_caps(
+        state,
+        input,
+        isolation_policy,
+        supports_git_hooks_path,
+        call,
+        observe,
+    )
 }
 
 /// Applies provider collision-gate setup (resolving `waylode-hook` and
@@ -342,10 +369,22 @@ pub(crate) fn apply_managed_collision_gate(item: &Value) -> Vec<(String, String)
     )
 }
 
+#[cfg(test)]
 fn launch_with_policy(
     state: &WorkbenchState,
     input: &str,
     isolation_policy: Result<crate::isolation::policy::IsolationPolicy, String>,
+    call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
+    observe: impl FnOnce(u32) -> Result<String, String>,
+) -> Result<Value, WorkbenchError> {
+    launch_with_policy_and_caps(state, input, isolation_policy, true, call, observe)
+}
+
+fn launch_with_policy_and_caps(
+    state: &WorkbenchState,
+    input: &str,
+    isolation_policy: Result<crate::isolation::policy::IsolationPolicy, String>,
+    supports_git_hooks_path: bool,
     mut call: impl FnMut(&str, Value) -> Result<Value, WorkbenchError>,
     observe: impl FnOnce(u32) -> Result<String, String>,
 ) -> Result<Value, WorkbenchError> {
@@ -364,12 +403,15 @@ fn launch_with_policy(
     let delegated_isolation = (isolation_policy.posture
         != crate::isolation::policy::IsolationPosture::Native)
         .then_some(&isolation_policy);
-    let _collision_env = apply_managed_collision_gate(&row["item"]);
+    let collision_env = apply_managed_collision_gate(&row["item"]);
+    let git_hooks_path = supports_git_hooks_path
+        .then(|| collision_hooks_path(&collision_env))
+        .flatten();
     // Stable for this attempt across UI reloads. The store forbids repeating a
     // consumed claim; only the owning live Manvi session can recover this call.
     let prepared = match call(
         "work.runs.managed.prepare",
-        prepare_params(&id, max_continuations, delegated_isolation),
+        prepare_params(&id, max_continuations, delegated_isolation, git_hooks_path),
     ) {
         Ok(prepared) => prepared,
         Err(error) => return Err(release_unclaimed(state, &id, error)),
@@ -542,6 +584,7 @@ pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, Workben
         ));
     }
     let res = state.worker_call_current("work.runs.managed.stop", json!({"id":id}))?;
+    terminal_launch::release_declared_lane_claim(&row["item"]);
     if let Some(cwd) = row["item"]["cwd"].as_str().filter(|s| !s.is_empty()) {
         let _ = crate::engine::agent_bus::deregister_peer(cwd, &id);
     }
@@ -2211,7 +2254,7 @@ rl.on("line", (line) => {
 
         // 1. prepare_params omits "isolation" for Native, includes it for Contained/Container.
         let native = IsolationPolicy::default();
-        assert!(prepare_params("run", None, Some(&native))
+        assert!(prepare_params("run", None, Some(&native), None)
             .get("isolation")
             .is_none());
         let contained = IsolationPolicy {
@@ -2223,7 +2266,7 @@ rl.on("line", (line) => {
             },
             ..IsolationPolicy::default()
         };
-        let params = prepare_params("run", None, Some(&contained));
+        let params = prepare_params("run", None, Some(&contained), None);
         assert_eq!(params["isolation"]["posture"], "contained");
         assert_eq!(params["isolation"]["egress"]["mode"], "allowlist");
 
@@ -2637,5 +2680,110 @@ rl.on("line", (line) => {
         );
         assert!(shim_dir.join("pre-push").is_file());
         assert_eq!(std::fs::read_to_string(&tracked).unwrap(), original);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn launch_with_policy_forwards_git_hooks_path_when_manvi_advertises_capability() {
+        use crate::isolation::policy::IsolationPolicy;
+        use std::os::unix::fs::PermissionsExt as _;
+
+        let dir = tempfile::tempdir().unwrap();
+        let (state, root) = prepared_attempt(dir.path(), "codex");
+        let stub_hook = dir.path().join("waylode-hook");
+        std::fs::write(&stub_hook, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&stub_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let prev_hook = std::env::var_os("WAYLODE_HOOK_PATH");
+        std::env::set_var("WAYLODE_HOOK_PATH", &stub_hook);
+
+        let expected_shim = crate::hooks::pre_push::shim_hooks_dir(&root)
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let pid = std::process::id();
+        let birth = process_birth::read(pid).unwrap();
+
+        let mut seen_hooks_path: Option<String> = None;
+        let result = launch_with_policy_and_caps(
+            &state,
+            r#"{"id":"run"}"#,
+            Ok(IsolationPolicy::default()),
+            true,
+            |op, params| match op {
+                "work.runs.managed.prepare" => {
+                    seen_hooks_path = params
+                        .get("git_hooks_path")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned);
+                    state.with_store(|store| {
+                        query(
+                            store,
+                            "runs.claim",
+                            &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                        )
+                    })?;
+                    Ok(json!({
+                        "protocol_version": 2,
+                        "id": "run",
+                        "owner_id": "owner",
+                        "session_id": "session",
+                        "process_id": pid,
+                        "phase": "awaiting_activation",
+                    }))
+                }
+                "work.runs.managed.activate" => Ok(json!({"ok": true})),
+                other => panic!("unexpected op {other}"),
+            },
+            |_| Ok(birth.clone()),
+        );
+        assert!(result.is_ok(), "launch failed: {result:?}");
+        assert_eq!(
+            seen_hooks_path.as_deref(),
+            Some(expected_shim.as_str()),
+            "launch_with_policy must forward materialized WAYLODE_COLLISION_HOOKS_PATH as git_hooks_path"
+        );
+
+        // When Manvi does not advertise `git_hooks_path`, the field is omitted for backward compatibility.
+        let dir2 = tempfile::tempdir().unwrap();
+        let (state2, _root2) = prepared_attempt(dir2.path(), "codex");
+        let mut omitted_when_unsupported = false;
+        let result2 = launch_with_policy_and_caps(
+            &state2,
+            r#"{"id":"run"}"#,
+            Ok(IsolationPolicy::default()),
+            false,
+            |op, params| match op {
+                "work.runs.managed.prepare" => {
+                    omitted_when_unsupported = params.get("git_hooks_path").is_none();
+                    state2.with_store(|store| {
+                        query(
+                            store,
+                            "runs.claim",
+                            &json!({"id":"run","request_id":"claim","expected_revision":1,"kind":"managed","owner_id":"owner","session_id":"session"}).to_string(),
+                        )
+                    })?;
+                    Ok(json!({
+                        "protocol_version": 2,
+                        "id": "run",
+                        "owner_id": "owner",
+                        "session_id": "session",
+                        "process_id": pid,
+                        "phase": "awaiting_activation",
+                    }))
+                }
+                "work.runs.managed.activate" => Ok(json!({"ok": true})),
+                other => panic!("unexpected op {other}"),
+            },
+            |_| Ok(birth.clone()),
+        );
+        match prev_hook {
+            Some(v) => std::env::set_var("WAYLODE_HOOK_PATH", v),
+            None => std::env::remove_var("WAYLODE_HOOK_PATH"),
+        }
+        assert!(result2.is_ok(), "launch without cap failed: {result2:?}");
+        assert!(
+            omitted_when_unsupported,
+            "git_hooks_path must be omitted when Manvi does not advertise the capability"
+        );
     }
 }

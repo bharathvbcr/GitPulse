@@ -239,7 +239,7 @@ impl Default for LandQueueConfig {
             plan_budget_ms: DEFAULT_PLAN_BUDGET_MS,
             scratch_pool_capacity: DEFAULT_SCRATCH_POOL_CAPACITY,
             parallel_bisect_min_free_bytes: LOW_DISK_FLOOR,
-            speculative_lookahead: true,
+            speculative_lookahead: false,
         }
     }
 }
@@ -1023,6 +1023,7 @@ impl QueueEntry {
     }
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativeJob {
     repo: PathBuf,
     base_tip: String,
@@ -1032,6 +1033,7 @@ struct SpeculativeJob {
     handle: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
+#[cfg(feature = "research-speculative-train")]
 #[derive(Default)]
 struct ActiveSpeculationState {
     lookahead: Option<Arc<SpeculativeJob>>,
@@ -1044,6 +1046,7 @@ struct Lane {
     cv: Condvar,
     max_size: Mutex<usize>,
     conflict_cache: Mutex<ConflictVerdictCache>,
+    #[cfg(feature = "research-speculative-train")]
     active_speculation: Mutex<ActiveSpeculationState>,
 }
 
@@ -1818,6 +1821,13 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
     ) -> ResolvedSpeculativeSettings {
+        if !crate::engine::research_runtime::is_speculative_train_active() {
+            return ResolvedSpeculativeSettings {
+                speculative_train_enabled: false,
+                speculative_train_depth: 1,
+                speculative_lookahead: false,
+            };
+        }
         let mut resolved = if self.use_runtime_config {
             let host = crate::tool_config::land_queue();
             ResolvedSpeculativeSettings {
@@ -2016,6 +2026,7 @@ impl LandQueueRegistry {
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn arm_speculation(
         registry: &RegistryRef,
         lane: &Arc<Lane>,
@@ -2046,6 +2057,7 @@ impl LandQueueRegistry {
         Self::maybe_spawn_speculative_worker(registry, lane);
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn maybe_spawn_speculative_worker(registry: &RegistryRef, lane: &Arc<Lane>) {
         if registry.is_closed() {
             return;
@@ -2124,12 +2136,27 @@ impl LandQueueRegistry {
         }
     }
 
+    #[cfg(not(feature = "research-speculative-train"))]
+    #[inline]
+    fn maybe_spawn_speculative_worker(_registry: &RegistryRef, _lane: &Arc<Lane>) {}
+
+    #[cfg(feature = "research-speculative-train")]
     fn run_speculative_prefix(
         &self,
         lane: &Arc<Lane>,
         job: &Arc<SpeculativeJob>,
         snapshot: Vec<Arc<QueueEntry>>,
     ) {
+        let spec_started = Instant::now();
+        let mut soak_detail = std::collections::BTreeMap::new();
+        soak_detail.insert(
+            "snapshot_len".to_string(),
+            serde_json::json!(snapshot.len()),
+        );
+        soak_detail.insert(
+            "target_branch".to_string(),
+            serde_json::json!(lane.key.target_branch),
+        );
         let is_invalidated = |allow_expected_tip: bool| -> bool {
             if job.cancel_discard.load(Ordering::Acquire)
                 || self.is_closed()
@@ -2244,6 +2271,15 @@ impl LandQueueRegistry {
             if report.verified {
                 if let Some(outcome) = verify_outcome {
                     let _ = scoped_cache.insert(&tree_oid, policy, &runner_fp, outcome);
+                    let elapsed_ms = u64::try_from(spec_started.elapsed().as_millis()).unwrap_or(0);
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        &job.repo,
+                        "land_queue.speculative_lookahead",
+                        "applied",
+                        elapsed_ms,
+                        0,
+                        soak_detail,
+                    );
                 }
             }
         }
@@ -2283,13 +2319,17 @@ impl LandQueueRegistry {
     }
 
     fn run_lane(registry: RegistryRef, lane: Arc<Lane>) {
+        #[cfg(feature = "research-speculative-train")]
         let mut prefetched_spec: Option<SpeculativePrepared> = None;
+        #[cfg(feature = "research-speculative-train")]
         let mut pending_invalidation_batches: VecDeque<(Vec<Arc<QueueEntry>>, usize)> =
             VecDeque::new();
+        #[cfg(feature = "research-speculative-train")]
         let mut pipeline = SpeculativeTrainPipeline::new();
 
         loop {
             let started = Instant::now();
+            #[cfg(feature = "research-speculative-train")]
             let outcome = if let Some(spec) = prefetched_spec.take() {
                 let exec_lock = registry.lane_exec_lock(&lane.key);
                 let _lane_guard = exec_lock
@@ -2332,12 +2372,27 @@ impl LandQueueRegistry {
                     &mut pipeline,
                 )
             };
+            #[cfg(not(feature = "research-speculative-train"))]
+            let outcome = {
+                let Some(mut batch) = registry.collect_batch(&lane) else {
+                    disarm_speculation(&lane, true);
+                    return;
+                };
+                registry.order_batch_by_devmap(&lane.key, &mut batch);
+                let exec_lock = registry.lane_exec_lock(&lane.key);
+                let _lane_guard = exec_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry.execute_batch_with_speculation(&registry, &lane, batch, 0, 0)
+            };
             disarm_speculation(&lane, false);
             let took = started.elapsed();
 
+            #[cfg(feature = "research-speculative-train")]
             pipeline.drain_reclaimed_into(&mut pending_invalidation_batches);
             match outcome {
                 BatchExecutionNext::None => {}
+                #[cfg(feature = "research-speculative-train")]
                 BatchExecutionNext::PromotedSpeculative(spec) => {
                     prefetched_spec = Some(*spec);
                 }
@@ -2360,6 +2415,7 @@ impl LandQueueRegistry {
     /// empty, waiting up to `stop_waiting`, `abort_flag`, or `window` for
     /// speculative coalescing. Canceled queued entries are skipped and delivered
     /// `LandError::Canceled` after releasing `lane.queue`.
+    #[cfg(feature = "research-speculative-train")]
     fn collect_speculative_batch(
         &self,
         lane: &Arc<Lane>,
@@ -2625,6 +2681,7 @@ impl LandQueueRegistry {
         Some(batch)
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn execute_speculative_or_rebuild(
         &self,
         reg_ref: &RegistryRef,
@@ -2903,8 +2960,10 @@ impl LandQueueRegistry {
         batch: Vec<Arc<QueueEntry>>,
         speculative_hits: usize,
         train_invalidations: usize,
-        pipeline: &mut SpeculativeTrainPipeline,
+        #[cfg(feature = "research-speculative-train")] pipeline: &mut SpeculativeTrainPipeline,
     ) -> BatchExecutionNext {
+        #[cfg(not(feature = "research-speculative-train"))]
+        let _ = reg_ref;
         if batch.is_empty() {
             return BatchExecutionNext::None;
         }
@@ -2934,8 +2993,11 @@ impl LandQueueRegistry {
         let mut cas_attempts = 0usize;
         let mut bisection_steps = 0usize;
         let mut tree_verify_cache_hits = 0usize;
+        #[cfg(feature = "research-speculative-train")]
         let mut front_succeeded_cleanly = false;
+        #[cfg(feature = "research-speculative-train")]
         let mut front_published_tip: Option<String> = None;
+        #[cfg(feature = "research-speculative-train")]
         let allow_speculation = self.effective_speculative_depth(&repo, &key.target_branch) > 1
             && !pipeline.has_reclaimed()
             && !batch
@@ -3260,6 +3322,7 @@ impl LandQueueRegistry {
 
                 // Launch bounded speculative train pipeline on top of the in-flight
                 // candidate tip while the front full batch verifies.
+                #[cfg(feature = "research-speculative-train")]
                 if allow_speculation
                     && !pipeline.has_active_slots()
                     && sub.bisection_depth == 0
@@ -3298,6 +3361,7 @@ impl LandQueueRegistry {
                         .cloned();
                     if let Some(err) = cached_err {
                         drop(ticket_guard);
+                        #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(lane);
                         auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                         if attempt.members.len() > 1 && self.can_parallel_bisect(&repo) {
@@ -3365,6 +3429,7 @@ impl LandQueueRegistry {
                         }
                         continue;
                     }
+                    #[cfg(feature = "research-speculative-train")]
                     if !allow_speculation {
                         Self::arm_speculation(reg_ref, lane, &repo, &tip, &attempt.cur_tip);
                     }
@@ -3388,6 +3453,7 @@ impl LandQueueRegistry {
                         }
                         Err(err) => {
                             drop(ticket_guard);
+                            #[cfg(feature = "research-speculative-train")]
                             pipeline.abort_and_drain(lane);
                             auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                             if let Some(ref tree_oid) = candidate_tree_oid {
@@ -3487,6 +3553,7 @@ impl LandQueueRegistry {
                     });
                     if !decision.allowed {
                         drop(ticket_guard);
+                        #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(lane);
                         auto_resolved_attempted.extend(&attempt.auto_resolved_members);
                         let err = LandError::Failed {
@@ -3593,8 +3660,11 @@ impl LandQueueRegistry {
                             && pending.is_empty()
                             && planned_groups.is_empty()
                         {
-                            front_succeeded_cleanly = true;
-                            front_published_tip = Some(attempt.cur_tip.clone());
+                            #[cfg(feature = "research-speculative-train")]
+                            {
+                                front_succeeded_cleanly = true;
+                                front_published_tip = Some(attempt.cur_tip.clone());
+                            }
                         }
                         for (orig_idx, step_res) in attempt.steps {
                             if finalized_set.contains(&orig_idx) {
@@ -3646,6 +3716,7 @@ impl LandQueueRegistry {
                         }
                     }
                     PublishOutcome::LostCas(reason) => {
+                        #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(lane);
                         sub.indices.retain(|idx| !finalized_set.contains(idx));
                         sub.rebuilds += 1;
@@ -3700,6 +3771,7 @@ impl LandQueueRegistry {
                         pending.push_front(sub);
                     }
                     PublishOutcome::Rejected(reason) => {
+                        #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(lane);
                         let allow_bisect = attempt
                             .members
@@ -3774,6 +3846,7 @@ impl LandQueueRegistry {
                         }
                     }
                     PublishOutcome::Failed(err) => {
+                        #[cfg(feature = "research-speculative-train")]
                         pipeline.abort_and_drain(lane);
                         bisect_or_fail_sub_batch(
                             &sub,
@@ -3820,15 +3893,20 @@ impl LandQueueRegistry {
 
         // Reconcile the bounded speculative train pipeline against the front
         // batch's real outcome.
-        let published_tip = if front_succeeded_cleanly {
-            front_published_tip.as_deref()
-        } else {
-            None
-        };
-        pipeline.promote_head_or_invalidate(reg_ref, lane, &repo, published_tip)
+        #[cfg(feature = "research-speculative-train")]
+        {
+            let published_tip = if front_succeeded_cleanly {
+                front_published_tip.as_deref()
+            } else {
+                None
+            };
+            return pipeline.promote_head_or_invalidate(reg_ref, lane, &repo, published_tip);
+        }
+        #[cfg(not(feature = "research-speculative-train"))]
+        BatchExecutionNext::None
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "research-speculative-train"))]
     fn run_speculative_slot(
         &self,
         lane: &Arc<Lane>,
@@ -3848,6 +3926,7 @@ impl LandQueueRegistry {
         )
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[allow(clippy::too_many_arguments)]
     fn run_speculative_slot_in_pipeline(
         &self,
@@ -5720,10 +5799,12 @@ fn plan_remaining_lanes(
     plan_batches_from_report(remaining, oid_to_indices, report)
 }
 
-/// Lightweight post-plan invariant validator ensuring every directed dependency edge
-/// (`"a_calls_b"` / `"b_calls_a"`) places the callee in a strictly earlier compatible
-/// batch than the caller. Fails closed if an older `devmap-serve` binary or a regressed
-/// vendor sync ever returns an inverted batch order.
+/// Lightweight post-plan invariant validator ensuring every unmarked directed dependency
+/// edge (`"a_calls_b"` / `"b_calls_a"`) places the callee in a strictly earlier compatible
+/// batch than the caller, and every intentionally broken cycle back-edge (`cycle_break_edge`)
+/// still keeps callee and caller in distinct batches. Fails closed if an older `devmap-serve`
+/// binary or a regressed vendor sync ever returns an inverted unmarked batch order or a
+/// same-batch cycle collision.
 fn validate_dependency_batch_order(
     report: &devmap_query::MergeQueuePlanReport,
 ) -> Result<(), String> {
@@ -5741,6 +5822,13 @@ fn validate_dependency_batch_order(
             _ => continue,
         };
         match (target_batch.get(callee), target_batch.get(caller)) {
+            (Some(&callee_batch), Some(&caller_batch)) if edge.cycle_break_edge => {
+                if callee_batch == caller_batch {
+                    return Err(format!(
+                        "merge-queue plan violated dependency order: cycle-break edge between callee `{callee}` and caller `{caller}` placed both in batch {callee_batch}; falling back to FIFO order"
+                    ));
+                }
+            }
             (Some(&callee_batch), Some(&caller_batch)) if callee_batch < caller_batch => {}
             (Some(&callee_batch), Some(&caller_batch)) => {
                 return Err(format!(
@@ -5935,6 +6023,33 @@ struct ScratchVerifyResult {
     cache_hit: bool,
 }
 
+/// Records the Study 009b `land_queue.speculative_train` soak event for one
+/// joined speculative slot: `applied` when it is promoted, `fallback` when it
+/// is invalidated and its batch is reclaimed for a full rebuild.
+#[cfg(feature = "research-speculative-train")]
+fn record_speculative_train_event(repo: &Path, lane: &Lane, batch_len: usize, applied: bool) {
+    let mut detail = std::collections::BTreeMap::new();
+    detail.insert("batch_len".to_string(), serde_json::json!(batch_len));
+    detail.insert(
+        "target_branch".to_string(),
+        serde_json::json!(lane.key.target_branch),
+    );
+    let (outcome, fallback_count) = if applied {
+        ("applied", 0)
+    } else {
+        ("fallback", 1)
+    };
+    crate::engine::research_runtime::on_land_queue_speculative_event(
+        repo,
+        "land_queue.speculative_train",
+        outcome,
+        0,
+        fallback_count,
+        detail,
+    );
+}
+
+#[cfg(feature = "research-speculative-train")]
 fn register_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
     let mut active = lane
         .active_speculation
@@ -5943,6 +6058,7 @@ fn register_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
     active.train_stops.push(Arc::clone(stop));
 }
 
+#[cfg(feature = "research-speculative-train")]
 fn unregister_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
     let mut active = lane
         .active_speculation
@@ -5953,6 +6069,7 @@ fn unregister_train_stop(lane: &Lane, stop: &Arc<AtomicBool>) {
         .retain(|existing| !Arc::ptr_eq(existing, stop));
 }
 
+#[cfg(feature = "research-speculative-train")]
 fn cancel_speculation_if_active(lane: &Lane) {
     let (job, stops) = {
         let active = lane
@@ -5972,6 +6089,11 @@ fn cancel_speculation_if_active(lane: &Lane) {
     }
 }
 
+#[cfg(not(feature = "research-speculative-train"))]
+#[inline]
+fn cancel_speculation_if_active(_lane: &Lane) {}
+
+#[cfg(feature = "research-speculative-train")]
 fn disarm_speculation(lane: &Lane, discard: bool) {
     let (job, stops) = {
         let mut active = lane
@@ -6006,6 +6128,10 @@ fn disarm_speculation(lane: &Lane, discard: bool) {
         }
     }
 }
+
+#[cfg(not(feature = "research-speculative-train"))]
+#[inline]
+fn disarm_speculation(_lane: &Lane, _discard: bool) {}
 
 struct SubBatch {
     indices: Vec<usize>,
@@ -6085,6 +6211,7 @@ fn finalize_prefix_and_queue_dependents(
     }
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct PreparedAttempt {
     cur_tip: String,
     members: Vec<usize>,
@@ -6099,33 +6226,42 @@ struct PreparedAttempt {
     quarantine: QuarantineSession,
 }
 
+#[cfg(feature = "research-speculative-train")]
 enum SpeculativePrepOutcome {
     Ready(Box<PreparedAttempt>),
     NeedsFullExecution,
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativePrepared {
     batch: Vec<Arc<QueueEntry>>,
     base_tip: String,
     prepared: SpeculativePrepOutcome,
 }
 
+#[cfg(feature = "research-speculative-train")]
 type SpeculativeCandidateChain = Arc<Mutex<Option<(String, Vec<Arc<ObjectQuarantine>>)>>>;
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativeSlotHandle {
     slot_index: usize,
     base_tip: String,
+    /// Repository path the slot speculates in; keys the Study 009b soak event
+    /// recorded when the slot is promoted or invalidated.
+    repo: PathBuf,
     abort_flag: Arc<AtomicBool>,
     stop_waiting: Arc<AtomicBool>,
     candidate_chain: SpeculativeCandidateChain,
     handle: std::thread::JoinHandle<Option<SpeculativePrepared>>,
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativePipelineShared {
     generation: u64,
     slots: VecDeque<SpeculativeSlotHandle>,
 }
 
+#[cfg(feature = "research-speculative-train")]
 /// Bounded speculative merge-train coordinator owned by a lane worker across
 /// `run_lane`, `execute_batch_with_speculation`, and
 /// `execute_speculative_or_rebuild`.
@@ -6139,6 +6275,7 @@ struct SpeculativeTrainPipeline {
     reclaimed_batches: VecDeque<(Vec<Arc<QueueEntry>>, usize)>,
 }
 
+#[cfg(feature = "research-speculative-train")]
 impl SpeculativeTrainPipeline {
     fn new() -> Self {
         Self {
@@ -6253,6 +6390,7 @@ impl SpeculativeTrainPipeline {
         shared.slots.push_back(SpeculativeSlotHandle {
             slot_index,
             base_tip: spec_tip,
+            repo: repo.to_path_buf(),
             abort_flag,
             stop_waiting,
             candidate_chain,
@@ -6293,6 +6431,7 @@ impl SpeculativeTrainPipeline {
             if let Ok(Some(spec)) = slot.handle.join() {
                 drop(spec.prepared);
                 if !spec.batch.is_empty() {
+                    record_speculative_train_event(&slot.repo, lane, spec.batch.len(), false);
                     self.reclaimed_batches.push_back((spec.batch, 1));
                 }
             }
@@ -6341,9 +6480,11 @@ impl SpeculativeTrainPipeline {
         match joined {
             Ok(Some(spec)) => {
                 if spec.base_tip == published_tip && head.base_tip == published_tip {
+                    record_speculative_train_event(repo, lane, spec.batch.len(), true);
                     self.try_top_up_from_tail(reg_ref, lane, repo, &spec);
                     BatchExecutionNext::PromotedSpeculative(Box::new(spec))
                 } else {
+                    record_speculative_train_event(repo, lane, spec.batch.len(), false);
                     drop(spec.prepared);
                     let mut trailing = VecDeque::new();
                     if !spec.batch.is_empty() {
@@ -6442,6 +6583,7 @@ impl SpeculativeTrainPipeline {
 
 enum BatchExecutionNext {
     None,
+    #[cfg(feature = "research-speculative-train")]
     PromotedSpeculative(Box<SpeculativePrepared>),
 }
 
@@ -7345,10 +7487,12 @@ impl QuarantineSession {
         })
     }
 
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     fn path(&self) -> &Path {
         self.quarantine.path()
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn quarantine_chain(&self) -> Vec<Arc<ObjectQuarantine>> {
         let mut chain = Vec::with_capacity(self.parent_quarantines.len() + 1);
         chain.push(Arc::clone(&self.quarantine));
@@ -7356,6 +7500,7 @@ impl QuarantineSession {
         chain
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn alternate_objects_env(&self) -> Result<std::ffi::OsString, LandError> {
         let mut paths: Vec<&Path> = Vec::with_capacity(self.parent_quarantines.len() + 1);
         paths.push(self.quarantine.path());
@@ -7367,6 +7512,7 @@ impl QuarantineSession {
         })
     }
 
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     fn close_stream(&mut self) {
         self.stream.take();
     }
@@ -8587,6 +8733,7 @@ fn submit_with_plan_inner_with_spawner(
                 cv: Condvar::new(),
                 max_size: Mutex::new(initial_size),
                 conflict_cache: Mutex::new(initial_cache),
+                #[cfg(feature = "research-speculative-train")]
                 active_speculation: Mutex::new(ActiveSpeculationState::default()),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
@@ -8692,6 +8839,7 @@ fn enqueue_entry(
             cv: Condvar::new(),
             max_size: Mutex::new(initial_size),
             conflict_cache: Mutex::new(initial_cache),
+            #[cfg(feature = "research-speculative-train")]
             active_speculation: Mutex::new(ActiveSpeculationState::default()),
         });
         inner.lanes.insert(key.clone(), Arc::clone(&created));
@@ -12330,6 +12478,7 @@ qa = "require_full_suite"
                     caller_callee_edges: vec![],
                     merge_tree_paths: vec![],
                     dependency_direction: Some(direction.to_string()),
+                    cycle_break_edge: false,
                 }],
                 advisory_links: vec![],
                 compatible_batches: vec![
@@ -12369,6 +12518,314 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
+    #[test]
+    fn plan_batches_from_report_accepts_marked_cycle_break_edge_and_preserves_parallel_lanes() {
+        let cyc_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let cyc_c = "cccccccccccccccccccccccccccccccccccccccc".to_string();
+        let cyc_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let ind_1 = "1111111111111111111111111111111111111111".to_string();
+        let ind_2 = "2222222222222222222222222222222222222222".to_string();
+
+        let make_edge =
+            |target_a: &str, target_b: &str, direction: &str, cycle_break_edge: bool| {
+                devmap_query::MergeQueueConflictEdge {
+                    target_a: target_a.to_string(),
+                    target_b: target_b.to_string(),
+                    relation: "caller_callee_1hop".to_string(),
+                    direct_symbol_overlap: 0,
+                    path_add_add_collisions: 0,
+                    caller_callee_links: 1,
+                    git_merge_tree_conflict: false,
+                    direct_symbols: vec![],
+                    added_path_collisions: vec![],
+                    caller_callee_edges: vec![],
+                    merge_tree_paths: vec![],
+                    dependency_direction: Some(direction.to_string()),
+                    cycle_break_edge,
+                }
+            };
+
+        // 3-node cycle: cyc_c calls cyc_a (unmarked, batch 0 < batch 1),
+        //               cyc_b calls cyc_c (unmarked, batch 1 < batch 2),
+        //               cyc_a calls cyc_b (marked cycle_break_edge, batch 2 != batch 0).
+        // Plus two unrelated lanes (ind_1, ind_2) that batch in parallel in batch 0.
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 5,
+            targets_analyzed: 5,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![
+                ind_1.clone(),
+                ind_2.clone(),
+                cyc_a.clone(),
+                cyc_c.clone(),
+                cyc_b.clone(),
+            ],
+            conflict_matrix: vec![
+                make_edge(&cyc_c, &cyc_a, "a_calls_b", false),
+                make_edge(&cyc_b, &cyc_c, "a_calls_b", false),
+                make_edge(&cyc_a, &cyc_b, "a_calls_b", true),
+            ],
+            advisory_links: vec![],
+            compatible_batches: vec![
+                devmap_query::CompatibleBatch {
+                    batch_index: 0,
+                    targets: vec![ind_1.clone(), ind_2.clone(), cyc_a.clone()],
+                    max_risk_score: 50,
+                    total_risk_score: 60,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 1,
+                    targets: vec![cyc_c.clone()],
+                    max_risk_score: 40,
+                    total_risk_score: 40,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 2,
+                    targets: vec![cyc_b.clone()],
+                    max_risk_score: 40,
+                    total_risk_score: 40,
+                },
+            ],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(ind_1, vec![0]);
+        oid_to_indices.insert(ind_2, vec![1]);
+        oid_to_indices.insert(cyc_a, vec![2]);
+        oid_to_indices.insert(cyc_c, vec![3]);
+        oid_to_indices.insert(cyc_b, vec![4]);
+
+        let planned = plan_batches_from_report(&[0, 1, 2, 3, 4], oid_to_indices, report);
+        assert!(
+            planned.plan_applied,
+            "verified 3-node cycle with marked cycle_break_edge must be accepted, got degraded_reason: {:?}",
+            planned.degraded_reason
+        );
+        assert!(planned.degraded_reason.is_none());
+        assert_eq!(planned.groups, vec![vec![0, 1, 2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn plan_batches_from_report_rejects_same_batch_cycle_break_edge() {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone(), callee_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: true,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec![caller_oid.clone(), callee_oid.clone()],
+                max_risk_score: 50,
+                total_risk_score: 100,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "same-batch cycle-break edge must fail closed to FIFO"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cycle-break edge") && r.contains("batch 0")),
+            "expected same-batch cycle-break diagnostic, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
+    fn plan_batches_from_report_rejects_missing_callee_on_marked_cycle_break_edge() {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: true,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec![caller_oid.clone()],
+                max_risk_score: 50,
+                total_risk_score: 50,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "missing callee on marked cycle-break edge must fail closed to FIFO"
+        );
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("missing from compatible_batches")),
+            "expected missing-callee diagnostic, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
+    fn plan_batches_from_report_legacy_json_without_cycle_break_edge_defaults_false_and_fails_closed(
+    ) {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone(), callee_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: false,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![
+                devmap_query::CompatibleBatch {
+                    batch_index: 0,
+                    targets: vec![caller_oid.clone()],
+                    max_risk_score: 28,
+                    total_risk_score: 28,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 1,
+                    targets: vec![callee_oid.clone()],
+                    max_risk_score: 73,
+                    total_risk_score: 73,
+                },
+            ],
+        };
+
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        value["conflict_matrix"][0]
+            .as_object_mut()
+            .expect("edge object")
+            .remove("cycle_break_edge");
+        let decoded: devmap_query::MergeQueuePlanReport = serde_json::from_value(value)
+            .expect("deserialize legacy report without cycle_break_edge");
+        assert!(!decoded.conflict_matrix[0].cycle_break_edge);
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, decoded);
+        assert!(
+            !planned.plan_applied,
+            "legacy report without cycle_break_edge must still fail closed on inverted edge"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+    }
+
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn run_speculative_slot_defers_multi_batch_caller_callee_stack_to_needs_full_execution() {
         let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
@@ -13549,6 +14006,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_lookahead_pre_verifies_queued_batch_and_hits_cache_on_land() {
         let dir = init_repo();
@@ -13634,6 +14092,7 @@ qa = "require_full_suite"
         assert!(registry.tree_cache_hits() >= 1);
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_lookahead_discards_on_unexpected_tip_move_and_re_verifies() {
         let dir = init_repo();
@@ -13713,6 +14172,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn canceling_queued_request_aborts_speculative_work_cleanly() {
         let dir = init_repo();
@@ -14170,6 +14630,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure() {
         // Part A: Front batch succeeds -> speculative slot commits directly with speculative_train_hits >= 1.
@@ -15044,6 +15505,7 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn global_land_queue_resolves_tool_config_and_ci_toml_and_fails_closed_when_untrusted() {
         let serial = crate::test_support::env::env_serial();
@@ -15051,6 +15513,10 @@ qa = "require_full_suite"
         let cfg_path = cfg_dir.path().join("tools.json");
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set(
+                crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+                "1",
+            )
             .invalidating(crate::tool_config::invalidate_cache);
 
         let dir = init_repo();
@@ -15266,6 +15732,47 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(not(feature = "research-speculative-train"))]
+    #[test]
+    fn default_build_fails_closed_speculative_settings_from_tool_config_and_ci_toml() {
+        let serial = crate::test_support::env::env_serial();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set(
+                crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+                "1",
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let mut cfg = crate::tool_config::ToolConfig::default();
+        cfg.land_queue.speculative_train_enabled = true;
+        cfg.land_queue.speculative_train_depth = 4;
+        cfg.land_queue.speculative_lookahead = true;
+        crate::tool_config::save_confirmed(&cfg, &|_, _| true).expect("save tool config");
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 4\nspeculative_lookahead = true\n",
+        )
+        .unwrap();
+
+        let resolved = global_land_queue().resolve_speculative_settings(repo, "main");
+        assert!(!resolved.speculative_train_enabled);
+        assert_eq!(resolved.speculative_train_depth, 1);
+        assert!(!resolved.speculative_lookahead);
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1
+        );
+    }
+
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb() {
         fn list_pack_files(repo: &Path) -> BTreeSet<String> {
@@ -15481,6 +15988,7 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_slot_cancel_before_promotion_never_lands_and_peers_land() {
         let dir = init_repo();
@@ -15597,6 +16105,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn front_batch_failure_aborts_speculative_slot_before_parallel_bisect_without_pool_busy() {
         let dir = init_repo();
@@ -15736,6 +16245,7 @@ qa = "require_full_suite"
         assert_eq!(git(repo, &["show", "main:pb_c.txt"]), "spec c");
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_depth_3_chains_consecutive_clean_batches() {
         let dir = init_repo();
@@ -15851,6 +16361,7 @@ qa = "require_full_suite"
         assert_eq!(git(repo, &["show", "main:d3_3.txt"]), "three");
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_slot_1_invalidation_aborts_slot_2_and_delivers_all_outcomes() {
         let dir = init_repo();

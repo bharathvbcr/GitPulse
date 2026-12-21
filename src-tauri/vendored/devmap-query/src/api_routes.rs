@@ -855,7 +855,6 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
     }
 
     json!({
-        "index_state": devmap_store::IndexState::Ready.as_str(),
         "routes": routes,
         "count": rows.len(),
         "scan": report.to_json(),
@@ -964,7 +963,6 @@ pub fn shape_check(
     };
     if !has_match {
         return json!({
-            "index_state": devmap_store::IndexState::Ready.as_str(),
             "checks": [],
             "mismatch_count": 0,
             "mismatches": [],
@@ -1053,16 +1051,23 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
         .filter(|c| c["mismatch"] == json!(true))
         .cloned()
         .collect();
-    json!({
-        "index_state": mapped
-            .get("index_state")
-            .and_then(Value::as_str)
-            .unwrap_or(devmap_store::IndexState::Ready.as_str()),
+    let mut out = json!({
         "checks": checks,
         "mismatch_count": mismatches.len(),
         "mismatches": mismatches,
         "scan": mapped["scan"],
-    })
+    });
+    if let Some(state) = mapped
+        .get("index_state")
+        .and_then(Value::as_str)
+        .filter(|s| *s != devmap_store::IndexState::Ready.as_str())
+    {
+        out["index_state"] = json!(state);
+        if let Some(rec) = mapped.get("recovery_action").filter(|v| v.is_object()) {
+            out["recovery_action"] = rec.clone();
+        }
+    }
+    out
 }
 
 fn strip_http_verb(raw: &str) -> &str {
@@ -1225,11 +1230,7 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         risk_band(consumers.len(), mismatches.len(), scan_complete)
     };
 
-    json!({
-        "index_state": mapped
-            .get("index_state")
-            .and_then(Value::as_str)
-            .unwrap_or(devmap_store::IndexState::Ready.as_str()),
+    let mut out = json!({
         "route": route["path"],
         "route_id": route["id"],
         "verb": route["verb"],
@@ -1243,7 +1244,18 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         "risk": risk,
         "risk_reason": reason,
         "scan": mapped["scan"],
-    })
+    });
+    if let Some(state) = mapped
+        .get("index_state")
+        .and_then(Value::as_str)
+        .filter(|s| *s != devmap_store::IndexState::Ready.as_str())
+    {
+        out["index_state"] = json!(state);
+        if let Some(rec) = mapped.get("recovery_action").filter(|v| v.is_object()) {
+            out["recovery_action"] = rec.clone();
+        }
+    }
+    out
 }
 
 /// The `api_impact` answer for a target no route matches, with the close
@@ -1262,7 +1274,6 @@ fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
     let suggestions = crate::recovery::suggest_routes(all_routes, target);
     let recovery = crate::recovery::route_not_found_hint(target, suggestions);
     json!({
-        "index_state": devmap_store::IndexState::Ready.as_str(),
         "route": target,
         "found": false,
         "consumers": [],
@@ -1531,9 +1542,30 @@ pub fn route_map_from_store(
     filter: Option<&str>,
 ) -> anyhow::Result<Value> {
     budget.cancel.check()?;
-    store
-        .latest_generation_id()?
-        .ok_or_else(|| anyhow::anyhow!("no committed generation: run `devmap build` first"))?;
+    if store.latest_generation_id()?.is_none() {
+        let mut out = json!({
+            "index_state": devmap_store::IndexState::Unbuilt.as_str(),
+            "routes": [],
+            "count": 0,
+            "scan": ScanReport::default().to_json(),
+            "capabilities": {
+                "framework_available": false,
+                "route_nodes": 0,
+                "routes_without_a_route_node": 0,
+                "middleware_available": false,
+                "routes_with_middleware": 0,
+                "routes_without_middleware_producer": 0,
+                "reason": "no committed generation: run `devmap build` first",
+            },
+        });
+        if let Ok(rec) = serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(root)) {
+            out["recovery_action"] = rec;
+        }
+        if filter.is_some() {
+            out["shown"] = json!(0);
+        }
+        return Ok(out);
+    }
 
     let (all_rows, provenance, mut line_cache) = routes_from_store(root, store, &budget.cancel)?;
     let total_count = all_rows.len();
@@ -1564,7 +1596,6 @@ pub fn route_map_from_store(
 
     if kept_rows.is_empty() {
         let mut out = json!({
-            "index_state": devmap_store::IndexState::Ready.as_str(),
             "routes": [],
             "count": total_count,
             "scan": ScanReport::default().to_json(),
@@ -1727,7 +1758,6 @@ pub fn route_map_from_store(
     }
 
     let mut out = json!({
-        "index_state": devmap_store::IndexState::Ready.as_str(),
         "routes": routes,
         "count": total_count,
         "scan": report.to_json(),
@@ -1757,6 +1787,21 @@ pub fn api_impact_from_store(
     budget: &ScanBudget,
     target: &str,
 ) -> anyhow::Result<Value> {
+    budget.cancel.check()?;
+    if store.latest_generation_id()?.is_none() {
+        let mut miss = api_impact_miss(target, &[], ScanReport::default().to_json());
+        if let Some(obj) = miss.as_object_mut() {
+            obj.insert(
+                "index_state".into(),
+                json!(devmap_store::IndexState::Unbuilt.as_str()),
+            );
+            if let Ok(rec) = serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(root))
+            {
+                obj.insert("recovery_action".into(), rec);
+            }
+        }
+        return Ok(miss);
+    }
     let mapped = route_map_from_store(root, store, budget, Some(target))?;
     let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
     if none_matched {
