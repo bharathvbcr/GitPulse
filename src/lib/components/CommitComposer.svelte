@@ -22,10 +22,16 @@
     ShieldAlert,
     Loader,
     Users,
+    Bot,
+    X,
   } from "@lucide/svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import { AGENT_COMMIT_CLEAN } from "../commit/agentCommit";
   import { isCoAuthorTrailerOnly } from "../commit/coAuthors";
+  import {
+    resolveCommitSession,
+    sessionDisplayLabel,
+  } from "../commit/sessionAttribution";
+  import { terminalSessions } from "../terminal/sessionRegistry";
   import Checkbox from "./Checkbox.svelte";
   import { hostPlatform } from "../stores/platformStore";
   import { shortcutTextLabel } from "../ui/platformCopy";
@@ -44,7 +50,7 @@
   } from "../codeintel/blastCompose";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
   import LazyMount from "./LazyMount.svelte";
-  import { loadBlastRadiusPanel, loadCoAuthorsPopover, loadMarkdownBody } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBlastRadiusPanel, loadCoAuthorsPopover, loadMarkdownBody } from "./lazyLoaders";
   import { tooltipWalkIncomplete } from "../codeintel/walkIncomplete";
   // The rail already derives its per-file verdict from these; the composer
   // used to re-render the raw report beside it, which is how the two came to
@@ -77,6 +83,16 @@
   const commitDraft = repoStore.commitDraft;
   let commitMessage = $derived($commitDraft);
   let isAmending = $derived($repoStore.isAmending);
+  let commitTarget = $derived($repoStore.commitTarget);
+  let selectedCommitSession = $derived($repoStore.selectedCommitSession);
+  let sessionAttribution = $derived(
+    resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath),
+  );
+  let pickerValue = $derived(
+    selectedCommitSession === "unattributed"
+      ? "unattributed"
+      : sessionAttribution.selectedSession?.sessionId ?? "unattributed",
+  );
   let includeUnstaged = $state(false);
   let skipHooks = $state(false);
   let coAuthorsOpen = $state(false);
@@ -93,14 +109,14 @@
   let isCommitting = $state(false);
   let lastVerdict = $state<PolicyVerdict | null>(null);
 
-  let quickCommit = $derived(includeUnstaged && !isAmending);
+  let quickCommit = $derived(includeUnstaged && !isAmending && commitTarget === null);
   let commitCount = $derived(quickCommit ? dirtyCount : stagedFiles.length);
   let nothingToCommit = $derived(
     quickCommit ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending,
   );
   let isTrailerOnlyAmend = $derived(isAmending && isCoAuthorTrailerOnly(commitMessage));
   let commitDisabled = $derived(
-    (!commitMessage.trim() && !isAmending) ||
+    (!commitMessage.trim() && !isAmending && commitTarget === null) ||
       isTrailerOnlyAmend ||
       conflictedCount > 0 ||
       nothingToCommit,
@@ -110,11 +126,13 @@
       ? AGENT_COMMIT_CLEAN
       : isTrailerOnlyAmend
         ? "Add a commit subject above the Co-authored-by: trailer, or clear the message to keep the existing one"
-        : isAmending && !commitMessage.trim()
-          ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
-          : quickCommit
-            ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
-            : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
+        : commitTarget
+          ? `Create ${commitTarget.kind}! commit targeting ${commitTarget.commitId.slice(0, 8)} (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+          : isAmending && !commitMessage.trim()
+            ? `Amend previous commit keeping existing message (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`
+            : quickCommit
+              ? `Stage all changes and commit (${shortcutTextLabel("⌘⇧↵", $hostPlatform.os)})`
+              : `Commit staged files (${shortcutTextLabel("⌘↵", $hostPlatform.os)})`,
   );
 
   // A1: one preview batch for staged paths — DiffFileRail reads the same store.
@@ -192,6 +210,7 @@
       includeUnstaged = false;
       skipHooks = false;
       coAuthorsOpen = false;
+      repoStore.setCommitTarget(null);
       isGenerating = false;
       generation = null;
       aiError = null;
@@ -250,6 +269,7 @@
     }
     commitDraft.set("");
     repoStore.setAmending(false);
+    repoStore.setCommitTarget(null);
     skipHooks = false;
     coAuthorsOpen = false;
     generation = null;
@@ -262,20 +282,29 @@
    */
   async function handleCommit(forceQuick = false, allowSecrets = false) {
     const message = commitMessage.trim();
-    const useQuick = (forceQuick || includeUnstaged) && !isAmending;
+    const activeTarget = commitTarget;
+    const useQuick = (forceQuick || includeUnstaged) && !isAmending && activeTarget === null;
     lastAttemptQuick = useQuick;
-    if (!message && !isAmending) return;
+    if (!message && !isAmending && activeTarget === null) return;
     if (isAmending && isCoAuthorTrailerOnly(message)) return;
     if (conflictedCount > 0) return;
     if (useQuick ? dirtyCount === 0 : stagedFiles.length === 0 && !isAmending) return;
     const epoch = tabScope.epoch;
     commitError = null;
     isCommitting = true;
+    const targetOpts = activeTarget
+      ? activeTarget.kind === "fixup"
+        ? { fixupTarget: activeTarget.commitId }
+        : { squashTarget: activeTarget.commitId }
+      : undefined;
+    const sessionContext = sessionAttribution.context;
     try {
       await finishCommit(
         useQuick
-          ? await repoStore.quickCommit(message, allowSecrets, skipHooks)
-          : await repoStore.commit(message, isAmending, allowSecrets, skipHooks),
+          ? await repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)
+          : activeTarget
+            ? await repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)
+            : await repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext),
         epoch,
       );
     } finally {
@@ -293,7 +322,7 @@
     if (isImeComposition(event)) return;
     if (!(event.metaKey || event.ctrlKey) || event.key !== "Enter") return;
     event.preventDefault();
-    if (event.shiftKey && !isAmending) {
+    if (event.shiftKey && !isAmending && commitTarget === null) {
       includeUnstaged = true;
       void handleCommit(true);
       return;
@@ -483,6 +512,32 @@
     />
   {/if}
 
+  {#if commitTarget}
+    <div
+      class="flex items-center justify-between gap-2 rounded-lg bg-background px-2.5 py-1.5 text-micro"
+      data-testid="commit-target-banner"
+    >
+      <div class="min-w-0 flex-1 truncate">
+        <span class="font-mono font-semibold text-accent">{commitTarget.kind}!</span>
+        <span class="ml-1 font-mono text-textMuted">{commitTarget.commitId.slice(0, 8)}</span>
+        {#if commitTarget.summary}
+          <span class="ml-1 text-textPrimary">{commitTarget.summary}</span>
+        {/if}
+      </div>
+      <button
+        type="button"
+        onclick={() => repoStore.setCommitTarget(null)}
+        aria-label="Clear {commitTarget.kind} target"
+        title="Cancel {commitTarget.kind}! commit"
+        data-testid="commit-target-dismiss"
+        class="gp-icon-btn shrink-0"
+        data-size="sm"
+      >
+        <X size={11} />
+      </button>
+    </div>
+  {/if}
+
   <textarea
     bind:this={messageEl}
     value={commitMessage}
@@ -490,9 +545,13 @@
     onkeydown={onMessageKeydown}
     aria-label="Commit message"
     aria-describedby={keysId}
-    placeholder={isAmending
-      ? "Keep existing message (--no-edit), or type a new message…"
-      : "Commit message (e.g. feat: add auth)…"}
+    placeholder={commitTarget
+      ? commitTarget.kind === "fixup"
+        ? "Optional note (leave empty for automatic fixup! message)…"
+        : "Optional additional message (leave empty for --no-edit)…"
+      : isAmending
+        ? "Keep existing message (--no-edit), or type a new message…"
+        : "Commit message (e.g. feat: add auth)…"}
     rows="3"
     class="gp-field-multi w-full resize-none font-mono"
   ></textarea>
@@ -623,7 +682,11 @@
         <Checkbox
           label="Amend"
           checked={isAmending}
-          onchange={(next) => repoStore.setAmending(next)}
+          disabled={commitTarget !== null}
+          onchange={(next) => {
+            if (next) repoStore.setCommitTarget(null);
+            repoStore.setAmending(next);
+          }}
         />
       </span>
       <span
@@ -634,7 +697,7 @@
           label="Include unstaged"
           ariaLabel="Include unstaged files in this commit"
           checked={includeUnstaged}
-          disabled={isAmending}
+          disabled={isAmending || commitTarget !== null}
           onchange={(next) => (includeUnstaged = next)}
         />
       </span>
@@ -657,6 +720,41 @@
           --no-verify
         </span>
       {/if}
+      <label
+        class="inline-flex max-w-full min-w-0 items-center gap-1 rounded-full bg-background px-2 py-0.5 text-micro {sessionAttribution.ambiguous
+          ? 'text-warn'
+          : sessionAttribution.context
+            ? 'text-textPrimary'
+            : 'text-textMuted'}"
+        title={sessionAttribution.ambiguous
+          ? "Multiple agent sessions are running in this checkout — pick one or leave unattributed"
+          : sessionAttribution.context
+            ? `Commits will be attributed to ${sessionAttribution.selectedSession ? sessionDisplayLabel(sessionAttribution.selectedSession) : sessionAttribution.context.sessionId}`
+            : "Commits will be recorded without agent session attribution"}
+        data-testid="commit-session-chip"
+      >
+        <Bot size={11} class="shrink-0" aria-hidden="true" />
+        <select
+          aria-label="Commit session attribution"
+          data-testid="commit-session-picker"
+          class="gp-select min-w-0 max-w-44 truncate text-micro"
+          data-size="sm"
+          value={pickerValue}
+          onchange={(e) => {
+            const next = (e.currentTarget as HTMLSelectElement).value;
+            repoStore.setSelectedCommitSession(next === "unattributed" ? "unattributed" : next);
+          }}
+        >
+          <option value="unattributed">
+            {sessionAttribution.ambiguous ? "Unattributed (ambiguous)" : "Unattributed"}
+          </option>
+          {#each sessionAttribution.candidates as candidate (candidate.sessionId)}
+            <option value={candidate.sessionId}>
+              {sessionDisplayLabel(candidate)}
+            </option>
+          {/each}
+        </select>
+      </label>
     </div>
     <div
       role="group"
@@ -675,7 +773,7 @@
         data-variant="primary"
       >
         <Send size={12} />
-        <span>{quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
+        <span>{commitTarget ? (commitTarget.kind === "fixup" ? "Fixup" : "Squash") : quickCommit ? "Commit all" : "Commit"} ({commitCount})</span>
       </button>
       <!-- Dims with Commit: a full-strength rule across a disabled pill read
            as a live seam. -->
@@ -685,7 +783,7 @@
         aria-hidden="true"
       ></span>
       <div class="flex shrink-0 self-stretch">
-        <AgentCommitMenu segment align="right" direction="up" />
+        <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ segment: true, align: "right", direction: "up" }} />
       </div>
     </div>
   </div>

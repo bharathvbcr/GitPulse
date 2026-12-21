@@ -482,6 +482,13 @@ export const CONTRACTS = Object.freeze([
       "BootSnapshot",
     ],
   },
+  // Batched deferred background tab resolution (`cmd_resolve_repo_paths_batch`).
+  {
+    label: "repo-batch-resolve",
+    rustPath: rust("commands", "repo.rs"),
+    tsPath: ts("repos", "storeTypes.ts"),
+    structs: ["BatchResolvedRepoItem"],
+  },
 ]);
 
 /**

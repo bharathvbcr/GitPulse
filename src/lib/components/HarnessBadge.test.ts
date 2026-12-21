@@ -403,13 +403,14 @@ describe("HarnessBadge model options", () => {
       "utf8",
     );
     expect(app).toMatch(
-      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}\s*<HarnessBadge variant="compact" \/>/,
+      /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}\s*<LazyMount load=\{loadHarnessBadge\}[^>]*variant: "compact"/,
     );
     const ungated = app.replace(
       /\{#if \$interfaceStore\.showHarnessBadges && !manviInStatusBar\}[\s\S]*?\{\/if\}/,
       "",
     );
     expect(ungated).not.toMatch(/<HarnessBadge(?:\s|\/>)/);
+    expect(ungated).not.toMatch(/<LazyMount[^>]*load=\{loadHarnessBadge\}/);
 
     interfaceStore.setShowHarnessBadges(false);
     const body = render(HarnessBadge).body;

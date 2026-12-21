@@ -124,14 +124,25 @@ function isDisplay(value: unknown): value is AccessibilityDisplay {
   );
 }
 
+export interface InstallTransparencyOptions {
+  /**
+   * Pre-fetched `AccessibilityDisplay` from `cmd_boot_snapshot`. When supplied,
+   * the initial `cmd_get_accessibility_display` IPC is skipped while event
+   * subscription and focus recheck remain active.
+   */
+  initialDisplay?: AccessibilityDisplay | null;
+}
+
 /**
- * Subscribes first, then asks for the current value, so a change between the
- * two is not lost; `seq` keeps a slow reply from overwriting a newer event.
+ * Subscribes first, then asks for the current value (or applies `initialDisplay`
+ * when seeded from `cmd_boot_snapshot`), so a change between the two is not
+ * lost; `seq` keeps a slow reply from overwriting a newer event.
  * Resolves to a stop function. Outside Tauri there is no native side, so the
  * attribute is left alone for a harness or test to set.
  */
 export async function installTransparencyPreference(
   source: TransparencySource | null = isTauri() || isGpuiShell() ? nativeSource() : null,
+  options: InstallTransparencyOptions = {},
 ): Promise<() => void> {
   if (!source) return () => {};
   let applied = -1;
@@ -164,10 +175,14 @@ export async function installTransparencyPreference(
     failed(cause);
   }
   const unrecheck = source.onRecheck?.(recheck) ?? (() => {});
-  try {
-    accept(await source.read());
-  } catch (cause) {
-    failed(cause);
+  if (options.initialDisplay !== undefined && options.initialDisplay !== null) {
+    accept(options.initialDisplay);
+  } else {
+    try {
+      accept(await source.read());
+    } catch (cause) {
+      failed(cause);
+    }
   }
   return () => {
     stopped = true;

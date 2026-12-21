@@ -37,6 +37,7 @@ function run(name: string, source: string): Record<string, unknown> {
 }
 
 const HELPER = "../../src/lib/runtime/recomputeWhileActive.ts";
+const SURFACE_HELPER = "../../src/lib/runtime/surfaceActivity.ts";
 
 /** A source store whose every publish is a new object, like repoStore. */
 const STORES = `
@@ -108,14 +109,116 @@ describe("derived work under Svelte's reactivity runtime", () => {
     // Hidden again: quiet again.
     expect(result.hiddenAgain).toEqual(result.live);
   });
+
+  it("createSurfaceActivity gates root and downstream derived chains with zero hidden runs and immediate catch-up", () => {
+    const result = run("surface-derived", `${STORES}
+      import { createSurfaceActivity } from "${SURFACE_HELPER}";
+      const view = $state({ active: false });
+      const surface = createSurfaceActivity(() => view.active);
+      const counts = { root: 0, downstream: 0 };
+      const seen = [];
+      const stop = $effect.root(() => {
+        const root = $derived.by(surface.derive(() => {
+          counts.root += 1;
+          return { tabs: repoNow.current.tabs, snapshot: fleetNow.current.snapshot };
+        }));
+        const downstream = $derived.by(() => {
+          counts.downstream += 1;
+          return root.tabs * 100 + root.snapshot;
+        });
+        $effect(() => { seen.push(downstream); });
+      });
+      flushSync();
+      const mounted = { ...counts };
+      for (let i = 0; i < 4; i++) { publishRepo(); publishFleet(); flushSync(); }
+      const hidden = { ...counts };
+      view.active = true;
+      flushSync();
+      const shown = { ...counts };
+      publishFleet(); flushSync();
+      const live = { ...counts };
+      view.active = false;
+      flushSync();
+      publishRepo(); publishFleet(); flushSync();
+      const hiddenAgain = { ...counts };
+      console.log(JSON.stringify({ mounted, hidden, shown, live, hiddenAgain, seen }));
+      stop();
+    `);
+    expect(result.mounted).toEqual({ root: 1, downstream: 1 });
+    expect(result.hidden).toEqual({ root: 1, downstream: 1 });
+    expect(result.shown).toEqual({ root: 2, downstream: 2 });
+    expect(result.live).toEqual({ root: 3, downstream: 3 });
+    expect(result.hiddenAgain).toEqual({ root: 3, downstream: 3 });
+    expect(result.seen).toEqual([101, 505, 506]);
+  });
+
+  it("createSurfaceActivity stops recurring timers when inactive and refreshes immediately on active true", () => {
+    const result = run("surface-timer", `
+      import { flushSync } from "svelte";
+      import { createSurfaceActivity } from "${SURFACE_HELPER}";
+      const view = $state({ active: false });
+      const surface = createSurfaceActivity(() => view.active);
+      let clock = 1000;
+      let now = $state(clock);
+      let nextId = 1;
+      const timers = new Map();
+      const listeners = new Map();
+      const host = {
+        setTimeout(handler, ms) { const id = nextId++; timers.set(id, { handler, ms }); return id; },
+        clearTimeout(id) { timers.delete(id); },
+        addEventListener(type, fn) {
+          let set = listeners.get(type);
+          if (!set) { set = new Set(); listeners.set(type, set); }
+          set.add(fn);
+        },
+        removeEventListener(type, fn) { listeners.get(type)?.delete(fn); },
+        isHidden: () => false,
+      };
+      const fireNext = () => {
+        const first = timers.entries().next();
+        if (first.done) return false;
+        const [id, entry] = first.value;
+        timers.delete(id);
+        entry.handler();
+        return true;
+      };
+      const stop = $effect.root(() => {
+        $effect(() => surface.createAdaptiveTimer(() => { now = clock; }, 30_000, { host, immediate: true, readLag: () => 0 }));
+      });
+      flushSync();
+      const hiddenInitial = { now, armed: timers.size };
+      clock = 1060;
+      view.active = true;
+      flushSync();
+      const afterShow = { now, armed: timers.size };
+      clock = 1090;
+      fireNext();
+      const afterTick = { now, armed: timers.size };
+      view.active = false;
+      flushSync();
+      const afterHide = { now, armed: timers.size, firedWhileHidden: fireNext() };
+      clock = 1200;
+      view.active = true;
+      flushSync();
+      const afterReshow = { now, armed: timers.size };
+      console.log(JSON.stringify({ hiddenInitial, afterShow, afterTick, afterHide, afterReshow }));
+      stop();
+    `);
+    expect(result.hiddenInitial).toEqual({ now: 1000, armed: 0 });
+    expect(result.afterShow).toEqual({ now: 1060, armed: 1 });
+    expect(result.afterTick).toEqual({ now: 1090, armed: 1 });
+    expect(result.afterHide).toEqual({ now: 1090, armed: 0, firedWhileHidden: false });
+    expect(result.afterReshow).toEqual({ now: 1200, armed: 1 });
+  });
 });
 
 describe("what the technique cannot reach", () => {
   it("FleetView and the GitHub panels are wired as the behaviour assumes (structure, not exact text)", async () => {
     const { readFileSync } = await import("node:fs");
     const fleet = readFileSync(join(ROOT, "src/lib/components/FleetView.svelte"), "utf8");
-    // Three store-fed deriveds gated on the `active` prop.
-    expect(fleet.match(/recomputeWhileActive\(\s*\(\)\s*=>\s*active\b/g)).toHaveLength(3);
+    // Three store-fed deriveds gated on the `active` prop via the shared controller.
+    expect(fleet).toMatch(/createSurfaceActivity\(\s*\(\)\s*=>\s*active\s*\)/);
+    expect(fleet.match(/surface\.derive\(/g)).toHaveLength(3);
     expect(fleet).toMatch(/let\s*\{\s*active\s*=\s*true\s*\}/);
     const panel = readFileSync(join(ROOT, "src/lib/components/GitHubPanel.svelte"), "utf8");
     // The mount path is the only reader that may reuse a fresh read.

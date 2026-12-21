@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { type PolicyVerdict } from "../stores/harnessStore";
+import { type IpcErrorKind } from "../ipc/invoke";
 import { type BranchInfo, type TagInfo } from "../branches/types";
 import { type FilterState } from "../stores/filterStore";
 import type { InvokeFn } from "../stores/graphStore";
@@ -12,6 +13,7 @@ import { type StashEntry } from "./stash";
 import { type WatchState, type WatchStatus } from "./watchState";
 import { type OperationState } from "./operation";
 import { type HistoryList } from "../views/historyList";
+import { type CommitSessionSelection } from "../commit/sessionAttribution";
 
 /** What a mutating action reports back: whether it ran, and under what verdict. */
 export interface MutationOutcome<T = unknown> {
@@ -65,6 +67,13 @@ export interface CheckoutOutcome {
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
+/** Target commit for creating a `--fixup` or `--squash` commit from the composer. */
+export interface CommitTarget {
+  kind: "fixup" | "squash";
+  commitId: string;
+  summary: string;
+}
+
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 
@@ -101,6 +110,18 @@ export interface ResolvedRepo {
    * not read the metadata both leave the tab without a family.
    */
   common_dir?: string | null;
+}
+
+/**
+ * Per-path outcome returned by `cmd_resolve_repo_paths_batch`.
+ * Mirrors `BatchResolvedRepoItem` in `src-tauri/src/commands/repo.rs`.
+ */
+export interface BatchResolvedRepoItem {
+  inputPath: string;
+  ok: boolean;
+  resolved: ResolvedRepo | null;
+  error: string | null;
+  errorKind: IpcErrorKind | null;
 }
 
 
@@ -300,6 +321,9 @@ export interface RepoSession {
   searchQuery: string;
   selectedBranch: string | null;
   isAmending: boolean;
+  commitTarget: CommitTarget | null;
+  /** Per-tab commit session attribution override (`"auto"`, `"unattributed"`, or explicit sessionId). */
+  selectedCommitSession: CommitSessionSelection;
   isLoading: boolean;
   error: string | null;
   /**
@@ -446,6 +470,8 @@ export interface RepoState {
   /** Active session needs trust before Git or background work may run. */
   trustRequired: boolean;
   isAmending: boolean;
+  commitTarget: CommitTarget | null;
+  selectedCommitSession: CommitSessionSelection;
   isBare: boolean;
   /** Hydration epoch of the active session; bumps on every activation. */
   generation: number;

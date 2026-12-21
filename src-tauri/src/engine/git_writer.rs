@@ -1277,6 +1277,15 @@ pub(crate) fn record_commit_session_note(
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
+    /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
+    pub fn hydrate_trailer_session_notes(
+        repo_path: &str,
+        max_commits: Option<usize>,
+    ) -> Result<crate::engine::provenance::TrailerHydrationReport, CommandError> {
+        crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
+    }
+
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         Self::change_index_with(repo_path, &[file_path.into()], IndexAction::Stage, |_| {
             Ok(())
@@ -2154,8 +2163,45 @@ Unset the local override with `git config --local --unset-all user.name` and \
         no_verify: bool,
         session: Option<&CommitSessionContext>,
     ) -> Result<String, CommandError> {
+        Self::commit_with_session_and_target(
+            repo_path, message, amend, secrets, no_verify, session, None, None,
+        )
+    }
+
+    /// [`Self::commit_with_session`] with optional `--fixup=<oid>` or
+    /// `--squash=<oid>` targeting.
+    ///
+    /// Rejects combining `fixup_target` and `squash_target` with each other or
+    /// with `amend`, validates any target with [`validate_oid_or_revision`],
+    /// allows an empty message when a target is set, and passes `--no-edit`
+    /// for `--squash=<oid>` with an empty message.
+    #[allow(clippy::too_many_arguments)]
+    pub fn commit_with_session_and_target(
+        repo_path: &str,
+        message: &str,
+        amend: bool,
+        secrets: SecretPolicy,
+        no_verify: bool,
+        session: Option<&CommitSessionContext>,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
+    ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
-        if message.trim().is_empty() && !(amend && message.is_empty()) {
+        if fixup_target.is_some() && squash_target.is_some() {
+            return Err("Cannot combine --fixup and --squash".into());
+        }
+        if amend && (fixup_target.is_some() || squash_target.is_some()) {
+            return Err("Cannot combine --amend with --fixup or --squash".into());
+        }
+        if let Some(target) = fixup_target {
+            validate_oid_or_revision(target)?;
+        }
+        if let Some(target) = squash_target {
+            validate_oid_or_revision(target)?;
+        }
+        let allow_empty =
+            (amend && message.is_empty()) || fixup_target.is_some() || squash_target.is_some();
+        if message.trim().is_empty() && !allow_empty {
             return Err("Commit message must not be empty".into());
         }
         Self::require_identity(&repo)?;
@@ -2166,7 +2212,14 @@ Unset the local override with `git config --local --unset-all user.name` and \
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             guard_staged_secrets(&repo, &[], secrets)?;
-            let output = Self::commit_inner(&repo, &effective_message, amend, no_verify)?;
+            let output = Self::commit_inner(
+                &repo,
+                &effective_message,
+                amend,
+                no_verify,
+                fixup_target,
+                squash_target,
+            )?;
             let sha = if session.and_then(CommitSessionContext::to_note).is_some() {
                 Some(git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string())
             } else {
@@ -2185,10 +2238,40 @@ Unset the local override with `git config --local --unset-all user.name` and \
         message: &str,
         amend: bool,
         no_verify: bool,
+        fixup_target: Option<&str>,
+        squash_target: Option<&str>,
     ) -> Result<String, CommandError> {
+        if fixup_target.is_some() && squash_target.is_some() {
+            return Err("Cannot combine --fixup and --squash".into());
+        }
+        if amend && (fixup_target.is_some() || squash_target.is_some()) {
+            return Err("Cannot combine --amend with --fixup or --squash".into());
+        }
+        if let Some(target) = fixup_target {
+            validate_oid_or_revision(target)?;
+        }
+        if let Some(target) = squash_target {
+            validate_oid_or_revision(target)?;
+        }
         Self::refuse_fixture_identity(repo, amend)?;
+        let fixup_arg = fixup_target.map(|oid| format!("--fixup={oid}"));
+        let squash_arg = squash_target.map(|oid| format!("--squash={oid}"));
         let mut args = vec!["commit"];
-        if amend && message.is_empty() {
+        if let Some(arg) = fixup_arg.as_deref() {
+            args.push(arg);
+            if !message.is_empty() {
+                args.push("-m");
+                args.push(message);
+            }
+        } else if let Some(arg) = squash_arg.as_deref() {
+            args.push(arg);
+            if message.is_empty() {
+                args.push("--no-edit");
+            } else {
+                args.push("-m");
+                args.push(message);
+            }
+        } else if amend && message.is_empty() {
             args.push("--amend");
             args.push("--no-edit");
         } else {
@@ -2282,7 +2365,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         }
         git_text(repo, Self::QUICK_COMMIT_ADD_ARGV)?;
         guard_staged_secrets(repo, &[], secrets)?;
-        Self::commit_inner(repo, message, false, no_verify)
+        Self::commit_inner(repo, message, false, no_verify, None, None)
     }
 
     /// Commit exactly `files`, preserving unrelated staged and unstaged work,
@@ -3144,10 +3227,92 @@ Unset the local override with `git config --local --unset-all user.name` and \
         Ok(())
     }
 
+    /// Discovers local `refs/heads/*` branches (excluding `original_branch`)
+    /// whose tip commit falls in `onto_commit..original_head`, sorted
+    /// deterministically by branch name.
+    ///
+    /// Refuses before any state is touched if any discovered stacked branch is
+    /// currently checked out in another linked worktree, because `git branch -f`
+    /// cannot move a branch checked out elsewhere.
+    pub(crate) fn stacked_branches_in_rebase_range(
+        repo: &Path,
+        onto_commit: &str,
+        original_head: &str,
+        original_branch: Option<&str>,
+    ) -> Result<Vec<(String, String)>, CommandError> {
+        let range_oids: std::collections::HashSet<String> =
+            read_rebase_range(repo, onto_commit, original_head)?
+                .into_iter()
+                .map(|c| c.id)
+                .collect();
+        if range_oids.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let refs_out = git_text(
+            repo,
+            &[
+                "for-each-ref",
+                "--format=%(refname)\t%(objectname)",
+                "refs/heads",
+            ],
+        )?;
+        let mut stacked: Vec<(String, String)> = Vec::new();
+        for line in refs_out.lines() {
+            let Some((full_ref, oid)) = line.split_once('\t') else {
+                continue;
+            };
+            let Some(branch) = full_ref.strip_prefix("refs/heads/") else {
+                continue;
+            };
+            if original_branch == Some(branch) {
+                continue;
+            }
+            if range_oids.contains(oid) {
+                stacked.push((branch.to_string(), oid.to_string()));
+            }
+        }
+        stacked.sort_by(|a, b| a.0.cmp(&b.0));
+
+        if !stacked.is_empty() {
+            let wt_out = git_text(repo, &["worktree", "list", "--porcelain"])?;
+            let mut checked_out_branches: std::collections::HashSet<&str> =
+                std::collections::HashSet::new();
+            for line in wt_out.lines() {
+                if let Some(branch) = line.strip_prefix("branch refs/heads/") {
+                    checked_out_branches.insert(branch);
+                }
+            }
+            for (branch, _) in &stacked {
+                if checked_out_branches.contains(branch.as_str()) {
+                    return Err(format!(
+                        "Cannot update stacked branch '{branch}' because it is checked out in another worktree"
+                    )
+                    .into());
+                }
+            }
+        }
+
+        Ok(stacked)
+    }
+
     pub fn execute_rebase_sequence(
         repo_path: &str,
         onto_commit: &str,
         steps: &[RebaseStep],
+    ) -> Result<(), CommandError> {
+        Self::execute_rebase_sequence_with_update_refs(repo_path, onto_commit, steps, false)
+    }
+
+    /// Replays `steps` onto `onto_commit`, optionally updating intermediate
+    /// local stacked branch refs in `onto_commit..HEAD` when `update_refs` is
+    /// true. Stacked branches are updated only after all steps and
+    /// `original_branch` succeed; on conflict rollback they remain untouched.
+    pub fn execute_rebase_sequence_with_update_refs(
+        repo_path: &str,
+        onto_commit: &str,
+        steps: &[RebaseStep],
+        update_refs: bool,
     ) -> Result<(), CommandError> {
         let repo = validate_repo(repo_path)?;
         let _wt_lock = worktree_mutation_lock(&repo);
@@ -3176,10 +3341,41 @@ Unset the local override with `git config --local --unset-all user.name` and \
         // leaves a commit of onto..HEAD out would delete it from the branch,
         // and one that names a foreign or repeated commit would transplant or
         // duplicate it. Refuse before any state is touched.
-        require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
+        let resolved_step_oids =
+            require_plan_covers_range(&repo, onto_commit, &original_head, steps)?;
         // A refused read is an error: taking it for "detached" would skip the
         // final `branch -f` and report success with HEAD left detached.
         let original_branch = crate::engine::git_reader::head_branch(&repo)?;
+
+        // Snapshot eligible stacked branches and verify none are checked out in
+        // another linked worktree BEFORE detaching HEAD.
+        let stacked_branches = if update_refs {
+            Self::stacked_branches_in_rebase_range(
+                &repo,
+                onto_commit,
+                &original_head,
+                original_branch.as_deref(),
+            )?
+        } else {
+            Vec::new()
+        };
+        let onto_oid = if !stacked_branches.is_empty() {
+            Some(
+                git_text(
+                    &repo,
+                    &[
+                        "rev-parse",
+                        "--verify",
+                        "--quiet",
+                        &format!("{onto_commit}^{{commit}}"),
+                    ],
+                )?
+                .trim()
+                .to_string(),
+            )
+        } else {
+            None
+        };
 
         // Recovery must never swallow its own failure: the checkout outcome is
         // captured so a locked index or full disk cannot hide that HEAD was
@@ -3194,8 +3390,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
         git_text(&repo, &["checkout", "--detach", onto_commit])?;
 
+        // Track stacked branch targets only when update_refs found eligible refs.
+        let mut branches_by_old_oid: std::collections::HashMap<&str, Vec<&str>> =
+            std::collections::HashMap::new();
+        for (branch, old_oid) in &stacked_branches {
+            branches_by_old_oid
+                .entry(old_oid.as_str())
+                .or_default()
+                .push(branch.as_str());
+        }
+        let mut pending_branches: Vec<String> = Vec::new();
+        let mut resolved_branch_targets: std::collections::HashMap<String, String> =
+            std::collections::HashMap::new();
+        let mut current_head_oid: Option<String> = onto_oid.clone();
+
         let result = (|| -> Result<(), CommandError> {
-            for step in steps {
+            for (step, orig_oid) in steps.iter().zip(resolved_step_oids.iter()) {
                 match &step.action {
                     RebaseActionKind::Pick => {
                         git_text(&repo, &["cherry-pick", &step.commit_id]).map_err(|e| {
@@ -3210,7 +3420,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
                                 format!("Rebase step failed (squash {}): {}", step.commit_id, e)
                             })
                         })?;
-                        Self::commit_inner(&repo, "", true, false)?;
+                        Self::commit_inner(&repo, "", true, false, None, None)?;
                     }
                     RebaseActionKind::Fixup => {
                         git_text(&repo, &["cherry-pick", "-n", &step.commit_id]).map_err(|e| {
@@ -3232,7 +3442,65 @@ Unset the local override with `git config --local --unset-all user.name` and \
                         let original =
                             git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                         let message = reworded_message(&original, new_msg);
-                        Self::commit_inner(&repo, &message, true, false)?;
+                        Self::commit_inner(&repo, &message, true, false, None, None)?;
+                    }
+                }
+
+                if !stacked_branches.is_empty() {
+                    let attached = branches_by_old_oid
+                        .get(orig_oid.as_str())
+                        .map(|v| v.as_slice())
+                        .unwrap_or(&[]);
+                    match &step.action {
+                        RebaseActionKind::Pick | RebaseActionKind::Reword(_) => {
+                            pending_branches = attached.iter().map(|b| (*b).to_string()).collect();
+                            if !pending_branches.is_empty() {
+                                let head =
+                                    git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
+                                for b in &pending_branches {
+                                    resolved_branch_targets.insert(b.clone(), head.clone());
+                                }
+                                current_head_oid = Some(head);
+                            } else {
+                                current_head_oid = None;
+                            }
+                        }
+                        RebaseActionKind::Squash | RebaseActionKind::Fixup => {
+                            for b in attached {
+                                pending_branches.push((*b).to_string());
+                            }
+                            if !pending_branches.is_empty() {
+                                let head =
+                                    git_text(&repo, &["rev-parse", "HEAD"])?.trim().to_string();
+                                for b in &pending_branches {
+                                    resolved_branch_targets.insert(b.clone(), head.clone());
+                                }
+                                current_head_oid = Some(head);
+                            } else {
+                                current_head_oid = None;
+                            }
+                        }
+                        RebaseActionKind::Drop => {
+                            if !attached.is_empty() {
+                                let head = match current_head_oid.clone() {
+                                    Some(h) => h,
+                                    None => {
+                                        let h = git_text(&repo, &["rev-parse", "HEAD"])?
+                                            .trim()
+                                            .to_string();
+                                        current_head_oid = Some(h.clone());
+                                        h
+                                    }
+                                };
+                                let on_onto = onto_oid.as_deref() == Some(head.as_str());
+                                for b in attached {
+                                    resolved_branch_targets.insert((*b).to_string(), head.clone());
+                                    if !on_onto {
+                                        pending_branches.push((*b).to_string());
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -3293,6 +3561,17 @@ Unset the local override with `git config --local --unset-all user.name` and \
                     )
                 }));
             }
+            for (stacked_branch, _) in &stacked_branches {
+                if let Some(new_oid) = resolved_branch_targets.get(stacked_branch) {
+                    git_text(&repo, &["branch", "-f", stacked_branch, new_oid]).map_err(|e| {
+                        e.wrap(|e| {
+                            format!(
+                                "rebase was applied to '{branch}', but updating stacked branch '{stacked_branch}' failed: {e}"
+                            )
+                        })
+                    })?;
+                }
+            }
             // The rebase is durably applied once `branch -f` succeeded; only
             // the working-tree checkout remains. Retry once, and if it still
             // fails never claim total failure — name the true end-state so
@@ -3305,6 +3584,18 @@ Unset the local override with `git config --local --unset-all user.name` and \
                          {checkout_err}"
                         )
                     }));
+                }
+            }
+        } else {
+            for (stacked_branch, _) in &stacked_branches {
+                if let Some(new_oid) = resolved_branch_targets.get(stacked_branch) {
+                    git_text(&repo, &["branch", "-f", stacked_branch, new_oid]).map_err(|e| {
+                        e.wrap(|e| {
+                            format!(
+                                "rebase completed on detached HEAD, but updating stacked branch '{stacked_branch}' failed: {e}"
+                            )
+                        })
+                    })?;
                 }
             }
         }
@@ -4931,6 +5222,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &'a str,
         commits: &'a [String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Vec<&'a str> {
         let mut argv = vec!["git", subcommand];
         if no_commit {
@@ -4940,6 +5232,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
             argv.push("--no-edit");
+            // `-x` appends `(cherry picked from commit <sha>)` to the commit
+            // message; only valid when cherry-picking and recording a commit.
+            if subcommand == "cherry-pick" && record_origin {
+                argv.push("-x");
+            }
         }
         for commit in commits {
             argv.push(commit.as_str());
@@ -4970,6 +5267,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// Replays `commits` onto the current branch.
     ///
+    /// When `record_origin` is true, passes `-x` so git appends
+    /// `(cherry picked from commit <sha>)` to each resulting commit message.
+    /// Combining `record_origin` with `no_commit` is rejected rather than
+    /// silently dropping provenance.
+    ///
     /// A conflict leaves the repository parked mid-cherry-pick, which is a
     /// legitimate outcome rather than a corruption: `repo_op` detects it and
     /// the banner offers continue/skip/abort. The error therefore reports the
@@ -4979,8 +5281,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        if record_origin && no_commit {
+            return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
+        }
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4990,7 +5296,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, false)
     }
 
     fn replay(
@@ -4998,6 +5304,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
@@ -5011,7 +5318,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
         git_text(&repo, &argv[1..])
     }
 
@@ -5272,7 +5579,7 @@ fn require_plan_covers_range(
     onto: &str,
     head: &str,
     steps: &[RebaseStep],
-) -> Result<(), CommandError> {
+) -> Result<Vec<String>, CommandError> {
     let range: std::collections::HashSet<String> = read_rebase_range(repo, onto, head)?
         .into_iter()
         .map(|commit| commit.id)
@@ -5286,6 +5593,7 @@ fn require_plan_covers_range(
         .into());
     }
     let mut planned = std::collections::HashSet::new();
+    let mut resolved_oids = Vec::with_capacity(steps.len());
     for step in steps {
         let oid = git_text(
             repo,
@@ -5311,15 +5619,16 @@ fn require_plan_covers_range(
             )
             .into());
         }
-        if !planned.insert(oid) {
+        if !planned.insert(oid.clone()) {
             return Err(format!(
                 "Rebase step {} appears more than once in the plan",
                 step.commit_id
             )
             .into());
         }
+        resolved_oids.push(oid);
     }
-    Ok(())
+    Ok(resolved_oids)
 }
 
 /// Refuses a plan in which a squash or fixup has no kept commit before it, as
@@ -8437,7 +8746,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
         );
         assert_refused(
             dir.path(),
@@ -8499,7 +8808,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -10352,6 +10661,83 @@ mod tests {
         .unwrap()
     }
 
+    #[test]
+    fn replay_argv_emits_origin_flag_only_for_cherry_pick_commits() {
+        let commits = vec!["1111111".to_string(), "2222222".to_string()];
+
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "1111111",
+                "2222222"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, false, true),
+            vec!["git", "revert", "--no-edit", "1111111", "2222222"]
+        );
+    }
+
+    #[test]
+    fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
+        let (dir, _base, commits) = feature_ahead_of_main(1);
+        let repo = dir.path().to_str().unwrap();
+        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+            .expect_err("record_origin with no_commit must be rejected");
+        assert!(
+            err.message().contains("-x") && err.message().contains("--no-commit"),
+            "unexpected error message: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn cherry_pick_with_record_origin_writes_trailer_and_replays_batch_oldest_first() {
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        let repo = dir.path().to_str().unwrap();
+        // Switch back to main at `base` so all 3 feature commits can be replayed cleanly.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        assert_eq!(head_oid(&dir), base);
+
+        GitWriter::cherry_pick(repo, &commits, false, true)
+            .expect("oldest-first batch cherry-pick with -x should land cleanly");
+
+        let replayed: Vec<String> = git_text(
+            dir.path(),
+            &["rev-list", "--reverse", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(replayed.len(), 3);
+
+        for (index, (replayed_oid, source_oid)) in replayed.iter().zip(commits.iter()).enumerate() {
+            let body = git_text(dir.path(), &["log", "-1", "--format=%B", replayed_oid]).unwrap();
+            let expected_trailer = format!("(cherry picked from commit {source_oid})");
+            assert!(
+                body.contains(&expected_trailer),
+                "commit {index} missing origin trailer {expected_trailer:?}: {body:?}"
+            );
+            assert!(
+                dir.path().join(format!("f{index:02}.txt")).exists(),
+                "expected file f{index:02}.txt from commit {index}"
+            );
+        }
+    }
+
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits
     /// ahead that plan used to succeed and `branch -f` dropped the 8 oldest.
     #[test]
@@ -10402,6 +10788,204 @@ mod tests {
             dir.path().join("f07.txt").exists(),
             "the squashed file is kept"
         );
+    }
+
+    #[test]
+    fn commit_with_fixup_and_squash_targets_emits_expected_messages_and_rejects_invalid_combos() {
+        let (dir, _base, commits) = feature_ahead_of_main(2);
+        let path = dir.path().to_str().unwrap();
+        let target = commits[0].clone();
+
+        // Stage a change and create a --fixup commit with empty message
+        std::fs::write(dir.path().join("fixup_a.txt"), "fixup\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "fixup_a.txt"]);
+        GitWriter::commit_with_session_and_target(
+            path,
+            "",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            None,
+        )
+        .expect("fixup commit with empty message succeeds");
+        let fixup_msg = git_text(dir.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert!(
+            fixup_msg.trim().starts_with("fixup! "),
+            "expected fixup! prefix, got: {fixup_msg}"
+        );
+
+        // Stage a change and create a --squash commit with empty message (--no-edit)
+        std::fs::write(dir.path().join("squash_a.txt"), "squash\n").unwrap();
+        crate::test_support::git_in(dir.path(), &["add", "squash_a.txt"]);
+        GitWriter::commit_with_session_and_target(
+            path,
+            "",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            None,
+            Some(&target),
+        )
+        .expect("squash commit with empty message succeeds via --no-edit");
+        let squash_msg = git_text(dir.path(), &["log", "-1", "--format=%s"]).unwrap();
+        assert!(
+            squash_msg.trim().starts_with("squash! "),
+            "expected squash! prefix, got: {squash_msg}"
+        );
+
+        // Reject invalid combinations
+        assert!(GitWriter::commit_with_session_and_target(
+            path,
+            "",
+            false,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            Some(&target),
+        )
+        .is_err());
+        assert!(GitWriter::commit_with_session_and_target(
+            path,
+            "",
+            true,
+            SecretPolicy::Enforce,
+            false,
+            None,
+            Some(&target),
+            None,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn rebase_update_refs_moves_stacked_branches_and_handles_fixup_and_drop() {
+        let (dir, base, commits) = feature_ahead_of_main(4);
+        let path = dir.path().to_str().unwrap();
+        // Stacked branches:
+        // - stack/b0 on commits[0] (will be Dropped first -> should move to base/onto)
+        // - stack/b1 on commits[1] (Pick, followed by commits[2] Fixup -> should advance to amended commit)
+        // - stack/b3 on commits[3] (Pick -> should move to new tip)
+        crate::test_support::git_in(dir.path(), &["branch", "stack/b0", &commits[0]]);
+        crate::test_support::git_in(dir.path(), &["branch", "stack/b1", &commits[1]]);
+        crate::test_support::git_in(dir.path(), &["branch", "stack/b3", &commits[3]]);
+
+        let steps = vec![
+            RebaseStep {
+                commit_id: commits[0].clone(),
+                action: RebaseActionKind::Drop,
+            },
+            RebaseStep {
+                commit_id: commits[1].clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: commits[2].clone(),
+                action: RebaseActionKind::Fixup,
+            },
+            RebaseStep {
+                commit_id: commits[3].clone(),
+                action: RebaseActionKind::Pick,
+            },
+        ];
+
+        GitWriter::execute_rebase_sequence_with_update_refs(path, &base, &steps, true)
+            .expect("rebase with update_refs=true succeeds");
+
+        let rev = |r: &str| {
+            git_text(dir.path(), &["rev-parse", r])
+                .unwrap()
+                .trim()
+                .to_string()
+        };
+        let new_tip = rev("feature");
+        let new_b1 = rev("stack/b1");
+        assert_eq!(
+            rev("stack/b0"),
+            base,
+            "dropped first commit moves stacked branch to onto"
+        );
+        assert_eq!(
+            rev("stack/b3"),
+            new_tip,
+            "stacked branch on final commit tracks replayed tip"
+        );
+        assert_eq!(
+            rev("feature~1"),
+            new_b1,
+            "stacked branch on commit receiving Fixup advances to the amended commit"
+        );
+        assert_ne!(new_b1, commits[1], "replayed commit has a new OID");
+    }
+
+    #[test]
+    fn rebase_update_refs_leaves_stacked_branches_unchanged_on_conflict_rollback() {
+        let (dir, base, commits) = feature_ahead_of_main(2);
+        let path = dir.path().to_str().unwrap();
+        // Add a third commit that modifies f00.txt so reordering c2 before c0 conflicts
+        let c2 = write_commit(&dir, "f00.txt", "conflicting edit\n", "edit f00");
+        crate::test_support::git_in(dir.path(), &["branch", "stack/mid", &commits[0]]);
+        let orig_mid = commits[0].clone();
+        let orig_feature = head_oid(&dir);
+
+        // Drop commits[0] and pick c2 (which edits f00.txt created in commits[0]) -> conflict!
+        let steps = vec![
+            RebaseStep {
+                commit_id: commits[0].clone(),
+                action: RebaseActionKind::Drop,
+            },
+            RebaseStep {
+                commit_id: commits[1].clone(),
+                action: RebaseActionKind::Pick,
+            },
+            RebaseStep {
+                commit_id: c2,
+                action: RebaseActionKind::Pick,
+            },
+        ];
+
+        let err = GitWriter::execute_rebase_sequence_with_update_refs(path, &base, &steps, true);
+        assert!(err.is_err(), "conflicting rebase must fail and roll back");
+
+        let mid_after = git_text(dir.path(), &["rev-parse", "stack/mid"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(
+            mid_after, orig_mid,
+            "stacked branch must remain untouched after rollback"
+        );
+        assert_eq!(head_oid(&dir), orig_feature, "feature branch restored");
+    }
+
+    #[test]
+    fn rebase_update_refs_refuses_stacked_branch_checked_out_in_linked_worktree() {
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        let path = dir.path().to_str().unwrap();
+        crate::test_support::git_in(dir.path(), &["branch", "stack/wt", &commits[1]]);
+
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_dir = wt_parent.path().join("linked-wt");
+        crate::test_support::git_in(
+            dir.path(),
+            &["worktree", "add", wt_dir.to_str().unwrap(), "stack/wt"],
+        );
+
+        let orig_head = head_oid(&dir);
+        let steps = picks(&commits);
+        let err = GitWriter::execute_rebase_sequence_with_update_refs(path, &base, &steps, true)
+            .expect_err("must refuse when stacked branch is checked out in another worktree");
+        assert!(
+            err.message().contains("stack/wt") && err.message().contains("worktree"),
+            "error should name the branch and worktree: {}",
+            err.message()
+        );
+        assert_eq!(head_oid(&dir), orig_head, "HEAD must not have moved");
+        let branch = git_text(dir.path(), &["symbolic-ref", "--short", "HEAD"]).unwrap();
+        assert_eq!(branch.trim(), "feature", "HEAD must not be detached");
     }
 
     /// Abbreviated oids and a branch name for `onto` resolve to the same

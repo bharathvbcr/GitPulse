@@ -41,9 +41,22 @@ We compare capabilities, not prices: every agent here needs its own plan or API 
 
 Waylode is hand-tested on macOS only. beta.1 was macOS only; beta.2 also publishes Windows and Linux installers, which CI builds and tests but nobody has hand-tested (the Windows process scan is also untested). Do not read them as supported yet.
 
-### Architecture, not a footprint claim
+### Architecture, measured OSS parity, and desktop footprint harness
 
-Waylode is a Rust core on the system webview (Tauri 2), with no bundled Chromium. T3 Code's desktop app, Claude Desktop, VS Code, Cursor, the Codex app (hosted in the ChatGPT desktop app), Conductor (Electron since v0.95.0, Tauri before) and GitKraken Desktop are Electron apps (sources below). We publish no size, memory or speed comparison between them, because none was measured.
+Waylode is a Rust core on the system webview (Tauri 2), with no bundled Chromium. T3 Code's desktop app, Claude Desktop, VS Code, Cursor, the Codex app (hosted in the ChatGPT desktop app), Conductor (Electron since v0.95.0, Tauri before) and GitKraken Desktop are Electron apps (sources below). We still publish no unverified size, memory or speed claim against commercial Electron apps that require paid accounts or non-reproducible installs; instead, reproducible open-source CLI and desktop startup/memory harnesses run automatically via `scripts/bench-competitor-parity.mjs`, `scripts/bench-startup.mjs`, and `scripts/bench-idle-soak.mjs --live-footprint` on the Tier 2 `dedicated-macos-aarch64` runner (zero paid accounts or credentials).
+
+#### Local open-source CLI parity baseline (`scripts/bench-competitor-parity.mjs`, `local-linux-x86_64`, `62bb6e0b`)
+
+Interleaved A/B rounds (`n=5`, `noise_floor_ns=268083` / `0.27 ms`, 0 paid accounts, `GitPulse` checkout on 4-CPU `linux/x86_64`):
+
+| Row | n | min | p50 | p95 | spread (p95 - min) | output bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| `git log --topo-order -n 2000` | 5 | 111.19 ms | 114.20 ms | 136.26 ms | 25.08 ms | 397170 |
+| `git status --porcelain=v2` | 5 | 37.71 ms | 42.09 ms | 366.19 ms | 328.48 ms | 1206 |
+| `noise_floor null A` | 5 | 5.36 ms | 5.57 ms | 8.18 ms | 2.82 ms | — |
+| `noise_floor null B` | 5 | 5.63 ms | 5.73 ms | 5.83 ms | 0.20 ms | — |
+
+On dedicated Apple Silicon (`dedicated-macos-aarch64`), the Tier 2 scheduled workflow in `.github/workflows/benches.yml` runs `scripts/bench-competitor-parity.mjs --rounds 7`, `scripts/bench-startup.mjs --rounds 7`, and `scripts/bench-idle-soak.mjs --live-footprint` (capturing live `footprint -v` `phys_footprint_bytes` and `WebKit Malloc` deltas) alongside the 33-benchmark full-mode (`N=7`) suite.
 
 ## Six capabilities other ADEs lack (or don't combine)
 

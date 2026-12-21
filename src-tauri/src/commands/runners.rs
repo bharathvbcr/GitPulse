@@ -32,26 +32,71 @@ impl<R: tauri::Runtime> crate::runner::service::TabSpawner for TauriSpawner<R> {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take()
             .ok_or_else(|| CommandError::plain("A runner tab opens once per call."))?;
-        crate::terminal::spawn_session_recorded(
-            &self.app,
-            &self.state,
-            &tab.repo_path,
-            None,
-            self.rows,
-            self.cols,
-            Some(tab.program.clone()),
-            Some(tab.args.clone()),
-            None,
-            output,
-            crate::terminal::session_ledger::SpawnHints {
-                mode: tab.mode.clone(),
-                // The tab's program is `env … ssh …`; the session is the agent
-                // the runner runs, and it runs on the host the tab names.
-                launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
-                placement: Some(tab.placement.clone()),
-                ..Default::default()
-            },
-        )
+        let hints = crate::terminal::session_ledger::SpawnHints {
+            mode: tab.mode.clone(),
+            // The tab's program is `env … ssh …` (or `/bin/sh` over waylode-ptyd);
+            // the session is the agent the runner runs, and it runs on the host the tab names.
+            launcher: crate::terminal::session_identity::Launcher::from_name(&tab.launcher),
+            placement: Some(tab.placement.clone()),
+            ..Default::default()
+        };
+        match &tab.transport {
+            crate::runner::service::TabTransport::SshPty => {
+                crate::terminal::spawn_session_recorded(
+                    &self.app,
+                    &self.state,
+                    &tab.repo_path,
+                    None,
+                    self.rows,
+                    self.cols,
+                    Some(tab.program.clone()),
+                    Some(tab.args.clone()),
+                    None,
+                    output,
+                    hints,
+                )
+            }
+            crate::runner::service::TabTransport::RemotePtyd {
+                client,
+                remote_session_id,
+                remote_worktree,
+                remote_start_script,
+                create,
+            } => {
+                #[cfg(unix)]
+                {
+                    crate::terminal::attach_remote_ptyd_session(
+                        &self.app,
+                        &self.state,
+                        &tab.repo_path,
+                        client,
+                        remote_session_id,
+                        remote_worktree.as_deref(),
+                        remote_start_script.as_deref(),
+                        *create,
+                        self.rows,
+                        self.cols,
+                        output,
+                        hints,
+                    )
+                }
+                #[cfg(not(unix))]
+                {
+                    let _ = (
+                        client,
+                        remote_session_id,
+                        remote_worktree,
+                        remote_start_script,
+                        create,
+                        output,
+                        hints,
+                    );
+                    Err(CommandError::plain(
+                        "waylode-ptyd remote transport is only supported on Unix.",
+                    ))
+                }
+            }
+        }
     }
 }
 

@@ -16,7 +16,7 @@
 
 use crate::engine::cow_clone::{clone_ignored_caches, CacheSelection};
 use crate::engine::git_cli::{
-    git_captured, git_supports, git_text, git_text_with_alternates, resolve_git_common_dir,
+    git_captured, git_supports, git_text, git_text_with_alternate_objects, resolve_git_common_dir,
     resolve_git_dir, without_lazy_fetch, HOOK_LIST, MERGE_TREE_WRITE_TREE,
 };
 use crate::engine::git_writer::{is_full_oid, GitWriter};
@@ -576,10 +576,10 @@ pub(crate) fn verify_in_scratch_with_pool_capacity(
     )
 }
 
-/// Like [`verify_in_scratch_with_pool_capacity`], optionally exposing a
-/// temporary quarantine object directory via `GIT_ALTERNATE_OBJECT_DIRECTORIES`
-/// so speculative candidates can be verified without migrating objects into the
-/// main repository ODB.
+/// Like [`verify_in_scratch_with_pool_capacity`], but appends
+/// `alternate_objects` to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch
+/// worktree checkout commands so quarantined candidates can be verified
+/// without migrating objects into `<common>/objects/pack/`.
 pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
     repo: &Path,
     candidate: &str,
@@ -610,7 +610,10 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
 /// `worktree-slot-<n>` directories so trailing speculative batches can verify
 /// concurrently without evicting the front batch's pooled checkout. Still
 /// respects [`LOW_DISK_FLOOR`] and falls back to a detached temp checkout if
-/// the slot is busy or low on disk.
+/// the slot is busy or low on disk. Appends `alternate_objects` (when present)
+/// to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch worktree checkout
+/// commands so quarantined speculative candidates can be verified before CAS
+/// promotion.
 pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
     repo: &Path,
     candidate: &str,
@@ -629,17 +632,6 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
         free_space,
         alternate_objects,
     )
-}
-
-fn git_text_opt_alternates(
-    repo: &Path,
-    args: &[&str],
-    alternate_objects: Option<&Path>,
-) -> Result<String, CommandError> {
-    match alternate_objects {
-        Some(alt) => git_text_with_alternates(repo, args, alt),
-        None => git_text(repo, args),
-    }
 }
 
 enum ScratchSlotMode {
@@ -907,7 +899,7 @@ fn prepare_pooled_worktree(
         };
         let add = ["worktree", "add", "--detach", path_str, candidate];
         gate(&add).map_err(refused)?;
-        if let Err(err) = git_text_opt_alternates(repo, &add, alternate_objects) {
+        if let Err(err) = git_text_with_alternate_objects(repo, &add, alternate_objects) {
             log::warn!(
                 "Pooled verify worktree add failed at {} ({}); falling back to temp_dir",
                 checkout_dir.display(),
@@ -947,7 +939,7 @@ fn reset_pooled_worktree(
 ) -> Result<bool, IntegrateFailure> {
     let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
     gate(&clean).map_err(refused)?;
-    if let Err(err) = git_text(checkout_dir, &clean) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &clean, alternate_objects) {
         log::warn!(
             "Pooled verify clean failed ({}); recreating pooled worktree",
             err.message()
@@ -957,7 +949,7 @@ fn reset_pooled_worktree(
 
     let read_tree = ["read-tree", "--reset", "-u", candidate];
     gate(&read_tree).map_err(refused)?;
-    if let Err(err) = git_text_opt_alternates(checkout_dir, &read_tree, alternate_objects) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &read_tree, alternate_objects) {
         log::warn!(
             "Pooled verify read-tree failed ({}); recreating pooled worktree",
             err.message()
@@ -967,7 +959,8 @@ fn reset_pooled_worktree(
 
     let update_head = ["update-ref", "--no-deref", "HEAD", candidate];
     gate(&update_head).map_err(refused)?;
-    if let Err(err) = git_text_opt_alternates(checkout_dir, &update_head, alternate_objects) {
+    if let Err(err) = git_text_with_alternate_objects(checkout_dir, &update_head, alternate_objects)
+    {
         log::warn!(
             "Pooled verify HEAD update failed ({}); recreating pooled worktree",
             err.message()
@@ -1005,7 +998,7 @@ fn verify_in_detached_temp_dir(
     })?;
     let add = ["worktree", "add", "--detach", path, candidate];
     gate(&add).map_err(refused)?;
-    git_text_opt_alternates(repo, &add, alternate_objects).map_err(refused)?;
+    git_text_with_alternate_objects(repo, &add, alternate_objects).map_err(refused)?;
 
     let ran = verify.is_some();
     let verdict = match verify {
@@ -1014,7 +1007,8 @@ fn verify_in_detached_temp_dir(
     };
 
     let remove = ["worktree", "remove", "--force", path];
-    let removed = gate(&remove).and_then(|()| git_text(repo, &remove));
+    let removed = gate(&remove)
+        .and_then(|()| git_text_with_alternate_objects(repo, &remove, alternate_objects));
     let leftover = match &removed {
         Err(error) => format!(
             " The scratch worktree at {path} could not be removed: {}.",

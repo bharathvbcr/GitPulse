@@ -521,13 +521,14 @@ describe("the two header rows", () => {
 
   it("orders the host-wide chips Manvi then Diagnostics, last, so the badge sits at the corner", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
-    expect(row.indexOf("<HarnessBadge")).toBeGreaterThan(-1);
-    expect(row.indexOf("<HarnessBadge")).toBeLessThan(row.indexOf('aria-label="Open Diagnostics"'));
+    expect(row.indexOf("load={loadHarnessBadge}")).toBeGreaterThan(-1);
+    expect(row.indexOf("load={loadHarnessBadge}")).toBeLessThan(row.indexOf('aria-label="Open Diagnostics"'));
   });
 
   it("keeps only the compact Manvi chip in the title bar, and only where the status bar is not showing it", () => {
     const row = source.slice(source.indexOf('class="gp-titlebar-actions'), source.indexOf("</header>"));
-    expect(row).toContain('<HarnessBadge variant="compact" />');
+    expect(row).toContain('load={loadHarnessBadge}');
+    expect(row).toContain('props={{ variant: "compact" }}');
     expect(row).not.toContain('<HarnessBadge />');
     // One signal: the status bar says whether it is on screen, the surface says whether it is visible.
     expect(source).toContain('bind:shown={statusBarShown}');

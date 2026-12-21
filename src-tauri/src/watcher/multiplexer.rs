@@ -34,7 +34,10 @@ use super::debouncer::{
     is_inotify_watch_limit_error, Forwarder, WatchDegradation, WatchDegradationKind,
 };
 use super::filter::EventFilter;
-use super::{is_build_dir_name, RepoWatchDiagnostic};
+pub(crate) use super::linux_budget::{
+    plan_linux_worktree_watches, LinuxInotifyBudget, DEFAULT_LINUX_INOTIFY_BUDGET,
+};
+use super::RepoWatchDiagnostic;
 use crate::supervisor::lock_or_recover;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::{HashMap, HashSet};
@@ -43,11 +46,6 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 use std::time::Duration;
-
-/// Default per-group Linux `inotify` directory-descriptor budget for bounded
-/// recursive scan watching. Keeps scan watches well below typical OS limits
-/// (`fs.inotify.max_user_watches`) so foreground tab watches are never starved.
-pub(crate) const DEFAULT_LINUX_INOTIFY_BUDGET: usize = 2048;
 
 /// Computes the shared parent directory for `worktree_root` when safe to
 /// multiplex, falling back to `worktree_root` itself for shallow paths (e.g.
@@ -65,122 +63,6 @@ pub(crate) fn multiplex_group_root(worktree_root: &Path) -> PathBuf {
     } else {
         worktree_root.to_path_buf()
     }
-}
-
-/// Result of planning Linux `inotify` watch registrations for one worktree
-/// under a descriptor budget while excluding `.git` and build directories.
-#[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct LinuxWatchPlan {
-    pub(crate) paths: Vec<(PathBuf, RecursiveMode)>,
-    pub(crate) descriptors_needed: usize,
-    pub(crate) excluded_dirs: usize,
-    pub(crate) budget_exceeded: bool,
-}
-
-/// Plans bounded `inotify` registrations for `root` without registering
-/// `.git`, built-in build directories (`target`, `node_modules`, etc.), or any
-/// `ignored_prefixes`.
-///
-/// Subtrees containing no excluded directories are registered with
-/// `RecursiveMode::Recursive` (so `inotify` automatically covers newly created
-/// nested directories); ancestors of excluded directories are registered with
-/// `RecursiveMode::NonRecursive` and their non-excluded children are planned
-/// recursively.
-pub(crate) fn plan_linux_worktree_watches(
-    root: &Path,
-    budget: usize,
-    ignored_prefixes: &HashSet<String>,
-) -> LinuxWatchPlan {
-    let mut plan = LinuxWatchPlan::default();
-    if budget == 0 {
-        plan.budget_exceeded = true;
-        return plan;
-    }
-    let _ = plan_dir_recursive(root, "", budget, ignored_prefixes, &mut plan);
-    if plan.budget_exceeded {
-        plan.paths.clear();
-    }
-    plan
-}
-
-/// Returns `(has_excluded_descendant, subtree_dir_count)` for `dir`.
-fn plan_dir_recursive(
-    dir: &Path,
-    rel_prefix: &str,
-    budget: usize,
-    ignored_prefixes: &HashSet<String>,
-    plan: &mut LinuxWatchPlan,
-) -> (bool, usize) {
-    if plan.budget_exceeded {
-        return (false, 0);
-    }
-    // Count `dir` itself.
-    if plan.descriptors_needed.saturating_add(1) > budget {
-        plan.budget_exceeded = true;
-        return (false, 0);
-    }
-    plan.descriptors_needed += 1;
-
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        plan.paths
-            .push((dir.to_path_buf(), RecursiveMode::NonRecursive));
-        return (false, 1);
-    };
-
-    let mut child_dirs: Vec<(PathBuf, String)> = Vec::new();
-    let mut has_excluded = false;
-    for entry in entries.flatten() {
-        let Ok(ft) = entry.file_type() else {
-            continue;
-        };
-        if !ft.is_dir() || ft.is_symlink() {
-            continue;
-        }
-        let name_os = entry.file_name();
-        let name = name_os.to_string_lossy();
-        let child_rel = if rel_prefix.is_empty() {
-            name.to_ascii_lowercase()
-        } else {
-            format!("{rel_prefix}/{}", name.to_ascii_lowercase())
-        };
-        if name == ".git" || is_build_dir_name(&name) || ignored_prefixes.contains(&child_rel) {
-            has_excluded = true;
-            plan.excluded_dirs += 1;
-            continue;
-        }
-        child_dirs.push((entry.path(), child_rel));
-    }
-
-    let checkpoint = plan.paths.len();
-    let mut total_dirs = 1usize;
-    let mut any_child_excluded = has_excluded;
-
-    for (child_path, child_rel) in child_dirs {
-        let (child_excl, child_count) =
-            plan_dir_recursive(&child_path, &child_rel, budget, ignored_prefixes, plan);
-        if plan.budget_exceeded {
-            return (true, total_dirs);
-        }
-        any_child_excluded |= child_excl;
-        total_dirs += child_count;
-    }
-
-    if !any_child_excluded {
-        // Nothing excluded beneath `dir`: collapse child registrations into a
-        // single `Recursive` watch on `dir` so new subdirectories are watched
-        // automatically by `notify`'s inotify backend.
-        plan.paths.truncate(checkpoint);
-        plan.paths
-            .push((dir.to_path_buf(), RecursiveMode::Recursive));
-    } else {
-        // An excluded directory exists beneath `dir`: watch `dir` itself
-        // non-recursively while keeping the planned watches for its non-excluded
-        // children.
-        plan.paths
-            .push((dir.to_path_buf(), RecursiveMode::NonRecursive));
-    }
-
-    (any_child_excluded, total_dirs)
 }
 
 /// One registered worktree inside a [`MultiplexGroup`].
@@ -295,12 +177,11 @@ struct MultiplexGroup {
     slots: RwLock<HashMap<u64, Arc<WorktreeSlot>>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
     degradation: Mutex<Option<WatchDegradation>>,
-    linux_budget: usize,
-    linux_descriptors_used: AtomicUsize,
+    linux_budget: Arc<LinuxInotifyBudget>,
 }
 
 impl MultiplexGroup {
-    fn new(group_root: PathBuf, linux_budget: usize) -> Self {
+    fn new(group_root: PathBuf, linux_budget: Arc<LinuxInotifyBudget>) -> Self {
         let group_canonical = group_root.canonicalize().ok();
         Self {
             group_root,
@@ -310,7 +191,6 @@ impl MultiplexGroup {
             watcher: Mutex::new(None),
             degradation: Mutex::new(None),
             linux_budget,
-            linux_descriptors_used: AtomicUsize::new(0),
         }
     }
 
@@ -363,19 +243,8 @@ impl MultiplexGroup {
                     }
                 }
                 let descriptors = slot.linux_descriptors.swap(0, Ordering::AcqRel);
-                if descriptors > 0 {
-                    let mut used = self.linux_descriptors_used.load(Ordering::Acquire);
-                    while let Err(actual) = self.linux_descriptors_used.compare_exchange_weak(
-                        used,
-                        used.saturating_sub(descriptors),
-                        Ordering::AcqRel,
-                        Ordering::Acquire,
-                    ) {
-                        used = actual;
-                    }
-                }
-                let used_now = self.linux_descriptors_used.load(Ordering::Acquire);
-                if used_now < self.linux_budget {
+                self.linux_budget.release(descriptors);
+                if self.linux_budget.used() < self.linux_budget.limit() {
                     let any_degraded = self
                         .slots
                         .read()
@@ -480,16 +349,15 @@ impl MultiplexGroup {
         }
 
         if cfg!(target_os = "linux") {
-            let used = self.linux_descriptors_used.load(Ordering::Acquire);
-            let remaining = self.linux_budget.saturating_sub(used);
+            let remaining = self.linux_budget.remaining();
             let plan = plan_linux_worktree_watches(&slot.root, remaining, &HashSet::new());
-            if plan.budget_exceeded {
+            if plan.budget_exceeded || !self.linux_budget.try_reserve(plan.descriptors_needed) {
                 self.record_inotify_degradation(
                     Some(slot),
                     &format!(
                         "worktree {} exceeded Linux inotify descriptor budget ({remaining} remaining of {})",
                         slot.root.display(),
-                        self.linux_budget
+                        self.linux_budget.limit()
                     ),
                 );
                 return Ok(());
@@ -525,6 +393,7 @@ impl MultiplexGroup {
                     for path in added_paths.iter().rev() {
                         let _ = watcher.unwatch(path);
                     }
+                    self.linux_budget.release(plan.descriptors_needed);
                     if is_inotify_watch_limit_error(&err) {
                         self.record_inotify_degradation(Some(slot), &err.to_string());
                         return Ok(());
@@ -534,8 +403,8 @@ impl MultiplexGroup {
                 *lock_or_recover(&slot.linux_watched_paths) = added_paths;
                 slot.linux_descriptors
                     .store(plan.descriptors_needed, Ordering::Release);
-                self.linux_descriptors_used
-                    .fetch_add(plan.descriptors_needed, Ordering::AcqRel);
+            } else {
+                self.linux_budget.release(plan.descriptors_needed);
             }
         }
 
@@ -622,23 +491,23 @@ pub(crate) struct WorktreeWatchMultiplexer {
     groups: Mutex<HashMap<PathBuf, Arc<MultiplexGroup>>>,
     by_worktree: Mutex<HashMap<String, WorktreeEntry>>,
     common_hub: Arc<CommonDirHub>,
-    linux_budget: usize,
+    linux_budget: Arc<LinuxInotifyBudget>,
     start_native: bool,
     next_id: AtomicU64,
 }
 
 impl WorktreeWatchMultiplexer {
     pub(crate) fn new() -> Arc<Self> {
-        Self::with_config(
+        Self::with_budget(
             Arc::clone(CommonDirHub::global()),
-            DEFAULT_LINUX_INOTIFY_BUDGET,
+            Arc::clone(LinuxInotifyBudget::global()),
             true,
         )
     }
 
-    pub(crate) fn with_config(
+    pub(crate) fn with_budget(
         common_hub: Arc<CommonDirHub>,
-        linux_budget: usize,
+        linux_budget: Arc<LinuxInotifyBudget>,
         start_native: bool,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -649,6 +518,19 @@ impl WorktreeWatchMultiplexer {
             start_native,
             next_id: AtomicU64::new(1),
         })
+    }
+
+    pub(crate) fn with_config(
+        common_hub: Arc<CommonDirHub>,
+        linux_budget: usize,
+        start_native: bool,
+    ) -> Arc<Self> {
+        let budget = if common_hub.linux_budget().limit() == linux_budget {
+            Arc::clone(common_hub.linux_budget())
+        } else {
+            Arc::new(LinuxInotifyBudget::new(linux_budget))
+        };
+        Self::with_budget(common_hub, budget, start_native)
     }
 
     /// Resolves which group root `canonical` belongs to: reuses an existing
@@ -735,7 +617,10 @@ impl WorktreeWatchMultiplexer {
         let group = {
             let mut groups = lock_or_recover(&self.groups);
             Arc::clone(groups.entry(group_root.clone()).or_insert_with(|| {
-                Arc::new(MultiplexGroup::new(group_root.clone(), self.linux_budget))
+                Arc::new(MultiplexGroup::new(
+                    group_root.clone(),
+                    Arc::clone(&self.linux_budget),
+                ))
             }))
         };
 
@@ -803,7 +688,10 @@ impl WorktreeWatchMultiplexer {
         let group = {
             let mut groups = lock_or_recover(&self.groups);
             Arc::clone(groups.entry(group_root.clone()).or_insert_with(|| {
-                Arc::new(MultiplexGroup::new(group_root.clone(), self.linux_budget))
+                Arc::new(MultiplexGroup::new(
+                    group_root.clone(),
+                    Arc::clone(&self.linux_budget),
+                ))
             }))
         };
 
@@ -960,24 +848,28 @@ impl WorktreeWatchMultiplexer {
         groups.len()
     }
 
-    /// Total Linux `inotify` descriptors currently accounted across all active
-    /// multiplexed groups.
+    /// Total Linux `inotify` descriptors currently accounted across the shared
+    /// budget (worktrees + `<common_dir>` watches).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn linux_descriptors_used(&self) -> usize {
-        lock_or_recover(&self.groups)
-            .values()
-            .map(|g| g.linux_descriptors_used.load(Ordering::Acquire))
-            .sum()
+        self.linux_budget.used()
     }
 
-    /// Degradation diagnostic for the multiplexed group covering `key`, if any.
+    /// Degradation diagnostic for the multiplexed group or `<common_dir>`
+    /// covering `key`, if any.
     pub(crate) fn degradation_for(&self, key: &str) -> Option<WatchDegradation> {
-        let group_root = lock_or_recover(&self.by_worktree)
-            .get(key)
-            .map(|(gr, _, _)| gr.clone())?;
+        let (group_root, common_diag) = {
+            let by_wt = lock_or_recover(&self.by_worktree);
+            let (gr, _, slot) = by_wt.get(key)?;
+            let common_diag = lock_or_recover(&slot._common_sub)
+                .as_ref()
+                .and_then(CommonDirSubscription::degradation);
+            (gr.clone(), common_diag)
+        };
         lock_or_recover(&self.groups)
             .get(&group_root)
             .and_then(|g| g.degradation())
+            .or(common_diag)
     }
 
     /// Number of registered worktrees across all groups.
@@ -990,16 +882,25 @@ impl WorktreeWatchMultiplexer {
     /// `inotify` `ENOSPC` watch-limit degradation).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) fn diagnostics(&self) -> Vec<RepoWatchDiagnostic> {
-        let entries: Vec<(String, PathBuf)> = lock_or_recover(&self.by_worktree)
-            .iter()
-            .map(|(k, (group_root, _, _))| (k.clone(), group_root.clone()))
-            .collect();
+        let entries: Vec<(String, PathBuf, Option<WatchDegradation>)> =
+            lock_or_recover(&self.by_worktree)
+                .iter()
+                .map(|(k, (group_root, _, slot))| {
+                    let common_diag = lock_or_recover(&slot._common_sub)
+                        .as_ref()
+                        .and_then(CommonDirSubscription::degradation);
+                    (k.clone(), group_root.clone(), common_diag)
+                })
+                .collect();
         let groups = lock_or_recover(&self.groups);
         let mut out: Vec<RepoWatchDiagnostic> = entries
             .into_iter()
-            .map(|(path, group_root)| RepoWatchDiagnostic {
+            .map(|(path, group_root, common_diag)| RepoWatchDiagnostic {
                 path,
-                degraded: groups.get(&group_root).and_then(|g| g.degradation()),
+                degraded: groups
+                    .get(&group_root)
+                    .and_then(|g| g.degradation())
+                    .or(common_diag),
             })
             .collect();
         out.sort_by(|a, b| a.path.cmp(&b.path));
@@ -1374,5 +1275,78 @@ mod tests {
             "linux_descriptors_used must return to 0 after all worktrees unregister"
         );
         assert!(mux.diagnostics().is_empty());
+    }
+
+    #[test]
+    fn worktree_and_common_dir_share_single_linux_inotify_budget_and_prune_git_noise() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let common = parent.join("repo/.git");
+        std::fs::create_dir_all(common.join("refs/heads/a/b")).unwrap();
+        for shard in 0..32u8 {
+            std::fs::create_dir_all(common.join(format!("objects/{shard:02x}"))).unwrap();
+        }
+        std::fs::create_dir_all(common.join("worktrees/wt-1/logs")).unwrap();
+        std::fs::create_dir_all(common.join("logs/refs/heads")).unwrap();
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+        std::fs::create_dir_all(common.join("info")).unwrap();
+        std::fs::create_dir_all(common.join("modules/sub")).unwrap();
+
+        let wt1 = parent.join("wt-1");
+        std::fs::create_dir_all(wt1.join("src")).unwrap();
+        let wt2 = parent.join("wt-2");
+        for i in 0..8 {
+            std::fs::create_dir_all(wt2.join(format!("pkg-{i:02}"))).unwrap();
+        }
+
+        // Shared host budget = 12:
+        // - common_dir needs 5 descriptors (.git + refs + heads + a + b); all 32
+        //   object shards + worktrees/logs/hooks/info/modules are pruned.
+        // - wt1 needs 2 descriptors (wt-1 + src) -> combined 7 <= 12.
+        // - wt2 needs 9 descriptors (wt-2 + 8 pkg dirs) -> 7 + 9 > 12 -> degrades!
+        let shared_budget = Arc::new(LinuxInotifyBudget::new(12));
+        let hub = Arc::new(CommonDirHub::with_budget(Arc::clone(&shared_budget)));
+        let mux = WorktreeWatchMultiplexer::with_budget(hub, Arc::clone(&shared_budget), true);
+
+        let filter1 = mux
+            .register_worktree(&wt1, None, Some(&common), RefInterest::default())
+            .expect("register wt1");
+        if cfg!(target_os = "linux") {
+            assert!(filter1.recursive(), "wt1 + common_dir fit in shared budget");
+            assert_eq!(
+                shared_budget.used(),
+                7,
+                "combined descriptors = 5 (common_dir) + 2 (wt1)"
+            );
+            assert_eq!(mux.linux_descriptors_used(), 7);
+            assert!(mux.diagnostics().iter().all(|d| d.degraded.is_none()));
+        }
+
+        let filter2 = mux
+            .register_worktree(&wt2, None, Some(&common), RefInterest::default())
+            .expect("register wt2");
+        if cfg!(target_os = "linux") {
+            assert!(
+                shared_budget.used() <= shared_budget.limit(),
+                "combined descriptors must never exceed shared budget"
+            );
+            assert!(
+                !filter2.recursive(),
+                "wt2 exceeding remaining shared budget must degrade to non-recursive"
+            );
+            let diag = mux
+                .degradation_for(&wt2.to_string_lossy())
+                .expect("InotifyWatchLimit diagnostic must be recorded");
+            assert_eq!(diag.kind, WatchDegradationKind::InotifyWatchLimit);
+            assert!(diag.fallback_non_recursive);
+        }
+
+        mux.unregister_worktree(&wt2.to_string_lossy());
+        mux.unregister_worktree(&wt1.to_string_lossy());
+        assert_eq!(
+            shared_budget.used(),
+            0,
+            "all worktree and common_dir descriptors must be released on unregister"
+        );
     }
 }

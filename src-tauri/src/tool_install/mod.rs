@@ -2510,149 +2510,85 @@ fn verify_devmap() -> VerifyReport {
         }
     };
 
-    // Prefer the shared DevCouncil compatibility verifier (`dc-compat`) when
-    // installed or configured, failing closed if the verifier or devmap binary
-    // is stale or mixed-schema, then validate the binary's shared-contracts
-    // version and manifest digest locally. When `dc-compat` is not installed,
-    // fall back to our direct fail-closed `devmap doctor --json` handshake
-    // enforcing all five canonical schema fields plus shared-contracts metadata.
-    if compat::is_available() {
-        return match compat::verify_binary("devmap", &binary) {
-            Ok(res) => {
-                let spoken = res
-                    .reported
-                    .get("expected_schema_version")
-                    .and_then(serde_json::Value::as_i64)
-                    .and_then(|n| i32::try_from(n).ok());
-                let cg = res
-                    .reported
-                    .get("code_graph_schema_version")
-                    .and_then(serde_json::Value::as_u64)
-                    .and_then(|n| u32::try_from(n).ok());
-                let mut reported_version = res
-                    .reported
-                    .get("contract_package_version")
+    // The compatibility verifier must accept devmap first: the in-process check
+    // against the digest-pinned shared manifest, and `DC_COMPAT_BINARY` too when
+    // it is set. Passing it is necessary, not sufficient: the direct fail-closed
+    // `devmap doctor --json` handshake below still enforces every canonical
+    // schema field against the vendored constants plus the shared-contracts
+    // metadata, so devmap is accepted only when both accept it.
+    let compat_refusal = |detail: String,
+                          spoken: Option<i32>,
+                          cg: Option<u32>,
+                          reported_version: Option<String>,
+                          reported_digest: Option<String>,
+                          warning: Option<String>| VerifyReport {
+        tool: ExternalTool::Devmap,
+        ok: false,
+        binary: Some(binary.clone()),
+        detail,
+        store_schema: spoken,
+        expected_store_schema: Some(expected_store),
+        code_graph_schema: cg,
+        expected_code_graph_schema: Some(expected_cg),
+        manvi_protocol: None,
+        manvi_posture: None,
+        contract_package_version: reported_version,
+        expected_contract_package_version: Some(expected_contract.version.clone()),
+        contract_manifest_digest: reported_digest,
+        expected_contract_manifest_digest: Some(expected_contract.digest.clone()),
+        contract_compatibility_warning: warning,
+    };
+    match compat::verify_binary("devmap", &binary) {
+        Ok(res) if res.ok => {}
+        Ok(res) => {
+            let spoken = res
+                .reported
+                .get("expected_schema_version")
+                .and_then(serde_json::Value::as_i64)
+                .and_then(|n| i32::try_from(n).ok());
+            let cg = res
+                .reported
+                .get("code_graph_schema_version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
+            let reported_str = |key: &str| {
+                res.reported
+                    .get(key)
                     .and_then(serde_json::Value::as_str)
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let mut reported_digest = res
-                    .reported
-                    .get("contract_manifest_digest")
-                    .and_then(serde_json::Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-
-                // If dc-compat did not forward contract metadata in `reported`,
-                // probe `devmap doctor --json` directly so we still enforce
-                // local contract compatibility.
-                if res.ok && reported_version.is_none() && reported_digest.is_none() {
-                    let mut cmd = Command::new(&binary);
-                    cmd.args(["doctor", "--json"]);
-                    cmd.current_dir(std::env::temp_dir());
-                    if let Ok(run) = process::run_bounded_capped(
-                        cmd,
-                        "devmap doctor",
-                        Duration::from_secs(10),
-                        None,
-                        256 * 1024,
-                    ) {
-                        if run.success
-                            && run.incomplete.is_none()
-                            && run.stderr_incomplete.is_none()
-                        {
-                            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&run.stdout)
-                            {
-                                let parsed = parse_doctor_json(&v);
-                                reported_version = parsed.contract_package_version;
-                                reported_digest = parsed.contract_manifest_digest;
-                            }
-                        }
-                    }
+                    .map(str::to_string)
+            };
+            let reported_version = reported_str("contract_package_version");
+            let reported_digest = reported_str("contract_manifest_digest");
+            let mut detail = match devmap_too_old(spoken) {
+                Some(reason) => format!("{reason}; {}", compat::format_diagnostics(&res)),
+                None => compat::format_diagnostics(&res),
+            };
+            let warning = match evaluate_contract_compatibility(
+                "devmap",
+                &expected_contract,
+                reported_version.as_deref(),
+                reported_digest.as_deref(),
+                strict,
+            ) {
+                ContractCheck::Mismatch(reason) => {
+                    detail = format!("{detail}; {reason}");
+                    None
                 }
-
-                let contract_check = evaluate_contract_compatibility(
-                    "devmap",
-                    &expected_contract,
-                    reported_version.as_deref(),
-                    reported_digest.as_deref(),
-                    strict,
-                );
-                let base_err = || {
-                    if let Some(reason) = devmap_too_old(spoken) {
-                        format!("{reason}; {}", compat::format_diagnostics(&res))
-                    } else {
-                        compat::format_diagnostics(&res)
-                    }
-                };
-                let (ok, detail, warning) = match (&contract_check, res.ok) {
-                    (ContractCheck::Mismatch(reason), true) => (false, reason.clone(), None),
-                    (ContractCheck::Mismatch(reason), false) => {
-                        (false, format!("{}; {reason}", base_err()), None)
-                    }
-                    (ContractCheck::Match, true) => (
-                        true,
-                        format!(
-                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {}, contracts {} ({})",
-                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-                            expected_contract.version,
-                            short_digest(&expected_contract.digest),
-                        ),
-                        None,
-                    ),
-                    (ContractCheck::LegacyWarning(warn), true) => (
-                        true,
-                        format!(
-                            "dc-compat ok — expected_schema_version {expected_store}, code_graph_schema_version {} (warning: {warn})",
-                            cg.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-                        ),
-                        Some(warn.clone()),
-                    ),
-                    (_, false) => {
-                        let warn = match contract_check {
-                            ContractCheck::LegacyWarning(w) => Some(w),
-                            _ => None,
-                        };
-                        (false, base_err(), warn)
-                    }
-                };
-                VerifyReport {
-                    tool: ExternalTool::Devmap,
-                    ok,
-                    binary: Some(binary),
-                    detail,
-                    store_schema: spoken,
-                    expected_store_schema: Some(expected_store),
-                    code_graph_schema: cg,
-                    expected_code_graph_schema: Some(expected_cg),
-                    manvi_protocol: None,
-                    manvi_posture: None,
-                    contract_package_version: reported_version,
-                    expected_contract_package_version: Some(expected_contract.version),
-                    contract_manifest_digest: reported_digest,
-                    expected_contract_manifest_digest: Some(expected_contract.digest),
-                    contract_compatibility_warning: warning,
-                }
-            }
-            Err(err) => VerifyReport {
-                tool: ExternalTool::Devmap,
-                ok: false,
-                binary: Some(binary),
-                detail: err,
-                store_schema: None,
-                expected_store_schema: Some(expected_store),
-                code_graph_schema: None,
-                expected_code_graph_schema: Some(expected_cg),
-                manvi_protocol: None,
-                manvi_posture: None,
-                contract_package_version: None,
-                expected_contract_package_version: Some(expected_contract.version),
-                contract_manifest_digest: None,
-                expected_contract_manifest_digest: Some(expected_contract.digest),
-                contract_compatibility_warning: None,
-            },
-        };
+                ContractCheck::LegacyWarning(warn) => Some(warn),
+                ContractCheck::Match => None,
+            };
+            return compat_refusal(
+                detail,
+                spoken,
+                cg,
+                reported_version,
+                reported_digest,
+                warning,
+            );
+        }
+        Err(err) => return compat_refusal(err, None, None, None, None, None),
     }
 
     // Prefer `devmap doctor --json` over scraping `--version` prose.
@@ -3364,19 +3300,15 @@ mod tests {
         let devmap = devmap.unwrap();
         let manvi = manvi.unwrap();
 
-        // Do NOT stub DC_COMPAT_BINARY; resolve real dc-compat via PATH.
+        // Name the real dc-compat through DC_COMPAT_BINARY, the only way
+        // Waylode consults it, so the verdict must pass both the in-process
+        // verifier and the real dc-compat, whose manifest digest must match.
         let prev_override = std::env::var_os(compat::ENV_COMPAT_BINARY);
-        let prev_path = std::env::var_os("PATH");
-        std::env::remove_var(compat::ENV_COMPAT_BINARY);
-        let mut path_entries = vec![dc_compat.parent().unwrap().to_path_buf()];
-        if let Some(ref cur) = prev_path {
-            path_entries.extend(std::env::split_paths(cur));
-        }
-        let joined_path = std::env::join_paths(path_entries).expect("join PATH");
-        std::env::set_var("PATH", &joined_path);
+        std::env::set_var(compat::ENV_COMPAT_BINARY, &dc_compat);
 
         let result = std::panic::catch_unwind(|| {
-            // 1. Real dc-compat verifies real devmap (validating COMPAT_MANIFEST_DIGEST too).
+            // 1. Real dc-compat and the in-process verifier both accept real
+            // devmap (validating COMPAT_MANIFEST_DIGEST too).
             let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
                 .expect("real dc-compat must accept real devmap with matching manifest digest");
             assert!(
@@ -3453,10 +3385,6 @@ mod tests {
         match prev_override {
             Some(v) => std::env::set_var(compat::ENV_COMPAT_BINARY, v),
             None => std::env::remove_var(compat::ENV_COMPAT_BINARY),
-        }
-        match prev_path {
-            Some(v) => std::env::set_var("PATH", v),
-            None => std::env::remove_var("PATH"),
         }
         if let Err(payload) = result {
             std::panic::resume_unwind(payload);
@@ -4125,6 +4053,7 @@ exit 0
         let csr = devmap_store::csr::DC_GRAPH_VERSION;
         let extraction = devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
         let epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+        let host = devmap_query::contract::HOST_CONTRACT_VERSION;
 
         let run_stub = |json_payload: &str| {
             let dir = TempDir::new().unwrap();
@@ -4145,6 +4074,7 @@ exit 0
             "csr_graph_version": csr,
             "extraction_schema_version": extraction,
             "resolution_reuse_epoch": epoch,
+            "host_contract_version": host,
         })
         .to_string();
         let ok_report = run_stub(&full);
@@ -4175,6 +4105,7 @@ exit 0
                     "csr_graph_version": csr,
                     "extraction_schema_version": extraction,
                     "resolution_reuse_epoch": epoch,
+                    "host_contract_version": host,
                 }),
             ),
             (
@@ -4185,6 +4116,7 @@ exit 0
                     "csr_graph_version": csr.saturating_sub(1),
                     "extraction_schema_version": extraction,
                     "resolution_reuse_epoch": epoch,
+                    "host_contract_version": host,
                 }),
             ),
             (
@@ -4195,6 +4127,7 @@ exit 0
                     "csr_graph_version": csr,
                     "extraction_schema_version": "0",
                     "resolution_reuse_epoch": epoch,
+                    "host_contract_version": host,
                 }),
             ),
             (
@@ -4205,6 +4138,7 @@ exit 0
                     "csr_graph_version": csr,
                     "extraction_schema_version": extraction,
                     "resolution_reuse_epoch": "0",
+                    "host_contract_version": host,
                 }),
             ),
         ];
@@ -4306,8 +4240,9 @@ if [ "$1" = "--version" ]; then
   printf '{{"ok":true,"id":"dc-compat","component":"dc-compat","protocol_version":{},"manifest_digest":"{}"}}\n'
   exit 0
 fi
-cat >/dev/null
-printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"/tmp/devmap","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n'
+req=$(cat)
+path=$(printf '%s' "$req" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"name":"devmap","path":"%s","ok":true,"status":"ok","reported":{{"expected_schema_version":{},"code_graph_schema_version":2}},"detail":"ok"}}]}}\n' "$path"
 "#,
                 compat::COMPAT_PROTOCOL_VERSION,
                 compat::COMPAT_MANIFEST_DIGEST,
@@ -4327,13 +4262,24 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         let _env =
             crate::test_support::env::bind_env(&serial).set(compat::ENV_COMPAT_BINARY, &compat_bin);
 
+        // A devmap that answers every canonical schema field correctly, so the
+        // contract metadata is the only thing that can tell the two apart.
+        let doctor_json = |version: &str| {
+            serde_json::json!({
+                "expected_schema_version": crate::codeintel::SUPPORTED_STORE_SCHEMA,
+                "code_graph_schema_version": devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION,
+                "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
+                "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+                "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+                "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
+                "contract_package_version": version,
+                "contract_manifest_digest": expected.digest,
+            })
+            .to_string()
+        };
         let mismatch_bin = audit_binary(
             dir.path(),
-            &format!(
-                r#"printf '{{"expected_schema_version":{},"code_graph_schema_version":2,"contract_package_version":"0.1.0","contract_manifest_digest":"{}"}}\n'"#,
-                crate::codeintel::SUPPORTED_STORE_SCHEMA,
-                expected.digest,
-            ),
+            &format!("printf '%s\\n' '{}'", doctor_json("0.1.0")),
         );
         let bound = crate::devmap::cli::bind_test_binary(mismatch_bin);
         let report = verify_devmap();
@@ -4356,12 +4302,7 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
 
         let match_bin = audit_binary(
             dir.path(),
-            &format!(
-                r#"printf '{{"expected_schema_version":{},"code_graph_schema_version":2,"contract_package_version":"{}","contract_manifest_digest":"{}"}}\n'"#,
-                crate::codeintel::SUPPORTED_STORE_SCHEMA,
-                expected.version,
-                expected.digest,
-            ),
+            &format!("printf '%s\\n' '{}'", doctor_json(&expected.version)),
         );
         let bound = crate::devmap::cli::bind_test_binary(match_bin);
         let ok_report = verify_devmap();

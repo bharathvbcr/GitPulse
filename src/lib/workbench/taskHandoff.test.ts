@@ -630,6 +630,11 @@ describe("handoffGate preflight conflicts", () => {
     worktrees_unscanned: 0,
     truncated: false,
     scan_errors: [],
+    scope_source: "explicit" as const,
+    inferred_files: ["src/a.ts"],
+    inferred_symbols: [],
+    policy_decision: "require_override" as const,
+    policy_reason: "1 active file claim overlap",
   };
 
   it("blocks launch when preflight reports conflicts and override is not confirmed", () => {

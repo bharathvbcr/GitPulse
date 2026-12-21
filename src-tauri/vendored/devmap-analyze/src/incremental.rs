@@ -777,7 +777,7 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         return fallback_full(&input, IncrementalFallbackReason::BudgetGapPresent);
     }
     if !input.deleted_files.is_empty()
-        || input.prev_extractions.len() != input.new_extractions.len()
+        || input.prev_analysis.total_files != input.new_extractions.len()
     {
         return fallback_full(&input, IncrementalFallbackReason::FileUniverseChanged);
     }
@@ -1044,16 +1044,19 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
 
     // Splice updated dead_symbols for `component_files` into `prev_analysis.dead_symbols`.
     // `analyze_liveness_with_coverage` emits direct dead symbols first (in extraction
-    // order), followed by peeled `only_dead_callers` symbols. Preserve that two-tier
-    // ordering so incremental output matches full analysis byte-for-byte.
+    // order), followed by peeled `only_dead_callers` symbols grouped by peel round.
+    // When external files also have peeled symbols, splice in-place only if the
+    // component's peeled `(file_path, symbol_name)` sequence is unchanged; if the
+    // component's peeled set or order changed alongside external peeled symbols,
+    // fall back to full analysis so cross-file peel-round interleaving stays exact.
     let is_peeled = |r: &crate::model::DeadSymbolReport| {
         r.exemption_reason.as_deref() == Some("only_dead_callers")
     };
     let mut new_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut new_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut new_peeled_rows: Vec<crate::model::DeadSymbolReport> = Vec::new();
     for report in component_liveness.reports {
         if is_peeled(&report) {
-            new_peeled.push(report);
+            new_peeled_rows.push(report);
         } else {
             new_direct
                 .entry(report.file_path.clone())
@@ -1062,18 +1065,48 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         }
     }
     let mut prev_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut prev_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut prev_component_peeled_keys: Vec<(&str, &str)> = Vec::new();
+    let mut has_external_peeled = false;
     for report in &input.prev_analysis.dead_symbols {
         if !component_files.contains(&report.file_path) {
             if is_peeled(report) {
-                prev_peeled.push(report.clone());
+                has_external_peeled = true;
             } else {
                 prev_direct
                     .entry(report.file_path.clone())
                     .or_default()
                     .push(report.clone());
             }
+        } else if is_peeled(report) {
+            prev_component_peeled_keys
+                .push((report.file_path.as_str(), report.symbol_name.as_str()));
         }
+    }
+    let new_component_peeled_keys: Vec<(&str, &str)> = new_peeled_rows
+        .iter()
+        .map(|r| (r.file_path.as_str(), r.symbol_name.as_str()))
+        .collect();
+    if has_external_peeled && prev_component_peeled_keys != new_component_peeled_keys {
+        return fallback_full(
+            &input,
+            IncrementalFallbackReason::CrossSubsystemBoundaryChanged,
+        );
+    }
+    let mut merged_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    if has_external_peeled {
+        let mut new_peeled_iter = new_peeled_rows.into_iter();
+        for report in &input.prev_analysis.dead_symbols {
+            if !is_peeled(report) {
+                continue;
+            }
+            if !component_files.contains(&report.file_path) {
+                merged_peeled.push(report.clone());
+            } else if let Some(updated) = new_peeled_iter.next() {
+                merged_peeled.push(updated);
+            }
+        }
+    } else {
+        merged_peeled = new_peeled_rows;
     }
     let mut merged_dead = Vec::with_capacity(input.prev_analysis.dead_symbols.len());
     for ext in input.new_extractions {
@@ -1083,8 +1116,7 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
             merged_dead.extend(rows);
         }
     }
-    merged_dead.extend(prev_peeled);
-    merged_dead.extend(new_peeled);
+    merged_dead.extend(merged_peeled);
 
     let mut summary = input.prev_analysis.clone();
     summary.total_files = input.new_extractions.len();

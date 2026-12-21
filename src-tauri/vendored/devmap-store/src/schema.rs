@@ -350,6 +350,11 @@ pub const BUILD_HISTORY_RETENTION: usize = 500;
 /// and matches the Python incumbent's `retain_generations = 2`.
 pub const GENERATION_RETENTION: usize = 2;
 
+/// High-water generation count below which narrow single-file delta CLI builds
+/// defer `prune_generations_keeping` and `vacuum_if_needed` to avoid per-edit
+/// maintenance overhead while still keeping total store size bounded.
+pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION + 1;
+
 /// Maximum number of extra baseline-branch generations pinned alongside the
 /// rolling [`GENERATION_RETENTION`] window so `--since <base> --delta` can
 /// compare HEAD against recent base-branch commits without unbounded SQLite
@@ -2314,6 +2319,87 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 );
 "#;
 
+/// Generation-scoped FTS5 integrity verification watermark.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// following [`READER_COMPAT_TABLE`] and [`SEED_REBIND_TABLE`]: pre-existing stores
+/// lack the table until opened by a writer, and absence falls back to full deep
+/// FTS5 verification.
+///
+/// Records the verified `generation_id`, SQLite main-database header counters
+/// (`file_change_counter`, `db_page_count`), and WAL state snapshot
+/// (`wal_checkpoint_seq`, `wal_salt1`, `wal_salt2`, `wal_mx_frame`, `wal_len`)
+/// alongside a `watermark_token` paired with a tiny companion `.fts-watermark`
+/// sidecar in WAL mode so external SQLite writes (including clean WAL close
+/// checkpoints that do not advance `file_change_counter`) invalidate the
+/// watermark automatically. Silent raw-disk bit rot (in-place storage
+/// corruption without file-header, WAL, or metadata changes) still requires
+/// `devmap doctor` or `devmap repair`.
+pub const FTS_INTEGRITY_WATERMARK_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS fts_integrity_watermark (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    file_change_counter INTEGER NOT NULL,
+    db_page_count INTEGER NOT NULL,
+    wal_checkpoint_seq INTEGER NOT NULL,
+    wal_salt1 INTEGER NOT NULL,
+    wal_salt2 INTEGER NOT NULL,
+    wal_mx_frame INTEGER NOT NULL,
+    wal_len INTEGER NOT NULL,
+    whole_verified INTEGER NOT NULL CHECK (whole_verified IN (0, 1)),
+    watermark_token INTEGER NOT NULL
+);
+"#;
+
+/// Small additive metadata relation persisting per-generation serialized
+/// `AnalysisStatus`, `resolver_epoch`, and optional `ResolutionRate` outside the
+/// multi-megabyte `generations.analysis_json` column.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`).
+/// Readers fall back cleanly to `generations.analysis_json` on pre-existing stores
+/// that lack this table or row.
+pub const GENERATION_ANALYSIS_META_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_analysis_meta (
+    generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
+    status_json TEXT NOT NULL,
+    resolver_epoch TEXT NOT NULL,
+    resolution_rate_json TEXT
+);
+"#;
+
+/// Compact SQLite-backed delta reuse tables replacing external `.bin.zst`
+/// delta sidecars and legacy per-file `.json.zst` resolution reuse blobs.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// following [`READER_COMPAT_TABLE`], [`SEED_REBIND_TABLE`],
+/// [`FTS_INTEGRITY_WATERMARK_TABLE`], and [`GENERATION_ANALYSIS_META_TABLE`]:
+/// pre-existing stores open cleanly, create the empty tables on writer open,
+/// fall back cleanly to a full build on first write, and populate delta state
+/// atomically during `save_generation_timed_with_policy`.
+pub const DELTA_REUSE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_resolution_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    extraction_schema_version TEXT NOT NULL,
+    resolution_reuse_epoch TEXT NOT NULL,
+    analyzer_version TEXT NOT NULL,
+    codec_version INTEGER NOT NULL,
+    limits_json TEXT NOT NULL,
+    usage_json TEXT NOT NULL,
+    seam_state_blob BLOB NOT NULL,
+    resolver_snapshot_blob BLOB NOT NULL,
+    wired_to_edges_blob BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_file_state (
+    file_id INTEGER PRIMARY KEY REFERENCES paths(id) ON DELETE CASCADE,
+    generation_id INTEGER NOT NULL,
+    deps_blob BLOB NOT NULL,
+    edges_blob BLOB NOT NULL,
+    unresolved_blob BLOB NOT NULL
+);
+"#;
+
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
 /// this kernel never wrote and cannot read. Named once, here, so the store's
 /// refusal and the CLI's `status` report the same number for the same file
@@ -2402,6 +2488,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
+    FTS_INTEGRITY_WATERMARK_TABLE,
+    GENERATION_ANALYSIS_META_TABLE,
+    DELTA_REUSE_TABLES,
 ];
 
 /// The name in the body of a `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ...`

@@ -3,6 +3,7 @@
 
 import { invoke } from "../ipc/invoke";
 import type { Guarded } from "../stores/harnessStore";
+import type { CommitSessionContext } from "../stores/repoStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { ConflictDocument, ConflictResolutionChoice } from "./conflict";
@@ -76,6 +77,8 @@ export interface LandResolvedProposalInput {
   resolver: string | null;
   requested_by: string | null;
   commit_message: string | null;
+  session?: CommitSessionContext | null;
+  resolver_session?: CommitSessionContext | null;
 }
 
 export interface ResolvedProposalLandOutcome {

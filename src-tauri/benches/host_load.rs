@@ -4,99 +4,36 @@
 //! What one host-load sampler tick costs, on this machine's real process
 //! table.
 //!
-//! Run with `cargo bench --bench host_load`. Deliberately not Criterion, for
-//! the reasons `mcp_protocol.rs` gives. Every row reports min, p50, p95 and
-//! worst over `SAMPLES` runs after `WARMUP`; the min is the figure to compare
-//! between builds (min-of-N), the tail is what the 2 s cadence has to absorb.
+//! Run with `cargo bench --bench host_load` (or `-- --smoke` for CI). Uses the
+//! shared harness in `benches/common/mod.rs` so `--smoke`, full mode, and
+//! schema-1 JSON output (`--json <path>` / `GITPULSE_BENCH_JSON_DIR`) work
+//! uniformly across all 33 benchmarks.
 //!
 //! Results are **real**: no fixture processes are started — the card caps a
 //! fixture wave at 16 processes, so a ~1,000-process table is measured where
-//! it already exists, and the row says how many processes it actually read.
-//! A machine with fewer will report fewer; the number is printed rather than
-//! assumed.
+//! it already exists, and the row records how many processes it actually read
+//! in `metrics` (process count varies across ticks, so it is a metric rather
+//! than a gated work counter).
 //!
 //! Rows:
 //! * `scan (cold)`: a fresh scanner, so every process's identity
-//!   (`KERN_PROCARGS2`) is read. The sampler still pays this.
-//!   `observe_sessions` does not; its cost is the fresh-process table below.
+//!   (`KERN_PROCARGS2` / `/proc`) is read.
 //! * `scan (warm)`: the sampler's steady state — identities cached by pid and
 //!   start time, so only footprints, disk writes and CPU are read per process.
-//! * `host probe`: the host-wide sysctls, `host_statistics64`, load, disk,
-//!   thermal and power.
+//! * `scan (churn)`: a warm scanner seeing newly spawned low-CPU children on
+//!   each tick.
+//! * `host probe`: the host-wide sysctls / `/proc` readings, memory pressure,
+//!   load, disk, thermal and power.
 //! * `publish + read`: one snapshot write under the sequence lock and one
-//!   reader decode, in a temp directory.
+//!   reader decode, in a temp directory (time-gated).
 //!
 //! `GITPULSE_HOST_LOAD_ONCE=scan|sessions|mcp_sessions|collision` runs one sample
-//! in this process and exits. `gitpulse-hook` and `gitpulse_sessions` inspect
-//! a cold process scan, so those are the figures for CLI/MCP one-shot callers;
-//! the rows above reuse one process.
-//!
-//! Fresh release processes, 15 each, on 2026-10-14. Before is the full table
-//! read `observe_sessions` used to pay (1,247–1,250 processes, 33 sessions).
-//! After is `observe_sessions` once it reads arguments only for processes
-//! that could be agents (1,197–1,205 processes, 35 sessions). Min is the
-//! number to compare.
-//!
-//! | | min | p50 | p95 | worst |
-//! |---|---|---|---|---|
-//! | before, full scan | 20.34 ms | 22.95 ms | 29.61 ms | 29.82 ms |
-//! | after, `observe_sessions` | 3.76 ms | 5.84 ms | 14.02 ms | 15.12 ms |
-//! | after, full scan (sampler, unchanged path) | 17.70 ms | 21.42 ms | 33.82 ms | 34.85 ms |
-//!
-//! The collision-risk call around that scan is dominated by git worktree
-//! listing. Before: min 377.5 ms, p50 646.0 ms, p95 969.0 ms, worst 1005.2 ms
-//! (12 worktrees). After: min 287.1 ms, p50 340.6 ms, p95 563.7 ms, worst
-//! 1049.4 ms (11 worktrees). `sessions_ok` was true throughout.
-//!
-//! Fresh release processes, 15 each, on 2026-11-14 (S3-04 `ft-9cfa527403d342da25e756db971761c5`,
-//! tied to `ft-7ba9b4b2`'s `observe_sessions` baseline on this host under ~27 live
-//! sessions; `mcp_sessions` adds Claude registry, CARD 11 attribution, ledger bindings,
-//! and hub snapshot read with zero `git` spawns):
-//!
-//! | | min | p50 | p95 | worst |
-//! |---|---|---|---|---|
-//! | `sessions` (`observe_sessions`) | 9.73 ms | 40.39 ms | 89.90 ms | 161.52 ms |
-//! | `mcp_sessions` (`insights::sessions`, 4 repo sessions) | 11.90 ms | 16.03 ms | 32.16 ms | 36.49 ms |
+//! in this process and exits.
+
+mod common;
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use std::time::{Duration, Instant};
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const SAMPLES: usize = 60;
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-const WARMUP: usize = 5;
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-struct Row {
-    name: &'static str,
-    min: Duration,
-    p50: Duration,
-    p95: Duration,
-    worst: Duration,
-}
-
-#[cfg(any(target_os = "macos", target_os = "linux"))]
-fn measure(name: &'static str, samples: usize, mut run: impl FnMut()) -> Row {
-    for _ in 0..WARMUP {
-        run();
-    }
-    let mut times: Vec<Duration> = (0..samples)
-        .map(|_| {
-            let started = Instant::now();
-            run();
-            started.elapsed()
-        })
-        .collect();
-    times.sort();
-    let at = |q: f64| times[((times.len() - 1) as f64 * q).round() as usize];
-    Row {
-        name,
-        min: times[0],
-        p50: at(0.5),
-        p95: at(0.95),
-        worst: *times.last().unwrap(),
-    }
-}
+use common::{measure, Case, Report, Sample};
 
 /// One sample in this process, then exit.
 ///
@@ -201,10 +138,15 @@ fn main() {
     if one_shot() {
         return;
     }
+    use waylode_lib::procguard::LockedSpawn;
     use waylode_lib::sysload::{
         Clock, OsSensor, ProcessScanner, ScanContext, Sensor, Snapshot, SnapshotWriter,
         WriterIdentity,
     };
+
+    let mut report = Report::new("host_load");
+    let samples = report.opts.samples(7);
+    let warmup = report.opts.warmup(2);
 
     let ctx = ScanContext::here();
     let mut probe_scan = ProcessScanner::os();
@@ -214,53 +156,98 @@ fn main() {
         "the process table could not be read: {:?}",
         view.error
     );
-    println!(
-        "real: {} processes in the table ({} other users', {} unreadable), {} agent sessions",
+    report.note(format!(
+        "real process table: {} processes ({} other users', {} unreadable), {} agent sessions",
         view.processes,
         view.other_users,
         view.unreadable,
         view.sessions.len()
+    ));
+
+    // Process-table scan times depend on how many processes happen to be running
+    // on the host, so those rows gate on `ok=1` while recording process counts
+    // as metrics. `publish + read` runs entirely in a temp dir and is time-gated.
+    let cold_row = measure(
+        Case::new("scan (cold)", || {
+            let mut fresh = ProcessScanner::os();
+            let v = fresh.scan(&ScanContext::here());
+            assert!(v.ok, "cold process scan failed: {:?}", v.error);
+            Sample::default()
+                .counter("ok", u64::from(v.ok))
+                .metric("processes", v.processes as f64)
+                .metric("sessions", v.sessions.len() as f64)
+        })
+        .ungated(),
+        samples,
+        warmup,
     );
 
-    let mut rows = Vec::new();
-    // A cold scan reads every identity; fewer samples, it is the slow one.
-    rows.push(measure("scan (cold)", SAMPLES / 4, || {
-        let mut fresh = ProcessScanner::os();
-        std::hint::black_box(fresh.scan(&ScanContext::here()));
-    }));
     let mut warm = ProcessScanner::os();
     warm.scan(&ctx);
-    rows.push(measure("scan (warm)", SAMPLES, || {
-        std::hint::black_box(warm.scan(&ScanContext::here()));
-    }));
+    let warm_row = measure(
+        Case::new("scan (warm)", move || {
+            let v = warm.scan(&ScanContext::here());
+            assert!(v.ok, "warm process scan failed: {:?}", v.error);
+            Sample::default()
+                .counter("ok", u64::from(v.ok))
+                .metric("processes", v.processes as f64)
+                .metric("sessions", v.sessions.len() as f64)
+        })
+        .ungated(),
+        samples,
+        warmup,
+    );
+
     // Short-lived child churn: a warm scanner seeing newly spawned low-CPU
     // children on each tick. Uses `LockedSpawn` per clippy.toml.
     let mut churn = ProcessScanner::os();
     churn.scan(&ctx);
-    rows.push(measure("scan (churn)", SAMPLES / 2, || {
-        use waylode_lib::procguard::LockedSpawn;
-        let mut children: Vec<std::process::Child> = (0..4)
-            .filter_map(|_| {
-                std::process::Command::new("/bin/sleep")
-                    .arg("5")
-                    .stdin(std::process::Stdio::null())
-                    .stdout(std::process::Stdio::null())
-                    .stderr(std::process::Stdio::null())
-                    .spawn_locked()
-                    .ok()
-            })
-            .collect();
-        std::hint::black_box(churn.scan(&ScanContext::here()));
-        for child in &mut children {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }));
+    let churn_row = measure(
+        Case::new("scan (churn)", move || {
+            let mut children: Vec<std::process::Child> = (0..4)
+                .filter_map(|_| {
+                    std::process::Command::new("/bin/sleep")
+                        .arg("5")
+                        .stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::null())
+                        .stderr(std::process::Stdio::null())
+                        .spawn_locked()
+                        .ok()
+                })
+                .collect();
+            let spawned = children.len() as u64;
+            let started = std::time::Instant::now();
+            let v = churn.scan(&ScanContext::here());
+            let elapsed = started.elapsed();
+            for child in &mut children {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+            assert!(v.ok, "churn process scan failed: {:?}", v.error);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("ok", u64::from(v.ok))
+                .counter("churn_children", spawned)
+                .metric("processes", v.processes as f64)
+        })
+        .ungated(),
+        samples,
+        warmup,
+    );
+
     let dir = tempfile::tempdir().expect("temp dir");
     let mut sensor = OsSensor::new(dir.path());
-    rows.push(measure("host probe", SAMPLES, || {
-        std::hint::black_box(sensor.sample());
-    }));
+    let probe_row = measure(
+        Case::new("host probe", move || {
+            let sample = std::hint::black_box(sensor.sample());
+            let _ = sample;
+            Sample::default().counter("sampled", 1)
+        })
+        .ungated(),
+        samples,
+        warmup,
+    );
+
     let snapshot_dir = tempfile::tempdir().expect("temp dir");
     let path = snapshot_dir
         .path()
@@ -269,25 +256,24 @@ fn main() {
         .expect("elect")
         .expect("a fresh directory has no other writer");
     let snap = Snapshot::empty(Clock::now(), WriterIdentity::default(), true);
-    rows.push(measure("publish + read", SAMPLES, || {
-        writer.publish(&snap).expect("publish");
-        std::hint::black_box(waylode_lib::sysload::read(&path).expect("decodes"));
-    }));
+    let publish_row = measure(
+        Case::new("publish + read", move || {
+            writer.publish(&snap).expect("publish");
+            let decoded = waylode_lib::sysload::read(&path).expect("decodes");
+            std::hint::black_box(decoded);
+            Sample::default().counter("published", 1)
+        }),
+        samples,
+        warmup,
+    );
 
-    println!(
-        "{:<16} {:>10} {:>10} {:>10} {:>10}",
-        "row", "min", "p50", "p95", "worst"
-    );
-    for row in &rows {
-        println!(
-            "{:<16} {:>10.2?} {:>10.2?} {:>10.2?} {:>10.2?}",
-            row.name, row.min, row.p50, row.p95, row.worst
-        );
-    }
-    let tick = rows[1].p95 + rows[3].p95 + rows[4].p95;
-    println!(
+    let tick = warm_row.p95() + probe_row.p95() + publish_row.p95();
+    report.note(format!(
         "steady-state tick (warm scan + probe + publish, p95 sum): {tick:.2?} of the 2 s cadence"
-    );
+    ));
+
+    report.extend(vec![cold_row, warm_row, churn_row, probe_row, publish_row]);
+    report.finish();
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "linux")))]

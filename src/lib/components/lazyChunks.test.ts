@@ -69,6 +69,10 @@ const DEFERRED = [
   "WorktreesPanel",
   "RepoTabBarMenus",
   "RepoGroupPicker",
+  "HarnessBadge",
+  "AgentCommitMenu",
+  "CommitComposer",
+  "mavi/MaviBridge",
 ];
 const files = sourceFiles(src).map((path) => ({ path, text: readFileSync(path, "utf8") }));
 
@@ -275,5 +279,31 @@ describe("entry-chunk budget: deferred boot and CSS partitioning", () => {
   it("partitions Markdown and terminal block-chip CSS out of eager src/app.css", () => {
     expect(appCss).not.toContain(".gp-markdown {");
     expect(appCss).not.toContain(".gp-block-deco");
+  });
+
+  it('keeps @source "../harness" out of eager src/app.css', () => {
+    expect(appCss).not.toContain('@source "../harness"');
+  });
+
+  it("blocks static mavi/store.svelte imports from eager shell modules", () => {
+    // Only modules behind lazy view/mount boundaries (MaviView, MaviBridge,
+    // AgentsView, CodeView/LivePulseDashboard, CommandPalette) or mavi/navigate
+    // (itself dynamically imported from eager callers) may statically import
+    // mavi/store.svelte. Eager shell chrome reads via mavi/summaryFacade.svelte.
+    const allowed = new Set([
+      "lib/mavi/navigate.ts",
+      "lib/palette/catalog.ts",
+      "lib/components/AgentsView.svelte",
+      "lib/components/files/LivePulseDashboard.svelte",
+    ]);
+    const staticMaviStore = /^\s*import\s+(?!type\b)[^;]*?from\s+["'][^"']*\/mavi\/store\.svelte["']/m;
+    const offenders = files
+      .map((file) => file.path.slice(src.length + 1).replace(/\\/g, "/"))
+      .filter((path, index) => {
+        if (!staticMaviStore.test(files[index].text)) return false;
+        if (allowed.has(path) || path.startsWith("lib/components/mavi/")) return false;
+        return true;
+      });
+    expect(offenders).toEqual([]);
   });
 });

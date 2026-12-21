@@ -817,3 +817,364 @@ fn real_ssh_the_mac_sign_in_reaches_only_the_agent_on_a_remote_host() {
         "the agent never started"
     );
 }
+
+/// Real OpenSSH (`/usr/bin/ssh` -> `/usr/sbin/sshd`) driving the real
+/// `waylode-ptyd connect` binary end-to-end with no `tmux`, covering
+/// multiplexed `Hello`/`Spawn`/`List`/`Detach`/`Attach`/`Kill`, streaming
+/// output, and Mac token pipe delivery via `start_script`.
+///
+/// Build `waylode-ptyd` first (`cargo build --no-default-features --bin waylode-ptyd`),
+/// then run:
+///   `cargo test --no-default-features --lib real_ssh_waylode_ptyd_tmuxless_lifecycle -- --ignored --nocapture`
+#[cfg(unix)]
+#[test]
+#[ignore = "runs real /usr/sbin/sshd, /usr/bin/ssh, and waylode-ptyd binary"]
+fn real_ssh_waylode_ptyd_tmuxless_lifecycle() {
+    use super::launch::{start_script, SignIn};
+    use super::ptyd::{RemotePtydClient, ViewBinding};
+    use super::registry::Tools;
+    use super::service::RunnerService;
+    use crate::terminal::{OutputSink, Place, SpawnRequest};
+    use std::os::unix::fs::PermissionsExt as _;
+    use std::sync::{Arc, Mutex};
+
+    // The test binary sits in `<target>/<profile>/deps/`, and cargo puts the
+    // package's binaries one level up. Deriving it from here follows
+    // CARGO_TARGET_DIR instead of assuming `src-tauri/target`.
+    let ptyd_bin = std::env::current_exe()
+        .expect("test binary path")
+        .parent()
+        .and_then(std::path::Path::parent)
+        .expect("test binary lives under <target>/<profile>/deps")
+        .join("waylode-ptyd");
+    assert!(
+        ptyd_bin.is_file(),
+        "waylode-ptyd binary not found at {}; build it first with `cargo build --bin waylode-ptyd`",
+        ptyd_bin.display()
+    );
+    let ptyd_bin_str = ptyd_bin
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let dir = tempfile::Builder::new()
+        .prefix("gpptyd")
+        .tempdir_in(std::env::temp_dir().canonicalize().unwrap())
+        .unwrap();
+    let root = dir.path().canonicalize().unwrap();
+
+    // Generate server host key and client keypair.
+    let host_key = root.join("host_ed25519");
+    keygen(&["-t", "ed25519", "-N", "", "-f", host_key.to_str().unwrap()]);
+    let client_key = root.join("client_ed25519");
+    keygen(&[
+        "-t",
+        "ed25519",
+        "-N",
+        "",
+        "-f",
+        client_key.to_str().unwrap(),
+    ]);
+    let auth_keys = root.join("authorized_keys");
+    let pub_key = std::fs::read_to_string(root.join("client_ed25519.pub")).unwrap();
+    std::fs::write(&auth_keys, &pub_key).unwrap();
+    std::fs::set_permissions(&auth_keys, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        probe.local_addr().unwrap().port()
+    };
+    let sshd_cfg = root.join("sshd_config");
+    std::fs::write(
+        &sshd_cfg,
+        format!(
+            "Port {port}\nListenAddress 127.0.0.1\nHostKey {host_key}\nPidFile {root}/sshd.pid\n\
+             UsePAM no\nPasswordAuthentication no\nKbdInteractiveAuthentication no\n\
+             PubkeyAuthentication yes\nAuthorizedKeysFile {auth_keys}\n\
+             StrictModes no\nLogLevel ERROR\n",
+            host_key = host_key.display(),
+            root = root.display(),
+            auth_keys = auth_keys.display(),
+        ),
+    )
+    .unwrap();
+    let child = Command::new("/usr/sbin/sshd")
+        .args(["-D", "-e", "-f", sshd_cfg.to_str().unwrap()])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn_locked()
+        .expect("/usr/sbin/sshd could not start");
+    let _sshd = LocalSshd { child, port };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while std::net::TcpStream::connect(("127.0.0.1", port)).is_err() {
+        assert!(Instant::now() < deadline, "sshd did not listen on {port}");
+        std::thread::sleep(Duration::from_millis(100));
+    }
+
+    let user = std::env::var("USER").unwrap_or_else(|_| "jules".into());
+    let alias = "gp-ptyd-real";
+    let ssh_cfg = root.join("ssh_config");
+    std::fs::write(
+        &ssh_cfg,
+        format!(
+            "Host {alias}\n  HostName 127.0.0.1\n  Port {port}\n  User {user}\n  \
+             IdentityFile {key}\n  IdentitiesOnly yes\n",
+            key = client_key.display(),
+        ),
+    )
+    .unwrap();
+
+    let host_pub = std::fs::read_to_string(root.join("host_ed25519.pub")).unwrap();
+    let mut parts = host_pub.split_whitespace();
+    let key_type = parts.next().unwrap();
+    let key_b64 = parts.next().unwrap();
+    let known_hosts = root.join("known_hosts");
+    std::fs::write(
+        &known_hosts,
+        format!("[127.0.0.1]:{port} {key_type} {key_b64}\n"),
+    )
+    .unwrap();
+
+    let env = SshEnv {
+        ssh: PathBuf::from(super::ssh::SSH_PATH),
+        config_file: Some(ssh_cfg),
+        known_hosts_file: Some(known_hosts),
+        control_dir: None,
+    };
+
+    // Prepare a real trusted git repo under real HOME (sshd sets HOME to the user's real home).
+    let real_home = crate::test_support::env::hermetic::real_home()
+        .unwrap_or_else(|| PathBuf::from(std::env::var("HOME").unwrap()));
+    let sid = "0123456789abcdef";
+    let session_dir = real_home.join(".waylode-runner").join("sessions").join(sid);
+    let worktree_dir = real_home
+        .join(".waylode-runner")
+        .join("worktrees")
+        .join(sid);
+    let _ = std::fs::remove_dir_all(&session_dir);
+    let _ = std::fs::remove_dir_all(&worktree_dir);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    std::fs::create_dir_all(&worktree_dir).unwrap();
+
+    struct RealCleanup(PathBuf, PathBuf);
+    impl Drop for RealCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+            let _ = std::fs::remove_dir_all(&self.1);
+        }
+    }
+    let _cleanup = RealCleanup(session_dir.clone(), worktree_dir.clone());
+
+    // Initialize a git repo in worktree_dir and copy the trust record written by
+    // `repository_trust::grant` into the real user's Waylode config directory
+    // where sshd's non-test `waylode-ptyd` process reads `repository-trust-v1`.
+    let init = Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&worktree_dir)
+        .output_locked()
+        .unwrap();
+    assert!(init.status.success());
+    let worktree_canon = worktree_dir.canonicalize().unwrap();
+    let wt_str = worktree_canon.to_string_lossy().into_owned();
+    let preview = crate::repository_trust::inspect(&wt_str).expect("inspect real worktree");
+    crate::repository_trust::grant(&wt_str, &preview.identity, true)
+        .expect("grant persistent trust for real_ssh test worktree");
+    let test_trust_dir = crate::repository_trust::persistent_root_for_test();
+    let real_trust_dir = if cfg!(target_os = "macos") {
+        real_home
+            .join("Library")
+            .join("Application Support")
+            .join("Waylode")
+            .join("repository-trust-v1")
+    } else {
+        real_home
+            .join(".local")
+            .join("state")
+            .join("waylode")
+            .join("repository-trust-v1")
+    };
+    std::fs::create_dir_all(&real_trust_dir).unwrap();
+    let mut copied_records = Vec::new();
+    for entry in std::fs::read_dir(&test_trust_dir).unwrap().flatten() {
+        let src = entry.path();
+        if src.is_file() {
+            let dst = real_trust_dir.join(entry.file_name());
+            if !dst.exists() {
+                std::fs::copy(&src, &dst).unwrap();
+                copied_records.push(dst);
+            }
+        }
+    }
+    struct CleanupTrustRecords(Vec<PathBuf>);
+    impl Drop for CleanupTrustRecords {
+        fn drop(&mut self) {
+            for p in &self.0 {
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    let _cleanup_trust = CleanupTrustRecords(copied_records);
+
+    // Stub claude script that verifies CLAUDE_CODE_OAUTH_TOKEN and prints a marker.
+    const REAL_TOKEN: &str = "test-token-not-real-ptyd-ssh-0123456789";
+    let report_path = root.join("agent.report");
+    let runs_path = root.join("agent.runs");
+    let stub_claude = root.join("fake-claude");
+    std::fs::write(
+        &stub_claude,
+        format!(
+            "#!/bin/sh\necho run >> '{runs}'\n\
+             if [ \"${{CLAUDE_CODE_OAUTH_TOKEN+set}}\" = set ]; then\n\
+               echo \"set len=${{#CLAUDE_CODE_OAUTH_TOKEN}}\" > '{report}'\n\
+             else\n\
+               echo unset > '{report}'\n\
+             fi\n\
+             echo PTYD_AGENT_LIVE\n\
+             exec sleep 60\n",
+            runs = runs_path.display(),
+            report = report_path.display(),
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&stub_claude, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tools = Tools {
+        git: "/usr/bin/git".into(),
+        git_receive_pack: "/usr/lib/git-core/git-receive-pack".into(),
+        git_upload_pack: "/usr/lib/git-core/git-upload-pack".into(),
+        tmux: String::new(),
+        waylode_ptyd: Some(ptyd_bin_str.clone()),
+        claude: Some(stub_claude.to_string_lossy().into_owned()),
+        codex: None,
+        login_path: "/usr/local/bin:/usr/bin:/bin".into(),
+        claude_version: Some("2.1.251 (Claude Code)".into()),
+        claude_signed_in: Some(false),
+    };
+    let script = start_script(&tools, sid, "claude", &[], false, SignIn::MacToken).unwrap();
+    assert!(!script.contains(REAL_TOKEN));
+    let start_sh = session_dir.join("start.sh");
+    std::fs::write(&start_sh, script).unwrap();
+    let pipe_path = session_dir.join("token.pipe");
+    let mkfifo = Command::new("mkfifo")
+        .args(["-m", "600", pipe_path.to_str().unwrap()])
+        .output_locked()
+        .unwrap();
+    assert!(mkfifo.status.success());
+
+    // Open ONE persistent multiplexed waylode-ptyd connect stream over real OpenSSH.
+    let client = RemotePtydClient::connect(&env, alias, &ptyd_bin_str)
+        .expect("real SSH waylode-ptyd connect + Hello succeeds");
+    let remote_id = super::wire::tmux_session(sid);
+
+    let output = Arc::new(Mutex::new(Vec::<u8>::new()));
+    let output_in = Arc::clone(&output);
+    let sink = OutputSink::from_fn(move |_id, chunk| {
+        if let Some(bytes) = chunk {
+            output_in.lock().unwrap().extend_from_slice(bytes);
+        }
+        Ok(())
+    });
+
+    let spawned = client
+        .spawn(
+            SpawnRequest {
+                session_id: remote_id.clone(),
+                place: Place::Repo {
+                    repo_path: wt_str,
+                    start_dir: None,
+                },
+                rows: 24,
+                cols: 80,
+                program: Some("/bin/sh".into()),
+                args: Some(vec![start_sh.to_string_lossy().into_owned()]),
+                env: None,
+                run_id: None,
+                parent_session_id: None,
+                child_launcher: Some("claude".into()),
+                child_title: None,
+                token_hash_hex: None,
+                isolation: None,
+            },
+            ViewBinding {
+                local_id: "real-tab-1".into(),
+                sink,
+                events: None,
+                on_exit: None,
+            },
+        )
+        .expect("real SSH waylode-ptyd Spawn succeeds");
+    assert_eq!(spawned.id, "real-tab-1");
+
+    // Deliver the Mac token through token.pipe over real OpenSSH.
+    let pipe_cmd = RunnerService::token_pipe_command(sid, "cat").unwrap();
+    let argv = super::ssh::batch_argv(&env, alias, &pipe_cmd).unwrap();
+    let delivered = super::ssh::run(
+        &env,
+        &argv,
+        Some(format!("{REAL_TOKEN}\n").as_bytes()),
+        Duration::from_secs(20),
+        super::ssh::MAX_OUTPUT,
+    )
+    .expect("token pipe SSH run succeeds");
+    assert_eq!(delivered.status, 0, "stderr: {}", delivered.stderr);
+
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(15), || report_path.exists()),
+        "agent did not write report; output: {:?}",
+        String::from_utf8_lossy(&output.lock().unwrap())
+    );
+    assert_eq!(
+        std::fs::read_to_string(&report_path).unwrap().trim(),
+        format!("set len={}", REAL_TOKEN.len())
+    );
+    assert!(!pipe_path.exists(), "token.pipe must be removed once read");
+
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            String::from_utf8_lossy(&output.lock().unwrap()).contains("PTYD_AGENT_LIVE")
+        }),
+        "expected PTYD_AGENT_LIVE on multiplexed stream, got: {:?}",
+        String::from_utf8_lossy(&output.lock().unwrap())
+    );
+
+    // Concurrent List on the SAME multiplexed client while tab is attached.
+    let listed = client.list().expect("List over real SSH succeeds");
+    assert!(
+        listed
+            .iter()
+            .any(|item| item.id == remote_id && !item.ending),
+        "expected {remote_id} in {listed:?}"
+    );
+
+    // Detach + Attach without re-running the agent.
+    client.detach(&remote_id).expect("Detach succeeds");
+    client
+        .attach(
+            &remote_id,
+            24,
+            80,
+            ViewBinding {
+                local_id: "real-tab-2".into(),
+                sink: OutputSink::from_fn(|_, _| Ok(())),
+                events: None,
+                on_exit: None,
+            },
+        )
+        .expect("Attach succeeds");
+    let runs = std::fs::read_to_string(&runs_path).unwrap().lines().count();
+    assert_eq!(runs, 1, "attach must not re-run the agent");
+
+    // Kill removes the session.
+    client.kill(&remote_id).expect("Kill succeeds");
+    assert!(
+        crate::test_support::wait_until(Duration::from_secs(10), || {
+            client
+                .list()
+                .map(|items| items.iter().all(|item| item.id != remote_id || item.ending))
+                .unwrap_or(false)
+        }),
+        "session remained live after Kill"
+    );
+    client.close();
+}

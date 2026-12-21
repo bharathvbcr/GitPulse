@@ -1,0 +1,19 @@
+# OSV-Scanner reads this file for the lockfile beside it only (no inheritance),
+# and OpenSSF Scorecard's Vulnerabilities check honours it. Scorecard does not
+# read src-tauri/deny.toml or .cargo/audit.toml, so every reasoned exception
+# there that applies to this lockfile is repeated here, its reason naming the
+# chain that brings the crate into this lockfile (not src-tauri's).
+# scripts/advisory-lockfile-contract.test.ts keeps the three lists in step and
+# fails when an entry's crate leaves this lockfile.
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0370"
+reason = "zvariant merged into zbus 6 (unmaintained notice, no vulnerability); reached only on Linux via gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0, whose accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0371"
+reason = "zbus_names merged into zbus 6 (unmaintained notice, no vulnerability); reached only on Linux via gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0, whose accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 still require zbus 5"
+
+[[IgnoredVulns]]
+id = "RUSTSEC-2026-0372"
+reason = "zvariant_derive merged into zbus 6 (unmaintained notice, no vulnerability); reached only on Linux via gpui_platform 0.3.0 -> gpui_platform_linux 0.3.0, whose accesskit_unix 0.22.1 (atspi 0.29) and ashpd 0.13.13 still require zbus 5"

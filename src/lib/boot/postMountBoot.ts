@@ -43,6 +43,7 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
   startResourceBudgets();
 
   startIdleShedder({
+    skipInitialLoad: true,
     hasOpenModal,
     onFlushBeforeHibernate,
   });
@@ -58,11 +59,8 @@ export function startPostMountBoot(options: PostMountBootOptions): void {
 
   // Opt-in GitHub security alert scan. Preference off means no request at all.
   // The scan belongs to Insights -> Health, so it also needs that section on
-  // (Settings -> Features). It waits for Rust's answer so a stale last-known
-  // copy cannot start a request the user turned off.
-  if (!get(featureStore).loaded) {
-    void featureStore.load();
-  }
+  // (Settings -> Features). Feature flags are seeded from `cmd_boot_snapshot`
+  // (or loaded via fallback) by `BootCoordinator`.
   const githubScanWanted = () => {
     const features = get(featureStore);
     return (

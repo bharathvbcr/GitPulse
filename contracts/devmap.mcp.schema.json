@@ -69,6 +69,9 @@
       "host_contract_version": {
         "type": "integer"
       },
+      "index_state": {
+        "type": "string"
+      },
       "is_fresh": {
         "type": "boolean"
       },
@@ -111,6 +114,12 @@
       "rebuild_required": {
         "type": "boolean"
       },
+      "recovery_action": {
+        "type": [
+          "object",
+          "null"
+        ]
+      },
       "resolution_rate": {
         "type": [
           "object",
@@ -140,6 +149,7 @@
       }
     },
     "required": [
+      "index_state",
       "generation_id",
       "pending_count",
       "node_count",
@@ -181,6 +191,11 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "no_freshness_walk": {
+            "default": false,
+            "description": "Skip the working-tree source freshness walk and return snapshot-only status with source_freshness.fresh = null.",
+            "type": "boolean"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -589,6 +604,36 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor`. Requires `layers: true`.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -936,6 +981,15 @@
             "minimum": 1,
             "type": "integer"
           },
+          "clone_kind": {
+            "description": "Restrict to one clone kind. Omit for all.",
+            "enum": [
+              "exact",
+              "structural",
+              "near"
+            ],
+            "type": "string"
+          },
           "cross_file_only": {
             "default": false,
             "description": "Return only clone groups whose members span at least two distinct files.",
@@ -960,15 +1014,6 @@
             "default": false,
             "description": "Include test files and test fixtures (excluded by default).",
             "type": "boolean"
-          },
-          "kind": {
-            "description": "Restrict to one clone kind. Omit for all.",
-            "enum": [
-              "exact",
-              "structural",
-              "near"
-            ],
-            "type": "string"
           },
           "min_confidence": {
             "default": 0.0,
@@ -1082,15 +1127,6 @@
             "minimum": 1,
             "type": "integer"
           },
-          "kind": {
-            "description": "Restrict to one intelligence section. Omit for all three.",
-            "enum": [
-              "god_nodes",
-              "circular_imports",
-              "hotspots"
-            ],
-            "type": "string"
-          },
           "path": {
             "description": "Repository-relative file or directory (or absolute path under the indexed root) to narrow the report. Omit for the whole corpus.",
             "maxLength": 4096,
@@ -1105,6 +1141,15 @@
               "string",
               "null"
             ]
+          },
+          "section": {
+            "description": "Restrict to one intelligence section. Omit for all three.",
+            "enum": [
+              "god_nodes",
+              "circular_imports",
+              "hotspots"
+            ],
+            "type": "string"
           }
         },
         "type": "object"
@@ -1129,6 +1174,15 @@
               "clones",
               "graph_health",
               "snapshot"
+            ],
+            "type": "string"
+          },
+          "clone_kind": {
+            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`.",
+            "enum": [
+              "exact",
+              "structural",
+              "near"
             ],
             "type": "string"
           },
@@ -1158,12 +1212,31 @@
             "type": "boolean"
           },
           "kind": {
-            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`.",
+            "description": "Dead-symbols / snapshot filter: one symbol kind (e.g. `function`, `struct`, `method`). Same as a single entry of `kinds`. Use `clone_kind` for clone types (`exact`, `structural`, `near`).",
             "enum": [
-              "exact",
-              "structural",
-              "near"
+              "file",
+              "module",
+              "class",
+              "struct",
+              "enum",
+              "interface",
+              "trait",
+              "function",
+              "method",
+              "field",
+              "variable",
+              "route",
+              "endpoint",
+              "eventsubscriber",
+              "markupanchor",
+              "stylerule",
+              "macro",
+              "dependency",
+              "subsystem",
+              "community"
             ],
+            "maxLength": 64,
+            "minLength": 1,
             "type": "string"
           },
           "kinds": {
@@ -1335,6 +1408,36 @@
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
           },
           "depth": {
             "default": 3,
@@ -1638,6 +1741,36 @@
             "minimum": 1,
             "type": "integer"
           },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -1749,6 +1882,36 @@
             "maximum": 100000,
             "minimum": 1,
             "type": "integer"
+          },
+          "cursor": {
+            "additionalProperties": false,
+            "description": "Optional pagination cursor returned in `next_cursor` to fetch the next page of impacted symbols.",
+            "properties": {
+              "after_symbol": {
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`.",
+                "maxLength": 4096,
+                "type": "string"
+              },
+              "depth": {
+                "description": "1-based depth band to resume from.",
+                "minimum": 1,
+                "type": "integer"
+              },
+              "generation_id": {
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed.",
+                "minimum": 0,
+                "type": "integer"
+              },
+              "page_limit": {
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50).",
+                "minimum": 1,
+                "type": "integer"
+              }
+            },
+            "required": [
+              "depth"
+            ],
+            "type": "object"
           },
           "depth": {
             "default": 3,
@@ -2070,6 +2233,53 @@
             "maxLength": 4096,
             "type": "string"
           },
+          "external_conflicts": {
+            "description": "Optional caller-supplied external (non-CSR) conflict pairs, such as results from git merge-tree.",
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "paths": {
+                  "description": "Conflicting file paths reported by the external conflict detector.",
+                  "items": {
+                    "maxLength": 4096,
+                    "minLength": 1,
+                    "type": "string"
+                  },
+                  "type": "array"
+                },
+                "source": {
+                  "default": "git_merge_tree",
+                  "description": "Origin of the external conflict (defaults to `git_merge_tree`).",
+                  "maxLength": 128,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target_a": {
+                  "description": "First conflicting target identifier.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                },
+                "target_b": {
+                  "description": "Second conflicting target identifier.",
+                  "maxLength": 4096,
+                  "minLength": 1,
+                  "type": "string"
+                }
+              },
+              "required": [
+                "target_a",
+                "target_b"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          },
+          "include_merge_tree": {
+            "default": true,
+            "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix.",
+            "type": "boolean"
+          },
           "limit": {
             "default": 16,
             "description": "Maximum symbol diagnostic entries returned per conflict edge category.",
@@ -2116,6 +2326,15 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "clone_kind": {
+            "description": "Filter by clone kind (`exact`, `structural`, or `near`). Omit for all.",
+            "enum": [
+              "exact",
+              "structural",
+              "near"
+            ],
+            "type": "string"
+          },
           "cross_repo_only": {
             "default": false,
             "description": "When true, only return clone groups with members in two or more distinct repositories.",
@@ -2135,15 +2354,6 @@
             "default": false,
             "description": "Include test files and test fixtures (excluded by default).",
             "type": "boolean"
-          },
-          "kind": {
-            "description": "Filter by clone kind (`exact`, `structural`, or `near`). Omit for all.",
-            "enum": [
-              "exact",
-              "structural",
-              "near"
-            ],
-            "type": "string"
           },
           "limit": {
             "default": 100,

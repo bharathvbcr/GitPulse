@@ -14,13 +14,9 @@
 use crate::engine::StoreQueryEngine;
 use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use crate::overlay::{
-    compare_dirty_bitmaps_with_csr_and_deltas, CsrDigestLookup, RoaringBitmap, SemanticSymbolLink,
-    SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
-    MAX_SEMANTIC_CONFLICTS_LIMIT,
-};
-use crate::semantic_conflict::{
-    analyze_pair_semantic_interference, collect_target_semantic_summary, semantic_conflict_mode,
-    SemanticConflictMode, SemanticInterferenceFinding, TargetSemanticSummary,
+    compare_dirty_bitmaps_with_csr_and_deltas, delta_target_matches_symbol, symbol_leaf_name,
+    CsrDigestLookup, RoaringBitmap, SemanticSymbolLink, SemanticSymbolRef, TargetConflictDelta,
+    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
 use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
@@ -82,6 +78,12 @@ pub struct MergeQueuePlanOptions {
     /// N-by-N conflict matrix.
     #[serde(default = "default_include_merge_tree")]
     pub include_merge_tree: bool,
+    /// When `true`, treat `caller_callee_1hop` links as hard batch-splitting
+    /// conflicts in `conflict_matrix` and `conflict_adj`. When `false` (default),
+    /// pure 1-hop links are recorded in `advisory_links` and used as soft
+    /// ordering preferences in `recommended_order` without splitting batches.
+    #[serde(default)]
+    pub block_on_1hop: bool,
 }
 
 fn default_diagnostics_limit() -> usize {
@@ -110,6 +112,7 @@ impl Default for MergeQueuePlanOptions {
             external_conflicts: Vec::new(),
             hot_files: BTreeMap::new(),
             include_merge_tree: true,
+            block_on_1hop: false,
         }
     }
 }
@@ -137,10 +140,6 @@ pub struct MergeQueueConflictEdge {
     /// Optional 1-hop dependency direction (`"a_calls_b"`, `"b_calls_a"`, or `"bidirectional"`).
     #[serde(default)]
     pub dependency_direction: Option<String>,
-    /// Experimental static interference findings when `DEVMAP_EXP_SEMANTIC_CONFLICT` is enabled.
-    /// Omitted when the flag is unset or no static interference findings were recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub semantic_interference_findings: Vec<SemanticInterferenceFinding>,
 }
 
 /// Per-target merge risk breakdown and placement in the recommended queue.
@@ -202,13 +201,11 @@ pub struct MergeQueuePlanReport {
     pub recommended_order: Vec<String>,
     #[serde(default)]
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
+    /// Soft 1-hop caller-callee ordering advisories when `block_on_1hop` is `false`.
+    #[serde(default)]
+    pub advisory_links: Vec<MergeQueueConflictEdge>,
     #[serde(default)]
     pub compatible_batches: Vec<CompatibleBatch>,
-    /// Experimental static semantic-conflict analyzer status when `DEVMAP_EXP_SEMANTIC_CONFLICT`
-    /// is enabled (`"active:hybrid"`, `"active:callgraph"`, `"active:alias"`, or
-    /// `"degraded_timeout"`). Omitted when the flag is unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental_semantic_conflict_status: Option<String>,
 }
 
 impl MergeQueuePlanReport {
@@ -235,8 +232,8 @@ impl MergeQueuePlanReport {
             targets: Vec::new(),
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
+            advisory_links: Vec::new(),
             compatible_batches: Vec::new(),
-            experimental_semantic_conflict_status: None,
         }
     }
 }
@@ -247,6 +244,7 @@ pub struct PrecollectedMergeTarget {
     pub target: String,
     pub merge_base: Option<String>,
     pub dirty: RoaringBitmap,
+    pub declaration_changed: RoaringBitmap,
     pub node_symbols: HashMap<u32, SemanticSymbolRef>,
     pub delta: TargetConflictDelta,
     pub touched_files: BTreeSet<String>,
@@ -476,6 +474,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
             target: target.clone(),
             merge_base: Some(col.merge_base_sha),
             dirty: col.dirty,
+            declaration_changed: col.declaration_changed,
             node_symbols: col.node_symbols,
             delta: col.delta,
             touched_files: col.touched_files,
@@ -555,73 +554,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
         Some(notes.join("; "))
     };
 
-    let sem_mode = semantic_conflict_mode();
-    let mut sem_timed_out = false;
-    let mut sem_files_capped = false;
-    let mut sem_bytes_capped = false;
-    let mut sem_skipped_files: usize = 0;
-    let mut sem_parse_unavailable = false;
-    let semantic_summaries: Option<Vec<TargetSemanticSummary>> = if sem_mode.is_enabled() {
-        let mut sums = Vec::with_capacity(precollected.len());
-        for t in &precollected {
-            let sum = collect_target_semantic_summary(repo_root, t, deadline);
-            if sum.timed_out {
-                sem_timed_out = true;
-                truncated = true;
-            }
-            if sum.files_capped {
-                sem_files_capped = true;
-            }
-            if sum.bytes_capped {
-                sem_bytes_capped = true;
-            }
-            sem_skipped_files = sem_skipped_files.saturating_add(sum.skipped_files.len());
-            if sum.parse_unavailable {
-                sem_parse_unavailable = true;
-            }
-            sums.push(sum);
-        }
-        Some(sums)
-    } else {
-        None
-    };
-
-    let mut report = plan_merge_queue_from_targets_with_experiments(
+    let mut report = plan_merge_queue_from_targets(
         &precollected,
         &csr_reader,
         Some(base_sha),
         &merged_opts,
         diagnostic_note,
-        sem_mode,
-        semantic_summaries.as_deref(),
-        Some(deadline),
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
-    if !sem_mode.is_enabled() {
-        report.experimental_semantic_conflict_status = Some("off".to_string());
-    } else if sem_parse_unavailable {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_no_parse".to_string());
-        report.degraded_reason = Some(
-            "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
-                .to_string(),
-        );
-    } else if sem_timed_out {
-        report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
-    } else if sem_files_capped || sem_bytes_capped {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_capped".to_string());
-        report.degraded_reason = Some(format_semantic_cap_reason(
-            sem_files_capped,
-            sem_bytes_capped,
-            sem_skipped_files,
-        ));
-    }
     if report.truncated && report.degraded_reason.is_none() {
         // Fail-closed: a truncated plan cannot claim full verification.
         report.status = "degraded".to_string();
@@ -892,32 +833,6 @@ pub fn plan_merge_queue_from_targets(
     opts: &MergeQueuePlanOptions,
     diagnostic_note: Option<String>,
 ) -> MergeQueuePlanReport {
-    plan_merge_queue_from_targets_with_experiments(
-        targets,
-        csr,
-        base_head_sha,
-        opts,
-        diagnostic_note,
-        SemanticConflictMode::Off,
-        None,
-        None,
-    )
-}
-
-/// Pure N-by-N merge-queue planner with the optional static semantic-conflict
-/// experiment (`DEVMAP_EXP_SEMANTIC_CONFLICT`). When the experiment is disabled,
-/// output is byte-identical to [`plan_merge_queue_from_targets`].
-#[allow(clippy::too_many_arguments)]
-pub fn plan_merge_queue_from_targets_with_experiments(
-    targets: &[PrecollectedMergeTarget],
-    csr: &CsrGraphReader,
-    base_head_sha: Option<String>,
-    opts: &MergeQueuePlanOptions,
-    diagnostic_note: Option<String>,
-    semantic_mode: SemanticConflictMode,
-    semantic_summaries: Option<&[TargetSemanticSummary]>,
-    deadline: Option<Instant>,
-) -> MergeQueuePlanReport {
     let n = targets.len();
     let cap = opts.limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
 
@@ -964,15 +879,16 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         }
     }
 
-    // Build N-by-N conflict matrix and directed 1-hop dependency hints.
+    // Build N-by-N conflict matrix, soft 1-hop advisories, and directed 1-hop ordering hints.
     let mut conflict_matrix: Vec<MergeQueueConflictEdge> = Vec::new();
+    let mut advisory_links: Vec<MergeQueueConflictEdge> = Vec::new();
     let mut conflict_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     // Directed edges: `prereq -> dependent` (callee lands before caller).
-    let mut topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    // `hard_topo_edges` enforces cross-batch separation for hard conflicts only;
+    // `order_topo_edges` also includes soft 1-hop advisories for `recommended_order`.
+    let mut hard_topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut order_topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut any_truncated = targets.iter().any(|t| t.truncated);
-    let mut sem_timed_out = false;
-    let effective_deadline = deadline
-        .unwrap_or_else(|| Instant::now() + Duration::from_millis(DEFAULT_MERGE_QUEUE_BUDGET_MS));
 
     for i in 0..n {
         for j in (i + 1)..n {
@@ -1006,58 +922,51 @@ pub fn plan_merge_queue_from_targets_with_experiments(
             let direct_symbol_count = pair_report
                 .direct_dirty_node_overlap
                 .saturating_sub(path_add_add_count);
-            let caller_callee_count = pair_report.caller_callee_linked_nodes;
+            // Every 1-hop caller-callee link between the pair. Without `block_on_1hop`
+            // these are soft ordering advisories.
+            let ungated_1hop_count = pair_report.caller_callee_linked_nodes;
+            // The subset whose callee declaration drifted (signature change, missing or
+            // deleted declaration). Those stay hard conflicts even without `block_on_1hop`.
+            let gated_1hop = collect_declaration_gated_1hop_links(a, b, csr, cap);
+            let drifted_1hop = gated_1hop.count > 0;
+            let hard_1hop = drifted_1hop || (opts.block_on_1hop && ungated_1hop_count > 0);
 
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
 
-            let semantic_interference_findings = if semantic_mode.is_enabled() {
-                if let Some(sums) = semantic_summaries {
-                    if let (Some(sum_a), Some(sum_b)) = (sums.get(i), sums.get(j)) {
-                        let pair_sem = analyze_pair_semantic_interference(
-                            a,
-                            sum_a,
-                            b,
-                            sum_b,
-                            csr,
-                            semantic_mode,
-                            cap,
-                            effective_deadline,
-                        );
-                        if pair_sem.timed_out {
-                            sem_timed_out = true;
-                            any_truncated = true;
-                        }
-                        pair_sem.findings
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            let has_semantic_interference = !semantic_interference_findings.is_empty();
+            let has_hard_conflict = direct_symbol_count > 0
+                || path_add_add_count > 0
+                || has_merge_tree_conflict
+                || hard_1hop;
 
-            if direct_symbol_count == 0
-                && path_add_add_count == 0
-                && caller_callee_count == 0
-                && !has_merge_tree_conflict
-                && !has_semantic_interference
-            {
+            if !has_hard_conflict && ungated_1hop_count == 0 {
                 continue;
             }
 
-            let direction = detect_1hop_direction(a, b, csr);
+            // A drift-gated pair reports the drifted links; otherwise report every link.
+            let (caller_callee_count, caller_callee_edges, direction) = if drifted_1hop {
+                (gated_1hop.count, gated_1hop.links, gated_1hop.direction)
+            } else {
+                (
+                    ungated_1hop_count,
+                    pair_report.caller_callee_links,
+                    detect_1hop_direction(a, b, csr),
+                )
+            };
             match direction.as_deref() {
                 Some("a_calls_b") => {
-                    // b is callee, a is caller => b is a hard prerequisite of a.
-                    topo_edges[j].insert(i);
+                    // b is callee, a is caller => prefer b before a in recommended_order.
+                    order_topo_edges[j].insert(i);
+                    if has_hard_conflict {
+                        hard_topo_edges[j].insert(i);
+                    }
                 }
                 Some("b_calls_a") => {
-                    // a is callee, b is caller => a is a hard prerequisite of b.
-                    topo_edges[i].insert(j);
+                    // a is callee, b is caller => prefer a before b in recommended_order.
+                    order_topo_edges[i].insert(j);
+                    if has_hard_conflict {
+                        hard_topo_edges[i].insert(j);
+                    }
                 }
                 _ => {}
             }
@@ -1066,16 +975,13 @@ pub fn plan_merge_queue_from_targets_with_experiments(
                 "same_csr_node"
             } else if path_add_add_count > 0 {
                 "path_add_add_collision"
+            } else if has_merge_tree_conflict && !hard_1hop {
+                "git_merge_tree"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
-            } else if has_merge_tree_conflict {
-                "git_merge_tree"
             } else {
-                "semantic_interference"
+                "git_merge_tree"
             };
-
-            conflict_adj[i].insert(j);
-            conflict_adj[j].insert(i);
 
             let direct_symbols: Vec<SemanticSymbolRef> = pair_report
                 .direct_symbols
@@ -1087,7 +993,7 @@ pub fn plan_merge_queue_from_targets_with_experiments(
                 .map(|set| set.iter().take(cap).cloned().collect())
                 .unwrap_or_default();
 
-            conflict_matrix.push(MergeQueueConflictEdge {
+            let edge = MergeQueueConflictEdge {
                 target_a: a.target.clone(),
                 target_b: b.target.clone(),
                 relation: relation.to_string(),
@@ -1097,11 +1003,18 @@ pub fn plan_merge_queue_from_targets_with_experiments(
                 git_merge_tree_conflict: has_merge_tree_conflict,
                 direct_symbols,
                 added_path_collisions: added_collisions.into_iter().take(cap).collect(),
-                caller_callee_edges: pair_report.caller_callee_links,
+                caller_callee_edges,
                 merge_tree_paths,
                 dependency_direction: direction,
-                semantic_interference_findings,
-            });
+            };
+
+            if has_hard_conflict {
+                conflict_adj[i].insert(j);
+                conflict_adj[j].insert(i);
+                conflict_matrix.push(edge);
+            } else {
+                advisory_links.push(edge);
+            }
             if pair_report.truncated {
                 any_truncated = true;
             }
@@ -1165,26 +1078,26 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         });
     }
 
-    // Hard topological prerequisite ordering via priority-queue Kahn's algorithm:
-    // - A caller never sorts ahead of its callee prerequisite regardless of risk_score or conflict_degree.
+    // Priority-queue Kahn's topological ordering for `recommended_order`:
+    // - Both hard conflicts and soft 1-hop advisories prefer callee before caller.
     // - Independent ready targets sort by (risk_score, conflict_degree, lexical target name).
     // - Cycles resolve deterministically in lexical target order.
     let priorities: Vec<(u64, usize)> = scored
         .iter()
         .map(|s| (s.risk_score, s.conflict_degree))
         .collect();
-    let topo_order = compute_priority_topological_order(n, &topo_edges, targets, &priorities);
+    let topo_order = compute_priority_topological_order(n, &order_topo_edges, targets, &priorities);
     let mut scored_by_idx: Vec<Option<ScoredTarget>> = scored.into_iter().map(Some).collect();
     let scored: Vec<ScoredTarget> = topo_order
         .into_iter()
         .filter_map(|idx| scored_by_idx[idx].take())
         .collect();
 
-    // Build reverse prerequisite adjacency so compatible batch assignment also
-    // respects hard topological order (a caller is placed strictly after all
-    // already-assigned callee prerequisites).
+    // Build reverse prerequisite adjacency from hard conflicts only so compatible
+    // batch assignment respects hard topological order without splitting batches
+    // on soft 1-hop advisories.
     let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, outs) in topo_edges.iter().enumerate() {
+    for (u, outs) in hard_topo_edges.iter().enumerate() {
         for &v in outs {
             prereqs[v].push(u);
         }
@@ -1272,118 +1185,29 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         })
         .collect();
 
-    let any_parse_unavailable = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.parse_unavailable));
-    let any_files_capped = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.files_capped));
-    let any_bytes_capped = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.bytes_capped));
-    let total_skipped_files: usize = semantic_summaries
-        .map(|sums| sums.iter().map(|s| s.skipped_files.len()).sum())
-        .unwrap_or(0);
-
     let has_conflicts = !conflict_matrix.is_empty();
-    let (
-        status,
-        verified,
-        reported_has_conflicts,
-        degraded_reason,
-        experimental_semantic_conflict_status,
-    ) = if !semantic_mode.is_enabled() {
-        (
-            if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-            true,
-            Some(has_conflicts),
-            None,
-            None,
-        )
-    } else if any_parse_unavailable {
-        (
-                "degraded".to_string(),
-                false,
-                None,
-                Some(
-                    "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
-                        .to_string(),
-                ),
-                Some("degraded_no_parse".to_string()),
-            )
-    } else if sem_timed_out {
-        (
-            "degraded".to_string(),
-            false,
-            None,
-            Some("semantic interference analysis exceeded wall-clock budget".to_string()),
-            Some("degraded_timeout".to_string()),
-        )
-    } else if any_files_capped || any_bytes_capped {
-        (
-            "degraded".to_string(),
-            false,
-            None,
-            Some(format_semantic_cap_reason(
-                any_files_capped,
-                any_bytes_capped,
-                total_skipped_files,
-            )),
-            Some("degraded_capped".to_string()),
-        )
-    } else {
-        (
-            if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-            true,
-            Some(has_conflicts),
-            None,
-            Some(format!("active:{}", semantic_mode.as_str())),
-        )
-    };
 
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::default(),
-        status,
-        verified,
+        status: if has_conflicts { "conflicts" } else { "clean" }.to_string(),
+        verified: true,
         csr_graph_available: true,
         csr_generation: Some(csr.generation()),
         base_head_sha,
-        degraded_reason,
+        degraded_reason: None,
         diagnostic_note,
-        has_conflicts: reported_has_conflicts,
+        has_conflicts: Some(has_conflicts),
         targets_requested: n,
         targets_analyzed: n,
         truncated: any_truncated,
         targets: target_risks,
         recommended_order,
         conflict_matrix,
+        advisory_links,
         compatible_batches,
-        experimental_semantic_conflict_status,
     }
-}
-
-fn format_semantic_cap_reason(
-    files_capped: bool,
-    bytes_capped: bool,
-    skipped_files: usize,
-) -> String {
-    let mut caps = Vec::new();
-    if files_capped {
-        caps.push(format!(
-            "MAX_SEMANTIC_FILES_PER_TARGET ({})",
-            crate::semantic_conflict::MAX_SEMANTIC_FILES_PER_TARGET
-        ));
-    }
-    if bytes_capped {
-        caps.push(format!(
-            "MAX_SEMANTIC_FILE_BYTES ({} bytes)",
-            crate::semantic_conflict::MAX_SEMANTIC_FILE_BYTES
-        ));
-    }
-    format!(
-        "semantic conflict analysis capped by {} ({} file(s) skipped; fail-closed)",
-        caps.join(" and "),
-        skipped_files
-    )
 }
 
 fn detect_1hop_direction(
@@ -1424,6 +1248,151 @@ fn detect_1hop_direction(
         (true, false) => Some("a_calls_b".to_string()),
         (false, true) => Some("b_calls_a".to_string()),
         (false, false) => None,
+    }
+}
+
+struct DeclarationGated1Hop {
+    count: usize,
+    links: Vec<SemanticSymbolLink>,
+    direction: Option<String>,
+}
+
+/// Collects 1-hop caller-callee links between `a` and `b` where at least one callee CSR
+/// node is in `declaration_changed` (covering signature drift, missing declaration hashes,
+/// deleted callees, and fail-closed fallbacks), including newly added delta call edges
+/// targeting declaration-changed or deleted callees.
+fn collect_declaration_gated_1hop_links(
+    a: &PrecollectedMergeTarget,
+    b: &PrecollectedMergeTarget,
+    csr: &CsrGraphReader,
+    cap: usize,
+) -> DeclarationGated1Hop {
+    let resolve_sym = |nid: u32,
+                       primary: &HashMap<u32, SemanticSymbolRef>,
+                       secondary: &HashMap<u32, SemanticSymbolRef>| {
+        primary
+            .get(&nid)
+            .or_else(|| secondary.get(&nid))
+            .cloned()
+            .unwrap_or_else(|| SemanticSymbolRef {
+                file_path: String::new(),
+                qualified_name: format!("node#{nid}"),
+            })
+    };
+
+    let mut count = 0usize;
+    let mut link_set: BTreeSet<SemanticSymbolLink> = BTreeSet::new();
+    let mut a_calls_b = false;
+    let mut b_calls_a = false;
+
+    if !a.dirty.is_empty() && !b.dirty.is_empty() {
+        for u in a.dirty.to_vec() {
+            for &target in csr.outgoing_edges(u) {
+                if target != u && b.dirty.contains(target) && b.declaration_changed.contains(target)
+                {
+                    a_calls_b = true;
+                    count += 1;
+                    let caller = resolve_sym(u, &a.node_symbols, &b.node_symbols);
+                    let callee = resolve_sym(target, &b.node_symbols, &a.node_symbols);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+        for v in b.dirty.to_vec() {
+            for &target in csr.outgoing_edges(v) {
+                if target != v && a.dirty.contains(target) && a.declaration_changed.contains(target)
+                {
+                    b_calls_a = true;
+                    count += 1;
+                    let caller = resolve_sym(v, &b.node_symbols, &a.node_symbols);
+                    let callee = resolve_sym(target, &a.node_symbols, &b.node_symbols);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+    }
+
+    if !a.delta.delta_call_edges.is_empty() && !b.declaration_changed.is_empty() {
+        let decl_changed_syms_b: Vec<&SemanticSymbolRef> = b
+            .node_symbols
+            .iter()
+            .filter(|(&nid, _)| b.declaration_changed.contains(nid))
+            .map(|(_, sym)| sym)
+            .collect();
+        for edge in &a.delta.delta_call_edges {
+            for callee in &decl_changed_syms_b {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee) {
+                    a_calls_b = true;
+                    if link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    }) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if !b.delta.delta_call_edges.is_empty() && !a.declaration_changed.is_empty() {
+        let decl_changed_syms_a: Vec<&SemanticSymbolRef> = a
+            .node_symbols
+            .iter()
+            .filter(|(&nid, _)| a.declaration_changed.contains(nid))
+            .map(|(_, sym)| sym)
+            .collect();
+        for edge in &b.delta.delta_call_edges {
+            for callee in &decl_changed_syms_a {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee) {
+                    b_calls_a = true;
+                    if link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    }) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let direction = match (a_calls_b, b_calls_a) {
+        (true, true) => Some("bidirectional".to_string()),
+        (true, false) => Some("a_calls_b".to_string()),
+        (false, true) => Some("b_calls_a".to_string()),
+        (false, false) => None,
+    };
+
+    DeclarationGated1Hop {
+        count,
+        links: link_set.into_iter().take(cap).collect(),
+        direction,
     }
 }
 
@@ -1556,6 +1525,7 @@ mod tests {
         PrecollectedMergeTarget {
             target: name.to_string(),
             merge_base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            declaration_changed: dirty.clone(),
             dirty,
             node_symbols,
             delta,
@@ -1563,6 +1533,22 @@ mod tests {
             blast_radius,
             truncated: false,
         }
+    }
+
+    fn make_target_with_decl_changed(
+        name: &str,
+        nodes: &[u32],
+        decl_changed_nodes: &[u32],
+        files: &[&str],
+        blast_radius: usize,
+    ) -> PrecollectedMergeTarget {
+        let mut t = make_target(name, nodes, files, &[], blast_radius);
+        let mut dc = RoaringBitmap::new();
+        for &n in decl_changed_nodes {
+            dc.insert(n);
+        }
+        t.declaration_changed = dc;
+        t
     }
 
     #[test]
@@ -1584,6 +1570,7 @@ mod tests {
         ];
 
         let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
             external_conflicts: vec![ExternalConflictPair {
                 target_a: "t_clean".to_string(),
                 target_b: "t_direct_a".to_string(),
@@ -2131,219 +2118,6 @@ pub fn beta() -> i32 {
     }
 
     #[test]
-    fn semantic_conflict_off_is_byte_identical_to_default_planner() {
-        let csr = build_csr(4, &[(0, 1), (1, 2)]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[2], &["src/b.rs"], &[], 1),
-        ];
-        let opts = MergeQueuePlanOptions::default();
-        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
-        let with_off = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Off,
-            None,
-            None,
-        );
-        assert_eq!(
-            serde_json::to_string(&baseline).unwrap(),
-            serde_json::to_string(&with_off).unwrap()
-        );
-        assert!(with_off.experimental_semantic_conflict_status.is_none());
-        assert_eq!(with_off.status, "clean");
-    }
-
-    #[test]
-    fn semantic_conflict_hybrid_detects_2hop_and_fails_closed_on_expired_deadline() {
-        let csr = build_csr(4, &[(0, 1), (1, 2)]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[2], &["src/b.rs"], &[], 1),
-        ];
-        let sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let opts = MergeQueuePlanOptions::default();
-
-        let hybrid = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(hybrid.status, "conflicts");
-        assert_eq!(
-            hybrid.experimental_semantic_conflict_status.as_deref(),
-            Some("active:hybrid")
-        );
-        assert_eq!(hybrid.conflict_matrix.len(), 1);
-        assert_eq!(hybrid.conflict_matrix[0].relation, "semantic_interference");
-        assert!(!hybrid.conflict_matrix[0]
-            .semantic_interference_findings
-            .is_empty());
-
-        // Expired deadline marks truncated + degraded_timeout so caller fails closed.
-        let expired = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&sums),
-            Some(Instant::now() - Duration::from_millis(1)),
-        );
-        assert!(expired.truncated);
-        assert_eq!(
-            expired.experimental_semantic_conflict_status.as_deref(),
-            Some("degraded_timeout")
-        );
-    }
-
-    #[test]
-    fn semantic_conflict_caps_and_no_parse_fail_closed_with_degraded_reason() {
-        let csr = build_csr(2, &[]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[1], &["src/b.rs"], &[], 1),
-        ];
-        let opts = MergeQueuePlanOptions::default();
-
-        // 1. Files cap exceeded
-        let files_capped_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                files_capped: true,
-                skipped_files: vec!["src/f65.rs".to_string()],
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let files_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&files_capped_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(files_res.status, "degraded");
-        assert!(!files_res.verified);
-        assert_eq!(files_res.has_conflicts, None);
-        assert_eq!(
-            files_res.experimental_semantic_conflict_status.as_deref(),
-            Some("degraded_capped")
-        );
-        assert!(
-            files_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("MAX_SEMANTIC_FILES_PER_TARGET"),
-            "degraded_reason must name MAX_SEMANTIC_FILES_PER_TARGET: {:?}",
-            files_res.degraded_reason
-        );
-
-        // 2. Bytes cap exceeded
-        let bytes_capped_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                bytes_capped: true,
-                skipped_files: vec!["src/generated.rs".to_string()],
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let bytes_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&bytes_capped_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(bytes_res.status, "degraded");
-        assert!(!bytes_res.verified);
-        assert_eq!(bytes_res.has_conflicts, None);
-        assert!(
-            bytes_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("MAX_SEMANTIC_FILE_BYTES"),
-            "degraded_reason must name MAX_SEMANTIC_FILE_BYTES: {:?}",
-            bytes_res.degraded_reason
-        );
-
-        // 3. Built without `parse` feature
-        let no_parse_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                parse_unavailable: true,
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                parse_unavailable: true,
-                ..Default::default()
-            },
-        ];
-        let no_parse_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&no_parse_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(no_parse_res.status, "degraded");
-        assert!(!no_parse_res.verified);
-        assert_eq!(no_parse_res.has_conflicts, None);
-        assert_eq!(
-            no_parse_res
-                .experimental_semantic_conflict_status
-                .as_deref(),
-            Some("degraded_no_parse")
-        );
-        assert!(
-            no_parse_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("parse"),
-            "degraded_reason must explain missing parse feature: {:?}",
-            no_parse_res.degraded_reason
-        );
-    }
-
-    #[test]
     fn parse_merge_tree_stdin_output_handles_clean_conflict_and_errors() {
         let tree_a = "1111111111111111111111111111111111111111";
         let tree_b = "2222222222222222222222222222222222222222";
@@ -2359,121 +2133,6 @@ pub fn beta() -> i32 {
         assert!(parse_merge_tree_stdin_output(payload.as_bytes(), 3).is_err());
         assert!(parse_merge_tree_stdin_output(payload.as_bytes(), 1).is_err());
         assert!(parse_merge_tree_stdin_output(b"1\0not-a-sha\0\0", 1).is_err());
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
-    fn plan_merge_queue_detects_signature_drift_by_default_across_languages() {
-        let fixtures: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
-            (
-                "py",
-                "pkg/tax.py",
-                "def compute_tax(amount: int) -> int:\n    return amount // 10\n",
-                "def compute_tax(amount: int, rate_bps: int) -> int:\n    return amount * rate_bps // 10000\n",
-                "pkg/checkout.py",
-                "from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total\n",
-                "from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total + compute_tax(total)\n",
-            ),
-            (
-                "java",
-                "src/billing/Tax.java",
-                "package billing;\npublic class Tax {\n    public static int computeTax(int amount) {\n        return amount / 10;\n    }\n}\n",
-                "package billing;\npublic class Tax {\n    public static int computeTax(int amount, int rateBps) {\n        return amount * rateBps / 10000;\n    }\n}\n",
-                "src/billing/Checkout.java",
-                "package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt;\n    }\n}\n",
-                "package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt + Tax.computeTax(amt);\n    }\n}\n",
-            ),
-            (
-                "rs",
-                "src/tax.rs",
-                "pub fn compute_tax(amount: i64) -> i64 {\n    amount / 10\n}\n",
-                "pub fn compute_tax(amount: i64, rate_bps: i64) -> i64 {\n    amount * rate_bps / 10000\n}\n",
-                "src/checkout.rs",
-                "pub fn checkout(total: i64) -> i64 {\n    total\n}\n",
-                "pub fn checkout(total: i64) -> i64 {\n    total + compute_tax(total)\n}\n",
-            ),
-            (
-                "go",
-                "pkg/billing/tax.go",
-                "package billing\nfunc ComputeTax(amount int) int {\n    return amount / 10\n}\n",
-                "package billing\nfunc ComputeTax(amount int, rateBps int) int {\n    return amount * rateBps / 10000\n}\n",
-                "pkg/billing/checkout.go",
-                "package billing\nfunc Checkout(total int) int {\n    return total\n}\n",
-                "package billing\nfunc Checkout(total int) int {\n    return total + ComputeTax(total)\n}\n",
-            ),
-            (
-                "ts",
-                "src/billing/tax.ts",
-                "export function computeTax(amount: number): number {\n  return amount / 10;\n}\n",
-                "export function computeTax(amount: number, rateBps: number): number {\n  return (amount * rateBps) / 10000;\n}\n",
-                "src/billing/checkout.ts",
-                "import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total;\n}\n",
-                "import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total + computeTax(total);\n}\n",
-            ),
-        ];
-
-        for &(label, lib_path, base_lib, drifted_lib, caller_path, base_caller, new_caller) in
-            fixtures
-        {
-            let repo = scratch_path(&format!("mq-default-ast-{label}"));
-            std::fs::create_dir_all(repo.join(lib_path).parent().unwrap()).unwrap();
-            std::fs::create_dir_all(repo.join(caller_path).parent().unwrap()).unwrap();
-            std::fs::write(repo.join(lib_path), base_lib).unwrap();
-            std::fs::write(repo.join(caller_path), base_caller).unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &[lib_path, caller_path]);
-
-            run_git_ok(&repo, &["checkout", "-b", "branch-drift"]);
-            std::fs::write(repo.join(lib_path), drifted_lib).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "drift"]);
-            let drift_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "branch-caller"]);
-            std::fs::write(repo.join(caller_path), new_caller).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "caller"]);
-            let caller_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[drift_sha.clone(), caller_sha.clone()],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha.clone()),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert!(
-                report.verified,
-                "[{label}] expected verified report: {report:?}"
-            );
-            assert_eq!(
-                report.status, "conflicts",
-                "[{label}] expected conflicts: {report:?}"
-            );
-            assert_eq!(
-                report.compatible_batches.len(),
-                2,
-                "[{label}] incompatible branches must be separated into 2 batches: {:?}",
-                report.compatible_batches
-            );
-            assert!(
-                report.conflict_matrix.iter().any(|edge| {
-                    edge.semantic_interference_findings.iter().any(|f| {
-                        f.kind == crate::semantic_conflict::SemanticInterferenceKind::SignatureContractDrift
-                    })
-                }),
-                "[{label}] expected SignatureContractDrift finding: {:?}",
-                report.conflict_matrix
-            );
-        }
     }
 
     #[cfg(feature = "parse")]
@@ -2599,120 +2258,6 @@ pub fn beta() -> i32 {
             "expected diagnostic_note recording merge-tree disabled: {:?}",
             no_mt.diagnostic_note
         );
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
-    fn plan_merge_queue_degrades_when_branch_exceeds_file_or_byte_cap() {
-        // 1. Exceed MAX_SEMANTIC_FILE_BYTES (256 KiB)
-        {
-            let repo = scratch_path("mq-bytes-cap");
-            std::fs::create_dir_all(repo.join("src")).unwrap();
-            std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-            std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/a.rs", "src/b.rs"]);
-
-            run_git_ok(&repo, &["checkout", "-b", "big-file"]);
-            let big = format!(
-                "pub fn a() -> i32 {{ 10 }}\n// {}\n",
-                "x".repeat(crate::semantic_conflict::MAX_SEMANTIC_FILE_BYTES + 1024)
-            );
-            std::fs::write(repo.join("src/a.rs"), big).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "big"]);
-            let big_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "small-file"]);
-            std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
-            run_git_ok(&repo, &["commit", "-am", "small"]);
-            let small_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[big_sha, small_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert_eq!(report.status, "degraded");
-            assert!(!report.verified);
-            assert_eq!(report.has_conflicts, None);
-            assert!(
-                report
-                    .degraded_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("MAX_SEMANTIC_FILE_BYTES"),
-                "expected MAX_SEMANTIC_FILE_BYTES in degraded_reason: {:?}",
-                report.degraded_reason
-            );
-        }
-
-        // 2. Exceed MAX_SEMANTIC_FILES_PER_TARGET (64)
-        {
-            let repo = scratch_path("mq-files-cap");
-            std::fs::create_dir_all(repo.join("src")).unwrap();
-            std::fs::write(repo.join("src/base.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/base.rs"]);
-
-            run_git_ok(&repo, &["checkout", "-b", "many-files"]);
-            for i in 0..=crate::semantic_conflict::MAX_SEMANTIC_FILES_PER_TARGET {
-                std::fs::write(
-                    repo.join(format!("src/f{i:03}.rs")),
-                    format!("pub fn f{i}() -> i32 {{ {i} }}\n"),
-                )
-                .unwrap();
-            }
-            run_git_ok(&repo, &["add", "src"]);
-            run_git_ok(&repo, &["commit", "-m", "many"]);
-            let many_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "one-file"]);
-            std::fs::write(repo.join("src/base.rs"), "pub fn base() -> i32 { 2 }\n").unwrap();
-            run_git_ok(&repo, &["commit", "-am", "one"]);
-            let one_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[many_sha, one_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert_eq!(report.status, "degraded");
-            assert!(!report.verified);
-            assert_eq!(report.has_conflicts, None);
-            assert!(
-                report
-                    .degraded_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("MAX_SEMANTIC_FILES_PER_TARGET"),
-                "expected MAX_SEMANTIC_FILES_PER_TARGET in degraded_reason: {:?}",
-                report.degraded_reason
-            );
-        }
     }
 
     #[cfg(feature = "parse")]
@@ -2887,11 +2432,11 @@ pub fn beta() -> i32 {
             make_target("z_shared_callee", &[3], &["src/callee.rs"], &[], 2),
         ];
 
-        let opts = MergeQueuePlanOptions::default();
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
-
-        assert!(report.verified);
-        assert_eq!(report.status, "conflicts");
 
         let callee = report
             .targets
@@ -2951,7 +2496,10 @@ pub fn beta() -> i32 {
             make_target("m_indep_clean", &[4], &["src/clean.rs"], &[], 0),
         ];
 
-        let opts = MergeQueuePlanOptions::default();
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
         assert!(report.verified);
@@ -3042,5 +2590,306 @@ pub fn beta() -> i32 {
             "cycle tie-breaker must start with lexically smallest target: {:?}",
             r1.recommended_order
         );
+    }
+
+    #[test]
+    fn caller_callee_1hop_batches_in_parallel_when_callee_declaration_unchanged_and_splits_when_changed(
+    ) {
+        // Node 1 (caller) calls Node 2 (callee).
+        let csr = build_csr(4, &[(1, 2)]);
+        let opts = MergeQueuePlanOptions::default();
+
+        // 1. Callee body-only edit (declaration_changed is empty on callee) -> parallel batch.
+        let parallel_targets = vec![
+            make_target_with_decl_changed("pr_caller", &[1], &[], &["src/caller.rs"], 1),
+            make_target_with_decl_changed("pr_callee", &[2], &[], &["src/callee.rs"], 1),
+        ];
+        let parallel_report =
+            plan_merge_queue_from_targets(&parallel_targets, &csr, None, &opts, None);
+        assert_eq!(parallel_report.status, "clean");
+        assert_eq!(parallel_report.has_conflicts, Some(false));
+        assert!(parallel_report.conflict_matrix.is_empty());
+        assert_eq!(
+            parallel_report.compatible_batches.len(),
+            1,
+            "unchanged callee declaration must allow parallel batching: {:?}",
+            parallel_report.compatible_batches
+        );
+
+        // 2. Callee signature change (node 2 in declaration_changed) -> blocking caller_callee_1hop,
+        //    callee ordered strictly ahead of caller in separate batches.
+        let drift_targets = vec![
+            make_target_with_decl_changed("pr_caller", &[1], &[], &["src/caller.rs"], 0),
+            make_target_with_decl_changed("pr_callee", &[2], &[2], &["src/callee.rs"], 5),
+        ];
+        let drift_report = plan_merge_queue_from_targets(&drift_targets, &csr, None, &opts, None);
+        assert_eq!(drift_report.status, "conflicts");
+        assert_eq!(drift_report.has_conflicts, Some(true));
+        assert_eq!(drift_report.conflict_matrix.len(), 1);
+        assert_eq!(
+            drift_report.conflict_matrix[0].relation,
+            "caller_callee_1hop"
+        );
+        assert_eq!(
+            drift_report.conflict_matrix[0]
+                .dependency_direction
+                .as_deref(),
+            Some("a_calls_b")
+        );
+        assert_eq!(drift_report.compatible_batches.len(), 2);
+        assert_eq!(
+            drift_report.compatible_batches[0].targets,
+            vec!["pr_callee"]
+        );
+        assert_eq!(
+            drift_report.compatible_batches[1].targets,
+            vec!["pr_caller"]
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn plan_merge_queue_gates_1hop_on_real_declaration_hash_drift() {
+        let repo = scratch_path("mq-decl-hash-gating");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let callee_base = "\
+pub fn compute(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    if b > 10 { b - 1 } else { b + 1 }
+}
+";
+        let caller_base = "\
+use crate::callee::compute;
+
+pub fn handle(v: i32) -> i32 {
+    let res = compute(v);
+    res + 10
+}
+";
+        std::fs::write(repo.join("src/callee.rs"), callee_base).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_base).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) =
+            index_git_tree_at_head(&repo, &["src/callee.rs", "src/caller.rs"]);
+
+        // PR caller edits caller body.
+        run_git_ok(&repo, &["checkout", "-b", "pr-caller"]);
+        std::fs::write(
+            repo.join("src/caller.rs"),
+            caller_base.replace("res + 10", "res + 20"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit caller body"]);
+
+        // PR callee-body edits callee body only (signature intact).
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-callee-body"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_base.replace("b - 1", "b - 2"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit callee body"]);
+
+        // PR callee-sig changes callee signature (adds parameter).
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-callee-sig"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_base.replace(
+                "pub fn compute(x: i32) -> i32",
+                "pub fn compute(x: i32, scale: i32) -> i32",
+            ),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "change callee signature"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+
+        // Body-only callee edit + caller edit -> clean parallel batch.
+        let clean_report = plan_merge_queue(
+            &repo,
+            &store,
+            &["pr-caller".to_string(), "pr-callee-body".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan clean");
+        assert_eq!(
+            clean_report.status, "clean",
+            "clean_report={clean_report:?}"
+        );
+        assert_eq!(clean_report.compatible_batches.len(), 1);
+
+        // Signature-changing callee edit + caller edit -> caller_callee_1hop conflict, callee first.
+        let conflict_report = plan_merge_queue(
+            &repo,
+            &store,
+            &["pr-caller".to_string(), "pr-callee-sig".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan conflict");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(
+            conflict_report.status, "conflicts",
+            "conflict_report={conflict_report:?}"
+        );
+        assert!(
+            conflict_report
+                .conflict_matrix
+                .iter()
+                .any(|e| e.relation == "caller_callee_1hop"),
+            "expected caller_callee_1hop conflict: {:?}",
+            conflict_report.conflict_matrix
+        );
+        assert_eq!(conflict_report.compatible_batches.len(), 2);
+        assert_eq!(
+            conflict_report.compatible_batches[0].targets,
+            vec!["pr-callee-sig"]
+        );
+        assert_eq!(
+            conflict_report.compatible_batches[1].targets,
+            vec!["pr-caller"]
+        );
+    }
+
+    #[test]
+    fn soft_1hop_advisory_keeps_same_batch_clean_status_and_callee_first_order() {
+        // Node 1 (caller) calls Node 2 (callee).
+        // Callee has higher blast_radius so its risk_score > caller's risk_score.
+        // Neither declaration drifted: a drifted callee is a hard conflict even
+        // without `block_on_1hop` (see the declaration-gating tests).
+        let csr = build_csr(6, &[(1, 2)]);
+        let targets = vec![
+            make_target_with_decl_changed("a_caller", &[1], &[], &["src/caller.rs"], 0),
+            make_target_with_decl_changed("z_callee", &[2], &[], &["src/callee.rs"], 4),
+        ];
+
+        let opts = MergeQueuePlanOptions::default();
+        assert!(!opts.block_on_1hop, "block_on_1hop must default to false");
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        assert!(report.verified);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.has_conflicts, Some(false));
+        assert!(
+            report.conflict_matrix.is_empty(),
+            "soft 1-hop must not populate conflict_matrix: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(report.advisory_links.len(), 1);
+        let adv = &report.advisory_links[0];
+        assert_eq!(adv.relation, "caller_callee_1hop");
+        assert!(adv.caller_callee_links > 0);
+        assert_eq!(adv.dependency_direction.as_deref(), Some("a_calls_b"));
+
+        // Both targets stay in the same compatible batch without splitting.
+        assert_eq!(
+            report.compatible_batches.len(),
+            1,
+            "soft 1-hop must not split compatible_batches: {:?}",
+            report.compatible_batches
+        );
+        assert_eq!(
+            report.compatible_batches[0].targets,
+            vec!["z_callee".to_string(), "a_caller".to_string()]
+        );
+
+        // Callee still sorts ahead of caller in recommended_order.
+        assert_eq!(
+            report.recommended_order,
+            vec!["z_callee".to_string(), "a_caller".to_string()]
+        );
+
+        // Soft advisories must not inflate conflict_degree or risk_tier.
+        for t in &report.targets {
+            assert_eq!(t.conflict_degree, 0);
+            assert_eq!(t.batch_index, 0);
+        }
+        let caller = report
+            .targets
+            .iter()
+            .find(|t| t.target == "a_caller")
+            .unwrap();
+        assert_eq!(caller.risk_tier, "low");
+    }
+
+    #[test]
+    fn strict_block_on_1hop_restores_serial_batches_and_conflict_matrix() {
+        let csr = build_csr(6, &[(1, 2)]);
+        let targets = vec![
+            make_target("a_caller", &[1], &["src/caller.rs"], &[], 0),
+            make_target("z_callee", &[2], &["src/callee.rs"], &[], 4),
+        ];
+
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        assert!(report.verified);
+        assert_eq!(report.status, "conflicts");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert!(
+            report.advisory_links.is_empty(),
+            "strict 1-hop must promote links to conflict_matrix, not advisory_links: {:?}",
+            report.advisory_links
+        );
+        assert_eq!(report.conflict_matrix.len(), 1);
+        assert_eq!(report.conflict_matrix[0].relation, "caller_callee_1hop");
+        assert_eq!(
+            report.conflict_matrix[0].dependency_direction.as_deref(),
+            Some("a_calls_b")
+        );
+        assert_eq!(
+            report.compatible_batches.len(),
+            2,
+            "strict block_on_1hop must force serial batches: {:?}",
+            report.compatible_batches
+        );
+        assert_eq!(
+            report.compatible_batches[0].targets,
+            vec!["z_callee".to_string()]
+        );
+        assert_eq!(
+            report.compatible_batches[1].targets,
+            vec!["a_caller".to_string()]
+        );
+        for t in &report.targets {
+            assert_eq!(t.conflict_degree, 1);
+        }
+    }
+
+    #[test]
+    fn advisory_links_deserializes_default_when_omitted_in_legacy_json() {
+        let csr = build_csr(4, &[]);
+        let targets = vec![make_target("t1", &[0], &["src/a.rs"], &[], 0)];
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        value
+            .as_object_mut()
+            .expect("json object")
+            .remove("advisory_links");
+        let decoded: MergeQueuePlanReport =
+            serde_json::from_value(value).expect("deserialize legacy json without advisory_links");
+        assert!(decoded.advisory_links.is_empty());
+        assert_eq!(decoded, report);
     }
 }

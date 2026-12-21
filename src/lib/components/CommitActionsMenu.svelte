@@ -100,6 +100,12 @@
     void repoStore.cherryPick([id]);
   }
 
+  function cherryPickWithOriginHere() {
+    const id = row.id;
+    onClose();
+    void repoStore.cherryPick([id], false, true);
+  }
+
   function revertHere() {
     const id = row.id;
     onClose();
@@ -182,6 +188,15 @@
     >
       <GitCommit size={12} class="text-textMuted" />
       <span>Cherry-pick onto current branch</span>
+    </button>
+    <button
+      type="button"
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={cherryPickWithOriginHere}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>Cherry-pick with origin (-x)</span>
     </button>
     <button
       type="button"

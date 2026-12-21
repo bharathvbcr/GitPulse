@@ -296,6 +296,80 @@ impl CollisionMemo {
         }
     }
 
+    /// Repo-wide collision scan backed by the worktree-listing memo and shared
+    /// `status_cell` reads, bounded by `deadline`.
+    pub(crate) fn risk_for_repo(
+        &self,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+    ) -> MemoizedCollision {
+        if deadline.is_some_and(worktree::ScanDeadline::expired) {
+            return MemoizedCollision {
+                risk: empty_collisions("collision scan exceeded deadline".to_string()),
+                age_ms: 0,
+            };
+        }
+        let key = memo_key(repo_path);
+        let oldest = AtomicU64::new(0);
+        let (mut risk, list_age) =
+            self.assemble_repo(&key, repo_path, observation, deadline, &oldest);
+
+        if !risk.ok
+            && list_age > Duration::ZERO
+            && !deadline.is_some_and(worktree::ScanDeadline::expired)
+        {
+            self.lists.forget(&key);
+            risk = self
+                .assemble_repo(&key, repo_path, observation, deadline, &oldest)
+                .0;
+        }
+
+        if deadline.is_some_and(worktree::ScanDeadline::expired) {
+            if risk.claims_error.is_empty() {
+                risk.claims_error = "file claims skipped: collision scan deadline expired".into();
+            }
+        } else {
+            super::attach_file_claims(&mut risk, repo_path, None);
+        }
+
+        MemoizedCollision {
+            risk,
+            age_ms: oldest.load(Ordering::Relaxed),
+        }
+    }
+
+    fn assemble_repo(
+        &self,
+        key: &str,
+        repo_path: &str,
+        observation: &live_sessions::Observation,
+        deadline: Option<&worktree::ScanDeadline>,
+        oldest: &AtomicU64,
+    ) -> (CollisionRisk, Duration) {
+        let ttl = self.ttl;
+        let (listed, list_age) = self.listing(key, repo_path);
+        oldest.fetch_max(list_age.as_millis() as u64, Ordering::Relaxed);
+        let list = match listed {
+            Ok(list) => list,
+            Err(error) => return (empty_collisions(error.into_message()), list_age),
+        };
+        let read = |path: &str, read_deadline: Option<&worktree::ScanDeadline>| -> PathsRead {
+            let now = Instant::now();
+            let not_before = now.checked_sub(ttl).unwrap_or(now);
+            let read = read_cancel::with_reuse_unchanged(|| {
+                changed_paths_since(path, read_deadline, not_before)
+            })?;
+            oldest.fetch_max(read.age.as_millis() as u64, Ordering::Relaxed);
+            Ok((read.paths, read.truncated))
+        };
+        let live = live_in(observation, &list);
+        (
+            collision_from_list_reading(&list, &live, deadline, &read, CollisionScope::default()),
+            list_age,
+        )
+    }
+
     /// The worktree listing of `repo_path` (`key` is its canonical path) and
     /// its age: from memory while younger than the TTL, else read now. The
     /// one owner of the listing memo, for the collision scan and the insights
@@ -407,6 +481,17 @@ pub(super) fn shared() -> &'static CollisionMemo {
 /// memory between calls, so for it this would be the unmemoized scan.
 pub fn collision_for_path_memoized(repo_path: &str, path: &str) -> MemoizedCollision {
     shared().risk_for_path(repo_path, path, &live_sessions::observe())
+}
+
+/// Repo-wide collision scan answered through [`CollisionMemo`] and shared
+/// `status_cell` reads with a bounded `deadline`.
+pub fn collision_risk_memoized(
+    repo_path: &str,
+    deadline: Option<&worktree::ScanDeadline>,
+) -> CollisionRisk {
+    shared()
+        .risk_for_repo(repo_path, &live_sessions::observe(), deadline)
+        .risk
 }
 
 #[cfg(test)]
@@ -555,5 +640,53 @@ mod tests {
             assert_eq!(worker.join().unwrap(), Ok(1));
         }
         assert_eq!(fills.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn risk_for_repo_reuses_memo_within_ttl() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let memo = CollisionMemo::new(Duration::from_secs(60));
+        let observation = live_sessions::Observation::new();
+        let deadline = worktree::ScanDeadline::after(Instant::now(), Duration::from_secs(10));
+
+        let first = memo.risk_for_repo(&repo_path, &observation, Some(&deadline));
+        assert!(first.risk.ok, "first scan failed: {}", first.risk.error);
+
+        let before = crate::engine::process::spawn_log::spawns_in(repo.path());
+        let second = memo.risk_for_repo(&repo_path, &observation, Some(&deadline));
+        let after = crate::engine::process::spawn_log::spawns_in(repo.path());
+        assert!(second.risk.ok, "second scan failed: {}", second.risk.error);
+        let spawned = &after[before.len()..];
+        let git_scans = spawned
+            .iter()
+            .filter(|argv| argv.iter().any(|arg| arg == "status" || arg == "worktree"))
+            .count();
+        assert_eq!(git_scans, 0, "expected memoized reuse, saw: {spawned:?}");
+    }
+
+    #[test]
+    fn risk_for_repo_respects_expired_deadline() {
+        let repo = crate::test_support::git_repo();
+        let repo_path = repo.path().to_string_lossy().into_owned();
+        let memo = CollisionMemo::new(Duration::from_secs(60));
+        let observation = live_sessions::Observation::new();
+        let expired = worktree::ScanDeadline::after(Instant::now(), Duration::ZERO);
+        std::thread::sleep(Duration::from_millis(2));
+
+        let before = crate::engine::process::spawn_log::spawns_in(repo.path());
+        let result = memo.risk_for_repo(&repo_path, &observation, Some(&expired));
+        let after = crate::engine::process::spawn_log::spawns_in(repo.path());
+        assert!(!result.risk.ok);
+        assert!(
+            result.risk.error.contains("deadline"),
+            "unexpected error: {}",
+            result.risk.error
+        );
+        assert_eq!(
+            after.len(),
+            before.len(),
+            "expired deadline must not spawn git"
+        );
     }
 }

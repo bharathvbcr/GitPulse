@@ -4,9 +4,13 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadAgentCommitMenu } from "./lazyLoaders";
+
+beforeAll(() => preloadMountForTests(loadAgentCommitMenu));
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),
@@ -70,9 +74,9 @@ describe("CommitComposer", () => {
   // commits the staged files without amending; Shift adds the unstaged files
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
-  it("passes the amend and skip-hooks choices through the staged-only commit", () => {
+  it("passes the amend, skip-hooks, and session attribution choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks)");
+    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -88,7 +92,17 @@ describe("CommitComposer", () => {
     expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks)");
+    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)");
+  });
+
+  it("renders the commit session attribution picker and forwards selection changes to repoStore", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain('data-testid="commit-session-picker"');
+    expect(body).toContain('aria-label="Commit session attribution"');
+    expect(body).toContain("Unattributed");
+    expect(source).toContain("repoStore.setSelectedCommitSession");
+    expect(source).toContain("resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath)");
+    expect(source).toContain("repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
@@ -203,7 +217,8 @@ describe("CommitComposer", () => {
 
     const footer = source.slice(source.indexOf("<!-- The two toggles"));
     expect(footer).toContain("void handleCommit()");
-    expect(footer).toMatch(/<AgentCommitMenu segment\b/);
+    expect(footer).toContain("load={loadAgentCommitMenu}");
+    expect(footer).toMatch(/props=\{\{[^}]*segment:\s*true/);
     expect(footer).not.toContain("compact={true}");
 
     const menuSource = readFileSync(
@@ -269,13 +284,23 @@ describe("CommitComposer", () => {
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
 
-  it("allows empty messages when amending and guards trailer-only amend drafts", () => {
-    expect(source).toContain("(!commitMessage.trim() && !isAmending)");
-    expect(source).toContain("if (!message && !isAmending) return;");
+  it("allows empty messages when amending or targeting fixup/squash and guards trailer-only amend drafts", () => {
+    expect(source).toContain("(!commitMessage.trim() && !isAmending && commitTarget === null)");
+    expect(source).toContain("if (!message && !isAmending && activeTarget === null) return;");
     expect(source).toContain("isTrailerOnlyAmend");
     expect(source).toContain("Keep existing message (--no-edit), or type a new message");
     expect(source).toContain('data-testid="amend-no-edit-hint"');
     expect(source).toContain('data-testid="amend-trailer-only-warning"');
+  });
+
+  it("renders a dismissible fixup/squash target banner, disables Amend and Include unstaged while active, and clears on commit or tab switch", () => {
+    expect(source).toContain('data-testid="commit-target-banner"');
+    expect(source).toContain('data-testid="commit-target-dismiss"');
+    expect(source).toContain("disabled={commitTarget !== null}");
+    expect(source).toContain("disabled={isAmending || commitTarget !== null}");
+    expect(source).toContain("repoStore.setCommitTarget(null)");
+    expect(source).toContain("{ fixupTarget: activeTarget.commitId }");
+    expect(source).toContain("{ squashTarget: activeTarget.commitId }");
   });
 
   it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {
