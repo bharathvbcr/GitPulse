@@ -442,6 +442,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     }
 
     // 4. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
+    let keyring = UpdaterKeyring::single(&pubkey).expect("valid test keyring");
     let install_target = tmp.path().join("Waylode.AppImage");
     std::fs::write(&install_target, old_bytes).unwrap();
     let busy_err = apply_staged_update_with_health_check(
@@ -450,7 +451,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             active_build_leases: 1,
             active_agent_runs: 0,
@@ -475,7 +476,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             refused_kind,
             &install_target,
             "0.2.0",
-            &pubkey,
+            &keyring,
             &BusyWorkloadSnapshot::default(),
             &PolicyLoadOutcome::Absent,
             |_| Ok(()),
@@ -501,7 +502,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             InstallKind::LinuxAppImage,
             &install_target,
             "0.2.0",
-            &pubkey,
+            &keyring,
             &BusyWorkloadSnapshot::default(),
             &disabled_policy,
             |_| Ok(()),
@@ -516,7 +517,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             ptyd_preserved_terminals: 3,
             ..Default::default()
@@ -544,7 +545,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             ptyd_preserved_terminals: 3,
             ..Default::default()
@@ -583,7 +584,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::MacOsAppBundle,
         &mac_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |p| {
@@ -606,7 +607,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::WindowsMsi,
         &win_msi_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |_| Ok(()),
@@ -644,7 +645,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         format!("untrusted comment: minisign public key: e2e-next\n{next_pub_body}\n");
     let next_pub = base64::engine::general_purpose::STANDARD.encode(next_pub_text.as_bytes());
 
-    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub))
+    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub.clone()))
         .expect("rotated keyring with active + next must construct");
 
     let base_url = "https://github.com/bharathvbcr/GitPulse";
@@ -713,4 +714,50 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     .expect("manifest signed with `active` key must also verify");
     assert!(active_decision.offer_update);
     assert_eq!(active_decision.validated.version, "0.5.1");
+
+    // Payload signed with the `next` rotation key stages AND applies via `&UpdaterKeyring`.
+    let PreflightDecision::Eligible(next_target) = preflight_verify_channel_manifest_with_options(
+        &next_manifest,
+        "0.4.0",
+        ReleaseChannel::OssStable,
+        ReleaseChannel::OssStable,
+        "linux-x86_64-appimage",
+        "install-rot-1",
+        true,
+        &next_pub,
+        &PolicyLoadOutcome::Absent,
+        &not_entitled,
+        DowngradePolicy::Disallow,
+    )
+    .expect("preflight for `next` key manifest must pass") else {
+        panic!("expected Eligible target for `next` key manifest");
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let staging_dir = tmp.path().join("staging");
+    let staged = stage_verified_payload(
+        &staging_dir,
+        &next_target,
+        payload,
+        &next_pub,
+        &not_entitled,
+        false,
+    )
+    .expect("staging payload signed with `next` key must succeed");
+
+    let install_target = tmp.path().join("Waylode.AppImage");
+    std::fs::write(&install_target, b"previous-appimage").unwrap();
+    let applied = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.4.0",
+        &rotated_keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("apply must accept payload signed with `next` rotation key");
+    assert!(applied.applied);
+    assert_eq!(std::fs::read(&install_target).unwrap(), payload);
 }
