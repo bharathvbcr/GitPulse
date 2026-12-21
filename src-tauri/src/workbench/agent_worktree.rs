@@ -177,7 +177,7 @@ pub(super) fn provision(
         run_id,
         title,
         accepted,
-        &crate::engine::cow_clone::CacheSelection::default(),
+        &crate::engine::cow_clone::CacheSelection::for_new_worktree(),
     )
 }
 
@@ -1507,6 +1507,26 @@ mod tests {
             tree_bytes(&shared),
             shared_bytes,
             "removal followed the target link and deleted the shared directory"
+        );
+    }
+
+    #[test]
+    fn provision_enforces_for_new_worktree_cache_budget() {
+        let sel = crate::engine::cow_clone::CacheSelection::for_new_worktree();
+        assert!(
+            sel.evict_lru && sel.max_private_bytes > 0,
+            "for_new_worktree must enforce private-byte cap and LRU eviction: {sel:?}"
+        );
+        // Verify source of `provision()` delegates to `CacheSelection::for_new_worktree()`.
+        let src = include_str!("agent_worktree.rs");
+        let provision_fn = src
+            .split("pub(super) fn provision(")
+            .nth(1)
+            .and_then(|s| s.split("fn provision_with(").next())
+            .expect("provision() body");
+        assert!(
+            provision_fn.contains("CacheSelection::for_new_worktree()"),
+            "provision() must call CacheSelection::for_new_worktree(), not default()"
         );
     }
 }

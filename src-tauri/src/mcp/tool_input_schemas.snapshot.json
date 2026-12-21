@@ -2971,6 +2971,10 @@
         "description": "Fetch Check Run annotations via gh api for failing checks (default false)",
         "type": "boolean"
       },
+      "include_logs": {
+        "description": "Fetch cached Actions job logs and failed step summaries for failing checks (default false)",
+        "type": "boolean"
+      },
       "number": {
         "description": "Pull request number",
         "maximum": 4294967295,
@@ -3007,6 +3011,15 @@
       "draft": {
         "description": "Create as a draft pull request (default false)",
         "type": "boolean"
+      },
+      "override_preflight": {
+        "description": "Explicitly bypass fail-closed local preflight gate (default false)",
+        "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -3092,6 +3105,11 @@
       "override_preflight": {
         "description": "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
         "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

@@ -508,21 +508,52 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     expect(verMismatch.detail).toContain("version mismatch");
   });
 
-  it("verifies sibling distribution/install.{sh,ps1} parity and fails closed on drift or missing sibling", () => {
+  it("enforces byte-for-byte sibling parity for distribution/install.sh and distribution/install.ps1", () => {
     const oss = makeTempDir("installer-oss-");
     const labs = makeTempDir("installer-labs-");
-    writeFile(oss, "distribution/install.sh", "#!/bin/sh\necho ok\n");
-    writeFile(oss, "distribution/install.ps1", "Write-Host ok\r\n");
-    writeFile(labs, "distribution/install.sh", "#!/bin/sh\necho ok\n");
-    writeFile(labs, "distribution/install.ps1", "Write-Host ok\r\n");
+    const shContent = '#!/bin/sh\nVERSION=""\n';
+    const ps1Content = 'param([string]$Version = "")\r\n';
 
-    expect(checkSiblingInstallerParity(labs, oss, { requireSibling: true }).verdict).toBe("match");
-    expect(checkSiblingInstallerParity(labs, null).verdict).toBe("absent");
-    expect(checkSiblingInstallerParity(labs, null, { requireSibling: true }).verdict).toBe("unverifiable");
+    writeFile(oss, "distribution/install.sh", shContent);
+    writeFile(oss, "distribution/install.ps1", ps1Content);
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", ps1Content);
 
-    writeFile(labs, "distribution/install.sh", "#!/bin/sh\necho drifted\n");
-    const drift = checkSiblingInstallerParity(labs, oss, { requireSibling: true });
-    expect(drift.verdict).toBe("stale");
-    expect(drift.detail).toContain("distribution/install.sh");
+    // Matching installers report match.
+    const matchRow = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(matchRow.verdict).toBe("match");
+
+    // Differing install.sh reports stale.
+    writeFile(labs, "distribution/install.sh", '#!/bin/sh\nVERSION="v0.2.0-beta.2"\n');
+    const shDrift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(shDrift.verdict).toBe("stale");
+    expect(shDrift.detail).toContain("distribution/install.sh");
+
+    // Differing install.ps1 reports stale.
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", 'param([string]$Version = "v0.2.0-beta.2")\r\n');
+    const ps1Drift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(ps1Drift.verdict).toBe("stale");
+    expect(ps1Drift.detail).toContain("distribution/install.ps1");
+
+    // Missing installer file fails closed as unverifiable.
+    rmSync(path.join(labs, "distribution/install.ps1"));
+    const missingFile = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(missingFile.verdict).toBe("unverifiable");
+    expect(missingFile.detail).toContain("distribution/install.ps1");
+
+    // Missing sibling checkout fails closed with --require-sibling, absent otherwise.
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: true }).verdict).toBe("unverifiable");
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: false }).verdict).toBe("absent");
+
+    // Wired into collect() for both --mode labs and --mode primary when sibling is supplied.
+    writeFile(labs, "distribution/install.ps1", ps1Content);
+    const primaryResult = collect({ repoRoot: oss, mode: "primary", sibling: labs, requireSibling: true });
+    const primaryInstallerRow = primaryResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(primaryInstallerRow?.verdict).toBe("match");
+
+    const labsResult = collect({ repoRoot: labs, mode: "labs", sibling: oss, requireSibling: true });
+    const labsInstallerRow = labsResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(labsInstallerRow?.verdict).toBe("match");
   });
 });

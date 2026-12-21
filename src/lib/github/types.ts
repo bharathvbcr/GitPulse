@@ -239,6 +239,25 @@ export interface CheckRunAnnotationsReport {
   error: string | null;
 }
 
+/** Mirrors `FailedCheckStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface FailedCheckStep {
+  name: string;
+  error_lines: string[];
+}
+
+/** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckRunLogsReport {
+  available: boolean;
+  check_run_id: number;
+  head_oid: string;
+  cached: boolean;
+  failed_steps: FailedCheckStep[];
+  log_tail: string;
+  truncated: boolean;
+  total_bytes: number;
+  error: string | null;
+}
+
 /** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightCiNote {
   status: string;
@@ -351,6 +370,7 @@ export interface PrOrderReport {
   cycles: number[][];
   unindexed_files: string[];
   warnings: string[];
+  from_cache: boolean;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
@@ -391,7 +411,15 @@ export type PrMergeMethod = "merge" | "squash" | "rebase";
 
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
-  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | {
+      kind: "create";
+      title: string;
+      body: string;
+      base: string;
+      draft: boolean;
+      override_preflight?: boolean;
+      override_reason?: string;
+    }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | {
       kind: "merge";
@@ -400,6 +428,7 @@ export type PrAction =
       delete_branch: boolean;
       head_oid: string;
       override_preflight?: boolean;
+      override_reason?: string;
     };
 
 /**
