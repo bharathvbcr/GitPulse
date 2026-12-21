@@ -19,8 +19,8 @@
 
 use super::pr_order::{
     order_local_refs_with_coordinator, order_repo_snapshot_with_coordinator,
-    order_snapshot_entries_with_coordinator, PrConflictPair, PrOrderReport, PrSnapshotEntry,
-    PrSnapshotOptions,
+    order_snapshot_entries_with_coordinator, ListedPrs, PrConflictPair, PrOrderReport,
+    PrSnapshotEntry, PrSnapshotOptions,
 };
 use super::pr_preflight::{preflight_pull_request, PrPreflightReport};
 use super::{
@@ -877,8 +877,10 @@ impl PrCoordinator {
             repo,
             "origin",
             entries,
-            prs_total,
-            prs_truncated,
+            ListedPrs {
+                total: prs_total,
+                truncated: prs_truncated,
+            },
             options,
             self,
             |_staging, _rname, num| {

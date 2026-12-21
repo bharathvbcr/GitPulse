@@ -73,6 +73,16 @@ pub struct PrSnapshotOptions {
     pub budget: Duration,
 }
 
+/// How many open pull requests the listing reported, and whether it was cut
+/// to a cap before ordering.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ListedPrs {
+    /// Open pull request count before any cap was applied.
+    pub total: usize,
+    /// Whether the listing was truncated to a cap.
+    pub truncated: bool,
+}
+
 impl Default for PrSnapshotOptions {
     fn default() -> Self {
         Self {
@@ -976,11 +986,15 @@ pub(crate) fn compute_pr_order_report(
     compute_pr_order_report_with_coordinator(
         repo,
         candidates,
-        prs_total,
-        prs_truncated,
-        MAX_ORDER_PRS,
-        max_pairs,
-        budget,
+        ListedPrs {
+            total: prs_total,
+            truncated: prs_truncated,
+        },
+        PrSnapshotOptions {
+            max_prs: MAX_ORDER_PRS,
+            max_pairs,
+            budget,
+        },
         None,
     )
     .0
@@ -989,13 +1003,19 @@ pub(crate) fn compute_pr_order_report(
 pub(crate) fn compute_pr_order_report_with_coordinator(
     repo: &Path,
     candidates: Vec<OrderCandidate>,
-    prs_total: usize,
-    prs_truncated: bool,
-    pr_cap: usize,
-    max_pairs: usize,
-    budget: Duration,
+    listed: ListedPrs,
+    options: PrSnapshotOptions,
     coordinator: Option<&PrCoordinator>,
 ) -> (PrOrderReport, bool) {
+    let ListedPrs {
+        total: prs_total,
+        truncated: prs_truncated,
+    } = listed;
+    let PrSnapshotOptions {
+        max_prs: pr_cap,
+        max_pairs,
+        budget,
+    } = options;
     let mut warnings: Vec<String> = Vec::new();
     if prs_truncated {
         warnings.push(format!(
@@ -1129,8 +1149,7 @@ pub(crate) fn order_snapshot_entries_with_coordinator<F>(
     repo: &Path,
     remote_name: &str,
     mut entries: Vec<PrSnapshotEntry>,
-    prs_total: usize,
-    prs_truncated: bool,
+    listed: ListedPrs,
     options: PrSnapshotOptions,
     coordinator: &PrCoordinator,
     mut fetch_pr_head: F,
@@ -1138,8 +1157,8 @@ pub(crate) fn order_snapshot_entries_with_coordinator<F>(
 where
     F: FnMut(&mut StagingRefSet, &str, u64) -> Result<String, String>,
 {
-    let effective_total = prs_total.max(entries.len());
-    let effective_truncated = prs_truncated || entries.len() > options.max_prs;
+    let effective_total = listed.total.max(entries.len());
+    let effective_truncated = listed.truncated || entries.len() > options.max_prs;
     if entries.len() > options.max_prs {
         entries.sort_by_key(|e| e.number);
         entries.truncate(options.max_prs);
@@ -1223,11 +1242,11 @@ where
     let (report, budget_exceeded) = compute_pr_order_report_with_coordinator(
         repo,
         candidates,
-        effective_total,
-        effective_truncated,
-        options.max_prs,
-        options.max_pairs,
-        options.budget,
+        ListedPrs {
+            total: effective_total,
+            truncated: effective_truncated,
+        },
+        options,
         Some(coordinator),
     );
 
@@ -1276,8 +1295,10 @@ where
         repo,
         remote_name,
         entries,
-        prs_total,
-        prs_truncated,
+        ListedPrs {
+            total: prs_total,
+            truncated: prs_truncated,
+        },
         PrSnapshotOptions::default(),
         coordinator,
         fetch_pr_head,
@@ -1344,8 +1365,10 @@ pub(crate) fn order_local_refs_with_coordinator(
         &repo,
         "origin",
         entries,
-        prs_total,
-        prs_truncated,
+        ListedPrs {
+            total: prs_total,
+            truncated: prs_truncated,
+        },
         options,
         coordinator,
         |_staging, _rname, num| {
@@ -1436,8 +1459,10 @@ pub(crate) fn order_repo_snapshot_with_coordinator(
         &repo,
         &remote_name,
         entries,
-        prs_total,
-        prs_truncated,
+        ListedPrs {
+            total: prs_total,
+            truncated: prs_truncated,
+        },
         options,
         coordinator,
         |staging, rname, num| staging.fetch_pr_head(rname, num),
