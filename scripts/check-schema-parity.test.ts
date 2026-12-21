@@ -702,7 +702,7 @@ describe("v1.json full format vector and --source-only mode", () => {
       code_graph_schema_version: 2,
       resolution_reuse_epoch: "33",
       stack_lease_format: 2,
-      host_contract_version: 3,
+      host_contract_version: 4,
       csr_graph_version: 2,
       schema_version: 11,
       workbench_schema: 19,
@@ -739,7 +739,7 @@ describe("v1.json full format vector and --source-only mode", () => {
       code_graph_schema_version: 2,
       resolution_reuse_epoch: "33",
       stack_lease_format: 2,
-      host_contract_version: 3,
+      host_contract_version: 4,
       csr_graph_version: 2,
     },
     dc_store: { schema_version: 11, workbench_schema: 19 },
@@ -784,6 +784,18 @@ describe("v1.json full format vector and --source-only mode", () => {
     const row = manifestFormatsRow(dc, gp);
     expect(row.verdict).toBe("unverifiable");
     expect(row.detail).toContain("unmapped v1.json key devmap_formats.future_format_version");
+  });
+
+  it("flags host_contract_version drift between DevCouncil v1.json and vendored devmap-query", () => {
+    const dc = mkdtempSync(path.join(tmpdir(), "waylode-v1-hc-dc-"));
+    const gp = mkdtempSync(path.join(tmpdir(), "waylode-v1-hc-gp-"));
+    tempDirs.push(dc, gp);
+    writeFullTree(dc, "rust");
+    writeFullTree(gp, path.join("src-tauri", "vendored"), { host_contract_version: 3 });
+    writeV1Manifest(dc, baseManifest);
+    const row = manifestFormatsRow(dc, gp);
+    expect(row.verdict).toBe("stale");
+    expect(row.detail).toContain("host_contract_version");
   });
 
   it("parses --source-only flag in parseArgs", () => {
