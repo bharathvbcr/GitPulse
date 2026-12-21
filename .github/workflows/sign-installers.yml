@@ -7,7 +7,8 @@
 # metadata (`release-signatures`). Called by release.yml (a v* tag) and
 # nightly.yml.
 #
-# This is the only workflow that reads signing keys, and it reads them ONLY as
+# Two jobs read the updater key: `sign` here and `sign-manifests` in release.yml.
+# Both, and the OS signing jobs here, read their keys ONLY as
 # secrets of the `release-signing` ENVIRONMENT, never as repository secrets:
 # any workflow on any branch can read a repository secret, but a job in an
 # environment runs only where the environment's deployment rules allow (main

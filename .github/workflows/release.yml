@@ -1039,8 +1039,10 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Isolated signing job: only this job has access to the `release-signing`
-  # GitHub Environment secrets (`TAURI_SIGNING_PRIVATE_KEY` and `GPG_PRIVATE_KEY`).
+  # Isolated signing job, in the `release-signing` GitHub Environment. It and the
+  # `sign` job of sign-installers.yml are the only two that read the updater key
+  # (`TAURI_SIGNING_PRIVATE_KEY`); both also read `GPG_PRIVATE_KEY`.
+  # scripts/channel-workflows.test.ts fails on a third reader of the updater key.
   # It holds `contents: read` (cannot mutate tags or drafts), disables caching
   # (`no-cache: true`), and produces signed updater metadata and detached GPG
   # checksum signatures for `verify` to validate before draft finalization.

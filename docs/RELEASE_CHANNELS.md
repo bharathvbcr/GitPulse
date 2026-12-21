@@ -109,12 +109,15 @@ NSIS installers, the AppImages and (stable only) the MSIs, verifies each result,
 then writes and signs `Waylode_<version>_update-meta.json`. The `.sig` files and the
 meta are uploaded as the `release-signatures` artifact.
 
-The key is **environment-only**. The sign job declares `environment: release-signing`
-and reads `secrets.TAURI_SIGNING_PRIVATE_KEY` and
-`secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD` itself. The workflow has no
-`secrets:` input and neither `release.yml` nor `nightly.yml` passes one, and a test
-(`scripts/channel-workflows.test.ts`) fails if `secrets.TAURI_SIGNING_*` appears
-anywhere else. The password is optional: GitHub refuses to store an empty secret,
+The key is **environment-only**, and exactly two jobs read it: `sign` in
+`sign-installers.yml`, and `sign-manifests` in `release.yml`, which signs the
+release's updater manifest (see [RELEASE_SIGNING.md](RELEASE_SIGNING.md)). Each
+declares `environment: release-signing`, holds only `contents: read`, and reads
+`secrets.TAURI_SIGNING_PRIVATE_KEY` and `secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD`
+itself, in one step. `sign-installers.yml` has no `secrets:` input and neither
+`release.yml` nor `nightly.yml` passes one, and a test
+(`scripts/channel-workflows.test.ts`) fails if `TAURI_SIGNING_*` appears in any
+other job or step. The password is optional: GitHub refuses to store an empty secret,
 so an unencrypted key has no password secret, and tauri-cli assumes an empty
 password when it is unset and stdin is not a terminal.
 

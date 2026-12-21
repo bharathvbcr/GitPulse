@@ -142,7 +142,7 @@ jobs:
           # secret-free) so it could not sign one anyway. The updater's
           # installer-suffixed, per-channel manifests are written by
           # scripts/publish-channel-manifests.mjs from the signed release, and
-          # the signatures come from the sign job, the only one with the key.
+          # the signatures come from the sign job; no build job has the key.
           # v1 renamed the v0 updater-json input; the old key is ignored and the
           # default (true) would upload a manifest nobody decided to publish.
           uploadUpdaterJson: false
