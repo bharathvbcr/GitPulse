@@ -121,6 +121,20 @@ describe("SetupWizard dialog accessibility", () => {
     expect(source).toContain('$wizard.preset !== "all"');
     expect(source).toContain("Install DevCouncil & Manvi");
   });
+
+  it("decouples Quick Install preset from analysis_install_ready and gates analysis-only buttons with prerequisite guidance", () => {
+    expect(source).toContain("analysis_install_ready");
+    expect(source).toContain('analysisInstallReady ? "analysis" : "devmap"');
+    expect(source).toContain("runInstallStack({ devcouncilPreset: quickInstallPreset })");
+    expect(source).not.toContain('runInstallStack({ devcouncilPreset: "analysis" })');
+    expect(source).toContain('runInstall("devmap", null, "devmap")');
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !analysisInstallReady}");
+    expect(source).toContain("selectedPresetBlocked");
+    expect(source).toContain('data-testid="setup-analysis-prereq-note"');
+    expect(source).toContain("enables Manvi workbench runs and requires Cargo plus a local checkout");
+    expect(source).toContain("$stackInstall.failures");
+    expect(source).not.toContain("$stackInstall.failed");
+  });
 });
 
 describe("SetupWizard three-rung ladder copy", () => {
