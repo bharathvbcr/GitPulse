@@ -143,6 +143,18 @@ this payload.
 workflow. The job declares the environment itself, which is the documented
 pattern, but it has not been exercised here; check the first real run.
 
+### Homebrew tap (one-time setup)
+
+`publish-homebrew.yml` runs when a `v*` release is published. It refuses a DMG that is
+not notarized, then `scripts/homebrew-cask.mjs` writes `Casks/waylode.rb`. It needs:
+
+- a public tap repository, `bharathvbcr/homebrew-waylode` (or the one named by the
+  `HOMEBREW_TAP_REPO` variable), with at least one commit;
+- a `package-publishing` environment holding `HOMEBREW_TAP_TOKEN`, a fine-grained token
+  with Contents read and write on that tap only.
+
+To publish a release again: `gh workflow run publish-homebrew.yml -f tag=vX.Y.Z`.
+
 ## Signing key custody and rotation
 
 The public key is compiled into every install (`plugins.updater.pubkey` in

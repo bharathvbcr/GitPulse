@@ -43,7 +43,19 @@ see [Contributing](../CONTRIBUTING.md).
 
 ### macOS
 
-Open the DMG and drag Waylode into Applications. The 0.2.0-beta.2 build is
+With [Homebrew](https://brew.sh), once a notarized release has been published to the tap:
+
+```sh
+brew install --cask bharathvbcr/waylode/waylode
+```
+
+The cask installs `Waylode.app` and links `waylode-mcp`, `waylode-hook` and
+`waylode-ptyd` onto your `PATH`. Only a release that Apple has notarized reaches the
+tap, so 0.2.0-beta.1 is not available this way. While Waylode has no stable release the
+tap carries the newest beta; after that it carries stable releases only. The app also
+updates itself; to update through Homebrew, run `brew upgrade --cask waylode`.
+
+To install by hand, open the DMG and drag Waylode into Applications. The 0.2.0-beta.2 build is
 ad-hoc signed (`signingIdentity: "-"` in `src-tauri/tauri.conf.json`); the
 release workflow uses no Developer ID certificate or notarization credential.
 That is not a Developer ID signature or notarization, so Gatekeeper warns on
