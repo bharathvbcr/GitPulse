@@ -9,7 +9,6 @@
   import { LAYERS } from "../ui/layers";
   import { graphStore } from "../stores/graphStore";
   import CommitCadence from "./CommitCadence.svelte";
-  import HarnessBadge from "./HarnessBadge.svelte";
   import {
     GitBranch,
     RefreshCw,
@@ -37,7 +36,7 @@
   import { deferUntilMainReadyIdle } from "../boot/postReady";
   import LazyMount from "./LazyMount.svelte";
   import ExtensionSlot from "./ExtensionSlot.svelte";
-  import { loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
+  import { loadHarnessBadge, loadHostLoadSegment, loadLanguageSegment, loadSlotHost } from "./lazyLoaders";
   import LiveSpendHud from "./LiveSpendHud.svelte";
   import type { UIExtensionSlotId } from "../ui/slotRegistry";
 
@@ -407,7 +406,7 @@
         />
       {/if}
       {#if $interfaceStore.showHarnessBadges && $interfaceStore.statusBarWidgets.manvi && !elementHidden("manvi", $featureStore.disabled)}
-        <HarnessBadge variant="full" />
+        <LazyMount load={loadHarnessBadge} name="Manvi status" props={{ variant: "full" }} />
       {/if}
     {/if}
     {@render modSlot("statusbar:right")}

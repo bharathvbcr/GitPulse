@@ -147,6 +147,54 @@ describe("compare: the regression gate", () => {
     expect(verdict.failures.join("\n")).toMatch(/runner class mismatch/);
   });
 
+  it("enforces strict runner-class separation between macos-latest and dedicated-macos-aarch64", () => {
+    const sharedMac = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { runner_class: "macos-latest" });
+    const dedicatedMac = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { runner_class: "dedicated-macos-aarch64" });
+    const localMac = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, { runner_class: "local-macos-aarch64" });
+
+    expect(compare(baselineOf(sharedMac), runOf(dedicatedMac)).code).toBe(2);
+    expect(compare(baselineOf(dedicatedMac), runOf(sharedMac)).code).toBe(2);
+    expect(compare(baselineOf(dedicatedMac), runOf(localMac)).code).toBe(2);
+  });
+
+  it("reports p95_ns, spread_ns, and noise_floor_ns in summaries and regression failures", () => {
+    const baseWithTelemetry = report("graph_diff", {
+      "solve 10k": { min_ns: 10_000_000 },
+    });
+    const slowWithTelemetry = {
+      ...report("graph_diff", {
+        "solve 10k": {
+          min_ns: 20_000_000,
+          // @ts-expect-error schema-1 telemetry fields from benches/common/mod.rs
+          p95_ns: 22_500_000,
+          spread_ns: 2_500_000,
+          metrics: { noise_floor_ns: 120_000 },
+        },
+      }),
+    };
+    const verdict = compare(baselineOf(baseWithTelemetry), runOf(slowWithTelemetry));
+    expect(verdict.code).toBe(1);
+    expect(verdict.summary.max_p95_ns).toBe(22_500_000);
+    expect(verdict.summary.max_spread_ns).toBe(2_500_000);
+    expect(verdict.summary.max_noise_floor_ns).toBe(120_000);
+    expect(verdict.failures[0]).toContain("p95_ns=22500000");
+    expect(verdict.failures[0]).toContain("spread_ns=2500000");
+    expect(verdict.failures[0]).toContain("noise_floor_ns=120000");
+  });
+
+  it("supports counter-only baselines that gate counters while ignoring wall-clock timing", () => {
+    const baseReport = report("graph_diff", { "solve 10k": { min_ns: 10_000_000, counters: { rows: 100 } } });
+    const counterBaseline = buildBaseline(runOf(baseReport), { counterOnly: true });
+    expect(counterBaseline.counter_only).toBe(true);
+    expect(counterBaseline.benches.graph_diff.rows["solve 10k"].time_gated).toBe(false);
+
+    const muchSlower = report("graph_diff", { "solve 10k": { min_ns: 900_000_000, counters: { rows: 100 } } });
+    expect(compare(counterBaseline, runOf(muchSlower)).code).toBe(0);
+
+    const counterShift = report("graph_diff", { "solve 10k": { min_ns: 10_000_000, counters: { rows: 101 } } });
+    expect(compare(counterBaseline, runOf(counterShift)).code).toBe(1);
+  });
+
   it("says when the host was loaded, so a slow wall clock is read for what it is", () => {
     const loaded = report("graph_diff", { "solve 10k": { min_ns: 10_000_000 } }, {
       host: { start: { load: { status: "value", value: [40, 30, 20] } } },

@@ -1,24 +1,35 @@
 name: Benchmarks
 
-# Runs the benches in src-tauri/benches in smoke mode (3 samples per row) on
-# each runner class, uploads their JSON reports, and fails when a work counter
-# changes or a row's min-of-N time regresses past the ratio documented in
-# docs/PERFORMANCE.md ("Benchmark harness"), against the committed baseline for
-# that runner class (src-tauri/benches/baselines/<runner>.json).
+# Two-tier benchmark gating:
+#
+# Tier 1 (`benches` — hosted GitHub runners, independent of Tier 2):
+#   Discovers every `[[bench]]` target from `src-tauri/Cargo.toml` via
+#   `scripts/bench-manifest.mjs`, runs them in smoke mode (3 samples per row)
+#   on `ubuntu-latest` (`linux-x86_64`, full timing + counter gates across all
+#   32 Linux-compatible benches) and `macos-latest` (`macos-latest`, strict
+#   deterministic counter-only gates across all 33 benches), and enforces
+#   `--strict-new` so newly added benches or rows cannot go ungated.
+#
+# Tier 2 (`benches-dedicated-macos` — self-hosted Apple Silicon runner):
+#   Hardened to execute ONLY on trusted `main` scheduled runs or manual
+#   maintainer dispatches on `bharathvbcr/GitPulse` (never untrusted fork PRs).
+#   Runs all 33 benchmarks in full mode (`N=7`) against
+#   `src-tauri/benches/baselines/dedicated-macos-aarch64.json` with a tight
+#   `--ratio 1.35 --strict-new` timing gate, captures live macOS `footprint -v`
+#   memory metrics via `scripts/bench-idle-soak.mjs --live-footprint`, and
+#   executes reproducible local parity + startup harnesses
+#   (`scripts/bench-competitor-parity.mjs`, `scripts/bench-startup.mjs`).
 #
 # Scheduled and manual only, never on a pull request: a wall-clock comparison on
 # a shared runner is a trend, not a gate for a change that did not touch the
-# measured code, and a flaky required check is worse than none. A separate
-# workflow so a red result here is its own check, as deep-checks.yml is.
+# measured code, and a flaky required check is worse than none.
 #
 # Seeding a baseline: a missing baseline fails the job unless an explicit
 # `workflow_dispatch` run sets `bootstrap_baseline=true`. In bootstrap mode,
-# smoke still has to pass and the `bench-<os>` artifact holds that run's
+# the run still has to pass and the uploaded artifact holds that run's
 # measurements. Commit one with:
 #   node scripts/bench-compare.mjs --results <unzipped dir> \
 #        --write-baseline src-tauri/benches/baselines/<runner>.json
-# After that file exists, this job fails on a work-counter change or a
-# regression. Invoking bench-compare without a baseline still exits 2.
 on:
   schedule:
     # Nightly, off the hour and off the other scheduled runs (03:17, 04:41).
@@ -31,18 +42,23 @@ on:
         required: false
         type: boolean
         default: false
+      run_dedicated_macos:
+        description: "Also run the Tier 2 dedicated Apple Silicon job (trusted main dispatch only)"
+        required: false
+        type: boolean
+        default: false
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-# Fail closed: this job only checks out, builds and measures.
+# Fail closed: these jobs only check out, build and measure.
 permissions:
   contents: read
 
 jobs:
   benches:
-    name: Benches, smoke (${{ matrix.os }} / ${{ matrix.runner_class }})
+    name: Benches, Tier 1 smoke (${{ matrix.os }} / ${{ matrix.runner_class }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 90
     strategy:
@@ -50,9 +66,11 @@ jobs:
       matrix:
         include:
           - os: ubuntu-latest
+            platform: linux
             runner_class: linux-x86_64
             baseline: src-tauri/benches/baselines/linux-x86_64.json
           - os: macos-latest
+            platform: macos
             runner_class: macos-latest
             baseline: src-tauri/benches/baselines/macos-latest.json
     env:
@@ -113,23 +131,26 @@ jobs:
           echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
           echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
 
-      # Every bench runs even if one fails (the loop collects the failures), so
-      # a bench that never ran cannot read like one that passed: the compare
-      # step below refuses a baselined bench with no report.
-      - name: Run benches (smoke)
+      # Every standard bench is discovered directly from `src-tauri/Cargo.toml`
+      # (never a hardcoded list). Every bench runs even if one fails so the
+      # compare step below refuses any missing report.
+      - name: Run benches (smoke, manifest-discovered)
         shell: bash
         run: |
           set -uo pipefail
           mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          mapfile -t discovered < <(node scripts/bench-manifest.mjs --group standard --platform "${{ matrix.platform }}")
+          if [[ "${#discovered[@]}" -eq 0 ]]; then
+            echo "::error::scripts/bench-manifest.mjs discovered zero benchmarks"
+            exit 1
+          fi
           failed=0
-          for bench in $BENCHES; do
+          for bench in "${discovered[@]}"; do
             echo "::group::cargo bench --bench $bench"
             cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" -- --smoke || failed=1
             echo "::endgroup::"
           done
           exit "$failed"
-        env:
-          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history divergence_50_worktrees fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench probe_and_mcp_pool repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
 
       - name: Run extended real-repo and idle-soak benchmarks (smoke)
         shell: bash
@@ -171,4 +192,130 @@ jobs:
             echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class ${{ matrix.runner_class }}. Re-run with workflow_dispatch input bootstrap_baseline=true to seed it."
             exit 1
           fi
-          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline"
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --strict-new
+
+  # Tier 2: Dedicated Apple Silicon self-hosted runner.
+  # Completely independent of Tier 1 (`benches`) so a self-hosted runner outage
+  # never blocks hosted Linux timing gates or macOS counter checks.
+  # Hardened: runs ONLY on trusted `main` schedules or manual maintainer
+  # dispatches on `bharathvbcr/GitPulse` (`refs/heads/main`), never on forks or PRs.
+  benches-dedicated-macos:
+    name: Benches, Tier 2 full (dedicated-macos-aarch64)
+    if: >-
+      github.repository == 'bharathvbcr/GitPulse' &&
+      github.ref == 'refs/heads/main' &&
+      (github.event_name == 'schedule' || (github.event_name == 'workflow_dispatch' && inputs.run_dedicated_macos == true))
+    runs-on: [self-hosted, macOS, ARM64, dedicated-macos-aarch64]
+    timeout-minutes: 180
+    env:
+      GITPULSE_BENCH_RUNNER_CLASS: dedicated-macos-aarch64
+      GITPULSE_BENCH_JSON_DIR: ${{ github.workspace }}/bench-results
+      WAYLODE_DEDICATED_REPORTS_DIR: ${{ github.workspace }}/bench-dedicated-reports
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust Toolchain
+        uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - name: Setup Node.js
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
+        with:
+          node-version: 22
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: package.json
+
+      - name: Install Frontend Dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Frontend Vite Build
+        run: bun run build
+
+      - name: Build release helpers and desktop binary
+        run: |
+          cargo build --release --manifest-path src-tauri/Cargo.toml --locked --bin waylode-ptyd --bin waylode
+          ptyd="$PWD/src-tauri/target/release/waylode-ptyd"
+          test -x "$ptyd" || { echo "::error::missing $ptyd"; exit 1; }
+          echo "WAYLODE_PTYD=$ptyd" >> "$GITHUB_ENV"
+          echo "GITPULSE_PTYD=$ptyd" >> "$GITHUB_ENV"
+
+      - name: Run all standard benches (full mode, manifest-discovered)
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR"
+          mapfile -t discovered < <(node scripts/bench-manifest.mjs --group standard --platform macos)
+          if [[ "${#discovered[@]}" -eq 0 ]]; then
+            echo "::error::scripts/bench-manifest.mjs discovered zero benchmarks"
+            exit 1
+          fi
+          failed=0
+          for bench in "${discovered[@]}"; do
+            echo "::group::cargo bench --bench $bench (full)"
+            cargo bench --manifest-path src-tauri/Cargo.toml --locked --bench "$bench" || failed=1
+            echo "::endgroup::"
+          done
+          exit "$failed"
+
+      - name: Run extended real-repo and idle-soak benchmarks (full mode)
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$GITPULSE_BENCH_JSON_DIR/extended" "$WAYLODE_DEDICATED_REPORTS_DIR"
+          failed=0
+          echo "::group::cargo bench --bench idle_trim_soak (full)"
+          cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench idle_trim_soak -- --json "$GITPULSE_BENCH_JSON_DIR/extended/idle_trim_soak.json" || failed=1
+          echo "::endgroup::"
+          echo "::group::cargo bench --bench real_repo_commit_graph (full)"
+          WAYLODE_BENCH_FETCH_100K=1 cargo bench --manifest-path src-tauri/Cargo.toml --locked --no-default-features --bench real_repo_commit_graph -- --json "$GITPULSE_BENCH_JSON_DIR/extended/real_repo_commit_graph.json" || failed=1
+          echo "::endgroup::"
+          echo "::group::bench-idle-soak with live macOS footprint -v"
+          node scripts/bench-idle-soak.mjs --live-footprint --json "$WAYLODE_DEDICATED_REPORTS_DIR/idle_soak_hibernation.json" || failed=1
+          echo "::endgroup::"
+          exit "$failed"
+
+      - name: Run reproducible OSS competitor parity and desktop startup harnesses
+        shell: bash
+        run: |
+          set -uo pipefail
+          mkdir -p "$WAYLODE_DEDICATED_REPORTS_DIR"
+          failed=0
+          echo "::group::bench-competitor-parity"
+          node scripts/bench-competitor-parity.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.json" --markdown "$WAYLODE_DEDICATED_REPORTS_DIR/competitor_parity_oss.md" || failed=1
+          echo "::endgroup::"
+          echo "::group::bench-startup"
+          node scripts/bench-startup.mjs --rounds 7 --json "$WAYLODE_DEDICATED_REPORTS_DIR/startup.json" || failed=1
+          echo "::endgroup::"
+          exit "$failed"
+
+      - name: Upload dedicated macOS bench and parity reports
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: bench-dedicated-macos-aarch64
+          path: |
+            bench-results/**/*.json
+            bench-dedicated-reports/**
+          if-no-files-found: error
+
+      - name: Compare against dedicated-macos-aarch64 baseline (tight 1.35x gate)
+        shell: bash
+        env:
+          BOOTSTRAP_BASELINE: ${{ github.event_name == 'workflow_dispatch' && inputs.bootstrap_baseline == true }}
+        run: |
+          set -euo pipefail
+          baseline="src-tauri/benches/baselines/dedicated-macos-aarch64.json"
+          if [[ ! -f "$baseline" ]]; then
+            if [[ "$BOOTSTRAP_BASELINE" == "true" ]]; then
+              echo "::notice title=Bench baseline not committed::Bootstrap mode enabled; no ${baseline} in the tree. Full run passed and the bench-dedicated-macos-aarch64 artifact holds this run's measurements. Nothing was compared."
+              exit 0
+            fi
+            echo "::error title=Missing bench baseline::Configured baseline ${baseline} is missing for runner class dedicated-macos-aarch64."
+            exit 1
+          fi
+          node scripts/bench-compare.mjs --results bench-results --baseline "$baseline" --ratio 1.35 --strict-new

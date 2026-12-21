@@ -11,7 +11,7 @@
   import { AlertTriangle, Archive, ArrowDownWideNarrow, ArrowUpDown, Bot, Check, CircleAlert, CircleQuestionMark, ListFilter, ChevronDown, ChevronRight, ChevronUp, Clipboard, CornerDownRight, Ellipsis, Eye, EyeOff, FolderSync, Import, Inbox, LayoutGrid, List, Merge, PanelLeft, Plus, RefreshCw, Search, Sparkles, SquarePen, Trash2, Undo2, X } from "@lucide/svelte";
   import { isMacOS } from "../platform";
   import { createListenerTracker } from "../dom/listenerTracker";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { bindForegroundChanges, readBackgroundDocument } from "../runtime/foreground";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { repoStore } from "../stores/repoStore";
@@ -125,6 +125,7 @@
     /** Only the global board opens a task asked for from elsewhere (`taskOpen.ts`). */
     acceptsOpenRequests?: boolean;
   } = $props();
+  const surface = createSurfaceActivity(() => active);
   const macos = isMacOS();
   /** "Couldn't <verb> <object>. <Reason>." for an error line; the reason is the store's own wording. */
   function failure(verb: string, object: string, cause: unknown): string {
@@ -194,7 +195,7 @@
   // ---- Hidden repositories (`taskHiddenRepositories.ts`) ------------------
   // A reader preference: the global and workspace boards leave out the tasks
   // whose primary repository is hidden, and say how many they left out.
-  const hiddenRepositories = $derived($interfaceStore.taskHiddenRepositories);
+  const hiddenRepositories = $derived.by(surface.derive(() => $interfaceStore.taskHiddenRepositories));
   const hiddenRepositorySet = $derived(new Set(hiddenRepositories));
   const hidingRepositories = $derived(hidesRepositories(scope, hiddenRepositories));
   /** Whether the navigator's Hidden group is open. */
@@ -217,7 +218,7 @@
   const searching = $derived(plan.mode === "search");
   let sort = $state<SearchOrder>("relevance");
   /** How a column is drawn when no search ranks it: the most urgent first (the default), or the board's own order. A reader preference; positions are never written. */
-  const boardSort = $derived($interfaceStore.taskOrder);
+  const boardSort = $derived.by(surface.derive(() => $interfaceStore.taskOrder));
   /** Manvi's ranking of what to start next (`work.tasks.suggest`), asked for on demand. */
   let showSuggest = $state(false);
   let suggestion = $state<TaskSuggestions | null>(null);
@@ -371,7 +372,9 @@
   let deferredPaging = $state.raw<(() => void) | null>(null);
   function deferPaging(run: () => void) { deferredPaging = run; }
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
-  const openTabRefs = $derived($repoStore.openTabs.map((tab) => ({ path: tab.path, label: tab.label })));
+  const openTabRefs = $derived.by(
+    surface.derive(() => $repoStore.openTabs.map((tab) => ({ path: tab.path, label: tab.label }))),
+  );
   const catalogIds = $derived(repositories.map((repo) => repo.id));
   const selectedForMenu = $derived(pickerSelectionIds(scope.kind, workspaceMemberIds, catalogIds));
   const menuTabs = $derived(addableOpenTabs(openMembershipCandidates(openTabRefs, repositories, selectedForMenu, pathOpts)));
@@ -436,7 +439,7 @@
   /** 0 until the board has been measured; a hidden pane measures 0 and keeps the last real width. */
   let boardWidth = $state(0);
   const railNarrow = $derived(boardWidth > 0 && boardWidth < RAIL_MIN_BOARD_PX);
-  const railPinnedAway = $derived($interfaceStore.taskNavigatorCollapsed);
+  const railPinnedAway = $derived.by(surface.derive(() => $interfaceStore.taskNavigatorCollapsed));
   const railDocked = $derived(!railNarrow && !railPinnedAway);
   let railOpen = $state(false);
   /** Where the overlay starts: under the toolbar, measured when it opens. */
@@ -532,16 +535,16 @@
   const filtering = $derived(facetActive(facet) || search.trim().length > 0);
   // Layout, density, hidden columns and card chips are reader preferences the
   // profile remembers; the header and the View menu write them back.
-  const layout = $derived($interfaceStore.taskLayout);
-  const compact = $derived($interfaceStore.taskDensity === "compact");
-  const cardFields = $derived(new Set($interfaceStore.taskCardFields));
-  const hiddenColumns = $derived($interfaceStore.taskHiddenColumns);
-  const showArchived = $derived($interfaceStore.taskShowArchivedWorkspaces);
+  const layout = $derived.by(surface.derive(() => $interfaceStore.taskLayout));
+  const compact = $derived.by(surface.derive(() => $interfaceStore.taskDensity === "compact"));
+  const cardFields = $derived.by(surface.derive(() => new Set($interfaceStore.taskCardFields)));
+  const hiddenColumns = $derived.by(surface.derive(() => $interfaceStore.taskHiddenColumns));
+  const showArchived = $derived.by(surface.derive(() => $interfaceStore.taskShowArchivedWorkspaces));
   const visibleWorkspaces = $derived(showArchived ? workspaces : workspaces.filter((group) => !group.archived));
   /** The navigator's order; moves are computed against this same list. */
   const orderedWorkspaces = $derived(navigatorOrder(visibleWorkspaces));
   /** The navigator's repository order; the sheet's own picker keeps raw catalog order. */
-  const repositorySort = $derived($interfaceStore.taskRepositorySort);
+  const repositorySort = $derived.by(surface.derive(() => $interfaceStore.taskRepositorySort));
   const orderedRepositories = $derived(sortNavigatorRepositories(repositories, repositorySort, openTabRefs, pathOpts));
   let repoSortMenu = $state(false);
   let repoSortTriggerEl: HTMLButtonElement | undefined = $state();
@@ -613,7 +616,7 @@
   const navWorkspaceMatches = $derived(orderedWorkspaces.filter(navShowsWorkspace).length);
   const navRepositoryMatches = $derived(repositories.filter(navShowsRepository).length);
   /** Named groups on the repository tab strip that could become workspaces. */
-  const importableGroups = $derived(tabGroups($repoStore.openTabs, $repoStore.groupColors));
+  const importableGroups = $derived.by(surface.derive(() => tabGroups($repoStore.openTabs, $repoStore.groupColors)));
   let movingGroup = $state(false);
   let importingGroups = $state(false);
   const columnTotals = $derived(Object.fromEntries(STATUSES.map((status) => [status, columnCount(status)])) as Partial<Record<TaskStatus, number>>);
@@ -695,22 +698,24 @@
   const drawnColumns = $derived(Object.fromEntries(STATUSES.map((status) => [status, { items: visibleIn(status) }])) as Partial<Record<TaskStatus, { items: TaskCard[] }>>);
   // ---- Saved views, lanes and limits, per board (`taskBoardViews.ts`) -----
   const viewBoard = $derived(viewBoardKey(scope));
-  const wipLimits = $derived(boardPrefs($interfaceStore.taskBoards, viewBoard).wip);
-  const swimlane = $derived(effectiveSwimlane(layout, $interfaceStore.taskSwimlane));
+  const wipLimits = $derived.by(surface.derive(() => boardPrefs($interfaceStore.taskBoards, viewBoard).wip));
+  const swimlane = $derived.by(surface.derive(() => effectiveSwimlane(layout, $interfaceStore.taskSwimlane)));
   /** Lanes over the cards on screen, or null when the board draws none. */
   const laneList = $derived(swimlane === "none" ? null : partitionLanes(listCards, swimlane, (status) => STATUS_LABELS[status], STATUSES));
   /** One grid for the head row and every lane, so a column lines up down the board. */
   const laneGrid = $derived(`grid-template-columns: repeat(${shown.length}, minmax(196px, 1fr))`);
-  const viewSnapshot = $derived<TaskViewSnapshot>({
-    layout,
-    density: $interfaceStore.taskDensity,
-    swimlane: $interfaceStore.taskSwimlane,
-    order: boardSort,
-    hiddenColumns: [...hiddenColumns],
-    cardFields: [...$interfaceStore.taskCardFields],
-    facet: { ...facet },
-    search,
-  });
+  const viewSnapshot = $derived.by(
+    surface.derive<TaskViewSnapshot>(() => ({
+      layout,
+      density: $interfaceStore.taskDensity,
+      swimlane: $interfaceStore.taskSwimlane,
+      order: boardSort,
+      hiddenColumns: [...hiddenColumns],
+      cardFields: [...$interfaceStore.taskCardFields],
+      facet: { ...facet },
+      search,
+    })),
+  );
   /** Against the store's total for the column, never its loaded page; a search's counts are matches, not the column's load. */
   function wipOf(status: TaskStatus) {
     return loadedKey === boardKey && !searching ? wipState(displayColumns[status]?.total, wipLimits[status]) : null;
@@ -1209,36 +1214,48 @@
     untrack(() => boardAgents.start());
     return () => boardAgents.stop();
   });
-  const agentsByTask = $derived.by((): ReadonlyMap<string, TaskAgentSummary> => {
-    const read = $boardAgents;
-    // `asksForReader` (reached through `taskAgentSummaries`) reads a module flag
-    // Svelte cannot track. Reading the bell setting first is what recomputes the
-    // chips when it flips; the store pushes the flag in before it notifies, so
-    // the recount sees the new answer. The pane's `askingCount` does the same.
-    void $interfaceStore.bellAsksForReader;
-    if (read.readAt === null) return new Map();
-    return taskAgentSummaries(read.runs, {
-      records: $terminalSessions,
-      requests: $taskTerminalRequests,
-      capacityFull: $terminalSessions.length >= $terminalSessionLimit,
-      activity: (sessionId) => $sessionActivity.get(sessionId),
-      pending: (runId) => read.pending.get(runId),
-      notices: (runId) => $attemptNotices.get(runId),
-      now: read.readAt,
-      clock: read.readAt,
-    });
-  });
+  const agentsByTask = $derived.by(
+    surface.derive((): ReadonlyMap<string, TaskAgentSummary> => {
+      const read = $boardAgents;
+      // `asksForReader` (reached through `taskAgentSummaries`) reads a module flag
+      // Svelte cannot track. Reading the bell setting first is what recomputes the
+      // chips when it flips; the store pushes the flag in before it notifies, so
+      // the recount sees the new answer. The pane's `askingCount` does the same.
+      void $interfaceStore.bellAsksForReader;
+      if (read.readAt === null) return new Map();
+      return taskAgentSummaries(read.runs, {
+        records: $terminalSessions,
+        requests: $taskTerminalRequests,
+        capacityFull: $terminalSessions.length >= $terminalSessionLimit,
+        activity: (sessionId) => $sessionActivity.get(sessionId),
+        pending: (runId) => read.pending.get(runId),
+        notices: (runId) => $attemptNotices.get(runId),
+        now: read.readAt,
+        clock: read.readAt,
+      });
+    }),
+  );
   /** "2 agents working · 1 needs you", or "at least …" when the read was a floor. */
   function agentsTitle(summary: TaskAgentSummary): string {
     const floor = $boardAgents.complete ? "" : "at least ";
     const working = `${floor}${summary.working} ${summary.working === 1 ? "agent" : "agents"} working`;
     return summary.asking ? `${working} · ${summary.asking} ${summary.asking === 1 ? "needs" : "need"} you` : working;
   }
+  // Relative due dates and card chrome tick every 30s only while the board is
+  // active, and refresh immediately when returning from another surface.
+  $effect(() =>
+    surface.createAdaptiveTimer(
+      () => {
+        now = Math.floor(Date.now() / 1000);
+      },
+      30_000,
+      { immediate: true },
+    ),
+  );
   onMount(() => {
     const listeners = createListenerTracker();
     const changed = () => { scheduleRefresh(); };
     listeners.track(subscribeWorkbenchChanges({ changed, unavailable: (message) => { if (!disposed) liveNotice = `Couldn't watch for live updates. ${message} Use Refresh.`; } }));
-    const stopClock = createAdaptiveTimer(() => { now = Math.floor(Date.now() / 1000); }, 30_000);
     const returned = createLiveReturn();
     const onForeground = () => {
       boardAgents.wake();
@@ -1255,7 +1272,6 @@
       // A blur while still on screen re-reads nothing: changes keep arriving as events.
       if (back) scheduleRefresh();
     };
-    listeners.track(stopClock);
     listeners.track(bindForegroundChanges(document, typeof window === "undefined" ? null : window, onForeground));
     return () => {
       disposed = true; suggestWatch.reset(); revision++; unreadRevision++; initializationRevision++; openingRevision++; pendingUpdate?.stop(); background.dispose(); clearTimeout(undoTimer); clearTimeout(skipClickTimer); dropFrame.cancel(); listeners.dispose();
@@ -1298,7 +1314,7 @@
     const copy = describeFailure({ verb: "read", object }, noteCause(reason));
     return [copy.headline, consequence, copy.detail].filter(Boolean).join(" ");
   }
-  const hasReadNotes = $derived(Boolean(verdictError || lineageError || $boardAgents.error));
+  const hasReadNotes = $derived.by(surface.derive(() => Boolean(verdictError || lineageError || $boardAgents.error)));
   $effect(() => {
     checkoutToken;
     void checkoutKey;

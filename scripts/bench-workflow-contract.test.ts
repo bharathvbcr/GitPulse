@@ -1,13 +1,16 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
+import { discoverBenches, parseBenchManifest } from "./bench-manifest.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const WORKFLOW_PATH = path.join(REPO_ROOT, ".github", "workflows", "benches.yml");
+const CARGO_TOML_PATH = path.join(REPO_ROOT, "src-tauri", "Cargo.toml");
+const BENCHES_DIR = path.join(REPO_ROOT, "src-tauri", "benches");
 const IDLE_TRIM_SOAK_PATH = path.join(REPO_ROOT, "src-tauri", "benches", "idle_trim_soak.rs");
 const IDLE_TRIM_LIB_PATH = path.join(REPO_ROOT, "src-tauri", "src", "idle_trim.rs");
 
@@ -118,5 +121,96 @@ describe("nightly benchmark workflow contract (.github/workflows/benches.yml)", 
     expect(libSrc).toMatch(/pub fn current_rss_bytes/);
     expect(libSrc).toMatch(/proc_pid_rusage/);
     expect(libSrc).toMatch(/ri_phys_footprint/);
+  });
+
+  it("enforces Cargo.toml manifest parity across all 33 benchmarks with zero hardcoded BENCHES list", () => {
+    expect(workflow).not.toMatch(/^\s+BENCHES:/m);
+    expect(workflow).toContain("node scripts/bench-manifest.mjs");
+
+    const manifest = parseBenchManifest(CARGO_TOML_PATH);
+    expect(manifest.length).toBe(33);
+
+    const rsFiles = readdirSync(BENCHES_DIR)
+      .filter((f) => f.endsWith(".rs"))
+      .map((f) => f.replace(/\.rs$/, ""))
+      .sort();
+    expect(manifest.map((b) => b.name)).toEqual(rsFiles);
+
+    for (const bench of manifest) {
+      const src = readFileSync(path.join(BENCHES_DIR, `${bench.name}.rs`), "utf8");
+      expect(src, `${bench.name}.rs must use the shared benches/common/mod.rs harness`).toContain("mod common;");
+    }
+
+    const linuxBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "linux" });
+    const macosBenches = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "macos" });
+    expect(linuxBenches.length).toBe(32);
+    expect(macosBenches.length).toBe(33);
+  });
+
+  it("enables --strict-new in Tier 1 and covers 32 Linux benches + 33 counter-only macOS benches", () => {
+    const tier1Block = workflow.slice(0, workflow.indexOf("benches-dedicated-macos:"));
+    expect(tier1Block).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--strict-new/);
+
+    const linuxBaseline = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src-tauri/benches/baselines/linux-x86_64.json"), "utf8"),
+    );
+    const linuxExpected = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "linux" }).map((b) => b.name);
+    expect(Object.keys(linuxBaseline.benches).sort()).toEqual(linuxExpected);
+
+    const macosLatestBaseline = JSON.parse(
+      readFileSync(path.join(REPO_ROOT, "src-tauri/benches/baselines/macos-latest.json"), "utf8"),
+    );
+    const macosExpected = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "macos" }).map((b) => b.name);
+    expect(macosLatestBaseline.counter_only).toBe(true);
+    expect(Object.keys(macosLatestBaseline.benches).sort()).toEqual(macosExpected);
+  });
+
+  it("defines a hardened, independent Tier 2 dedicated-macos-aarch64 job with full mode, 1.35x ratio, and live footprint capture", () => {
+    const tier2Start = workflow.indexOf("benches-dedicated-macos:");
+    expect(tier2Start, "missing Tier 2 benches-dedicated-macos job").toBeGreaterThan(-1);
+    const tier1 = workflow.slice(0, tier2Start);
+    const tier2 = workflow.slice(tier2Start);
+
+    // Tier 1 must never depend on Tier 2 (or vice versa).
+    expect(tier1).not.toMatch(/\bneeds:\s*benches-dedicated-macos/);
+    expect(tier2).not.toMatch(/\bneeds:\s*benches\b/);
+
+    // Hardened self-hosted trigger: trusted repo + main ref + schedule or explicit dispatch only.
+    expect(tier2).toMatch(/github\.repository == 'bharathvbcr\/GitPulse'/);
+    expect(tier2).toMatch(/github\.ref == 'refs\/heads\/main'/);
+    expect(tier2).toMatch(/runs-on:\s*\[self-hosted,\s*macOS,\s*ARM64,\s*dedicated-macos-aarch64\]/);
+    expect(tier2).toMatch(/GITPULSE_BENCH_RUNNER_CLASS:\s*dedicated-macos-aarch64/);
+
+    // Full mode (no --smoke on standard cargo bench loop), tight 1.35x ratio + --strict-new.
+    expect(tier2).toMatch(/node scripts\/bench-manifest\.mjs --group standard --platform macos/);
+    expect(tier2).toMatch(/node scripts\/bench-compare\.mjs[^\n]*--ratio 1\.35[^\n]*--strict-new/);
+
+    // Live footprint soak + reproducible competitor parity and startup harnesses.
+    expect(tier2).toMatch(/node scripts\/bench-idle-soak\.mjs --live-footprint/);
+    expect(tier2).toMatch(/node scripts\/bench-competitor-parity\.mjs/);
+    expect(tier2).toMatch(/node scripts\/bench-startup\.mjs/);
+
+    // Dedicated baseline exists, covers all 33 benches, and has time_gated: true rows.
+    const dedicatedPath = path.join(REPO_ROOT, "src-tauri/benches/baselines/dedicated-macos-aarch64.json");
+    expect(existsSync(dedicatedPath), "dedicated-macos-aarch64.json must be committed").toBe(true);
+    const dedicated = JSON.parse(readFileSync(dedicatedPath, "utf8"));
+    expect(dedicated.runner_class).toBe("dedicated-macos-aarch64");
+    const macosExpected = discoverBenches({ manifestPath: CARGO_TOML_PATH, platform: "macos" }).map((b) => b.name);
+    expect(Object.keys(dedicated.benches).sort()).toEqual(macosExpected);
+    const timeGatedRows = Object.values<any>(dedicated.benches).flatMap((b) =>
+      Object.values<any>(b.rows).filter((r) => r.time_gated === true),
+    );
+    expect(timeGatedRows.length).toBeGreaterThan(0);
+  });
+
+  it("exercises active watchers, host-load sampler ticks, and Keep-Awake polling during pre_hibernation in idle_trim_soak.rs", () => {
+    const soakSrc = readFileSync(IDLE_TRIM_SOAK_PATH, "utf8");
+    expect(soakSrc).toMatch(/RepoFileWatcher::watch_repo/);
+    expect(soakSrc).toMatch(/OsSensor::new/);
+    expect(soakSrc).toMatch(/ProcessScanner::os/);
+    expect(soakSrc).toMatch(/bench_active_workbench_runs_cached/);
+    expect(soakSrc).toMatch(/\.counter\("active_watchers"/);
+    expect(soakSrc).toMatch(/\.counter\("sampler_ticks"/);
+    expect(soakSrc).toMatch(/\.counter\("keep_awake_polls"/);
   });
 });

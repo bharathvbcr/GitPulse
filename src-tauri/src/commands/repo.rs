@@ -4,12 +4,109 @@
 //! Repository resolution, trust grants and filesystem watching.
 
 use super::*;
-use crate::ipc_error::CommandError;
+use crate::ipc_error::{CommandError, IpcErrorKind};
+use serde::Serialize;
+
+/// Per-path outcome returned by [`cmd_resolve_repo_paths_batch`].
+///
+/// Mirrors `BatchResolvedRepoItem` in `src/lib/repos/storeTypes.ts` field for
+/// field (checked by `scripts/check-coverage-types.mjs`).
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BatchResolvedRepoItem {
+    pub input_path: String,
+    pub ok: bool,
+    pub resolved: Option<ResolvedRepo>,
+    pub error: Option<String>,
+    pub error_kind: Option<IpcErrorKind>,
+}
+
+/// Resolves a batch of repository paths in parallel on a bounded worker pool
+/// while preserving input order and per-path trust/error classification.
+pub fn resolve_repo_paths_batch(repo_paths: Vec<String>) -> Vec<BatchResolvedRepoItem> {
+    if repo_paths.is_empty() {
+        return Vec::new();
+    }
+    let worker_count = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8)
+        .min(repo_paths.len());
+    let next_index = std::sync::atomic::AtomicUsize::new(0);
+    let results: Vec<std::sync::Mutex<Option<BatchResolvedRepoItem>>> = (0..repo_paths.len())
+        .map(|_| std::sync::Mutex::new(None))
+        .collect();
+
+    std::thread::scope(|scope| {
+        for _ in 0..worker_count {
+            let paths = &repo_paths;
+            let next = &next_index;
+            let slots = &results;
+            scope.spawn(move || loop {
+                let idx = next.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                if idx >= paths.len() {
+                    break;
+                }
+                let input_path = paths[idx].clone();
+                let item = match crate::engine::resolve_repo_git_safe(&input_path) {
+                    Ok(resolved) => BatchResolvedRepoItem {
+                        input_path,
+                        ok: true,
+                        resolved: Some(resolved),
+                        error: None,
+                        error_kind: None,
+                    },
+                    Err(err) => {
+                        let error_kind = err.kind();
+                        BatchResolvedRepoItem {
+                            input_path,
+                            ok: false,
+                            resolved: None,
+                            error: Some(err.into_message()),
+                            error_kind: Some(error_kind),
+                        }
+                    }
+                };
+                if let Ok(mut slot) = slots[idx].lock() {
+                    *slot = Some(item);
+                }
+            });
+        }
+    });
+
+    results
+        .into_iter()
+        .zip(repo_paths)
+        .map(|(slot, input_path)| {
+            slot.into_inner()
+                .ok()
+                .flatten()
+                .unwrap_or_else(|| BatchResolvedRepoItem {
+                    input_path,
+                    ok: false,
+                    resolved: None,
+                    error: Some(
+                        "Repository resolution worker did not produce a result".to_string(),
+                    ),
+                    error_kind: Some(IpcErrorKind::Unclassified),
+                })
+        })
+        .collect()
+}
 
 #[tauri::command(async)]
 pub async fn cmd_resolve_repo(repo_path: String) -> Result<ResolvedRepo, IpcError> {
     // A repository opens in the app on Git and reads alone; an inert one needs no approval.
     off_thread(move || crate::engine::resolve_repo_git_safe(&repo_path)).await
+}
+
+/// Resolves multiple deferred background repository paths in parallel off the
+/// main thread in one IPC call.
+#[tauri::command(async)]
+pub async fn cmd_resolve_repo_paths_batch(
+    repo_paths: Vec<String>,
+) -> Result<Vec<BatchResolvedRepoItem>, IpcError> {
+    off_thread(move || Ok::<_, CommandError>(resolve_repo_paths_batch(repo_paths))).await
 }
 
 #[tauri::command(async)]

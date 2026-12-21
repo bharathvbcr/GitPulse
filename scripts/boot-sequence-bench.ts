@@ -75,6 +75,7 @@ function makeBootSnapshot(): BootSnapshot {
         sessionAlerts: {} as never,
         desktopChrome: { show_status_icon: true, hide_dock_when_closed: false },
         notifications: { desktop_banners: true, sound: true, quiet_hours: false },
+        mutedRepositoryIds: [],
       },
       error: null,
     },

@@ -20,7 +20,7 @@ cannot leave this record naming a commit that is no longer the vendored one). Th
 (below), and re-vendored with
 `node scripts/vendor-crates.mjs --crate=dc-store`, never edited here.
 
-Schema version is **19**. The 11 → 12 rung only adds refinement proposals
+Schema version is **20**. The 11 → 12 rung only adds refinement proposals
 (`kind`, and an `acceptance_criteria` lock) and moves the version; the 12 → 13
 rung only moves it too, fencing the short request receipts (a retry rebuilds its
 response from the event, which a schema 12 host would not do); the 13 → 14 rung
@@ -37,7 +37,10 @@ moves the version, because items gain an optional `owner_account_id` in the body
 (no table changes) that a host rewriting bodies without it would erase; the
 18 → 19 rung only moves it too, fencing the store-native agent RPCs
 (`agent.propose_item`, `agent.update_item`) whose event kinds an older host does
-not know. The archive behaviour below is unchanged by any of them. The
+not know; the 19 → 20 rung only moves it too, because a task's scope gains
+`planned_symbols` in the body (no workbench table changes) that a schema 19
+host would reject as `invalid_scope` and drop on read. The archive behaviour
+below is unchanged by any of them. The
 10 → 11 rung (`workbench/items.sql`):
 
 - adds `archived` and `completed_at` to `work_items` as **VIRTUAL** generated

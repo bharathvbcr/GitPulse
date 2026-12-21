@@ -22,8 +22,10 @@ pub async fn cmd_rebase_interactive(
     repo_path: String,
     onto_commit: String,
     steps: Vec<RebaseStep>,
+    update_refs: Option<bool>,
 ) -> Result<Guarded<()>, IpcError> {
     off_thread(move || {
+        let update_refs = update_refs.unwrap_or(false);
         // The gate must judge the commands that actually run, and
         // execute_rebase_sequence never runs `git rebase`: it replays the
         // steps with checkout --detach / cherry-pick / commit --amend /
@@ -33,13 +35,18 @@ pub async fn cmd_rebase_interactive(
         // exact planned sequence here and put every line through the gate;
         // a refusal on ANY of them refuses the whole rebase before the
         // first mutation.
-        let planned = rebase_planned_commands(&repo_path, &onto_commit, &steps)?;
+        let planned = rebase_planned_commands(&repo_path, &onto_commit, &steps, update_refs)?;
         let fold = VerdictFold::default();
         for argv in &planned {
             let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
             fold.record(guard(&repo_path, &refs)?);
         }
-        GitWriter::execute_rebase_sequence(&repo_path, &onto_commit, &steps)?;
+        GitWriter::execute_rebase_sequence_with_update_refs(
+            &repo_path,
+            &onto_commit,
+            &steps,
+            update_refs,
+        )?;
         Ok(Guarded {
             // Representative-verdict policy for multi-command actions: the
             // strictest pass travels with the result (Blocked can never be
@@ -268,6 +275,7 @@ pub(super) fn rebase_planned_commands(
     repo_path: &str,
     onto_commit: &str,
     steps: &[RebaseStep],
+    update_refs: bool,
 ) -> Result<Vec<Vec<String>>, CommandError> {
     let repo = validate_repo(repo_path)?;
     validate_oid_or_revision(onto_commit)?;
@@ -301,6 +309,16 @@ pub(super) fn rebase_planned_commands(
     // Must agree with the writer this previews: a refused read is an error,
     // never "detached".
     let original_branch = crate::engine::git_reader::head_branch(&repo)?;
+    let stacked_branches = if update_refs {
+        GitWriter::stacked_branches_in_rebase_range(
+            &repo,
+            onto_commit,
+            &original_head,
+            original_branch.as_deref(),
+        )?
+    } else {
+        Vec::new()
+    };
 
     let mut planned: Vec<Vec<String>> = vec![vec![
         "git".into(),
@@ -335,12 +353,12 @@ pub(super) fn rebase_planned_commands(
             // Fixup keeps it too, discarding the folded commit's own.
             crate::engine::git_writer::RebaseActionKind::Squash
             | crate::engine::git_writer::RebaseActionKind::Fixup => {
-                planned.push(commit_amend_argv("", true, false));
+                planned.push(commit_amend_argv("", true, false, None, None)?);
             }
             crate::engine::git_writer::RebaseActionKind::Reword(new_msg) => {
                 let original = git_text(&repo, &["log", "-1", "--format=%B", &step.commit_id])?;
                 let message = reworded_message(&original, new_msg);
-                planned.push(commit_amend_argv(&message, true, false));
+                planned.push(commit_amend_argv(&message, true, false, None, None)?);
             }
             _ => {}
         }
@@ -368,7 +386,26 @@ pub(super) fn rebase_planned_commands(
             branch.clone(),
             "HEAD".into(),
         ]);
+        for (stacked_branch, _old_oid) in &stacked_branches {
+            planned.push(vec![
+                "git".into(),
+                "branch".into(),
+                "-f".into(),
+                stacked_branch.clone(),
+                "HEAD".into(),
+            ]);
+        }
         planned.push(vec!["git".into(), "checkout".into(), branch]);
+    } else {
+        for (stacked_branch, _old_oid) in &stacked_branches {
+            planned.push(vec![
+                "git".into(),
+                "branch".into(),
+                "-f".into(),
+                stacked_branch.clone(),
+                "HEAD".into(),
+            ]);
+        }
     }
 
     Ok(planned)

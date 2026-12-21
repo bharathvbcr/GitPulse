@@ -8,7 +8,6 @@ import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
-import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
@@ -34,13 +33,8 @@ configureReadCancellation(CANCELLABLE_READ_COMMANDS, cancelRead);
 // so the status popover's import closure never pulls in `gpuiBridge.ts`.
 configureTransportInvoke(createTransportInvoke);
 
-// Ask the backend which host this is before anything platform-gated renders.
-// Fire-and-forget on purpose: the store starts at a conservative fallback that
-// claims no native capability, so a slow or failed answer hides a
-// platform-exclusive control rather than offering one that cannot work. Kicking
-// it off here rather than on first subscribe keeps a gated control from popping
-// into the settings page a moment after it opens.
-void loadHostPlatform();
+// Host platform profile is seeded by `BootCoordinator` from `cmd_boot_snapshot`
+// (falling back to `loadHostPlatform()` only if the snapshot section fails).
 
 // The two opt-in macOS rendering switches (Liquid Glass, 120 Hz). Both are off
 // by default, and with both off nothing is sent: the window already has its
