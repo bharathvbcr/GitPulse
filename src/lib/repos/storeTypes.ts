@@ -66,6 +66,13 @@ export interface CheckoutOutcome {
 export type ResetMode = "soft" | "mixed" | "keep" | "hard";
 export type IndexAction = "stage" | "unstage";
 
+/** Target commit for creating a `--fixup` or `--squash` commit from the composer. */
+export interface CommitTarget {
+  kind: "fixup" | "squash";
+  commitId: string;
+  summary: string;
+}
+
 /** How the current selection was created; decides what a preference flip may refetch. */
 export type SelectionKind = "file" | "commit" | "range" | "compare";
 
@@ -313,6 +320,7 @@ export interface RepoSession {
   searchQuery: string;
   selectedBranch: string | null;
   isAmending: boolean;
+  commitTarget: CommitTarget | null;
   isLoading: boolean;
   error: string | null;
   /**
@@ -459,6 +467,7 @@ export interface RepoState {
   /** Active session needs trust before Git or background work may run. */
   trustRequired: boolean;
   isAmending: boolean;
+  commitTarget: CommitTarget | null;
   isBare: boolean;
   /** Hydration epoch of the active session; bumps on every activation. */
   generation: number;

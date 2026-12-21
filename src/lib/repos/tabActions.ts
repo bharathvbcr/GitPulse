@@ -555,6 +555,7 @@ export function createTabActions(deps: TabActionsDeps) {
               extras.restore?.selectedBranch ?? carriedSession?.selectedBranch,
             terminalOpen: extras.restore?.terminalOpen ?? carriedSession?.terminalOpen,
             isAmending: carriedSession?.isAmending ?? false,
+            commitTarget: carriedSession?.commitTarget ?? null,
             isLoading: Boolean(resolved),
             error: resolved || extras.deferResolve
               ? null
