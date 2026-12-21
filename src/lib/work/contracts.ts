@@ -190,6 +190,9 @@ export function validateWorkResponse(command: string, value: unknown): void {
         const grants = facet("grants");
         if (grants.value != null) validateWorkResponse("cmd_grants_view", grants.value);
 
+        const collisions = facet("collisions");
+        if (collisions.value != null) validateWorkResponse("cmd_collision_risk", collisions.value);
+
         const truncation = record(snap.truncation);
         flag(truncation.operations_truncated);
         count(truncation.operations_probed);

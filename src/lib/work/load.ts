@@ -10,6 +10,7 @@ import { formatError } from "../ui/formatError";
 import type { GitHubContext } from "../github/types";
 import { notePullRequests } from "../github/pullRequestReads";
 import type { GrantView } from "../grants/types";
+import type { CollisionRisk } from "../insights/types";
 import type { LedgerEvent } from "../ledger/types";
 import type { TaskScope, TaskView } from "../tasks/types";
 import type { WorktreeInfo } from "../branches/types";
@@ -28,14 +29,14 @@ import { projectWork, type WorkInputs, type WorkProjection, type WorkSources } f
 /** Ledger rows read for the verdict tally. */
 export const LEDGER_WINDOW = 500;
 
-/** Worktrees whose task binding is resolved inside `cmd_work_snapshot`. */
-export const MAX_BINDING_LOOKUPS = 64;
+/** Default worktrees whose task binding is resolved inside `cmd_work_snapshot` (matches `FleetLimits::max_snapshot_worktrees`). */
+export const MAX_BINDING_LOOKUPS = 128;
 
-/** Task scopes fetched for their titles inside `cmd_work_snapshot`. */
-export const MAX_TITLE_LOOKUPS = 32;
+/** Default task scopes fetched for their titles inside `cmd_work_snapshot` (matches `FleetLimits::max_snapshot_worktrees`). */
+export const MAX_TITLE_LOOKUPS = 128;
 
-/** Non-bare worktrees probed for parked git operations inside `cmd_work_snapshot`. */
-export const MAX_OPERATION_PROBES = 32;
+/** Default non-bare worktrees probed for parked git operations inside `cmd_work_snapshot` (matches `FleetLimits::max_snapshot_worktrees`). */
+export const MAX_OPERATION_PROBES = 128;
 
 export interface FacetResult<T> {
   ok: boolean;
@@ -89,6 +90,7 @@ export interface WorkSnapshot {
   scopes: FacetResult<ScopesFacet>;
   ledger: FacetResult<LedgerEvent[]>;
   grants: FacetResult<GrantView>;
+  collisions: FacetResult<CollisionRisk>;
   truncation: WorkSnapshotTruncation;
 }
 
@@ -104,6 +106,11 @@ export interface WorkLoadDeps {
    * requests and workflow runs overlay asynchronously.
    */
   onLocal?: (projection: WorkProjection) => void;
+  /**
+   * Invoked as soon as `cmd_work_snapshot` resolves with the embedded
+   * `collisions` facet (isolated so collision failures never blank worktree rows).
+   */
+  onCollisions?: (risk: CollisionRisk | null, error: string | null) => void;
 }
 
 const ABSENT = { ok: true, present: false, detail: "" } as const;
@@ -145,7 +152,11 @@ function asFacetRecord(snapshot: Record<string, unknown>, key: string): FacetRes
   };
 }
 
-function applySnapshot(snapshot: WorkSnapshot, input: WorkInputs, sources: WorkSources): void {
+function applySnapshot(
+  snapshot: WorkSnapshot,
+  input: WorkInputs,
+  sources: WorkSources,
+): { risk: CollisionRisk | null; error: string | null } {
   const raw = snapshot as unknown as Record<string, unknown>;
 
   // 1. Tasks
@@ -305,6 +316,35 @@ function applySnapshot(snapshot: WorkSnapshot, input: WorkInputs, sources: WorkS
   } catch (e) {
     sources.tasks = noteFailure(sources.tasks, `task titles couldn't be read (${formatError(e)}); using task IDs`);
   }
+
+  // 6. Embedded collisions facet (isolated: never degrades worktree rows)
+  return extractCollisionsFacet(raw);
+}
+
+function extractCollisionsFacet(
+  raw: Record<string, unknown>,
+): { risk: CollisionRisk | null; error: string | null } {
+  try {
+    const colFacet = asFacetRecord(raw, "collisions") as FacetResult<CollisionRisk>;
+    if (colFacet.value != null) {
+      validateWorkResponse("cmd_collision_risk", colFacet.value);
+      const risk = colFacet.value;
+      const error =
+        colFacet.ok && risk.ok
+          ? null
+          : colFacet.error || risk.error || "collision check failed";
+      return { risk, error };
+    }
+    return {
+      risk: null,
+      error: colFacet.error || "collision check failed",
+    };
+  } catch (e) {
+    return {
+      risk: null,
+      error: formatError(e),
+    };
+  }
 }
 
 function applyGitHub(
@@ -413,19 +453,26 @@ export async function loadWork(
   );
 
   const snapshot = await snapshotPromise;
+  let collisionsOutcome: { risk: CollisionRisk | null; error: string | null };
   if (!snapshot.ok) {
     sources.tasks = failed(snapshot.e);
     sources.worktrees = failed(snapshot.e);
     sources.ledger = failed(snapshot.e);
     sources.grants = failed(snapshot.e);
+    collisionsOutcome = { risk: null, error: formatError(snapshot.e) };
   } else if (!snapshot.v || typeof snapshot.v !== "object" || Array.isArray(snapshot.v)) {
     const err = new Error("cmd_work_snapshot: invalid response (expected an object)");
     sources.tasks = failed(err);
     sources.worktrees = failed(err);
     sources.ledger = failed(err);
     sources.grants = failed(err);
+    collisionsOutcome = { risk: null, error: formatError(err) };
   } else {
-    applySnapshot(snapshot.v, input, sources);
+    collisionsOutcome = applySnapshot(snapshot.v, input, sources);
+  }
+
+  if (!deps.signal?.aborted) {
+    deps.onCollisions?.(collisionsOutcome.risk, collisionsOutcome.error);
   }
 
   if (deps.onLocal && !deps.signal?.aborted) {

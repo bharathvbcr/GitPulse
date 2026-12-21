@@ -663,10 +663,10 @@
                 {/if}
               </div>
             </div>
-            {#if $installingTool !== null}
+            {#if $stackState.active || $installingTool !== null}
               <div class="flex items-center justify-between gap-2">
                 <span class="text-xs text-textPrimary">
-                  {$stackState.currentLabel ?? `Installing ${$installingTool}…`}
+                  {$stackState.currentLabel ?? ($installingTool ? `Installing ${$installingTool}…` : "Installing…")}
                 </span>
                 <button type="button" class="gp-btn" onclick={() => void cancelInstall()}>Cancel</button>
               </div>
@@ -684,7 +684,7 @@
                 <button
                   type="button"
                   class="gp-btn gp-btn-primary"
-                  disabled={!anyInstallable}
+                  disabled={$stackState.active || $installingTool !== null || !anyInstallable}
                   onclick={() => void runInstallStack({ devcouncilPreset: quickInstallPreset })}
                 >
                   <Download size={14} /> Install DevCouncil &amp; Manvi
@@ -717,6 +717,7 @@
               {@const isDevcouncil = tool.id === "devmap"}
               {@const isManvi = tool.id === "manvi"}
               {@const isReady = isDevcouncil ? coreDevcouncilReady : isManvi ? manviReady : false}
+              {@const statusEntry = isDevcouncil ? $toolStatus?.devmap : isManvi ? $toolStatus?.manvi : null}
               {@const canInstallSingle = isDevcouncil
                 ? !coreDevcouncilReady && ($toolStatus?.devmap?.install_ready ?? true)
                 : isManvi
@@ -726,6 +727,7 @@
                 $toolStatus &&
                 ((isDevcouncil && !coreDevcouncilReady && !$toolStatus.devmap.install_ready) ||
                   (isManvi && !manviReady && !$toolStatus.manvi.install_ready))}
+              {@const missingCheckout = Boolean(blockedSingle && !statusEntry?.source_checkout)}
               <div class="tour-tile">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-xs font-semibold text-textPrimary flex items-center gap-1.5">
@@ -743,7 +745,7 @@
                         type="button"
                         class="gp-btn"
                         data-size="sm"
-                        disabled={$installingTool !== null || !canInstallSingle}
+                        disabled={$stackState.active || $installingTool !== null || !canInstallSingle}
                         onclick={() => void (isDevcouncil ? runInstall("devmap", null, "devmap") : runInstall("manvi"))}
                       >
                         {isDevcouncil ? "Install DevMap" : "Install"}
@@ -754,7 +756,7 @@
                         type="button"
                         class="gp-btn"
                         data-size="sm"
-                        disabled={$installingTool !== null || !analysisInstallReady}
+                        disabled={$stackState.active || $installingTool !== null || !analysisInstallReady}
                         title={!analysisInstallReady
                           ? (analysisInstallBlock ?? "Requires Cargo and a local DevCouncil checkout")
                           : undefined}
@@ -768,7 +770,11 @@
                 <p class="text-xs text-textMuted mt-0.5 leading-snug">{tool.summary}</p>
                 {#if blockedSingle}
                   <p class="text-meta text-warn mt-1">
-                    {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
+                    {#if missingCheckout}
+                      No local checkout detected — open Set up optional tools and clone in the Source step.
+                    {:else}
+                      {isDevcouncil ? "Needs Rust/Cargo — open Set up optional tools to review prerequisites." : "Needs Go — open Set up optional tools to review prerequisites."}
+                    {/if}
                   </p>
                 {:else if isDevcouncil && !analysisComplete && !analysisInstallReady}
                   <p class="text-meta text-textMuted mt-1">

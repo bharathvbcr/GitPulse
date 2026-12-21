@@ -62,8 +62,8 @@ use super::debouncer::Registration;
 use super::skip::PollSkip;
 use super::{event_has_signal, is_worktree_root, IgnoreRules};
 use crate::engine::git_reader::FileStatus;
-use notify::{Event, RecursiveMode};
-use std::path::{Path, PathBuf};
+use notify::{Event, EventKind, RecursiveMode};
+use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, RwLock, Weak};
 
@@ -80,6 +80,9 @@ pub(crate) struct EventFilter {
     root: PathBuf,
     root_canonical: Option<PathBuf>,
     internal_roots: Vec<PathBuf>,
+    /// Canonical form of `internal_roots[0]` (this worktree's own `git_dir`),
+    /// cached at construction so callback filtering performs zero I/O.
+    own_git_canonical: Option<PathBuf>,
     /// Shared `<common_dir>` when known (for linked worktrees, the main
     /// repository's `.git` directory; for the main worktree, its own `.git`).
     common_dir: Option<PathBuf>,
@@ -141,12 +144,14 @@ impl EventFilter {
         root_mode: RecursiveMode,
     ) -> Arc<Self> {
         let recursive = root.is_some() && root_mode == RecursiveMode::Recursive;
+        let own_git_canonical = internal_roots.first().and_then(|d| d.canonicalize().ok());
         Arc::new(Self {
             recursive: AtomicBool::new(recursive),
             skip: PollSkip::new(root, recursive),
             root: root.map(Path::to_path_buf).unwrap_or_default(),
             root_canonical: root.and_then(|root| root.canonicalize().ok()),
             internal_roots,
+            own_git_canonical,
             common_dir: common_dir.map(Path::to_path_buf),
             common_canonical: common_dir.and_then(|dir| dir.canonicalize().ok()),
             ref_interest: Arc::new(RwLock::new(interest)),
@@ -195,18 +200,32 @@ impl EventFilter {
             .repo_wide = repo_wide;
     }
 
-    /// Zero-I/O check: returns `true` when `event` names ONLY loose branch
-    /// files under `<common_dir>/refs/heads/*` that do not match this
-    /// worktree's tracked branch, base ref, or repo-wide scope.
+    /// Zero-I/O check: returns `true` when `event` names ONLY ignorable
+    /// `<common_dir>` paths — either internal git noise (`*.lock`, `objects/*`,
+    /// `logs/*`, `worktrees/*`, etc., excluding this checkout's own `git_dir`
+    /// state such as `index`/`HEAD`) or loose/remote branch refs that do not
+    /// match this worktree's tracked branch, base ref, or repo-wide scope.
     ///
-    /// Fail-open: returns `false` for `packed-refs`, `reftable/`, `config`,
-    /// `need_rescan()`, pathless events, or any unrecognized path.
+    /// Fail-open: returns `false` for worktree-root paths, `packed-refs*`,
+    /// `reftable/*`, `config`, `<common_dir>` root events, `need_rescan()`, or
+    /// pathless events.
     pub(crate) fn is_ignorable_common_dir_event(&self, event: &Event) -> bool {
         let Some(common_dir) = self.common_dir.as_deref() else {
             return false;
         };
+        if let Some(own_git_dir) = self.internal_roots.first() {
+            let own_canon = self.own_git_canonical.as_deref();
+            if event
+                .paths
+                .iter()
+                .any(|p| is_own_checkout_git_state(p, own_git_dir, own_canon))
+            {
+                return false;
+            }
+        }
         let branches =
             match classify_common_dir_event(event, common_dir, self.common_canonical.as_deref()) {
+                CommonDirEventKind::Ignore => return true,
                 CommonDirEventKind::LooseBranches(branches)
                 | CommonDirEventKind::RemoteRefs {
                     branch_refs: branches,
@@ -372,29 +391,51 @@ impl EventFilter {
         if !self.recursive.load(Ordering::Acquire) {
             return true;
         }
-        // Whatever this is, the poll may not skip on the strength of a read
-        // that began before it. Nothing below may influence that.
-        self.skip.event();
         let Ok(event) = res else {
+            self.skip.event();
             return true;
         };
+        let root_canonical = self.root_canonical.as_deref();
+        let is_common_root_lifecycle = matches!(
+            event.kind,
+            EventKind::Remove(_) | EventKind::Modify(notify::event::ModifyKind::Name(_))
+        ) && self.common_dir.as_deref().is_some_and(|common| {
+            let common_canon = self.common_canonical.as_deref();
+            event
+                .paths
+                .iter()
+                .any(|path| path == common || common_canon.is_some_and(|c| path == c))
+        });
+        if is_common_root_lifecycle
+            || event
+                .paths
+                .iter()
+                .any(|path| is_worktree_root(path, &self.root, root_canonical))
+        {
+            self.skip.event();
+            #[cfg(test)]
+            self.examined.fetch_add(
+                event.paths.len() as u64,
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            return true;
+        }
+        // Narrow `<common_dir>` exemption: ignorable sibling git noise and
+        // unrelated sibling branch refs strictly inside `common_dir` drop
+        // before advancing `PollSkip` so idle siblings stay vouched.
+        if self.is_ignorable_common_dir_event(event) {
+            return false;
+        }
+        // For every worktree-root path and every non-ignorable event, the poll
+        // may not skip on the strength of a read that began before it. Nothing
+        // below may influence that.
+        self.skip.event();
         let rules = Arc::clone(&self.rules.read().unwrap_or_else(PoisonError::into_inner));
         #[cfg(test)]
         self.examined.fetch_add(
             event.paths.len() as u64,
             std::sync::atomic::Ordering::Relaxed,
         );
-        let root_canonical = self.root_canonical.as_deref();
-        if event
-            .paths
-            .iter()
-            .any(|path| is_worktree_root(path, &self.root, root_canonical))
-        {
-            return true;
-        }
-        if self.is_ignorable_common_dir_event(event) {
-            return false;
-        }
         if self.names_only_listed_ignored_files(event, &rules) {
             return false;
         }
@@ -405,6 +446,42 @@ impl EventFilter {
             root_canonical,
             &rules,
         )
+    }
+}
+
+/// Returns `true` if `path` is a non-lock checkout state file inside this
+/// worktree's own `git_dir` (e.g. `HEAD`, `index`, `MERGE_HEAD`, `rebase-merge/*`)
+/// that must still advance `PollSkip` and wake the watcher even when
+/// `own_git_dir == common_dir` (the main worktree).
+fn is_own_checkout_git_state(
+    path: &Path,
+    own_git_dir: &Path,
+    own_canonical: Option<&Path>,
+) -> bool {
+    let Some(relative) = path
+        .strip_prefix(own_git_dir)
+        .ok()
+        .or_else(|| own_canonical.and_then(|canon| path.strip_prefix(canon).ok()))
+    else {
+        return false;
+    };
+    let mut comps = relative.components().filter_map(|c| match c {
+        Component::Normal(s) => s.to_str(),
+        _ => None,
+    });
+    let Some(first) = comps.next() else {
+        return false;
+    };
+    let last = relative.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    if last.ends_with(".lock") {
+        return false;
+    }
+    match first {
+        "HEAD" | "index" | "MERGE_HEAD" | "CHERRY_PICK_HEAD" | "REBASE_HEAD" | "REVERT_HEAD"
+        | "BISECT_START" | "BISECT_LOG" | "config.worktree" | "rebase-merge" | "rebase-apply"
+        | "sequencer" => true,
+        "info" => comps.next() == Some("exclude"),
+        _ => false,
     }
 }
 
@@ -474,8 +551,9 @@ mod tests {
         assert_eq!(filter.examined(), 0, "no classification where none is due");
     }
 
-    /// The poll's premise: EVERY callback invocation moves the epoch, whether
-    /// or not the event is forwarded, and whatever it is.
+    /// The poll's premise for worktree-root paths (and filters without a
+    /// `<common_dir>` exemption): EVERY callback invocation moves the epoch,
+    /// whether or not the event is forwarded, and whatever it is.
     #[test]
     fn every_callback_invocation_moves_the_epoch_whatever_the_filter_says() {
         let temp = tempfile::TempDir::new().unwrap();
@@ -631,19 +709,55 @@ mod tests {
             RecursiveMode::Recursive,
         );
 
-        // Unrelated sibling branch is dropped, but PollSkip epoch still advances.
+        // Narrow `<common_dir>` exemption: unrelated sibling branch and internal
+        // git noise are dropped BEFORE advancing PollSkip so idle siblings stay
+        // vouched.
         let before = filter.skip().epoch_now();
-        assert!(!filter.admit(&write(common.join("refs/heads/branch-b"))));
+        for noise in [
+            common.join("refs/heads/branch-b"),
+            common.join("refs/heads/branch-a.lock"),
+            common.join("index.lock"),
+            common.join("objects/ab/1234567890"),
+            common.join("logs/HEAD"),
+            common.join("worktrees/wt-2/index"),
+            common.join("unknown-internal-meta"),
+        ] {
+            assert!(
+                !filter.admit(&write(noise.clone())),
+                "{} must be dropped",
+                noise.display()
+            );
+            assert_eq!(
+                filter.skip().epoch_now(),
+                before,
+                "{} must leave PollSkip epoch unchanged",
+                noise.display()
+            );
+        }
+
+        // Worktree-root paths ALWAYS advance PollSkip even when dropped as build noise.
+        assert!(!filter.admit(&write(root.join("target/debug/out"))));
         assert_eq!(filter.skip().epoch_now(), before + 1);
 
-        // Tracked branch and base ref are admitted.
+        // Main worktree's own checkout state (.git/index, .git/HEAD) is still admitted
+        // and advances PollSkip.
+        assert!(filter.admit(&write(common.join("index"))));
+        assert!(filter.admit(&write(common.join("HEAD"))));
+
+        // Tracked branch and base ref are admitted and advance PollSkip.
+        let before_ref = filter.skip().epoch_now();
         assert!(filter.admit(&write(common.join("refs/heads/branch-a"))));
+        assert_eq!(filter.skip().epoch_now(), before_ref + 1);
         assert!(filter.admit(&write(common.join("refs/heads/main"))));
 
-        // Fail-open shared files, rescan, error, and pathless events are admitted.
+        // Fail-open shared files, root removal, rescan, error, and pathless events are admitted.
         assert!(filter.admit(&write(common.join("packed-refs"))));
         assert!(filter.admit(&write(common.join("reftable/tables.list"))));
         assert!(filter.admit(&write(common.join("config"))));
+        assert!(filter.admit(&Ok(Event::new(EventKind::Remove(
+            notify::event::RemoveKind::Folder
+        ))
+        .add_path(common.clone()))));
         let rescan = Event::new(EventKind::Other).set_flag(notify::event::Flag::Rescan);
         assert!(filter.admit(&Ok(rescan)));
         assert!(filter.admit(&Err(notify::Error::generic("lost"))));
@@ -652,11 +766,60 @@ mod tests {
         // Switching tracked branch updates filtering immediately.
         filter.set_tracked_branch(Some("refs/heads/branch-b".into()));
         assert!(filter.admit(&write(common.join("refs/heads/branch-b"))));
+        let before_old = filter.skip().epoch_now();
         assert!(!filter.admit(&write(common.join("refs/heads/branch-a"))));
+        assert_eq!(filter.skip().epoch_now(), before_old);
 
         // Repo-wide scope admits all branches.
         filter.set_repo_wide(true);
         assert!(filter.admit(&write(common.join("refs/heads/branch-a"))));
         assert!(filter.admit(&write(common.join("refs/heads/branch-c"))));
+    }
+
+    #[test]
+    fn linked_worktree_filter_keeps_poll_skip_vouched_on_sibling_git_activity() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let common = root.join("main/.git");
+        let own_git_dir = common.join("worktrees/wt-1");
+        let wt_root = root.join("wt-1");
+        std::fs::create_dir_all(&own_git_dir).unwrap();
+        std::fs::create_dir_all(common.join("worktrees/wt-2")).unwrap();
+        std::fs::create_dir_all(&wt_root).unwrap();
+
+        let filter = EventFilter::new_with_common(
+            Some(&wt_root),
+            vec![own_git_dir.clone(), common.clone()],
+            Some(&common),
+            RefInterest {
+                tracked_branch: Some("refs/heads/wt-1".into()),
+                base_ref: Some("refs/heads/main".into()),
+                repo_wide: false,
+            },
+            RecursiveMode::Recursive,
+        );
+
+        let before = filter.skip().epoch_now();
+        // Sibling worktree index, main checkout index/HEAD, objects, logs, locks,
+        // and unknown files under common_dir must all leave PollSkip unchanged.
+        for noise in [
+            common.join("worktrees/wt-2/index"),
+            common.join("index"),
+            common.join("HEAD"),
+            common.join("objects/01/abcdef"),
+            common.join("logs/refs/heads/wt-2"),
+            common.join("refs/heads/wt-2.lock"),
+            common.join("refs/heads/wt-2"),
+            common.join("gc.pid"),
+        ] {
+            assert!(!filter.admit(&write(noise.clone())));
+            assert_eq!(filter.skip().epoch_now(), before);
+        }
+
+        // Own linked worktree index and HEAD still admit and advance PollSkip.
+        assert!(filter.admit(&write(own_git_dir.join("index"))));
+        assert_eq!(filter.skip().epoch_now(), before + 1);
+        assert!(filter.admit(&write(own_git_dir.join("HEAD"))));
+        assert_eq!(filter.skip().epoch_now(), before + 2);
     }
 }
