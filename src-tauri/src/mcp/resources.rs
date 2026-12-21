@@ -1036,6 +1036,7 @@ mod tests {
             json!([
                 "waylode_add_task",
                 "waylode_import_tasks",
+                "waylode_set_task_symbols",
                 "waylode_complete_task",
                 "waylode_delete_task",
                 "waylode_merge_tasks",

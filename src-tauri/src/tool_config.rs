@@ -3871,6 +3871,7 @@ const TOOL_FAMILIES: &[(&str, &[McpFamily])] = &[
     ("waylode_import_tasks", &[Tasks]),
     ("waylode_list_tasks", &[Tasks]),
     ("waylode_get_task", &[Tasks]),
+    ("waylode_set_task_symbols", &[Tasks]),
     ("waylode_complete_task", &[Tasks]),
     ("waylode_delete_task", &[Tasks]),
     ("waylode_merge_tasks", &[Tasks]),
