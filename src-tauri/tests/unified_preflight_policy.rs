@@ -123,7 +123,7 @@ fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknow
         .unwrap_err()
         .into_message();
     assert!(
-        err.contains("head_oid") && err.contains("override_preflight=true"),
+        err.contains("head commit") && err.contains("override_preflight=true"),
         "empty report head_oid must fail closed: {err}"
     );
 
@@ -142,7 +142,7 @@ fn pr_coordinator_fails_closed_on_empty_head_oid_unknown_mergeability_and_unknow
     .unwrap_err()
     .into_message();
     assert!(
-        err.contains("expected head_oid") && err.contains("empty"),
+        err.contains("head commit") && err.contains("override_preflight=true"),
         "empty expected head_oid must fail closed: {err}"
     );
 
@@ -227,6 +227,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 target_branch: Some("feat/new-auth".into()),
                 candidate_files: Vec::new(),
                 candidate_symbols: Vec::new(),
+                scope_source: PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
                 exclude_run_id: None,
@@ -267,6 +268,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 target_branch: Some("feat/billing-fix".into()),
                 candidate_files: Vec::new(),
                 candidate_symbols: Vec::new(),
+                scope_source: PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
                 exclude_run_id: None,
@@ -296,7 +298,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
         .files
         .contains(&"src/billing.rs".to_string()));
 
-    // 3. Unscoped isolated launch (no text matches, no branch diff) fails closed as degraded.
+    // 3. Unscoped isolated launch while sibling lanes hold claims fails closed as conflict.
     let unscoped_refusal = coord
         .enforce_launch_gate(LaunchGateRequest {
             preflight: LaunchPreflightRequest {
@@ -305,6 +307,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 target_branch: Some("feat/unscoped".into()),
                 candidate_files: Vec::new(),
                 candidate_symbols: Vec::new(),
+                scope_source: PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
                 exclude_run_id: None,
@@ -320,13 +323,13 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
             target_label: "unscoped".into(),
         })
         .unwrap_err();
-    assert_eq!(unscoped_refusal.code, "preflight_degraded");
+    assert_eq!(unscoped_refusal.code, "preflight_conflict");
     assert_eq!(
         unscoped_refusal.inferred_scope.source,
         PreflightScopeSource::Empty
     );
     let verdict = unscoped_refusal.verdict.as_ref().unwrap();
-    assert!(verdict.degraded);
+    assert!(verdict.blocked);
     assert!(!verdict.ok);
     assert_eq!(
         verdict.policy_decision,
@@ -342,6 +345,7 @@ fn launch_coordinator_infers_scope_from_text_and_branch_diff_and_fails_closed_wh
                 target_branch: Some("feat/unscoped".into()),
                 candidate_files: Vec::new(),
                 candidate_symbols: Vec::new(),
+                scope_source: PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
                 exclude_run_id: None,
@@ -593,7 +597,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
     let text3 = r3["result"]["content"][0]["text"].as_str().unwrap();
     let payload3: Value = serde_json::from_str(text3).unwrap();
     assert_eq!(payload3["refused"], json!(true), "{payload3}");
-    assert_eq!(payload3["code"], json!("preflight_degraded"), "{payload3}");
+    assert_eq!(payload3["code"], json!("preflight_conflict"), "{payload3}");
     assert_eq!(
         payload3["inferred_scope"]["source"],
         json!("empty"),
@@ -631,7 +635,7 @@ fn mcp_kickoff_and_terminal_spawn_return_consistent_policy_and_inferred_scope_re
     let text5 = r5["result"]["content"][0]["text"].as_str().unwrap();
     let payload5: Value = serde_json::from_str(text5).unwrap();
     assert_eq!(payload5["refused"], json!(true), "{payload5}");
-    assert_eq!(payload5["code"], json!("preflight_degraded"), "{payload5}");
+    assert_eq!(payload5["code"], json!("preflight_conflict"), "{payload5}");
     assert_eq!(
         payload5["inferred_scope"]["source"],
         json!("empty"),

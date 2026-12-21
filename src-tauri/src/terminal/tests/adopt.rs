@@ -46,6 +46,9 @@ fn spawn_call(
         isolate_worktree: None,
         worktree_branch: None,
         pool_id: None,
+        claimed_files: None,
+        claimed_symbols: None,
+        force: None,
     }
 }
 

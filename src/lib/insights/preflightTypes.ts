@@ -88,6 +88,7 @@ export interface LaunchPreflightParams {
   candidateFiles?: string[];
   candidateSymbols?: string[];
   isolateWorktree?: boolean;
+  promptText?: string;
 }
 
 export interface WaveBatchCandidate {

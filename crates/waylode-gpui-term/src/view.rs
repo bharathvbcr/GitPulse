@@ -22,17 +22,18 @@ use std::time::{Duration, Instant};
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
 use gpui::{
-    div, fill, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, Style, Styled,
-    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, font, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
+    FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString,
+    StrikethroughStyle, Style, Styled, Task, TextAlign, TextRun, TextSystem, UTF16Selection,
+    UnderlineStyle, Window,
 };
 
 use crate::terminal::{
     GridPoint, HighlightKind, RgbColor, SelectionRange, StyledViewportSnapshot, TerminalPaneState,
-    DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    TextRunKind, DEFAULT_BG, DEFAULT_CELL_HEIGHT_PX, DEFAULT_CELL_WIDTH_PX, SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -47,27 +48,340 @@ pub type PtyResizeCallback = Arc<dyn Fn(u16, u16) + Send + Sync>;
 /// resize events to `waylode-ptyd`.
 pub const PTY_RESIZE_DEBOUNCE_MS: u64 = 50;
 
-/// Converts viewport pixel bounds and cell metrics into `(rows, cols)`.
+/// Default monospace font size in logical pixels for the Stage 1 standalone pane.
+pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = 13.0;
+
+/// Explicit monospace font configuration with platform fallbacks and optional CLI overrides.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalFontConfig {
+    /// Preferred primary monospace font family.
+    pub family: SharedString,
+    /// Ordered fallback font families consulted when the primary family is unavailable
+    /// or lacks glyphs (e.g. box-drawing, CJK, emoji).
+    pub fallbacks: Vec<String>,
+    /// Font size in logical pixels.
+    pub size_px: f32,
+}
+
+impl Default for TerminalFontConfig {
+    fn default() -> Self {
+        #[cfg(target_os = "macos")]
+        let (family, fallbacks) = (
+            SharedString::from("Menlo"),
+            vec![
+                "SF Mono".to_owned(),
+                "Monaco".to_owned(),
+                "JetBrains Mono".to_owned(),
+                "DejaVu Sans Mono".to_owned(),
+                "Courier New".to_owned(),
+                "monospace".to_owned(),
+            ],
+        );
+
+        #[cfg(target_os = "windows")]
+        let (family, fallbacks) = (
+            SharedString::from("Cascadia Mono"),
+            vec![
+                "Consolas".to_owned(),
+                "JetBrains Mono".to_owned(),
+                "DejaVu Sans Mono".to_owned(),
+                "Courier New".to_owned(),
+                "monospace".to_owned(),
+            ],
+        );
+
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let (family, fallbacks) = (
+            SharedString::from("DejaVu Sans Mono"),
+            vec![
+                "Liberation Mono".to_owned(),
+                "JetBrains Mono".to_owned(),
+                "Noto Sans Mono".to_owned(),
+                "Ubuntu Mono".to_owned(),
+                "Courier 10 Pitch".to_owned(),
+                "monospace".to_owned(),
+            ],
+        );
+
+        Self {
+            family,
+            fallbacks,
+            size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+        }
+    }
+}
+
+impl TerminalFontConfig {
+    /// Builds a [`TerminalFontConfig`] applying optional CLI family and size overrides
+    /// on top of platform monospace defaults.
+    pub fn with_overrides(family: Option<String>, size_px: Option<f32>) -> Self {
+        let mut cfg = Self::default();
+        if let Some(custom_family) = family.filter(|f| !f.trim().is_empty()) {
+            let prev = cfg.family.to_string();
+            if !prev.eq_ignore_ascii_case(&custom_family)
+                && !cfg.fallbacks.iter().any(|f| f.eq_ignore_ascii_case(&prev))
+            {
+                cfg.fallbacks.insert(0, prev);
+            }
+            cfg.family = SharedString::from(custom_family);
+        }
+        if let Some(custom_size) = size_px.filter(|s| s.is_finite() && *s > 0.0) {
+            cfg.size_px = custom_size;
+        }
+        cfg
+    }
+}
+
+/// Measured monospace font and logical cell dimensions cached per `(font, size, scale)`.
+#[derive(Debug, Clone)]
+pub struct MeasuredCellMetrics {
+    pub font: Font,
+    pub font_id: FontId,
+    pub font_size_px: f32,
+    pub cell_width_px: f32,
+    pub cell_height_px: f32,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CellMetricsCacheKey {
+    family: SharedString,
+    fallbacks: Vec<String>,
+    size_bits: u32,
+    scale_bits: u32,
+}
+
+impl CellMetricsCacheKey {
+    fn new(config: &TerminalFontConfig, scale_factor: f32) -> Self {
+        let size = if config.size_px.is_finite() && config.size_px > 0.0 {
+            config.size_px
+        } else {
+            DEFAULT_TERMINAL_FONT_SIZE_PX
+        };
+        let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+            scale_factor
+        } else {
+            1.0
+        };
+        Self {
+            family: config.family.clone(),
+            fallbacks: config.fallbacks.clone(),
+            size_bits: size.to_bits(),
+            scale_bits: scale.to_bits(),
+        }
+    }
+}
+
+/// Resolves the first available monospace family from `config` against `text_system`,
+/// attaching remaining fallbacks for wide/symbol glyph coverage.
+pub fn resolve_monospace_font(
+    text_system: &TextSystem,
+    config: &TerminalFontConfig,
+) -> (Font, FontId) {
+    let available = text_system.all_font_names();
+    let mut chosen_family = config.family.clone();
+    let mut matched = false;
+
+    for candidate in
+        std::iter::once(config.family.as_ref()).chain(config.fallbacks.iter().map(String::as_str))
+    {
+        if let Some(found) = available
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(candidate))
+        {
+            chosen_family = SharedString::from(found.clone());
+            matched = true;
+            break;
+        }
+    }
+
+    let mut fallback_list: Vec<String> = Vec::with_capacity(config.fallbacks.len() + 1);
+    if !matched {
+        for fb in &config.fallbacks {
+            if !fb.eq_ignore_ascii_case(chosen_family.as_ref()) {
+                fallback_list.push(fb.clone());
+            }
+        }
+    } else {
+        for fb in std::iter::once(config.family.as_ref())
+            .chain(config.fallbacks.iter().map(String::as_str))
+        {
+            if !fb.eq_ignore_ascii_case(chosen_family.as_ref())
+                && !fallback_list.iter().any(|f| f.eq_ignore_ascii_case(fb))
+            {
+                fallback_list.push(fb.to_owned());
+            }
+        }
+    }
+
+    let mut resolved = font(chosen_family);
+    if !fallback_list.is_empty() {
+        resolved.fallbacks = Some(FontFallbacks::from_fonts(fallback_list));
+    }
+    let font_id = text_system.resolve_font(&resolved);
+    (resolved, font_id)
+}
+
+/// Measures real floating-point monospace cell width and line height from GPUI's
+/// `TextSystem`, snapping to physical device pixels at `scale_factor`.
+pub fn measure_monospace_cell_metrics(
+    text_system: &TextSystem,
+    config: &TerminalFontConfig,
+    scale_factor: f32,
+) -> MeasuredCellMetrics {
+    let font_size_px = if config.size_px.is_finite() && config.size_px > 0.0 {
+        config.size_px
+    } else {
+        DEFAULT_TERMINAL_FONT_SIZE_PX
+    };
+    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let font_size = px(font_size_px);
+    let (resolved_font, font_id) = resolve_monospace_font(text_system, config);
+
+    let raw_w = text_system
+        .advance(font_id, font_size, 'm')
+        .ok()
+        .map(|s| f32::from(s.width))
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .unwrap_or_else(|| {
+            let lw = f32::from(text_system.layout_width(font_id, font_size, 'm'));
+            if lw.is_finite() && lw > 0.0 {
+                lw
+            } else {
+                (font_size_px * 0.6).max(1.0)
+            }
+        });
+    let cell_width_px = ((raw_w * scale).round().max(1.0)) / scale;
+
+    let ascent = f32::from(text_system.ascent(font_id, font_size)).abs();
+    let descent = f32::from(text_system.descent(font_id, font_size)).abs();
+    let raw_h = ascent + descent;
+    let effective_h = if raw_h.is_finite() && raw_h > 0.0 {
+        raw_h.max(font_size_px)
+    } else {
+        (font_size_px * 1.25).max(1.0)
+    };
+    let cell_height_px = ((effective_h * scale).ceil().max(1.0)) / scale;
+
+    MeasuredCellMetrics {
+        font: resolved_font,
+        font_id,
+        font_size_px,
+        cell_width_px,
+        cell_height_px,
+    }
+}
+
+fn effective_cell_metrics(state: &TerminalPaneState) -> (f32, f32) {
+    let cell_w = if state.cell_width_px.is_finite() && state.cell_width_px > 0.0 {
+        state.cell_width_px
+    } else {
+        DEFAULT_CELL_WIDTH_PX
+    };
+    let cell_h = if state.cell_height_px.is_finite() && state.cell_height_px > 0.0 {
+        state.cell_height_px
+    } else {
+        DEFAULT_CELL_HEIGHT_PX
+    };
+    (cell_w, cell_h)
+}
+
+/// Converts a viewport-relative pixel offset into clamped `(col, row)` cell indices.
+pub fn pixel_offset_to_cell(
+    rel_x: f32,
+    rel_y: f32,
+    cell_width_px: f32,
+    cell_height_px: f32,
+    cols: usize,
+    rows: usize,
+) -> (usize, usize) {
+    let cw = if cell_width_px.is_finite() && cell_width_px > 0.0 {
+        cell_width_px
+    } else {
+        DEFAULT_CELL_WIDTH_PX
+    };
+    let ch = if cell_height_px.is_finite() && cell_height_px > 0.0 {
+        cell_height_px
+    } else {
+        DEFAULT_CELL_HEIGHT_PX
+    };
+    let x = if rel_x.is_finite() {
+        rel_x.max(0.0)
+    } else {
+        0.0
+    };
+    let y = if rel_y.is_finite() {
+        rel_y.max(0.0)
+    } else {
+        0.0
+    };
+    let col = ((x / cw).floor() as usize).min(cols.saturating_sub(1));
+    let row = ((y / ch).floor() as usize).min(rows.saturating_sub(1));
+    (col, row)
+}
+
+/// Converts a pixel scroll-wheel delta into whole terminal lines using measured cell height.
+pub fn scroll_pixel_delta_to_lines(delta_y_px: f32, cell_height_px: f32) -> isize {
+    if !delta_y_px.is_finite() {
+        return 0;
+    }
+    let ch = if cell_height_px.is_finite() && cell_height_px > 0.0 {
+        cell_height_px
+    } else {
+        DEFAULT_CELL_HEIGHT_PX
+    };
+    (delta_y_px / ch).round() as isize
+}
+
+/// Computes the pixel bounding box of a single grid cell for IME candidate positioning.
+pub fn cursor_cell_bounds(
+    origin: Point<Pixels>,
+    row: usize,
+    col: usize,
+    cell_width_px: f32,
+    cell_height_px: f32,
+) -> Bounds<Pixels> {
+    let cw = if cell_width_px.is_finite() && cell_width_px > 0.0 {
+        cell_width_px
+    } else {
+        DEFAULT_CELL_WIDTH_PX
+    };
+    let ch = if cell_height_px.is_finite() && cell_height_px > 0.0 {
+        cell_height_px
+    } else {
+        DEFAULT_CELL_HEIGHT_PX
+    };
+    let x = origin.x + px(col as f32 * cw);
+    let y = origin.y + px(row as f32 * ch);
+    Bounds::new(point(x, y), size(px(cw), px(ch)))
+}
+
+/// Converts viewport pixel bounds and floating-point cell metrics into `(rows, cols)`.
 ///
-/// Returns `None` when bounds are non-positive, non-finite, or smaller than one cell
-/// (preventing spurious 0x0 or 1x1 resizes before initial layout settles).
+/// Returns `None` when bounds or cell dimensions are non-positive, non-finite, or smaller
+/// than one cell (preventing spurious 0x0 or 1x1 resizes before initial layout settles).
 pub fn bounds_to_grid_size(
     width_px: f32,
     height_px: f32,
-    cell_width_px: u32,
-    cell_height_px: u32,
+    cell_width_px: f32,
+    cell_height_px: f32,
 ) -> Option<(usize, usize)> {
     if !width_px.is_finite()
         || !height_px.is_finite()
+        || !cell_width_px.is_finite()
+        || !cell_height_px.is_finite()
         || width_px <= 0.0
         || height_px <= 0.0
-        || cell_width_px == 0
-        || cell_height_px == 0
+        || cell_width_px <= 0.0
+        || cell_height_px <= 0.0
     {
         return None;
     }
-    let cols = (width_px / cell_width_px as f32).floor() as usize;
-    let rows = (height_px / cell_height_px as f32).floor() as usize;
+    let cols = (width_px / cell_width_px).floor() as usize;
+    let rows = (height_px / cell_height_px).floor() as usize;
     if rows == 0 || cols == 0 {
         return None;
     }
@@ -529,8 +843,277 @@ impl Future for RepaintWaitFuture {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Minimum pointer travel (in pixels) before a single-click press promotes
+/// into an active cell selection drag while still on the same cell.
+const SELECTION_DRAG_THRESHOLD_PX: f32 = 4.0;
+
+/// Maximum number of lines scrolled per mouse-move event during edge drag-scroll.
+const EDGE_DRAG_SCROLL_MAX_LINES: isize = 5;
+
+/// Outcome of routing an IME commit through [`route_ime_commit`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ImeCommitAction {
+    /// Committed text was appended to the Find Bar query (do not forward to PTY).
+    AppendedToFindBar,
+    /// Committed text should be forwarded to the PTY.
+    WriteToPty(Vec<u8>),
+    /// Nothing to forward (empty commit).
+    None,
+}
+
+/// Routes a committed IME string either into the Find Bar query (stripping
+/// carriage returns and newlines and rerunning search) when the Find Bar is
+/// open, or to the PTY when closed.
+fn route_ime_commit(state: &mut TerminalPaneState, text: &str) -> ImeCommitAction {
+    let committed = state.ime.commit(text);
+    if committed.is_empty() {
+        return ImeCommitAction::None;
+    }
+    if state.find_bar.open {
+        let mut q = state.find_bar.query.clone();
+        for ch in committed.chars() {
+            if ch != '\r' && ch != '\n' {
+                q.push(ch);
+            }
+        }
+        state.find_bar.set_query(&q);
+        state.run_search();
+        ImeCommitAction::AppendedToFindBar
+    } else {
+        ImeCommitAction::WriteToPty(committed.into_bytes())
+    }
+}
+
+/// Toggles Find Bar case sensitivity and reruns the active search.
+fn toggle_find_case_sensitive(state: &mut TerminalPaneState) {
+    let next = !state.find_bar.case_sensitive;
+    state.find_bar.set_case_sensitive(next);
+    state.run_search();
+}
+
+/// Pure snapshot of keyboard modifiers used by [`dispatch_key_down`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct KeyModifiersSnapshot {
+    control: bool,
+    alt: bool,
+    shift: bool,
+    platform: bool,
+}
+
+/// Outcome of [`dispatch_key_down`] for a key-down event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum KeyDispatchAction {
+    /// Event was consumed (or suppressed during IME composition / Find Bar focus).
+    Consumed { notify: bool },
+    /// Copy the active selection to the clipboard.
+    CopySelection,
+    /// Paste clipboard text into the Find Bar (if open) or PTY.
+    PasteClipboard,
+    /// Write encoded terminal bytes to the PTY.
+    WriteToPty(Vec<u8>),
+}
+
+/// Pure key-down dispatcher separating IME preedit guard, clipboard/find-bar
+/// shortcuts, Find Bar input trapping, viewport page-scrolling, and PTY encoding.
+fn dispatch_key_down(
+    state: &mut TerminalPaneState,
+    key: &str,
+    key_char: Option<&str>,
+    mods: KeyModifiersSnapshot,
+) -> KeyDispatchAction {
+    // Never dispatch keystrokes while an OS IME composition is active so
+    // candidate-navigation and confirmation keys cannot leak to the PTY.
+    if !state.ime.preedit.is_empty() {
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Explicit Copy action: Cmd+C (macOS) or Ctrl+Shift+C (Linux/Windows).
+    // Keeps automatic select-to-copy opt-in while allowing users to copy selections.
+    if key.eq_ignore_ascii_case("c")
+        && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+    {
+        return KeyDispatchAction::CopySelection;
+    }
+
+    // Explicit Paste action: Cmd+V (macOS) or Ctrl+Shift+V (Linux/Windows).
+    if key.eq_ignore_ascii_case("v")
+        && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
+    {
+        return KeyDispatchAction::PasteClipboard;
+    }
+
+    // Toggle in-pane Find Bar with Cmd+F (macOS) or Ctrl+Shift+F.
+    if key.eq_ignore_ascii_case("f") && (mods.platform || (mods.control && mods.shift)) {
+        if state.find_bar.open {
+            state.find_bar.close();
+        } else {
+            state.find_bar.open();
+        }
+        return KeyDispatchAction::Consumed { notify: true };
+    }
+
+    // Escape closes Find Bar if open.
+    if key == "escape" && state.find_bar.open {
+        state.find_bar.close();
+        return KeyDispatchAction::Consumed { notify: true };
+    }
+
+    // When Find Bar is open, trap all remaining keystrokes so arrows, Tab,
+    // Delete, Ctrl+C, etc. never fall through to the PTY.
+    if state.find_bar.open {
+        if key == "enter" {
+            if mods.shift {
+                state.find_previous_match();
+            } else {
+                state.find_next_match();
+            }
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        if key == "backspace" {
+            let mut q = state.find_bar.query.clone();
+            q.pop();
+            state.find_bar.set_query(&q);
+            state.run_search();
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        // Alt+C toggles case-sensitive search inside the Find Bar.
+        if key.eq_ignore_ascii_case("c") && mods.alt && !mods.control && !mods.platform {
+            toggle_find_case_sensitive(state);
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        if !mods.control && !mods.platform {
+            if let Some(ch) = key_char {
+                let mut q = state.find_bar.query.clone();
+                let mut appended = false;
+                for c in ch.chars() {
+                    if c != '\r' && c != '\n' {
+                        q.push(c);
+                        appended = true;
+                    }
+                }
+                if appended {
+                    state.find_bar.set_query(&q);
+                    state.run_search();
+                    return KeyDispatchAction::Consumed { notify: true };
+                }
+            }
+        }
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Shift+PageUp / Shift+PageDown scroll the primary screen viewport by one page
+    // and leave the alternate screen untouched.
+    if mods.shift
+        && !mods.control
+        && !mods.alt
+        && !mods.platform
+        && (key == "pageup" || key == "pagedown")
+    {
+        if !state.is_alt_screen() {
+            let delta_pages = if key == "pageup" { 1 } else { -1 };
+            state.scroll_page(delta_pages);
+            return KeyDispatchAction::Consumed { notify: true };
+        }
+        return KeyDispatchAction::Consumed { notify: false };
+    }
+
+    // Ordinary terminal keystrokes -> PTY.
+    let bytes = encode_key_to_pty(
+        key,
+        key_char,
+        mods.control,
+        mods.alt,
+        mods.shift,
+        mods.platform,
+        state.app_cursor_mode(),
+    );
+    match bytes {
+        Some(payload) => KeyDispatchAction::WriteToPty(payload),
+        None => KeyDispatchAction::Consumed { notify: false },
+    }
+}
+
+/// Returns `true` when pointer motion from a single-click anchor has either
+/// entered a different grid cell or travelled at least [`SELECTION_DRAG_THRESHOLD_PX`].
+fn should_promote_pending_drag(
+    anchor: GridPoint,
+    down_x: f32,
+    down_y: f32,
+    cur_point: GridPoint,
+    cur_x: f32,
+    cur_y: f32,
+) -> bool {
+    if cur_point != anchor {
+        return true;
+    }
+    let dx = cur_x - down_x;
+    let dy = cur_y - down_y;
+    (dx * dx + dy * dy) >= (SELECTION_DRAG_THRESHOLD_PX * SELECTION_DRAG_THRESHOLD_PX)
+}
+
+/// Computes the clamped scrollback line delta (positive = up into history,
+/// negative = down toward live output) when a selection drag moves above or
+/// below the terminal viewport bounds on the primary screen.
+///
+/// Returns `0` inside the viewport, on the alternate screen, or for degenerate bounds.
+fn edge_drag_scroll_delta(
+    pointer_y: f32,
+    bounds_top: f32,
+    bounds_height: f32,
+    cell_height_px: f32,
+    is_alt_screen: bool,
+) -> isize {
+    if is_alt_screen
+        || !pointer_y.is_finite()
+        || !bounds_top.is_finite()
+        || !bounds_height.is_finite()
+        || bounds_height <= 0.0
+    {
+        return 0;
+    }
+    let bounds_bottom = bounds_top + bounds_height;
+    let cell_h = if cell_height_px.is_finite() && cell_height_px > 0.0 {
+        cell_height_px
+    } else {
+        DEFAULT_CELL_HEIGHT_PX
+    };
+    if pointer_y < bounds_top {
+        let overshoot = bounds_top - pointer_y;
+        let lines = (overshoot / cell_h).ceil() as isize;
+        lines.clamp(1, EDGE_DRAG_SCROLL_MAX_LINES)
+    } else if pointer_y > bounds_bottom {
+        let overshoot = pointer_y - bounds_bottom;
+        let lines = (overshoot / cell_h).ceil() as isize;
+        -lines.clamp(1, EDGE_DRAG_SCROLL_MAX_LINES)
+    } else {
+        0
+    }
+}
+
+fn pixel_to_grid_with_state(
+    state: &TerminalPaneState,
+    last_bounds: Bounds<Pixels>,
+    pos: Point<Pixels>,
+) -> GridPoint {
+    let (cell_w, cell_h) = effective_cell_metrics(state);
+    let rel_x = f32::from(pos.x - last_bounds.origin.x);
+    let rel_y = f32::from(pos.y - last_bounds.origin.y);
+    let (col, screen_row) =
+        pixel_offset_to_cell(rel_x, rel_y, cell_w, cell_h, state.cols(), state.rows());
+    let offset = state.display_offset() as i32;
+    GridPoint {
+        line: (screen_row as i32) - offset,
+        col,
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
 enum SelectionDragMode {
+    PendingCell {
+        anchor: GridPoint,
+        down_x: f32,
+        down_y: f32,
+    },
     Cell(GridPoint),
     Word(SelectionRange),
     Line(SelectionRange),
@@ -548,6 +1131,8 @@ pub struct TerminalPaneView {
     mouse_reported_down: Option<MouseButton>,
     last_mouse_cell: Option<(usize, usize)>,
     last_bounds: Bounds<Pixels>,
+    font_config: TerminalFontConfig,
+    cell_metrics_cache: Option<(CellMetricsCacheKey, MeasuredCellMetrics)>,
 }
 
 impl TerminalPaneView {
@@ -646,7 +1231,39 @@ impl TerminalPaneView {
             mouse_reported_down: None,
             last_mouse_cell: None,
             last_bounds: Bounds::default(),
+            font_config: TerminalFontConfig::default(),
+            cell_metrics_cache: None,
         }
+    }
+
+    /// Configures an explicit monospace font family/fallback list and font size
+    /// for this pane, invalidating any cached cell metrics.
+    pub fn with_font_config(mut self, font_config: TerminalFontConfig) -> Self {
+        self.font_config = font_config;
+        self.cell_metrics_cache = None;
+        self
+    }
+
+    /// Measures and caches monospace cell metrics for the active font, size, and
+    /// display scale factor, syncing the floating-point dimensions into `TerminalPaneState`.
+    fn sync_cell_metrics(
+        &mut self,
+        text_system: &TextSystem,
+        scale_factor: f32,
+    ) -> MeasuredCellMetrics {
+        let key = CellMetricsCacheKey::new(&self.font_config, scale_factor);
+        if let Some((cached_key, cached_metrics)) = &self.cell_metrics_cache {
+            if cached_key == &key {
+                return cached_metrics.clone();
+            }
+        }
+        let metrics = measure_monospace_cell_metrics(text_system, &self.font_config, scale_factor);
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.set_cell_metrics(metrics.cell_width_px, metrics.cell_height_px);
+        }
+        self.cell_metrics_cache = Some((key, metrics.clone()));
+        metrics
     }
 
     fn handle_bounds_resize(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -694,27 +1311,16 @@ impl TerminalPaneView {
 
     fn pixel_to_grid(&self, pos: Point<Pixels>) -> GridPoint {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
-        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
-        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
-        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
-        let screen_row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
-        let offset = state.display_offset() as i32;
-        GridPoint {
-            line: (screen_row as i32) - offset,
-            col,
-        }
+        pixel_to_grid_with_state(&state, self.last_bounds, pos)
     }
 
     fn pixel_to_screen_cell_1based(&self, pos: Point<Pixels>) -> (usize, usize) {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
-        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
-        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
-        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
-        let row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
+        let (cell_w, cell_h) = effective_cell_metrics(&state);
+        let rel_x = f32::from(pos.x - self.last_bounds.origin.x);
+        let rel_y = f32::from(pos.y - self.last_bounds.origin.y);
+        let (col, row) =
+            pixel_offset_to_cell(rel_x, rel_y, cell_w, cell_h, state.cols(), state.rows());
         (col + 1, row + 1)
     }
 
@@ -725,153 +1331,71 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let mods = event.keystroke.modifiers;
-
-        // Explicit Copy action: Cmd+C (macOS) or Ctrl+Shift+C (Linux/Windows).
-        // Keeps automatic select-to-copy opt-in while allowing users to copy selections.
-        if key.eq_ignore_ascii_case("c")
-            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
-        {
-            let selected = {
-                let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                state.selected_text()
-            };
-            if let Some(text) = selected.filter(|s| !s.is_empty()) {
-                cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
-            }
-            return;
-        }
-
-        // Explicit Paste action: Cmd+V (macOS) or Ctrl+Shift+V (Linux/Windows).
-        // Pastes into the find bar when open; otherwise forwards to PTY with
-        // bracketed-paste framing and embedded ESC[201~ sanitization.
-        if key.eq_ignore_ascii_case("v")
-            && ((mods.platform && !mods.control) || (mods.control && mods.shift && !mods.platform))
-        {
-            let Some(text) = cx
-                .read_from_clipboard()
-                .and_then(|item| item.text())
-                .filter(|s| !s.is_empty())
-            else {
-                return;
-            };
-
-            let (find_open, bracketed_paste) = {
-                let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-                if state.find_bar.open {
-                    let mut q = state.find_bar.query.clone();
-                    for ch in text.chars() {
-                        if ch != '\r' && ch != '\n' {
-                            q.push(ch);
-                        }
-                    }
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    (true, false)
-                } else {
-                    (false, state.bracketed_paste_mode())
-                }
-            };
-
-            if find_open {
-                cx.notify();
-            } else {
-                let payload = encode_paste_to_pty(&text, bracketed_paste);
-                if !payload.is_empty() {
-                    (self.pty_write)(&payload);
-                }
-            }
-            return;
-        }
-
-        // Toggle in-pane Find Bar with Cmd+F (macOS) or Ctrl+Shift+F.
-        if key.eq_ignore_ascii_case("f") && (mods.platform || (mods.control && mods.shift)) {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                state.find_bar.close();
-            } else {
-                state.find_bar.open();
-            }
-            cx.notify();
-            return;
-        }
-
-        // Escape closes Find Bar if open.
-        if key == "escape" {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                state.find_bar.close();
-                cx.notify();
-                return;
-            }
-        }
-
-        // When Find Bar is open, Enter / Shift+Enter navigate matches.
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if state.find_bar.open {
-                if key == "enter" {
-                    if mods.shift {
-                        state.find_previous_match();
-                    } else {
-                        state.find_next_match();
-                    }
-                    cx.notify();
-                    return;
-                }
-                if key == "backspace" {
-                    let mut q = state.find_bar.query.clone();
-                    q.pop();
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    cx.notify();
-                    return;
-                }
-                if let Some(ch) = &event.keystroke.key_char {
-                    let mut q = state.find_bar.query.clone();
-                    q.push_str(ch);
-                    state.find_bar.set_query(&q);
-                    state.run_search();
-                    cx.notify();
-                    return;
-                }
-            }
-        }
-
-        // Shift+PageUp / Shift+PageDown scroll the primary screen viewport by one page
-        // and leave the alternate screen untouched.
-        if mods.shift
-            && !mods.control
-            && !mods.alt
-            && !mods.platform
-            && (key == "pageup" || key == "pagedown")
-        {
-            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            if !state.is_alt_screen() {
-                let delta_pages = if key == "pageup" { 1 } else { -1 };
-                state.scroll_page(delta_pages);
-                cx.notify();
-            }
-            return;
-        }
-
-        // Ordinary terminal keystrokes -> PTY.
-        let app_cursor = {
-            let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.app_cursor_mode()
+        let mods = KeyModifiersSnapshot {
+            control: event.keystroke.modifiers.control,
+            alt: event.keystroke.modifiers.alt,
+            shift: event.keystroke.modifiers.shift,
+            platform: event.keystroke.modifiers.platform,
         };
-        let bytes = encode_key_to_pty(
-            key,
-            event.keystroke.key_char.as_deref(),
-            mods.control,
-            mods.alt,
-            mods.shift,
-            mods.platform,
-            app_cursor,
-        );
 
-        if let Some(payload) = bytes {
-            (self.pty_write)(&payload);
+        let action = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            dispatch_key_down(&mut state, key, event.keystroke.key_char.as_deref(), mods)
+        };
+
+        match action {
+            KeyDispatchAction::Consumed { notify } => {
+                if notify {
+                    cx.notify();
+                }
+            }
+            KeyDispatchAction::CopySelection => {
+                let selected = {
+                    let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    state.selected_text()
+                };
+                if let Some(text) = selected.filter(|s| !s.is_empty()) {
+                    cx.write_to_clipboard(gpui::ClipboardItem::new_string(text));
+                }
+            }
+            KeyDispatchAction::PasteClipboard => {
+                let Some(text) = cx
+                    .read_from_clipboard()
+                    .and_then(|item| item.text())
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+
+                let (find_open, bracketed_paste) = {
+                    let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+                    if state.find_bar.open {
+                        let mut q = state.find_bar.query.clone();
+                        for ch in text.chars() {
+                            if ch != '\r' && ch != '\n' {
+                                q.push(ch);
+                            }
+                        }
+                        state.find_bar.set_query(&q);
+                        state.run_search();
+                        (true, false)
+                    } else {
+                        (false, state.bracketed_paste_mode())
+                    }
+                };
+
+                if find_open {
+                    cx.notify();
+                } else {
+                    let payload = encode_paste_to_pty(&text, bracketed_paste);
+                    if !payload.is_empty() {
+                        (self.pty_write)(&payload);
+                    }
+                }
+            }
+            KeyDispatchAction::WriteToPty(payload) => {
+                (self.pty_write)(&payload);
+            }
         }
     }
 
@@ -886,8 +1410,8 @@ impl TerminalPaneView {
             let lines = match event.delta {
                 ScrollDelta::Lines(delta) => delta.y.round() as isize,
                 ScrollDelta::Pixels(delta) => {
-                    let cell_h = (state.cell_height_px as f32).max(1.0);
-                    (f32::from(delta.y) / cell_h).round() as isize
+                    let (_, cell_h) = effective_cell_metrics(&state);
+                    scroll_pixel_delta_to_lines(f32::from(delta.y), cell_h)
                 }
             };
             let forward_sgr =
@@ -975,8 +1499,12 @@ impl TerminalPaneView {
                         .on_selection_change(sel_text.as_deref());
                 }
                 _ => {
-                    self.selection_drag = Some(SelectionDragMode::Cell(pt));
-                    state.set_selection(Some(SelectionRange::ordered(pt, pt)));
+                    self.selection_drag = Some(SelectionDragMode::PendingCell {
+                        anchor: pt,
+                        down_x: f32::from(event.position.x),
+                        down_y: f32::from(event.position.y),
+                    });
+                    state.set_selection(None);
                 }
             }
             cx.notify();
@@ -990,10 +1518,48 @@ impl TerminalPaneView {
         cx: &mut Context<Self>,
     ) {
         if let Some(drag_mode) = self.selection_drag {
-            let cur = self.pixel_to_grid(event.position);
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            let range = match drag_mode {
-                SelectionDragMode::Cell(anchor) => SelectionRange::ordered(anchor, cur),
+            let active_mode = match drag_mode {
+                SelectionDragMode::PendingCell {
+                    anchor,
+                    down_x,
+                    down_y,
+                } => {
+                    let cur_before_scroll =
+                        pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+                    if !should_promote_pending_drag(
+                        anchor,
+                        down_x,
+                        down_y,
+                        cur_before_scroll,
+                        f32::from(event.position.x),
+                        f32::from(event.position.y),
+                    ) {
+                        return;
+                    }
+                    let promoted = SelectionDragMode::Cell(anchor);
+                    self.selection_drag = Some(promoted);
+                    promoted
+                }
+                other => other,
+            };
+
+            let scroll_delta = edge_drag_scroll_delta(
+                f32::from(event.position.y),
+                f32::from(self.last_bounds.origin.y),
+                f32::from(self.last_bounds.size.height),
+                state.cell_height_px,
+                state.is_alt_screen(),
+            );
+            if scroll_delta != 0 {
+                state.scroll_lines(scroll_delta);
+            }
+
+            let cur = pixel_to_grid_with_state(&state, self.last_bounds, event.position);
+            let range = match active_mode {
+                SelectionDragMode::PendingCell { anchor, .. } | SelectionDragMode::Cell(anchor) => {
+                    SelectionRange::ordered(anchor, cur)
+                }
                 SelectionDragMode::Word(anchor_word) => {
                     let cur_word = state.word_selection_at(cur);
                     SelectionRange {
@@ -1014,6 +1580,7 @@ impl TerminalPaneView {
             let _ = state
                 .select_to_copy
                 .on_selection_change(sel_text.as_deref());
+            drop(state);
             cx.notify();
             return;
         }
@@ -1153,12 +1720,12 @@ impl EntityInputHandler for TerminalPaneView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let committed = {
+        let action = {
             let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-            state.ime.commit(text)
+            route_ime_commit(&mut state, text)
         };
-        if !committed.is_empty() {
-            (self.pty_write)(committed.as_bytes());
+        if let ImeCommitAction::WriteToPty(payload) = action {
+            (self.pty_write)(&payload);
         }
         cx.notify();
     }
@@ -1185,14 +1752,13 @@ impl EntityInputHandler for TerminalPaneView {
     ) -> Option<Bounds<Pixels>> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (row, col) = state.cursor_point();
-        let x = element_bounds.origin.x + px((col as u32 * state.cell_width_px) as f32);
-        let y = element_bounds.origin.y + px((row as u32 * state.cell_height_px) as f32);
-        Some(Bounds::new(
-            point(x, y),
-            size(
-                px(state.cell_width_px as f32),
-                px(state.cell_height_px as f32),
-            ),
+        let (cell_w, cell_h) = effective_cell_metrics(&state);
+        Some(cursor_cell_bounds(
+            element_bounds.origin,
+            row,
+            col,
+            cell_w,
+            cell_h,
         ))
     }
 
@@ -1209,7 +1775,7 @@ impl EntityInputHandler for TerminalPaneView {
 
 impl Render for TerminalPaneView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (find_open, find_summary, scrolled_back, session_status) = {
+        let (find_open, find_case_sensitive, find_query_and_counts, scrolled_back, session_status) = {
             let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
             let count = state.find_bar.matches.len();
             let active = state.find_bar.active_index.map(|i| i + 1).unwrap_or(0);
@@ -1218,15 +1784,11 @@ impl Render for TerminalPaneView {
             } else {
                 count.to_string()
             };
-            let mode = if state.find_bar.case_sensitive {
-                "Aa"
-            } else {
-                "aa"
-            };
-            let summary = format!("Find [{mode}]: {} ({active}/{cap})", state.find_bar.query);
+            let query_and_counts = format!(": {} ({active}/{cap})", state.find_bar.query);
             (
                 state.find_bar.open,
-                summary,
+                state.find_bar.case_sensitive,
+                query_and_counts,
                 state.is_scrolled_back(),
                 state.session_status.clone(),
             )
@@ -1247,6 +1809,8 @@ impl Render for TerminalPaneView {
             .flex_col()
             .bg(rgb(0x0d1117))
             .text_color(rgb(0xe6edf3))
+            .font_family(self.font_config.family.clone())
+            .text_size(px(self.font_config.size_px))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
@@ -1258,13 +1822,43 @@ impl Render for TerminalPaneView {
             .on_mouse_up(MouseButton::Right, cx.listener(Self::handle_mouse_up));
 
         if find_open {
+            let (badge_label, badge_bg, badge_fg) = if find_case_sensitive {
+                ("[Aa]", rgb(0x1f6feb), rgb(0xffffff))
+            } else {
+                ("[aa]", rgb(0x21262d), rgb(0x8b949e))
+            };
+            let case_badge = div()
+                .id("waylode-find-case-toggle")
+                .px_1()
+                .rounded_sm()
+                .bg(badge_bg)
+                .text_color(badge_fg)
+                .cursor_pointer()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _event, _window, cx| {
+                        cx.stop_propagation();
+                        {
+                            let mut state = this.state.lock().unwrap_or_else(|p| p.into_inner());
+                            toggle_find_case_sensitive(&mut state);
+                        }
+                        cx.notify();
+                    }),
+                )
+                .child(badge_label);
+
             root = root.child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
                     .px_3()
                     .py_1()
                     .bg(rgb(0x161b22))
                     .text_color(rgb(0xe6edf3))
-                    .child(SharedString::from(find_summary)),
+                    .child("Find ")
+                    .child(case_badge)
+                    .child(SharedString::from(find_query_and_counts)),
             );
         }
 
@@ -1303,6 +1897,8 @@ pub struct TerminalGridElement {
 
 pub struct TerminalGridPrepaint {
     snapshot: StyledViewportSnapshot,
+    font: Font,
+    font_size_px: f32,
     cell_w: f32,
     cell_h: f32,
     ime_preedit: String,
@@ -1339,17 +1935,23 @@ impl Element for TerminalGridElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
-        self.view.update(cx, |view, cx| {
+        let scale_factor = window.scale_factor();
+        let text_system = window.text_system();
+        let metrics = self.view.update(cx, |view, cx| {
+            let metrics = view.sync_cell_metrics(text_system, scale_factor);
             view.handle_bounds_resize(bounds, cx);
+            metrics
         });
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         TerminalGridPrepaint {
             snapshot: state.styled_viewport_snapshot(),
-            cell_w: state.cell_width_px as f32,
-            cell_h: state.cell_height_px as f32,
+            font: metrics.font,
+            font_size_px: metrics.font_size_px,
+            cell_w: metrics.cell_width_px,
+            cell_h: metrics.cell_height_px,
             ime_preedit: state.ime.preedit.clone(),
         }
     }
@@ -1414,61 +2016,69 @@ impl Element for TerminalGridElement {
             window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
         }
 
-        // 5. Contiguous styled TextRun spans per row.
-        let base_font = window.text_style().font();
-        let font_size = px(12.0);
+        // 5. Column-anchored styled TextRun spans per row.
+        //    Contiguous single-width runs stay batched in one `shape_line` call with
+        //    `force_width: Some(px(cell_w))`, while wide glyphs and zero-width clusters
+        //    paint at exact `bounds.origin.x + col * cell_w` origins.
+        let base_font = prepaint.font.clone();
+        let font_size = px(prepaint.font_size_px);
+        let cell_width = px(prepaint.cell_w);
+        let cell_height = px(prepaint.cell_h);
         let mut runs_buf: Vec<TextRun> = Vec::new();
 
         for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
-            if row.text.is_empty() || row.spans.is_empty() {
+            if row.runs.is_empty() {
                 continue;
             }
-            let origin = point(
-                bounds.origin.x,
-                bounds.origin.y + px(row_idx as f32 * prepaint.cell_h),
-            );
-            runs_buf.clear();
-            for span in &row.spans {
-                let fg = rgb_to_hsla(span.style.fg);
-                let mut font = base_font.clone();
-                if span.style.bold {
-                    font.weight = FontWeight::BOLD;
+            let row_y = bounds.origin.y + px(row_idx as f32 * prepaint.cell_h);
+            for anchored in &row.runs {
+                if anchored.text.is_empty() || anchored.spans.is_empty() {
+                    continue;
                 }
-                if span.style.italic {
-                    font.style = FontStyle::Italic;
+                let origin = point(
+                    bounds.origin.x + px(anchored.start_col as f32 * prepaint.cell_w),
+                    row_y,
+                );
+                runs_buf.clear();
+                for span in &anchored.spans {
+                    let fg = rgb_to_hsla(span.style.fg);
+                    let mut font = base_font.clone();
+                    if span.style.bold {
+                        font.weight = FontWeight::BOLD;
+                    }
+                    if span.style.italic {
+                        font.style = FontStyle::Italic;
+                    }
+                    let underline = span.style.underline.then_some(UnderlineStyle {
+                        thickness: px(1.0),
+                        color: Some(fg),
+                        wavy: span.style.undercurl,
+                    });
+                    let strikethrough = span.style.strikeout.then_some(StrikethroughStyle {
+                        thickness: px(1.0),
+                        color: Some(fg),
+                    });
+                    runs_buf.push(TextRun {
+                        len: span.byte_len(),
+                        font,
+                        color: fg,
+                        background_color: None,
+                        underline,
+                        strikethrough,
+                    });
                 }
-                let underline = span.style.underline.then_some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                    wavy: span.style.undercurl,
-                });
-                let strikethrough = span.style.strikeout.then_some(StrikethroughStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                });
-                runs_buf.push(TextRun {
-                    len: span.byte_len(),
-                    font,
-                    color: fg,
-                    background_color: None,
-                    underline,
-                    strikethrough,
-                });
+                let force_width = match anchored.kind {
+                    TextRunKind::SingleWidth => Some(cell_width),
+                    TextRunKind::AnchoredCluster => None,
+                };
+                let shaped = window.text_system().shape_line(
+                    SharedString::from(anchored.text.clone()),
+                    font_size,
+                    &runs_buf,
+                    force_width,
+                );
+                let _ = shaped.paint(origin, cell_height, TextAlign::Left, None, window, cx);
             }
-            let shaped = window.text_system().shape_line(
-                SharedString::from(row.text.clone()),
-                font_size,
-                &runs_buf,
-                None,
-            );
-            let _ = shaped.paint(
-                origin,
-                px(prepaint.cell_h),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
         }
 
         // 6. Paint cursor block when visible inside the current viewport.
@@ -1774,16 +2384,173 @@ mod tests {
 
     #[test]
     fn bounds_to_grid_size_converts_pixels_and_rejects_degenerate_bounds() {
-        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8, 16), Some((24, 80)));
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8.0, 16.0), Some((24, 80)));
         // Fractional remainders floor cleanly to exact whole cells.
-        assert_eq!(bounds_to_grid_size(647.9, 399.9, 8, 16), Some((24, 80)));
-        assert_eq!(bounds_to_grid_size(800.0, 480.0, 8, 16), Some((30, 100)));
+        assert_eq!(bounds_to_grid_size(647.9, 399.9, 8.0, 16.0), Some((24, 80)));
+        assert_eq!(
+            bounds_to_grid_size(800.0, 480.0, 8.0, 16.0),
+            Some((30, 100))
+        );
+        // Fractional floating-point cell metrics convert accurately.
+        assert_eq!(bounds_to_grid_size(600.0, 310.0, 7.5, 15.5), Some((20, 80)));
+        assert_eq!(bounds_to_grid_size(607.4, 325.4, 7.5, 15.5), Some((20, 80)));
         // Degenerate or sub-cell bounds return None.
-        assert_eq!(bounds_to_grid_size(0.0, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(7.0, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(640.0, 15.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(f32::NAN, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(640.0, 384.0, 0, 16), None);
+        assert_eq!(bounds_to_grid_size(0.0, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(7.0, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 15.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(f32::NAN, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 0.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, -7.5, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 7.5, f32::INFINITY), None);
+    }
+
+    #[test]
+    fn fractional_cell_metrics_align_hit_testing_scroll_and_ime_bounds() {
+        let cell_w = 7.5_f32;
+        let cell_h = 15.5_f32;
+
+        // Pixel hit-testing at exact fractional cell boundaries.
+        assert_eq!(
+            pixel_offset_to_cell(0.0, 0.0, cell_w, cell_h, 80, 24),
+            (0, 0)
+        );
+        assert_eq!(
+            pixel_offset_to_cell(7.49, 15.49, cell_w, cell_h, 80, 24),
+            (0, 0)
+        );
+        assert_eq!(
+            pixel_offset_to_cell(7.5, 15.5, cell_w, cell_h, 80, 24),
+            (1, 1)
+        );
+        assert_eq!(
+            pixel_offset_to_cell(
+                10.0 * cell_w + 1.0,
+                5.0 * cell_h + 2.0,
+                cell_w,
+                cell_h,
+                80,
+                24
+            ),
+            (10, 5)
+        );
+        // Out-of-bounds offsets clamp cleanly.
+        assert_eq!(
+            pixel_offset_to_cell(-20.0, 9999.0, cell_w, cell_h, 80, 24),
+            (0, 23)
+        );
+
+        // Scroll wheel pixel deltas use measured fractional cell height.
+        assert_eq!(scroll_pixel_delta_to_lines(15.5, cell_h), 1);
+        assert_eq!(scroll_pixel_delta_to_lines(-46.5, cell_h), -3);
+        assert_eq!(scroll_pixel_delta_to_lines(4.0, cell_h), 0);
+
+        // IME cursor bounds align with exact col * cell_w and row * cell_h.
+        let origin = point(px(12.0), px(20.0));
+        let bounds = cursor_cell_bounds(origin, 4, 10, cell_w, cell_h);
+        assert!((f32::from(bounds.origin.x) - (12.0 + 10.0 * cell_w)).abs() < 1e-4);
+        assert!((f32::from(bounds.origin.y) - (20.0 + 4.0 * cell_h)).abs() < 1e-4);
+        assert!((f32::from(bounds.size.width) - cell_w).abs() < 1e-4);
+        assert!((f32::from(bounds.size.height) - cell_h).abs() < 1e-4);
+    }
+
+    #[test]
+    fn gpui_text_system_measures_monospace_metrics_and_aligns_anchored_runs() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        let window_text_system = gpui::WindowTextSystem::new(Arc::clone(&text_system));
+
+        let cfg_13 = TerminalFontConfig::default();
+        let m_13_1x = measure_monospace_cell_metrics(&text_system, &cfg_13, 1.0);
+        assert!(m_13_1x.cell_width_px.is_finite() && m_13_1x.cell_width_px > 0.0);
+        assert!(m_13_1x.cell_height_px.is_finite() && m_13_1x.cell_height_px >= cfg_13.size_px);
+
+        // Larger font size produces strictly larger measured cell metrics (no hardcoded 8x16).
+        let cfg_20 = TerminalFontConfig::with_overrides(None, Some(20.0));
+        let m_20_1x = measure_monospace_cell_metrics(&text_system, &cfg_20, 1.0);
+        assert!(
+            m_20_1x.cell_width_px > m_13_1x.cell_width_px,
+            "20px cell width ({}) should exceed 13px cell width ({})",
+            m_20_1x.cell_width_px,
+            m_13_1x.cell_width_px
+        );
+        assert!(
+            m_20_1x.cell_height_px > m_13_1x.cell_height_px,
+            "20px cell height ({}) should exceed 13px cell height ({})",
+            m_20_1x.cell_height_px,
+            m_13_1x.cell_height_px
+        );
+
+        // Cache keys distinguish font family, font size, and HiDPI scale factor.
+        let k_1x = CellMetricsCacheKey::new(&cfg_13, 1.0);
+        let k_2x = CellMetricsCacheKey::new(&cfg_13, 2.0);
+        let k_20 = CellMetricsCacheKey::new(&cfg_20, 1.0);
+        assert_ne!(k_1x, k_2x);
+        assert_ne!(k_1x, k_20);
+
+        // HiDPI 2x scale measurement succeeds and snaps to 0.5px logical increments.
+        let m_13_2x = measure_monospace_cell_metrics(&text_system, &cfg_13, 2.0);
+        assert!(((m_13_2x.cell_width_px * 2.0).fract()).abs() < 1e-4);
+        assert!(((m_13_2x.cell_height_px * 2.0).fract()).abs() < 1e-4);
+
+        // Verify SingleWidth run shaping with `force_width: Some(px(cell_w))` aligns every
+        // ASCII & box-drawing glyph to its exact column multiple.
+        let sample = "┌──OK──┐";
+        let run = TextRun {
+            len: sample.len(),
+            font: m_13_1x.font.clone(),
+            color: hsla(0.0, 0.0, 1.0, 1.0),
+            background_color: None,
+            underline: None,
+            strikethrough: None,
+        };
+        let shaped = window_text_system.shape_line(
+            SharedString::from(sample),
+            px(m_13_1x.font_size_px),
+            &[run],
+            Some(px(m_13_1x.cell_width_px)),
+        );
+        let glyph_xs: Vec<f32> = shaped
+            .runs
+            .iter()
+            .flat_map(|r| r.glyphs.iter().map(|g| f32::from(g.position.x)))
+            .collect();
+        assert_eq!(glyph_xs.len(), sample.chars().count());
+        for (col, actual_x) in glyph_xs.iter().enumerate() {
+            let expected_x = col as f32 * m_13_1x.cell_width_px;
+            assert!(
+                (actual_x - expected_x).abs() <= 1.0,
+                "col {col}: shaped x {actual_x} drifted from expected {expected_x} (cell_w={})",
+                m_13_1x.cell_width_px
+            );
+        }
+
+        // Verify mixed ASCII + CJK + emoji row anchors each run to exact col * cell_w.
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        pane.set_cell_metrics(m_13_1x.cell_width_px, m_13_1x.cell_height_px);
+        pane.feed("a世b🚀c".as_bytes());
+        let snap = pane.styled_viewport_snapshot();
+        let row = &snap.rows[0];
+        let origins: Vec<(usize, &str, f32)> = row
+            .runs
+            .iter()
+            .map(|r| {
+                (
+                    r.start_col,
+                    r.text.as_str(),
+                    r.start_col as f32 * m_13_1x.cell_width_px,
+                )
+            })
+            .collect();
+        assert_eq!(
+            origins,
+            vec![
+                (0, "a", 0.0 * m_13_1x.cell_width_px),
+                (1, "世", 1.0 * m_13_1x.cell_width_px),
+                (3, "b", 3.0 * m_13_1x.cell_width_px),
+                (4, "🚀", 4.0 * m_13_1x.cell_width_px),
+                (6, "c", 6.0 * m_13_1x.cell_width_px),
+            ]
+        );
     }
 
     #[test]
@@ -1897,5 +2664,214 @@ mod tests {
         signal.close();
         let mut fut3 = signal.wait();
         assert_eq!(Pin::new(&mut fut3).poll(&mut cx), Poll::Ready(false));
+    }
+
+    #[test]
+    fn route_ime_commit_targets_find_bar_when_open_and_pty_when_closed() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.feed(b"hello \xe6\x97\xa5\xe6\x9c\xac\xe8\xaa\x9e world\r\n");
+
+        // Closed Find Bar: committed IME text goes straight to PTY and clears preedit.
+        state.ime.set_marked("nihon", None);
+        assert_eq!(
+            route_ime_commit(&mut state, "日本語"),
+            ImeCommitAction::WriteToPty("日本語".as_bytes().to_vec())
+        );
+        assert!(state.ime.preedit.is_empty());
+        assert!(state.find_bar.query.is_empty());
+
+        // Open Find Bar: committed IME text strips \r/\n, appends to query, reruns search,
+        // and never writes to PTY.
+        state.find_bar.open();
+        state.ime.set_marked("nihongo", None);
+        assert_eq!(
+            route_ime_commit(&mut state, "日本\r\n語"),
+            ImeCommitAction::AppendedToFindBar
+        );
+        assert!(state.ime.preedit.is_empty());
+        assert_eq!(state.find_bar.query, "日本語");
+        assert_eq!(state.find_bar.matches.len(), 1);
+
+        // Empty commit is a no-op.
+        assert_eq!(route_ime_commit(&mut state, ""), ImeCommitAction::None);
+    }
+
+    #[test]
+    fn dispatch_key_down_blocks_keys_during_ime_preedit() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.ime.set_marked("かんじ", None);
+
+        for (key, key_char, mods) in [
+            ("enter", None, KeyModifiersSnapshot::default()),
+            ("escape", None, KeyModifiersSnapshot::default()),
+            ("backspace", None, KeyModifiersSnapshot::default()),
+            ("down", None, KeyModifiersSnapshot::default()),
+            (
+                "c",
+                None,
+                KeyModifiersSnapshot {
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+            ("a", Some("a"), KeyModifiersSnapshot::default()),
+        ] {
+            assert_eq!(
+                dispatch_key_down(&mut state, key, key_char, mods),
+                KeyDispatchAction::Consumed { notify: false },
+                "key {key} should be suppressed while IME preedit is active"
+            );
+        }
+
+        // Clearing preedit restores normal PTY dispatch.
+        state.ime.commit("漢字");
+        assert_eq!(
+            dispatch_key_down(&mut state, "enter", None, KeyModifiersSnapshot::default()),
+            KeyDispatchAction::WriteToPty(b"\r".to_vec())
+        );
+    }
+
+    #[test]
+    fn dispatch_key_down_traps_unhandled_keys_and_toggles_case_in_find_bar() {
+        let mut state = TerminalPaneState::new(10, 40, false, Some(100));
+        state.feed(b"Alpha alpha ALPHA\r\n");
+        state.find_bar.open();
+        state.find_bar.set_query("Alpha");
+        state.run_search();
+        assert!(!state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.matches.len(), 3);
+
+        // Arrows, Tab, Delete, and Ctrl+C stay trapped and never leak to PTY.
+        for (key, mods) in [
+            ("up", KeyModifiersSnapshot::default()),
+            ("down", KeyModifiersSnapshot::default()),
+            ("left", KeyModifiersSnapshot::default()),
+            ("right", KeyModifiersSnapshot::default()),
+            ("tab", KeyModifiersSnapshot::default()),
+            ("delete", KeyModifiersSnapshot::default()),
+            (
+                "c",
+                KeyModifiersSnapshot {
+                    control: true,
+                    ..Default::default()
+                },
+            ),
+        ] {
+            assert_eq!(
+                dispatch_key_down(&mut state, key, None, mods),
+                KeyDispatchAction::Consumed { notify: false },
+                "key {key} must not leak to PTY while Find Bar is open"
+            );
+        }
+
+        // Alt+C (including macOS Option+C non-ASCII key_char) toggles case sensitivity
+        // and reruns search without mutating the query.
+        let alt_mods = KeyModifiersSnapshot {
+            alt: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_key_down(&mut state, "c", Some("ç"), alt_mods),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.query, "Alpha");
+        assert_eq!(state.find_bar.matches.len(), 1);
+
+        // Toggling again via helper restores case-insensitive matches.
+        toggle_find_case_sensitive(&mut state);
+        assert!(!state.find_bar.case_sensitive);
+        assert_eq!(state.find_bar.matches.len(), 3);
+
+        // Cmd+F closes the Find Bar cleanly.
+        assert_eq!(
+            dispatch_key_down(
+                &mut state,
+                "f",
+                Some("f"),
+                KeyModifiersSnapshot {
+                    platform: true,
+                    ..Default::default()
+                }
+            ),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+
+        // Ctrl+Shift+F re-opens and closes the Find Bar cleanly.
+        let ctrl_shift = KeyModifiersSnapshot {
+            control: true,
+            shift: true,
+            ..Default::default()
+        };
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(state.find_bar.open);
+        assert_eq!(
+            dispatch_key_down(&mut state, "f", None, ctrl_shift),
+            KeyDispatchAction::Consumed { notify: true }
+        );
+        assert!(!state.find_bar.open);
+    }
+
+    #[test]
+    fn pending_drag_requires_cell_change_or_four_pixel_threshold() {
+        let anchor = GridPoint { line: 2, col: 5 };
+        // Sub-threshold jitter within the same cell does not promote.
+        assert!(!should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 42.0, 34.0
+        ));
+        assert!(!should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 43.9, 32.0
+        ));
+        // Reaching 4px Euclidean distance within the same cell promotes.
+        assert!(should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 44.0, 32.0
+        ));
+        assert!(should_promote_pending_drag(
+            anchor, 40.0, 32.0, anchor, 43.0, 35.0
+        ));
+        // Crossing into an adjacent cell promotes even under 4px travel.
+        let next_cell = GridPoint { line: 2, col: 6 };
+        assert!(should_promote_pending_drag(
+            anchor, 47.5, 32.0, next_cell, 48.5, 32.0
+        ));
+    }
+
+    #[test]
+    fn edge_drag_scroll_delta_clamps_and_skips_alt_screen() {
+        // Inside viewport -> no scroll.
+        assert_eq!(edge_drag_scroll_delta(100.0, 20.0, 320.0, 16.0, false), 0);
+        assert_eq!(edge_drag_scroll_delta(20.0, 20.0, 320.0, 16.0, false), 0);
+        assert_eq!(edge_drag_scroll_delta(340.0, 20.0, 320.0, 16.0, false), 0);
+
+        // Above top edge -> positive scroll up into history, clamped to max step.
+        assert_eq!(edge_drag_scroll_delta(19.0, 20.0, 320.0, 16.0, false), 1);
+        assert_eq!(edge_drag_scroll_delta(-10.0, 20.0, 320.0, 16.0, false), 2);
+        assert_eq!(
+            edge_drag_scroll_delta(-200.0, 20.0, 320.0, 16.0, false),
+            EDGE_DRAG_SCROLL_MAX_LINES
+        );
+
+        // Below bottom edge -> negative scroll down toward live output, clamped.
+        assert_eq!(edge_drag_scroll_delta(341.0, 20.0, 320.0, 16.0, false), -1);
+        assert_eq!(edge_drag_scroll_delta(370.0, 20.0, 320.0, 16.0, false), -2);
+        assert_eq!(
+            edge_drag_scroll_delta(600.0, 20.0, 320.0, 16.0, false),
+            -EDGE_DRAG_SCROLL_MAX_LINES
+        );
+
+        // Alternate screen never auto-scrolls.
+        assert_eq!(edge_drag_scroll_delta(-50.0, 20.0, 320.0, 16.0, true), 0);
+        assert_eq!(edge_drag_scroll_delta(500.0, 20.0, 320.0, 16.0, true), 0);
+
+        // Degenerate bounds never auto-scroll.
+        assert_eq!(edge_drag_scroll_delta(-10.0, 0.0, 0.0, 16.0, false), 0);
+        assert_eq!(
+            edge_drag_scroll_delta(f32::NAN, 20.0, 320.0, 16.0, false),
+            0
+        );
     }
 }

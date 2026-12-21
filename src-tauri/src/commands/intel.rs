@@ -412,9 +412,14 @@ pub async fn cmd_launch_preflight(
     candidate_files: Option<Vec<String>>,
     candidate_symbols: Option<Vec<String>>,
     isolate_worktree: Option<bool>,
+    prompt_text: Option<String>,
 ) -> Result<crate::engine::agent_bus::LaunchPreflightVerdict, IpcError> {
     off_thread(move || {
         let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&repo_path);
+        let extra_text = prompt_text
+            .filter(|p| !p.trim().is_empty())
+            .into_iter()
+            .collect();
         let gate_req = crate::preflight_policy::LaunchGateRequest {
             preflight: crate::engine::agent_bus::LaunchPreflightRequest {
                 repo_path: repo_path.clone(),
@@ -422,6 +427,7 @@ pub async fn cmd_launch_preflight(
                 target_branch: target_branch.clone(),
                 candidate_files: candidate_files.unwrap_or_default(),
                 candidate_symbols: candidate_symbols.unwrap_or_default(),
+                scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                 exclude_agent_id: None,
                 exclude_session_id: None,
                 exclude_run_id: None,
@@ -430,7 +436,7 @@ pub async fn cmd_launch_preflight(
             task_id: None,
             task_title: None,
             task_description: None,
-            extra_text: Vec::new(),
+            extra_text,
             override_conflicts: false,
             override_reason: None,
             caller: "ipc.cmd_launch_preflight".to_string(),

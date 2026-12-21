@@ -520,17 +520,9 @@ pub(crate) fn unavailable_status(reason: &str) -> CliStatus {
 /// Resolves the `devmap` binary (cached, including negative answers).
 ///
 /// Order: test override → `WAYLODE_DEVMAP_BIN` / `GITPULSE_DEVMAP_BIN` (non-empty;
-/// refuse if set but missing) → saved config → shared PATH + GUI-fallback search.
-fn explicit_env_binary() -> Option<(&'static str, String)> {
-    for key in ["WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN"] {
-        if let Ok(value) = std::env::var(key) {
-            if !value.is_empty() {
-                return Some((key, value));
-            }
-        }
-    }
-    None
-}
+/// refuse if set but missing or not executable) → saved config → `WAYLODE_BIN_DIR` →
+/// `current_exe().parent()` → `app_bin_dir_path()` → shared PATH + GUI-fallback search.
+const DEVMAP_EXPLICIT_ENVS: &[&str] = &["WAYLODE_DEVMAP_BIN", "GITPULSE_DEVMAP_BIN"];
 
 pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
     #[cfg(test)]
@@ -549,17 +541,13 @@ pub fn resolve_binary() -> Result<ResolvedDevmap, String> {
     // Explicit env is never cached as Absent across a typo fix in the same
     // process without invalidate — but refuse-on-broken must stay uncached
     // past a missing file: callers need the specific error every time.
-    if let Some((var_name, explicit)) = explicit_env_binary() {
-        let path = PathBuf::from(&explicit);
-        if path.is_file() {
-            return Ok(ResolvedDevmap {
-                path: explicit,
-                lookup: DevmapLookup::ExplicitEnv,
-            });
-        }
-        return Err(format!(
-            "{var_name} is set to {explicit}, but that path is not a file"
-        ));
+    if let Some(resolved) = crate::tool_install::companion::check_explicit_env(DEVMAP_EXPLICIT_ENVS)
+        .map_err(crate::tool_install::companion::CompanionResolveError::into_message)?
+    {
+        return Ok(ResolvedDevmap {
+            path: resolved.path,
+            lookup: DevmapLookup::ExplicitEnv,
+        });
     }
 
     let path =
@@ -596,52 +584,36 @@ pub fn resolve_binary_uncached() -> Result<ResolvedDevmap, String> {
             });
         }
     }
-    if let Some((var_name, explicit)) = explicit_env_binary() {
-        let path = PathBuf::from(&explicit);
-        if path.is_file() {
-            return Ok(ResolvedDevmap {
-                path: explicit,
-                lookup: DevmapLookup::ExplicitEnv,
-            });
-        }
-        return Err(format!(
-            "{var_name} is set to {explicit}, but that path is not a file"
-        ));
+    match crate::tool_install::companion::resolve_companion(
+        crate::tool_install::companion::CompanionQuery {
+            bin_name: "devmap",
+            explicit_envs: DEVMAP_EXPLICIT_ENVS,
+            managed: Some(crate::tool_install::ExternalTool::Devmap),
+        },
+    ) {
+        Ok(resolved) => Ok(ResolvedDevmap {
+            path: resolved.path,
+            lookup: match resolved.source {
+                crate::tool_install::companion::CompanionSource::ExplicitEnv => {
+                    DevmapLookup::ExplicitEnv
+                }
+                crate::tool_install::companion::CompanionSource::SavedConfig => {
+                    DevmapLookup::SavedConfig
+                }
+                crate::tool_install::companion::CompanionSource::WaylodeBinDir
+                | crate::tool_install::companion::CompanionSource::CurrentExeDir
+                | crate::tool_install::companion::CompanionSource::AppBinDir
+                | crate::tool_install::companion::CompanionSource::PathSearch => {
+                    DevmapLookup::PathSearch
+                }
+            },
+        }),
+        Err(crate::tool_install::companion::CompanionResolveError::NotFound { .. }) => Err(
+            "devmap is not installed (searched env, saved config, WAYLODE_BIN_DIR, current executable dir, app bin dir, PATH and GUI fallbacks; set WAYLODE_DEVMAP_BIN or run setup)"
+                .to_string(),
+        ),
+        Err(err) => Err(err.into_message()),
     }
-    if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Devmap) {
-        return Err("devmap is disabled in Waylode settings".into());
-    }
-    if let Some(saved) = crate::tool_config::saved_binary(crate::tool_install::ExternalTool::Devmap)
-    {
-        return Ok(ResolvedDevmap {
-            path: saved,
-            lookup: DevmapLookup::SavedConfig,
-        });
-    }
-    let bin_name = if cfg!(windows) {
-        "devmap.exe"
-    } else {
-        "devmap"
-    };
-    // Also search the app-owned bin dir from prebuilt installs.
-    if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
-        let candidate = app_bin.join(bin_name);
-        if candidate.is_file() {
-            return Ok(ResolvedDevmap {
-                path: candidate.display().to_string(),
-                lookup: DevmapLookup::PathSearch,
-            });
-        }
-    }
-    process::find_external_tool(bin_name)
-        .map(|path| ResolvedDevmap {
-            path,
-            lookup: DevmapLookup::PathSearch,
-        })
-        .ok_or_else(|| {
-            "devmap is not installed (searched env, saved config, PATH and GUI fallbacks; set WAYLODE_DEVMAP_BIN or run setup)"
-                .to_string()
-        })
 }
 
 #[derive(Debug)]
@@ -2401,6 +2373,15 @@ exit 2
         let old_bin = dir.path().join("gitpulse-devmap");
         fs::write(&new_bin, b"new").unwrap();
         fs::write(&old_bin, b"old").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            for p in [&new_bin, &old_bin] {
+                let mut perms = fs::metadata(p).unwrap().permissions();
+                perms.set_mode(0o755);
+                fs::set_permissions(p, perms).unwrap();
+            }
+        }
 
         {
             let _env = crate::test_support::env::bind_env(&_lock)

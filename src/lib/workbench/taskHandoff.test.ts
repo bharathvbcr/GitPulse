@@ -663,16 +663,37 @@ describe("handoffGate preflight conflicts", () => {
     expect(gate.ok).toBe(true);
   });
 
-  it("allows launch when preflight is clear or not yet loaded", () => {
+  it("allows launch when preflight is clear and blocks during checking or error unless overridden", () => {
     expect(handoffGate({
       ...baseInput,
       preflight: { status: "ready", verdict: { ...blockedVerdict, blocked: false, summary: "", claim_hits: [] } },
       overrideConflicts: false,
     }).ok).toBe(true);
-    expect(handoffGate({
+
+    const checkingGate = handoffGate({
       ...baseInput,
       preflight: { status: "checking", verdict: null },
       overrideConflicts: false,
+    });
+    expect(checkingGate.ok).toBe(false);
+    expect(checkingGate.reason).toMatch(/checking/i);
+    expect(handoffGate({
+      ...baseInput,
+      preflight: { status: "checking", verdict: null },
+      overrideConflicts: true,
+    }).ok).toBe(true);
+
+    const errorGate = handoffGate({
+      ...baseInput,
+      preflight: { status: "error", verdict: null, error: "git status timed out" },
+      overrideConflicts: false,
+    });
+    expect(errorGate.ok).toBe(false);
+    expect(errorGate.reason).toContain("git status timed out");
+    expect(handoffGate({
+      ...baseInput,
+      preflight: { status: "error", verdict: null, error: "git status timed out" },
+      overrideConflicts: true,
     }).ok).toBe(true);
   });
 });

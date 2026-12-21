@@ -248,15 +248,33 @@ pub fn evaluate_preflight_gate(
         expected_head_oid,
     } = action
     {
+        // A preflight that could not read the pull request (gh missing or
+        // signed out) has no head to compare with the pin and no mergeability
+        // to judge. That is a check that did not run, so it refuses rather
+        // than reporting what a check that ran and passed reports. No policy
+        // setting relaxes it; like every blocker, only an explicit, recorded
+        // `override_preflight` admits the merge.
+        if report.head_oid.trim().is_empty() {
+            let why = report
+                .mergeability
+                .reason
+                .as_deref()
+                .or(report.warnings.first().map(String::as_str))
+                .unwrap_or("no reason given");
+            blockers.push(format!(
+                "preflight could not read the head commit of PR #{number} ({why}), so the merge cannot be checked"
+            ));
+        }
         if expected_head_oid.trim().is_empty() {
             blockers.push(format!(
-                "expected head_oid for PR #{number} is empty; refusing fail-closed"
+                "merge for PR #{number} names no reviewed head commit to pin"
             ));
-        } else if report.head_oid.trim().is_empty() {
-            blockers.push(format!(
-                "preflight could not resolve head_oid for PR #{number}; refusing fail-closed"
-            ));
-        } else if policy.block_on_stale_head && report.head_oid != *expected_head_oid {
+        }
+        if policy.block_on_stale_head
+            && !report.head_oid.trim().is_empty()
+            && !expected_head_oid.trim().is_empty()
+            && report.head_oid != *expected_head_oid
+        {
             blockers.push(format!(
                 "head commit for PR #{number} is stale (expected {}, found {})",
                 &expected_head_oid[..8.min(expected_head_oid.len())],
@@ -1317,7 +1335,10 @@ pub fn parse_actions_job_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::pr_preflight::{PrPreflightCiNote, PrPreflightMergeability};
+    use crate::github::pr_preflight::{
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability,
+    };
     use crate::github::PullRequestCheckRun;
 
     fn sample_preflight() -> PrPreflightReport {
@@ -1341,6 +1362,23 @@ mod tests {
                 state: "clean".into(),
                 conflict_paths: Vec::new(),
                 conflict_paths_total: 0,
+                reason: None,
+            },
+            collision_radar: PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
                 reason: None,
             },
             ci_status: "success".into(),
@@ -1423,9 +1461,11 @@ mod tests {
 
     #[test]
     fn per_repo_policy_supports_draft_bypass_and_advisory_ci_local() {
-        let mut policy = PrGatePolicy::default();
-        policy.allow_draft_pr_bypass = true;
-        policy.advisory_ci_local = true;
+        let policy = PrGatePolicy {
+            allow_draft_pr_bypass: true,
+            advisory_ci_local: true,
+            ..PrGatePolicy::default()
+        };
 
         let mut report = sample_preflight();
         report.number = None;
@@ -1454,6 +1494,66 @@ mod tests {
         let msg = err.into_message();
         assert!(msg.contains("conflict"));
         assert!(!msg.contains("ci_local"));
+    }
+
+    /// The report `preflight_pull_request` returns when `gh` is missing or
+    /// signed out: nothing about the pull request could be read, so there is
+    /// no head to compare with the pin and no mergeability to judge.
+    fn preflight_that_could_not_run(reason: &str) -> PrPreflightReport {
+        let mut report = sample_preflight();
+        report.verdict = "unknown".into();
+        report.head_ref = String::new();
+        report.head_oid = String::new();
+        report.base_oid = String::new();
+        report.mergeability.state = "unknown".into();
+        report.mergeability.reason = Some(reason.into());
+        report.ci_note.status = "unknown".into();
+        report.ci_status = "unknown".into();
+        report.warnings = vec![reason.into()];
+        report
+    }
+
+    #[test]
+    fn a_merge_gate_that_could_not_run_refuses_instead_of_passing() {
+        let policy = PrGatePolicy::default();
+        let merge = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: "a".repeat(40),
+        };
+        let report = preflight_that_could_not_run("gh is not installed");
+        let err = evaluate_preflight_gate(&report, &policy, &merge, false, None)
+            .expect_err("a preflight that read nothing must not admit a merge");
+        let msg = err.into_message();
+        assert!(msg.contains("#42"), "{msg}");
+        assert!(msg.contains("gh is not installed"), "{msg}");
+
+        // The stale-head rule being switched off does not make an unread head
+        // acceptable: that rule compares two heads, and here there is only one.
+        let relaxed = PrGatePolicy {
+            block_on_stale_head: false,
+            ..PrGatePolicy::default()
+        };
+        assert!(evaluate_preflight_gate(&report, &relaxed, &merge, false, None).is_err());
+
+        // A merge that names no reviewed head has nothing to pin either.
+        let unpinned = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: String::new(),
+        };
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &unpinned, false, None).is_err()
+        );
+
+        // A report that did read the pull request still passes as before.
+        let pinned = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: sample_preflight().head_oid,
+        };
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &pinned, false, None)
+                .unwrap()
+                .allowed
+        );
     }
 
     #[test]

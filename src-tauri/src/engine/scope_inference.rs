@@ -1,40 +1,30 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Deterministic local launch-scope inference ahead of `evaluate_launch_preflight`.
+//! Deterministic, strictly local launch-scope inference for preflight gating.
 //!
-//! Populates candidate files and symbols purely from local signals (no LLM calls,
-//! no network requests):
-//! 1. Caller-supplied explicit `candidate_files` and `candidate_symbols`.
-//! 2. Task metadata (`workbench::intake::declared_paths` and `declared_symbols`,
-//!    extending DevCouncil `TaskScope` and `## Planned files` markdown lists).
-//! 3. Repo-verified file paths (validated against `git ls-files -z` only when
-//!    path-like tokens appear in text) and backticked/qualified code symbols
-//!    extracted from task title, task description, kickoff instructions, or
-//!    terminal prompts.
-//! 4. Local target-branch diff against the repository's base branch when
-//!    `refs/heads/<target_branch>` already exists locally.
+//! Extracts candidate repository-relative file paths and code symbols from
+//! task descriptions, CLI/MCP prompts, and kickoff instructions before
+//! [`crate::engine::agent_bus::evaluate_launch_preflight`] runs.
+//!
+//! Guardrails:
+//! - Purely local and deterministic (no external LLM/network calls).
+//! - Every inferred file path is validated against the Git repository index
+//!   (`git ls-files -z`) so nonexistent or prose-like tokens are filtered out.
+//! - `git ls-files -z` is only invoked when explicit scope is empty and at
+//!   least one path-like token is present in the text.
 
-use crate::engine::git_cli::{git_captured, git_text};
+use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::default_base;
-use crate::preflight_policy::{InferredLaunchScope, PreflightScopeSource};
-use std::collections::{BTreeSet, HashSet};
+use crate::preflight_policy::InferredLaunchScope;
+pub use crate::preflight_policy::PreflightScopeSource;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-/// Maximum candidate files returned by deterministic scope inference.
 const MAX_INFERRED_FILES: usize = 64;
+const MAX_INFERRED_SYMBOLS: usize = 32;
 
-/// Maximum candidate symbols returned by deterministic scope inference.
-const MAX_INFERRED_SYMBOLS: usize = 64;
-
-/// Known source/config extensions accepted for bare-filename mentions in text.
-const KNOWN_EXTENSIONS: &[&str] = &[
-    "rs", "ts", "tsx", "js", "jsx", "mjs", "cjs", "svelte", "vue", "py", "go", "java", "kt",
-    "swift", "c", "cc", "cpp", "h", "hpp", "cs", "rb", "php", "sql", "json", "toml", "yaml", "yml",
-    "md", "css", "scss", "html", "sh", "zsh", "bash", "ps1", "proto", "graphql", "lock",
-];
-
-/// Local inputs used to deterministically infer launch scope.
+/// Local inputs used to deterministically infer launch scope for [`infer_launch_scope`].
 #[derive(Debug, Clone, Default)]
 pub struct ScopeInferenceInput<'a> {
     pub repo_path: &'a str,
@@ -47,186 +37,15 @@ pub struct ScopeInferenceInput<'a> {
     pub target_branch: Option<&'a str>,
 }
 
-fn normalize_rel_path(raw: &str) -> Option<String> {
-    let trimmed = raw.trim().replace('\\', "/");
-    let stripped = trimmed.trim_start_matches("./").trim_end_matches('/');
-    if stripped.is_empty()
-        || stripped.starts_with('/')
-        || stripped == ".."
-        || stripped.starts_with("../")
-        || stripped.contains("/../")
-        || stripped.contains(char::is_whitespace)
-    {
-        return None;
-    }
-    Some(stripped.to_string())
+/// Resolved candidate scope ready for [`crate::engine::agent_bus::LaunchPreflightRequest`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct InferredScope {
+    pub candidate_files: Vec<String>,
+    pub candidate_symbols: Vec<String>,
+    pub source: PreflightScopeSource,
 }
 
-/// Strips surrounding punctuation and `:line` / `#L123` anchors from a path token.
-fn clean_path_token(raw: &str) -> Option<String> {
-    let mut token = raw.trim_matches(|c: char| {
-        matches!(
-            c,
-            '`' | '"'
-                | '\''
-                | '('
-                | ')'
-                | '['
-                | ']'
-                | '{'
-                | '}'
-                | '<'
-                | '>'
-                | ','
-                | ';'
-                | '!'
-                | '?'
-        )
-    });
-    token = token.trim_end_matches('.');
-    if token.is_empty()
-        || token.contains("://")
-        || token.starts_with("http:")
-        || token.starts_with("https:")
-        || token.starts_with("--")
-    {
-        return None;
-    }
-    if let Some((before_hash, _)) = token.split_once('#') {
-        token = before_hash;
-    }
-    // Strip trailing `:line` or `:line:col` or `:L123-L456`.
-    if let Some(colon_idx) = token.find(':') {
-        let suffix = &token[colon_idx + 1..];
-        let is_line_anchor = !suffix.is_empty()
-            && suffix
-                .chars()
-                .all(|c| c.is_ascii_digit() || matches!(c, ':' | '-' | 'L' | 'l'));
-        if is_line_anchor {
-            token = &token[..colon_idx];
-        } else {
-            // Qualified Rust/C++ symbol like `foo::bar`, not a file path.
-            return None;
-        }
-    }
-    normalize_rel_path(token)
-}
-
-fn looks_like_path(token: &str) -> bool {
-    if token.contains('/') {
-        // Require at least one alphanumeric character on each side of a slash.
-        let parts: Vec<&str> = token.split('/').collect();
-        return parts.len() >= 2
-            && parts
-                .iter()
-                .all(|p| !p.is_empty() && p.chars().any(|c| c.is_ascii_alphanumeric()));
-    }
-    if let Some((_, ext)) = token.rsplit_once('.') {
-        let ext_lower = ext.to_ascii_lowercase();
-        return KNOWN_EXTENSIONS.contains(&ext_lower.as_str());
-    }
-    false
-}
-
-/// Extracts candidate path tokens from freeform text without spawning git.
-fn extract_candidate_path_tokens(texts: &[&str]) -> BTreeSet<String> {
-    let mut candidates = BTreeSet::new();
-    for text in texts {
-        for word in text.split_whitespace() {
-            if let Some(cleaned) = clean_path_token(word) {
-                if looks_like_path(&cleaned) {
-                    candidates.insert(cleaned);
-                }
-            }
-        }
-    }
-    candidates
-}
-
-/// Lists tracked repository files via `git ls-files -z`, returning normalized
-/// repo-relative paths.
-fn read_repo_tracked_files(repo: &Path) -> Option<HashSet<String>> {
-    let out = git_captured(repo, &["ls-files", "-z"]).ok()?;
-    if out.status_code != 0 {
-        return None;
-    }
-    let mut files = HashSet::new();
-    for entry in out.stdout.split(|&b| b == 0) {
-        if entry.is_empty() {
-            continue;
-        }
-        let s = String::from_utf8_lossy(entry);
-        if let Some(norm) = normalize_rel_path(&s) {
-            files.insert(norm);
-        }
-    }
-    Some(files)
-}
-
-fn is_valid_symbol_ident(s: &str) -> bool {
-    if s.len() < 3 || s.len() > 128 {
-        return false;
-    }
-    if s.contains('/') || s.contains('\\') || s.contains("://") || s.starts_with("--") {
-        return false;
-    }
-    if let Some((_, ext)) = s.rsplit_once('.') {
-        if KNOWN_EXTENSIONS.contains(&ext.to_ascii_lowercase().as_str()) {
-            return false;
-        }
-    }
-    let has_ident_shape = s.contains("::")
-        || s.contains('_')
-        || (s.chars().any(|c| c.is_ascii_lowercase()) && s.chars().any(|c| c.is_ascii_uppercase()));
-    if !has_ident_shape {
-        return false;
-    }
-    let first = s.chars().next().unwrap_or(' ');
-    if !(first.is_ascii_alphabetic() || first == '_') {
-        return false;
-    }
-    s.chars()
-        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | ':' | '.'))
-}
-
-/// Extracts deterministic code symbol mentions (backticked identifiers or
-/// `::`-qualified symbols) from freeform text.
-fn extract_symbols_from_text(texts: &[&str]) -> BTreeSet<String> {
-    let mut symbols = BTreeSet::new();
-    for text in texts {
-        // 1. Backtick-delimited spans: `evaluate_launch_preflight`, `PrCoordinator::enforce_merge_gate`
-        let mut rest = *text;
-        while let Some(start) = rest.find('`') {
-            rest = &rest[start + 1..];
-            let Some(end) = rest.find('`') else {
-                break;
-            };
-            let span = rest[..end].trim();
-            rest = &rest[end + 1..];
-            // Strip optional trailing `()` call suffix.
-            let span = span.strip_suffix("()").unwrap_or(span).trim();
-            if !span.contains(char::is_whitespace) && is_valid_symbol_ident(span) {
-                symbols.insert(span.to_string());
-            }
-        }
-        // 2. Bare qualified symbols like `crate::preflight_policy::LaunchCoordinator`
-        for word in text.split_whitespace() {
-            let trimmed = word.trim_matches(|c: char| {
-                matches!(
-                    c,
-                    '`' | '"' | '\'' | '(' | ')' | '[' | ']' | ',' | ';' | '.' | '!' | '?'
-                )
-            });
-            let trimmed = trimmed.strip_suffix("()").unwrap_or(trimmed);
-            if trimmed.contains("::") && is_valid_symbol_ident(trimmed) {
-                symbols.insert(trimmed.to_string());
-            }
-        }
-    }
-    symbols
-}
-
-/// Extracts repo-relative files modified on a local `target_branch` compared to
+/// Infers files changed on an existing local `target_branch` compared against
 /// the repository's base branch, without touching the working tree or network.
 fn infer_files_from_local_branch_diff(repo: &Path, target_branch: &str) -> Vec<String> {
     let tb = target_branch.trim();
@@ -350,18 +169,18 @@ pub fn infer_launch_scope(input: &ScopeInferenceInput<'_>) -> InferredLaunchScop
 
     if !text_slices.is_empty() {
         let mut added_text = false;
-        let path_candidates = extract_candidate_path_tokens(&text_slices);
-        if !path_candidates.is_empty() {
-            let repo = Path::new(input.repo_path);
-            if let Some(tracked) = read_repo_tracked_files(repo) {
-                for cand in path_candidates {
-                    if tracked.contains(&cand) && files.insert(cand) {
-                        added_text = true;
-                    }
-                }
+        let raw_paths = extract_raw_path_candidates(&text_slices, input.repo_path);
+        let matched_files = if raw_paths.is_empty() {
+            Vec::new()
+        } else {
+            filter_paths_against_repo_index(input.repo_path, &raw_paths)
+        };
+        for f in &matched_files {
+            if files.insert(f.clone()) {
+                added_text = true;
             }
         }
-        for sym in extract_symbols_from_text(&text_slices) {
+        for sym in extract_symbol_candidates(&text_slices, &raw_paths, &matched_files) {
             if symbols.insert(sym) {
                 added_text = true;
             }
@@ -405,20 +224,540 @@ pub fn infer_launch_scope(input: &ScopeInferenceInput<'_>) -> InferredLaunchScop
     }
 }
 
+/// Resolves launch scope from explicit caller lists or, when both are empty,
+/// infers repo-verified file paths and code symbols from `texts`.
+pub fn resolve_launch_scope(
+    repo_path: &str,
+    explicit_files: &[String],
+    explicit_symbols: &[String],
+    texts: &[&str],
+) -> InferredScope {
+    let norm_files = normalize_explicit_files(explicit_files);
+    let norm_symbols = normalize_explicit_symbols(explicit_symbols);
+    if !norm_files.is_empty() || !norm_symbols.is_empty() {
+        return InferredScope {
+            candidate_files: norm_files,
+            candidate_symbols: norm_symbols,
+            source: PreflightScopeSource::Explicit,
+        };
+    }
+
+    let combined: Vec<&str> = texts
+        .iter()
+        .copied()
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .collect();
+    if combined.is_empty() {
+        return InferredScope::default();
+    }
+
+    let raw_paths = extract_raw_path_candidates(&combined, repo_path);
+    let candidate_files = if raw_paths.is_empty() {
+        Vec::new()
+    } else {
+        filter_paths_against_repo_index(repo_path, &raw_paths)
+    };
+    let candidate_symbols = extract_symbol_candidates(&combined, &raw_paths, &candidate_files);
+
+    let source = if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
+        PreflightScopeSource::Inferred
+    } else {
+        PreflightScopeSource::Empty
+    };
+
+    InferredScope {
+        candidate_files,
+        candidate_symbols,
+        source,
+    }
+}
+
+fn normalize_explicit_files(files: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for raw in files {
+        if let Some(norm) = normalize_rel_path(raw) {
+            set.insert(norm);
+        }
+    }
+    set.into_iter().take(MAX_INFERRED_FILES).collect()
+}
+
+fn normalize_explicit_symbols(symbols: &[String]) -> Vec<String> {
+    let mut set = BTreeSet::new();
+    for raw in symbols {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            set.insert(trimmed.to_string());
+        }
+    }
+    set.into_iter().take(MAX_INFERRED_SYMBOLS).collect()
+}
+
+fn normalize_rel_path(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().replace('\\', "/");
+    let stripped = trimmed
+        .trim_start_matches("./")
+        .trim_start_matches('/')
+        .trim_end_matches('/');
+    if stripped.is_empty()
+        || stripped == "."
+        || stripped == ".."
+        || stripped.starts_with("../")
+        || stripped.contains("/../")
+        || stripped.ends_with("/..")
+    {
+        return None;
+    }
+    Some(stripped.to_string())
+}
+
+/// Strips trailing `:line`, `:line:col`, `:L10-L20`, or `#L10-L20` anchors from a path token.
+fn strip_line_anchor(token: &str) -> &str {
+    let without_hash = match token.split_once('#') {
+        Some((head, frag)) if is_line_fragment(frag) => head,
+        _ => token,
+    };
+    if let Some((head, tail)) = without_hash.split_once(':') {
+        if !head.is_empty() && is_line_suffix(tail) {
+            return head;
+        }
+    }
+    without_hash
+}
+
+fn is_line_fragment(frag: &str) -> bool {
+    let f = frag.trim_start_matches('L');
+    !f.is_empty()
+        && f.bytes()
+            .all(|b| b.is_ascii_digit() || b == b'-' || b == b'L')
+}
+
+fn is_line_suffix(tail: &str) -> bool {
+    !tail.is_empty()
+        && tail
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b':' || b == b'-' || b == b'L')
+        && tail.bytes().any(|b| b.is_ascii_digit())
+}
+
+fn looks_like_path_token(token: &str) -> bool {
+    if token.len() < 3 || token.len() > 260 {
+        return false;
+    }
+    if token.contains("://") || token.contains('@') || token.starts_with("--") {
+        return false;
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'/' | b'.' | b'_' | b'-' | b'+'))
+    {
+        return false;
+    }
+    if token.contains('/') {
+        // Must have at least one alphabetic segment, not just a date like 2026/12/20.
+        return token.bytes().any(|b| b.is_ascii_alphabetic());
+    }
+    // Single filename with a known source/config extension or exact well-known filename.
+    if matches!(
+        token,
+        "Makefile" | "Dockerfile" | "Cargo.toml" | "Cargo.lock" | "package.json" | "AGENTS.md"
+    ) {
+        return true;
+    }
+    if let Some((_, ext)) = token.rsplit_once('.') {
+        return is_known_file_extension(ext);
+    }
+    false
+}
+
+fn is_known_file_extension(ext: &str) -> bool {
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "rs" | "ts"
+            | "tsx"
+            | "js"
+            | "jsx"
+            | "mjs"
+            | "cjs"
+            | "svelte"
+            | "vue"
+            | "py"
+            | "go"
+            | "java"
+            | "kt"
+            | "swift"
+            | "c"
+            | "cc"
+            | "cpp"
+            | "h"
+            | "hpp"
+            | "cs"
+            | "rb"
+            | "php"
+            | "sh"
+            | "bash"
+            | "zsh"
+            | "sql"
+            | "json"
+            | "toml"
+            | "yaml"
+            | "yml"
+            | "md"
+            | "css"
+            | "scss"
+            | "html"
+            | "xml"
+            | "proto"
+            | "graphql"
+            | "lock"
+    )
+}
+
+fn extract_raw_path_candidates(texts: &[&str], repo_path: &str) -> Vec<String> {
+    let repo_prefix = repo_path.replace('\\', "/");
+    let repo_prefix = repo_prefix.trim_end_matches('/');
+    let mut out = BTreeSet::new();
+
+    for text in texts {
+        for raw_piece in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\'' | '"' | '(' | ')' | '[' | ']' | '{' | '}' | '<' | '>' | ',' | ';'
+                )
+        }) {
+            let trimmed = raw_piece
+                .trim_matches(|c: char| matches!(c, '.' | ':' | '!' | '?'))
+                .trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let cleaned = strip_line_anchor(trimmed);
+            let cleaned_slash = cleaned.replace('\\', "/");
+            let maybe_rel = if !repo_prefix.is_empty() && cleaned_slash.starts_with(repo_prefix) {
+                cleaned_slash
+                    .strip_prefix(repo_prefix)
+                    .unwrap_or(&cleaned_slash)
+                    .trim_start_matches('/')
+            } else {
+                cleaned_slash.as_str()
+            };
+            if !looks_like_path_token(maybe_rel) {
+                continue;
+            }
+            if let Some(norm) = normalize_rel_path(maybe_rel) {
+                out.insert(norm);
+            }
+        }
+    }
+    out.into_iter().collect()
+}
+
+fn list_repo_indexed_files(repo_path: &str) -> Option<Vec<String>> {
+    let root = Path::new(repo_path);
+    let out = crate::engine::git_cli::git_captured(root, &["ls-files", "-z"]).ok()?;
+    if out.status_code != 0 {
+        return None;
+    }
+    let mut files = Vec::new();
+    for entry in out.stdout.split(|&b| b == 0) {
+        if entry.is_empty() {
+            continue;
+        }
+        let s = String::from_utf8_lossy(entry);
+        if let Some(norm) = normalize_rel_path(&s) {
+            files.push(norm);
+        }
+    }
+    Some(files)
+}
+
+fn filter_paths_against_repo_index(repo_path: &str, raw_paths: &[String]) -> Vec<String> {
+    let Some(indexed_files) = list_repo_indexed_files(repo_path) else {
+        return Vec::new();
+    };
+    if indexed_files.is_empty() {
+        return Vec::new();
+    }
+
+    let exact_set: HashSet<&str> = indexed_files.iter().map(String::as_str).collect();
+    let mut dir_set: HashSet<&str> = HashSet::new();
+    let mut basename_map: HashMap<&str, Option<&str>> = HashMap::new();
+
+    for path in &indexed_files {
+        // Track directory prefixes so directory mentions like `src-tauri/src/engine` resolve.
+        let mut cursor = path.as_str();
+        while let Some((parent, _)) = cursor.rsplit_once('/') {
+            if !dir_set.insert(parent) {
+                break;
+            }
+            cursor = parent;
+        }
+        // Track unique basenames for filename-only mentions like `agent_bus.rs`.
+        let base = path.rsplit_once('/').map_or(path.as_str(), |(_, b)| b);
+        basename_map
+            .entry(base)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(path.as_str()));
+    }
+
+    let mut matched = BTreeSet::new();
+    for cand in raw_paths {
+        if exact_set.contains(cand.as_str()) || dir_set.contains(cand.as_str()) {
+            matched.insert(cand.clone());
+            continue;
+        }
+        // Unique basename match (e.g. `agent_bus.rs` -> `src-tauri/src/engine/agent_bus.rs`).
+        if !cand.contains('/') {
+            if let Some(Some(full)) = basename_map.get(cand.as_str()) {
+                matched.insert((*full).to_string());
+            }
+            continue;
+        }
+        // Unique path-suffix match (e.g. `engine/agent_bus.rs` -> `src-tauri/src/engine/agent_bus.rs`).
+        let suffix = format!("/{cand}");
+        let mut suffix_hit: Option<&str> = None;
+        let mut ambiguous = false;
+        for full in &indexed_files {
+            if full.ends_with(&suffix) {
+                if suffix_hit.is_some() {
+                    ambiguous = true;
+                    break;
+                }
+                suffix_hit = Some(full.as_str());
+            }
+        }
+        if !ambiguous {
+            if let Some(full) = suffix_hit {
+                matched.insert(full.to_string());
+            }
+        }
+    }
+
+    matched.into_iter().take(MAX_INFERRED_FILES).collect()
+}
+
+fn is_valid_symbol_token(token: &str) -> bool {
+    if token.len() < 4 || token.len() > 120 {
+        return false;
+    }
+    if token.contains('/') || token.contains('.') || token.contains('-') {
+        return false;
+    }
+    let first = token.as_bytes()[0];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return false;
+    }
+    if !token
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b':')
+    {
+        return false;
+    }
+    // Reject single colons (must only use `::` for qualified Rust/C++ symbols).
+    if token.contains(':') {
+        let valid_double_colon = token
+            .split("::")
+            .all(|seg| !seg.is_empty() && !seg.contains(':'));
+        if !valid_double_colon {
+            return false;
+        }
+        return true;
+    }
+    // Must look like a code identifier:
+    // - snake_case (has '_' and lowercase)
+    // - camelCase (starts lowercase, contains uppercase)
+    // - PascalCase (starts uppercase, contains lowercase and a second uppercase letter)
+    let has_underscore = token.contains('_');
+    let has_lower = token.bytes().any(|b| b.is_ascii_lowercase());
+    let has_upper = token.bytes().any(|b| b.is_ascii_uppercase());
+    if has_underscore && has_lower {
+        return true;
+    }
+    if first.is_ascii_lowercase() && has_upper {
+        return true;
+    }
+    if first.is_ascii_uppercase() && has_lower {
+        // Require a second uppercase byte after index 0 so plain capitalized
+        // English words ("Please", "Investigate", "General") are not treated as symbols.
+        return token.as_bytes()[1..].iter().any(|b| b.is_ascii_uppercase());
+    }
+    false
+}
+
+fn extract_symbol_candidates(
+    texts: &[&str],
+    raw_paths: &[String],
+    matched_files: &[String],
+) -> Vec<String> {
+    let mut path_stems: HashSet<&str> = HashSet::new();
+    for path in raw_paths.iter().chain(matched_files.iter()) {
+        path_stems.insert(path.as_str());
+        let base = path.rsplit_once('/').map_or(path.as_str(), |(_, b)| b);
+        path_stems.insert(base);
+        if let Some((stem, _)) = base.rsplit_once('.') {
+            if !stem.is_empty() {
+                path_stems.insert(stem);
+            }
+        }
+    }
+    let mut symbols = BTreeSet::new();
+
+    for text in texts {
+        // 1. High-signal backtick-quoted spans: `evaluate_launch_preflight`, `OrchestrateCall::Spawn`
+        let mut rest = *text;
+        while let Some((_, after_open)) = rest.split_once('`') {
+            if let Some((inside, after_close)) = after_open.split_once('`') {
+                let candidate = inside.trim().trim_end_matches("()");
+                if !path_stems.contains(candidate) && is_valid_symbol_token(candidate) {
+                    symbols.insert(candidate.to_string());
+                }
+                rest = after_close;
+            } else {
+                break;
+            }
+        }
+
+        // 2. Qualified `::` tokens and snake_case / camelCase identifiers in prose.
+        for piece in text.split(|c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '`' | '\''
+                        | '"'
+                        | '('
+                        | ')'
+                        | '['
+                        | ']'
+                        | '{'
+                        | '}'
+                        | '<'
+                        | '>'
+                        | ','
+                        | ';'
+                        | '.'
+                        | '!'
+                        | '?'
+                )
+        }) {
+            let trimmed = piece.trim_matches(':');
+            if trimmed.is_empty() || path_stems.contains(trimmed) {
+                continue;
+            }
+            // Require >= 6 chars for unquoted prose tokens to avoid noisy short words.
+            if trimmed.len() >= 6 && is_valid_symbol_token(trimmed) {
+                symbols.insert(trimmed.to_string());
+            }
+        }
+    }
+
+    symbols.into_iter().take(MAX_INFERRED_SYMBOLS).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::test_support::{git_in, git_repo};
     use std::fs;
+
+    fn seed_repo_with_files(files: &[&str]) -> tempfile::TempDir {
+        let repo = crate::test_support::git_repo();
+        for rel in files {
+            let full = repo.path().join(rel);
+            if let Some(parent) = full.parent() {
+                fs::create_dir_all(parent).unwrap();
+            }
+            fs::write(&full, "// fixture\n").unwrap();
+        }
+        crate::test_support::git_in(repo.path(), &["add", "."]);
+        crate::test_support::git_in(repo.path(), &["commit", "-q", "-m", "seed"]);
+        repo
+    }
+
+    #[test]
+    fn explicit_scope_takes_precedence_and_records_explicit_source() {
+        let repo = seed_repo_with_files(&["src/a.rs", "src/b.rs"]);
+        let resolved = resolve_launch_scope(
+            repo.path().to_str().unwrap(),
+            &["./src/a.rs".to_string()],
+            &[],
+            &["Also mentions src/b.rs and `evaluate_launch_preflight`"],
+        );
+        assert_eq!(resolved.source, PreflightScopeSource::Explicit);
+        assert_eq!(resolved.candidate_files, vec!["src/a.rs"]);
+        assert!(resolved.candidate_symbols.is_empty());
+    }
+
+    #[test]
+    fn infers_repo_verified_paths_and_filters_nonexistent_paths() {
+        let repo = seed_repo_with_files(&[
+            "src-tauri/src/engine/agent_bus.rs",
+            "src/lib/workbench/taskHandoff.ts",
+        ]);
+        let prompt = "Update `src-tauri/src/engine/agent_bus.rs:L7808-L8230` and taskHandoff.ts, ignore nonexistent/fake_file.rs and https://example.com/foo.rs";
+        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        assert_eq!(resolved.source, PreflightScopeSource::Inferred);
+        assert_eq!(
+            resolved.candidate_files,
+            vec![
+                "src-tauri/src/engine/agent_bus.rs",
+                "src/lib/workbench/taskHandoff.ts",
+            ]
+        );
+    }
+
+    #[test]
+    fn infers_code_symbols_from_backticks_and_qualified_identifiers() {
+        let repo = seed_repo_with_files(&["src/main.rs"]);
+        let prompt =
+            "Fix `evaluate_launch_preflight` and OrchestrateCall::Spawn plus handoffGate logic";
+        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        assert_eq!(resolved.source, PreflightScopeSource::Inferred);
+        assert!(resolved.candidate_files.is_empty());
+        assert!(resolved
+            .candidate_symbols
+            .contains(&"evaluate_launch_preflight".to_string()));
+        assert!(resolved
+            .candidate_symbols
+            .contains(&"OrchestrateCall::Spawn".to_string()));
+        assert!(resolved
+            .candidate_symbols
+            .contains(&"handoffGate".to_string()));
+    }
+
+    #[test]
+    fn returns_empty_when_prompt_has_no_valid_paths_or_symbols() {
+        let repo = seed_repo_with_files(&["src/main.rs"]);
+        let resolved = resolve_launch_scope(
+            repo.path().to_str().unwrap(),
+            &[],
+            &[],
+            &["Please investigate why tests are slow today."],
+        );
+        assert_eq!(resolved.source, PreflightScopeSource::Empty);
+        assert!(resolved.candidate_files.is_empty());
+        assert!(resolved.candidate_symbols.is_empty());
+
+        // Nonexistent single filenames must not leak their stem into candidate_symbols.
+        let fake_only = resolve_launch_scope(
+            repo.path().to_str().unwrap(),
+            &[],
+            &[],
+            &["Ignore nonexistent_file.rs and fake_module.ts"],
+        );
+        assert_eq!(fake_only.source, PreflightScopeSource::Empty);
+        assert!(fake_only.candidate_files.is_empty());
+        assert!(fake_only.candidate_symbols.is_empty());
+    }
 
     #[test]
     fn infers_repo_verified_paths_and_symbols_from_text() {
-        let dir = git_repo();
+        let dir = crate::test_support::git_repo();
         let root = dir.path();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
-        git_in(root, &["add", "src/auth.rs"]);
-        git_in(root, &["commit", "-m", "add auth"]);
+        crate::test_support::git_in(root, &["add", "src/auth.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "add auth"]);
 
         let scope = infer_launch_scope(&ScopeInferenceInput {
             repo_path: root.to_str().unwrap(),
@@ -442,23 +781,23 @@ mod tests {
 
     #[test]
     fn infers_files_from_local_target_branch_diff_against_base() {
-        let dir = git_repo();
+        let dir = crate::test_support::git_repo();
         let root = dir.path();
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(root.join("src/base.rs"), "pub fn base() {}\n").unwrap();
-        git_in(root, &["add", "src/base.rs"]);
-        git_in(root, &["commit", "-m", "base"]);
+        crate::test_support::git_in(root, &["add", "src/base.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "base"]);
 
         let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
             .unwrap()
             .trim()
             .to_string();
 
-        git_in(root, &["checkout", "-b", "feat/branch-scope"]);
+        crate::test_support::git_in(root, &["checkout", "-b", "feat/branch-scope"]);
         fs::write(root.join("src/feature.rs"), "pub fn feat() {}\n").unwrap();
-        git_in(root, &["add", "src/feature.rs"]);
-        git_in(root, &["commit", "-m", "feat"]);
-        git_in(root, &["checkout", &base_branch]);
+        crate::test_support::git_in(root, &["add", "src/feature.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "feat"]);
+        crate::test_support::git_in(root, &["checkout", &base_branch]);
 
         let scope = infer_launch_scope(&ScopeInferenceInput {
             repo_path: root.to_str().unwrap(),
@@ -478,7 +817,7 @@ mod tests {
 
     #[test]
     fn returns_empty_scope_when_no_local_signals_match() {
-        let dir = git_repo();
+        let dir = crate::test_support::git_repo();
         let scope = infer_launch_scope(&ScopeInferenceInput {
             repo_path: dir.path().to_str().unwrap(),
             explicit_files: &[],

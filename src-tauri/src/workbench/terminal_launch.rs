@@ -375,16 +375,9 @@ fn check_task_readiness(
 fn check_launch_preflight(
     state: &WorkbenchState,
     input: &Preparation,
+    repo_root: &str,
 ) -> Result<(), WorkbenchError> {
-    // Non-git, missing, or bare paths are handled by `checkout()` right below
-    // with specific `repository_unavailable` errors.
-    let Ok((_, root, _)) = crate::terminal::checkout_root(&input.repo_path) else {
-        return Ok(());
-    };
-    let Ok(root_text) = native_path(&root) else {
-        return Ok(());
-    };
-    let Ok(resolved) = resolve_repo(&root_text) else {
+    let Ok(resolved) = resolve_repo(repo_root) else {
         return Ok(());
     };
     if resolved.is_bare {
@@ -415,6 +408,7 @@ fn check_launch_preflight(
             target_branch: None,
             candidate_files: Vec::new(),
             candidate_symbols: Vec::new(),
+            scope_source: crate::preflight_policy::PreflightScopeSource::default(),
             exclude_agent_id: None,
             exclude_session_id: None,
             exclude_run_id: Some(input.id.clone()),
@@ -471,6 +465,19 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         managed_adapter_gate(state, &input.provider)?;
     }
     let model_choice = recorded_model_choice(&input, kind)?;
+    // Shed launches under severe host pressure before any git probe or worktree.
+    let pressure_site = if input.worktree {
+        crate::sysload::Site::EnsureRoom
+    } else {
+        crate::sysload::Site::CheckoutProbe
+    };
+    admit_launch(pressure_site, &input.repo_path)?;
+    // Verify the repository checkout is valid before running preflight so
+    // missing, bare, or broken checkouts still report `repository_unavailable`.
+    let _ = checkout(&input.repo_path)?;
+    let checkout_info = crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    let repo_root = native_path(&checkout_info.1)?;
+    check_launch_preflight(state, &input, &repo_root)?;
     // Two retries can both find nothing above and both send; the store
     // commits one and refuses the other, whose host-read fields differ, as
     // an idempotency conflict. That loser's attempt is the winner's.
@@ -485,8 +492,7 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     if !input.worktree && kind != "managed" {
         return finish_declared(state, &input, in_place());
     }
-    let (_, root, inside) =
-        crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    let (_, root, inside) = checkout_info;
     if kind == "managed" {
         if let Some(inside) = inside {
             // Manvi is handed one directory as the provider's workspace and
@@ -506,7 +512,6 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
     // Nothing prepared under this id (`own_prepared` answered every other
     // case), so this attempt needs room and a tree of its own.
     ensure_room(state, &input.repo_path)?;
-    check_launch_preflight(state, &input)?;
     let task = state
         .with_store(|store| query(store, "items.get", &json!({"id":input.task_id}).to_string()))?;
     let title = task["item"]["title"].as_str().unwrap_or_default();
@@ -744,14 +749,6 @@ fn prepare_in(
     // a machine at its limit is the thing the governor exists to stop.
     admit_launch(crate::sysload::Site::CheckoutProbe, repo_path)?;
     let checkout = checkout(repo_path)?;
-    // For in-place launches, run launch preflight right after checkout
-    // validation (so non-git/broken checkouts report `repository_unavailable`
-    // and critical pressure reports `host_pressure` first) and before
-    // committing the attempt to the store. Worktree launches already ran
-    // preflight before provisioning the worktree.
-    if !input.worktree {
-        check_launch_preflight(state, input)?;
-    }
     let body = json!({
         "model_choice": model_choice,
         "id":input.id, "request_id":input.request_id, "expected_revision":0,
@@ -1159,11 +1156,13 @@ mod tests {
         // Unwritable `.git/gitpulse` store now fails closed in preflight
         // instead of swallowing the error, while explicit override still
         // allows preparation and logs a warning if claim recording fails.
-        let err = blocked_state
+        let failed = blocked_state
             .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
             .unwrap_err();
-        assert_eq!(err.code, "preflight_error");
+        assert_eq!(failed.code, "preflight_error");
         let mut overridden = prepare(&blocked_root);
+        overridden["id"] = json!("run-override-blocked-store");
+        overridden["request_id"] = json!("prepare-override-blocked-store");
         overridden["override_conflicts"] = json!(true);
         let still = blocked_state
             .request("runs.prepare_terminal", &overridden.to_string())
@@ -2999,57 +2998,103 @@ mod tests {
     }
 
     #[test]
-    fn prepare_kind_infers_scope_blocks_unscoped_isolated_and_preserves_repository_unavailable() {
+    fn prepare_kind_infers_scope_from_task_description_and_blocks_unscoped_isolated_launch() {
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path().join("repo");
         init(&root);
         std::fs::create_dir_all(root.join("src")).unwrap();
-        std::fs::write(root.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
-        git_text(&root, &["add", "src/auth.rs"]).unwrap();
+        std::fs::write(root.join("src/inferred.rs"), "pub fn target() {}\n").unwrap();
+        git_text(&root, &["add", "src/inferred.rs"]).unwrap();
         commit(&root);
         let state = host(&dir.path().join("profile.sqlite"));
         seed(&state, &root);
 
-        crate::engine::agent_bus::register_or_update_lane(
-            root.to_str().unwrap(),
-            "agent-holder",
-            "feat/holder",
-            None,
-            &[],
-            &["src/auth.rs".to_string()],
-            &[],
-        )
-        .unwrap();
-
-        // 1. Task mentioning src/auth.rs in title/description without `## Planned files`
-        //    infers scope deterministically and refuses with `preflight_conflict`.
+        // Task description mentions `src/inferred.rs` in prose (no `## Planned files` heading).
         state
             .request(
                 "items.put",
                 &json!({
-                    "id": "task-inferred",
-                    "request_id": "put-inferred",
-                    "expected_revision": 0,
-                    "title": "Harden src/auth.rs",
-                    "description": "Check `verify_token` edge cases",
+                    "id": "task",
+                    "request_id": "put-task-inferred",
+                    "expected_revision": 1,
+                    "title": "Fix src/inferred.rs",
+                    "description": "Please refactor `src/inferred.rs` to eliminate panics.",
                     "repository_ids": ["repo"],
                     "primary_repository_id": "repo"
                 })
                 .to_string(),
             )
             .unwrap();
-        let mut inferred = prepare(&root);
-        inferred["id"] = json!("run-inferred");
-        inferred["request_id"] = json!("req-inferred");
-        inferred["task_id"] = json!("task-inferred");
-        inferred["worktree"] = json!(true);
+
+        crate::engine::agent_bus::register_or_update_lane(
+            root.to_str().unwrap(),
+            "agent-other",
+            "feat/other",
+            None,
+            &[],
+            &["src/inferred.rs".to_string()],
+            &[],
+        )
+        .unwrap();
+
+        // 1. Inferred file overlap blocks prepare_terminal.
+        let mut inferred_req = prepare(&root);
+        inferred_req["id"] = json!("run-inferred-blocked");
+        inferred_req["request_id"] = json!("prepare-inferred-blocked");
+        inferred_req["source_revision"] = json!(2);
+        inferred_req["worktree"] = json!(true);
         let err = state
-            .request("runs.prepare_terminal", &inferred.to_string())
+            .request("runs.prepare_terminal", &inferred_req.to_string())
             .unwrap_err();
         assert_eq!(err.code, "preflight_conflict");
-        assert!(err.message.contains("src/auth.rs"));
+        assert!(
+            err.message.contains("src/inferred.rs"),
+            "inferred overlap must cite src/inferred.rs: {}",
+            err.message
+        );
 
-        // 2. Unscoped isolated launch refuses with `preflight_degraded`, and override succeeds.
+        // 2. Unscoped isolated task with no file mentions is still strictly blocked while sibling holds claims.
+        state
+            .request(
+                "items.put",
+                &json!({
+                    "id": "task",
+                    "request_id": "put-task-empty",
+                    "expected_revision": 2,
+                    "title": "General cleanup",
+                    "description": "Review open performance issues.",
+                    "repository_ids": ["repo"],
+                    "primary_repository_id": "repo"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let mut unscoped_req = prepare(&root);
+        unscoped_req["id"] = json!("run-unscoped-blocked");
+        unscoped_req["request_id"] = json!("prepare-unscoped-blocked");
+        unscoped_req["source_revision"] = json!(3);
+        unscoped_req["worktree"] = json!(true);
+        let unscoped_err = state
+            .request("runs.prepare_terminal", &unscoped_req.to_string())
+            .unwrap_err();
+        assert_eq!(unscoped_err.code, "preflight_conflict");
+        assert!(
+            unscoped_err.message.contains("agent-other"),
+            "strict unscoped block must name holding lane: {}",
+            unscoped_err.message
+        );
+    }
+
+    #[test]
+    fn prepare_kind_blocks_unscoped_isolated_on_clean_repo_and_preserves_repository_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // 1. Unscoped isolated launch on a clean repo (no sibling claims) refuses with
+        //    `preflight_degraded`, and explicit override succeeds.
         let mut unscoped = prepare(&root);
         unscoped["id"] = json!("run-unscoped");
         unscoped["request_id"] = json!("req-unscoped");
@@ -3065,7 +3110,7 @@ mod tests {
             .unwrap();
         assert_eq!(ok["item"]["state"], "prepared");
 
-        // 3. Non-git directory still returns `repository_unavailable`.
+        // 2. Non-git directory still returns `repository_unavailable`.
         let non_git = tempfile::tempdir().unwrap();
         let mut bad = prepare(non_git.path());
         bad["id"] = json!("run-nongit");

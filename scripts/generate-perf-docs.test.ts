@@ -172,6 +172,19 @@ describe("generate-perf-docs", () => {
     expect(hits[0].doc).toBe("README.md");
   });
 
+  it("computes relative links to docs/PERFORMANCE.md for root and nested docs", () => {
+    const baselines = sampleBaselines();
+    expect(renderCommitGraphSummary(baselines, "README.md")).toContain(
+      "[docs/PERFORMANCE.md](docs/PERFORMANCE.md)",
+    );
+    expect(renderCommitGraphSummary(baselines, "docs/FEATURES.md")).toContain(
+      "[docs/PERFORMANCE.md](PERFORMANCE.md)",
+    );
+    expect(renderCommittedBaselinesTable(baselines, "docs/PERFORMANCE.md")).toContain(
+      "[docs/PERFORMANCE.md](PERFORMANCE.md)",
+    );
+  });
+
   it("throws on unknown perf-table block id", () => {
     expect(() =>
       updatePerfBlocks("<!-- perf-table:start unknown-id -->\nx\n<!-- perf-table:end -->", sampleBaselines()),

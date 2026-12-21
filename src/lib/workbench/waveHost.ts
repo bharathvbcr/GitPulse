@@ -134,7 +134,7 @@ export function heldFromRisk(risk: Pick<CollisionRisk, "file_claims" | "claims_e
   return partial.length ? { held, partial: partial.join("; ") } : { held };
 }
 
-export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number): Promise<WaveDeps> {
+export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"], maxPriority?: number, overridePreflight = false): Promise<WaveDeps> {
   const checkout = await checkoutFor(repositoryId);
   let cachedScopes: Record<string, TaskScope> = Object.create(null);
   return {
@@ -181,18 +181,21 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
             candidateFiles: [...candidate.files],
             candidateSymbols: [...(candidate.symbols ?? [])],
             isolateWorktree: true,
+            ...(candidate.files.length === 0 && candidate.title ? { promptText: candidate.title } : {}),
           }), signal);
           results.set(candidate.id, {
             blocked: verdict.blocked,
             reason: verdict.summary,
+            ...(verdict.scope_source ? { scopeSource: verdict.scope_source } : {}),
             ...(verdict.degraded && !verdict.blocked ? { degraded: verdict.summary } : {}),
           });
         } catch (cause) {
           if (signal.aborted) throw cause;
+          const detail = `preflight couldn't run (${describeError(cause, "wave")})`;
           results.set(candidate.id, {
-            blocked: false,
-            reason: "",
-            degraded: `preflight couldn't run (${describeError(cause, "wave")})`,
+            blocked: !overridePreflight,
+            reason: overridePreflight ? "" : detail,
+            ...(overridePreflight ? { degraded: detail } : {}),
           });
         }
       }
@@ -233,6 +236,7 @@ export async function waveDeps(repositoryId: string, persist: WaveDeps["persist"
         repository_id: repository.id, repository_revision: repository.revision, repo_path: checkout, worktree: true,
         provider: supportsManaged(saved.provider) ? saved.provider : "claude",
         permission_mode: saved.permission === "bypass" ? "ask" : saved.permission, acknowledge_bypass: false,
+        ...(overridePreflight ? { override_conflicts: true } : {}),
       }), WORKTREE_PREPARE_TIMEOUT_MS, undefined, signal);
       // Ends the wait on a stop; the run it was starting is left to its agent, like any started run.
       const started = await stoppable(startPreparedAttempt(run), signal);
@@ -327,12 +331,12 @@ function adopt(runner: WaveRunner): WaveRunner {
   return runner;
 }
 
-export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }): Promise<WaveRunner> {
+export async function beginWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }): Promise<WaveRunner> {
   if (current?.record().state === "running") throw new Error("A wave is already running. Stop it before starting another.");
   const found = await findActiveWave(taskApi);
   if (found.record) throw new Error("A wave from before a restart is still marked running on the board. Resume or stop it before starting another.");
   if (!found.complete) throw new Error("The board couldn't be read far enough to be sure no other wave is running, so none was started.");
-  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority)));
+  return adopt(await startWave(input, await waveDeps(input.repositoryId, createWavePersister(taskApi), input.maxPriority, input.overridePreflight === true)));
 }
 
 /** Continues the wave a restart left running. `complete` false means some cards could not be read, so no wave found is not proof of none. */
@@ -341,5 +345,5 @@ export async function resumeActiveWave(): Promise<{ runner: WaveRunner | null; c
   const found = await findActiveWave(taskApi);
   if (!found.record) return { runner: null, complete: found.complete };
   const persist = createWavePersister(taskApi, found.record.members.map((m) => m.taskId));
-  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority))), complete: found.complete };
+  return { runner: adopt(await resumeWave(found.record, await waveDeps(found.record.repositoryId, persist, found.record.maxPriority, found.record.overridePreflight === true))), complete: found.complete };
 }

@@ -836,6 +836,8 @@ pub struct ParallelAgentRadarReport {
     pub scan_errors: Vec<RadarScanError>,
 }
 
+pub use crate::engine::scope_inference::PreflightScopeSource;
+
 /// Input parameters for [`evaluate_launch_preflight`], shared across desktop handoff,
 /// Wave Launch, and MCP launch surfaces.
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -849,6 +851,8 @@ pub struct LaunchPreflightRequest {
     pub candidate_files: Vec<String>,
     #[serde(default)]
     pub candidate_symbols: Vec<String>,
+    #[serde(default)]
+    pub scope_source: PreflightScopeSource,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exclude_agent_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -918,6 +922,8 @@ pub struct LaunchPreflightVerdict {
     pub ok: bool,
     pub blocked: bool,
     pub degraded: bool,
+    #[serde(default)]
+    pub scope_source: PreflightScopeSource,
     pub summary: String,
     pub offending_paths: Vec<String>,
     pub holding_lanes: Vec<String>,
@@ -931,8 +937,6 @@ pub struct LaunchPreflightVerdict {
     pub worktrees_unscanned: usize,
     pub truncated: bool,
     pub scan_errors: Vec<RadarScanError>,
-    #[serde(default)]
-    pub scope_source: crate::preflight_policy::PreflightScopeSource,
     #[serde(default)]
     pub inferred_files: Vec<String>,
     #[serde(default)]
@@ -1216,7 +1220,10 @@ fn ensure_private_lanes_dir(lanes_dir: &Path, create: bool) -> Result<(), Comman
             }
             Ok(())
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                || (!create && e.kind() == std::io::ErrorKind::NotADirectory) =>
+        {
             if !create {
                 return Ok(());
             }
@@ -8596,6 +8603,17 @@ pub fn evaluate_launch_preflight(
         .find(|w| same_worktree_path(&w.path, checkout_ref))
         .and_then(|w| w.branch.clone());
 
+    let effective_scope_source = if candidate_files.is_empty() && candidate_symbols.is_empty() {
+        PreflightScopeSource::Empty
+    } else if req.scope_source == PreflightScopeSource::Inferred {
+        PreflightScopeSource::Inferred
+    } else {
+        PreflightScopeSource::Explicit
+    };
+    let unscoped_isolated =
+        req.isolate_worktree && candidate_files.is_empty() && candidate_symbols.is_empty();
+    let mut unscoped_holding_lanes: BTreeSet<String> = BTreeSet::new();
+
     let mut claim_hits: Vec<PreflightClaimHit> = Vec::new();
     let mut dirty_hits: Vec<PreflightDirtyHit> = Vec::new();
     let mut semantic_hits: Vec<PreflightSemanticHit> = Vec::new();
@@ -8666,6 +8684,17 @@ pub fn evaluate_launch_preflight(
                 });
             }
         }
+    } else {
+        // Strict unscoped isolated launch: if any sibling lane holds active claims,
+        // block the launch until explicit scope or an override is provided.
+        for holder in &layer1_holders {
+            if holder_matches_exclusion(holder, req) {
+                continue;
+            }
+            if !holder.claimed_files.is_empty() || !holder.claimed_symbols.is_empty() {
+                unscoped_holding_lanes.insert(holder.agent_id.clone());
+            }
+        }
     }
 
     // Dirty worktree check (within remaining radar budget).
@@ -8679,14 +8708,25 @@ pub fn evaluate_launch_preflight(
             break;
         }
         let is_target_wt = same_worktree_path(&wt.path, checkout_ref);
-        if !is_target_wt && candidate_files.is_empty() {
+        if !unscoped_isolated && !is_target_wt && candidate_files.is_empty() {
             continue;
         }
-        if is_target_wt && req.isolate_worktree && candidate_files.is_empty() {
+        if !unscoped_isolated && is_target_wt && req.isolate_worktree && candidate_files.is_empty()
+        {
             continue;
         }
         match read_worktree_dirty_paths(Path::new(&wt.path)) {
             Ok((tracked, untracked)) => {
+                if unscoped_isolated {
+                    if !tracked.is_empty() {
+                        if let Some(ref b) = wt.branch {
+                            unscoped_holding_lanes.insert(format!("branch:{b}"));
+                        } else {
+                            unscoped_holding_lanes.insert(wt.path.clone());
+                        }
+                    }
+                    continue;
+                }
                 let colliding: Vec<String> = if !candidate_files.is_empty() {
                     tracked
                         .iter()
@@ -8964,6 +9004,11 @@ pub fn evaluate_launch_preflight(
         }
     }
 
+    let unscoped_isolated_block = unscoped_isolated && !unscoped_holding_lanes.is_empty();
+    for lane in &unscoped_holding_lanes {
+        holding_set.insert(lane.clone());
+    }
+
     let offending_paths: Vec<String> = offending_set.into_iter().collect();
     let holding_lanes: Vec<String> = holding_set.into_iter().collect();
     let blocked = !claim_hits.is_empty()
@@ -8972,18 +9017,18 @@ pub fn evaluate_launch_preflight(
         || odb_hits.iter().any(|h| h.state == "conflict")
         || branch_divergence
             .as_ref()
-            .is_some_and(|d| !d.merge_conflicts.is_empty());
-    let unscoped_isolated =
-        req.isolate_worktree && candidate_files.is_empty() && candidate_symbols.is_empty();
+            .is_some_and(|d| !d.merge_conflicts.is_empty())
+        || unscoped_isolated_block;
     let degraded = report.truncated
         || report.worktrees_unscanned > 0
         || !report.scan_errors.is_empty()
-        || unscoped_isolated;
+        || (unscoped_isolated && !unscoped_isolated_block);
 
     let summary = build_preflight_summary(
         blocked,
         degraded,
         unscoped_isolated,
+        unscoped_isolated_block,
         &claim_hits,
         &dirty_hits,
         &semantic_hits,
@@ -8993,11 +9038,6 @@ pub fn evaluate_launch_preflight(
         &holding_lanes,
     );
 
-    let scope_source = if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
-        crate::preflight_policy::PreflightScopeSource::Explicit
-    } else {
-        crate::preflight_policy::PreflightScopeSource::Empty
-    };
     let policy_decision = if blocked || degraded {
         crate::preflight_policy::PreflightGateDecision::RequireOverride
     } else {
@@ -9009,6 +9049,7 @@ pub fn evaluate_launch_preflight(
         ok: !blocked && !degraded,
         blocked,
         degraded,
+        scope_source: effective_scope_source,
         summary,
         offending_paths,
         holding_lanes,
@@ -9022,7 +9063,6 @@ pub fn evaluate_launch_preflight(
         worktrees_unscanned: report.worktrees_unscanned,
         truncated: report.truncated,
         scan_errors: report.scan_errors,
-        scope_source,
         inferred_files: candidate_files,
         inferred_symbols: candidate_symbols,
         policy_decision,
@@ -9035,6 +9075,7 @@ fn build_preflight_summary(
     blocked: bool,
     degraded: bool,
     unscoped_isolated: bool,
+    unscoped_isolated_block: bool,
     claim_hits: &[PreflightClaimHit],
     dirty_hits: &[PreflightDirtyHit],
     semantic_hits: &[PreflightSemanticHit],
@@ -9089,6 +9130,20 @@ fn build_preflight_summary(
             ));
         }
     }
+    if unscoped_isolated_block && parts.is_empty() {
+        let mut summary = "Preflight blocked unscoped isolated launch: no file or symbol scope was declared or inferred while sibling lanes hold active claims or dirty tracked files.".to_string();
+        if !holding_lanes.is_empty() {
+            let preview: Vec<&str> = holding_lanes.iter().take(3).map(String::as_str).collect();
+            summary.push_str(&format!(" Held by: {}.", preview.join(", ")));
+        }
+        summary.push_str(
+            " Declare explicit scope (claimed_files/planned_files) or explicitly override preflight to proceed.",
+        );
+        return summary;
+    }
+    if unscoped_isolated_block {
+        parts.push("unscoped isolated launch with active sibling lanes".to_string());
+    }
     let mut summary = format!("Preflight blocked launch: {}.", parts.join(", "));
     if !offending_paths.is_empty() {
         let preview: Vec<&str> = offending_paths.iter().take(3).map(String::as_str).collect();
@@ -9134,6 +9189,9 @@ fn build_preflight_summary(
 
 /// Formats a concise refusal message for workbench and MCP launch gates.
 pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
+    if verdict.summary.ends_with("to proceed.") {
+        return verdict.summary.clone();
+    }
     format!(
         "{} Resolve the conflict or explicitly override preflight to proceed.",
         verdict.summary
@@ -14884,6 +14942,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["src/lib.rs".to_string()],
             candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
             exclude_session_id: None,
@@ -14891,6 +14950,7 @@ mod tests {
         })
         .unwrap();
         assert!(blocked.blocked, "expected claim conflict: {blocked:?}");
+        assert_eq!(blocked.scope_source, PreflightScopeSource::Explicit);
         assert!(!blocked.ok);
         assert!(!blocked.csr_graph_available);
         assert!(blocked.offending_paths.iter().any(|p| p == "src/lib.rs"));
@@ -14905,6 +14965,7 @@ mod tests {
             target_branch: Some("feat/b".to_string()),
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Inferred,
             exclude_agent_id: None,
             exclude_run_id: None,
             exclude_session_id: None,
@@ -14912,9 +14973,42 @@ mod tests {
         })
         .unwrap();
         assert!(!clear.blocked, "expected clear verdict: {clear:?}");
+        assert_eq!(clear.scope_source, PreflightScopeSource::Inferred);
         assert!(clear.ok);
 
-        // 3. Uncommitted dirty file in the target checkout blocks non-isolated launch.
+        // 3. Unscoped isolated launch blocks when a sibling lane holds active claims.
+        let unscoped_blocked = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/unscoped".to_string()),
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Empty,
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(
+            unscoped_blocked.blocked,
+            "expected strict unscoped isolated block: {unscoped_blocked:?}"
+        );
+        assert_eq!(unscoped_blocked.scope_source, PreflightScopeSource::Empty);
+        assert!(
+            unscoped_blocked
+                .holding_lanes
+                .iter()
+                .any(|h| h == "agent-a"),
+            "holding lanes must name active sibling lane: {unscoped_blocked:?}"
+        );
+        assert!(
+            unscoped_blocked.summary.contains("Declare explicit scope"),
+            "summary must include remediation: {}",
+            unscoped_blocked.summary
+        );
+
+        // 4. Uncommitted dirty file in the target checkout blocks non-isolated launch.
         std::fs::write(repo_dir.path().join("other.rs"), "pub fn dirty() {}\n").unwrap();
         let dirty_verdict = evaluate_launch_preflight(&LaunchPreflightRequest {
             repo_path: repo.to_string(),
@@ -14922,6 +15016,7 @@ mod tests {
             target_branch: None,
             candidate_files: vec!["other.rs".to_string()],
             candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Explicit,
             exclude_agent_id: None,
             exclude_run_id: None,
             exclude_session_id: None,
@@ -14975,6 +15070,60 @@ mod tests {
         assert_eq!(plan.chosen_ids, vec!["callee"]);
         assert_eq!(plan.waves.len(), 2);
         assert_eq!(plan.waves[1].candidate_ids, vec!["caller"]);
+    }
+
+    #[test]
+    fn evaluate_launch_preflight_blocks_unscoped_isolated_launch_on_dirty_tracked_sibling() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+        std::fs::write(repo_dir.path().join("tracked.rs"), "pub fn v1() {}\n").unwrap();
+        crate::test_support::git_in(repo_dir.path(), &["add", "tracked.rs"]);
+        crate::test_support::git_in(repo_dir.path(), &["commit", "-q", "-m", "init"]);
+
+        // Clean repo with no sibling claims or dirty tracked files passes unscoped isolated launch.
+        let clean = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/clean".to_string()),
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Empty,
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(
+            !clean.blocked,
+            "clean repo should allow unscoped isolated launch: {clean:?}"
+        );
+        assert_eq!(clean.scope_source, PreflightScopeSource::Empty);
+
+        // Dirtying a tracked file causes unscoped isolated launch to block with holding lane details.
+        std::fs::write(repo_dir.path().join("tracked.rs"), "pub fn v2() {}\n").unwrap();
+        let dirty_unscoped = evaluate_launch_preflight(&LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/next".to_string()),
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            scope_source: PreflightScopeSource::Empty,
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        })
+        .unwrap();
+        assert!(
+            dirty_unscoped.blocked,
+            "dirty tracked file must block unscoped isolated launch: {dirty_unscoped:?}"
+        );
+        assert!(
+            !dirty_unscoped.holding_lanes.is_empty(),
+            "must name dirty holding lane: {dirty_unscoped:?}"
+        );
+        assert_eq!(dirty_unscoped.scope_source, PreflightScopeSource::Empty);
     }
 
     #[test]
