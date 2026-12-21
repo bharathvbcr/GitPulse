@@ -1501,8 +1501,9 @@ pub(crate) fn registry() -> &'static Registry {
 
 /// Best-effort bounded idle trim across already-open repository ledger
 /// connections (`PRAGMA shrink_memory` + bounded `TRUNCATE` WAL checkpoint
-/// with `PASSIVE` fallback).
+/// with `PASSIVE` fallback) and empty per-repository write-batching queues.
 pub(crate) fn trim_idle() -> usize {
+    let _ = trim_idle_batch_queues();
     let slots: Vec<std::sync::Arc<Slot>> = {
         let Ok(reg) = registry().try_lock() else {
             return 0;
@@ -2293,31 +2294,35 @@ fn open_readonly_initialised(db_path: &Path) -> Result<Connection, LedgerError> 
 /// Maximum rows committed in a single batched `IMMEDIATE` WAL transaction.
 const BATCH_MAX_ROWS: usize = 128;
 
-/// Maximum durability lag before a non-empty per-repo batch is committed.
-const BATCH_WINDOW: std::time::Duration = std::time::Duration::from_millis(30);
-
 /// Per-repository bounded queue capacity with backpressure so memory cannot
 /// grow without limit under sustained agent bursts.
 const BATCH_QUEUE_CAPACITY: usize = 2_048;
 
+/// Fixed number of shared flusher worker threads sharded by canonical database
+/// path. Keeps ledger background OS threads strictly O(1) regardless of how
+/// many repositories or worktrees are open.
+const BATCH_FLUSHER_SHARDS: usize = 4;
+
 static WRITE_BATCHING_ENABLED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 static BATCHERS_ACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+static BATCH_FLUSHER_THREADS_SPAWNED: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
 
-/// Enables per-repository async WAL write batching for long-lived processes
+/// Enables sharded async WAL write batching for long-lived processes
 /// (`waylode` GUI and `wayloded`). Short-lived CLI processes such as
 /// `waylode-hook` leave this disabled to keep direct synchronous commits.
 pub fn enable_write_batching() {
     WRITE_BATCHING_ENABLED.store(true, std::sync::atomic::Ordering::Release);
 }
 
-/// Disables per-repository async WAL write batching for subsequent `append`
+/// Disables sharded async WAL write batching for subsequent `append`
 /// calls (used by short-lived CLI processes and A/B benchmarks).
 pub fn disable_write_batching() {
     WRITE_BATCHING_ENABLED.store(false, std::sync::atomic::Ordering::Release);
 }
 
-/// Reports whether per-repository async WAL write batching is currently enabled.
+/// Reports whether sharded async WAL write batching is currently enabled.
 pub fn is_write_batching_enabled() -> bool {
     WRITE_BATCHING_ENABLED.load(std::sync::atomic::Ordering::Acquire)
 }
@@ -2348,16 +2353,137 @@ struct QueuedInsert {
     reply: Option<std::sync::mpsc::SyncSender<Result<i64, LedgerError>>>,
 }
 
-enum BatchOp {
-    Insert(Box<QueuedInsert>),
-    Flush(std::sync::mpsc::SyncSender<()>),
+struct RepoQueue {
+    repo_path: String,
+    pending: std::collections::VecDeque<QueuedInsert>,
+    flush_waiters: Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+    enqueued_seq: u64,
+    committed_seq: u64,
+    queued_ready: bool,
+    in_flight: bool,
+    space_waiters: usize,
 }
 
-type BatchRegistry = Mutex<HashMap<PathBuf, std::sync::mpsc::SyncSender<BatchOp>>>;
+impl RepoQueue {
+    fn new(repo_path: String) -> Self {
+        Self {
+            repo_path,
+            pending: std::collections::VecDeque::new(),
+            flush_waiters: Vec::new(),
+            enqueued_seq: 0,
+            committed_seq: 0,
+            queued_ready: false,
+            in_flight: false,
+            space_waiters: 0,
+        }
+    }
 
-fn batch_registry() -> &'static BatchRegistry {
-    static BATCHERS: OnceLock<BatchRegistry> = OnceLock::new();
-    BATCHERS.get_or_init(|| Mutex::new(HashMap::new()))
+    fn is_idle(&self) -> bool {
+        self.pending.is_empty()
+            && self.flush_waiters.is_empty()
+            && !self.in_flight
+            && !self.queued_ready
+            && self.space_waiters == 0
+    }
+}
+
+#[derive(Default)]
+struct ShardState {
+    repos: HashMap<PathBuf, RepoQueue>,
+    ready: std::collections::VecDeque<PathBuf>,
+}
+
+struct BatchShard {
+    state: Mutex<ShardState>,
+    work_cv: std::sync::Condvar,
+    space_cv: std::sync::Condvar,
+}
+
+impl BatchShard {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(ShardState::default()),
+            work_cv: std::sync::Condvar::new(),
+            space_cv: std::sync::Condvar::new(),
+        }
+    }
+}
+
+struct BatchPool {
+    shards: Vec<std::sync::Arc<BatchShard>>,
+}
+
+impl BatchPool {
+    fn shard_for(&self, db_path: &Path) -> &std::sync::Arc<BatchShard> {
+        &self.shards[shard_index_for(db_path)]
+    }
+}
+
+fn shard_index_for(db_path: &Path) -> usize {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    db_path.hash(&mut hasher);
+    (hasher.finish() as usize) % BATCH_FLUSHER_SHARDS
+}
+
+static BATCH_POOL: OnceLock<BatchPool> = OnceLock::new();
+
+fn batch_pool_if_initialized() -> Option<&'static BatchPool> {
+    BATCH_POOL.get()
+}
+
+fn batch_pool() -> &'static BatchPool {
+    BATCH_POOL.get_or_init(|| {
+        let mut shards = Vec::with_capacity(BATCH_FLUSHER_SHARDS);
+        for idx in 0..BATCH_FLUSHER_SHARDS {
+            let shard = std::sync::Arc::new(BatchShard::new());
+            let worker_shard = std::sync::Arc::clone(&shard);
+            std::thread::Builder::new()
+                .name(format!("ledger-batch-flusher-{idx}"))
+                .spawn(move || run_shard_flusher(worker_shard))
+                .expect("could not spawn ledger batch flusher worker");
+            BATCH_FLUSHER_THREADS_SPAWNED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            shards.push(shard);
+        }
+        BatchPool { shards }
+    })
+}
+
+fn drain_satisfied_waiters(
+    waiters: &mut Vec<(u64, std::sync::mpsc::SyncSender<()>)>,
+    committed_seq: u64,
+) -> Vec<std::sync::mpsc::SyncSender<()>> {
+    let mut ready = Vec::new();
+    let mut remaining = Vec::with_capacity(waiters.len());
+    for (target_seq, tx) in waiters.drain(..) {
+        if target_seq <= committed_seq {
+            ready.push(tx);
+        } else {
+            remaining.push((target_seq, tx));
+        }
+    }
+    *waiters = remaining;
+    ready
+}
+
+fn trim_idle_batch_queues() -> usize {
+    let Some(pool) = batch_pool_if_initialized() else {
+        return 0;
+    };
+    let mut evicted = 0usize;
+    for shard in &pool.shards {
+        let Ok(mut guard) = shard.state.try_lock() else {
+            continue;
+        };
+        let before = guard.repos.len();
+        guard.repos.retain(|_, q| !q.is_idle());
+        evicted += before - guard.repos.len();
+        if guard.repos.is_empty() {
+            guard.repos.shrink_to_fit();
+            guard.ready.shrink_to_fit();
+        }
+    }
+    evicted
 }
 
 fn record_wal_transaction(repo_path: &str) {
@@ -2371,87 +2497,82 @@ fn record_wal_transaction(repo_path: &str) {
     }
 }
 
-fn batch_sender_for(repo_path: &str) -> Result<std::sync::mpsc::SyncSender<BatchOp>, LedgerError> {
-    let db_path = ledger_path(repo_path);
-    let mut reg = batch_registry().lock().map_err(|_| {
-        LedgerError::new(
-            "batch_registry_poisoned",
-            "ledger batch registry mutex was poisoned",
-        )
-    })?;
-    if let Some(sender) = reg.get(&db_path) {
-        return Ok(sender.clone());
-    }
-    let (tx, rx) = std::sync::mpsc::sync_channel::<BatchOp>(BATCH_QUEUE_CAPACITY);
-    let repo_owned = repo_path.to_string();
-    std::thread::Builder::new()
-        .name("ledger-batch-flusher".into())
-        .spawn(move || run_repo_flusher(repo_owned, rx))
-        .map_err(|e| {
-            LedgerError::new(
-                "batch_flusher_spawn_failed",
-                format!("could not spawn ledger batch flusher: {e}"),
-            )
-        })?;
-    reg.insert(db_path, tx.clone());
-    BATCHERS_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
-    Ok(tx)
-}
-
-fn run_repo_flusher(repo_path: String, rx: std::sync::mpsc::Receiver<BatchOp>) {
+fn run_shard_flusher(shard: std::sync::Arc<BatchShard>) {
     let mut batch: Vec<QueuedInsert> = Vec::with_capacity(BATCH_MAX_ROWS);
-    let mut flush_waiters: Vec<std::sync::mpsc::SyncSender<()>> = Vec::new();
     loop {
-        let first = match rx.recv() {
-            Ok(op) => op,
-            Err(_) => break,
-        };
-        match first {
-            BatchOp::Flush(ack) => {
-                let _ = ack.send(());
-                continue;
-            }
-            BatchOp::Insert(item) => {
-                batch.push(*item);
-            }
-        }
-
-        let deadline = std::time::Instant::now() + BATCH_WINDOW;
-        let mut disconnected = false;
-        while batch.len() < BATCH_MAX_ROWS {
-            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            match rx.recv_timeout(remaining) {
-                Ok(BatchOp::Insert(item)) => batch.push(*item),
-                Ok(BatchOp::Flush(ack)) => {
-                    flush_waiters.push(ack);
-                    // Drain any already-buffered inserts before committing this flush.
-                    while batch.len() < BATCH_MAX_ROWS {
-                        match rx.try_recv() {
-                            Ok(BatchOp::Insert(item)) => batch.push(*item),
-                            Ok(BatchOp::Flush(extra)) => flush_waiters.push(extra),
-                            Err(_) => break,
+        let (db_path, repo_path, batch_end_seq, notify_space) = {
+            let mut guard = shard
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            loop {
+                if let Some(db_path) = guard.ready.pop_front() {
+                    let Some(q) = guard.repos.get_mut(&db_path) else {
+                        continue;
+                    };
+                    q.queued_ready = false;
+                    if q.pending.is_empty() {
+                        let committed = q.committed_seq;
+                        let satisfied = drain_satisfied_waiters(&mut q.flush_waiters, committed);
+                        if !satisfied.is_empty() {
+                            drop(guard);
+                            for ack in satisfied {
+                                let _ = ack.send(());
+                            }
+                            guard = shard
+                                .state
+                                .lock()
+                                .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        }
+                        continue;
+                    }
+                    let take = q.pending.len().min(BATCH_MAX_ROWS);
+                    for _ in 0..take {
+                        if let Some(item) = q.pending.pop_front() {
+                            batch.push(item);
                         }
                     }
-                    break;
+                    let batch_end_seq = q.committed_seq + take as u64;
+                    let repo_path = q.repo_path.clone();
+                    let notify_space = q.space_waiters > 0;
+                    q.in_flight = true;
+                    break (db_path, repo_path, batch_end_seq, notify_space);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => break,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    disconnected = true;
-                    break;
-                }
+                guard = shard
+                    .work_cv
+                    .wait(guard)
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
             }
+        };
+
+        if notify_space {
+            shard.space_cv.notify_all();
         }
 
+        // Execute SQLite WAL I/O outside the shard scheduler lock so other
+        // repositories on this shard can enqueue without waiting on disk.
         commit_batch(&repo_path, &mut batch);
 
-        for ack in flush_waiters.drain(..) {
+        let satisfied_waiters = {
+            let mut guard = shard
+                .state
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(q) = guard.repos.get_mut(&db_path) {
+                q.in_flight = false;
+                q.committed_seq = batch_end_seq;
+                let satisfied = drain_satisfied_waiters(&mut q.flush_waiters, q.committed_seq);
+                if !q.pending.is_empty() && !q.queued_ready {
+                    q.queued_ready = true;
+                    guard.ready.push_back(db_path);
+                }
+                satisfied
+            } else {
+                Vec::new()
+            }
+        };
+        for ack in satisfied_waiters {
             let _ = ack.send(());
-        }
-        if disconnected {
-            break;
         }
     }
 }
@@ -2513,20 +2634,36 @@ pub fn flush(repo_path: &str) {
     if !BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
         return;
     }
+    let Some(pool) = batch_pool_if_initialized() else {
+        return;
+    };
     let db_path = ledger_path(repo_path);
-    let sender = batch_registry()
-        .lock()
-        .ok()
-        .and_then(|reg| reg.get(&db_path).cloned());
-    if let Some(sender) = sender {
-        let (tx, rx) = std::sync::mpsc::sync_channel(1);
-        if sender.send(BatchOp::Flush(tx)).is_ok() {
-            let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
+    let shard = pool.shard_for(&db_path);
+    let rx = {
+        let mut guard = shard
+            .state
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(q) = guard.repos.get_mut(&db_path) else {
+            return;
+        };
+        if q.pending.is_empty() && !q.in_flight {
+            return;
         }
-    }
+        let target_seq = q.enqueued_seq;
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        q.flush_waiters.push((target_seq, tx));
+        if !q.queued_ready && !q.in_flight {
+            q.queued_ready = true;
+            guard.ready.push_back(db_path);
+            shard.work_cv.notify_one();
+        }
+        rx
+    };
+    let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
 }
 
-/// Flushes queued writes for `repo_path` when a per-repo batcher exists.
+/// Flushes queued writes for `repo_path` when a batcher pool is active.
 #[inline]
 fn flush_if_queued(repo_path: &str) {
     if BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
@@ -2538,14 +2675,36 @@ fn flush_if_queued(repo_path: &str) {
 /// announcements. Invoked on clean shutdown so no buffered events are lost.
 pub fn flush_all() {
     if BATCHERS_ACTIVE.load(std::sync::atomic::Ordering::Acquire) {
-        let senders: Vec<std::sync::mpsc::SyncSender<BatchOp>> = batch_registry()
-            .lock()
-            .ok()
-            .map(|reg| reg.values().cloned().collect())
-            .unwrap_or_default();
-        for sender in senders {
-            let (tx, rx) = std::sync::mpsc::sync_channel(1);
-            if sender.send(BatchOp::Flush(tx)).is_ok() {
+        if let Some(pool) = batch_pool_if_initialized() {
+            let mut waiters = Vec::new();
+            for shard in &pool.shards {
+                let mut guard = shard
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let mut woke = false;
+                let keys: Vec<PathBuf> = guard.repos.keys().cloned().collect();
+                for db_path in keys {
+                    if let Some(q) = guard.repos.get_mut(&db_path) {
+                        if q.pending.is_empty() && !q.in_flight {
+                            continue;
+                        }
+                        let target_seq = q.enqueued_seq;
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        q.flush_waiters.push((target_seq, tx));
+                        waiters.push(rx);
+                        if !q.queued_ready && !q.in_flight {
+                            q.queued_ready = true;
+                            guard.ready.push_back(db_path);
+                            woke = true;
+                        }
+                    }
+                }
+                if woke {
+                    shard.work_cv.notify_one();
+                }
+            }
+            for rx in waiters {
                 let _ = rx.recv_timeout(std::time::Duration::from_secs(10));
             }
         }
@@ -2575,20 +2734,56 @@ pub fn append_numbered_queued(draft: Draft, ordinal: i64) -> Result<PendingAppen
     if event.reflog_ordinal.is_some() {
         event.reflog_ordinal = Some(ordinal);
     }
-    let sender = batch_sender_for(&draft.repo_path)?;
+    let db_path = ledger_path(&draft.repo_path);
+    let shard = batch_pool().shard_for(&db_path);
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
-    sender
-        .send(BatchOp::Insert(Box::new(QueuedInsert {
-            event,
-            reply: Some(tx),
-        })))
-        .map_err(|_| {
-            record_dropped_append(&draft.repo_path);
-            LedgerError::new(
-                "batch_flusher_stopped",
-                "ledger batch flusher channel closed",
-            )
-        })?;
+
+    let mut guard = shard.state.lock().map_err(|_| {
+        record_dropped_append(&draft.repo_path);
+        LedgerError::new(
+            "batch_registry_poisoned",
+            "ledger batch scheduler mutex was poisoned",
+        )
+    })?;
+
+    // Per-repository backpressure: waiting releases the shard mutex so
+    // unrelated repositories on the same shard can still enqueue freely.
+    loop {
+        let full = guard
+            .repos
+            .get(&db_path)
+            .is_some_and(|q| q.pending.len() >= BATCH_QUEUE_CAPACITY);
+        if !full {
+            break;
+        }
+        if let Some(q) = guard.repos.get_mut(&db_path) {
+            q.space_waiters += 1;
+        }
+        guard = shard
+            .space_cv
+            .wait(guard)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(q) = guard.repos.get_mut(&db_path) {
+            q.space_waiters = q.space_waiters.saturating_sub(1);
+        }
+    }
+
+    let q = guard
+        .repos
+        .entry(db_path.clone())
+        .or_insert_with(|| RepoQueue::new(draft.repo_path.clone()));
+    q.enqueued_seq += 1;
+    q.pending.push_back(QueuedInsert {
+        event,
+        reply: Some(tx),
+    });
+    if !q.queued_ready && !q.in_flight {
+        q.queued_ready = true;
+        guard.ready.push_back(db_path);
+        shard.work_cv.notify_one();
+    }
+    BATCHERS_ACTIVE.store(true, std::sync::atomic::Ordering::Release);
+    drop(guard);
     Ok(PendingAppend { rx })
 }
 
@@ -9495,6 +9690,249 @@ mod identity_tests {
             final_cursor,
             "last coalesced notification must carry the final cursor"
         );
+    }
+
+    static WRITE_BATCHING_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    struct WriteBatchingGuard {
+        _lock: std::sync::MutexGuard<'static, ()>,
+        prev: bool,
+    }
+
+    impl WriteBatchingGuard {
+        fn enabled() -> Self {
+            let lock = WRITE_BATCHING_TEST_LOCK
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let prev = is_write_batching_enabled();
+            enable_write_batching();
+            Self { _lock: lock, prev }
+        }
+    }
+
+    impl Drop for WriteBatchingGuard {
+        fn drop(&mut self) {
+            if self.prev {
+                enable_write_batching();
+            } else {
+                disable_write_batching();
+            }
+        }
+    }
+
+    /// Isolated `ledger::append()` calls with write batching enabled must
+    /// commit immediately on the first queued item without waiting for the old
+    /// 30 ms `BATCH_WINDOW` sleep.
+    #[test]
+    fn isolated_batched_append_p95_latency_is_well_under_30ms() {
+        let _guard = WriteBatchingGuard::enabled();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_string_lossy().into_owned();
+
+        // Warm up SQLite schema and WAL file.
+        append(Draft {
+            repo_path: repo.clone(),
+            action: "git.commit".into(),
+            object: Some("warmup".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("warmup append");
+
+        let mut durations = Vec::with_capacity(20);
+        for seq in 0..20usize {
+            let t0 = std::time::Instant::now();
+            let id = append(Draft {
+                repo_path: repo.clone(),
+                action: "git.commit".into(),
+                object: Some(format!("isolated-{seq}")),
+                outcome: Some(Outcome::Ok),
+                ..Default::default()
+            })
+            .expect("isolated append");
+            assert!(id > 1);
+            durations.push(t0.elapsed());
+        }
+
+        durations.sort();
+        let p95_idx = (durations.len() * 95).div_ceil(100).saturating_sub(1);
+        let p95 = durations[p95_idx];
+        assert!(
+            p95 < std::time::Duration::from_millis(10),
+            "expected isolated batched append p95 < 10 ms, got {p95:?} (all: {durations:?})"
+        );
+    }
+
+    /// Writing across 25 repositories must keep ledger flusher OS threads
+    /// bounded to `BATCH_FLUSHER_SHARDS`, and `trim_idle()` must evict all
+    /// empty per-repository queue entries without stopping the fixed pool.
+    #[test]
+    fn multi_repo_flusher_pool_is_bounded_and_trim_idle_evicts_empty_queues() {
+        let _guard = WriteBatchingGuard::enabled();
+        let dirs: Vec<tempfile::TempDir> = (0..25).map(|_| tempfile::tempdir().unwrap()).collect();
+        let repos: Vec<String> = dirs
+            .iter()
+            .map(|d| d.path().to_string_lossy().into_owned())
+            .collect();
+
+        for (idx, repo) in repos.iter().enumerate() {
+            append(Draft {
+                repo_path: repo.clone(),
+                action: "git.commit".into(),
+                object: Some(format!("repo-{idx}-ev-0")),
+                outcome: Some(Outcome::Ok),
+                ..Default::default()
+            })
+            .expect("multi-repo append");
+        }
+        flush_all();
+
+        let thread_count = BATCH_FLUSHER_THREADS_SPAWNED.load(std::sync::atomic::Ordering::Relaxed);
+        assert!(
+            thread_count > 0 && thread_count <= BATCH_FLUSHER_SHARDS,
+            "expected 1..={BATCH_FLUSHER_SHARDS} flusher worker threads, got {thread_count}"
+        );
+
+        let pool = batch_pool();
+        let present_before: usize = repos
+            .iter()
+            .filter(|repo| {
+                let db_path = ledger_path(repo);
+                let shard = pool.shard_for(&db_path);
+                let guard = shard
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.repos.contains_key(&db_path)
+            })
+            .count();
+        assert_eq!(
+            present_before, 25,
+            "all 25 repositories should have queue entries before trim_idle()"
+        );
+
+        let _ = trim_idle();
+
+        let present_after: usize = repos
+            .iter()
+            .filter(|repo| {
+                let db_path = ledger_path(repo);
+                let shard = pool.shard_for(&db_path);
+                let guard = shard
+                    .state
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                guard.repos.contains_key(&db_path)
+            })
+            .count();
+        assert_eq!(
+            present_after, 0,
+            "trim_idle() must evict all 25 empty per-repository queue entries"
+        );
+
+        // The fixed worker pool must remain alive for subsequent writes.
+        let post_trim_id = append(Draft {
+            repo_path: repos[0].clone(),
+            action: "git.commit".into(),
+            object: Some("post-trim".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("append after trim_idle");
+        assert!(post_trim_id >= 2);
+    }
+
+    /// A bursty repository queueing more than `BATCH_MAX_ROWS` rows must not
+    /// starve a sibling repository mapped to the same shard because the worker
+    /// commits at most `BATCH_MAX_ROWS` per turn and rotates dirty repos
+    /// round-robin.
+    #[test]
+    fn same_shard_bursty_repo_does_not_starve_sibling_repo() {
+        let _lock = WRITE_BATCHING_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // Find two distinct temp repositories that hash to the same shard.
+        let mut dirs = Vec::new();
+        let mut by_shard: HashMap<usize, Vec<String>> = HashMap::new();
+        let mut pair: Option<(String, String)> = None;
+        for _ in 0..32 {
+            let dir = tempfile::tempdir().unwrap();
+            let repo = dir.path().to_string_lossy().into_owned();
+            let shard_idx = shard_index_for(&ledger_path(&repo));
+            dirs.push(dir);
+            let entry = by_shard.entry(shard_idx).or_default();
+            entry.push(repo);
+            if entry.len() == 2 {
+                pair = Some((entry[0].clone(), entry[1].clone()));
+                break;
+            }
+        }
+        let (bursty_repo, sibling_repo) = pair.expect("pigeonhole guarantees a shard collision");
+
+        // Warm up both databases so schema DDL does not skew timing.
+        append_queued(Draft {
+            repo_path: bursty_repo.clone(),
+            action: "git.commit".into(),
+            object: Some("warmup-a".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+        append_queued(Draft {
+            repo_path: sibling_repo.clone(),
+            action: "git.commit".into(),
+            object: Some("warmup-b".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .unwrap()
+        .wait()
+        .unwrap();
+
+        let burst_total = BATCH_MAX_ROWS * 4;
+        let mut burst_handles = Vec::with_capacity(burst_total);
+        for seq in 0..burst_total {
+            burst_handles.push(
+                append_queued(Draft {
+                    repo_path: bursty_repo.clone(),
+                    action: "git.commit".into(),
+                    object: Some(format!("burst-{seq}")),
+                    outcome: Some(Outcome::Ok),
+                    ..Default::default()
+                })
+                .expect("enqueue bursty"),
+            );
+        }
+
+        let sibling_handle = append_queued(Draft {
+            repo_path: sibling_repo.clone(),
+            action: "git.commit".into(),
+            object: Some("sibling-urgent".into()),
+            outcome: Some(Outcome::Ok),
+            ..Default::default()
+        })
+        .expect("enqueue sibling");
+
+        // The sibling repo's event must commit promptly via round-robin
+        // rotation rather than starving behind the bursty repo.
+        let t0 = std::time::Instant::now();
+        let sibling_cursor = sibling_handle.wait().expect("sibling commit");
+        let sibling_elapsed = t0.elapsed();
+        assert!(sibling_cursor >= 2);
+        assert!(
+            sibling_elapsed < std::time::Duration::from_secs(2),
+            "sibling repo on same shard was starved: took {sibling_elapsed:?}"
+        );
+
+        flush(&bursty_repo);
+        let mut prev = 0i64;
+        for h in burst_handles {
+            let id = h.wait().expect("bursty commit");
+            assert!(id > prev, "FIFO monotonic cursor violated: {prev} -> {id}");
+            prev = id;
+        }
     }
 }
 
