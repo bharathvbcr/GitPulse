@@ -1201,6 +1201,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             campaigns::commands::cmd_campaign_list,
             campaigns::commands::cmd_campaign_create,
             campaigns::commands::cmd_campaign_export_replay,
+            engine::research_runtime::cmd_research_runtime_status,
             ledger::transcript_fts::cmd_transcript_fts_search,
             mcp::inspector::cmd_mcp_inspector_recent,
             workspace::importers::cmd_workspace_import_preview,

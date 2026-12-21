@@ -7714,6 +7714,11 @@ fn scan_parallel_agent_radar_internal(
         Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
+    crate::engine::research_runtime::on_worktree_radar_semantic_scan(
+        &anchor_path,
+        &overlays,
+        csr_opt.as_ref().map(|(csr, _)| csr),
+    );
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
         semantic_conflicts.truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
         truncated = true;
@@ -8765,6 +8770,14 @@ pub fn evaluate_launch_preflight(
                 map_candidate_scope_to_csr_nodes(&anchor_path, &candidate_files, &candidate_symbols)
             {
                 if !cand_bits.is_empty() {
+                    crate::engine::research_runtime::on_worktree_preflight_semantic_scan(
+                        &anchor_path,
+                        checkout_ref,
+                        req.target_branch.as_deref(),
+                        &cand_bits,
+                        &overlays,
+                        csr,
+                    );
                     let cand_vec = cand_bits.to_vec();
                     let cand_label = req
                         .target_branch

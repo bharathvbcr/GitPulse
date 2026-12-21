@@ -39,6 +39,7 @@ pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]
 pub mod research_patch_fusion;
+pub mod research_runtime;
 #[cfg(feature = "research-semantic-collision")]
 pub mod research_semantic_collision;
 #[cfg(feature = "research-task-routing")]

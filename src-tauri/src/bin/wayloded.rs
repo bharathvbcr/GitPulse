@@ -286,22 +286,8 @@ fn parse(argv: &[String]) -> Parsed {
     })
 }
 
-/// Summary of an opt-in Study 008 watchdog sweep and collision push tick for one
-/// repository cycle. Present in NDJSON output only when built with
-/// `--features research-watchdog` and `WAYLODE_RESEARCH_WATCHDOG=1` is set.
 #[cfg(feature = "research-watchdog")]
-#[derive(Debug, serde::Serialize)]
-struct WatchdogCycleSummary {
-    lanes_checked: usize,
-    flagged_lanes: usize,
-    findings_count: usize,
-    watchdog_advisories_emitted: usize,
-    collision_push_enabled: bool,
-    collision_advisories_pushed: usize,
-    collision_debounced: bool,
-    #[serde(skip_serializing_if = "String::is_empty")]
-    error: String,
-}
+use waylode_lib::engine::research_runtime::DaemonWatchdogSummary as WatchdogCycleSummary;
 
 /// One repository's result for one cycle.
 #[derive(Debug, serde::Serialize)]
@@ -454,7 +440,7 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
     let caught = ingest::catch_up_into(&address.anchor, &address.worktree);
     let status = ledger::status(&address.anchor);
     #[cfg(feature = "research-watchdog")]
-    let watchdog = run_opt_in_watchdog_cycle(&address.anchor);
+    let watchdog = waylode_lib::engine::research_runtime::on_daemon_cycle(&address.anchor);
     CycleReport {
         repo: repo.to_string(),
         cycle,
@@ -484,86 +470,6 @@ fn run_cycle(repo: &str, cycle: u64) -> CycleReport {
         #[cfg(feature = "research-watchdog")]
         watchdog,
     }
-}
-
-#[cfg(feature = "research-watchdog")]
-fn run_opt_in_watchdog_cycle(repo_anchor: &str) -> Option<WatchdogCycleSummary> {
-    use waylode_lib::engine::agent_bus::watchdog as bus_watchdog;
-    use waylode_lib::engine::research_watchdog::{
-        is_collision_push_enabled, is_runtime_flag_enabled, CollisionPushCoordinator,
-        PushCoordinatorConfig, PushTrigger, WatchdogConfig,
-    };
-
-    if !is_runtime_flag_enabled() {
-        return None;
-    }
-
-    if let Err(err) = waylode_lib::repository_trust::require(std::path::Path::new(repo_anchor)) {
-        return Some(WatchdogCycleSummary {
-            lanes_checked: 0,
-            flagged_lanes: 0,
-            findings_count: 0,
-            watchdog_advisories_emitted: 0,
-            collision_push_enabled: is_collision_push_enabled(),
-            collision_advisories_pushed: 0,
-            collision_debounced: false,
-            error: err.into_message(),
-        });
-    }
-
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(0));
-
-    let mut errors = Vec::new();
-    let (lanes_checked, flagged_lanes, findings_count, watchdog_advisories_emitted) =
-        match bus_watchdog::read_status(repo_anchor, now_ms, &WatchdogConfig::default()) {
-            Ok(report) => {
-                let emitted =
-                    match bus_watchdog::emit_advisories(repo_anchor, &report.findings, None) {
-                        Ok(n) => n,
-                        Err(err) => {
-                            errors.push(err.to_string());
-                            0
-                        }
-                    };
-                (
-                    report.lanes_checked,
-                    report.flagged_lanes,
-                    report.findings.len(),
-                    emitted,
-                )
-            }
-            Err(err) => {
-                errors.push(err.to_string());
-                (0, 0, 0, 0)
-            }
-        };
-
-    let collision_push_enabled = is_collision_push_enabled();
-    let (collision_advisories_pushed, collision_debounced) = if collision_push_enabled {
-        let coord = CollisionPushCoordinator::new(repo_anchor, PushCoordinatorConfig::default());
-        match coord.poll_once(PushTrigger::Tick, now_ms) {
-            Ok(outcome) => (outcome.advisories_pushed.len(), outcome.debounced),
-            Err(err) => {
-                errors.push(err.to_string());
-                (0, false)
-            }
-        }
-    } else {
-        (0, false)
-    };
-
-    Some(WatchdogCycleSummary {
-        lanes_checked,
-        flagged_lanes,
-        findings_count,
-        watchdog_advisories_emitted,
-        collision_push_enabled,
-        collision_advisories_pushed,
-        collision_debounced,
-        error: errors.join("; "),
-    })
 }
 
 fn main() {

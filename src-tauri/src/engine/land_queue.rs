@@ -237,7 +237,7 @@ impl Default for LandQueueConfig {
             plan_budget_ms: DEFAULT_PLAN_BUDGET_MS,
             scratch_pool_capacity: DEFAULT_SCRATCH_POOL_CAPACITY,
             parallel_bisect_min_free_bytes: LOW_DISK_FLOOR,
-            speculative_lookahead: true,
+            speculative_lookahead: false,
         }
     }
 }
@@ -966,6 +966,7 @@ impl QueueEntry {
     }
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativeJob {
     repo: PathBuf,
     base_tip: String,
@@ -981,6 +982,7 @@ struct Lane {
     cv: Condvar,
     max_size: Mutex<usize>,
     conflict_cache: Mutex<ConflictVerdictCache>,
+    #[cfg(feature = "research-speculative-train")]
     active_speculation: Mutex<Option<Arc<SpeculativeJob>>>,
 }
 
@@ -1741,6 +1743,13 @@ impl LandQueueRegistry {
         repo: &Path,
         target_branch: &str,
     ) -> ResolvedSpeculativeSettings {
+        if !crate::engine::research_runtime::is_speculative_train_active() {
+            return ResolvedSpeculativeSettings {
+                speculative_train_enabled: false,
+                speculative_train_depth: 1,
+                speculative_lookahead: false,
+            };
+        }
         let mut resolved = if self.use_runtime_config {
             let host = crate::tool_config::land_queue();
             ResolvedSpeculativeSettings {
@@ -1939,6 +1948,7 @@ impl LandQueueRegistry {
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn arm_speculation(
         registry: &RegistryRef,
         lane: &Arc<Lane>,
@@ -1969,6 +1979,7 @@ impl LandQueueRegistry {
         Self::maybe_spawn_speculative_worker(registry, lane);
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn maybe_spawn_speculative_worker(registry: &RegistryRef, lane: &Arc<Lane>) {
         if registry.is_closed() {
             return;
@@ -2047,12 +2058,27 @@ impl LandQueueRegistry {
         }
     }
 
+    #[cfg(not(feature = "research-speculative-train"))]
+    #[inline]
+    fn maybe_spawn_speculative_worker(_registry: &RegistryRef, _lane: &Arc<Lane>) {}
+
+    #[cfg(feature = "research-speculative-train")]
     fn run_speculative_prefix(
         &self,
         lane: &Arc<Lane>,
         job: &Arc<SpeculativeJob>,
         snapshot: Vec<Arc<QueueEntry>>,
     ) {
+        let spec_started = Instant::now();
+        let mut soak_detail = std::collections::BTreeMap::new();
+        soak_detail.insert(
+            "snapshot_len".to_string(),
+            serde_json::json!(snapshot.len()),
+        );
+        soak_detail.insert(
+            "target_branch".to_string(),
+            serde_json::json!(lane.key.target_branch),
+        );
         let is_invalidated = |allow_expected_tip: bool| -> bool {
             if job.cancel_discard.load(Ordering::Acquire)
                 || self.is_closed()
@@ -2168,6 +2194,15 @@ impl LandQueueRegistry {
             if report.verified {
                 if let Some(outcome) = verify_outcome {
                     let _ = scoped_cache.insert(&tree_oid, policy, &runner_fp, outcome);
+                    let elapsed_ms = u64::try_from(spec_started.elapsed().as_millis()).unwrap_or(0);
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        &job.repo,
+                        "land_queue.speculative_lookahead",
+                        "applied",
+                        elapsed_ms,
+                        0,
+                        soak_detail,
+                    );
                 }
             }
         }
@@ -2204,11 +2239,14 @@ impl LandQueueRegistry {
     }
 
     fn run_lane(registry: RegistryRef, lane: Arc<Lane>) {
+        #[cfg(feature = "research-speculative-train")]
         let mut prefetched_spec: Option<SpeculativePrepared> = None;
+        #[cfg(feature = "research-speculative-train")]
         let mut pending_invalidation_batch: Option<(Vec<Arc<QueueEntry>>, usize)> = None;
 
         loop {
             let started = Instant::now();
+            #[cfg(feature = "research-speculative-train")]
             let outcome = if let Some(spec) = prefetched_spec.take() {
                 let exec_lock = registry.lane_exec_lock(&lane.key);
                 let _lane_guard = exec_lock
@@ -2233,14 +2271,29 @@ impl LandQueueRegistry {
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 registry.execute_batch_with_speculation(&registry, &lane, batch, 0, 0)
             };
+            #[cfg(not(feature = "research-speculative-train"))]
+            let outcome = {
+                let Some(mut batch) = registry.collect_batch(&lane) else {
+                    disarm_speculation(&lane, true);
+                    return;
+                };
+                registry.order_batch_by_devmap(&lane.key, &mut batch);
+                let exec_lock = registry.lane_exec_lock(&lane.key);
+                let _lane_guard = exec_lock
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                registry.execute_batch_with_speculation(&registry, &lane, batch, 0, 0)
+            };
             disarm_speculation(&lane, false);
             let took = started.elapsed();
 
             match outcome {
                 BatchExecutionNext::None => {}
+                #[cfg(feature = "research-speculative-train")]
                 BatchExecutionNext::PromotedSpeculative(spec) => {
                     prefetched_spec = Some(*spec);
                 }
+                #[cfg(feature = "research-speculative-train")]
                 BatchExecutionNext::InvalidatedSpeculative {
                     batch,
                     invalidations,
@@ -2264,6 +2317,7 @@ impl LandQueueRegistry {
 
     /// Attempts to drain a batch from `lane.queue` without retiring the lane if
     /// empty, waiting up to `stop_flag` or `window` for speculative coalescing.
+    #[cfg(feature = "research-speculative-train")]
     fn collect_speculative_batch(
         &self,
         lane: &Arc<Lane>,
@@ -2506,6 +2560,7 @@ impl LandQueueRegistry {
         Some(batch)
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn execute_speculative_or_rebuild(
         &self,
         reg_ref: &RegistryRef,
@@ -2736,6 +2791,8 @@ impl LandQueueRegistry {
         speculative_hits: usize,
         train_invalidations: usize,
     ) -> BatchExecutionNext {
+        #[cfg(not(feature = "research-speculative-train"))]
+        let _ = reg_ref;
         if batch.is_empty() {
             return BatchExecutionNext::None;
         }
@@ -2765,13 +2822,17 @@ impl LandQueueRegistry {
         let mut cas_attempts = 0usize;
         let mut bisection_steps = 0usize;
         let mut tree_verify_cache_hits = 0usize;
+        #[cfg(feature = "research-speculative-train")]
         let mut spawned_spec: Option<(
             Arc<AtomicBool>,
             String,
             std::thread::JoinHandle<Option<SpeculativePrepared>>,
         )> = None;
+        #[cfg(feature = "research-speculative-train")]
         let mut front_succeeded_cleanly = false;
+        #[cfg(feature = "research-speculative-train")]
         let mut front_published_tip: Option<String> = None;
+        #[cfg(feature = "research-speculative-train")]
         let allow_speculation = self.effective_speculative_depth(&repo, &key.target_branch) > 1
             && !batch
                 .iter()
@@ -3095,6 +3156,7 @@ impl LandQueueRegistry {
 
                 // Launch bounded speculative train slot 1 on top of the in-flight
                 // candidate tip while the front full batch verifies!
+                #[cfg(feature = "research-speculative-train")]
                 if allow_speculation
                     && spawned_spec.is_none()
                     && sub.bisection_depth == 0
@@ -3214,6 +3276,7 @@ impl LandQueueRegistry {
                         }
                         continue;
                     }
+                    #[cfg(feature = "research-speculative-train")]
                     if !allow_speculation {
                         Self::arm_speculation(reg_ref, lane, &repo, &tip, &attempt.cur_tip);
                     }
@@ -3442,8 +3505,11 @@ impl LandQueueRegistry {
                             && pending.is_empty()
                             && planned_groups.is_empty()
                         {
-                            front_succeeded_cleanly = true;
-                            front_published_tip = Some(attempt.cur_tip.clone());
+                            #[cfg(feature = "research-speculative-train")]
+                            {
+                                front_succeeded_cleanly = true;
+                                front_published_tip = Some(attempt.cur_tip.clone());
+                            }
                         }
                         for (orig_idx, step_res) in attempt.steps {
                             if finalized_set.contains(&orig_idx) {
@@ -3669,6 +3735,7 @@ impl LandQueueRegistry {
 
         // Reconcile any spawned speculative train slot against the front
         // batch's real outcome.
+        #[cfg(feature = "research-speculative-train")]
         if let Some((stop_flag, spec_tip, handle)) = spawned_spec {
             stop_flag.store(true, Ordering::Release);
             {
@@ -3679,9 +3746,31 @@ impl LandQueueRegistry {
                 lane.cv.notify_all();
             }
             if let Ok(Some(spec)) = handle.join() {
+                let mut detail = std::collections::BTreeMap::new();
+                detail.insert("batch_len".to_string(), serde_json::json!(spec.batch.len()));
+                detail.insert(
+                    "target_branch".to_string(),
+                    serde_json::json!(key.target_branch),
+                );
                 if front_succeeded_cleanly && front_published_tip.as_deref() == Some(&spec_tip) {
+                    crate::engine::research_runtime::on_land_queue_speculative_event(
+                        &repo,
+                        "land_queue.speculative_train",
+                        "applied",
+                        0,
+                        0,
+                        detail,
+                    );
                     return BatchExecutionNext::PromotedSpeculative(Box::new(spec));
                 }
+                crate::engine::research_runtime::on_land_queue_speculative_event(
+                    &repo,
+                    "land_queue.speculative_train",
+                    "fallback",
+                    0,
+                    1,
+                    detail,
+                );
                 return BatchExecutionNext::InvalidatedSpeculative {
                     batch: spec.batch,
                     invalidations: 1,
@@ -3692,6 +3781,7 @@ impl LandQueueRegistry {
         BatchExecutionNext::None
     }
 
+    #[cfg(feature = "research-speculative-train")]
     fn run_speculative_slot(
         &self,
         lane: &Arc<Lane>,
@@ -5552,6 +5642,7 @@ struct ScratchVerifyResult {
     cache_hit: bool,
 }
 
+#[cfg(feature = "research-speculative-train")]
 fn cancel_speculation_if_active(lane: &Lane) {
     let job = {
         let active = lane
@@ -5565,6 +5656,11 @@ fn cancel_speculation_if_active(lane: &Lane) {
     }
 }
 
+#[cfg(not(feature = "research-speculative-train"))]
+#[inline]
+fn cancel_speculation_if_active(_lane: &Lane) {}
+
+#[cfg(feature = "research-speculative-train")]
 fn disarm_speculation(lane: &Lane, discard: bool) {
     let job = {
         let mut active = lane
@@ -5589,6 +5685,10 @@ fn disarm_speculation(lane: &Lane, discard: bool) {
         }
     }
 }
+
+#[cfg(not(feature = "research-speculative-train"))]
+#[inline]
+fn disarm_speculation(_lane: &Lane, _discard: bool) {}
 
 struct SubBatch {
     indices: Vec<usize>,
@@ -5668,6 +5768,7 @@ fn finalize_prefix_and_queue_dependents(
     }
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct PreparedAttempt {
     cur_tip: String,
     members: Vec<usize>,
@@ -5682,11 +5783,13 @@ struct PreparedAttempt {
     quarantine: QuarantineSession,
 }
 
+#[cfg(feature = "research-speculative-train")]
 enum SpeculativePrepOutcome {
     Ready(Box<PreparedAttempt>),
     NeedsFullExecution,
 }
 
+#[cfg(feature = "research-speculative-train")]
 struct SpeculativePrepared {
     batch: Vec<Arc<QueueEntry>>,
     base_tip: String,
@@ -5695,7 +5798,9 @@ struct SpeculativePrepared {
 
 enum BatchExecutionNext {
     None,
+    #[cfg(feature = "research-speculative-train")]
     PromotedSpeculative(Box<SpeculativePrepared>),
+    #[cfg(feature = "research-speculative-train")]
     InvalidatedSpeculative {
         batch: Vec<Arc<QueueEntry>>,
         invalidations: usize,
@@ -6584,10 +6689,12 @@ impl QuarantineSession {
         })
     }
 
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     fn path(&self) -> &Path {
         self.quarantine.path()
     }
 
+    #[cfg_attr(not(feature = "research-speculative-train"), allow(dead_code))]
     fn close_stream(&mut self) {
         self.stream.take();
     }
@@ -7808,6 +7915,7 @@ fn submit_with_plan_inner_with_spawner(
                 cv: Condvar::new(),
                 max_size: Mutex::new(initial_size),
                 conflict_cache: Mutex::new(initial_cache),
+                #[cfg(feature = "research-speculative-train")]
                 active_speculation: Mutex::new(None),
             });
             inner.lanes.insert(key.clone(), Arc::clone(&created));
@@ -7913,6 +8021,7 @@ fn enqueue_entry(
             cv: Condvar::new(),
             max_size: Mutex::new(initial_size),
             conflict_cache: Mutex::new(initial_cache),
+            #[cfg(feature = "research-speculative-train")]
             active_speculation: Mutex::new(None),
         });
         inner.lanes.insert(key.clone(), Arc::clone(&created));
@@ -11466,6 +11575,7 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn run_speculative_slot_defers_multi_batch_caller_callee_stack_to_needs_full_execution() {
         let dir = seed_indexed_repo_with_shared_callee_and_two_callers_csr();
@@ -12646,6 +12756,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_lookahead_pre_verifies_queued_batch_and_hits_cache_on_land() {
         let dir = init_repo();
@@ -12731,6 +12842,7 @@ qa = "require_full_suite"
         assert!(registry.tree_cache_hits() >= 1);
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_lookahead_discards_on_unexpected_tip_move_and_re_verifies() {
         let dir = init_repo();
@@ -12810,6 +12922,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn canceling_queued_request_aborts_speculative_work_cleanly() {
         let dir = init_repo();
@@ -13267,6 +13380,7 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn speculative_train_commits_directly_on_front_hit_and_rebuilds_on_front_failure() {
         // Part A: Front batch succeeds -> speculative slot commits directly with speculative_train_hits >= 1.
@@ -13716,6 +13830,7 @@ qa = "require_full_suite"
         }
     }
 
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn global_land_queue_resolves_tool_config_and_ci_toml_and_fails_closed_when_untrusted() {
         let serial = crate::test_support::env::env_serial();
@@ -13723,6 +13838,10 @@ qa = "require_full_suite"
         let cfg_path = cfg_dir.path().join("tools.json");
         let _env = crate::test_support::env::bind_env(&serial)
             .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set(
+                crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+                "1",
+            )
             .invalidating(crate::tool_config::invalidate_cache);
 
         let dir = init_repo();
@@ -13938,6 +14057,47 @@ qa = "require_full_suite"
         );
     }
 
+    #[cfg(not(feature = "research-speculative-train"))]
+    #[test]
+    fn default_build_fails_closed_speculative_settings_from_tool_config_and_ci_toml() {
+        let serial = crate::test_support::env::env_serial();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set(
+                crate::engine::research_runtime::SPECULATIVE_TRAIN_ENV_FLAG,
+                "1",
+            )
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        let mut cfg = crate::tool_config::ToolConfig::default();
+        cfg.land_queue.speculative_train_enabled = true;
+        cfg.land_queue.speculative_train_depth = 4;
+        cfg.land_queue.speculative_lookahead = true;
+        crate::tool_config::save_confirmed(&cfg, &|_, _| true).expect("save tool config");
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 4\nspeculative_lookahead = true\n",
+        )
+        .unwrap();
+
+        let resolved = global_land_queue().resolve_speculative_settings(repo, "main");
+        assert!(!resolved.speculative_train_enabled);
+        assert_eq!(resolved.speculative_train_depth, 1);
+        assert!(!resolved.speculative_lookahead);
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1
+        );
+    }
+
+    #[cfg(feature = "research-speculative-train")]
     #[test]
     fn discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb() {
         fn list_pack_files(repo: &Path) -> BTreeSet<String> {

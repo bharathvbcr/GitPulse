@@ -48,6 +48,21 @@ research-semantic-collision = []
 # Disabled in both default (`gui`) and `--no-default-features` headless builds;
 # adds zero dependencies and requires `WAYLODE_RESEARCH_TASK_ROUTING=1` at runtime.
 research-task-routing = []
+# Study 009b opt-in research prototype for speculative merge-train lookahead
+# and background train workers in `LandQueue`.
+# Disabled in both default (`gui`) and `--no-default-features` headless builds;
+# adds zero dependencies and requires `WAYLODE_RESEARCH_SPECULATIVE_TRAIN=1` at runtime.
+research-speculative-train = []
+# Convenience umbrella feature enabling all five opt-in research prototypes
+# for multi-study soak trials (still requires each study's `WAYLODE_RESEARCH_*=1`
+# runtime env guard).
+research-all = [
+    "research-patch-fusion",
+    "research-watchdog",
+    "research-semantic-collision",
+    "research-task-routing",
+    "research-speculative-train",
+]
 # Stage 3 GPUI merge gate (`crates/waylode-gpui-views/STAGE3_REPORT.md`): keeps
 # `crates/waylode-gpui-views` isolated from default and headless builds until
 # Stages 1 & 2 receive owner sign-off.
@@ -440,6 +455,14 @@ required-features = ["research-task-routing"]
 [[test]]
 name = "research_task_routing"
 required-features = ["research-task-routing"]
+
+[[example]]
+name = "waylode-speculative-train-bench"
+path = "examples/waylode-speculative-train-bench.rs"
+required-features = ["research-speculative-train"]
+
+[[test]]
+name = "research_runtime"
 
 # `build_native_menu` can only run on the process main thread (muda creates
 # NSMenuItem there and panics anywhere else), and a libtest harness runs every

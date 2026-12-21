@@ -866,8 +866,13 @@ impl BestOfNCoordinator {
             ))
         })?;
 
-        let mut candidates = Vec::with_capacity(specs.len());
-        for (idx, spec) in specs.iter().enumerate() {
+        let adaptive_specs = crate::engine::research_runtime::select_best_of_n_candidates(
+            &repo, title, prompt, specs,
+        );
+        let effective_specs: &[BestOfNCandidateSpec] = adaptive_specs.as_deref().unwrap_or(specs);
+
+        let mut candidates = Vec::with_capacity(effective_specs.len());
+        for (idx, spec) in effective_specs.iter().enumerate() {
             let cand_id = format!("cand-{}", idx + 1);
             let slug = sanitize_slug(&spec.label, &cand_id);
             let branch = format!("race/{race_id}/{cand_id}-{slug}");
@@ -1331,6 +1336,7 @@ impl BestOfNCoordinator {
     /// Produces a deterministic comparison matrix ranking every candidate lane.
     pub fn comparison_matrix(&self, race_id: &str) -> Result<ComparisonMatrix, CommandError> {
         let race = self.get_race(race_id)?;
+        crate::engine::research_runtime::on_best_of_n_compare(self, &race);
         Ok(build_comparison_matrix(&race))
     }
 
