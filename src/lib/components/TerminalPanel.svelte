@@ -3842,10 +3842,11 @@
     });
     if (!formatted) return false;
     selectTab(tab.id);
-    const inserted = sessions[tab.id]?.insertText(formatted, { focus: true }) ?? false;
-    if (!inserted) {
-      sessionError = "This terminal session is no longer running.";
-    }
+    const session = sessions[tab.id];
+    const refusal = session
+      ? session.insertChecked(formatted, { focus: true })
+      : "This terminal session is no longer running.";
+    if (refusal !== null) sessionError = refusal;
     return true;
   }
 
@@ -4210,7 +4211,8 @@
     });
     if (!formatted) return;
     selectTab(preferred.id);
-    sessions[preferred.id]?.insertText(formatted, { focus: true });
+    const refusal = sessions[preferred.id]?.insertChecked(formatted, { focus: true }) ?? null;
+    if (refusal !== null) sessionError = refusal;
   }
 
   /** Brings a tab's session forward: the terminal's grid, the browser's page, or the file viewer. */
