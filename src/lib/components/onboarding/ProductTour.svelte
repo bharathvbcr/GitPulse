@@ -679,7 +679,7 @@
               </div>
             {/if}
             {#if $stackState.failed}
-              <p class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
+              <p role="alert" class="text-xs text-warn leading-snug">{$stackState.failed.reason}</p>
             {/if}
           </div>
           <div class="space-y-2">

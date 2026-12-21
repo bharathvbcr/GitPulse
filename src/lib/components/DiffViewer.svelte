@@ -3384,7 +3384,7 @@
                       {lfsPullProgress.message}{formatTaskMetrics(lfsPullProgress) ? ` (${formatTaskMetrics(lfsPullProgress)})` : ""}
                     </span>
                   {:else if lfsPullError}
-                    <span class="text-micro text-danger">{lfsPullError}</span>
+                    <span role="alert" class="text-micro text-danger">{lfsPullError}</span>
                   {/if}
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">

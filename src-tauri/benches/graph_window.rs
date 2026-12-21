@@ -46,15 +46,18 @@ mod common;
 use std::collections::HashMap;
 
 use common::{interleave, Case, Report, Sample};
+use std::sync::Arc;
 use std::time::Instant;
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::graph::{
-    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_with_coarsening,
-    assemble_commit_graph_with_options, decode_commit_graph_payload, decode_commit_graph_slice,
-    decode_graph_binary, encode_commit_graph_payload, encode_commit_graph_slice, CoarsenMode,
-    CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint,
-    LinearRunCollapseOptions, RawCommitNode, RefDecoration, RefKind, SessionKey,
-    SolvedGraphSession, VisualCommitRow, DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS,
+    assemble_commit_graph, assemble_commit_graph_full, assemble_commit_graph_full_solved,
+    assemble_commit_graph_with_coarsening, assemble_commit_graph_with_options,
+    decode_commit_graph_payload, decode_commit_graph_slice, decode_graph_binary,
+    encode_commit_graph_payload, encode_commit_graph_slice, encode_solved_commit_graph_payload,
+    CoarsenMode, CoarsenOptions, CommitGraphPayload, CommitGraphSlice, GraphNotes, LaneHint,
+    LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode, RefDecoration, RefKind,
+    SessionKey, SessionMetadata, SolvedCommitGraphPayload, SolvedGraphSession, VisualCommitRow,
+    DEFAULT_REF_CAP, DEFAULT_VIEWPORT_SLICE_ROWS, MAX_CACHED_GRAPH_BYTES,
 };
 
 const SIZES: [(&str, usize); 3] = [("5k", 5_000), ("30k", 30_000), ("100k", 100_000)];
@@ -123,6 +126,30 @@ fn assemble_owned(commits: Vec<RawCommitNode>, mode: CoarsenMode) -> CommitGraph
 
 fn assemble(commits: &[RawCommitNode], mode: CoarsenMode) -> CommitGraphPayload {
     assemble_owned(commits.to_vec(), mode)
+}
+
+fn assemble_solved_owned(
+    commits: Vec<RawCommitNode>,
+    mode: CoarsenMode,
+) -> SolvedCommitGraphPayload {
+    let max_commits = commits.len();
+    let head_id = commits.first().map(|c| c.id.clone());
+    let options = CoarsenOptions {
+        mode,
+        ..CoarsenOptions::default()
+    };
+    assemble_commit_graph_full_solved(
+        commits,
+        max_commits,
+        &CommitFilter::default(),
+        Vec::new(),
+        Some("main"),
+        head_id,
+        GraphNotes::default(),
+        &HashMap::new(),
+        &options,
+        &LinearRunCollapseOptions::disabled(),
+    )
 }
 
 fn assemble_bounded_linear(commits: &[RawCommitNode]) -> CommitGraphPayload {
@@ -217,7 +244,6 @@ fn count_moved_nodes(before: &[VisualCommitRow], after: &[VisualCommitRow]) -> u
 
 fn main() {
     let mut report = Report::new("graph_window");
-    let opts = &report.opts;
 
     let fixtures: Vec<(&str, Vec<RawCommitNode>)> = SIZES
         .iter()
@@ -226,6 +252,17 @@ fn main() {
     let payloads: Vec<CommitGraphPayload> = fixtures
         .iter()
         .map(|(_, c)| assemble(c, CoarsenMode::Off))
+        .collect();
+    let solved_payloads: Vec<SolvedCommitGraphPayload> = fixtures
+        .iter()
+        .map(|(_, c)| assemble_solved_owned(c.clone(), CoarsenMode::Off))
+        .collect();
+    let mainline_hints: Vec<MainlineHint> = fixtures
+        .iter()
+        .map(|(_, c)| MainlineHint {
+            branch_tips: c.first().map(|n| n.id.clone()).into_iter().collect(),
+            fallback_tip: c.first().map(|n| n.id.clone()),
+        })
         .collect();
     let incremented: Vec<(Vec<RawCommitNode>, HashMap<String, LaneHint>)> = fixtures
         .iter()
@@ -263,23 +300,41 @@ fn main() {
         })
         .collect();
     let encoded: Vec<Vec<u8>> = payloads.iter().map(encode_commit_graph_payload).collect();
+    let sparse_encoded_check = encode_solved_commit_graph_payload(&solved_payloads[0]);
+    assert_eq!(
+        sparse_encoded_check, encoded[0],
+        "sparse direct binary encoding must match dense encoding byte-for-byte"
+    );
     // Sanity-check full wire parity once before timing.
     let decoded_check = decode_commit_graph_payload(&encoded[0]).expect("decode parity");
     assert_eq!(decoded_check.rows.len(), payloads[0].rows.len());
 
-    let sessions: Vec<SolvedGraphSession> = payloads
+    let sessions: Vec<SolvedGraphSession> = solved_payloads
         .iter()
         .enumerate()
         .map(|(idx, p)| {
-            SolvedGraphSession::new(
+            SolvedGraphSession::from_solved_graph(
                 format!("gh-bench-{idx}"),
                 SessionKey {
                     repo_path: "/bench/repo".to_string(),
                     view_key: idx as u64,
                     graph_token: None,
                 },
-                p.rows.clone(),
+                p.graph.clone(),
             )
+        })
+        .collect();
+    let dense_row_lane_bytes: Vec<usize> = payloads
+        .iter()
+        .map(|p| {
+            p.rows
+                .iter()
+                .map(|r| {
+                    r.active_lanes.capacity() * std::mem::size_of::<u32>()
+                        + r.active_lane_colors.capacity() * std::mem::size_of::<u32>()
+                        + 2 * std::mem::size_of::<Vec<u32>>()
+                })
+                .sum()
         })
         .collect();
     let slices: Vec<CommitGraphSlice> = sessions
@@ -305,8 +360,54 @@ fn main() {
         coarsened_100k_payload.rows.len()
     );
 
-    // 100k commits with virtualized linear-run collapsing enabled.
+    // 100k prefix-only incremental update fixtures (single-tip and multi-tip)
+    // paired against full 100k `LaneSolver::solve_with_hints` and a null pair
+    // to establish the measurement noise floor.
     let commits_100k = &fixtures[2].1;
+    let base_hint_100k = MainlineHint {
+        branch_tips: vec![commits_100k[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows_100k, base_frontier_100k) = LaneSolver::new(8).solve_with_hints_and_frontier(
+        commits_100k.clone(),
+        &base_hint_100k,
+        &HashMap::new(),
+    );
+    let old_mainline_id_100k = commits_100k[0].id.as_str();
+    let base_session_100k = SolvedGraphSession::with_metadata(
+        "gh-bench-100k-base".to_string(),
+        SessionKey {
+            repo_path: "/bench/repo-100k".to_string(),
+            view_key: 100_000,
+            graph_token: Some("tok-bench-100k".to_string()),
+        },
+        base_rows_100k,
+        SessionMetadata {
+            frontier: Some(base_frontier_100k),
+            ..SessionMetadata::default()
+        },
+    );
+    let base_session_100k_bytes = base_session_100k.approx_bytes as u64;
+    assert!(
+        base_session_100k.approx_bytes <= MAX_CACHED_GRAPH_BYTES,
+        "100k session ({} bytes) exceeds MAX_CACHED_GRAPH_BYTES ({MAX_CACHED_GRAPH_BYTES})",
+        base_session_100k.approx_bytes
+    );
+    let single_tip_100k = node(commits_100k.len() + 1, vec![commits_100k[0].id.clone()]);
+    let single_prefix_100k = vec![single_tip_100k.clone()];
+    let single_hint_100k = MainlineHint {
+        branch_tips: vec![single_tip_100k.id.clone()],
+        fallback_tip: None,
+    };
+    let multi_main_tip_100k = node(commits_100k.len() + 2, vec![commits_100k[0].id.clone()]);
+    let multi_side_tip_100k = node(commits_100k.len() + 3, vec![commits_100k[10].id.clone()]);
+    let multi_prefix_100k = vec![multi_side_tip_100k.clone(), multi_main_tip_100k.clone()];
+    let multi_hint_100k = MainlineHint {
+        branch_tips: vec![multi_main_tip_100k.id.clone()],
+        fallback_tip: None,
+    };
+    let (next_commits_100k, lane_hints_100k) = &incremented[2];
+
     let bounded_linear_100k = assemble_bounded_linear(commits_100k);
     let bounded_linear_100k_bytes = encode_commit_graph_payload(&bounded_linear_100k);
 
@@ -330,15 +431,65 @@ fn main() {
         max_lane: None,
     };
 
+    // Interleaved null A/A pair to establish the host noise floor in nanoseconds.
+    let null_commits = &fixtures[0].1;
+    let null_hint = &mainline_hints[0];
+    let null_cases = vec![
+        Case::new("noise_floor null A (5k solve_sparse)", || {
+            let solved =
+                LaneSolver::new(12).solve_sparse_with_mainline(null_commits.clone(), null_hint);
+            std::hint::black_box(&solved);
+            Sample::default().counter("rows", solved.rows.len() as u64)
+        }),
+        Case::new("noise_floor null B (5k solve_sparse)", || {
+            let solved =
+                LaneSolver::new(12).solve_sparse_with_mainline(null_commits.clone(), null_hint);
+            std::hint::black_box(&solved);
+            Sample::default().counter("rows", solved.rows.len() as u64)
+        }),
+    ];
+    let null_rows = interleave(null_cases, report.opts.samples(5), report.opts.warmup(1));
+    let noise_floor_ns = null_rows[0]
+        .min()
+        .as_nanos()
+        .abs_diff(null_rows[1].min().as_nanos()) as f64;
+    report.extend(null_rows);
+
     let mut cases: Vec<Case> = Vec::new();
     for (index, (label, commits)) in fixtures.iter().enumerate() {
         let payload = &payloads[index];
+        let solved_payload = &solved_payloads[index];
+        let mainline_hint = &mainline_hints[index];
         let (next_commits, lane_hints) = &incremented[index];
         let bytes = &encoded[index];
         let session = &sessions[index];
+        let saved_dense_lane_bytes = dense_row_lane_bytes[index];
         let slice_json_bytes = &slice_json_encoded[index];
         let slice_binary_bytes = &slice_binary_encoded[index];
         let mid_start = session.rows.len() / 2;
+        cases.push(Case::new(format!("solve_dense {label}"), move || {
+            let owned = commits.to_vec();
+            let started = Instant::now();
+            let rows = LaneSolver::new(12).solve_with_mainline(owned, mainline_hint);
+            let elapsed = started.elapsed();
+            std::hint::black_box(&rows);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", rows.len() as u64)
+                .metric("noise_floor_ns", noise_floor_ns)
+        }));
+        cases.push(Case::new(format!("solve_sparse {label}"), move || {
+            let owned = commits.to_vec();
+            let started = Instant::now();
+            let solved = LaneSolver::new(12).solve_sparse_with_mainline(owned, mainline_hint);
+            let elapsed = started.elapsed();
+            std::hint::black_box(&solved);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("rows", solved.rows.len() as u64)
+                .counter("segments", solved.segments.len() as u64)
+                .metric("noise_floor_ns", noise_floor_ns)
+        }));
         cases.push(Case::new(format!("assemble {label}"), move || {
             let owned = commits.to_vec();
             let started = Instant::now();
@@ -385,6 +536,16 @@ fn main() {
             Sample::default()
                 .counter("rows", payload.rows.len() as u64)
                 .counter("payload_bytes", out.len() as u64)
+                .metric("noise_floor_ns", noise_floor_ns)
+        }));
+        cases.push(Case::new(format!("serialize_sparse {label}"), move || {
+            let out = encode_solved_commit_graph_payload(solved_payload);
+            std::hint::black_box(&out);
+            Sample::default()
+                .counter("rows", solved_payload.graph.rows.len() as u64)
+                .counter("segments", solved_payload.graph.segments.len() as u64)
+                .counter("payload_bytes", out.len() as u64)
+                .metric("noise_floor_ns", noise_floor_ns)
         }));
         cases.push(Case::new(format!("decode {label}"), move || {
             let decoded = decode_graph_binary(bytes).expect("decode");
@@ -401,6 +562,11 @@ fn main() {
                     .counter("rows", slice.rows.len() as u64)
                     .counter("crossing_edges", slice.crossing_edges.len() as u64)
                     .counter("payload_bytes", out.len() as u64)
+                    .counter("session_approx_bytes", session.approx_bytes as u64)
+                    .counter(
+                        "dense_approx_bytes_est",
+                        (session.approx_bytes + saved_dense_lane_bytes) as u64,
+                    )
             },
         ));
         cases.push(Case::new(
@@ -519,11 +685,150 @@ fn main() {
         Sample::default().counter("payload_bytes", out.len() as u64)
     }));
 
-    let rows = interleave(cases, opts.samples(7), opts.warmup(1));
+    // Interleaved A/B cases for 100k prefix-only incremental updates vs full
+    // 100k solves, plus a null pair for the noise floor.
+    let session_100k_ref = &base_session_100k;
+    let single_prefix_ref = &single_prefix_100k;
+    let single_hint_ref = &single_hint_100k;
+    let multi_prefix_ref = &multi_prefix_100k;
+    let multi_hint_ref = &multi_hint_100k;
+    cases.push(Case::new("ab 100k full solve_with_hints", move || {
+        let owned = next_commits_100k.clone();
+        let started = Instant::now();
+        let rows = LaneSolver::new(8).solve_with_hints(owned, single_hint_ref, lane_hints_100k);
+        let elapsed = started.elapsed();
+        std::hint::black_box(&rows);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", rows.len() as u64)
+            .counter("session_bytes", base_session_100k_bytes)
+    }));
+    cases.push(Case::new("ab 100k full solve_with_row_hints", move || {
+        let owned = next_commits_100k.clone();
+        let started = Instant::now();
+        let (rows, _) =
+            LaneSolver::new(8).solve_with_row_hints(owned, single_hint_ref, &session_100k_ref.rows);
+        let elapsed = started.elapsed();
+        std::hint::black_box(&rows);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", rows.len() as u64)
+            .counter("session_bytes", base_session_100k_bytes)
+    }));
+    cases.push(Case::new("ab 100k prefix-only single-tip", move || {
+        let prior = Arc::new(session_100k_ref.clone());
+        let started = Instant::now();
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix_sparse(
+                single_prefix_ref,
+                &prior.rows,
+                prior.segments(),
+                prior.max_end_prefix(),
+                commits_100k.len(),
+                single_hint_ref,
+                Some(old_mainline_id_100k),
+                prior.metadata.frontier.as_ref(),
+            )
+            .expect("single-tip 100k prefix solve converges");
+        let converged_at = solved.converged_at_old_row as u64;
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            prior,
+            "gh-bench-100k-single".to_string(),
+            session_100k_ref.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("single-tip apply_incremental_prefix"));
+        let elapsed = started.elapsed();
+        let approx_bytes = updated.approx_bytes as u64;
+        std::hint::black_box(&updated);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", updated.rows.len() as u64)
+            .counter("converged_at", converged_at)
+            .counter("session_bytes", approx_bytes)
+    }));
+    cases.push(Case::new("ab 100k prefix-only multi-tip", move || {
+        let prior = Arc::new(session_100k_ref.clone());
+        let started = Instant::now();
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix_sparse(
+                multi_prefix_ref,
+                &prior.rows,
+                prior.segments(),
+                prior.max_end_prefix(),
+                commits_100k.len(),
+                multi_hint_ref,
+                Some(old_mainline_id_100k),
+                prior.metadata.frontier.as_ref(),
+            )
+            .expect("multi-tip 100k prefix solve converges");
+        let converged_at = solved.converged_at_old_row as u64;
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            prior,
+            "gh-bench-100k-multi".to_string(),
+            session_100k_ref.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("multi-tip apply_incremental_prefix"));
+        let elapsed = started.elapsed();
+        let approx_bytes = updated.approx_bytes as u64;
+        std::hint::black_box(&updated);
+        Sample::default()
+            .elapsed(elapsed)
+            .counter("rows", updated.rows.len() as u64)
+            .counter("converged_at", converged_at)
+            .counter("session_bytes", approx_bytes)
+    }));
+    for null_label in ["ab 100k prefix-only null-a", "ab 100k prefix-only null-b"] {
+        cases.push(Case::new(null_label, move || {
+            let started = Instant::now();
+            let solved = LaneSolver::new(8)
+                .solve_incremental_prefix_sparse(
+                    single_prefix_ref,
+                    &session_100k_ref.rows,
+                    session_100k_ref.segments(),
+                    session_100k_ref.max_end_prefix(),
+                    commits_100k.len(),
+                    single_hint_ref,
+                    Some(old_mainline_id_100k),
+                    session_100k_ref.metadata.frontier.as_ref(),
+                )
+                .expect("null-pair prefix solve converges");
+            let elapsed = started.elapsed();
+            let converged_at = solved.converged_at_old_row as u64;
+            std::hint::black_box(&solved);
+            Sample::default()
+                .elapsed(elapsed)
+                .counter("converged_at", converged_at)
+                .counter("session_bytes", base_session_100k_bytes)
+        }));
+    }
+
+    let rows = interleave(cases, report.opts.samples(7), report.opts.warmup(1));
+    if let (Some(null_a), Some(null_b)) = (
+        rows.iter().find(|r| r.name == "ab 100k prefix-only null-a"),
+        rows.iter().find(|r| r.name == "ab 100k prefix-only null-b"),
+    ) {
+        let min_a = *null_a.ns.first().unwrap_or(&0) as f64 / 1e6;
+        let min_b = *null_b.ns.first().unwrap_or(&0) as f64 / 1e6;
+        let spread_a =
+            (*null_a.ns.last().unwrap_or(&0) - *null_a.ns.first().unwrap_or(&0)) as f64 / 1e6;
+        let spread_b =
+            (*null_b.ns.last().unwrap_or(&0) - *null_b.ns.first().unwrap_or(&0)) as f64 / 1e6;
+        report.note(format!(
+            "100k prefix-only null pair noise floor: |min_a - min_b| = {:.3} ms (min_a={min_a:.3} ms spread={spread_a:.3} ms, min_b={min_b:.3} ms spread={spread_b:.3} ms); 100k session approx_bytes = {} ({:.2} MiB <= {:.0} MiB cap)",
+            (min_a - min_b).abs(),
+            base_session_100k_bytes,
+            base_session_100k_bytes as f64 / (1024.0 * 1024.0),
+            MAX_CACHED_GRAPH_BYTES as f64 / (1024.0 * 1024.0),
+        ));
+    }
     report.note(
         "fixture generated in process: mainline with a 3-commit side branch merged every 12th \
-         commit, ~55-character subjects; includes 100k bounded-linear collapse and 100-branch \
-         bounded-width (cap 32) stress cases"
+         commit, ~55-character subjects; includes 100k bounded-linear collapse, 100-branch \
+         bounded-width (cap 32), and 100k prefix-only incremental A/B vs full solve cases"
             .to_string(),
     );
     report.extend(rows);

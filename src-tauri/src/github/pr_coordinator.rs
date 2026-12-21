@@ -1265,7 +1265,10 @@ pub fn parse_actions_job_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::pr_preflight::{PrPreflightCiNote, PrPreflightMergeability};
+    use crate::github::pr_preflight::{
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability,
+    };
     use crate::github::PullRequestCheckRun;
 
     fn sample_preflight() -> PrPreflightReport {
@@ -1289,6 +1292,23 @@ mod tests {
                 state: "clean".into(),
                 conflict_paths: Vec::new(),
                 conflict_paths_total: 0,
+                reason: None,
+            },
+            collision_radar: PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
                 reason: None,
             },
             ci_status: "success".into(),
@@ -1354,9 +1374,11 @@ mod tests {
 
     #[test]
     fn per_repo_policy_supports_draft_bypass_and_advisory_ci_local() {
-        let mut policy = PrGatePolicy::default();
-        policy.allow_draft_pr_bypass = true;
-        policy.advisory_ci_local = true;
+        let policy = PrGatePolicy {
+            allow_draft_pr_bypass: true,
+            advisory_ci_local: true,
+            ..PrGatePolicy::default()
+        };
 
         let mut report = sample_preflight();
         report.number = None;

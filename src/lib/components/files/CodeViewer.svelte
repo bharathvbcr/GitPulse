@@ -1112,6 +1112,7 @@
         onclick={() => (wordWrap = !wordWrap)}
         class="gp-icon-btn {wordWrap ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
         title="Word wrap (edit mode)"
+        aria-label="Word wrap (edit mode)"
       >
         <WrapText size={13} />
       </button>
@@ -1121,6 +1122,7 @@
         onclick={() => (showWhitespace = !showWhitespace)}
         class="gp-icon-btn {showWhitespace ? 'text-accent bg-accent/15' : 'text-textMuted hover:text-textPrimary'}"
         title="Show whitespace"
+        aria-label="Show whitespace"
       >
         <span class="font-mono text-meta font-semibold">·_</span>
       </button>
@@ -1132,6 +1134,7 @@
           onclick={() => (zoomPercent = Math.max(CODE_ZOOM_MIN, zoomPercent - 10))}
           class="text-textMuted hover:text-textPrimary text-micro px-1"
           title="Zoom out"
+          aria-label="Zoom out"
         >−</button>
         <span class="text-micro font-mono text-textMuted min-w-8 text-center">{zoomPercent}%</span>
         <button
@@ -1139,6 +1142,7 @@
           onclick={() => (zoomPercent = Math.min(CODE_ZOOM_MAX, zoomPercent + 10))}
           class="text-textMuted hover:text-textPrimary text-micro px-1"
           title="Zoom in"
+          aria-label="Zoom in"
         >+</button>
       </div>
 

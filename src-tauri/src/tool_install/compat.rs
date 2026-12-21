@@ -34,6 +34,10 @@ pub const COMPAT_PROTOCOL_VERSION: u32 = 1;
 /// derived at compile time by `build.rs` to stay synchronized with `dc-compat`.
 pub const COMPAT_MANIFEST_DIGEST: &str = env!("WAYLODE_COMPAT_MANIFEST_DIGEST");
 
+/// Pinned DevCouncil commit SHA for `dc-compat`, derived at compile time from
+/// `sidecar-pins.json` by `build.rs`.
+pub const DC_COMPAT_PIN_REV: &str = env!("WAYLODE_DC_COMPAT_REV");
+
 /// Optional environment variable pointing directly at an external `dc-compat` binary.
 pub const ENV_COMPAT_BINARY: &str = "DC_COMPAT_BINARY";
 

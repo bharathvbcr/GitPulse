@@ -95,7 +95,7 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     { file: "src-tauri/vendored/dc-grep/src/index.rs", constant: "CACHE_SCHEMA", expected: v1.dc_grep.cache_schema },
     { file: "src-tauri/vendored/dc-grep/src/lexical/store.rs", constant: "SCHEMA", expected: v1.dc_grep.lexical_schema },
     { file: "src-tauri/vendored/dc-grep/src/lexical/ingest.rs", constant: "ENCODED_SCHEMA", expected: v1.dc_grep.lexical_encoded_schema },
-    // Vendored snapshot may lag DevCouncil HEAD on internal cache/CSR/stack epochs until next re-vendor.
+    // Vendored snapshot may lag DevCouncil HEAD on internal cache/CSR/backward-compatible lease formats until next re-vendor.
     { file: "src-tauri/vendored/devmap-query/src/stacked.rs", constant: "STACK_FORMAT_VERSION", expected: v1.devmap_formats.stack_lease_format, pinLagAllowed: true },
     { file: "src-tauri/vendored/devmap-store/src/csr/graph.rs", constant: "DC_GRAPH_VERSION", expected: v1.devmap_formats.csr_graph_version, pinLagAllowed: true },
     { file: "src-tauri/vendored/devmap-resolve/src/resolver/resolve_all.rs", constant: "RESOLUTION_REUSE_EPOCH", expected: String(v1.devmap_formats.resolution_reuse_epoch), pinLagAllowed: true },
@@ -116,6 +116,46 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
         warnings.push(`${msg} (vendored pin lag; re-vendor DevCouncil to align)`);
       } else {
         errors.push(msg);
+      }
+    }
+  }
+
+  // Verify protocol manifests agree with shared contracts schema-versions/v1.json
+  // (and therefore vendored Rust constants checked above) on host_contract_version.
+  const expectedHostContract = v1.devmap_formats.host_contract_version;
+  const protoSchemaPath = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(protoSchemaPath)) {
+    errors.push("missing protocols/schema-versions/v1.json");
+  } else {
+    const protoSchema = JSON.parse(readFileSync(protoSchemaPath, "utf8"));
+    const actualProtoHostContract = protoSchema?.devmap_formats?.host_contract_version;
+    if (actualProtoHostContract !== expectedHostContract) {
+      errors.push(
+        `protocols/schema-versions/v1.json: devmap_formats.host_contract_version is ${JSON.stringify(actualProtoHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+      );
+    }
+  }
+
+  const releaseTrainPath = path.join(root, "protocols", "release-train", "v1.json");
+  if (!existsSync(releaseTrainPath)) {
+    errors.push("missing protocols/release-train/v1.json");
+  } else {
+    const releaseTrain = JSON.parse(readFileSync(releaseTrainPath, "utf8"));
+    const topHostContract = releaseTrain?.schemas?.host_contract_version;
+    if (topHostContract !== expectedHostContract) {
+      errors.push(
+        `protocols/release-train/v1.json: schemas.host_contract_version is ${JSON.stringify(topHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+      );
+    }
+    const repos = releaseTrain?.repositories;
+    if (repos && typeof repos === "object") {
+      for (const [repoName, cfg] of Object.entries(repos)) {
+        const reqHostContract = cfg?.required_schemas?.host_contract_version;
+        if (reqHostContract !== undefined && reqHostContract !== expectedHostContract) {
+          errors.push(
+            `protocols/release-train/v1.json: repositories.${repoName}.required_schemas.host_contract_version is ${JSON.stringify(reqHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+          );
+        }
       }
     }
   }

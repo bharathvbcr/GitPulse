@@ -457,7 +457,7 @@ pub(super) fn spawn_candidate_names(program: &str) -> Vec<String> {
 /// True when `path` is a regular, executable file (symlinks followed; broken
 /// links, directories and non-executable files are false).
 #[cfg(unix)]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     use std::os::unix::fs::PermissionsExt;
     std::fs::metadata(path)
         .map(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
@@ -467,7 +467,7 @@ fn is_executable_file(path: &Path) -> bool {
 /// Windows counterpart: any regular file counts (extension handling is the
 /// caller's job via [`find_in_dirs`]' name list).
 #[cfg(windows)]
-fn is_executable_file(path: &Path) -> bool {
+pub(crate) fn is_executable_file(path: &Path) -> bool {
     std::fs::metadata(path)
         .map(|meta| meta.is_file())
         .unwrap_or(false)
