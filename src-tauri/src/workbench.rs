@@ -690,16 +690,6 @@ impl WorkbenchState {
         Ok(Some(store))
     }
 
-    /// Opens an independent read-only handle after running the upgrade gate if
-    /// the profile already exists, preventing first-launch `schema_upgrade_required`
-    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
-    /// `verifications.status`).
-    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
-        self.ensure_existing_profile_upgraded()?;
-        let path = self.profile_path()?;
-        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
-    }
-
     /// Checks out a read-only `Store` handle from the bounded pool (opening a
     /// fresh one on miss or when the underlying file inode/path changed) after
     /// ensuring the single backed-up upgrade gate has run.
