@@ -9,6 +9,7 @@ pub mod bench_seam;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod linux_budget;
 pub(crate) mod multiplexer;
 #[cfg(test)]
 mod registration_timing;
@@ -2334,8 +2335,16 @@ mod tests {
         while !seen.iter().all(|s| *s) && Instant::now() < deadline {
             for (idx, (_, dir)) in roots.iter().enumerate() {
                 if !seen[idx] {
-                    std::fs::write(dir.join(format!("probe-{probes}.txt")), b"x")
-                        .expect("write probe");
+                    // `CommonDirHub` enforces a strict ref/config allowlist on
+                    // `<common_dir>`, so probe an allowlisted file (`config`)
+                    // there while keeping fresh probe filenames for the other
+                    // two roots.
+                    let probe_path = if idx == 1 {
+                        dir.join("config")
+                    } else {
+                        dir.join(format!("probe-{probes}.txt"))
+                    };
+                    std::fs::write(probe_path, format!("probe-{probes}")).expect("write probe");
                 }
             }
             probes += 1;
