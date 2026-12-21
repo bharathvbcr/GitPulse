@@ -115,7 +115,7 @@ case "$REPO" in
 esac
 if [ -z "${WAYLODE_REPO:-}" ]; then
   case "$REPO" in
-    bharathvbcr/GitPulse|bharathvbcr/GitPulse-labs) ;;
+    bharathvbcr/GitPulse|bharathvbcr/waylode-releases|bharathvbcr/GitPulse-labs) ;;
     *) die "refusing unallowlisted default repository '$REPO'" ;;
   esac
 fi
@@ -784,12 +784,17 @@ for bin in $SUITE_BINARIES; do
   mv -f "$TMP_TARGET" "${BIN_DIR}/${bin}"
 done
 
-# Record selected release channel (0600, atomic replace) without touching Tier-B policy.
+# Record selected canonical OSS release channel (0600, atomic replace) without touching Tier-B policy.
+if [ "$CHANNEL" = "preview" ]; then
+  PERSISTED_CHANNEL="oss-beta"
+else
+  PERSISTED_CHANNEL="oss-stable"
+fi
 CFG_DIR="${WAYLODE_CONFIG_DIR:-${XDG_CONFIG_HOME:-$HOME/.config}/waylode}"
 mkdir -p "$CFG_DIR"
 CHANNEL_TMP="${CFG_DIR}/.channel.json.tmp.$$"
 umask 077
-printf '{"channel":"%s"}\n' "$CHANNEL" > "$CHANNEL_TMP"
+printf '{"channel":"%s"}\n' "$PERSISTED_CHANNEL" > "$CHANNEL_TMP"
 mv "$CHANNEL_TMP" "${CFG_DIR}/channel.json"
 
 printf 'Installed %d Waylode suite binaries into %s (Sigstore + SHA-256 verified).\n' "$STAGED_COUNT" "$BIN_DIR"

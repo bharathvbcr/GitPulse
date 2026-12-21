@@ -212,6 +212,35 @@ describe("distribution/install.sh (lockfile suite meta-installer)", () => {
       expect(args).toContain("verify-blob");
       expect(args).toContain("--certificate-identity https://github.com/bharathvbcr/GitPulse/.github/workflows/release.yml@refs/tags/v1.2.3");
       expect(args).toContain("--certificate-oidc-issuer https://token.actions.githubusercontent.com");
+
+      // Default --channel stable persists canonical "oss-stable" in channel.json.
+      expect(JSON.parse(readFileSync(path.join(env.cfgDir, "channel.json"), "utf8"))).toEqual({
+        channel: "oss-stable",
+      });
+    } finally {
+      rmSync(env.root, { recursive: true, force: true });
+    }
+  });
+
+  it("defaults to bharathvbcr/GitPulse, allowlists bharathvbcr/waylode-releases, and persists oss-beta for --channel preview", () => {
+    const installSh = readFileSync(installShPath, "utf8");
+    expect(installSh).toContain('REPO="${WAYLODE_REPO:-bharathvbcr/GitPulse}"');
+    expect(installSh).toContain("bharathvbcr/GitPulse|bharathvbcr/waylode-releases|bharathvbcr/GitPulse-labs");
+
+    const env = makeFakeEnv({ version: "v1.5.0-beta.2", verifier: "cosign-ok" });
+    try {
+      const res = spawnSync(
+        "/bin/sh",
+        [installShPath, "--channel", "preview", "--version", "v1.5.0-beta.2", "--prefix", env.prefixDir],
+        {
+          encoding: "utf8",
+          env: { PATH: env.binDir, HOME: env.root, WAYLODE_CONFIG_DIR: env.cfgDir, TMPDIR: env.root },
+        },
+      );
+      expect(res.status, res.stdout + res.stderr).toBe(0);
+      expect(JSON.parse(readFileSync(path.join(env.cfgDir, "channel.json"), "utf8"))).toEqual({
+        channel: "oss-beta",
+      });
     } finally {
       rmSync(env.root, { recursive: true, force: true });
     }
@@ -561,5 +590,12 @@ describe("distribution/install.ps1 (lockfile suite meta-installer)", () => {
     expect(ps1).toContain("-Version vX.Y.Z");
     expect(ps1).toContain("if (-not $LockIsLocal)");
     expect(ps1).toContain("bharathvbcr/GitPulse-labs");
+  });
+
+  it("defaults to bharathvbcr/GitPulse, allowlists bharathvbcr/waylode-releases, and writes canonical oss-stable/oss-beta to channel.json", () => {
+    expect(ps1).toContain('$Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPulse" }');
+    expect(ps1).toContain('"bharathvbcr/waylode-releases"');
+    expect(ps1).toContain('$PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }');
+    expect(ps1).toContain('$ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"');
   });
 });
