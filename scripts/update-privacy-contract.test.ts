@@ -53,14 +53,8 @@ describe("update check privacy contract", () => {
   });
 
   it("never sends user tokens, repository paths, or local install IDs over the network", () => {
-    // One exception, pinned to its exact text: a Labs channel with a configured
-    // entitlement broker sends that broker the account session token. No OSS
-    // channel can reach it, because `use_broker` requires a Labs channel.
-    const brokerAuth = /    if use_broker \{\s+if let Some\(cfg\) = broker \{\s+request = request\.bearer_auth\(&cfg\.bearer_token\);\s+\}\s+\}\n/;
-    expect(fetchBody).toContain("let use_broker = effective_channel.requires_labs_entitlement() && custom_base.is_none();");
-    expect(fetchBody).toMatch(brokerAuth);
     for (const leak of ["Authorization", "token", "repo_path", "bearer", "install_id"]) {
-      const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id")).replace(brokerAuth, "");
+      const requestPart = fetchBody.slice(0, fetchBody.indexOf("let install_id"));
       expect(requestPart, `HTTP fetch must not carry ${leak}`).not.toContain(leak);
     }
     expect(fetchBody).not.toContain(".header(");
