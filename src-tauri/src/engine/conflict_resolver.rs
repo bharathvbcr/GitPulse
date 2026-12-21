@@ -568,16 +568,98 @@ fn try_resolve_pure_import_conflict(
 
 // ── Tier 1b: Structured JSON & TOML Manifests ────────────────────────────────
 
-fn try_resolve_json_manifest(base: &str, ours: &str, theirs: &str) -> Option<String> {
-    let base_val: serde_json::Value = serde_json::from_str(base).ok()?;
-    let ours_val: serde_json::Value = serde_json::from_str(ours).ok()?;
-    let theirs_val: serde_json::Value = serde_json::from_str(theirs).ok()?;
+/// A JSON value that keeps object keys in document order.
+///
+/// `serde_json::Map` sorts its keys (this crate does not enable
+/// `preserve_order`), and a merge that reorders keys changes meaning where the
+/// first match wins, as in the conditional `exports` of a `package.json`.
+#[derive(Debug, Clone, PartialEq)]
+enum OrderedJson {
+    Scalar(serde_json::Value),
+    Array(Vec<OrderedJson>),
+    Object(Vec<(String, OrderedJson)>),
+}
 
-    if !base_val.is_object() || !ours_val.is_object() || !theirs_val.is_object() {
+impl<'de> Deserialize<'de> for OrderedJson {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedVisitor;
+
+        impl<'de> serde::de::Visitor<'de> for OrderedVisitor {
+            type Value = OrderedJson;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a JSON value without duplicate keys")
+            }
+            fn visit_unit<E>(self) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(serde_json::Value::Null))
+            }
+            fn visit_bool<E>(self, v: bool) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(v.into()))
+            }
+            fn visit_i64<E>(self, v: i64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(v.into()))
+            }
+            fn visit_u64<E>(self, v: u64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(v.into()))
+            }
+            fn visit_f64<E>(self, v: f64) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(v.into()))
+            }
+            fn visit_str<E>(self, v: &str) -> Result<OrderedJson, E> {
+                Ok(OrderedJson::Scalar(v.into()))
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut seq: A,
+            ) -> Result<OrderedJson, A::Error> {
+                let mut items = Vec::new();
+                while let Some(item) = seq.next_element()? {
+                    items.push(item);
+                }
+                Ok(OrderedJson::Array(items))
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<OrderedJson, A::Error> {
+                let mut seen = HashSet::new();
+                let mut entries = Vec::new();
+                while let Some((key, value)) = map.next_entry::<String, OrderedJson>()? {
+                    if !seen.insert(key.clone()) {
+                        return Err(serde::de::Error::custom("duplicate object key"));
+                    }
+                    entries.push((key, value));
+                }
+                Ok(OrderedJson::Object(entries))
+            }
+        }
+
+        deserializer.deserialize_any(OrderedVisitor)
+    }
+}
+
+impl Serialize for OrderedJson {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Self::Scalar(value) => value.serialize(serializer),
+            Self::Array(items) => serializer.collect_seq(items),
+            Self::Object(entries) => serializer.collect_map(entries.iter().map(|(k, v)| (k, v))),
+        }
+    }
+}
+
+fn try_resolve_json_manifest(base: &str, ours: &str, theirs: &str) -> Option<String> {
+    let parse = |text: &str| serde_json::from_str::<OrderedJson>(text).ok();
+    let (base_val, ours_val, theirs_val) = (parse(base)?, parse(ours)?, parse(theirs)?);
+
+    if [&base_val, &ours_val, &theirs_val]
+        .iter()
+        .any(|value| !matches!(value, OrderedJson::Object(_)))
+    {
         return None;
     }
 
-    let merged = merge_json_value(&base_val, &ours_val, &theirs_val)?;
+    let merged = merge_json_value(&base_val, &ours_val, &theirs_val, false)?;
     let mut out = serde_json::to_string_pretty(&merged).ok()?;
     if base.ends_with('\n') {
         out.push_str(detect_eol(base));
@@ -585,11 +667,13 @@ fn try_resolve_json_manifest(base: &str, ours: &str, theirs: &str) -> Option<Str
     Some(out)
 }
 
+/// `order_matters` is set inside an object whose first matching key wins.
 fn merge_json_value(
-    base: &serde_json::Value,
-    ours: &serde_json::Value,
-    theirs: &serde_json::Value,
-) -> Option<serde_json::Value> {
+    base: &OrderedJson,
+    ours: &OrderedJson,
+    theirs: &OrderedJson,
+    order_matters: bool,
+) -> Option<OrderedJson> {
     if ours == theirs {
         return Some(ours.clone());
     }
@@ -600,56 +684,107 @@ fn merge_json_value(
         return Some(ours.clone());
     }
 
-    let (
-        serde_json::Value::Object(b_map),
-        serde_json::Value::Object(o_map),
-        serde_json::Value::Object(t_map),
-    ) = (base, ours, theirs)
+    let (OrderedJson::Object(b), OrderedJson::Object(o), OrderedJson::Object(t)) =
+        (base, ours, theirs)
     else {
         return None;
     };
+    let index = |entries: &'_ [(String, OrderedJson)]| -> BTreeMap<String, usize> {
+        entries
+            .iter()
+            .enumerate()
+            .map(|(at, (key, _))| (key.clone(), at))
+            .collect()
+    };
+    let (b_index, o_index, t_index) = (index(b), index(o), index(t));
 
-    let mut all_keys: BTreeSet<&str> = BTreeSet::new();
-    for k in b_map.keys().chain(o_map.keys()).chain(t_map.keys()) {
-        all_keys.insert(k.as_str());
-    }
-
-    let mut merged = serde_json::Map::new();
-    for key in all_keys {
-        let b = b_map.get(key);
-        let o = o_map.get(key);
-        let t = t_map.get(key);
-        match (b, o, t) {
+    let mut merged = Vec::new();
+    for key in merged_key_order(b, o, t, order_matters)? {
+        let b = b_index.get(key).map(|&at| &b[at].1);
+        let o = o_index.get(key).map(|&at| &o[at].1);
+        let t = t_index.get(key).map(|&at| &t[at].1);
+        let value = match (b, o, t) {
             // Identical on both sides.
-            (_, Some(ov), Some(tv)) if ov == tv => {
-                merged.insert(key.to_string(), ov.clone());
-            }
-            (_, None, None) => {}
+            (_, Some(ov), Some(tv)) if ov == tv => Some(ov.clone()),
+            (_, None, None) => None,
             // Only ours changed (added, updated, or deleted).
-            (bv, ov, tv) if tv == bv => {
-                if let Some(v) = ov {
-                    merged.insert(key.to_string(), v.clone());
-                }
-            }
+            (bv, ov, tv) if tv == bv => ov.cloned(),
             // Only theirs changed (added, updated, or deleted).
-            (bv, ov, tv) if ov == bv => {
-                if let Some(v) = tv {
-                    merged.insert(key.to_string(), v.clone());
-                }
-            }
+            (bv, ov, tv) if ov == bv => tv.cloned(),
             // Both modified an existing nested object -> recurse.
-            (Some(bv), Some(ov), Some(tv))
-                if bv.is_object() && ov.is_object() && tv.is_object() =>
-            {
-                let sub = merge_json_value(bv, ov, tv)?;
-                merged.insert(key.to_string(), sub);
-            }
+            (Some(bv), Some(ov), Some(tv)) => Some(merge_json_value(
+                bv,
+                ov,
+                tv,
+                order_matters || matches!(key, "exports" | "imports" | "typesVersions"),
+            )?),
             // Conflicting edits on the same key -> fail closed.
             _ => return None,
-        }
+        };
+        merged.extend(value.map(|value| (key.to_string(), value)));
     }
 
-    Some(serde_json::Value::Object(merged))
+    Some(OrderedJson::Object(merged))
+}
+
+/// The keys of `ours` and `theirs` in one order that keeps each side's own.
+///
+/// Keys both sides have follow the side that moved them. A key only one side
+/// has stays behind the shared key it followed there. `None` when both sides
+/// moved shared keys differently, or, where order matters, when both put a key
+/// in the same place and nothing says which comes first.
+fn merged_key_order<'a>(
+    base: &[(String, OrderedJson)],
+    ours: &'a [(String, OrderedJson)],
+    theirs: &'a [(String, OrderedJson)],
+    order_matters: bool,
+) -> Option<Vec<&'a str>> {
+    fn keys(side: &[(String, OrderedJson)]) -> impl Iterator<Item = &str> {
+        side.iter().map(|(key, _)| key.as_str())
+    }
+    let in_ours: HashSet<&str> = keys(ours).collect();
+    let shared: HashSet<&str> = keys(theirs).filter(|key| in_ours.contains(key)).collect();
+    let shared_order = |side: &'a [(String, OrderedJson)]| -> Vec<&'a str> {
+        keys(side).filter(|key| shared.contains(key)).collect()
+    };
+    let (ours_order, theirs_order) = (shared_order(ours), shared_order(theirs));
+    let spine = if ours_order == theirs_order {
+        ours_order
+    } else {
+        let base_order: Vec<&str> = keys(base).filter(|key| shared.contains(key)).collect();
+        if base_order == theirs_order {
+            ours_order
+        } else if base_order == ours_order {
+            theirs_order
+        } else {
+            return None;
+        }
+    };
+
+    let own_keys = |side: &'a [(String, OrderedJson)]| {
+        let mut after: BTreeMap<Option<&'a str>, Vec<&'a str>> = BTreeMap::new();
+        let mut previous = None;
+        for key in keys(side) {
+            if shared.contains(key) {
+                previous = Some(key);
+            } else {
+                after.entry(previous).or_default().push(key);
+            }
+        }
+        after
+    };
+    let (ours_own, theirs_own) = (own_keys(ours), own_keys(theirs));
+    if order_matters && ours_own.keys().any(|at| theirs_own.contains_key(at)) {
+        return None;
+    }
+
+    let mut order = Vec::with_capacity(ours.len() + theirs.len());
+    for at in std::iter::once(None).chain(spine.into_iter().map(Some)) {
+        order.extend(at);
+        order.extend(ours_own.get(&at).into_iter().flatten());
+        order.extend(theirs_own.get(&at).into_iter().flatten());
+    }
+    Some(order)
 }
 
 fn toml_value_eq(a: &toml_edit::Value, b: &toml_edit::Value) -> bool {
@@ -1959,6 +2094,91 @@ mod tests {
         assert_eq!(merged["dependencies"]["a"], "1.0.0");
         assert_eq!(merged["dependencies"]["b"], "2.0.0");
         assert_eq!(merged["dependencies"]["c"], "3.0.0");
+    }
+
+    fn merge_package_json(base: &str, ours: &str, theirs: &str) -> Option<String> {
+        resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("package.json"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        )
+        .verdict
+        .resolved_bytes
+        .map(|bytes| String::from_utf8(bytes).unwrap())
+    }
+
+    #[test]
+    fn tier1_json_keeps_key_order() {
+        let manifest = |extra_dep: &str, version: &str| {
+            format!(
+                "{{\n  \"name\": \"app\",\n  \"version\": \"{version}\",\n  \"exports\": {{\n    \"import\": \"./i.mjs\",\n    \"default\": \"./d.js\"\n  }},\n  \"dependencies\": {{\n    \"z\": \"1.0.0\"{extra_dep}\n  }}\n}}\n"
+            )
+        };
+        let merged = merge_package_json(
+            &manifest("", "1.0.0"),
+            &manifest(",\n    \"b\": \"2.0.0\"", "1.0.0"),
+            &manifest(",\n    \"a\": \"3.0.0\"", "1.1.0"),
+        );
+        // Every untouched line stays where it was; ours' addition comes first.
+        assert_eq!(
+            merged.as_deref(),
+            Some(manifest(",\n    \"b\": \"2.0.0\",\n    \"a\": \"3.0.0\"", "1.1.0").as_str())
+        );
+    }
+
+    #[test]
+    fn tier1_json_leaves_an_ambiguous_order_to_a_person() {
+        let exports = |body: &str| format!("{{\n  \"exports\": {{\n{body}\n  }}\n}}\n");
+        let line = |key: &str| format!("    \"{key}\": \"./{key}.js\"");
+        let of =
+            |keys: &[&str]| exports(&keys.iter().map(|k| line(k)).collect::<Vec<_>>().join(",\n"));
+        // Both add a condition in the same place: whichever comes first wins.
+        assert_eq!(
+            merge_package_json(
+                &of(&["import"]),
+                &of(&["import", "default"]),
+                &of(&["import", "node"])
+            ),
+            None
+        );
+        // Different places: each keeps the neighbours it was written between.
+        assert_eq!(
+            merge_package_json(
+                &of(&["import", "default"]),
+                &of(&["node", "import", "default"]),
+                &of(&["import", "require", "default"])
+            ),
+            Some(of(&["node", "import", "require", "default"]))
+        );
+        // One side reordered and the other added: the reorder is kept.
+        assert_eq!(
+            merge_package_json(
+                &of(&["a", "b", "c"]),
+                &of(&["b", "a", "c"]),
+                &of(&["a", "b", "c", "d"])
+            ),
+            Some(of(&["b", "a", "c", "d"]))
+        );
+        // Both reordered differently.
+        assert_eq!(
+            merge_package_json(
+                &of(&["a", "b", "c"]),
+                &of(&["b", "a", "c"]),
+                &of(&["a", "c", "b"])
+            ),
+            None
+        );
+        // Duplicate keys have no single meaning to keep.
+        assert_eq!(
+            merge_package_json(
+                "{\"a\": 1, \"a\": 2}\n",
+                "{\"a\": 1, \"a\": 2, \"b\": 1}\n",
+                "{\"a\": 1, \"a\": 2, \"c\": 1}\n"
+            ),
+            None
+        );
     }
 
     #[test]
