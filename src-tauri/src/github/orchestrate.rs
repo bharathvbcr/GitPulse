@@ -24,10 +24,15 @@ use crate::engine::object_quarantine::{
 use crate::engine::process::capture_command;
 use crate::github::ast_dedup::{self, AstMatchKind, DiffFingerprint, DEFAULT_TYPE3_THRESHOLD};
 use crate::github::forge::{discover_forge_remote, ForgeKind, ForgeRepoRef};
+use crate::github::pr_coordinator::PrCoordinator;
+use crate::github::pr_order::{
+    compute_topological_order, PrConflictPair, PrDependencyEdge, PrSnapshotEntry,
+    PrSnapshotOptions, MAX_ORCHESTRATION_ORDER_PRS,
+};
 use crate::ipc_error::CommandError;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -273,6 +278,15 @@ pub struct PrPlanAction {
     pub is_locked_in: bool,
     pub delete_branch: bool,
     pub reason: String,
+    /// Upstream PR numbers that should land before this PR (from DevMap + stacked branches).
+    #[serde(default)]
+    pub depends_on: Vec<u64>,
+    /// Peer PR numbers that have a pairwise file-level conflict with this PR.
+    #[serde(default)]
+    pub conflicts_with: Vec<u64>,
+    /// True when this PR participates in a dependency cycle.
+    #[serde(default)]
+    pub in_cycle: bool,
 }
 
 /// Request to build a local dry-run plan.
@@ -303,6 +317,27 @@ pub struct PrDryRunPlan {
     pub duplicate_closures: usize,
     pub skipped: usize,
     pub actions: Vec<PrPlanAction>,
+    /// Whether DevMap dependency artifacts were available when ordering this plan.
+    #[serde(default)]
+    pub devmap_available: bool,
+    /// Directed dependency edges (`upstream_pr` -> `downstream_pr`) from DevMap and branch stacking.
+    #[serde(default)]
+    pub dependencies: Vec<PrDependencyEdge>,
+    /// Pairwise conflict verdicts from the shared [`PrCoordinator`] snapshot.
+    #[serde(default)]
+    pub conflicts: Vec<PrConflictPair>,
+    /// Dependency cycle groups detected among planned PRs.
+    #[serde(default)]
+    pub cycles: Vec<Vec<u64>>,
+    /// True when PR or pairwise analysis was truncated by configured caps.
+    #[serde(default)]
+    pub truncated: bool,
+    /// Warnings emitted during ordering, DevMap resolution, or truncation.
+    #[serde(default)]
+    pub warnings: Vec<String>,
+    /// True when the underlying [`PrOrderReport`] was served from the [`PrCoordinator`] cache.
+    #[serde(default)]
+    pub order_from_cache: bool,
 }
 
 /// Request to execute an approved PR plan.
@@ -859,6 +894,15 @@ fn plan_dry_run_within(
     req: &PrPlanRequest,
     budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
+    plan_dry_run_within_options(req, budget, MAX_ORCHESTRATION_ORDER_PRS)
+}
+
+/// [`plan_dry_run`] with explicit wall-clock budget and PR ordering cap.
+fn plan_dry_run_within_options(
+    req: &PrPlanRequest,
+    budget: Duration,
+    max_order_prs: usize,
+) -> Result<PrDryRunPlan, CommandError> {
     let clustered = cluster_prs(&PrClusterRequest {
         repo_path: req.repo_path.clone(),
         base_ref: req.base_ref.clone(),
@@ -902,8 +946,88 @@ fn plan_dry_run_within(
         }
     }
 
-    // Topological sort: stacked bases before dependent PRs, tie-broken by lowest PR number.
-    let ordered_nums = topological_pr_order(&pr_map);
+    // Obtain unified DevMap dependency edges, pairwise conflicts, and cycle groups
+    // from the shared PrCoordinator cache keyed by base_sha, (pr_number, head_sha),
+    // and DevMap artifact fingerprints.
+    let snapshot_entries: Vec<PrSnapshotEntry> = pr_map
+        .values()
+        .map(|(entry, _, _, _)| PrSnapshotEntry {
+            number: entry.number,
+            title: entry.title.clone(),
+            head_ref: entry.ref_name.clone(),
+            base_ref: entry.base_ref.clone(),
+            head_oid: entry.head_sha.clone(),
+            base_oid: Some(base_sha.clone()),
+            url: String::new(),
+            is_draft: false,
+        })
+        .collect();
+    let coordinator = PrCoordinator::for_repo(&clustered.repo_path);
+    let mut snapshot_opts = PrSnapshotOptions::for_orchestration(budget);
+    snapshot_opts.max_prs = max_order_prs;
+    let order_report =
+        coordinator.order_snapshot_from_entries(&repo, snapshot_entries, snapshot_opts);
+
+    // Merge DevMap dependency edges with explicit stacked-branch ancestry edges.
+    let mut combined_edges = order_report.dependencies.clone();
+    let mut existing_edge_keys: HashSet<(u64, u64, String)> = combined_edges
+        .iter()
+        .map(|e| (e.upstream_pr, e.downstream_pr, e.basis.clone()))
+        .collect();
+    for (&pr_num, (entry, _, _, _)) in &pr_map {
+        if let Some(parent) = entry.stacked_on {
+            if pr_map.contains_key(&parent)
+                && parent != pr_num
+                && existing_edge_keys.insert((parent, pr_num, "stacked_branch".to_string()))
+            {
+                combined_edges.push(PrDependencyEdge {
+                    upstream_pr: parent,
+                    downstream_pr: pr_num,
+                    basis: "stacked_branch".to_string(),
+                    evidence: vec![format!("#{pr_num} stacked on #{parent}")],
+                });
+            }
+        }
+    }
+
+    // Unified topological sort: DevMap dependencies + stacked-branch ancestry,
+    // tie-broken by lowest PR number with deterministic cycle reporting.
+    let (ordered_nums, cycles) = topological_pr_order(&pr_map, &combined_edges);
+
+    let mut warnings = order_report.warnings.clone();
+    if !cycles.is_empty() && order_report.cycles.is_empty() {
+        warnings.push(format!(
+            "Dependency cycle detected among PRs: {}",
+            cycles
+                .iter()
+                .flatten()
+                .map(|n| format!("#{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+
+    let cycle_set: HashSet<u64> = cycles.iter().flatten().copied().collect();
+    let mut depends_on_map: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+    for edge in &combined_edges {
+        depends_on_map
+            .entry(edge.downstream_pr)
+            .or_default()
+            .insert(edge.upstream_pr);
+    }
+    let mut conflicts_map: HashMap<u64, BTreeSet<u64>> = HashMap::new();
+    for pair in &order_report.conflicts {
+        if pair.state == "conflict" {
+            conflicts_map
+                .entry(pair.pr_a)
+                .or_default()
+                .insert(pair.pr_b);
+            conflicts_map
+                .entry(pair.pr_b)
+                .or_default()
+                .insert(pair.pr_a);
+        }
+    }
 
     let mut actions = Vec::with_capacity(ordered_nums.len());
     let mut ready_to_merge = 0usize;
@@ -1034,6 +1158,15 @@ fn plan_dry_run_within(
             is_locked_in: entry.is_locked_in,
             delete_branch,
             reason,
+            depends_on: depends_on_map
+                .get(&entry.number)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default(),
+            conflicts_with: conflicts_map
+                .get(&entry.number)
+                .map(|s| s.iter().copied().collect())
+                .unwrap_or_default(),
+            in_cycle: cycle_set.contains(&entry.number),
         });
     }
 
@@ -1051,6 +1184,13 @@ fn plan_dry_run_within(
         duplicate_closures,
         skipped,
         actions,
+        devmap_available: order_report.devmap_available,
+        dependencies: combined_edges,
+        conflicts: order_report.conflicts,
+        cycles,
+        truncated: order_report.truncated,
+        warnings,
+        order_from_cache: order_report.from_cache,
     })
 }
 
@@ -1768,38 +1908,50 @@ fn create_speculative_commit(
 
 fn topological_pr_order(
     pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
-) -> Vec<u64> {
-    let mut visited = BTreeSet::new();
-    let mut visiting = BTreeSet::new();
-    let mut out = Vec::with_capacity(pr_map.len());
+    combined_edges: &[PrDependencyEdge],
+) -> (Vec<u64>, Vec<Vec<u64>>) {
+    let pr_numbers: Vec<u64> = pr_map.keys().copied().collect();
+    let (mut ordered, cycles) = compute_topological_order(&pr_numbers, combined_edges);
 
-    fn visit(
-        num: u64,
-        pr_map: &BTreeMap<u64, (PrRefEntry, String, bool, Option<u64>)>,
-        visited: &mut BTreeSet<u64>,
-        visiting: &mut BTreeSet<u64>,
-        out: &mut Vec<u64>,
-    ) {
-        if visited.contains(&num) || visiting.contains(&num) {
-            return;
-        }
-        visiting.insert(num);
-        if let Some((entry, _, _, _)) = pr_map.get(&num) {
-            if let Some(parent) = entry.stacked_on {
-                if pr_map.contains_key(&parent) {
-                    visit(parent, pr_map, visited, visiting, out);
+    // Within any cyclic tail, preserve hard git-ancestry `stacked_on` ordering
+    // so a stacked child is never evaluated before its stacked parent.
+    if !cycles.is_empty() {
+        let cycle_nodes: HashSet<u64> = cycles.iter().flatten().copied().collect();
+        let acyclic_prefix: Vec<u64> = ordered
+            .iter()
+            .copied()
+            .filter(|n| !cycle_nodes.contains(n))
+            .collect();
+        let mut cycle_tail: Vec<u64> = ordered
+            .iter()
+            .copied()
+            .filter(|n| cycle_nodes.contains(n))
+            .collect();
+        let stacked_edges: Vec<PrDependencyEdge> = cycle_tail
+            .iter()
+            .filter_map(|&num| {
+                let parent = pr_map.get(&num)?.0.stacked_on?;
+                if cycle_nodes.contains(&parent) && parent != num {
+                    Some(PrDependencyEdge {
+                        upstream_pr: parent,
+                        downstream_pr: num,
+                        basis: "stacked_branch".to_string(),
+                        evidence: Vec::new(),
+                    })
+                } else {
+                    None
                 }
-            }
+            })
+            .collect();
+        if !stacked_edges.is_empty() {
+            let (reordered_tail, _) = compute_topological_order(&cycle_tail, &stacked_edges);
+            cycle_tail = reordered_tail;
         }
-        visiting.remove(&num);
-        visited.insert(num);
-        out.push(num);
+        ordered = acyclic_prefix;
+        ordered.extend(cycle_tail);
     }
 
-    for &num in pr_map.keys() {
-        visit(num, pr_map, &mut visited, &mut visiting, &mut out);
-    }
-    out
+    (ordered, cycles)
 }
 
 /// Computes the deterministic SHA-256 hash pinning a dry-run plan's base,
@@ -3007,6 +3159,218 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
             err.message().contains("partial clone"),
             "expected partial clone error, got: {}",
             err.message()
+        );
+    }
+
+    #[test]
+    fn plan_dry_run_follows_devmap_order_merges_stacked_edges_and_surfaces_metadata() {
+        let dir = init_repo();
+        let root = dir.path();
+
+        // Seed base files src/core.rs and src/app.rs on main.
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/core.rs"), "pub fn core() {}\n").unwrap();
+        fs::write(root.join("src/app.rs"), "pub fn app() {}\n").unwrap();
+        run_git(root, &["add", "src/core.rs", "src/app.rs"]);
+        run_git(root, &["commit", "-m", "add core and app"]);
+
+        // PR #10 modifies src/app.rs (downstream)
+        let _sha10 = create_pr_ref(
+            root,
+            "main",
+            10,
+            "src/app.rs",
+            "pub fn app() { /* pr10 */ }\n",
+            "PR 10 app",
+        );
+        // PR #20 modifies src/core.rs (upstream)
+        let sha20 = create_pr_ref(
+            root,
+            "main",
+            20,
+            "src/core.rs",
+            "pub fn core() { /* pr20 */ }\n",
+            "PR 20 core",
+        );
+        // PR #21 is stacked on PR #20
+        let _sha21 = create_pr_ref(
+            root,
+            &sha20,
+            21,
+            "src/extra.rs",
+            "pub fn extra() {}\n",
+            "PR 21 stacked on 20",
+        );
+        // PR #30 conflicts with PR #10 on src/app.rs
+        let _sha30 = create_pr_ref(
+            root,
+            "main",
+            30,
+            "src/app.rs",
+            "pub fn app() { /* pr30 */ }\n",
+            "PR 30 conflicting app",
+        );
+
+        // Write DevMap code_graph.json where src/app.rs imports src/core.rs.
+        let cg_path = root.join(".devcouncil/graph/code_graph.json");
+        fs::create_dir_all(cg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cg_path,
+            serde_json::to_string(&serde_json::json!({
+                "nodes": [
+                    { "id": "src/core.rs", "path": "src/core.rs", "kind": "file" },
+                    { "id": "src/app.rs", "path": "src/app.rs", "kind": "file" },
+                    { "id": "src/extra.rs", "path": "src/extra.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/app.rs", "target": "src/core.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let before = snapshot_object_store(root);
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("plan_dry_run");
+        let after = snapshot_object_store(root);
+        assert_eq!(before, after, "dry-run must not mutate .git/objects");
+
+        assert!(plan.ok);
+        assert!(plan.devmap_available);
+        assert!(!plan.truncated);
+
+        // PR #20 (upstream core.rs) must land before PR #10 (downstream app.rs)
+        // AND before PR #21 (stacked on #20).
+        let pos = |n: u64| plan.actions.iter().position(|a| a.pr_number == n).unwrap();
+        assert!(
+            pos(20) < pos(10),
+            "DevMap upstream PR #20 must precede downstream PR #10; order={:?}",
+            plan.actions.iter().map(|a| a.pr_number).collect::<Vec<_>>()
+        );
+        assert!(
+            pos(20) < pos(21),
+            "Stacked parent PR #20 must precede child PR #21"
+        );
+
+        let a10 = plan.actions.iter().find(|a| a.pr_number == 10).unwrap();
+        let a21 = plan.actions.iter().find(|a| a.pr_number == 21).unwrap();
+        assert!(a10.depends_on.contains(&20));
+        assert!(a10.conflicts_with.contains(&30));
+        assert!(a21.depends_on.contains(&20));
+        assert_eq!(a21.stacked_on, Some(20));
+
+        assert!(plan
+            .dependencies
+            .iter()
+            .any(|e| e.upstream_pr == 20 && e.downstream_pr == 10 && e.basis == "file_import"));
+        assert!(plan
+            .dependencies
+            .iter()
+            .any(|e| e.upstream_pr == 20 && e.downstream_pr == 21 && e.basis == "stacked_branch"));
+        assert!(plan.conflicts.iter().any(|c| {
+            ((c.pr_a == 10 && c.pr_b == 30) || (c.pr_a == 30 && c.pr_b == 10))
+                && c.state == "conflict"
+        }));
+
+        // Second call with unchanged heads and DevMap hits PrCoordinator cache
+        // and produces the exact same plan_hash.
+        let plan2 = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("second plan_dry_run");
+        assert!(
+            plan2.order_from_cache,
+            "second dry-run must reuse cached PrOrderReport from PrCoordinator"
+        );
+        assert_eq!(plan.plan_hash, plan2.plan_hash);
+
+        // Reversing the DevMap edge immediately invalidates PrCoordinator cache
+        // and changes both the topological order and plan_hash.
+        fs::write(
+            &cg_path,
+            serde_json::to_string(&serde_json::json!({
+                "nodes": [
+                    { "id": "src/core.rs", "path": "src/core.rs", "kind": "file" },
+                    { "id": "src/app.rs", "path": "src/app.rs", "kind": "file" },
+                    { "id": "src/extra.rs", "path": "src/extra.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/core.rs", "target": "src/app.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let plan3 = plan_dry_run(&PrPlanRequest {
+            repo_path: root.to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: vec![],
+        })
+        .expect("third plan_dry_run");
+        assert!(
+            !plan3.order_from_cache,
+            "modifying DevMap code_graph.json must invalidate PrCoordinator cache"
+        );
+        let pos3 = |n: u64| plan3.actions.iter().position(|a| a.pr_number == n).unwrap();
+        assert!(
+            pos3(10) < pos3(20),
+            "reversed DevMap edge must put PR #10 before PR #20"
+        );
+        assert_ne!(
+            plan.plan_hash, plan3.plan_hash,
+            "changed DevMap order must produce a new plan_hash"
+        );
+    }
+
+    #[test]
+    fn plan_dry_run_reports_truncation_warning_when_prs_exceed_cap() {
+        let dir = init_repo();
+        let root = dir.path();
+        for n in 1..=4u64 {
+            let _ = create_pr_ref(
+                root,
+                "main",
+                n,
+                &format!("f{n}.txt"),
+                &format!("content {n}\n"),
+                &format!("PR {n}"),
+            );
+        }
+
+        let plan = plan_dry_run_within_options(
+            &PrPlanRequest {
+                repo_path: root.to_string_lossy().to_string(),
+                base_ref: Some("main".to_string()),
+                merge_method: PrMergeMethod::Squash,
+                delete_branch: false,
+                locked_branches: vec![],
+            },
+            DRY_RUN_BUDGET,
+            2,
+        )
+        .expect("plan_dry_run_within_options");
+
+        assert!(plan.truncated);
+        assert!(
+            plan.warnings
+                .iter()
+                .any(|w| w.contains("exceeded cap (2)") && w.contains("truncated")),
+            "expected truncation warning for cap 2, got: {:?}",
+            plan.warnings
         );
     }
 }

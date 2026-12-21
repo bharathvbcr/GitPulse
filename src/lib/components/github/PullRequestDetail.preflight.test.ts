@@ -65,19 +65,22 @@ describe("PullRequestDetail preflight, checks, annotations, logs, and cross-PR o
     expect(panelSource).toContain("sharedPrOrder={prOrder}");
   });
 
-  it("mounts PrOrchestrationPanel wired to all four PR orchestration IPC commands", () => {
-    expect(source).toContain("PrOrchestrationPanel");
-    const panelSource = readFileSync(
+  it("mounts PrOrchestrationPanel at repo level in GitHubPanel.svelte wired to all four PR orchestration IPC commands", () => {
+    expect(source).not.toContain("<PrOrchestrationPanel");
+    expect(panelSource).toContain("<PrOrchestrationPanel");
+    expect(panelSource).toContain('data-testid="repo-merge-queue-orchestration"');
+    const orchSource = readFileSync(
       new URL("./PrOrchestrationPanel.svelte", import.meta.url),
       "utf8",
     );
-    expect(panelSource).toContain('invoke<PrSyncResult>("cmd_github_pr_sync_refs"');
-    expect(panelSource).toContain('invoke<PrClusterResult>("cmd_github_pr_cluster"');
-    expect(panelSource).toContain('invoke<PrDryRunPlan>("cmd_github_pr_plan_dry_run"');
-    expect(panelSource).toContain('invoke<PrExecuteResult>("cmd_github_pr_execute_plan"');
-    expect(panelSource).toContain("Stage-1 Patch-ID");
-    expect(panelSource).toContain("Stage-2 AST Type-1 Exact");
-    expect(panelSource).toContain("Advisory AST Overlaps");
-    expect(panelSource).toContain("Explicit Approval Gate");
+    expect(orchSource).toContain('invoke<PrSyncResult>("cmd_github_pr_sync_refs"');
+    expect(orchSource).toContain('invoke<PrClusterResult>("cmd_github_pr_cluster"');
+    expect(orchSource).toContain('invoke<PrDryRunPlan>("cmd_github_pr_plan_dry_run"');
+    expect(orchSource).toContain('invoke<PrExecuteResult>("cmd_github_pr_execute_plan"');
+    expect(orchSource).toContain("sharedPrOrder");
+    expect(orchSource).toContain("Stage-1 Patch-ID");
+    expect(orchSource).toContain("Stage-2 AST Type-1 Exact");
+    expect(orchSource).toContain("Advisory AST Overlaps");
+    expect(orchSource).toContain("Explicit Approval Gate");
   });
 });

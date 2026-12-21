@@ -17,7 +17,11 @@
 //!    logs (`##[group]` / `##[error]` markers), keyed by `(check_run_id, head_oid)`
 //!    with strict per-log (128 KiB) and per-repo (10 MiB) LRU budgets.
 
-use super::pr_order::{PrConflictPair, PrOrderReport};
+use super::pr_order::{
+    order_local_refs_with_coordinator, order_repo_snapshot_with_coordinator,
+    order_snapshot_entries_with_coordinator, PrConflictPair, PrOrderReport, PrSnapshotEntry,
+    PrSnapshotOptions,
+};
 use super::pr_preflight::{preflight_pull_request, PrPreflightReport};
 use super::{
     bounded_error, capture_gh_api, discover_github_remote, gh_api_error_message,
@@ -830,8 +834,60 @@ impl PrCoordinator {
     }
 
     // -----------------------------------------------------------------------
-    // PR Ordering Cache
+    // Unified Repo-Level PR Ordering Snapshot API & Cache
     // -----------------------------------------------------------------------
+
+    /// Computes or serves from cache a repo-level [`PrOrderReport`] snapshot,
+    /// using live GitHub PR metadata when `gh` is available and falling back
+    /// cleanly to local `refs/waylode/pr/*` refs when offline or unauthenticated.
+    pub fn order_snapshot(
+        &self,
+        repo_path: &str,
+        pr_numbers: Option<&[u64]>,
+        options: PrSnapshotOptions,
+    ) -> Result<PrOrderReport, CommandError> {
+        order_repo_snapshot_with_coordinator(repo_path, pr_numbers, options, self)
+    }
+
+    /// Computes or serves from cache a repo-level [`PrOrderReport`] snapshot
+    /// strictly from locally synced `refs/waylode/pr/*` (and legacy
+    /// `refs/remotes/pr/*`) refs with zero `gh` CLI or network calls.
+    pub fn order_snapshot_from_local_refs(
+        &self,
+        repo_path: &str,
+        base_ref: Option<&str>,
+        pr_numbers: Option<&[u64]>,
+        options: PrSnapshotOptions,
+    ) -> Result<PrOrderReport, CommandError> {
+        order_local_refs_with_coordinator(repo_path, base_ref, pr_numbers, options, self)
+    }
+
+    /// Computes or serves from cache a repo-level [`PrOrderReport`] snapshot
+    /// from caller-supplied [`PrSnapshotEntry`] records (either live GitHub
+    /// metadata or locally discovered PR refs), without network ref fetches.
+    pub fn order_snapshot_from_entries(
+        &self,
+        repo: &Path,
+        entries: Vec<PrSnapshotEntry>,
+        options: PrSnapshotOptions,
+    ) -> PrOrderReport {
+        let prs_total = entries.len();
+        let prs_truncated = prs_total > options.max_prs;
+        order_snapshot_entries_with_coordinator(
+            repo,
+            "origin",
+            entries,
+            prs_total,
+            prs_truncated,
+            options,
+            self,
+            |_staging, _rname, num| {
+                Err(format!(
+                    "local commit for PR #{num} is missing in offline snapshot"
+                ))
+            },
+        )
+    }
 
     pub(crate) fn get_order_snapshot(&self, key: &str) -> Option<PrOrderReport> {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
