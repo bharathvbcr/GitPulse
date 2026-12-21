@@ -77,3 +77,12 @@ describe("detached windows", () => {
     }
   });
 });
+
+describe("Mavi rail Enter", () => {
+  it("leaves Enter on a rail control to that control", () => {
+    const rail = read("mavi/MaviRail.svelte");
+    const handler = between(rail, "function handleRailKeydown(", "async function startRename");
+    expect(handler).toContain('closest?.("button, a")');
+    expect(handler).toContain('event.key === "Enter" && !isInput && !onControl');
+  });
+});
