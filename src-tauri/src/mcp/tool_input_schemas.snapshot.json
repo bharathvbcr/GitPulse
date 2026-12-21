@@ -3647,6 +3647,38 @@
     ],
     "type": "object"
   },
+  "waylode_set_task_symbols": {
+    "additionalProperties": false,
+    "properties": {
+      "planned_symbols": {
+        "description": "Qualified symbol names authorized by the plan (replaces planned_symbols without modifying agent_appended_symbols) (at most 64 items, each at most 512 bytes, UTF-8)",
+        "items": {
+          "maxLength": 512,
+          "type": "string"
+        },
+        "maxItems": 64,
+        "type": "array"
+      },
+      "repo_path": {
+        "description": "Absolute path to a git repository (at most 4096 characters)",
+        "maxLength": 4096,
+        "minLength": 1,
+        "type": "string"
+      },
+      "task_id": {
+        "description": "The task id in the repository's dc-store database whose planned_symbols should be updated (at most 128 characters)",
+        "maxLength": 128,
+        "minLength": 1,
+        "type": "string"
+      }
+    },
+    "required": [
+      "repo_path",
+      "task_id",
+      "planned_symbols"
+    ],
+    "type": "object"
+  },
   "waylode_stack_info": {
     "additionalProperties": false,
     "properties": {

@@ -28,7 +28,7 @@ env:
   # kept in lockstep with sidecar-pins.json. Its own scripts/module-pins.txt
   # pins the DevCouncil and gusset it builds with, and manvi/go.mod must have
   # no local `replace` directives so Rung 3 `go install` succeeds.
-  MANVI_REV: 5260fa88a6c67c52204b2b6436bb780f1164a9aa
+  MANVI_REV: b81734af55a1d33fcbe838697f239c5d458357c1
 
 jobs:
   # One job per OS used to run everything in a row: the contract checks, the
@@ -306,6 +306,12 @@ jobs:
           prefix-key: ${{ env.RUST_CACHE_PREFIX }}
           cache-on-failure: true
 
+      # Fail fast when src-tauri/Cargo.toml changes leave crates/waylode-worktree/Cargo.lock
+      # out of sync before spending time on Vite builds or full clippy runs.
+      - name: Worktree Crate Lockfile Check
+        if: ${{ !cancelled() && runner.os != 'Windows' }}
+        run: cargo metadata --manifest-path crates/waylode-worktree/Cargo.toml --locked --format-version 1 > /dev/null
+
       - name: Setup Node.js
         uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7
         with:
@@ -544,6 +550,7 @@ jobs:
           curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi
@@ -816,6 +823,7 @@ jobs:
           curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi
@@ -1173,6 +1181,7 @@ jobs:
           curl -fsSL -o "$manifest" "https://raw.githubusercontent.com/bharathvbcr/DevCouncil/${DEVMAP_REV}/protocols/schema-versions/v1.json"
           node scripts/check-sidecar-smoke.mjs \
             --manvi-go-mod "$RUNNER_TEMP/manvi-src/Manvi/manvi/go.mod" \
+            --manvi-root "$RUNNER_TEMP/manvi-src/Manvi" \
             --schema-manifest "$manifest"
 
       - name: Setup Go for Manvi

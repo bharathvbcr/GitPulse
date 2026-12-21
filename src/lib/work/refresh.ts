@@ -2,8 +2,6 @@
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
 import { loadWork } from "./load";
-import { getCollisionRisk } from "../insights/client";
-import { validateWorkResponse } from "./contracts";
 import { withDeadline } from "../async/deadline";
 import { WORK_DEADLINE_MESSAGE, WORK_TIMEOUT_MS } from "./request";
 import { formatError } from "../ui/formatError";
@@ -17,7 +15,7 @@ export interface WorkRefreshObserver {
 }
 
 /** One running refresh plus the latest requested refresh, shared across remounts. */
-export function createWorkRefresh(deps = { load: loadWork, collisions: getCollisionRisk }) {
+export function createWorkRefresh(deps: { load: typeof loadWork } = { load: loadWork }) {
   type Job = { repo: string; observer: WorkRefreshObserver; controller: AbortController; force: boolean };
   let running: Job | null = null;
   let pending: Job | null = null;
@@ -29,20 +27,6 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
       pending = null;
       running = job;
       let error: string | null = null;
-      let collisionTask: Promise<void> | null = null;
-      const startCollisions = (): Promise<void> => {
-        if (collisionTask) return collisionTask;
-        collisionTask = (async () => {
-          try {
-            const risk = await withDeadline(() => deps.collisions(job.repo), WORK_TIMEOUT_MS, { signal: job.controller.signal, message: WORK_DEADLINE_MESSAGE });
-            validateWorkResponse("cmd_collision_risk", risk);
-            if (!job.controller.signal.aborted) job.observer.collisions(risk, risk.ok ? null : risk.error || "collision check failed");
-          } catch (failure) {
-            if (!job.controller.signal.aborted) job.observer.collisions(null, formatError(failure));
-          }
-        })();
-        return collisionTask;
-      };
       try {
         const result = await withDeadline(
           () => deps.load(job.repo, {
@@ -51,9 +35,10 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
             onLocal: (local) => {
               if (job.controller.signal.aborted) return;
               job.observer.projection(local, Date.now());
-              // Start the overlap scan as soon as local rows have painted, in
-              // parallel with the asynchronous GitHub overlay.
-              void startCollisions();
+            },
+            onCollisions: (risk, collisionError) => {
+              if (job.controller.signal.aborted) return;
+              job.observer.collisions(risk, collisionError);
             },
           }),
           WORK_TIMEOUT_MS,
@@ -61,9 +46,6 @@ export function createWorkRefresh(deps = { load: loadWork, collisions: getCollis
         );
         if (!job.controller.signal.aborted) {
           job.observer.projection(result, Date.now());
-          // Finish this scan even when status notifications queued another load.
-          // Otherwise steady file changes could starve overlap detection forever.
-          await startCollisions();
         }
       } catch (failure) { error = formatError(failure); }
       if (!job.controller.signal.aborted) job.observer.finished(error);

@@ -213,6 +213,29 @@ pub(super) fn task_scopes(
     crate::tasks::scopes(&address.anchor, task_ids).map_err(CommandError::from)
 }
 
+/// Writes structured `planned_symbols` for a task into the repository's
+/// `dc-store` database without modifying `agent_appended_symbols`.
+#[tauri::command(async)]
+pub async fn cmd_set_task_planned_symbols(
+    repo_path: String,
+    task_id: String,
+    planned_symbols: Vec<String>,
+) -> Result<crate::tasks::SetPlannedSymbolsResult, IpcError> {
+    off_thread(move || set_task_planned_symbols(&repo_path, &task_id, &planned_symbols)).await
+}
+
+pub(super) fn set_task_planned_symbols(
+    repo_path: &str,
+    task_id: &str,
+    planned_symbols: &[String],
+) -> Result<crate::tasks::SetPlannedSymbolsResult, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let address = crate::ledger::bindings::repository_address(&repo.to_string_lossy())
+        .map_err(|e| e.to_string())?;
+    crate::tasks::set_planned_symbols(&address.anchor, task_id, planned_symbols)
+        .map_err(CommandError::from)
+}
+
 /// The catch-up a bind or unbind runs first: the worktree's own, inside the
 /// ordinary catch-up budget.
 fn catch_up_before_binding(

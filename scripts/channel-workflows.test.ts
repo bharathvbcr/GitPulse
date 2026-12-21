@@ -5,7 +5,7 @@ import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it } from "vitest";
 import { releaseArtifactNames } from "./check-release-assets.mjs";
-import { ACTIONS } from "./publish-channel-manifests.mjs";
+import { ACTIONS, ALLOWED_RELEASE_REPOS, RELEASE_REPO } from "./publish-channel-manifests.mjs";
 import { checkoutsPersistingCredentials, unpinnedActions, workflowsMissingPermissions } from "./check-workflows.mjs";
 
 /**
@@ -152,6 +152,50 @@ describe("channel-manifests.yml", () => {
     expect(manifests).toContain("startsWith(github.event.release.tag_name, 'labs-')");
     expect(manifests).toContain("bharathvbcr/waylode-releases");
     expect(manifests).toContain("secrets.WAYLODE_RELEASES_TOKEN");
+    expect(manifests).toContain(
+      "GH_TOKEN: ${{ env.GH_REPO == github.repository && secrets.GITHUB_TOKEN || secrets.WAYLODE_RELEASES_TOKEN }}",
+    );
+  });
+
+  it("keeps the default release repository aligned across release.yml, channel-manifests.yml, publish-channel-manifests.mjs, tauri.conf.json, and updater.rs", () => {
+    const canonicalRepo = "bharathvbcr/GitPulse";
+    const canonicalUrl = `https://github.com/${canonicalRepo}`;
+
+    // release.yml publishes all assets to github.repository (bharathvbcr/GitPulse).
+    for (const id of ["prepare", "publish", "attest", "sign-manifests", "verify"]) {
+      expect(job(release, id), `release.yml job ${id}`).toContain("GH_REPO: ${{ github.repository }}");
+    }
+
+    // channel-manifests.yml defaults both workflow_dispatch input and job GH_REPO to bharathvbcr/GitPulse.
+    expect(manifests).toMatch(/\n\s+repo:\n[\s\S]*?\n\s+default:\s*bharathvbcr\/GitPulse\n/);
+    expect(manifests).toContain(`GH_REPO: \${{ inputs.repo || '${canonicalRepo}' }}`);
+
+    // scripts/publish-channel-manifests.mjs defaults RELEASE_REPO to bharathvbcr/GitPulse while allowlisting waylode-releases.
+    expect(RELEASE_REPO).toBe(canonicalRepo);
+    expect(ALLOWED_RELEASE_REPOS).toContain(canonicalRepo);
+    expect(ALLOWED_RELEASE_REPOS).toContain("bharathvbcr/waylode-releases");
+
+    // src-tauri/tauri.conf.json points all updater endpoints at bharathvbcr/GitPulse.
+    const tauriConf = JSON.parse(
+      readFileSync(new URL("../src-tauri/tauri.conf.json", import.meta.url), "utf8"),
+    ) as { plugins?: { updater?: { endpoints?: string[] } } };
+    const endpoints = tauriConf.plugins?.updater?.endpoints ?? [];
+    expect(endpoints.length).toBeGreaterThanOrEqual(4);
+    for (const endpoint of endpoints) {
+      expect(endpoint.startsWith(`${canonicalUrl}/releases/download/update-channels/`), endpoint).toBe(true);
+    }
+
+    // src-tauri/src/desktop/updater.rs resolves REPOSITORY_URL to https://github.com/bharathvbcr/GitPulse.
+    const updaterRs = readFileSync(new URL("../src-tauri/src/desktop/updater.rs", import.meta.url), "utf8");
+    const cargoToml = readFileSync(new URL("../src-tauri/Cargo.toml", import.meta.url), "utf8");
+    const directRepoMatch = /pub const REPOSITORY_URL: &str = "([^"]+)";/.exec(updaterRs);
+    const usesCargoPkgRepo = updaterRs.includes('pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");');
+    expect(directRepoMatch !== null || usesCargoPkgRepo).toBe(true);
+    if (directRepoMatch) {
+      expect(directRepoMatch[1]).toBe(canonicalUrl);
+    } else {
+      expect(cargoToml).toMatch(new RegExp(`^repository\\s*=\\s*"${canonicalUrl.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}"`, "m"));
+    }
   });
 });
 

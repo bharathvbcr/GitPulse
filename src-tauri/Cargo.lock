@@ -6407,6 +6407,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 
@@ -7038,6 +7039,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio",
+ "toml_edit",
  "tree-sitter",
  "tree-sitter-javascript",
  "url",

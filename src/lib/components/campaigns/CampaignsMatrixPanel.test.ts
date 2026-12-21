@@ -11,7 +11,7 @@ import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
 import {
   applyBestOfNRaceUpdate,
   BEST_OF_N_UPDATED_EVENT,
-  formatPromotionNotice,
+  formatPromotionOutcome,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
@@ -20,6 +20,7 @@ import {
   type BestOfNRaceView,
   type BestOfNUpdatedEvent,
   type ComparisonMatrix,
+  type PromotionReport,
 } from "../../campaigns/client";
 import CampaignsMatrixPanel from "./CampaignsMatrixPanel.svelte";
 
@@ -124,7 +125,35 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("exportCampaignReplayBundle");
     expect(source).toContain("redacted_secrets_count");
     expect(source).toContain("promoteBestOfNWinner");
+    expect(source).toContain("formatPromotionOutcome");
+    expect(source).toContain("promotion-removal-warning");
+    expect(source).toContain("promotion-notice");
     expect(source).toContain("verifyBestOfNCandidate");
+
+    // Verify PromotionReport commits_merged and removal_error formatting.
+    const report: PromotionReport = {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1-claude",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1-claude",
+        target_branch: "main",
+        commits_merged: 2,
+        before_oid: "aaa111",
+        after_oid: "bbb222",
+        base_oid: "aaa111",
+        worktree_removed: false,
+        removal_error: "Worktree locked by editor",
+        branch_deleted: false,
+        branch_error: null,
+      },
+      retired: [],
+    };
+    const outcome = formatPromotionOutcome("Parallel fix", report);
+    expect(outcome.notice).toContain("2 commits merged into main");
+    expect(outcome.warning).toContain("Worktree locked by editor");
     expect(source).toContain("compareBestOfNRace");
     expect(source).toContain("Verify CI");
     expect(source).toContain("Compare Matrix");
@@ -366,13 +395,13 @@ describe("CampaignsMatrixPanel", () => {
     expect(candidates).toHaveLength(MAX_RACE_CANDIDATES);
   });
 
-  it("surfaces PromotionReport commits_merged, removal_error, and dirty_files warning in CampaignsMatrixPanel", () => {
-    expect(source).toContain("formatPromotionNotice");
+  it("surfaces dirty_files warning badge and PromotionReport teardown warnings in CampaignsMatrixPanel", () => {
+    expect(source).toContain("formatPromotionOutcome");
     expect(source).toContain("const { race: updated, report } = await promoteBestOfNWinner");
     expect(source).toContain("candidate-dirty-badge");
-    expect(source).toContain("data-tone={noticeTone}");
+    expect(source).toContain("promotion-removal-warning");
 
-    const formatted = formatPromotionNotice("Parallel fix", {
+    const outcome = formatPromotionOutcome("Parallel fix", {
       race_id: "race-1",
       winner_id: "cand-1",
       winner_branch: "race/race-1/cand-1-claude",
@@ -387,13 +416,13 @@ describe("CampaignsMatrixPanel", () => {
         base_oid: "abc12345",
         worktree_removed: false,
         removal_error: "Winner worktree could not be removed cleanly.",
-        branch_deleted: true,
-        branch_error: null,
+        branch_deleted: false,
+        branch_error: "Branch could not be deleted.",
       },
       retired: [],
     });
-    expect(formatted.hasWarnings).toBe(true);
-    expect(formatted.message).toContain("landed 2 commits into main (99887766)");
-    expect(formatted.message).toContain("Winner worktree could not be removed cleanly.");
+    expect(outcome.notice).toContain("2 commits merged into main");
+    expect(outcome.warning).toContain("Winner worktree could not be removed cleanly.");
+    expect(outcome.warning).toContain("Branch could not be deleted.");
   });
 });

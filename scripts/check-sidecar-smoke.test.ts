@@ -3,12 +3,14 @@
 
 import { afterEach, describe, expect, test } from "vitest";
 import { spawnSync } from "node:child_process";
-import { chmodSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 import {
+  MANVI_CONTRACT_FILES,
+  checkManviContracts,
   checkSchemaManifest,
   goModReplaceDirectives,
   readVendoredWorkbenchSchema,
@@ -223,5 +225,69 @@ exit 1`,
     expect(parsed.failures.join("\n")).toContain("replace directive");
     expect(parsed.failures.join("\n")).toContain("devmap store schema 29");
     expect(parsed.failures.join("\n")).toContain("workbench_schema=17");
+  });
+
+  function makeMatchingManviContracts(root: string): void {
+    for (const rel of MANVI_CONTRACT_FILES) {
+      const dest = path.join(root, rel);
+      mkdirSync(path.dirname(dest), { recursive: true });
+      copyFileSync(path.join(REPO, rel), dest);
+    }
+  }
+
+  test("checkManviContracts passes when all shared contracts match byte-for-byte", () => {
+    const manviRoot = makeTempDir("waylode-manvi-contracts-ok-");
+    makeMatchingManviContracts(manviRoot);
+
+    const result = checkManviContracts(manviRoot);
+    expect(result.ok).toBe(true);
+    expect(result.errors).toEqual([]);
+    expect(result.files).toHaveLength(MANVI_CONTRACT_FILES.length);
+  });
+
+  test("checkManviContracts fails on serve.ops.schema.json mismatch", () => {
+    const manviRoot = makeTempDir("waylode-manvi-serve-drift-");
+    makeMatchingManviContracts(manviRoot);
+
+    const servePath = path.join(manviRoot, "packages/shared-contracts/serve.ops.schema.json");
+    writeFileSync(servePath, `${readFileSync(servePath, "utf8")}\n`, "utf8");
+
+    const result = checkManviContracts(manviRoot);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("packages/shared-contracts/serve.ops.schema.json");
+  });
+
+  test("checkManviContracts fails on manifest.json digest mismatch", () => {
+    const manviRoot = makeTempDir("waylode-manvi-manifest-drift-");
+    makeMatchingManviContracts(manviRoot);
+
+    const manifestPath = path.join(manviRoot, "packages/shared-contracts/manifest.json");
+    const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+    doc.digest = "0".repeat(64);
+    writeFileSync(manifestPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+
+    const result = checkManviContracts(manviRoot);
+    expect(result.ok).toBe(false);
+    expect(result.errors.join("\n")).toContain("packages/shared-contracts/manifest.json");
+  });
+
+  test("CLI --manvi-root passes on parity and fails on serve schema or manifest drift", () => {
+    const manviRoot = makeTempDir("waylode-manvi-cli-parity-");
+    makeMatchingManviContracts(manviRoot);
+
+    const okRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"]);
+    expect(okRes.status).toBe(0);
+    expect(JSON.parse(okRes.stdout).ok).toBe(true);
+
+    const manifestPath = path.join(manviRoot, "packages/shared-contracts/manifest.json");
+    const doc = JSON.parse(readFileSync(manifestPath, "utf8"));
+    doc.digest = "f".repeat(64);
+    writeFileSync(manifestPath, `${JSON.stringify(doc, null, 2)}\n`, "utf8");
+
+    const failRes = runScript(["--manvi-root", manviRoot, "--allow-missing-devmap", "--json"]);
+    expect(failRes.status).toBe(1);
+    const parsed = JSON.parse(failRes.stdout);
+    expect(parsed.ok).toBe(false);
+    expect(parsed.failures.join("\n")).toContain("packages/shared-contracts/manifest.json");
   });
 });

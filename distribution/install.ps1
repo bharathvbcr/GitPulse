@@ -40,7 +40,7 @@ $Repo = if ($env:WAYLODE_REPO) { $env:WAYLODE_REPO } else { "bharathvbcr/GitPuls
 if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo -match '\.\.') {
     throw "Invalid WAYLODE_REPO '$Repo'. Expected owner/repo."
 }
-$AllowedRepos = @("bharathvbcr/GitPulse", "bharathvbcr/GitPulse-labs")
+$AllowedRepos = @("bharathvbcr/GitPulse", "bharathvbcr/waylode-releases", "bharathvbcr/GitPulse-labs")
 if (-not $env:WAYLODE_REPO -and ($AllowedRepos -notcontains $Repo)) {
     throw "Refusing unallowlisted default repository '$Repo'."
 }
@@ -325,7 +325,8 @@ try {
         Join-Path $env:USERPROFILE ".config\waylode"
     }
     New-Item -ItemType Directory -Path $ConfigDir -Force | Out-Null
-    $ChannelJson = "{`"channel`":`"$Channel`"}`n"
+    $PersistedChannel = if ($Channel -eq "preview") { "oss-beta" } else { "oss-stable" }
+    $ChannelJson = "{`"channel`":`"$PersistedChannel`"}`n"
     Set-Content -Path (Join-Path $ConfigDir "channel.json") -Value $ChannelJson -Encoding UTF8
 
     Write-Host "Installed $($SuiteBinaries.Count) Waylode suite binaries into $BinDir (Sigstore + SHA-256 verified)."

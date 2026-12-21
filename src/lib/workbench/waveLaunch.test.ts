@@ -1241,5 +1241,93 @@ describe("conflict-graph batch scheduling and symbol scopes", () => {
     );
     expect(plan.chosen.map((c) => c.id)).toEqual(["a"]);
   });
+
+  it("admits Rust-scheduled symbol-only tasks from graphPlan.chosen_ids when symbolScopes are provided", () => {
+    const scopes = new Map<string, string[]>([
+      ["a", []],
+      ["b", []],
+    ]);
+    const symbolScopes = new Map<string, string[]>([
+      ["a", ["auth::verify"]],
+      ["b", ["billing::charge"]],
+    ]);
+    const plan = planBatch(
+      [task("a"), task("b")],
+      scopes,
+      2,
+      new Set(),
+      { caseInsensitive: false },
+      [],
+      undefined,
+      undefined,
+      {
+        chosen_ids: ["a", "b"],
+        waves: [{ wave_index: 1, candidate_ids: ["a", "b"] }],
+        deferred: [],
+        edges: [],
+        csr_graph_available: true,
+        degraded: false,
+        degraded_notice: null,
+      },
+      false,
+      symbolScopes,
+    );
+    expect(plan.chosen.map((c) => c.id)).toEqual(["a", "b"]);
+    expect(plan.skipped).toEqual([]);
+  });
+
+  it("handles symbol-only tasks and symbol overlap in the local fallback loop", () => {
+    const scopes = new Map<string, string[]>([
+      ["a", []],
+      ["b", []],
+      ["c", []],
+    ]);
+    const symbolScopes = new Map<string, string[]>([
+      ["a", ["auth::verify"]],
+      ["b", ["auth::verify", "session::refresh"]],
+      ["c", ["billing::charge"]],
+    ]);
+    const plan = planBatch(
+      [task("a"), task("b"), task("c")],
+      scopes,
+      3,
+      new Set(),
+      { caseInsensitive: false },
+      [],
+      undefined,
+      undefined,
+      undefined,
+      false,
+      symbolScopes,
+    );
+    expect(plan.chosen.map((c) => c.id)).toEqual(["a", "c"]);
+    expect(plan.skipped).toEqual([
+      { id: "b", title: "Task b", reason: 'its symbols overlap "Task a" on auth::verify' },
+    ]);
+  });
+
+  it("launches Rust-scheduled symbol-only tasks in parallel via startWave", async () => {
+    const w = world({
+      candidates: [[task("sym1"), task("sym2")]],
+      scopes: { sym1: [], sym2: [] },
+    });
+    w.deps.symbolScopes = async () =>
+      new Map([
+        ["sym1", ["auth::verify"]],
+        ["sym2", ["billing::charge"]],
+      ]);
+    w.deps.planBatchGraph = async () => ({
+      chosen_ids: ["sym1", "sym2"],
+      waves: [{ wave_index: 1, candidate_ids: ["sym1", "sym2"] }],
+      deferred: [],
+      edges: [],
+      csr_graph_available: true,
+      degraded: false,
+      degraded_notice: null,
+    });
+    const done = await (await startWave({ repositoryId: "r", n: 2, waves: 1 }, w.deps)).finished;
+    expect(done.state).toBe("done");
+    expect(w.launched).toEqual(["sym1", "sym2"]);
+  });
 });
 

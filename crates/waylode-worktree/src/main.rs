@@ -43,8 +43,10 @@ use waylode_lib::engine::worktree::{
     DevmapOutcome,
 };
 use waylode_lib::github::{
-    publish_radar_pr_check, publish_radar_pr_check_with_fallback, RadarCheckOptions,
-    RadarCheckTarget, DEFAULT_RADAR_CHECK_NAME,
+    build_radar_check_request, parse_github_repo_slug, publish_radar_pr_check,
+    publish_radar_pr_check_for_remote, publish_radar_pr_check_for_remote_with_fallback,
+    publish_radar_pr_check_with_fallback, RadarCheckOptions, RadarCheckTarget,
+    DEFAULT_RADAR_CHECK_NAME,
 };
 use waylode_lib::ipc_error::CommandError;
 use waylode_worktree::build_cache::{
@@ -163,6 +165,16 @@ SUBCOMMANDS:
       --head-sha <sha>   Commit SHA to publish the PR check against (defaults to HEAD)
       --check-name <n>   GitHub check run / commit status name (default: waylode/collision-radar)
       --details-url <u>  Optional details/target URL for the published PR check
+
+    radar-publish        Publish a saved radar JSON report to GitHub without opening a local repository
+      --report <path>    Path to saved `radar --json` or ParallelAgentRadarReport JSON file (required)
+      --repo-slug <o/r>  Explicit GitHub owner/repo slug (required; never reads .git/config)
+      --head-sha <sha>   Commit SHA to publish the PR check against (required)
+      --publish-target <t> Publish target: auto (default), check-run, or commit-status
+      --check-name <n>   GitHub check run / commit status name (default: waylode/collision-radar)
+      --details-url <u>  Optional details/target URL for the published PR check
+      --fail-on-incomplete Publish a failing verdict when the saved scan report is incomplete
+      --dry-run          Format and print the GitHub Check Run / Commit Status request without calling gh
 
     verify               Run the 6-point branch integration verification algorithm
       --repo <path>      Repository checkout path (required)
@@ -423,6 +435,16 @@ enum Subcommand {
         head_sha: Option<String>,
         check_name: Option<String>,
         details_url: Option<String>,
+    },
+    RadarPublish {
+        report: String,
+        repo_slug: String,
+        head_sha: String,
+        publish_target: RadarPublishTarget,
+        check_name: Option<String>,
+        details_url: Option<String>,
+        fail_on_incomplete: bool,
+        dry_run: bool,
     },
     Verify {
         repo: String,
@@ -942,6 +964,61 @@ fn parse_cli(argv: &[String]) -> Result<Invocation, (bool, String)> {
                 head_sha,
                 check_name,
                 details_url,
+            }
+        }
+        "radar-publish" => {
+            let mut report = None;
+            let mut repo_slug = None;
+            let mut head_sha = None;
+            let mut publish_target = RadarPublishTarget::Auto;
+            let mut check_name = None;
+            let mut details_url = None;
+            let mut fail_on_incomplete = false;
+            let mut dry_run = false;
+            let mut i = 0;
+            while i < rest.len() {
+                match rest[i].as_str() {
+                    "--report" => {
+                        report = Some(take_val(rest, &mut i, "--report").map_err(map_err)?)
+                    }
+                    "--repo-slug" => {
+                        repo_slug = Some(take_val(rest, &mut i, "--repo-slug").map_err(map_err)?)
+                    }
+                    "--head-sha" => {
+                        head_sha = Some(take_val(rest, &mut i, "--head-sha").map_err(map_err)?)
+                    }
+                    "--publish-target" => {
+                        let raw = take_val(rest, &mut i, "--publish-target").map_err(map_err)?;
+                        publish_target = RadarPublishTarget::parse(&raw).map_err(map_err)?;
+                    }
+                    "--check-name" => {
+                        check_name = Some(take_val(rest, &mut i, "--check-name").map_err(map_err)?)
+                    }
+                    "--details-url" => {
+                        details_url =
+                            Some(take_val(rest, &mut i, "--details-url").map_err(map_err)?)
+                    }
+                    "--fail-on-incomplete" => fail_on_incomplete = true,
+                    "--dry-run" => dry_run = true,
+                    other => {
+                        return Err((
+                            json_mode,
+                            format!("unknown flag for radar-publish: {other}"),
+                        ))
+                    }
+                }
+                i += 1;
+            }
+            Subcommand::RadarPublish {
+                report: require_flag(report, "--report", "radar-publish").map_err(map_err)?,
+                repo_slug: require_flag(repo_slug, "--repo-slug", "radar-publish")
+                    .map_err(map_err)?,
+                head_sha: require_flag(head_sha, "--head-sha", "radar-publish").map_err(map_err)?,
+                publish_target,
+                check_name,
+                details_url,
+                fail_on_incomplete,
+                dry_run,
             }
         }
         "verify" => {
@@ -2006,6 +2083,43 @@ fn execute_subcommand(cmd: Subcommand) -> Result<Value, String> {
             }
             Ok(value)
         }
+        Subcommand::RadarPublish {
+            report,
+            repo_slug,
+            head_sha,
+            publish_target,
+            check_name,
+            details_url,
+            fail_on_incomplete,
+            dry_run,
+        } => {
+            // Repo-free publisher: never opens a local repository path or reads
+            // `.git/config`, so untrusted PR checkouts cannot redirect publishing
+            // to a forged remote URL.
+            let remote = parse_github_repo_slug(&repo_slug).map_err(CommandError::into_message)?;
+            let radar = load_radar_report_from_file(Path::new(&report))?;
+            let options = build_cli_radar_check_options(
+                check_name.as_deref(),
+                details_url.as_deref(),
+                fail_on_incomplete,
+            );
+            if dry_run {
+                return format_radar_publish_dry_run(
+                    &remote,
+                    &head_sha,
+                    &radar,
+                    publish_target,
+                    &options,
+                );
+            }
+            publish_radar_report_for_remote_cli(
+                &remote,
+                &head_sha,
+                &radar,
+                publish_target,
+                &options,
+            )
+        }
         Subcommand::Verify {
             repo,
             branch,
@@ -3015,6 +3129,160 @@ fn resolve_head_sha_for_publish(repo: &str, head_sha: Option<&str>) -> Result<St
     waylode_lib::engine::git_cli::git_text(Path::new(repo), &["rev-parse", "HEAD"])
         .map(|s| s.trim().to_string())
         .map_err(CommandError::into_message)
+}
+
+fn load_radar_report_from_file(
+    path: &Path,
+) -> Result<waylode_lib::engine::agent_bus::ParallelAgentRadarReport, String> {
+    let raw = std::fs::read_to_string(path)
+        .map_err(|e| format!("could not read radar report {}: {e}", path.display()))?;
+    let parsed: Value = serde_json::from_str(&raw)
+        .map_err(|e| format!("could not parse radar report JSON {}: {e}", path.display()))?;
+    let report_val = match parsed.get("radar") {
+        Some(inner) => inner.clone(),
+        None => parsed,
+    };
+    serde_json::from_value(report_val).map_err(|e| {
+        format!(
+            "radar report {} does not contain a valid ParallelAgentRadarReport: {e}",
+            path.display()
+        )
+    })
+}
+
+fn format_radar_publish_dry_run(
+    remote: &waylode_lib::github::GitHubRepoRef,
+    head_sha: &str,
+    radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    publish_target: RadarPublishTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, String> {
+    match publish_target {
+        RadarPublishTarget::Auto => {
+            let check_run = build_radar_check_request(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CheckRun,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            let commit_status = build_radar_check_request(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CommitStatus,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "target": "auto",
+                "check_run": {
+                    "target": RadarCheckTarget::CheckRun,
+                    "endpoint": check_run.endpoint,
+                    "argv": check_run.argv,
+                    "payload": check_run.payload,
+                },
+                "commit_status": {
+                    "target": RadarCheckTarget::CommitStatus,
+                    "endpoint": commit_status.endpoint,
+                    "argv": commit_status.argv,
+                    "payload": commit_status.payload,
+                },
+            }))
+        }
+        RadarPublishTarget::CheckRun => {
+            let req = build_radar_check_request(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CheckRun,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "target": RadarCheckTarget::CheckRun,
+                "endpoint": req.endpoint,
+                "argv": req.argv,
+                "payload": req.payload,
+            }))
+        }
+        RadarPublishTarget::CommitStatus => {
+            let req = build_radar_check_request(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CommitStatus,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "dry_run": true,
+                "target": RadarCheckTarget::CommitStatus,
+                "endpoint": req.endpoint,
+                "argv": req.argv,
+                "payload": req.payload,
+            }))
+        }
+    }
+}
+
+fn publish_radar_report_for_remote_cli(
+    remote: &waylode_lib::github::GitHubRepoRef,
+    head_sha: &str,
+    radar: &waylode_lib::engine::agent_bus::ParallelAgentRadarReport,
+    publish_target: RadarPublishTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, String> {
+    match publish_target {
+        RadarPublishTarget::Auto => {
+            let outcome =
+                publish_radar_pr_check_for_remote_with_fallback(remote, head_sha, radar, options)
+                    .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "target": outcome.target,
+                "endpoint": outcome.endpoint,
+                "fallback_from_error": outcome.fallback_from_error,
+                "response": outcome.response,
+            }))
+        }
+        RadarPublishTarget::CheckRun => {
+            let response = publish_radar_pr_check_for_remote(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CheckRun,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "target": RadarCheckTarget::CheckRun,
+                "response": response,
+            }))
+        }
+        RadarPublishTarget::CommitStatus => {
+            let response = publish_radar_pr_check_for_remote(
+                remote,
+                head_sha,
+                radar,
+                RadarCheckTarget::CommitStatus,
+                options,
+            )
+            .map_err(CommandError::into_message)?;
+            Ok(json!({
+                "ok": true,
+                "target": RadarCheckTarget::CommitStatus,
+                "response": response,
+            }))
+        }
+    }
 }
 
 fn publish_radar_report_for_cli(
@@ -4721,5 +4989,66 @@ mod tests {
             "https://github.com/bharathvbcr/GitPulse/actions/runs/123"
         );
         assert_eq!(outcome.target, RadarCheckTarget::CommitStatus);
+    }
+
+    #[test]
+    fn parse_cli_handles_radar_publish_flags_and_missing_requirements() {
+        let parsed = parse_cli(&vec_str(&[
+            "--json",
+            "radar-publish",
+            "--report",
+            "/tmp/radar-report.json",
+            "--repo-slug",
+            "bharathvbcr/GitPulse",
+            "--head-sha",
+            "0123456789abcdef0123456789abcdef01234567",
+            "--publish-target",
+            "commit-status",
+            "--check-name",
+            "waylode/collision-radar",
+            "--details-url",
+            "https://github.com/bharathvbcr/GitPulse/actions/runs/42",
+            "--fail-on-incomplete",
+            "--dry-run",
+        ]))
+        .expect("parse radar-publish");
+        assert_eq!(
+            parsed,
+            Invocation::Command {
+                json: true,
+                cmd: Subcommand::RadarPublish {
+                    report: "/tmp/radar-report.json".to_string(),
+                    repo_slug: "bharathvbcr/GitPulse".to_string(),
+                    head_sha: "0123456789abcdef0123456789abcdef01234567".to_string(),
+                    publish_target: RadarPublishTarget::CommitStatus,
+                    check_name: Some("waylode/collision-radar".to_string()),
+                    details_url: Some(
+                        "https://github.com/bharathvbcr/GitPulse/actions/runs/42".to_string()
+                    ),
+                    fail_on_incomplete: true,
+                    dry_run: true,
+                }
+            }
+        );
+
+        let missing_slug = parse_cli(&vec_str(&[
+            "radar-publish",
+            "--report",
+            "/tmp/radar-report.json",
+            "--head-sha",
+            "01234567",
+        ]))
+        .expect_err("missing --repo-slug must fail");
+        assert!(missing_slug.1.contains("--repo-slug"));
+
+        let missing_sha = parse_cli(&vec_str(&[
+            "radar-publish",
+            "--report",
+            "/tmp/radar-report.json",
+            "--repo-slug",
+            "bharathvbcr/GitPulse",
+        ]))
+        .expect_err("missing --head-sha must fail");
+        assert!(missing_sha.1.contains("--head-sha"));
     }
 }

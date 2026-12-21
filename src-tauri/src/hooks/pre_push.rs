@@ -10,9 +10,10 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{git_captured_with_stdin_timeout, resolve_git_common_dir};
+use crate::engine::git_reader::default_base;
 use crate::insights::claims::{self, ClaimSource};
 use crate::insights::merge_conflicts::{self, CommittedPathDivergence};
 use crate::insights::{self, same_path};
@@ -146,6 +147,326 @@ impl CollisionCheckReport {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PushRefUpdate {
+    local_ref: String,
+    local_oid: String,
+    remote_ref: String,
+    remote_oid: String,
+}
+
+fn is_zero_oid(oid: &str) -> bool {
+    !oid.is_empty() && oid.chars().all(|c| c == '0')
+}
+
+fn parse_push_ref_lines(raw: &str) -> Result<Vec<PushRefUpdate>, String> {
+    let mut updates = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let (Some(local_ref), Some(local_oid), Some(remote_ref), Some(remote_oid), None) = (
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+            parts.next(),
+        ) else {
+            return Err(format!("malformed git pre-push ref line: {trimmed:?}"));
+        };
+        updates.push(PushRefUpdate {
+            local_ref: local_ref.to_owned(),
+            local_oid: local_oid.to_owned(),
+            remote_ref: remote_ref.to_owned(),
+            remote_oid: remote_oid.to_owned(),
+        });
+    }
+    Ok(updates)
+}
+
+fn run_git_budgeted(
+    repo_root: &Path,
+    args: &[&str],
+    deadline: Instant,
+) -> Result<crate::engine::process::BoundedRun, String> {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("pushed-path derivation reached time budget".into());
+    }
+    git_captured_with_stdin_timeout(repo_root, args, b"", remaining)
+        .map_err(|e| format!("git {} failed: {}", args.join(" "), e.into_message()))
+}
+
+fn collect_nul_paths(bytes: &[u8], out: &mut HashSet<String>) {
+    for raw in bytes.split(|&b| b == 0) {
+        if raw.is_empty() {
+            continue;
+        }
+        let text = String::from_utf8_lossy(raw);
+        if let Ok(norm) = claims::normalize_rel(&text) {
+            out.insert(norm);
+        }
+    }
+}
+
+fn diff_tree_paths(
+    repo_root: &Path,
+    args: &[&str],
+    deadline: Instant,
+    out: &mut HashSet<String>,
+) -> Result<(), String> {
+    let res = run_git_budgeted(repo_root, args, deadline)?;
+    if !res.success {
+        let stderr = String::from_utf8_lossy(&res.stderr);
+        return Err(format!(
+            "git {} exited non-zero: {}",
+            args.join(" "),
+            stderr.trim()
+        ));
+    }
+    collect_nul_paths(&res.stdout, out);
+    Ok(())
+}
+
+/// Derives the normalized set of repository-relative paths touched by the Git
+/// `pre-push` stdin ref lines using strictly local Git commands within
+/// `deadline`. Ref deletions (all-zero local OID) contribute zero paths; new
+/// branches (all-zero remote OID) diff against the merge-base with the local
+/// default base (or `--root` when no distinct base exists). Fails closed on
+/// malformed lines, invalid OIDs, git failures, or budget exhaustion.
+fn derive_pushed_paths(
+    repo_root: &Path,
+    ref_lines: &str,
+    deadline: Instant,
+) -> Result<HashSet<String>, String> {
+    let updates = parse_push_ref_lines(ref_lines)?;
+    let mut paths = HashSet::new();
+    let mut cached_default_base: Option<Option<String>> = None;
+
+    for update in updates {
+        if is_zero_oid(&update.local_oid) {
+            // Ref deletion: no file content is being pushed.
+            continue;
+        }
+        if update.local_oid == update.remote_oid {
+            continue;
+        }
+
+        // Verify local_oid resolves to a valid commit in the local object store.
+        let verify_arg = format!("{}^{{commit}}", update.local_oid);
+        let verified = run_git_budgeted(
+            repo_root,
+            &["rev-parse", "--verify", "--quiet", &verify_arg],
+            deadline,
+        )?;
+        if !verified.success {
+            return Err(format!(
+                "pushed local ref {} ({}) does not resolve to a local commit",
+                update.local_ref, update.local_oid
+            ));
+        }
+
+        if !is_zero_oid(&update.remote_oid) {
+            let mb = run_git_budgeted(
+                repo_root,
+                &["merge-base", &update.remote_oid, &update.local_oid],
+                deadline,
+            )?;
+            if mb.success {
+                let base_oid = String::from_utf8_lossy(&mb.stdout).trim().to_owned();
+                if !base_oid.is_empty() && base_oid != update.local_oid {
+                    diff_tree_paths(
+                        repo_root,
+                        &[
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-z",
+                            &base_oid,
+                            &update.local_oid,
+                        ],
+                        deadline,
+                        &mut paths,
+                    )?;
+                    continue;
+                }
+                if base_oid == update.local_oid {
+                    continue;
+                }
+            }
+        }
+
+        // New-branch push (all-zero remote OID) or remote OID absent locally:
+        // diff against merge-base with local default base when distinct.
+        let base_oid = cached_default_base
+            .get_or_insert_with(|| default_base(repo_root).base.map(|(_, oid)| oid))
+            .clone();
+        if let Some(base) = base_oid.filter(|b| b != &update.local_oid) {
+            let mb = run_git_budgeted(
+                repo_root,
+                &["merge-base", &base, &update.local_oid],
+                deadline,
+            )?;
+            if mb.success {
+                let mb_oid = String::from_utf8_lossy(&mb.stdout).trim().to_owned();
+                if !mb_oid.is_empty() && mb_oid != update.local_oid {
+                    diff_tree_paths(
+                        repo_root,
+                        &[
+                            "diff-tree",
+                            "--no-commit-id",
+                            "--name-only",
+                            "-r",
+                            "-z",
+                            &mb_oid,
+                            &update.local_oid,
+                        ],
+                        deadline,
+                        &mut paths,
+                    )?;
+                    continue;
+                }
+            }
+        }
+
+        // Initial push on default branch or unrelated history: inspect commit tree.
+        diff_tree_paths(
+            repo_root,
+            &[
+                "diff-tree",
+                "--root",
+                "--no-commit-id",
+                "--name-only",
+                "-r",
+                "-z",
+                &update.local_oid,
+            ],
+            deadline,
+            &mut paths,
+        )?;
+    }
+
+    Ok(paths)
+}
+
+/// Derives the local working-scope path set for standalone `check-collisions`
+/// (when neither `--paths` nor Git `pre-push` stdin ref lines were supplied):
+/// union of local dirty files (`git status --porcelain=v1 -z`) and `HEAD`-vs-base
+/// paths.
+fn derive_local_scope_paths(
+    repo_root: &Path,
+    deadline: Instant,
+) -> Result<HashSet<String>, String> {
+    let mut paths = HashSet::new();
+
+    // 1. Local dirty/untracked files.
+    let status = run_git_budgeted(repo_root, &["status", "--porcelain=v1", "-z"], deadline)?;
+    if !status.success {
+        let stderr = String::from_utf8_lossy(&status.stderr);
+        return Err(format!(
+            "git status --porcelain=v1 -z failed: {}",
+            stderr.trim()
+        ));
+    }
+    let mut tokens = status.stdout.split(|&b| b == 0).peekable();
+    while let Some(entry) = tokens.next() {
+        if entry.len() < 4 {
+            continue;
+        }
+        let x = entry[0];
+        let y = entry[1];
+        let path_str = String::from_utf8_lossy(&entry[3..]);
+        if let Ok(norm) = claims::normalize_rel(&path_str) {
+            paths.insert(norm);
+        }
+        if matches!(x, b'R' | b'C') || matches!(y, b'R' | b'C') {
+            if let Some(orig) = tokens.next() {
+                if !orig.is_empty() {
+                    let orig_str = String::from_utf8_lossy(orig);
+                    if let Ok(norm) = claims::normalize_rel(&orig_str) {
+                        paths.insert(norm);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. HEAD-vs-base committed paths (skip gracefully on unborn HEAD).
+    let head = run_git_budgeted(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "HEAD"],
+        deadline,
+    )?;
+    if !head.success {
+        return Ok(paths);
+    }
+    let head_oid = String::from_utf8_lossy(&head.stdout).trim().to_owned();
+    if head_oid.is_empty() {
+        return Ok(paths);
+    }
+
+    let upstream = run_git_budgeted(
+        repo_root,
+        &["rev-parse", "--verify", "--quiet", "@{upstream}"],
+        deadline,
+    )?;
+    let base_candidate = if upstream.success {
+        let up_oid = String::from_utf8_lossy(&upstream.stdout).trim().to_owned();
+        (!up_oid.is_empty()).then_some(up_oid)
+    } else {
+        default_base(repo_root).base.map(|(_, oid)| oid)
+    };
+
+    if let Some(base) = base_candidate.filter(|b| b.as_str() != head_oid.as_str()) {
+        let mb = run_git_budgeted(repo_root, &["merge-base", &base, &head_oid], deadline)?;
+        if mb.success {
+            let mb_oid = String::from_utf8_lossy(&mb.stdout).trim().to_owned();
+            if !mb_oid.is_empty() && mb_oid != head_oid {
+                diff_tree_paths(
+                    repo_root,
+                    &[
+                        "diff-tree",
+                        "--no-commit-id",
+                        "--name-only",
+                        "-r",
+                        "-z",
+                        &mb_oid,
+                        &head_oid,
+                    ],
+                    deadline,
+                    &mut paths,
+                )?;
+                return Ok(paths);
+            }
+            if mb_oid == head_oid {
+                return Ok(paths);
+            }
+        }
+    }
+
+    // HEAD is the default branch itself (no distinct upstream/base): scope to
+    // the paths modified in HEAD (or root commit tree).
+    diff_tree_paths(
+        repo_root,
+        &[
+            "diff-tree",
+            "--root",
+            "--no-commit-id",
+            "--name-only",
+            "-r",
+            "-z",
+            &head_oid,
+        ],
+        deadline,
+        &mut paths,
+    )?;
+
+    Ok(paths)
+}
+
 /// Runs all local collision checks for `repo_root`:
 /// 1. Uncommitted edits overlapping sibling worktrees.
 /// 2. Active cross-worktree declared file and symbol claims (`file-claims.jsonl` + `lanes/claims.json`).
@@ -153,6 +474,19 @@ impl CollisionCheckReport {
 pub fn check_collisions(
     repo_root: &Path,
     paths_filter: Option<&[String]>,
+    budget: Duration,
+) -> CollisionCheckReport {
+    check_collisions_for_push(repo_root, paths_filter, None, budget)
+}
+
+/// Runs all local collision checks for `repo_root`, optionally scoping Step 2
+/// declared-claim checks to the pushed path set derived from Git `pre-push`
+/// stdin `ref_lines` (falling back to local dirty files plus `HEAD`-vs-base
+/// paths when neither `paths_filter` nor `ref_lines` is supplied).
+pub fn check_collisions_for_push(
+    repo_root: &Path,
+    paths_filter: Option<&[String]>,
+    ref_lines: Option<&str>,
     budget: Duration,
 ) -> CollisionCheckReport {
     let started = Instant::now();
@@ -236,49 +570,74 @@ pub fn check_collisions(
         }
     }
 
-    // 2. Active cross-worktree declared file & symbol claims.
-    match claims::read_unified(repo_root, claims::now_ms()) {
-        Ok(read) => {
-            if !read.untrusted {
-                if let Some(degraded) = read.degraded() {
-                    report
-                        .incomplete_reasons
-                        .push(format!("claim store was degraded ({degraded})"));
-                }
-                let mut seen = HashSet::new();
-                for claim in read.rows.iter().rev() {
-                    if claim.source != ClaimSource::Declared {
-                        continue;
+    // 2. Active cross-worktree declared file & symbol claims, scoped to the
+    //    explicit `--paths` filter, pushed ref paths (for `pre-push`), or local
+    //    dirty + HEAD-vs-base paths (for standalone `check-collisions`).
+    let claim_scope: Option<HashSet<String>> = if let Some(ref explicit) = explicit_filter {
+        Some(explicit.clone())
+    } else if let Some(raw_refs) = ref_lines.filter(|s| !s.trim().is_empty()) {
+        match derive_pushed_paths(repo_root, raw_refs, deadline) {
+            Ok(paths) => Some(paths),
+            Err(err) => {
+                report
+                    .incomplete_reasons
+                    .push(format!("pushed-path derivation failed ({err})"));
+                None
+            }
+        }
+    } else {
+        match derive_local_scope_paths(repo_root, deadline) {
+            Ok(paths) => Some(paths),
+            Err(err) => {
+                report
+                    .incomplete_reasons
+                    .push(format!("local path scope derivation failed ({err})"));
+                None
+            }
+        }
+    };
+
+    if let Some(ref scope) = claim_scope {
+        match claims::read_unified(repo_root, claims::now_ms()) {
+            Ok(read) => {
+                if !read.untrusted {
+                    if let Some(degraded) = read.degraded() {
+                        report
+                            .incomplete_reasons
+                            .push(format!("claim store was degraded ({degraded})"));
                     }
-                    if same_path(&claim.worktree, repo_root) {
-                        continue;
-                    }
-                    if explicit_filter
-                        .as_ref()
-                        .is_some_and(|filter| !filter.contains(&claim.path))
-                    {
-                        continue;
-                    }
-                    let run_id = claim.run_id.clone().unwrap_or_default();
-                    if run_id.is_empty() {
-                        continue;
-                    }
-                    if seen.insert((claim.path.clone(), run_id.clone())) {
-                        report.declared_claim_conflicts.push(DeclaredClaimItem {
-                            path: claim.path.clone(),
-                            run_id,
-                            worktree: claim.worktree.clone(),
-                            session_id: claim.session_id.clone(),
-                            claimed_symbols: claim.claimed_symbols.clone(),
-                        });
+                    let mut seen = HashSet::new();
+                    for claim in read.rows.iter().rev() {
+                        if claim.source != ClaimSource::Declared {
+                            continue;
+                        }
+                        if same_path(&claim.worktree, repo_root) {
+                            continue;
+                        }
+                        if !scope.contains(&claim.path) {
+                            continue;
+                        }
+                        let run_id = claim.run_id.clone().unwrap_or_default();
+                        if run_id.is_empty() {
+                            continue;
+                        }
+                        if seen.insert((claim.path.clone(), run_id.clone())) {
+                            report.declared_claim_conflicts.push(DeclaredClaimItem {
+                                path: claim.path.clone(),
+                                run_id,
+                                worktree: claim.worktree.clone(),
+                                session_id: claim.session_id.clone(),
+                                claimed_symbols: claim.claimed_symbols.clone(),
+                            });
+                        }
                     }
                 }
             }
-        }
-        Err(err) => {
-            report
-                .incomplete_reasons
-                .push(format!("claim store could not be read ({err})"));
+            Err(err) => {
+                report
+                    .incomplete_reasons
+                    .push(format!("claim store could not be read ({err})"));
+            }
         }
     }
 
@@ -310,6 +669,58 @@ pub fn check_collisions(
 }
 
 const PASSTHROUGH_MARKER: &str = "# waylode-collision-guard passthrough";
+const SHIM_METADATA_FILE: &str = ".waylode-hooks-meta.json";
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+struct HooksShimMetadata {
+    version: u32,
+    previous_local_hooks_path: Option<String>,
+    original_hooks_dir: Option<String>,
+}
+
+fn read_local_hooks_path_config(repo_root: &Path) -> Option<String> {
+    let out = git_captured_with_stdin_timeout(
+        repo_root,
+        &["config", "--local", "--get", "core.hooksPath"],
+        b"",
+        Duration::from_secs(2),
+    )
+    .ok()?;
+    if !out.success {
+        return None;
+    }
+    let val = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    (!val.is_empty()).then_some(val)
+}
+
+fn read_shim_metadata(shim_dir: &Path) -> Option<HooksShimMetadata> {
+    let raw = std::fs::read_to_string(shim_dir.join(SHIM_METADATA_FILE)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+fn write_shim_metadata(shim_dir: &Path, meta: &HooksShimMetadata) -> Result<(), String> {
+    let serialized = serde_json::to_string_pretty(meta)
+        .map_err(|e| format!("could not serialize hooks shim metadata: {e}"))?;
+    std::fs::write(shim_dir.join(SHIM_METADATA_FILE), format!("{serialized}\n"))
+        .map_err(|e| format!("could not write hooks shim metadata: {e}"))
+}
+
+fn encode_original_hooks_dir(repo_root: &Path, orig_dir: &Path) -> String {
+    if let Some(rel) = repo_relative_hooks_dir(repo_root, orig_dir) {
+        rel.to_string_lossy().replace('\\', "/")
+    } else {
+        orig_dir.to_string_lossy().into_owned()
+    }
+}
+
+fn decode_original_hooks_dir(repo_root: &Path, recorded: &str) -> PathBuf {
+    let path = PathBuf::from(recorded);
+    if path.is_absolute() {
+        path
+    } else {
+        repo_root.join(path)
+    }
+}
 
 /// Returns the untracked Waylode shim hooks directory (`<git-common-dir>/waylode-hooks`)
 /// used for session-scoped `core.hooksPath` hook chaining.
@@ -405,10 +816,10 @@ fn managed_pre_push_block(hook_binary: Option<&Path>) -> String {
         Some(bin) => {
             let quoted = posix_single_quote(&bin.to_string_lossy());
             format!(
-                "if [ -x {quoted} ]; then\n  {quoted} pre-push --repo \"$repo_root\" </dev/null\nelif command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" </dev/null\nfi"
+                "if [ -x {quoted} ]; then\n  {quoted} pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nelif command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nfi"
             )
         }
-        None => "if command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" </dev/null\nfi".to_string(),
+        None => "if command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nfi".to_string(),
     };
     format!("{HOOK_MARKER_START}\n{invocation}\n{HOOK_MARKER_END}\n")
 }
@@ -420,12 +831,12 @@ fn build_pre_push_shim(
 ) -> String {
     let block = managed_pre_push_block(hook_binary);
     let mut script = format!(
-        "#!/usr/bin/env bash\nset -euo pipefail\n\nrepo_root=\"$(git rev-parse --show-toplevel)\"\n{block}"
+        "#!/usr/bin/env bash\nset -euo pipefail\n\nrepo_root=\"$(git rev-parse --show-toplevel)\"\nwaylode_ref_lines=\"$(cat; printf x)\"\nwaylode_ref_lines=\"${{waylode_ref_lines%x}}\"\n{block}"
     );
     if let Some(orig_dir) = original_hooks_dir {
         let assign = hook_target_assignment(repo_root, orig_dir, "pre-push");
         script.push_str(&format!(
-            "\n{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\"\nfi\n"
+            "\n{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\" < <(printf '%s' \"$waylode_ref_lines\")\nfi\n"
         ));
     }
     script
@@ -477,9 +888,24 @@ pub fn materialize_hooks_shim_dir(
     })?;
 
     let resolved_original = resolve_hooks_dir(repo_root)?;
+    let existing_meta = read_shim_metadata(&shim_dir);
     let original_hooks_dir = if same_path(&resolved_original, &shim_dir) {
-        None
+        existing_meta
+            .as_ref()
+            .and_then(|m| m.original_hooks_dir.as_deref())
+            .map(|recorded| decode_original_hooks_dir(repo_root, recorded))
+            .filter(|candidate| !same_path(candidate, &shim_dir))
     } else {
+        let prev_local = existing_meta
+            .as_ref()
+            .and_then(|m| m.previous_local_hooks_path.clone())
+            .or_else(|| read_local_hooks_path_config(repo_root));
+        let meta = HooksShimMetadata {
+            version: 1,
+            previous_local_hooks_path: prev_local,
+            original_hooks_dir: Some(encode_original_hooks_dir(repo_root, &resolved_original)),
+        };
+        write_shim_metadata(&shim_dir, &meta)?;
         Some(resolved_original)
     };
 
@@ -536,13 +962,93 @@ pub fn materialize_hooks_shim_dir(
 
 /// Materializes the untracked Waylode `pre-push` collision-gate shim directory
 /// under `<git-common-dir>/waylode-hooks` without modifying tracked repository
-/// hook files. Returns the path of the generated `pre-push` shim script.
+/// hook files, and activates local `core.hooksPath` pointing to the shim
+/// directory after persisting the previous setting in shim metadata.
+/// Returns the path of the generated `pre-push` shim script.
 pub fn install_pre_push_hook(
     repo_root: &Path,
     hook_binary: Option<&Path>,
 ) -> Result<PathBuf, String> {
+    install_pre_push_hook_with_options(repo_root, hook_binary, true)
+}
+
+/// Materializes the Waylode `pre-push` collision-gate shim directory and, when
+/// `activate` is `true`, sets local `core.hooksPath` to
+/// `<git-common-dir>/waylode-hooks` after recording the prior hooks setting.
+pub fn install_pre_push_hook_with_options(
+    repo_root: &Path,
+    hook_binary: Option<&Path>,
+    activate: bool,
+) -> Result<PathBuf, String> {
     let shim_dir = materialize_hooks_shim_dir(repo_root, hook_binary)?;
+    if activate {
+        let shim_str = shim_dir.to_string_lossy().into_owned();
+        let out = git_captured_with_stdin_timeout(
+            repo_root,
+            &["config", "--local", "core.hooksPath", &shim_str],
+            b"",
+            Duration::from_secs(2),
+        )
+        .map_err(|e| format!("could not activate core.hooksPath: {}", e.into_message()))?;
+        if !out.success {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "could not activate core.hooksPath: {}",
+                stderr.trim()
+            ));
+        }
+    }
     Ok(shim_dir.join("pre-push"))
+}
+
+/// Deactivates the Waylode `pre-push` shim when local `core.hooksPath` points
+/// to `<git-common-dir>/waylode-hooks`, restoring the previous local
+/// `core.hooksPath` recorded in shim metadata (or unsetting `core.hooksPath`
+/// when none was previously configured). Returns the restored `core.hooksPath`
+/// value, if any.
+pub fn uninstall_pre_push_hook(repo_root: &Path) -> Result<Option<String>, String> {
+    let shim_dir = shim_hooks_dir(repo_root)?;
+    let current = read_local_hooks_path_config(repo_root);
+    let points_to_shim = current.as_deref().is_some_and(|raw| {
+        let candidate = decode_original_hooks_dir(repo_root, raw);
+        same_path(&candidate, &shim_dir)
+    });
+    if !points_to_shim {
+        return Ok(current);
+    }
+
+    let prev = read_shim_metadata(&shim_dir)
+        .and_then(|m| m.previous_local_hooks_path)
+        .filter(|s| !s.trim().is_empty());
+    if let Some(ref previous) = prev {
+        let out = git_captured_with_stdin_timeout(
+            repo_root,
+            &["config", "--local", "core.hooksPath", previous],
+            b"",
+            Duration::from_secs(2),
+        )
+        .map_err(|e| format!("could not restore core.hooksPath: {}", e.into_message()))?;
+        if !out.success {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!(
+                "could not restore core.hooksPath: {}",
+                stderr.trim()
+            ));
+        }
+    } else {
+        let out = git_captured_with_stdin_timeout(
+            repo_root,
+            &["config", "--local", "--unset", "core.hooksPath"],
+            b"",
+            Duration::from_secs(2),
+        )
+        .map_err(|e| format!("could not unset core.hooksPath: {}", e.into_message()))?;
+        if !out.success {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            return Err(format!("could not unset core.hooksPath: {}", stderr.trim()));
+        }
+    }
+    Ok(prev)
 }
 
 #[cfg(test)]
@@ -893,5 +1399,238 @@ mod tests {
             !shim_content.contains("exec \"$orig_hook\""),
             "shim must not self-chain when core.hooksPath already points to shim_dir: {shim_content}"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn disjoint_file_push_passes_and_conflicting_file_push_blocks_with_sibling_declared_claim() {
+        let repo = git_repo();
+        let root = repo.path();
+        std::fs::write(root.join("base.rs"), "pub fn base() {}\n").unwrap();
+        git_in(root, &["add", "base.rs"]);
+        git_in(root, &["commit", "-m", "initial"]);
+        let base_oid = String::from_utf8_lossy(
+            &git_captured_with_stdin_timeout(
+                root,
+                &["rev-parse", "HEAD"],
+                b"",
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        let wt_dir = tempfile::tempdir().unwrap();
+        let wt_a = wt_dir.path().join("wt-a");
+        let wt_b = wt_dir.path().join("wt-b");
+        git_in(
+            root,
+            &["worktree", "add", "-b", "feat/a", wt_a.to_str().unwrap()],
+        );
+        git_in(
+            root,
+            &["worktree", "add", "-b", "feat/b", wt_b.to_str().unwrap()],
+        );
+
+        // Agent B holds an active declared claim on `b.rs`.
+        let common = resolve_git_common_dir(root).unwrap();
+        let lanes_dir = common.join("gitpulse").join("lanes");
+        std::fs::create_dir_all(&lanes_dir).unwrap();
+        let now = claims::now_ms();
+        let claims_json = serde_json::json!({
+            "version": 1,
+            "lanes": [{
+                "agent_id": "agent-b",
+                "branch": "feat/b",
+                "worktree_path": wt_b.to_string_lossy(),
+                "sparse_cone": [],
+                "claimed_files": ["b.rs"],
+                "claimed_symbols": ["beta"],
+                "updated_at_ms": now,
+                "expires_at_ms": now + 60_000,
+                "session_id": "sess-b"
+            }]
+        });
+        std::fs::write(
+            lanes_dir.join("claims.json"),
+            serde_json::to_string_pretty(&claims_json).unwrap(),
+        )
+        .unwrap();
+
+        // Agent A commits `a.rs` (disjoint from `b.rs`).
+        std::fs::write(wt_a.join("a.rs"), "pub fn a() {}\n").unwrap();
+        git_in(&wt_a, &["add", "a.rs"]);
+        git_in(&wt_a, &["commit", "-m", "add a.rs"]);
+        let oid_a = String::from_utf8_lossy(
+            &git_captured_with_stdin_timeout(
+                &wt_a,
+                &["rev-parse", "HEAD"],
+                b"",
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .stdout,
+        )
+        .trim()
+        .to_owned();
+
+        // 1. Existing remote ref update pushing `a.rs` passes cleanly.
+        let ref_update_a = format!("refs/heads/feat/a {oid_a} refs/heads/feat/a {base_oid}\n");
+        let report =
+            check_collisions_for_push(&wt_a, None, Some(&ref_update_a), DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report.exit_code(), 0, "{report:?}");
+        assert!(report.declared_claim_conflicts.is_empty(), "{report:?}");
+
+        // 2. New-branch push (all-zero remote OID) pushing `a.rs` passes cleanly.
+        let zero = "0".repeat(40);
+        let new_branch_a = format!("refs/heads/feat/a {oid_a} refs/heads/feat/a {zero}\n");
+        let report_new =
+            check_collisions_for_push(&wt_a, None, Some(&new_branch_a), DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report_new.exit_code(), 0, "{report_new:?}");
+        assert!(
+            report_new.declared_claim_conflicts.is_empty(),
+            "{report_new:?}"
+        );
+
+        // 3. Standalone `check_collisions` on `wt_a` also scopes to local dirty + HEAD-vs-base (`a.rs`).
+        let report_local = check_collisions(&wt_a, None, DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report_local.exit_code(), 0, "{report_local:?}");
+
+        // 4. Ref deletion (all-zero local OID) never triggers false declared-claim blocks.
+        let delete_ref = format!("(delete) {zero} refs/heads/feat/old {base_oid}\n");
+        let report_del =
+            check_collisions_for_push(&wt_a, None, Some(&delete_ref), DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report_del.exit_code(), 0, "{report_del:?}");
+
+        // 5. Agent A commits `b.rs` -> pushing `b.rs` fails with exit code 1.
+        std::fs::write(wt_a.join("b.rs"), "pub fn beta() {}\n").unwrap();
+        git_in(&wt_a, &["add", "b.rs"]);
+        git_in(&wt_a, &["commit", "-m", "touch b.rs"]);
+        let oid_b = String::from_utf8_lossy(
+            &git_captured_with_stdin_timeout(
+                &wt_a,
+                &["rev-parse", "HEAD"],
+                b"",
+                Duration::from_secs(2),
+            )
+            .unwrap()
+            .stdout,
+        )
+        .trim()
+        .to_owned();
+        let ref_update_b = format!("refs/heads/feat/a {oid_b} refs/heads/feat/a {oid_a}\n");
+        let report_conflict =
+            check_collisions_for_push(&wt_a, None, Some(&ref_update_b), DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report_conflict.exit_code(), 1, "{report_conflict:?}");
+        assert!(
+            report_conflict
+                .declared_claim_conflicts
+                .iter()
+                .any(|c| c.path == "b.rs" && c.run_id == "lane:agent-b"),
+            "{report_conflict:?}"
+        );
+
+        // 6. Invalid local OID fails closed with exit code 2 (never silent clean pass).
+        let bad_oid = "deadbeef".repeat(5);
+        let bad_ref = format!("refs/heads/feat/a {bad_oid} refs/heads/feat/a {base_oid}\n");
+        let report_bad =
+            check_collisions_for_push(&wt_a, None, Some(&bad_ref), DEFAULT_PRE_PUSH_BUDGET);
+        assert_eq!(report_bad.exit_code(), 2, "{report_bad:?}");
+        assert!(!report_bad.ok, "{report_bad:?}");
+        assert!(!report_bad.incomplete_reasons.is_empty(), "{report_bad:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_pre_push_activates_hooks_path_preserves_chaining_across_rematerialize_and_uninstall_restores(
+    ) {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        let repo = git_repo();
+        let root = repo.path();
+        let githooks = root.join(".githooks");
+        std::fs::create_dir_all(&githooks).unwrap();
+
+        let trace_dir = tempfile::tempdir().unwrap();
+        let pre_commit_ran = trace_dir.path().join("pre_commit_ran.txt");
+        let pre_push_path = githooks.join("pre-push");
+        std::fs::write(&pre_push_path, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        std::fs::set_permissions(&pre_push_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let pre_commit_path = githooks.join("pre-commit");
+        std::fs::write(
+            &pre_commit_path,
+            format!(
+                "#!/usr/bin/env bash\necho ok > {}\nexit 0\n",
+                posix_single_quote(&pre_commit_ran.to_string_lossy())
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&pre_commit_path, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        git_in(root, &["add", ".githooks"]);
+        git_in(root, &["commit", "-m", "add custom hooks"]);
+        git_in(root, &["config", "--local", "core.hooksPath", ".githooks"]);
+
+        let fake_bin = Path::new("/opt/waylode/waylode-hook");
+        let installed = install_pre_push_hook(root, Some(fake_bin)).unwrap();
+        let shim_dir = shim_hooks_dir(root).unwrap();
+        assert_eq!(installed, shim_dir.join("pre-push"));
+        assert_eq!(
+            read_local_hooks_path_config(root).as_deref(),
+            Some(shim_dir.to_string_lossy().as_ref()),
+            "install_pre_push_hook must activate local core.hooksPath"
+        );
+
+        // Repeated re-materialization while core.hooksPath already points to shim_dir
+        // must keep BOTH pre-push chaining and pre-commit pass-through shims intact.
+        materialize_hooks_shim_dir(root, Some(fake_bin)).unwrap();
+        materialize_hooks_shim_dir(root, Some(fake_bin)).unwrap();
+        let shim_content = std::fs::read_to_string(shim_dir.join("pre-push")).unwrap();
+        assert!(
+            shim_content.contains(".githooks/pre-push"),
+            "pre-push chaining must survive repeated re-materialization: {shim_content}"
+        );
+        assert!(
+            shim_dir.join("pre-commit").is_file(),
+            "pre-commit pass-through shim must survive repeated re-materialization"
+        );
+
+        // Plain `git commit` (without GIT_CONFIG_COUNT) runs `.githooks/pre-commit` through the shim.
+        std::fs::write(root.join("note.txt"), "hello\n").unwrap();
+        git_in(root, &["add", "note.txt"]);
+        let commit_out = Command::new("git")
+            .current_dir(root)
+            .args(["commit", "-m", "test activated hooksPath"])
+            .output_locked()
+            .unwrap();
+        assert!(
+            commit_out.status.success(),
+            "git commit failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        );
+        assert!(
+            pre_commit_ran.exists(),
+            "pre-commit pass-through must execute"
+        );
+
+        // Uninstall restores the previous `.githooks` value cleanly.
+        let restored = uninstall_pre_push_hook(root).unwrap();
+        assert_eq!(restored.as_deref(), Some(".githooks"));
+        assert_eq!(
+            read_local_hooks_path_config(root).as_deref(),
+            Some(".githooks")
+        );
+
+        // Repo with no prior core.hooksPath unsets cleanly on uninstall.
+        let plain_repo = git_repo();
+        install_pre_push_hook(plain_repo.path(), Some(fake_bin)).unwrap();
+        assert!(read_local_hooks_path_config(plain_repo.path()).is_some());
+        let restored_plain = uninstall_pre_push_hook(plain_repo.path()).unwrap();
+        assert_eq!(restored_plain, None);
+        assert_eq!(read_local_hooks_path_config(plain_repo.path()), None);
     }
 }

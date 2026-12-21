@@ -1266,6 +1266,7 @@ fn read_store(store: &Store) -> Vec<String> {
     let mut files: Vec<_> = std::fs::read_dir(store.dir())
         .expect("store dir")
         .map(|entry| entry.expect("entry").path())
+        .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
         .collect();
     files.sort();
     for file in files {
@@ -1780,8 +1781,7 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
     crate::test_support::trust_repo(&repo);
 
     let store_dir = dir.path().join("Lappi/heldout/caller-records/gitpulse");
-    let store = Store::new(store_dir.clone()).expect("held-out store");
-    let pending = Mutex::new(Pending::new());
+    let writer_store = Store::new(store_dir.clone()).expect("held-out store");
 
     let _report = super::pr_triage::triage_pr_with_store(
         repo.to_str().expect("utf8"),
@@ -1795,14 +1795,16 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
         false,
         None,
         DEADLINE,
-        Some(&store),
-        &pending,
+        Some(&writer_store),
     )
     .expect("triage with recording");
 
+    // Simulate a second process: fresh Store and PendingIndex pointing at the same store_dir.
+    let reader_store = Store::new(store_dir.clone()).expect("fresh held-out store");
+    let reader_pending = reader_store.pending_index();
     let appended = super::pr_triage::observe_pr_action(
-        Some(&store),
-        &pending,
+        Some(&reader_store),
+        &reader_pending,
         repo.to_str().expect("utf8"),
         &crate::github::PrAction::Review {
             number: 77,
@@ -1811,6 +1813,18 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
         },
     );
     assert_eq!(appended, Some(Appended::Written));
+    // Consume-once across processes: a second action on the same PR writes nothing.
+    let second = super::pr_triage::observe_pr_action(
+        Some(&reader_store),
+        &reader_pending,
+        repo.to_str().expect("utf8"),
+        &crate::github::PrAction::Review {
+            number: 77,
+            verdict: crate::github::PrReviewVerdict::Comment,
+            body: String::new(),
+        },
+    );
+    assert_eq!(second, None);
 
     let files: Vec<PathBuf> = std::fs::read_dir(&store_dir)
         .expect("read store dir")
@@ -1832,6 +1846,501 @@ fn pr_triage_caller_records_write_paired_decision_and_outcome_lines() {
     assert_eq!(lines[1]["record_id"], lines[0]["record_id"]);
     assert_eq!(lines[1]["observed"]["action"], "review");
     assert_eq!(lines[1]["observed"]["verdict"], "approve");
+}
+
+fn assert_caller_record_v1_contract(line: &Value, expected_kind: &str) {
+    assert_eq!(line["record"], super::record::RECORD);
+    assert_eq!(line["record_version"], super::record::RECORD_VERSION);
+    assert_eq!(line["kind"], expected_kind);
+    let record_id = line["record_id"].as_str().expect("record_id string");
+    assert_eq!(record_id.len(), 32);
+    assert!(record_id
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)));
+    assert_eq!(line["app"], super::request::APP);
+    assert!(!line["app_version"].as_str().unwrap_or("").is_empty());
+    assert_eq!(line["decision_point"], super::request::PR_TRIAGE_TASK);
+    assert!(!line["created_at"].as_str().unwrap_or("").is_empty());
+    assert_eq!(line["admission"], super::record::ADMISSION_NOT_ADMITTED);
+    assert_eq!(line["redaction"]["policy"], super::record::REDACTION_POLICY);
+    assert!(line["redaction"]["fields_redacted"].is_u64());
+    if expected_kind == "decision" {
+        assert!(line["facts"].is_object());
+        assert!(line["app_choice"].is_object());
+        assert!(line["lappi"].is_object());
+        assert!(line["lappi"]["asked"].is_boolean());
+        assert!(line["lappi"]["reading"].is_string());
+    } else {
+        assert!(line["observed"].is_object());
+    }
+}
+
+#[test]
+fn pr_triage_batch_records_completed_items_skips_budget_exhausted_and_pairs_with_execute_plan() {
+    use crate::github::orchestrate::{
+        plan_dry_run, PrExecuteRequest, PrExecutionRefusal, PrMutationGates, PrPlanRequest,
+        RemotePrExecutor,
+    };
+    use crate::procguard::LockedSpawn as _;
+
+    struct OkExecutor;
+    impl RemotePrExecutor for OkExecutor {
+        fn run_mutation(
+            &mut self,
+            _repo: &Path,
+            _pr_number: u64,
+            _argv: &[String],
+        ) -> Result<String, PrExecutionRefusal> {
+            Ok("ok".to_string())
+        }
+    }
+
+    struct OkGates;
+    impl PrMutationGates for OkGates {
+        fn guard(&mut self, _repo_path: &str, _argv: &[&str]) -> Result<(), String> {
+            Ok(())
+        }
+        fn merge_gate(
+            &mut self,
+            _repo_path: &str,
+            _pr_number: u64,
+            _head_sha: &str,
+        ) -> Result<(), crate::ipc_error::CommandError> {
+            Ok(())
+        }
+    }
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+    let run = |args: &[&str]| -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .expect("spawn git");
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("base.txt"), "base\n").expect("write base");
+    run(&["add", "base.txt"]);
+    run(&["commit", "-m", "initial"]);
+
+    // Create PR #1 and duplicate PR #2 with identical patch.
+    run(&["checkout", "-b", "tmp-pr-1", "main"]);
+    std::fs::write(repo.join("a.txt"), "same\n").expect("write a");
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "pr 1"]);
+    let sha1 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/1/head", &sha1]);
+
+    run(&["checkout", "-b", "tmp-pr-2", "main"]);
+    std::fs::write(repo.join("a.txt"), "same\n").expect("write a dup");
+    run(&["add", "a.txt"]);
+    run(&["commit", "-m", "pr 2 dup"]);
+    let sha2 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/2/head", &sha2]);
+
+    run(&["checkout", "main"]);
+    run(&["branch", "-D", "tmp-pr-1"]);
+    run(&["branch", "-D", "tmp-pr-2"]);
+    crate::test_support::trust_repo(&repo);
+    let repo_str = repo.to_str().expect("utf8");
+
+    let batch_inputs = vec![
+        super::pr_triage::PrTriageBatchItemInput {
+            number: 1,
+            base_ref: Some("main".into()),
+            head_ref: None,
+            head_oid: Some(sha1.clone()),
+        },
+        super::pr_triage::PrTriageBatchItemInput {
+            number: 2,
+            base_ref: Some("main".into()),
+            head_ref: None,
+            head_oid: Some(sha2.clone()),
+        },
+    ];
+
+    // 1. Disabled / forced-off batch triage opens no store and writes zero files.
+    let disabled_dir = dir.path().join("disabled/heldout/caller-records/gitpulse");
+    let mut store_opened = false;
+    let _ = super::pr_triage::triage_pr_batch_gated(
+        repo_str,
+        &batch_inputs,
+        Duration::from_secs(5),
+        4,
+        &crate::tool_config::LappiSettings {
+            record_caller_data: false,
+            ..Default::default()
+        },
+        false,
+        || {
+            store_opened = true;
+            None
+        },
+    )
+    .expect("disabled batch triage");
+    assert!(
+        !store_opened,
+        "record_caller_data=false must not open store"
+    );
+    assert!(!disabled_dir.exists());
+
+    let _ = super::pr_triage::triage_pr_batch_gated(
+        repo_str,
+        &batch_inputs,
+        Duration::from_secs(5),
+        4,
+        &crate::tool_config::LappiSettings {
+            record_caller_data: true,
+            ..Default::default()
+        },
+        true,
+        || {
+            store_opened = true;
+            None
+        },
+    )
+    .expect("forced-off batch triage");
+    assert!(!store_opened, "LAPPI_COLLECT=0 must not open store");
+
+    // 2. Budget-exhausted batch triage skips decision lines and pending entries.
+    let exhausted_dir = dir.path().join("exhausted/heldout/caller-records/gitpulse");
+    let exhausted_store = Store::new(exhausted_dir.clone()).expect("exhausted store");
+    let exhausted = super::pr_triage::triage_pr_batch_with_store(
+        repo_str,
+        &batch_inputs,
+        Duration::ZERO,
+        0,
+        Some(&exhausted_store),
+    )
+    .expect("budget-exhausted batch");
+    assert!(exhausted.budget_exhausted);
+    assert!(
+        !exhausted_dir.exists(),
+        "budget_exhausted items write nothing"
+    );
+
+    // 3. Enabled batch triage writes decision lines and registers pending keys on disk.
+    let store_dir = dir.path().join("enabled/heldout/caller-records/gitpulse");
+    let batch_store = Store::new(store_dir.clone()).expect("batch store");
+    let batch = super::pr_triage::triage_pr_batch_with_store(
+        repo_str,
+        &batch_inputs,
+        Duration::from_secs(5),
+        4,
+        Some(&batch_store),
+    )
+    .expect("enabled batch");
+    assert_eq!(batch.triaged_count, 2);
+    assert!(!batch.budget_exhausted);
+    assert!(batch_store.pending_index().index_path().exists());
+
+    // 4. Bulk execute_plan in a fresh Store instance emits paired merge + close_duplicate outcomes.
+    let plan = plan_dry_run(&PrPlanRequest {
+        repo_path: repo_str.to_string(),
+        base_ref: Some("main".to_string()),
+        merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
+        delete_branch: true,
+        locked_branches: vec![],
+    })
+    .expect("plan dry run");
+    assert_eq!(plan.ready_to_merge, 1);
+    assert_eq!(plan.duplicate_closures, 1);
+
+    let receipt = format!("approved {}", &plan.plan_hash[..12]);
+    let exec_req = PrExecuteRequest {
+        repo_path: repo_str.to_string(),
+        base_ref: Some("main".to_string()),
+        merge_method: crate::github::orchestrate::PrMergeMethod::Squash,
+        delete_branch: true,
+        locked_branches: vec![],
+        plan_hash: plan.plan_hash.clone(),
+        approval_receipt: receipt,
+        expected_head_shas: std::collections::BTreeMap::from([(1, sha1), (2, sha2)]),
+        rate_limit_delay_ms: Some(0),
+        ..Default::default()
+    };
+
+    let exec_store = Store::new(store_dir.clone()).expect("fresh exec store");
+    let exec_pending = exec_store.pending_index();
+    let res = crate::github::orchestrate::execute_plan_with_observer(
+        &exec_req,
+        &mut OkExecutor,
+        &mut OkGates,
+        &mut |repo_path, observed| {
+            super::pr_triage::observe_pr_observed_action(
+                Some(&exec_store),
+                &exec_pending,
+                repo_path,
+                observed,
+                super::record::now_epoch_secs(),
+            );
+        },
+    )
+    .expect("execute_plan");
+    assert!(res.ok, "unexpected refusal: {:?}", res.refusal);
+    assert_eq!(res.executed_count, 2);
+
+    let jsonl_files: Vec<PathBuf> = std::fs::read_dir(&store_dir)
+        .expect("read store dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .collect();
+    assert_eq!(jsonl_files.len(), 1);
+    let content = std::fs::read_to_string(&jsonl_files[0]).expect("read jsonl");
+    let lines: Vec<Value> = content
+        .lines()
+        .map(|l| serde_json::from_str(l).expect("valid jsonl"))
+        .collect();
+    assert_eq!(lines.len(), 4, "2 batch decisions + 2 bulk plan outcomes");
+
+    assert_caller_record_v1_contract(&lines[0], "decision");
+    assert_caller_record_v1_contract(&lines[1], "decision");
+    assert_eq!(lines[0]["lappi"]["reading"], "not_asked");
+    assert_eq!(lines[1]["lappi"]["reading"], "not_asked");
+
+    assert_caller_record_v1_contract(&lines[2], "outcome");
+    assert_caller_record_v1_contract(&lines[3], "outcome");
+
+    let decision_ids: std::collections::BTreeSet<&str> = lines[..2]
+        .iter()
+        .map(|l| l["record_id"].as_str().unwrap())
+        .collect();
+    for outcome in &lines[2..] {
+        let oid = outcome["record_id"].as_str().unwrap();
+        assert!(
+            decision_ids.contains(oid),
+            "outcome record_id {oid} must match a batch decision"
+        );
+    }
+
+    let merge_outcome = lines[2..]
+        .iter()
+        .find(|l| l["observed"]["action"] == "merge")
+        .expect("merge outcome");
+    assert_eq!(merge_outcome["observed"]["pr_number"], 1);
+    assert_eq!(merge_outcome["observed"]["merge_method"], "squash");
+    assert_eq!(merge_outcome["observed"]["delete_branch"], true);
+    assert_eq!(merge_outcome["observed"]["override_preflight"], false);
+
+    let close_outcome = lines[2..]
+        .iter()
+        .find(|l| l["observed"]["action"] == "close_duplicate")
+        .expect("close_duplicate outcome");
+    assert_eq!(close_outcome["observed"]["pr_number"], 2);
+    assert_eq!(close_outcome["observed"]["duplicate_of"], 1);
+}
+
+#[test]
+fn pr_triage_disabled_between_triage_and_merge_consumes_stale_entry_without_writing() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let store_dir = dir.path().join("heldout/caller-records/gitpulse");
+    let store = Store::new(store_dir.clone()).expect("heldout store");
+    let pending = store.pending_index();
+
+    let repo_path = dir.path().join("repo");
+    std::fs::create_dir_all(&repo_path).expect("mkdir repo");
+    let repo_str = repo_path.to_str().expect("utf8");
+
+    // 0. When no pending index exists on disk and recording is off (or LAPPI_COLLECT=0),
+    //    observing an outcome creates no store directory or files.
+    let untouched_dir = dir.path().join("untouched/heldout/caller-records/gitpulse");
+    for (record_flag, forced_off) in [(false, false), (true, true)] {
+        let mut opened = false;
+        let none = super::pr_triage::record_pr_outcome_gated(
+            &crate::tool_config::LappiSettings {
+                record_caller_data: record_flag,
+                ..Default::default()
+            },
+            forced_off,
+            || {
+                opened = true;
+                None
+            },
+            || Some(super::record::PendingIndex::new(untouched_dir.clone())),
+            repo_str,
+            &super::record::PrTriageObservedAction::Merge {
+                pr_number: 55,
+                method: crate::github::PrMergeMethod::Squash,
+                delete_branch: false,
+                override_preflight: false,
+            },
+        );
+        assert_eq!(none, None);
+        assert!(!opened, "disabled or forced-off must not open Store");
+        assert!(
+            !untouched_dir.exists(),
+            "no store dir or files created when pending index does not exist"
+        );
+    }
+
+    // Expired entry (>6h) returns None and appends zero orphaned outcome lines.
+    let now = super::record::now_epoch_secs();
+    let key_expired = format!("{}#56", super::repo_key(repo_str));
+    pending
+        .remember(&key_expired, "b".repeat(32), now)
+        .expect("remember expiring");
+    let expired_res = super::pr_triage::observe_pr_observed_action(
+        Some(&store),
+        &pending,
+        repo_str,
+        &super::record::PrTriageObservedAction::Merge {
+            pr_number: 56,
+            method: crate::github::PrMergeMethod::Squash,
+            delete_branch: false,
+            override_preflight: false,
+        },
+        now + super::record::PendingIndex::TTL.as_secs(),
+    );
+    assert_eq!(expired_res, None);
+
+    // Seed a pending entry as if triage ran while recording was enabled.
+    let key = format!("{}#55", super::repo_key(repo_str));
+    pending
+        .remember(&key, "a".repeat(32), now)
+        .expect("remember");
+
+    // Now recording is disabled: merge consumes the stale entry on disk and writes no outcome.
+    let mut store_opened = false;
+    let res = super::pr_triage::record_pr_outcome_gated(
+        &crate::tool_config::LappiSettings {
+            record_caller_data: false,
+            ..Default::default()
+        },
+        false,
+        || {
+            store_opened = true;
+            Some(&store)
+        },
+        || Some(super::record::PendingIndex::new(store_dir.clone())),
+        repo_str,
+        &super::record::PrTriageObservedAction::Merge {
+            pr_number: 55,
+            method: crate::github::PrMergeMethod::Squash,
+            delete_branch: false,
+            override_preflight: false,
+        },
+    );
+    assert_eq!(res, None);
+    assert!(!store_opened, "recording off must not open Store");
+
+    // Re-enabling recording later cannot pair a subsequent action with the stale triage.
+    let after_reenable = super::pr_triage::observe_pr_observed_action(
+        Some(&store),
+        &pending,
+        repo_str,
+        &super::record::PrTriageObservedAction::Merge {
+            pr_number: 55,
+            method: crate::github::PrMergeMethod::Squash,
+            delete_branch: false,
+            override_preflight: false,
+        },
+        super::record::now_epoch_secs(),
+    );
+    assert_eq!(after_reenable, None);
+    let jsonl_count = std::fs::read_dir(&store_dir)
+        .expect("read store dir")
+        .filter_map(|e| e.ok().map(|e| e.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("jsonl"))
+        .count();
+    assert_eq!(jsonl_count, 0, "zero jsonl lines written");
+}
+
+#[test]
+fn pr_triage_corrupt_pending_index_recovers_without_failing_actions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    use crate::procguard::LockedSpawn as _;
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+    };
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("f.rs"), "pub fn f() {}\n").expect("write");
+    run(&["add", "f.rs"]);
+    run(&["commit", "-m", "init"]);
+    run(&["checkout", "-b", "feat/corrupt"]);
+    std::fs::write(repo.join("f.rs"), "pub fn f() { let _ = 1; }\n").expect("write");
+    run(&["add", "f.rs"]);
+    run(&["commit", "-m", "feat"]);
+    crate::test_support::trust_repo(&repo);
+    let repo_str = repo.to_str().expect("utf8");
+
+    let store_dir = dir.path().join("heldout/caller-records/gitpulse");
+    std::fs::create_dir_all(&store_dir).expect("mkdir store");
+    let store = Store::new(store_dir.clone()).expect("heldout store");
+    let pending = store.pending_index();
+
+    // Corrupt the pending index file on disk.
+    std::fs::write(pending.index_path(), b"{{corrupt-json").expect("corrupt index");
+
+    // Observing an action returns None without panicking and resets the corrupt file.
+    let res = super::pr_triage::observe_pr_action(
+        Some(&store),
+        &pending,
+        repo_str,
+        &crate::github::PrAction::Merge {
+            number: 88,
+            method: crate::github::PrMergeMethod::Merge,
+            delete_branch: false,
+            head_oid: String::new(),
+            override_preflight: false,
+            override_reason: None,
+        },
+    );
+    assert_eq!(res, None);
+
+    // Corrupt again and run triage: triage succeeds and recreates a valid index that pairs.
+    std::fs::write(pending.index_path(), b"broken").expect("corrupt index again");
+    let _report = super::pr_triage::triage_pr_with_store(
+        repo_str,
+        &super::pr_triage::PrTriageRequest {
+            pr_number: Some(88),
+            head_oid: None,
+            base_ref: Some("main"),
+            head_ref: Some("feat/corrupt"),
+            paths: None,
+        },
+        false,
+        None,
+        DEADLINE,
+        Some(&store),
+    )
+    .expect("triage succeeds despite corrupt index");
+
+    let paired = super::pr_triage::observe_pr_action(
+        Some(&store),
+        &pending,
+        repo_str,
+        &crate::github::PrAction::Merge {
+            number: 88,
+            method: crate::github::PrMergeMethod::Merge,
+            delete_branch: false,
+            head_oid: String::new(),
+            override_preflight: false,
+            override_reason: None,
+        },
+    );
+    assert_eq!(paired, Some(Appended::Written));
 }
 
 #[test]
@@ -2044,7 +2553,6 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
     let (_dir, repo, _head_sha) = init_pr_triage_repo();
     let repo_str = repo.to_str().expect("utf8");
     let (_store_root, store) = held_out_store();
-    let pending = Mutex::new(Pending::new());
 
     // 1. Recording disabled or forced off never looks up the store.
     for (record_flag, forced_off) in [(false, false), (true, true)] {
@@ -2065,12 +2573,14 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
             &settings,
             forced_off,
             |_, _| panic!("recording and asking are off, yet transport was resolved"),
-            &pending,
             DEADLINE,
         )
         .expect("triage succeeds with recording off");
         assert_eq!(report.diff.source, "branch_diff");
-        assert!(pending.lock().expect("pending").is_empty());
+        assert!(
+            !store.pending_index().index_path().exists(),
+            "no pending index created when gated off"
+        );
         assert!(!store.dir().exists(), "no store created when gated off");
     }
 
@@ -2095,7 +2605,6 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
             assert!(recording);
             (None, Some(&store))
         },
-        &pending,
         DEADLINE,
     )
     .expect("triage succeeds with recording on");
@@ -2106,11 +2615,9 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         verdict: crate::github::PrReviewVerdict::Approve,
         body: "secret review body with ghp_0123456789abcdefghijklmnopqrstuvwxyzA".to_string(),
     };
-    let review_appended = super::pr_triage::record_pr_outcome_gated(
-        &enabled,
-        false,
-        || Some(&store),
-        &pending,
+    let review_appended = super::pr_triage::observe_pr_action(
+        Some(&store),
+        &store.pending_index(),
         repo_str,
         &review_action,
     );
@@ -2118,11 +2625,9 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
 
     // A second outcome for the same PR does not double-pair.
     assert_eq!(
-        super::pr_triage::record_pr_outcome_gated(
-            &enabled,
-            false,
-            || Some(&store),
-            &pending,
+        super::pr_triage::observe_pr_action(
+            Some(&store),
+            &store.pending_index(),
             repo_str,
             &review_action,
         ),
@@ -2142,26 +2647,23 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         &enabled,
         false,
         |_, _| (None, Some(&store)),
-        &pending,
         DEADLINE,
     )
     .expect("second triage succeeds");
-    let merge_action = crate::github::PrAction::Merge {
-        number: 43,
+    let merge_observed = super::record::PrTriageObservedAction::Merge {
+        pr_number: 43,
         method: crate::github::PrMergeMethod::Squash,
         delete_branch: true,
-        head_oid: "0123456789abcdef".to_string(),
         override_preflight: false,
-        override_reason: None,
     };
     assert_eq!(
         super::pr_triage::record_pr_outcome_gated(
             &enabled,
             false,
             || Some(&store),
-            &pending,
+            || Some(store.pending_index()),
             repo_str,
-            &merge_action,
+            &merge_observed,
         ),
         Some(Appended::Written)
     );

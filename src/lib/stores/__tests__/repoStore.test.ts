@@ -6098,3 +6098,96 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("repository config and local exclude store actions", () => {
+  it("lists scoped config entries, writes and unsets local keys without refreshing status, and refreshes status after writing exclude", async () => {
+    const calls: Array<{ cmd: string; args?: Record<string, unknown> }> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_list_repo_config: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return [
+            { key: "user.name", value: "Ada", scope: "local" },
+            { key: "pull.rebase", value: "true", scope: "global" },
+          ] as never;
+        },
+        cmd_set_repo_config: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return { policy: null, output: null } as never;
+        },
+        cmd_unset_repo_config: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return { policy: null, output: null } as never;
+        },
+        cmd_read_git_exclude: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return "*.tmp\n" as never;
+        },
+        cmd_write_git_exclude: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return null as never;
+        },
+        cmd_get_status: async (cmd, args) => {
+          calls.push({ cmd, args });
+          return [] as never;
+        },
+      }),
+    );
+
+    await store.openRepo("/r/cfg");
+    calls.length = 0;
+
+    const entries = await store.listRepoConfig();
+    expect(entries).toEqual([
+      { key: "user.name", value: "Ada", scope: "local" },
+      { key: "pull.rebase", value: "true", scope: "global" },
+    ]);
+
+    const setRes = await store.setRepoConfig("pull.rebase", "true");
+    expect(setRes.ok).toBe(true);
+    const unsetRes = await store.unsetRepoConfig("pull.rebase");
+    expect(unsetRes.ok).toBe(true);
+    expect(calls.some((c) => c.cmd === "cmd_get_status")).toBe(false);
+
+    const excludeText = await store.readGitExclude();
+    expect(excludeText).toBe("*.tmp\n");
+
+    const writeRes = await store.writeGitExclude("*.tmp\n.env.local\n");
+    expect(writeRes.ok).toBe(true);
+    expect(calls.some((c) => c.cmd === "cmd_write_git_exclude")).toBe(true);
+    expect(calls.some((c) => c.cmd === "cmd_get_status")).toBe(true);
+  });
+});
+
+describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => {
+  it("forwards recordOrigin=false by default and recordOrigin=true with multi-commit arrays to cmd_cherry_pick", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_cherry_pick: async (_cmd, args) => {
+          calls.push(args);
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+
+    await store.cherryPick(["aaa1111"]);
+    await store.cherryPick(["aaa1111", "bbb2222", "ccc3333"], false, true);
+
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        commits: ["aaa1111"],
+        noCommit: false,
+        recordOrigin: false,
+      },
+      {
+        repoPath: "/r/a",
+        commits: ["aaa1111", "bbb2222", "ccc3333"],
+        noCommit: false,
+        recordOrigin: true,
+      },
+    ]);
+  });
+});

@@ -570,6 +570,12 @@ impl<R: tauri::Runtime> RunObserver<R> {
         match receipts::apply(&store, &observed) {
             Ok(written) => {
                 for result in &written {
+                    if matches!(
+                        result["item"]["state"].as_str(),
+                        Some("exited" | "failed" | "cancelled")
+                    ) {
+                        terminal_launch::release_declared_lane_claim(&result["item"]);
+                    }
                     announce(&self.app, result);
                 }
                 receipts::retire(&self.host, &self.run_id);

@@ -233,6 +233,16 @@ pub struct ToolStatus {
     pub install_ready: bool,
     pub install_block: Option<String>,
     pub install_command: String,
+    /// Whether the DevCouncil analysis suite (`devmap`, `dcstore`, `dcverify`,
+    /// `dcgrep`, `dcredact`) can be installed in-app right now.
+    ///
+    /// Kept separate from `install_ready` (which covers the core `devmap` /
+    /// `manvi` binary) so prebuilt `devmap` readiness never advertises the
+    /// Cargo-built analysis suite as ready when prerequisites are missing.
+    #[serde(default)]
+    pub analysis_install_ready: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub analysis_install_block: Option<String>,
     /// Best available install rung when not already installed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub selected_rung: Option<InstallRung>,
@@ -854,9 +864,50 @@ fn assess_ladder_with(tool: ExternalTool, probe: ReleaseProbe) -> LadderAssessme
     }
 }
 
+/// Evaluates whether the optional DevCouncil analysis suite (`devmap`,
+/// `dcstore`, `dcverify`, `dcgrep`, `dcredact`) can be installed in-app.
+///
+/// Separate from `ToolStatus::install_ready` so prebuilt `devmap` availability
+/// does not advertise the Cargo-built analysis suite as ready when `cargo` or a
+/// complete local DevCouncil checkout is missing. Passing
+/// `prebuilt_analysis_available = true` short-circuits to ready so future
+/// prebuilt analysis bundles enable the preset automatically.
+fn assess_analysis_readiness(
+    tool: ExternalTool,
+    source: &Result<PathBuf, String>,
+    prebuilt_analysis_available: bool,
+) -> (bool, Option<String>) {
+    if tool != ExternalTool::Devmap {
+        return (false, None);
+    }
+    if prebuilt_analysis_available {
+        return (true, None);
+    }
+
+    let mut blocks = Vec::new();
+    if process::find_external_tool("cargo").is_none() {
+        blocks.push("cargo is not installed".to_string());
+    }
+    match source {
+        Ok(root) => {
+            if let Err(err) = analysis_checkout_targets(root) {
+                blocks.push(err);
+            }
+        }
+        Err(err) => blocks.push(err.clone()),
+    }
+
+    if blocks.is_empty() {
+        (true, None)
+    } else {
+        (false, Some(blocks.join("; ")))
+    }
+}
+
 pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
     let ladder = assess_ladder_for_status(tool);
-    let source = resolve_source_root(tool).ok();
+    let source_result = resolve_source_root(tool);
+    let source = source_result.as_ref().ok().cloned();
     let target = source
         .as_ref()
         .and_then(|root| install_target(tool, root).ok());
@@ -888,6 +939,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
                 .join("; "),
         )
     };
+    let (analysis_install_ready, analysis_install_block) =
+        assess_analysis_readiness(tool, &source_result, false);
 
     let stale_config = tool_config::view().ok().and_then(|v| {
         v.stale
@@ -912,6 +965,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
                 install_ready,
                 install_block,
                 install_command,
+                analysis_install_ready,
+                analysis_install_block,
                 selected_rung: Some(InstallRung::AlreadyOnPath),
                 ladder: ladder.rungs,
                 stale_config,
@@ -930,6 +985,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
                 install_ready,
                 install_block,
                 install_command,
+                analysis_install_ready,
+                analysis_install_block,
                 selected_rung: ladder.selected,
                 ladder: ladder.rungs,
                 stale_config,
@@ -951,6 +1008,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             install_ready,
             install_block,
             install_command,
+            analysis_install_ready,
+            analysis_install_block,
             selected_rung: ladder.selected,
             ladder: ladder.rungs,
             stale_config,
@@ -972,6 +1031,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             install_ready,
             install_block,
             install_command,
+            analysis_install_ready,
+            analysis_install_block,
             selected_rung: Some(InstallRung::AlreadyOnPath),
             ladder: ladder.rungs,
             stale_config,
@@ -1001,6 +1062,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
             install_ready,
             install_block,
             install_command,
+            analysis_install_ready,
+            analysis_install_block,
             selected_rung: Some(InstallRung::AlreadyOnPath),
             ladder: ladder.rungs,
             stale_config,
@@ -1023,6 +1086,8 @@ pub fn resolve_status(tool: ExternalTool) -> ToolStatus {
         install_ready,
         install_block,
         install_command,
+        analysis_install_ready,
+        analysis_install_block,
         selected_rung: ladder.selected,
         ladder: ladder.rungs,
         stale_config,
@@ -1664,9 +1729,22 @@ fn finish_ok(
         .as_deref()
         .and_then(|path| tool_config::set_binary(tool, path).err());
     // Whatever rung produced it, a devmap whose store this build cannot read
-    // is not an install: it would be reported as done and then refused.
-    let incompatible = if tool == ExternalTool::Devmap && status.installed {
-        devmap_too_old(verify_devmap().store_schema)
+    // or a manvi that fails handshake/contract verification is not an install:
+    // it would be reported as done and then refused.
+    let incompatible = if status.installed {
+        match tool {
+            ExternalTool::Devmap => devmap_too_old(verify_devmap().store_schema)
+                .map(|reason| format!("devmap installed but is {reason}")),
+            ExternalTool::Manvi => {
+                crate::harness::sidecar::reset();
+                let report = verify_manvi();
+                if report.ok {
+                    None
+                } else {
+                    Some(report.detail)
+                }
+            }
+        }
     } else {
         None
     };
@@ -1689,7 +1767,7 @@ fn finish_ok(
                 tool.as_str()
             ))
         } else if let Some(reason) = incompatible {
-            Some(format!("devmap installed but is {reason}"))
+            Some(reason)
         } else if status.installed {
             None
         } else {
@@ -4044,6 +4122,72 @@ exit 0
         );
     }
 
+    /// Installing a manvi binary that fails `verify_manvi()` (for example,
+    /// advertising a stale serve contract digest) must report `ok: false` and
+    /// surface the digest mismatch detail instead of claiming success.
+    #[cfg(unix)]
+    #[test]
+    fn installing_a_manvi_that_fails_verify_manvi_is_reported_incompatible() {
+        let _lock = crate::harness::sidecar::test_serial();
+        crate::harness::sidecar::reset();
+        let dir = TempDir::new().unwrap();
+        let bad_digest = "0".repeat(64);
+        let binary = audit_binary(
+            dir.path(),
+            &format!(
+                r#"case "$1" in
+  --version|-v|version) echo 'manvi 0.1.0-stub'; exit 0 ;;
+esac
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello"],"posture":"host","contract_digest":"{bad_digest}"}}}}\n' "$id" ;;
+    *) printf '{{"id":"%s","ok":true,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#
+            ),
+        );
+        let cfg = dir.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+            .set("WAYLODE_MANVI_BIN", &binary)
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(|| {
+                tool_capability::invalidate(ExternalTool::Manvi);
+                crate::harness::sidecar::reset();
+            });
+        let outcome = finish_ok(
+            ExternalTool::Manvi,
+            InstallRung::LocalCheckout,
+            "fixture".into(),
+            None,
+            String::new(),
+            String::new(),
+            Some(0),
+        );
+        assert!(
+            !outcome.ok,
+            "a manvi failing verify_manvi() must not be reported installed: {outcome:?}"
+        );
+        let reason = outcome
+            .reason
+            .expect("incompatible manvi must include reason");
+        assert!(
+            reason.contains("contract digest mismatch"),
+            "reason must surface verify_manvi() digest error: {reason}"
+        );
+        assert!(
+            reason.contains(&bad_digest),
+            "reason must include advertised digest: {reason}"
+        );
+        assert!(
+            reason.contains(crate::harness::protocol::COMPILED_CONTRACT_DIGEST),
+            "reason must include expected compiled digest: {reason}"
+        );
+    }
+
     #[test]
     #[cfg(unix)]
     fn verify_devmap_validates_all_five_canonical_schema_fields() {
@@ -4344,6 +4488,126 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    #[test]
+    fn resolve_status_decouples_prebuilt_devmap_readiness_from_analysis_suite() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let empty_home = tmp.path().join("home");
+        let empty_path = tmp.path().join("bin");
+        let missing_checkout = tmp.path().join("missing-devcouncil");
+        let cfg_path = tmp.path().join("tools.json");
+        fs::create_dir_all(&empty_home).unwrap();
+        fs::create_dir_all(&empty_path).unwrap();
+
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set("HOME", &empty_home)
+            .set("PATH", &empty_path)
+            .set("WAYLODE_DEVCOUNCIL_ROOT", &missing_checkout)
+            .unset("GITPULSE_DEVCOUNCIL_ROOT")
+            .unset("WAYLODE_DEVMAP_BIN")
+            .unset("GITPULSE_DEVMAP_BIN")
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let status = resolve_status(ExternalTool::Devmap);
+        let prebuilt_available = status
+            .ladder
+            .iter()
+            .any(|r| r.rung == InstallRung::PrebuiltRelease && r.available);
+        assert!(
+            prebuilt_available,
+            "expected PrebuiltRelease rung to be available on this platform: {:?}",
+            status.ladder
+        );
+        assert!(
+            status.install_ready,
+            "core devmap preset must be install_ready when PrebuiltRelease is available"
+        );
+        assert!(
+            !status.analysis_install_ready,
+            "analysis_install_ready must be false when cargo and local checkout are missing"
+        );
+        let block = status
+            .analysis_install_block
+            .as_deref()
+            .expect("expected analysis_install_block reason");
+        assert!(
+            block.contains("cargo"),
+            "expected cargo block, got: {block}"
+        );
+        assert!(
+            block.contains("WAYLODE_DEVCOUNCIL_ROOT"),
+            "expected checkout block, got: {block}"
+        );
+
+        let manvi_status = resolve_status(ExternalTool::Manvi);
+        assert!(!manvi_status.analysis_install_ready);
+        assert!(manvi_status.analysis_install_block.is_none());
+    }
+
+    #[test]
+    fn resolve_status_marks_analysis_ready_when_cargo_and_checkout_present() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let fake_home = tmp.path().join("home");
+        let fake_bin = tmp.path().join("bin");
+        let checkout = tmp.path().join("DevCouncil");
+        let cfg_path = tmp.path().join("tools.json");
+        fs::create_dir_all(&fake_home).unwrap();
+        fs::create_dir_all(&fake_bin).unwrap();
+        for sub in [
+            "rust/devmap-cli",
+            "rust/dc-store",
+            "rust/dc-verify",
+            "rust/dc-grep",
+            "rust/dc-redact-cli",
+        ] {
+            let dir = checkout.join(sub);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("Cargo.toml"), "[package]\nname=\"x\"\n").unwrap();
+        }
+        let fake_cargo = fake_bin.join(if cfg!(windows) { "cargo.exe" } else { "cargo" });
+        fs::write(&fake_cargo, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mut perms = fs::metadata(&fake_cargo).unwrap().permissions();
+            perms.set_mode(0o755);
+            fs::set_permissions(&fake_cargo, perms).unwrap();
+        }
+
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .set("HOME", &fake_home)
+            .set("PATH", &fake_bin)
+            .set("WAYLODE_DEVCOUNCIL_ROOT", &checkout)
+            .unset("GITPULSE_DEVCOUNCIL_ROOT")
+            .unset("WAYLODE_DEVMAP_BIN")
+            .unset("GITPULSE_DEVMAP_BIN")
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let status = resolve_status(ExternalTool::Devmap);
+        assert!(status.install_ready);
+        assert!(
+            status.analysis_install_ready,
+            "expected analysis_install_ready when cargo and all 5 crates exist: {:?}",
+            status.analysis_install_block
+        );
+        assert!(status.analysis_install_block.is_none());
+
+        // Forward-compatibility: when prebuilt analysis archives ship, readiness
+        // becomes true even without a local checkout or cargo.
+        let (prebuilt_ready, prebuilt_block) = assess_analysis_readiness(
+            ExternalTool::Devmap,
+            &Err("no DevCouncil checkout".into()),
+            true,
+        );
+        assert!(prebuilt_ready);
+        assert!(prebuilt_block.is_none());
     }
 
     fn init_two_commit_devcouncil_repo(origin: &Path) -> (String, String) {

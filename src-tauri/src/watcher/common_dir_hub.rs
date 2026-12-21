@@ -10,20 +10,39 @@
 //! an `O(W)` wakeup storm across `W` open worktrees.
 //!
 //! `CommonDirHub` installs a single native watch per canonical `<common_dir>`
-//! and routes loose branch events under `<common_dir>/refs/heads/*` only to
-//! subscribers whose tracked branch, base ref, or explicit repo-wide scope
-//! matches that ref. Shared ref-store rewrites (`packed-refs`, `reftable/`,
-//! `config`), non-branch refs (`refs/tags/*`, `refs/remotes/*`), backend
-//! errors, `need_rescan()` events, and pathless events remain fail-open and are
-//! delivered to every live subscriber.
+//! (planned through the shared [`super::linux_budget::LinuxInotifyBudget`] on
+//! Linux so `objects/`, `worktrees/`, `logs/`, `hooks/`, `info/`, and
+//! `modules/` are pruned before watch registration) and routes events using a
+//! strict allowlist:
+//! - `refs/heads/*` (non-lock): routed only to subscribers whose tracked
+//!   branch, base ref, or repo-wide scope matches.
+//! - `refs/remotes/*` (non-lock): routed by branch interest and coalesced.
+//! - `refs/tags/*` (non-lock), `packed-refs*`, `reftable/*` (non-lock):
+//!   coalesced shared ref bursts.
+//! - `config`, `<common_dir>` root events, `need_rescan()`, backend errors, and
+//!   pathless events: unconditional `FailOpenImmediate` to every live subscriber.
+//! - Every other path under `<common_dir>` (`*.lock` outside `packed-refs.lock`,
+//!   `objects/*`, `logs/*`, `worktrees/*`, `hooks/*`, `info/*`, `modules/*`, and
+//!   unrecognized git metadata): classified as `Ignore` and dropped in `O(1)`
+//!   before subscriber delivery.
+//!
+//! Allowlist boundary: any future Git ref backend beyond loose `refs/`,
+//! `packed-refs`, and `reftable/` must be explicitly added to
+//! `classify_common_dir_path`.
 
-use super::debouncer::{degrade_paths_non_recursive, is_inotify_watch_limit_error, Forwarder};
+use super::debouncer::{
+    degrade_paths_non_recursive, is_inotify_watch_limit_error, Forwarder, WatchDegradation,
+    WatchDegradationKind,
+};
 use super::filter::EventFilter;
+use super::linux_budget::{
+    plan_linux_common_dir_watches, LinuxInotifyBudget, DEFAULT_LINUX_INOTIFY_BUDGET,
+};
 use crate::supervisor::lock_or_recover;
 use notify::{Config, Event, RecommendedWatcher, RecursiveMode, Watcher};
 use std::collections::HashMap;
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock, Weak};
 use std::time::{Duration, Instant};
 
@@ -188,9 +207,15 @@ pub(crate) enum CommonDirEventKind {
     /// `refs/tags/*`, or unparsed `refs/remotes/*`).
     SharedBurst(SharedBurstKind),
     /// Unconditional immediate fail-open: `config`, `need_rescan()`, pathless
-    /// event, backend error, `<common_dir>` removal/rename, or unrecognized
-    /// path. Never coalesced; always delivered to every live subscriber.
+    /// event, backend error, `<common_dir>` removal/rename, or mixed
+    /// allowlisted categories. Never coalesced; always delivered to every live
+    /// subscriber.
     FailOpenImmediate,
+    /// Ignored `<common_dir>` internal noise (lockfiles outside
+    /// `packed-refs.lock`, `objects/*`, `logs/*`, `worktrees/*`, `hooks/*`,
+    /// `info/*`, `modules/*`, and unrecognized git metadata). Dropped before
+    /// subscriber delivery.
+    Ignore,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -199,8 +224,21 @@ enum PathClass {
     RemoteBranch(String),
     Shared(SharedBurstKind),
     FailOpenImmediate,
+    Ignore,
 }
 
+/// Strict allowlist classifier for paths under `<common_dir>`.
+///
+/// Allowlist boundary: only `refs/heads/*` (non-lock), `refs/remotes/*`
+/// (non-lock), `refs/tags/*` (non-lock), `packed-refs*`, `reftable/*`
+/// (non-lock), `config`, and `<common_dir>` root events are routed. Any future
+/// Git ref storage backend beyond `refs/`, `packed-refs`, and `reftable/` must
+/// be explicitly added here; all other paths under `<common_dir>` return
+/// `PathClass::Ignore`.
+///
+/// Paths outside `<common_dir>` return `PathClass::FailOpenImmediate` so
+/// `EventFilter::is_ignorable_common_dir_event` never treats worktree-root
+/// paths as ignorable `<common_dir>` noise.
 fn classify_common_dir_path(
     path: &Path,
     common_dir: &Path,
@@ -228,48 +266,66 @@ fn classify_common_dir_path(
         return PathClass::FailOpenImmediate;
     }
     match parts[0] {
+        "config" if parts.len() == 1 => PathClass::FailOpenImmediate,
         "packed-refs" | "packed-refs.new" | "packed-refs.lock" if parts.len() == 1 => {
             PathClass::Shared(SharedBurstKind::PackedRefs)
         }
-        "reftable" => PathClass::Shared(SharedBurstKind::Reftable),
+        "reftable" => {
+            let last = *parts.last().unwrap_or(&"");
+            if last.ends_with(".lock") {
+                PathClass::Ignore
+            } else {
+                PathClass::Shared(SharedBurstKind::Reftable)
+            }
+        }
         "refs" if parts.len() >= 2 => match parts[1] {
             "heads" if parts.len() >= 3 => {
                 let last = *parts.last().unwrap_or(&"");
                 if last.is_empty() || last.ends_with(".lock") {
-                    PathClass::FailOpenImmediate
+                    PathClass::Ignore
                 } else {
                     PathClass::LooseBranch(parts.join("/"))
                 }
             }
-            "tags" => PathClass::Shared(SharedBurstKind::Tags),
-            "remotes" => {
-                if parts.len() >= 4 {
-                    let last = *parts.last().unwrap_or(&"");
-                    if !last.is_empty() && !last.ends_with(".lock") && parts[3] != "HEAD" {
-                        let branch = parts[3..].join("/");
-                        return PathClass::RemoteBranch(format!("refs/heads/{branch}"));
-                    }
+            "tags" if parts.len() >= 3 => {
+                let last = *parts.last().unwrap_or(&"");
+                if last.is_empty() || last.ends_with(".lock") {
+                    PathClass::Ignore
+                } else {
+                    PathClass::Shared(SharedBurstKind::Tags)
                 }
-                PathClass::Shared(SharedBurstKind::Remotes)
             }
-            _ => PathClass::FailOpenImmediate,
+            "remotes" if parts.len() >= 3 => {
+                let last = *parts.last().unwrap_or(&"");
+                if last.is_empty() || last.ends_with(".lock") {
+                    PathClass::Ignore
+                } else if parts.len() >= 4 && parts[3] != "HEAD" {
+                    let branch = parts[3..].join("/");
+                    PathClass::RemoteBranch(format!("refs/heads/{branch}"))
+                } else {
+                    PathClass::Shared(SharedBurstKind::Remotes)
+                }
+            }
+            _ => PathClass::Ignore,
         },
-        _ => PathClass::FailOpenImmediate,
+        _ => PathClass::Ignore,
     }
 }
 
 /// Classifies `event` against `<common_dir>` with zero filesystem I/O.
 ///
-/// - Returns [`CommonDirEventKind::LooseBranches`] when every path is a loose
-///   branch ref under `<common_dir>/refs/heads/*`.
-/// - Returns [`CommonDirEventKind::RemoteRefs`] when every path is a specific
-///   remote branch ref under `<common_dir>/refs/remotes/<remote>/<branch>`.
-/// - Returns [`CommonDirEventKind::SharedBurst`] when every path belongs to one
-///   coalescable shared-ref category (`packed-refs`, `reftable/`, `refs/tags/*`,
-///   or `refs/remotes/*`).
+/// - Returns [`CommonDirEventKind::LooseBranches`] when every non-ignored path
+///   is a loose branch ref under `<common_dir>/refs/heads/*`.
+/// - Returns [`CommonDirEventKind::RemoteRefs`] when every non-ignored path is
+///   a specific remote branch ref under `<common_dir>/refs/remotes/<remote>/<branch>`.
+/// - Returns [`CommonDirEventKind::SharedBurst`] when every non-ignored path
+///   belongs to one coalescable shared-ref category (`packed-refs*`,
+///   `reftable/*`, `refs/tags/*`, or `refs/remotes/*`).
 /// - Returns [`CommonDirEventKind::FailOpenImmediate`] for `need_rescan()`,
 ///   pathless events, `<common_dir>` root events (removal/rename), `config`,
-///   mixed categories, or unrecognized paths.
+///   mixed allowlisted categories, or paths outside `<common_dir>`.
+/// - Returns [`CommonDirEventKind::Ignore`] when every path is ignored
+///   `<common_dir>` internal noise.
 pub(crate) fn classify_common_dir_event(
     event: &Event,
     common_dir: &Path,
@@ -283,11 +339,14 @@ pub(crate) fn classify_common_dir_event(
     let mut shared_kind: Option<SharedBurstKind> = None;
     let mut all_loose = true;
     let mut all_remote_branch = true;
+    let mut saw_non_ignore = false;
 
     for path in &event.paths {
         match classify_common_dir_path(path, common_dir, common_canonical) {
+            PathClass::Ignore => continue,
             PathClass::FailOpenImmediate => return CommonDirEventKind::FailOpenImmediate,
             PathClass::LooseBranch(branch) => {
+                saw_non_ignore = true;
                 all_remote_branch = false;
                 if shared_kind.is_some() {
                     return CommonDirEventKind::FailOpenImmediate;
@@ -297,6 +356,7 @@ pub(crate) fn classify_common_dir_event(
                 }
             }
             PathClass::RemoteBranch(branch) => {
+                saw_non_ignore = true;
                 all_loose = false;
                 match shared_kind {
                     None | Some(SharedBurstKind::Remotes) => {
@@ -308,6 +368,7 @@ pub(crate) fn classify_common_dir_event(
                 }
             }
             PathClass::Shared(kind) => {
+                saw_non_ignore = true;
                 all_loose = false;
                 all_remote_branch = false;
                 if !loose_branches.is_empty() {
@@ -325,7 +386,9 @@ pub(crate) fn classify_common_dir_event(
         }
     }
 
-    if all_loose && !loose_branches.is_empty() {
+    if !saw_non_ignore {
+        CommonDirEventKind::Ignore
+    } else if all_loose && !loose_branches.is_empty() {
         CommonDirEventKind::LooseBranches(loose_branches)
     } else if all_remote_branch && !remote_branches.is_empty() {
         CommonDirEventKind::RemoteRefs {
@@ -416,6 +479,24 @@ impl SubscriberSink {
         }
     }
 
+    fn degrade_non_recursive(&self) {
+        match self {
+            Self::Forwarder(w) => {
+                if let Some(forwarder) = w.upgrade() {
+                    forwarder.degrade_non_recursive();
+                }
+            }
+            Self::Filter { filter, .. } => {
+                if let Some(filter) = filter.upgrade() {
+                    filter.degrade_non_recursive();
+                }
+            }
+            Self::Counter(_) => {}
+            #[cfg(test)]
+            Self::Callback(_) => {}
+        }
+    }
+
     fn deliver(&self, res: Result<Event, notify::Error>, now: Instant) -> bool {
         match self {
             Self::Forwarder(w) => {
@@ -494,16 +575,62 @@ pub(crate) struct HubEntry {
     common_canonical: Option<PathBuf>,
     subscribers: Mutex<Vec<Subscriber>>,
     watcher: Mutex<Option<RecommendedWatcher>>,
+    linux_budget: Arc<LinuxInotifyBudget>,
+    linux_descriptors: AtomicUsize,
+    degradation: Mutex<Option<WatchDegradation>>,
 }
 
 impl HubEntry {
     pub(crate) fn new(common_dir: PathBuf) -> Self {
+        Self::with_budget(
+            common_dir,
+            Arc::new(LinuxInotifyBudget::new(DEFAULT_LINUX_INOTIFY_BUDGET)),
+        )
+    }
+
+    pub(crate) fn with_budget(common_dir: PathBuf, linux_budget: Arc<LinuxInotifyBudget>) -> Self {
         let common_canonical = common_dir.canonicalize().ok();
         Self {
             common_dir,
             common_canonical,
             subscribers: Mutex::new(Vec::new()),
             watcher: Mutex::new(None),
+            linux_budget,
+            linux_descriptors: AtomicUsize::new(0),
+            degradation: Mutex::new(None),
+        }
+    }
+
+    pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
+        lock_or_recover(&self.degradation).clone()
+    }
+
+    fn record_inotify_degradation(&self, detail: &str) {
+        let message = format!(
+            "inotify watch limit reached (ENOSPC); common-dir watch degraded to non-recursive fallback (raise fs.inotify.max_user_watches): {detail}"
+        );
+        log::warn!(
+            target: "watcher",
+            "CommonDirHub {}: {message}",
+            self.common_dir.display()
+        );
+        {
+            let mut diag = lock_or_recover(&self.degradation);
+            if diag.is_none() {
+                *diag = Some(WatchDegradation {
+                    kind: WatchDegradationKind::InotifyWatchLimit,
+                    fallback_non_recursive: true,
+                    message,
+                });
+            }
+        }
+        let sinks: Vec<SubscriberSink> = {
+            let mut subs = lock_or_recover(&self.subscribers);
+            subs.retain(|sub| sub.sink.is_alive());
+            subs.iter().map(|sub| sub.sink.clone_weak()).collect()
+        };
+        for sink in sinks {
+            sink.degrade_non_recursive();
         }
     }
 
@@ -522,6 +649,80 @@ impl HubEntry {
             return Ok(());
         }
         let weak_entry = Arc::downgrade(self);
+
+        if cfg!(target_os = "linux") {
+            let remaining = self.linux_budget.remaining();
+            let plan = plan_linux_common_dir_watches(&self.common_dir, remaining);
+            if plan.budget_exceeded || !self.linux_budget.try_reserve(plan.descriptors_needed) {
+                self.record_inotify_degradation(&format!(
+                    "common_dir {} exceeded Linux inotify descriptor budget ({remaining} remaining of {})",
+                    self.common_dir.display(),
+                    self.linux_budget.limit()
+                ));
+                return Ok(());
+            }
+
+            let weak = weak_entry.clone();
+            let mut watcher = match RecommendedWatcher::new(
+                move |res| {
+                    if let Some(entry) = weak.upgrade() {
+                        entry.handle_event(res);
+                    }
+                },
+                Config::default().with_poll_interval(Duration::from_millis(150)),
+            ) {
+                Ok(w) => w,
+                Err(err) => {
+                    self.linux_budget.release(plan.descriptors_needed);
+                    if is_inotify_watch_limit_error(&err) {
+                        self.record_inotify_degradation(&err.to_string());
+                        return Ok(());
+                    }
+                    return Err(format!("Failed to create common-dir watcher: {err}"));
+                }
+            };
+
+            let mut register_err: Option<(notify::Error, String)> = None;
+            {
+                let mut registrar = watcher.paths_mut();
+                for (path, mode) in &plan.paths {
+                    if let Err(err) = registrar.add(path, *mode) {
+                        register_err = Some((
+                            err,
+                            format!("Failed to watch common git directory {}", path.display()),
+                        ));
+                        break;
+                    }
+                }
+                if register_err.is_none() {
+                    if let Err(err) = registrar.commit() {
+                        register_err = Some((
+                            err,
+                            format!(
+                                "Failed to install common-dir watch on {}",
+                                self.common_dir.display()
+                            ),
+                        ));
+                    }
+                }
+            }
+
+            if let Some((err, context)) = register_err {
+                drop(watcher);
+                self.linux_budget.release(plan.descriptors_needed);
+                if is_inotify_watch_limit_error(&err) {
+                    self.record_inotify_degradation(&err.to_string());
+                    return Ok(());
+                }
+                return Err(format!("{context}: {err}"));
+            }
+
+            self.linux_descriptors
+                .store(plan.descriptors_needed, Ordering::Release);
+            *guard = Some(watcher);
+            return Ok(());
+        }
+
         let build = |mode: RecursiveMode| -> Result<RecommendedWatcher, (notify::Error, String)> {
             let weak = weak_entry.clone();
             let mut watcher = RecommendedWatcher::new(
@@ -557,15 +758,11 @@ impl HubEntry {
         let watcher = match build(RecursiveMode::Recursive) {
             Ok(w) => w,
             Err((err, detail)) if is_inotify_watch_limit_error(&err) => {
+                self.record_inotify_degradation(&detail);
                 let degraded = degrade_paths_non_recursive(&[(
                     self.common_dir.clone(),
                     RecursiveMode::Recursive,
                 )]);
-                log::warn!(
-                    target: "watcher",
-                    "CommonDirHub {}: inotify watch limit reached (ENOSPC); degrading to non-recursive: {detail}",
-                    self.common_dir.display()
-                );
                 let mode = degraded
                     .first()
                     .map(|(_, m)| *m)
@@ -594,8 +791,17 @@ impl HubEntry {
             Ok(event) => {
                 classify_common_dir_event(event, &self.common_dir, self.common_canonical.as_deref())
             }
-            Err(_) => CommonDirEventKind::FailOpenImmediate,
+            Err(err) => {
+                if is_inotify_watch_limit_error(err) {
+                    self.record_inotify_degradation(&err.to_string());
+                }
+                CommonDirEventKind::FailOpenImmediate
+            }
         };
+
+        if matches!(classification, CommonDirEventKind::Ignore) {
+            return DispatchStats::default();
+        }
 
         let mut stats = DispatchStats::default();
         let mut active_targets: Vec<SubscriberSink> = Vec::new();
@@ -608,6 +814,7 @@ impl HubEntry {
             subs.retain(|sub| sub.sink.is_alive());
             for sub in subs.iter_mut() {
                 let burst_kind = match &classification {
+                    CommonDirEventKind::Ignore => continue,
                     CommonDirEventKind::FailOpenImmediate => None,
                     CommonDirEventKind::LooseBranches(branches) => {
                         let interest = sub.interest.read().unwrap_or_else(PoisonError::into_inner);
@@ -717,26 +924,51 @@ impl HubEntry {
     fn stop_watcher(&self) {
         let old = lock_or_recover(&self.watcher).take();
         drop(old);
+        let descriptors = self.linux_descriptors.swap(0, Ordering::AcqRel);
+        self.linux_budget.release(descriptors);
     }
 }
 
 /// Process-wide (or test-local) registry of shared `<common_dir>` watchers.
 pub(crate) struct CommonDirHub {
     entries: Mutex<HashMap<PathBuf, Arc<HubEntry>>>,
+    linux_budget: Arc<LinuxInotifyBudget>,
     next_id: AtomicU64,
 }
 
 impl CommonDirHub {
     pub(crate) fn new() -> Self {
+        Self::with_budget(Arc::new(LinuxInotifyBudget::new(
+            DEFAULT_LINUX_INOTIFY_BUDGET,
+        )))
+    }
+
+    pub(crate) fn with_budget(linux_budget: Arc<LinuxInotifyBudget>) -> Self {
         Self {
             entries: Mutex::new(HashMap::new()),
+            linux_budget,
             next_id: AtomicU64::new(1),
         }
     }
 
     pub(crate) fn global() -> &'static Arc<Self> {
         static HUB: OnceLock<Arc<CommonDirHub>> = OnceLock::new();
-        HUB.get_or_init(|| Arc::new(CommonDirHub::new()))
+        HUB.get_or_init(|| {
+            Arc::new(CommonDirHub::with_budget(Arc::clone(
+                LinuxInotifyBudget::global(),
+            )))
+        })
+    }
+
+    pub(crate) fn linux_budget(&self) -> &Arc<LinuxInotifyBudget> {
+        &self.linux_budget
+    }
+
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn degradation_for(&self, common_dir: &Path) -> Option<WatchDegradation> {
+        let key = Self::canonical_key(common_dir);
+        let entry = lock_or_recover(&self.entries).get(&key).cloned();
+        entry.and_then(|e| e.degradation())
     }
 
     fn canonical_key(common_dir: &Path) -> PathBuf {
@@ -829,13 +1061,19 @@ impl CommonDirHub {
         let key = Self::canonical_key(common_dir);
         let entry = {
             let mut map = lock_or_recover(&self.entries);
-            Arc::clone(
-                map.entry(key.clone())
-                    .or_insert_with(|| Arc::new(HubEntry::new(common_dir.to_path_buf()))),
-            )
+            Arc::clone(map.entry(key.clone()).or_insert_with(|| {
+                Arc::new(HubEntry::with_budget(
+                    common_dir.to_path_buf(),
+                    Arc::clone(&self.linux_budget),
+                ))
+            }))
         };
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let sink_for_degrade = sink.clone_weak();
         entry.add_subscriber_with_priority(id, sink, interest, priority);
+        if entry.degradation().is_some() {
+            sink_for_degrade.degrade_non_recursive();
+        }
         if start_native {
             if let Err(err) = entry.start_watcher() {
                 let empty = entry.remove_subscriber(id);
@@ -881,6 +1119,12 @@ pub(crate) struct CommonDirSubscription {
     key: PathBuf,
     entry: Arc<HubEntry>,
     id: u64,
+}
+
+impl CommonDirSubscription {
+    pub(crate) fn degradation(&self) -> Option<WatchDegradation> {
+        self.entry.degradation()
+    }
 }
 
 impl Drop for CommonDirSubscription {
@@ -1285,5 +1529,161 @@ mod tests {
             *order.lock().unwrap(),
             vec!["active", "parked", "active", "parked"]
         );
+    }
+
+    #[test]
+    fn strict_allowlist_drops_git_noise_with_zero_wakeups_and_handles_atomic_lock_renames() {
+        let temp = tempfile::tempdir().unwrap();
+        let common = temp.path().join(".git");
+        std::fs::create_dir_all(common.join("refs/heads")).unwrap();
+        let entry = make_entry(&common);
+
+        let (hits_a, _ia, _ka) = add_test_subscriber(
+            &entry,
+            1,
+            RefInterest {
+                tracked_branch: Some("refs/heads/branch-a".into()),
+                base_ref: None,
+                repo_wide: false,
+            },
+        );
+        let (hits_b, _ib, _kb) = add_test_subscriber(
+            &entry,
+            2,
+            RefInterest {
+                tracked_branch: Some("refs/heads/branch-b".into()),
+                base_ref: None,
+                repo_wide: false,
+            },
+        );
+        let (hits_wide, _iw, _kw) = add_test_subscriber(
+            &entry,
+            3,
+            RefInterest {
+                tracked_branch: Some("refs/heads/main".into()),
+                base_ref: None,
+                repo_wide: true,
+            },
+        );
+
+        let noise_paths = [
+            "refs/heads/branch-a.lock",
+            "refs/remotes/origin/branch-a.lock",
+            "refs/tags/v1.0.lock",
+            "reftable/tables.list.lock",
+            "index",
+            "index.lock",
+            "config.lock",
+            "objects/ab/1234567890abcdef",
+            "logs/HEAD",
+            "logs/refs/heads/branch-a",
+            "worktrees/wt-2/index",
+            "hooks/post-commit",
+            "info/exclude",
+            "modules/sub/HEAD",
+            "FETCH_HEAD",
+            "gc.pid",
+            "unknown-future-metadata",
+        ];
+
+        let t0 = Instant::now();
+        for rel in noise_paths {
+            let stats = entry.handle_event_at(write_event(common.join(rel)), t0);
+            assert_eq!(
+                stats.delivered, 0,
+                "{rel} must produce zero subscriber deliveries"
+            );
+        }
+        assert_eq!(hits_a.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_wide.load(Ordering::SeqCst), 0);
+
+        // Atomic rename from `.lock` -> loose ref still routes to matching branch only.
+        let atomic_rename = Ok(Event::new(EventKind::Modify(ModifyKind::Name(
+            notify::event::RenameMode::Both,
+        )))
+        .add_path(common.join("refs/heads/branch-a.lock"))
+        .add_path(common.join("refs/heads/branch-a")));
+        let rename_stats = entry.handle_event_at(atomic_rename, t0);
+        assert_eq!(rename_stats.delivered, 2);
+        assert_eq!(hits_a.load(Ordering::SeqCst), 1);
+        assert_eq!(hits_b.load(Ordering::SeqCst), 0);
+        assert_eq!(hits_wide.load(Ordering::SeqCst), 1);
+
+        // `packed-refs.lock` remains allowlisted under PackedRefs.
+        let packed_stats = entry.handle_event_at(write_event(common.join("packed-refs.lock")), t0);
+        assert_eq!(packed_stats.delivered, 3);
+    }
+
+    #[test]
+    fn linux_common_dir_budget_exhaustion_records_degradation_and_degrades_filters() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path().canonicalize().unwrap();
+        let common = root.join(".git");
+        for i in 0..20 {
+            std::fs::create_dir_all(common.join(format!("refs/heads/dir-{i:02}"))).unwrap();
+        }
+        std::fs::create_dir_all(common.join("objects/00")).unwrap();
+        std::fs::create_dir_all(common.join("worktrees/wt-1")).unwrap();
+        std::fs::create_dir_all(common.join("logs/refs/heads")).unwrap();
+        std::fs::create_dir_all(common.join("hooks")).unwrap();
+
+        let budget = Arc::new(LinuxInotifyBudget::new(8));
+        let hub = Arc::new(CommonDirHub::with_budget(Arc::clone(&budget)));
+
+        let filter1 = EventFilter::new_with_common(
+            Some(&root),
+            vec![common.clone()],
+            Some(&common),
+            RefInterest::default(),
+            RecursiveMode::Recursive,
+        );
+        assert!(filter1.recursive());
+
+        let sub1 = hub
+            .subscribe_filter(
+                &common,
+                &filter1,
+                filter1.ref_interest(),
+                DEFAULT_REF_COALESCE_WINDOW,
+                true,
+            )
+            .expect("budget exhaustion degrades cleanly instead of failing startup");
+
+        if cfg!(target_os = "linux") {
+            assert!(
+                !filter1.recursive(),
+                "exceeding shared budget on deep refs/ tree must degrade filter to non-recursive"
+            );
+            let diag = sub1
+                .degradation()
+                .expect("InotifyWatchLimit diagnostic must be recorded on subscription");
+            assert_eq!(diag.kind, WatchDegradationKind::InotifyWatchLimit);
+            assert!(diag.fallback_non_recursive);
+            assert_eq!(hub.degradation_for(&common), Some(diag));
+            assert!(budget.used() <= budget.limit());
+
+            // A second subscriber joining the already-degraded common_dir also degrades.
+            let filter2 = EventFilter::new_with_common(
+                Some(&root),
+                vec![common.clone()],
+                Some(&common),
+                RefInterest::default(),
+                RecursiveMode::Recursive,
+            );
+            let _sub2 = hub
+                .subscribe_filter(
+                    &common,
+                    &filter2,
+                    filter2.ref_interest(),
+                    DEFAULT_REF_COALESCE_WINDOW,
+                    true,
+                )
+                .expect("late subscriber succeeds");
+            assert!(!filter2.recursive());
+        }
+
+        drop(sub1);
+        assert_eq!(budget.used(), 0);
     }
 }

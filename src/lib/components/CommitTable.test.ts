@@ -292,3 +292,20 @@ describe("CommitTable keyboard navigation inside scrolled slices", () => {
     expect(nextUp!).toBeGreaterThan(sliceStart * rowHeight - containerHeight);
   });
 });
+
+describe("CommitTable multi-commit selection and batch replay", () => {
+  it("tracks multi-selection state while preserving single-commit isSelected highlighting", () => {
+    expect(source).toContain("isSelected={currentId === row.id}");
+    expect(source).toContain("applyCommitSelection");
+    expect(source).toContain("orderedReplayCommitIds");
+    expect(source).toContain("pruneCommitSelection");
+    expect(source).toContain("isMultiSelected={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)}");
+    expect(source).toContain("batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id) ? orderedSelectedCommitIds : []}");
+  });
+
+  it("clears multi-selection on Escape and when the repository or filter changes", () => {
+    expect(source).toContain('event.key === "Escape" && selectedCommitIds.size > 1');
+    expect(source).toContain("clearMultiSelection()");
+    expect(source).toContain("path !== selectionRepoPath || signature !== selectionFilterSignature");
+  });
+});

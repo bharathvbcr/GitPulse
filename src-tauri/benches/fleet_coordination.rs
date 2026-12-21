@@ -28,9 +28,11 @@
 //!
 //! ## Competitor Adapter Contract (`GITPULSE_BENCH_COMPETITOR_CMD`)
 //!
-//! Setting `GITPULSE_BENCH_COMPETITOR_CMD` runs an optional local competitor comparator
-//! alongside the default arms (recorded via `Report::extend_unrecorded` so default CI runs
-//! remain completely hermetic and baseline rows never drift).
+//! Setting `GITPULSE_BENCH_COMPETITOR_CMD` interleaves an optional local competitor
+//! comparator inside the same `interleave(cases, rounds, warmup)` schedule as the
+//! core Waylode and plain-Git arms and serializes its rows under top-level
+//! `competitor_rows` (via `Report::extend_competitor`) so `rows` stays strictly
+//! reserved for the 6 gated core rows and `--strict-new` stays compatible.
 //!
 //! The command is invoked (splitting on whitespace without a shell, via `LockedSpawn`) with:
 //! `--adapter --repo <repo_path> --branches <N> --target fleet/target`
@@ -758,8 +760,10 @@ fn main() {
         waylode_git_procs.push(w_procs);
     }
 
-    // Build interleaved cases across all 10, 50, and 100-branch Waylode and plain-Git arms.
-    let mut cases: Vec<Case<'_>> = Vec::with_capacity(scales.len() * 2);
+    // Build interleaved cases across all 10, 50, and 100-branch Waylode, plain-Git,
+    // and (when configured) local plain-Git OSS competitor arms in one schedule.
+    let cases_per_scale = if competitor_cmd.is_some() { 3 } else { 2 };
+    let mut cases: Vec<Case<'_>> = Vec::with_capacity(scales.len() * cases_per_scale);
     for (idx, pair) in scales.iter().enumerate() {
         let n = pair.branches;
         let w_procs = waylode_git_procs[idx];
@@ -817,24 +821,14 @@ fn main() {
                 .metric("disk_bytes", p_disk)
                 .metric("noise_floor_ns", noise_floor_ns)
         }));
-    }
 
-    let rows = interleave(cases, rounds, warmup);
-    report.extend(rows);
-
-    // Optional gated local competitor adapter arm (never active in default runs).
-    if let Some(cmd) = competitor_cmd {
-        let mut comp_cases: Vec<Case<'_>> = Vec::with_capacity(scales.len());
-        for pair in &scales {
-            let n = pair.branches;
+        if let Some(ref cmd) = competitor_cmd {
             let cmd_clone = cmd.clone();
             let repo = pair.plain_git.repo_str().to_string();
             let base_sha = pair.plain_git.base_sha.clone();
             let main_dir = pair.plain_git.main.clone();
             let branches_arg = n.to_string();
-            let branches_u64 = n as u64;
-            let noise_floor_ns = pair.noise_floor_ns;
-            comp_cases.push(
+            cases.push(
                 Case::new(format!("competitor_{n}_branches"), move || {
                     reset_target_ref(&main_dir, &base_sha);
                     let mut parts = cmd_clone.split_whitespace();
@@ -886,6 +880,11 @@ fn main() {
                     } else {
                         process_rss_kib()
                     };
+                    let disk_bytes = if parsed.disk_bytes > 0.0 {
+                        parsed.disk_bytes
+                    } else {
+                        p_disk
+                    };
                     Sample::default()
                         .elapsed(elapsed)
                         .counter("branches", branches_u64)
@@ -898,14 +897,21 @@ fn main() {
                         )
                         .metric("cpu_ms", cpu_ms)
                         .metric("rss_kib", rss_kib)
-                        .metric("disk_bytes", parsed.disk_bytes)
+                        .metric("disk_bytes", disk_bytes)
                         .metric("noise_floor_ns", noise_floor_ns)
                 })
                 .ungated(),
             );
         }
-        let comp_rows = interleave(comp_cases, rounds, warmup);
-        report.extend_unrecorded(comp_rows);
+    }
+
+    let all_rows = interleave(cases, rounds, warmup);
+    let (comp_rows, core_rows): (Vec<_>, Vec<_>) = all_rows
+        .into_iter()
+        .partition(|row| row.name.starts_with("competitor_"));
+    report.extend(core_rows);
+    if !comp_rows.is_empty() {
+        report.extend_competitor(comp_rows);
     }
 
     report.finish();

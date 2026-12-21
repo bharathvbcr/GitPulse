@@ -68,18 +68,18 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 89 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 90 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 89 waylode_* + {} devmap_*",
+        "expected 90 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 89, "expected 89 waylode_* tools");
+    assert_eq!(own.len(), 90, "expected 90 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -101,11 +101,11 @@ fn expose_legacy_lists_all_75_deprecated_aliases_beside_canonical_87() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    let expected_canonical = 89 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 90 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
-        expected_canonical + 89,
-        "expected {expected_canonical} canonical + 89 legacy tools"
+        expected_canonical + 90,
+        "expected {expected_canonical} canonical + 90 legacy tools"
     );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
@@ -134,8 +134,8 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        89,
-        "expected 89 waylode_* tools with NO_DEVMAP=1"
+        90,
+        "expected 90 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     assert!(names.contains(&"waylode_insights".to_string()));
@@ -153,8 +153,8 @@ fn no_devmap_and_expose_legacy_combined_lists_150_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        178,
-        "expected 89 canonical waylode_* + 89 legacy gitpulse_* tools"
+        180,
+        "expected 90 canonical waylode_* + 90 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
 }

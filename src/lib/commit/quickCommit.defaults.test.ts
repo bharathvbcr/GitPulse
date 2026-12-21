@@ -4,18 +4,45 @@
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 
-const state = writable({
+const state = writable<{
+  currentPath: string | null;
+  generation: number;
+  currentBranch: string | null;
+  statuses: { is_conflicted: boolean }[];
+  selectedCommitSession?: string;
+}>({
   currentPath: "/r/app",
   generation: 4,
   currentBranch: "main",
   statuses: [{ is_conflicted: false }],
+  selectedCommitSession: "auto",
 });
+const terminalSessionsStore = writable<
+  Array<{
+    key: string;
+    repoPath: string;
+    label: string;
+    launcher?: string;
+    status: string;
+    sessionId?: string;
+    title?: string;
+    isActive?: boolean;
+    close: () => Promise<void>;
+  }>
+>([]);
 const commitDraft = writable("feat: draft");
 const fakeRepoStore = Object.assign(
   { subscribe: state.subscribe },
   {
     commitDraft,
-    quickCommit: vi.fn(async (_message: string) => ({ ok: true }) as const),
+    quickCommit: vi.fn(
+      async (
+        _message: string,
+        _allowSecrets?: boolean,
+        _noVerify?: boolean,
+        _sessionContext?: unknown,
+      ) => ({ ok: true }) as const,
+    ),
     setAmending: vi.fn(),
     setError: vi.fn(),
   },
@@ -24,6 +51,7 @@ const askText = vi.fn(async (_options: unknown) => "feat: typed" as string | nul
 
 vi.mock("../stores/repoStore", () => ({ repoStore: fakeRepoStore }));
 vi.mock("../stores/modalStore", () => ({ askText: (options: unknown) => askText(options) }));
+vi.mock("../terminal/sessionRegistry", () => ({ terminalSessions: terminalSessionsStore }));
 
 const { defaultQuickCommitDeps, promptQuickCommit } = await import("./quickCommit");
 
@@ -33,6 +61,14 @@ beforeEach(() => {
   fakeRepoStore.setError.mockClear();
   askText.mockClear();
   commitDraft.set("feat: draft");
+  state.set({
+    currentPath: "/r/app",
+    generation: 4,
+    currentBranch: "main",
+    statuses: [{ is_conflicted: false }],
+    selectedCommitSession: "auto",
+  });
+  terminalSessionsStore.set([]);
 });
 
 describe("the real dependencies behind Quick Commit", () => {
@@ -81,5 +117,53 @@ describe("the real dependencies behind Quick Commit", () => {
     expect(outcome).toEqual({ ok: false });
     expect(fakeRepoStore.quickCommit).not.toHaveBeenCalled();
     expect(get(commitDraft)).toBe("feat: draft");
+  });
+
+  it("forwards the selected checkout sessionContext on quickCommit and honors unattributed override", async () => {
+    terminalSessionsStore.set([
+      {
+        key: "t1",
+        repoPath: "/r/app",
+        label: "Claude",
+        launcher: "claude",
+        status: "running",
+        sessionId: "sess-quick-1",
+        title: "add feature",
+        isActive: true,
+        close: async () => {},
+      },
+      {
+        key: "t2",
+        repoPath: "/r/app",
+        label: "Codex",
+        launcher: "codex",
+        status: "running",
+        sessionId: "sess-quick-2",
+        title: "fix tests",
+        isActive: false,
+        close: async () => {},
+      },
+    ]);
+
+    await promptQuickCommit();
+    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", false, false, {
+      sessionId: "sess-quick-1",
+      actorKind: "claude",
+      summary: "add feature",
+    });
+
+    fakeRepoStore.quickCommit.mockClear();
+    state.update((s) => ({ ...s, selectedCommitSession: "sess-quick-2" }));
+    await promptQuickCommit();
+    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed", false, false, {
+      sessionId: "sess-quick-2",
+      actorKind: "codex",
+      summary: "fix tests",
+    });
+
+    fakeRepoStore.quickCommit.mockClear();
+    state.update((s) => ({ ...s, selectedCommitSession: "unattributed" }));
+    await promptQuickCommit();
+    expect(fakeRepoStore.quickCommit).toHaveBeenCalledWith("feat: typed");
   });
 });

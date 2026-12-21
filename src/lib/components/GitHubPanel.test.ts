@@ -134,6 +134,13 @@ describe("GitHubPanel's issue, outgoing and release additions", () => {
     expect(source).toContain("runs={runs}");
   });
 
+  it("mounts unified repo-level Merge Queue & Orchestration sharing PrOrderReport state", () => {
+    expect(source).toContain('data-testid="repo-merge-queue-orchestration"');
+    expect(source).toContain("<PrOrchestrationPanel");
+    expect(source).toContain("sharedPrOrder={prOrder}");
+    expect(source).toContain("onRefreshPrOrder={loadPrOrder}");
+  });
+
   it("wires batch PR triage, risk chips, risk sorting, and pre-creation branch triage", () => {
     expect(source).toContain("runPrTriageBatch(");
     expect(source).toContain('data-testid="pr-sort-control"');

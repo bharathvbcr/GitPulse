@@ -16,8 +16,8 @@ use waylode_lib::runner::cloud::{
     CloudInitProvisioner, OciProvisioner,
 };
 use waylode_lib::runner::provision::{
-    BudgetCapConfig, ProvisionRequest, Provisioner, Registration, Teardown, PROVIDER_CLOUD_INIT,
-    PROVIDER_OCI_LOCAL, PROVIDER_OCI_REMOTE,
+    BudgetCapConfig, ProvisionRequest, Provisioner, Registration, RunnerTransport, Teardown,
+    PROVIDER_CLOUD_INIT, PROVIDER_OCI_LOCAL, PROVIDER_OCI_REMOTE,
 };
 use waylode_lib::runner::registry::{self, RunnersFile};
 use waylode_lib::runner::service::{Deps, RunnerService};
@@ -86,7 +86,8 @@ fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
                shift\n\
              done\n\
              printf '%s\\n' '{key}' > '{state}'/\"$cname\"\n\
-             printf 'cid-%s\\n' \"$cname\"\n\
+             printf '%s\\n' \"$cname\" > '{state}'/\"$(printf 'abc%061d' 0)\"\n\
+             printf 'abc%061d\\n' 0\n\
              ;;\n\
            exec)\n\
              cname=\"${{1:-}}\"\n\
@@ -103,6 +104,9 @@ fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
                printf 'Error: No such container: %s\\n' \"$cname\" >&2\n\
                exit 1\n\
              fi\n\
+             case \"$cname\" in\n\
+               abc*) rm -f '{state}'/\"$(cat '{state}'/\"$cname\")\" ;;\n\
+             esac\n\
              rm -f '{state}'/\"$cname\"\n\
              printf '%s\\n' \"$cname\"\n\
              ;;\n\
@@ -129,6 +133,7 @@ fn registration_port_defaults_to_22_and_validates_bounds() {
         port: None,
         identity_file: "/home/dev/.ssh/id_ed25519".into(),
         host_public_key: GOOD_KEY.into(),
+        transport: RunnerTransport::Ssh,
     };
     assert_eq!(reg.effective_port(), 22);
     assert!(reg.validate().is_ok());
@@ -198,19 +203,32 @@ fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
 
 #[cfg(unix)]
 #[test]
-fn oci_provisioner_executes_podman_and_docker_and_pins_port_in_ssh_config() {
+fn oci_provisioner_runs_podman_exec_locally_and_oci_remote_over_pinned_ssh() {
     let _serial = common::env::env_serial();
     let (dir, state, id_file) = setup_state_dir();
     let rt_dir = dir.path().join("bin");
     std::fs::create_dir_all(&rt_dir).unwrap();
     let podman_log = write_fake_oci_binary(&rt_dir, "podman", GOOD_KEY);
-    let docker_log = write_fake_oci_binary(&rt_dir, "docker", GOOD_KEY);
+    let ssh_log = rt_dir.join("ssh.log");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ssh_bin = rt_dir.join("ssh");
+        std::fs::write(
+            &ssh_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                ssh_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
 
     let old_path = std::env::var("PATH").unwrap_or_default();
     let _path_guard =
         common::env::bind_env(&_serial).set("PATH", format!("{}:{old_path}", rt_dir.display()));
 
-    // 1. oci_local with podman through RunnerService
+    // 1. oci_local with podman through RunnerService uses OciExec transport (no ssh_config / known_hosts).
     let local_cfg = CloudConfig {
         version: 1,
         provider: PROVIDER_OCI_LOCAL.into(),
@@ -218,7 +236,7 @@ fn oci_provisioner_executes_podman_and_docker_and_pins_port_in_ssh_config() {
         profile: None,
         owner_tag: "team:infra".into(),
         monthly_budget_cap_cents: 0,
-        identity_file: Some(id_file.clone()),
+        identity_file: None,
         user: Some("waylode".into()),
         arch: Some("x86_64".into()),
         subnet_id: None,
@@ -258,52 +276,85 @@ fn oci_provisioner_executes_podman_and_docker_and_pins_port_in_ssh_config() {
         .into_iter()
         .find(|r| r.id == view.id)
         .unwrap();
-    let port: u16 = stored.target.rsplit_once(':').unwrap().1.parse().unwrap();
-    assert_ne!(port, 22);
-
-    let ssh_cfg = std::fs::read_to_string(stored.ssh.config_file.as_deref().unwrap()).unwrap();
-    let known_hosts =
-        std::fs::read_to_string(stored.ssh.known_hosts_file.as_deref().unwrap()).unwrap();
-    assert!(ssh_cfg.contains(&format!("Port {port}")), "{ssh_cfg}");
-    assert!(
-        known_hosts.starts_with(&format!("[127.0.0.1]:{port} {GOOD_KEY}")),
-        "{known_hosts}"
+    let pinned_id = format!("abc{}", "0".repeat(61));
+    assert_eq!(stored.target, format!("podman://{pinned_id}"));
+    assert_eq!(stored.ssh.config_file, None);
+    assert_eq!(stored.ssh.known_hosts_file, None);
+    assert_eq!(
+        stored.transport,
+        RunnerTransport::OciExec {
+            runtime: "podman".into(),
+            container: pinned_id.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        }
     );
 
     let plog = std::fs::read_to_string(&podman_log).unwrap();
-    assert!(
-        plog.contains(&format!("-p 127.0.0.1:{port}:2222")),
-        "{plog}"
-    );
-    assert!(
-        plog.contains(&format!("-v {id_file}.pub:/run/waylode/authorized_keys:ro")),
-        "{plog}"
-    );
+    assert!(plog.contains("run -d --name waylode-oci-local-1"), "{plog}");
+    assert!(plog.contains(":/home/waylode/workspace"), "{plog}");
+    assert!(plog.contains("sleep infinity"), "{plog}");
 
     let resource_id = stored.provisioner.unwrap().resource_id;
     assert_eq!(oci_local.teardown(&resource_id), Teardown::Destroyed);
     assert_eq!(oci_local.teardown(&resource_id), Teardown::AlreadyGone);
 
-    // 2. oci_remote with docker
+    // 2. oci_remote: ssh to the host with its key pinned, then the runtime's
+    //    `run` there, nothing published; the container is pinned by the ID the
+    //    host printed and removed by that ID over the same pin.
+    let hosts = dir.path().join("hosts");
+    let fake_ssh = hosts.join("fake-ssh");
+    let machine = hosts.join("runners").join("oci-remote-1");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        for (path, body) in [
+            (&fake_ssh, include_str!("../src/runner/testdata/fake-ssh")),
+            (
+                &machine.join("bin/docker"),
+                include_str!("../src/runner/testdata/fake-oci-runtime"),
+            ),
+        ] {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, body).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    std::fs::create_dir_all(machine.join("home")).unwrap();
+    std::fs::write(machine.join("hostkey"), GOOD_KEY).unwrap();
     let mut remote_cfg = local_cfg.clone();
     remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
     remote_cfg.endpoint = Some("oci-host.internal".into());
+    remote_cfg.identity_file = Some(id_file);
+    remote_cfg.host_public_key = Some(GOOD_KEY.into());
     remote_cfg.oci_runtime = Some("docker".into());
     save_config(&config_path(&state), &remote_cfg).unwrap();
 
-    let oci_remote = OciProvisioner::new(state.clone(), true);
-    let remote_out = oci_remote.provision(&sample_req("oci-remote-1")).unwrap();
-    assert_eq!(remote_out.registration.host, "oci-host.internal");
-    assert_eq!(remote_out.registration.port, Some(2222));
-    assert_eq!(remote_out.registration.host_public_key, GOOD_KEY);
-    let dlog = std::fs::read_to_string(&docker_log).unwrap();
-    assert!(dlog.contains("-p 2222:2222"), "{dlog}");
+    let oci_remote = OciProvisioner::new(state.clone(), true).with_ssh(fake_ssh);
+    let out = oci_remote.provision(&sample_req("oci-remote-1")).unwrap();
+    let RunnerTransport::OciRemoteExec {
+        runtime, container, ..
+    } = &out.registration.transport
+    else {
+        panic!("oci_remote registered {:?}", out.registration.transport);
+    };
+    assert_eq!(runtime, "docker");
+    assert_eq!(container.len(), 64);
     assert_eq!(
-        oci_remote.teardown(&remote_out.resource_id),
-        Teardown::Destroyed
+        out.resource_id,
+        format!("oci-remote/local/oci-remote-1/docker/{container}")
     );
-    assert_eq!(
-        oci_remote.teardown(&remote_out.resource_id),
-        Teardown::AlreadyGone
+    let runtime_log = std::fs::read_to_string(machine.join("runtime.log")).unwrap();
+    assert!(
+        runtime_log.starts_with("docker [run] [-d] [--name] [waylode-oci-remote-1] ["),
+        "{runtime_log}"
+    );
+    assert!(!runtime_log.contains("[-p]") && !runtime_log.contains("--publish"));
+    assert_eq!(oci_remote.teardown(&out.resource_id), Teardown::Destroyed);
+    assert!(std::fs::read_to_string(machine.join("runtime.log"))
+        .unwrap()
+        .ends_with(&format!("docker [rm] [-f] [{container}]\n")));
+    assert!(
+        !ssh_log.exists(),
+        "the ssh on PATH was used instead of the provisioner's"
     );
 }

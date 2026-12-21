@@ -6,7 +6,9 @@ use crate::engine::git_cli::{
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
     resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
-use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
+use crate::engine::git_reader::{
+    config_entries_fresh, config_snapshot, config_snapshot_fresh, ConfigEntry,
+};
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
@@ -1275,6 +1277,15 @@ pub(crate) fn record_commit_session_note(
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
+    /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
+    pub fn hydrate_trailer_session_notes(
+        repo_path: &str,
+        max_commits: Option<usize>,
+    ) -> Result<crate::engine::provenance::TrailerHydrationReport, CommandError> {
+        crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
+    }
+
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         Self::change_index_with(repo_path, &[file_path.into()], IndexAction::Stage, |_| {
             Ok(())
@@ -2660,6 +2671,39 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for `branch -f <name> <target>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::force_move_branch`] so the judged
+    /// line is always the line that executes.
+    pub fn force_move_branch_argv(
+        branch_name: &str,
+        target: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        validate_oid_or_revision(target)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            "-f".into(),
+            branch_name.into(),
+            target.into(),
+        ])
+    }
+
+    /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::create_orphan_branch`] so the
+    /// judged line is always the line that executes.
+    pub fn create_orphan_branch_argv(branch_name: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        Ok(vec![
+            "git".into(),
+            "switch".into(),
+            "--orphan".into(),
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `apply --cached --unidiff-zero --recount -`: the line
     /// both selective stage and selective unstage judge and
     /// [`Self::apply_patch_to_index`] runs. It takes no input, so there is
@@ -3203,6 +3247,97 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::clear_stack_metadata(&repo, old_name)?;
         }
         Ok(())
+    }
+
+    /// Force-moves an unchecked-out local branch to `target` via `git branch -f`,
+    /// recording a pre-operation undo snapshot before acquiring `repo_mutation_lock`.
+    ///
+    /// Refuses branches checked out in the main or any linked worktree (directing
+    /// callers to `Reset Branch Here`), clears stale stack metadata for the moved
+    /// branch, and returns the branch's previous tip SHA so callers can offer an
+    /// immediate undo action.
+    pub fn force_move_branch(
+        repo_path: &str,
+        branch_name: &str,
+        target: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::force_move_branch_argv(branch_name, target)?;
+        // A branch the owner kept (`waylode.lockedBranch`, `archive/`) or one of
+        // the never-deleted trunk names is not rewritten by a click: its tip is
+        // what the protection exists to keep. An unreadable locked-branch config
+        // is an error from `check_branch_locked_in`, so this refuses rather than
+        // guesses. Both refusals come before the snapshot, so a refused move
+        // leaves no undo entry behind.
+        if crate::engine::deadbranch::DEFAULT_PROTECTED_BRANCHES.contains(&branch_name) {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is a protected branch. Use Reset Branch Here on a checkout of it instead."
+            )
+            .into());
+        }
+        if crate::engine::worktree::check_branch_locked_in(&repo, branch_name)?.is_some() {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is locked-in ({} or archive/)",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY
+            )
+            .into());
+        }
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so it
+        // must run before we lock `repo_mutation_lock` to avoid deadlocking.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_checked_out_in_any_worktree(&repo, branch_name)? {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is checked out in a worktree. Use Reset Branch Here to move the checked-out branch."
+            )
+            .into());
+        }
+        let old_tip = git_text(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch_name}"),
+            ],
+        )?
+        .trim()
+        .to_string();
+        validate_oid(&old_tip)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Ok(old_tip)
+    }
+
+    /// Creates and switches to an unborn orphan branch via `git switch --orphan`.
+    ///
+    /// Acquires `worktree_mutation_lock`, records a pre-operation undo snapshot
+    /// before locking `repo_mutation_lock` (respecting the canonical
+    /// `worktree_mutation_lock` -> `repo_mutation_lock` tier order), runs
+    /// `git switch --orphan`, clears any stale stack metadata for `branch_name`,
+    /// and returns the resulting [`CheckoutOutcome`].
+    pub fn create_orphan_branch(
+        repo_path: &str,
+        branch_name: &str,
+    ) -> Result<CheckoutOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::create_orphan_branch_argv(branch_name)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so call
+        // it while holding only `worktree_mutation_lock`.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Self::checkout_outcome(&repo)
     }
 
     pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
@@ -3981,6 +4116,317 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn pull_rebase_config(repo_path: &str) -> Result<Option<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::config_value(&repo, "pull.rebase")
+    }
+
+    /// Maximum size of `$GIT_COMMON_DIR/info/exclude` read or written through
+    /// the UI (1 MiB, matching `devmap::init::EXCLUDE_READ_CAP`).
+    pub const GIT_EXCLUDE_CAP: usize = 1024 * 1024;
+
+    /// Maximum byte length for a local Git config value written through the UI.
+    const MAX_CONFIG_VALUE_BYTES: usize = 4096;
+
+    /// The only local Git config keys the repository panel may set or unset,
+    /// each with the values it may write (`None`: validated free text).
+    ///
+    /// An allowlist, not a denylist: Git keeps adding keys that run a program
+    /// (`core.alternateRefsCommand`, `pager.<cmd>`, `interactive.diffFilter`,
+    /// `gpg.ssh.defaultKeyCommand`, `<tool>.path`, `submodule.<name>.update`)
+    /// or that redirect a remote and the credentials sent to it
+    /// (`remote.<name>.url`, `url.<base>.insteadOf`, `http.proxy`,
+    /// `protocol.<name>.allow`), and a list of known-bad keys misses the next
+    /// one. Every key here names no program and changes no transport, so a
+    /// write through this panel can never make Git run code or move where it
+    /// connects. Locked-in branch keys (`waylode.lockedBranch`) are not here
+    /// either: unsetting one would strip a branch's protection.
+    pub const REPO_CONFIG_EDITABLE: &[(&str, Option<&[&str]>)] = &[
+        (
+            "pull.rebase",
+            Some(&["true", "false", "merges", "interactive"]),
+        ),
+        ("fetch.prune", Some(&["true", "false"])),
+        ("core.autocrlf", Some(&["true", "false", "input"])),
+        ("rerere.enabled", Some(&["true", "false"])),
+        ("user.name", None),
+        ("user.email", None),
+    ];
+
+    /// Validates a Git config key for local editing against
+    /// [`Self::REPO_CONFIG_EDITABLE`] and returns its canonical spelling.
+    /// Every other key is refused before any Git process starts.
+    pub fn validate_repo_config_key(raw_key: &str) -> Result<String, CommandError> {
+        let key = raw_key.trim();
+        if key.is_empty() || key.len() > 256 {
+            return Err("Config key must be between 1 and 256 characters".into());
+        }
+        if !key.is_ascii() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Config key cannot contain whitespace or control characters".into());
+        }
+        let lower = key.to_ascii_lowercase();
+        match Self::REPO_CONFIG_EDITABLE
+            .iter()
+            .find(|(allowed, _)| *allowed == lower)
+        {
+            Some((allowed, _)) => Ok((*allowed).to_string()),
+            None => Err(format!(
+                "Editing `{key}` is not permitted from the UI: only {} can be changed here",
+                Self::REPO_CONFIG_EDITABLE
+                    .iter()
+                    .map(|(k, _)| *k)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            )
+            .into()),
+        }
+    }
+
+    /// Validates a local Git config value before it is passed to `git config`:
+    /// an enumerated key takes only one of its listed values, and
+    /// `user.name` / `user.email` take a bounded printable name or address.
+    pub fn validate_repo_config_value(key: &str, value: &str) -> Result<String, CommandError> {
+        if value.len() > Self::MAX_CONFIG_VALUE_BYTES {
+            return Err(format!(
+                "Config value exceeds {} byte limit",
+                Self::MAX_CONFIG_VALUE_BYTES
+            )
+            .into());
+        }
+        if value.chars().any(char::is_control) {
+            return Err("Config value cannot contain control characters".into());
+        }
+        let key = Self::validate_repo_config_key(key)?;
+        let allowed_values = Self::REPO_CONFIG_EDITABLE
+            .iter()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, values)| *values);
+        if let Some(values) = allowed_values {
+            let trimmed = value.trim();
+            return match values.iter().find(|v| **v == trimmed) {
+                Some(v) => Ok((*v).to_string()),
+                None => Err(format!("{key} must be one of: {}", values.join(", ")).into()),
+            };
+        }
+        if key == "user.name" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 {
+                return Err("Enter a name of 1 to 256 printable characters".into());
+            }
+            if trimmed.contains(['<', '>']) {
+                return Err("A name cannot contain < or >".into());
+            }
+            return Ok(trimmed.to_string());
+        }
+        if key == "user.email" {
+            let trimmed = value.trim();
+            let valid_email = trimmed.len() <= 320
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
+                && trimmed
+                    .rsplit_once('@')
+                    .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+            if !valid_email {
+                return Err("Enter an email address such as you@example.org".into());
+            }
+            return Ok(trimmed.to_string());
+        }
+        // An editable key with neither a value list nor a validator above is a
+        // table entry nobody finished: refuse it rather than write free text.
+        Err(format!("{key} has no value validator").into())
+    }
+
+    /// Exact argv [`Self::set_repo_config_value`] runs, shared with the policy gate.
+    pub fn set_repo_config_argv(key: &str, value: &str) -> Vec<String> {
+        vec![
+            "git".to_string(),
+            "config".to_string(),
+            "--local".to_string(),
+            key.to_string(),
+            value.to_string(),
+        ]
+    }
+
+    /// Exact argv [`Self::unset_repo_config_value`] runs, shared with the policy gate.
+    pub fn unset_repo_config_argv(key: &str) -> Vec<String> {
+        vec![
+            "git".to_string(),
+            "config".to_string(),
+            "--local".to_string(),
+            "--unset-all".to_string(),
+            key.to_string(),
+        ]
+    }
+
+    /// Effective Git configuration entries for `repo_path` with their scopes.
+    pub fn list_repo_config(repo_path: &str) -> Result<Vec<ConfigEntry>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        config_entries_fresh(&repo)
+    }
+
+    /// Sets a validated local Git config key under the repository mutation lock.
+    pub fn set_repo_config_value(
+        repo_path: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let key = Self::validate_repo_config_key(key)?;
+        let value = Self::validate_repo_config_value(&key, value)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::set_repo_config_argv(&key, &value);
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        git_text(&repo, &args)?;
+        Ok(())
+    }
+
+    /// Unsets a validated local Git config key under the repository mutation lock.
+    /// Treats an already-unset key (exit code 5) as a no-op.
+    pub fn unset_repo_config_value(repo_path: &str, key: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let key = Self::validate_repo_config_key(key)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::unset_repo_config_argv(&key);
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        let run = git_captured(&repo, &args)?;
+        match run.status_code {
+            0 | 5 => Ok(()),
+            code => Err(format!(
+                "git config --local --unset-all {key} exited {code}: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            )
+            .into()),
+        }
+    }
+
+    /// Reads `$GIT_COMMON_DIR/info/exclude`, returning empty text when absent.
+    /// Refuses symlinks, files over [`Self::GIT_EXCLUDE_CAP`], and non-UTF-8 content
+    /// without truncating or modifying the file.
+    pub fn read_git_exclude(repo_path: &str) -> Result<String, CommandError> {
+        use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+        let repo = validate_repo(repo_path)?;
+        let common = resolve_git_common_dir(&repo)?;
+        let info_dir = common.join("info");
+        match std::fs::symlink_metadata(&info_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Refusing {} because it is not a real directory",
+                    info_dir.display()
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(String::new());
+            }
+            Err(err) => {
+                return Err(format!("Failed to stat {}: {err}", info_dir.display()).into());
+            }
+        }
+        let exclude = info_dir.join("exclude");
+        let buf = match read_bounded_nofollow(&exclude, Self::GIT_EXCLUDE_CAP) {
+            Ok(buf) => buf,
+            Err(BoundedRead::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(String::new());
+            }
+            Err(BoundedRead::NotRegular) => {
+                return Err(
+                    format!("Refusing non-regular exclude file {}", exclude.display()).into(),
+                );
+            }
+            Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
+                return Err(format!(
+                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    exclude.display(),
+                    Self::GIT_EXCLUDE_CAP
+                )
+                .into());
+            }
+            Err(BoundedRead::Io(err)) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(
+                        format!("Refusing symlinked exclude file {}", exclude.display()).into(),
+                    );
+                }
+                return Err(format!("Failed to read {}: {err}", exclude.display()).into());
+            }
+        };
+        String::from_utf8(buf).map_err(|_| {
+            CommandError::from(format!(
+                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                exclude.display()
+            ))
+        })
+    }
+
+    /// Atomically writes `$GIT_COMMON_DIR/info/exclude` under the repository
+    /// mutation lock, creating `info/` if missing and refusing symlinks or
+    /// payloads exceeding [`Self::GIT_EXCLUDE_CAP`].
+    pub fn write_git_exclude(repo_path: &str, content: &str) -> Result<(), CommandError> {
+        use std::io::Write;
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if content.len() > Self::GIT_EXCLUDE_CAP {
+            return Err(format!(
+                "Exclude content exceeds {} byte limit",
+                Self::GIT_EXCLUDE_CAP
+            )
+            .into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let common = resolve_git_common_dir(&repo)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let info_dir = common.join("info");
+        match std::fs::symlink_metadata(&info_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Refusing {} because it is not a real directory",
+                    info_dir.display()
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&info_dir).map_err(|e| {
+                    CommandError::from(format!("Failed to create {}: {e}", info_dir.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(format!("Failed to stat {}: {err}", info_dir.display()).into());
+            }
+        }
+        let exclude = info_dir.join("exclude");
+        if let Ok(meta) = std::fs::symlink_metadata(&exclude) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(
+                    format!("Refusing non-regular exclude file {}", exclude.display()).into(),
+                );
+            }
+        }
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = info_dir.join(format!("exclude.{}.{seq}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &exclude)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write {}: {err}", exclude.display()).into());
+        }
+        Ok(())
     }
 
     /// Arguments after `git` for a push. The command gate judges this exact
@@ -4895,6 +5341,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &'a str,
         commits: &'a [String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Vec<&'a str> {
         let mut argv = vec!["git", subcommand];
         if no_commit {
@@ -4904,6 +5351,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
             argv.push("--no-edit");
+            // `-x` appends `(cherry picked from commit <sha>)` to the commit
+            // message; only valid when cherry-picking and recording a commit.
+            if subcommand == "cherry-pick" && record_origin {
+                argv.push("-x");
+            }
         }
         for commit in commits {
             argv.push(commit.as_str());
@@ -4934,6 +5386,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// Replays `commits` onto the current branch.
     ///
+    /// When `record_origin` is true, passes `-x` so git appends
+    /// `(cherry picked from commit <sha>)` to each resulting commit message.
+    /// Combining `record_origin` with `no_commit` is rejected rather than
+    /// silently dropping provenance.
+    ///
     /// A conflict leaves the repository parked mid-cherry-pick, which is a
     /// legitimate outcome rather than a corruption: `repo_op` detects it and
     /// the banner offers continue/skip/abort. The error therefore reports the
@@ -4943,8 +5400,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        if record_origin && no_commit {
+            return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
+        }
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4954,7 +5415,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, false)
     }
 
     fn replay(
@@ -4962,6 +5423,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
@@ -4975,7 +5437,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
         git_text(&repo, &argv[1..])
     }
 
@@ -8403,7 +8865,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
         );
         assert_refused(
             dir.path(),
@@ -8465,7 +8927,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -10316,6 +10778,83 @@ mod tests {
         .trim()
         .parse()
         .unwrap()
+    }
+
+    #[test]
+    fn replay_argv_emits_origin_flag_only_for_cherry_pick_commits() {
+        let commits = vec!["1111111".to_string(), "2222222".to_string()];
+
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "1111111",
+                "2222222"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, false, true),
+            vec!["git", "revert", "--no-edit", "1111111", "2222222"]
+        );
+    }
+
+    #[test]
+    fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
+        let (dir, _base, commits) = feature_ahead_of_main(1);
+        let repo = dir.path().to_str().unwrap();
+        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+            .expect_err("record_origin with no_commit must be rejected");
+        assert!(
+            err.message().contains("-x") && err.message().contains("--no-commit"),
+            "unexpected error message: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn cherry_pick_with_record_origin_writes_trailer_and_replays_batch_oldest_first() {
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        let repo = dir.path().to_str().unwrap();
+        // Switch back to main at `base` so all 3 feature commits can be replayed cleanly.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        assert_eq!(head_oid(&dir), base);
+
+        GitWriter::cherry_pick(repo, &commits, false, true)
+            .expect("oldest-first batch cherry-pick with -x should land cleanly");
+
+        let replayed: Vec<String> = git_text(
+            dir.path(),
+            &["rev-list", "--reverse", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(replayed.len(), 3);
+
+        for (index, (replayed_oid, source_oid)) in replayed.iter().zip(commits.iter()).enumerate() {
+            let body = git_text(dir.path(), &["log", "-1", "--format=%B", replayed_oid]).unwrap();
+            let expected_trailer = format!("(cherry picked from commit {source_oid})");
+            assert!(
+                body.contains(&expected_trailer),
+                "commit {index} missing origin trailer {expected_trailer:?}: {body:?}"
+            );
+            assert!(
+                dir.path().join(format!("f{index:02}.txt")).exists(),
+                "expected file f{index:02}.txt from commit {index}"
+            );
+        }
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits
@@ -14819,6 +15358,664 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    fn init_config_test_repo() -> tempfile::TempDir {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git init");
+        assert!(out.status.success());
+        crate::test_support::trust_repo(dir.path());
+        std::fs::write(dir.path().join("tracked.txt"), "base\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "add",
+                "--",
+                "tracked.txt",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git add");
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git commit");
+        assert!(commit.status.success());
+        dir
+    }
+
+    #[test]
+    fn repo_config_lists_sets_unsets_and_rejects_blocked_keys() {
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+
+        // Blocked executable, hook, and credential keys must be refused before spawning git.
+        for blocked in [
+            "core.hooksPath",
+            "core.sshCommand",
+            "core.fsmonitor",
+            "credential.helper",
+            "credential.https://example.com.helper",
+            "alias.co",
+            "filter.lfs.clean",
+            "diff.custom.textconv",
+            "merge.custom.driver",
+            "include.path",
+            "includeIf.gitdir:/tmp/.path",
+            "gpg.program",
+            // Keys a denylist of known program-runners missed: each runs a
+            // program or redirects where Git connects and sends credentials.
+            "core.alternateRefsCommand",
+            "core.worktree",
+            "pager.log",
+            "interactive.diffFilter",
+            "gpg.ssh.defaultKeyCommand",
+            "mergetool.x.path",
+            "difftool.x.path",
+            "browser.x.path",
+            "submodule.x.update",
+            "remote.origin.url",
+            "remote.origin.vcs",
+            "remote.origin.proxy",
+            "protocol.ext.allow",
+            "url.https://evil.example/.insteadOf",
+            "http.proxy",
+            "hook.pre-commit.command",
+            "sendemail.toCmd",
+            "waylode.lockedBranch",
+            "gitpulse.lockedBranch",
+        ] {
+            let set_err = GitWriter::set_repo_config_value(path, blocked, "echo pwned")
+                .expect_err("blocked key must fail on set");
+            assert!(
+                set_err.message().contains("not permitted"),
+                "{blocked}: {set_err:?}"
+            );
+            let unset_err = GitWriter::unset_repo_config_value(path, blocked)
+                .expect_err("blocked key must fail on unset");
+            assert!(
+                unset_err.message().contains("not permitted"),
+                "{blocked}: {unset_err:?}"
+            );
+        }
+
+        // An allowlisted key takes only its listed values.
+        for (key, value) in [
+            ("pull.rebase", "sh -c x"),
+            ("fetch.prune", "!touch /tmp/pwned"),
+            ("core.autocrlf", "yes please"),
+            ("rerere.enabled", ""),
+        ] {
+            let err = GitWriter::set_repo_config_value(path, key, value)
+                .expect_err("an unlisted value must be refused");
+            assert!(
+                err.message().contains("must be one of"),
+                "{key}={value}: {err:?}"
+            );
+        }
+        assert!(
+            !std::fs::read_to_string(dir.path().join(".git").join("config"))
+                .unwrap()
+                .contains("pwned"),
+            "no refused key or value reached the config file"
+        );
+
+        // Setting and reading curated local keys.
+        GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "fetch.prune", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "rerere.enabled", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "user.name", "Ada Lovelace").unwrap();
+        GitWriter::set_repo_config_value(path, "user.email", "ada@example.org").unwrap();
+
+        let entries = GitWriter::list_repo_config(path).unwrap();
+        let find_local = |k: &str| {
+            entries
+                .iter()
+                .rev()
+                .find(|e| e.scope == crate::engine::git_reader::ConfigScope::Local && e.key == k)
+                .map(|e| e.value.as_str())
+        };
+        assert_eq!(find_local("pull.rebase"), Some("true"));
+        assert_eq!(find_local("fetch.prune"), Some("true"));
+        assert_eq!(find_local("rerere.enabled"), Some("true"));
+        assert_eq!(find_local("user.name"), Some("Ada Lovelace"));
+        assert_eq!(find_local("user.email"), Some("ada@example.org"));
+
+        // Unsetting removes the local override, and a second unset is an idempotent no-op.
+        GitWriter::unset_repo_config_value(path, "pull.rebase").unwrap();
+        GitWriter::unset_repo_config_value(path, "pull.rebase").unwrap();
+        let after = GitWriter::list_repo_config(path).unwrap();
+        assert!(
+            !after.iter().any(|e| {
+                e.scope == crate::engine::git_reader::ConfigScope::Local && e.key == "pull.rebase"
+            }),
+            "pull.rebase local override should be removed"
+        );
+    }
+
+    /// Every value the panel can write keeps an inert repository inert, except
+    /// `rerere.enabled`, which names no program but is not on the inert
+    /// allowlist (writing it means the next admission asks a person instead of
+    /// admitting the repository as inert: stricter, never looser).
+    #[cfg(unix)]
+    #[test]
+    fn every_editable_repo_config_value_names_no_program() {
+        for (key, values) in GitWriter::REPO_CONFIG_EDITABLE {
+            if *key == "rerere.enabled" {
+                continue;
+            }
+            let (section, name) = key.split_once('.').expect("section.key");
+            let samples: Vec<&str> = match values {
+                Some(values) => values.to_vec(),
+                None => vec!["Ada Lovelace", "ada@example.org"],
+            };
+            for value in samples {
+                crate::repository_trust::inert_config_allowed(section, None, name, Some(value))
+                    .unwrap_or_else(|e| panic!("{key}={value} is not inert: {e}"));
+            }
+        }
+    }
+
+    #[test]
+    fn git_exclude_reads_writes_worktrees_and_enforces_safety_caps() {
+        use crate::procguard::LockedSpawn;
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+
+        // Missing info/exclude (and missing info/ dir) reads as empty string and creates info/ on save.
+        let info_dir = dir.path().join(".git").join("info");
+        let _ = std::fs::remove_dir_all(&info_dir);
+        assert_eq!(GitWriter::read_git_exclude(path).unwrap(), "");
+
+        GitWriter::write_git_exclude(path, "*.local\n.env.secret\n").unwrap();
+        assert_eq!(
+            GitWriter::read_git_exclude(path).unwrap(),
+            "*.local\n.env.secret\n"
+        );
+
+        // Linked worktree shares $GIT_COMMON_DIR/info/exclude.
+        let host = tempfile::TempDir::new().unwrap();
+        let linked = host.path().join("linked-wt");
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                linked.to_str().unwrap(),
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        crate::test_support::trust_repo(&linked);
+        let linked_path = linked.to_str().unwrap();
+
+        assert_eq!(
+            GitWriter::read_git_exclude(linked_path).unwrap(),
+            "*.local\n.env.secret\n"
+        );
+        GitWriter::write_git_exclude(linked_path, "*.local\nfrom-worktree/\n").unwrap();
+        assert_eq!(
+            GitWriter::read_git_exclude(path).unwrap(),
+            "*.local\nfrom-worktree/\n"
+        );
+
+        // Non-UTF-8 content is refused without truncating user data.
+        let exclude_file = info_dir.join("exclude");
+        let invalid_bytes = vec![0xff, 0xfe, b'\n'];
+        std::fs::write(&exclude_file, &invalid_bytes).unwrap();
+        let utf8_err = GitWriter::read_git_exclude(path).expect_err("non-UTF-8 must fail");
+        assert!(utf8_err.message().contains("UTF-8"), "{utf8_err:?}");
+        assert_eq!(std::fs::read(&exclude_file).unwrap(), invalid_bytes);
+
+        // Over 1 MiB file is refused without truncating user data.
+        let oversized = vec![b'a'; GitWriter::GIT_EXCLUDE_CAP + 1];
+        std::fs::write(&exclude_file, &oversized).unwrap();
+        let cap_err = GitWriter::read_git_exclude(path).expect_err("oversized exclude must fail");
+        assert!(cap_err.message().contains("limit"), "{cap_err:?}");
+        assert_eq!(
+            std::fs::read(&exclude_file).unwrap().len(),
+            GitWriter::GIT_EXCLUDE_CAP + 1
+        );
+
+        let write_cap_err =
+            GitWriter::write_git_exclude(path, &"x".repeat(GitWriter::GIT_EXCLUDE_CAP + 1))
+                .expect_err("oversized write must fail");
+        assert!(
+            write_cap_err.message().contains("limit"),
+            "{write_cap_err:?}"
+        );
+
+        // Clean up linked worktree.
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output_locked();
+    }
+
+    #[test]
+    fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+        use crate::procguard::LockedSpawn;
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+        GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();
+        GitWriter::write_git_exclude(path, "*.tmp\n.env.local\n").unwrap();
+
+        let host = tempfile::TempDir::new().unwrap();
+        let linked = host.path().join("timing-wt");
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "timing-branch",
+                linked.to_str().unwrap(),
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(out.status.success());
+        crate::test_support::trust_repo(&linked);
+        let linked_path = linked.to_str().unwrap();
+
+        // Warm-up reads.
+        let _ = GitWriter::list_repo_config(path).unwrap();
+        let _ = GitWriter::read_git_exclude(path).unwrap();
+        let _ = GitWriter::list_repo_config(linked_path).unwrap();
+        let _ = GitWriter::read_git_exclude(linked_path).unwrap();
+
+        let measure = |label: &str, f: &dyn Fn()| {
+            let mut samples_us = Vec::with_capacity(10);
+            for _ in 0..10 {
+                let start = Instant::now();
+                f();
+                samples_us.push(start.elapsed().as_micros());
+            }
+            samples_us.sort_unstable();
+            let median_ms = samples_us[5] as f64 / 1000.0;
+            let p95_ms = samples_us[9] as f64 / 1000.0;
+            eprintln!("[timing] {label}: median={median_ms:.2}ms p95={p95_ms:.2}ms");
+            assert!(
+                p95_ms < 50.0,
+                "{label} warm p95 latency {p95_ms:.2}ms exceeded 50ms budget"
+            );
+        };
+
+        measure("list_repo_config (standard)", &|| {
+            let _ = GitWriter::list_repo_config(path).unwrap();
+        });
+        measure("read_git_exclude (standard)", &|| {
+            let _ = GitWriter::read_git_exclude(path).unwrap();
+        });
+        measure("list_repo_config (worktree)", &|| {
+            let _ = GitWriter::list_repo_config(linked_path).unwrap();
+        });
+        measure("read_git_exclude (worktree)", &|| {
+            let _ = GitWriter::read_git_exclude(linked_path).unwrap();
+        });
+
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output_locked();
+    }
+
+
+    #[test]
+    fn force_move_and_orphan_argv_validate_inputs_and_reject_flag_injection() {
+        assert_eq!(
+            GitWriter::force_move_branch_argv("feat/topic", "HEAD~1").unwrap(),
+            vec!["git", "branch", "-f", "feat/topic", "HEAD~1"]
+        );
+        assert_eq!(
+            GitWriter::create_orphan_branch_argv("gh-pages").unwrap(),
+            vec!["git", "switch", "--orphan", "gh-pages"]
+        );
+
+        for bad_branch in [
+            "",
+            "-f",
+            "--orphan",
+            "refs/heads/main",
+            "bad..name",
+            "bad name",
+        ] {
+            assert!(
+                GitWriter::force_move_branch_argv(bad_branch, "HEAD").is_err(),
+                "force_move_branch_argv must reject branch '{bad_branch}'"
+            );
+            assert!(
+                GitWriter::create_orphan_branch_argv(bad_branch).is_err(),
+                "create_orphan_branch_argv must reject branch '{bad_branch}'"
+            );
+        }
+
+        for bad_target in ["", "-f", "--delete", "HEAD@{1}", "a..b", "HEAD^{tree}"] {
+            assert!(
+                GitWriter::force_move_branch_argv("feat/topic", bad_target).is_err(),
+                "force_move_branch_argv must reject target '{bad_target}'"
+            );
+        }
+    }
+
+    fn init_branch_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        crate::test_support::trust_repo(repo);
+        git_text(repo, &["config", "user.name", "Test User"]).unwrap();
+        git_text(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git_text(repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn force_move_branch_moves_ref_records_op_snapshot_clears_stack_and_returns_old_tip() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        GitWriter::create_branch(repo_str, "feat/move-me", Some(&second_sha)).unwrap();
+        GitWriter::set_stack_parent(repo, "feat/move-me", "main", Some(&first_sha)).unwrap();
+
+        let before_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+
+        let prev_tip = GitWriter::force_move_branch(repo_str, "feat/move-me", &first_sha).unwrap();
+        assert_eq!(prev_tip, second_sha);
+
+        let new_tip = git_text(repo, &["rev-parse", "refs/heads/feat/move-me"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(new_tip, first_sha);
+
+        let after_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+        assert!(
+            after_ops > before_ops,
+            "force_move_branch must record a pre-op undo snapshot"
+        );
+        assert!(
+            !GitWriter::read_stack_metadata(repo)
+                .unwrap()
+                .contains_key("feat/move-me"),
+            "force_move_branch must clear stale stack metadata"
+        );
+    }
+
+    #[test]
+    fn force_move_branch_refuses_locked_in_and_protected_branches_before_snapshotting() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        // Park HEAD elsewhere so `main` is checked out nowhere and only the
+        // protection can refuse it.
+        git_text(repo, &["switch", "-c", "work"]).unwrap();
+        for name in ["kept/topic", "archive/old", "develop"] {
+            GitWriter::create_branch(repo_str, name, Some(&second_sha)).unwrap();
+        }
+        git_text(
+            repo,
+            &[
+                "config",
+                "--local",
+                "--add",
+                crate::engine::deadbranch::LOCKED_BRANCH_CONFIG_KEY,
+                "kept",
+            ],
+        )
+        .unwrap();
+        let ops = || {
+            git_text(
+                repo,
+                &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+            )
+            .unwrap()
+            .lines()
+            .count()
+        };
+        let before_ops = ops();
+
+        for branch in ["kept/topic", "archive/old", "main", "develop"] {
+            let err = GitWriter::force_move_branch(repo_str, branch, &first_sha)
+                .expect_err("a protected or locked-in branch must be refused");
+            assert!(
+                err.message().contains("Cannot force-move"),
+                "{branch}: {err:?}"
+            );
+            let tip = git_text(repo, &["rev-parse", &format!("refs/heads/{branch}")])
+                .unwrap()
+                .trim()
+                .to_string();
+            assert_eq!(tip, second_sha, "{branch} was moved");
+        }
+        assert_eq!(
+            ops(),
+            before_ops,
+            "a refused move must not record an undo entry"
+        );
+
+        // An ordinary branch still moves.
+        GitWriter::create_branch(repo_str, "feat/free", Some(&second_sha)).unwrap();
+        GitWriter::force_move_branch(repo_str, "feat/free", &first_sha).unwrap();
+    }
+
+    #[test]
+    fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let head_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let current = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        let err = GitWriter::force_move_branch(repo_str, &current, &head_sha)
+            .expect_err("checked-out main branch must be refused");
+        assert!(
+            err.message().contains("Reset Branch Here"),
+            "error should direct user to Reset Branch Here: {err:?}"
+        );
+
+        // Linked worktree checkout must also be refused.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt-linked");
+        git_text(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked",
+                wt_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let wt_err = GitWriter::force_move_branch(repo_str, "feat/linked", &head_sha)
+            .expect_err("branch checked out in linked worktree must be refused");
+        assert!(
+            wt_err.message().contains("Reset Branch Here"),
+            "linked worktree error should direct user to Reset Branch Here: {wt_err:?}"
+        );
+    }
+
+    #[test]
+    fn create_orphan_branch_creates_unborn_head_with_zero_parents_and_respects_dirty_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let original_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        // Dirty tracked change conflicts with `git switch --orphan` and must leave HEAD unchanged.
+        std::fs::write(repo.join("README.md"), "dirty-uncommitted\n").unwrap();
+        let dirty_err = GitWriter::create_orphan_branch(repo_str, "orphan/dirty");
+        assert!(
+            dirty_err.is_err(),
+            "dirty tracked file should fail orphan switch"
+        );
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some(original_branch.as_str())
+        );
+
+        // Clean working tree succeeds and yields an unborn HEAD with zero parents on first commit.
+        git_text(repo, &["checkout", "--", "README.md"]).unwrap();
+        let outcome = GitWriter::create_orphan_branch(repo_str, "orphan/docs").unwrap();
+        assert!(!outcome.detached);
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some("orphan/docs")
+        );
+        assert!(
+            git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err(),
+            "orphan branch HEAD must be unborn before first commit"
+        );
+
+        std::fs::write(repo.join("orphan.txt"), "root\n").unwrap();
+        git_text(repo, &["add", "orphan.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "orphan root"]).unwrap();
+        let parents = git_text(repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            1,
+            "orphan root commit must have zero parents: {parents}"
+        );
+    }
+
+    #[test]
+    fn force_move_and_orphan_branch_median_latency_under_150ms() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_text(repo, &["add", "b.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let main_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("main branch");
+
+        GitWriter::create_branch(repo_str, "bench/move", Some(&first_sha)).unwrap();
+
+        let mut move_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let target = if i % 2 == 0 { &second_sha } else { &first_sha };
+            let start = std::time::Instant::now();
+            GitWriter::force_move_branch(repo_str, "bench/move", target).unwrap();
+            move_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut move_measured = move_samples_ms[1..].to_vec();
+        move_measured.sort_by(|a, b| a.total_cmp(b));
+        let move_median = move_measured[move_measured.len() / 2];
+
+        let mut orphan_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let name = format!("bench/orphan-{i}");
+            let start = std::time::Instant::now();
+            GitWriter::create_orphan_branch(repo_str, &name).unwrap();
+            orphan_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            git_text(repo, &["switch", &main_branch]).unwrap();
+        }
+        let mut orphan_measured = orphan_samples_ms[1..].to_vec();
+        orphan_measured.sort_by(|a, b| a.total_cmp(b));
+        let orphan_median = orphan_measured[orphan_measured.len() / 2];
+
+        eprintln!(
+            "TIMING: force_move_branch median={move_median:.2}ms (9 measured runs after 1 warmup), create_orphan_branch median={orphan_median:.2}ms (9 measured runs after 1 warmup)"
+        );
+
+        assert!(
+            move_median < 150.0,
+            "force_move_branch median {move_median:.2}ms exceeded 150ms (samples: {move_measured:?})"
+        );
+        assert!(
+            orphan_median < 150.0,
+            "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
     }
 }
 

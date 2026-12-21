@@ -60,6 +60,10 @@ impl Forwarder {
     pub(crate) fn shares_filter(&self, other: &Arc<EventFilter>) -> bool {
         Arc::ptr_eq(&self.filter, other)
     }
+
+    pub(crate) fn degrade_non_recursive(&self) {
+        self.filter.degrade_non_recursive();
+    }
 }
 
 /// Explicit diagnostic classification when a native file watcher degrades.
@@ -889,6 +893,9 @@ impl Registration {
         let state = lock_or_recover(&self.state);
         if let Some(diag) = &state.degradation {
             return Some(diag.clone());
+        }
+        if let Some(diag) = state.common_sub.as_ref().and_then(|sub| sub.degradation()) {
+            return Some(diag);
         }
         let mux_slot = state.mux_slot.clone();
         drop(state);

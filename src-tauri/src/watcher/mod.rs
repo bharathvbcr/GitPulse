@@ -9,6 +9,7 @@ pub mod bench_seam;
 pub(crate) mod common_dir_hub;
 pub mod debouncer;
 pub(crate) mod filter;
+pub(crate) mod linux_budget;
 pub(crate) mod multiplexer;
 #[cfg(test)]
 mod registration_timing;
@@ -1647,21 +1648,26 @@ pub fn start_watch(
     scope: Option<WatchScope>,
 ) -> Result<String, CommandError> {
     let gone_app = app.clone();
-    start_watch_scoped(
+    let change_app = app.clone();
+    let canonical = start_watch_scoped(
         state,
         repo_path,
         scope,
         move |payload| {
-            if let Err(e) = app.emit("repo-changed", &payload) {
+            if let Err(e) = change_app.emit("repo-changed", &payload) {
                 log::warn!(target: "watcher", "repo-changed emit failed for {}: {e}", payload.path);
             }
+            crate::insights::collision_push::schedule(&change_app, &payload.path);
         },
         move |payload| {
+            crate::insights::collision_push::unregister_watch(&payload.path);
             if let Err(e) = gone_app.emit("repo-gone", &payload) {
                 log::warn!(target: "watcher", "repo-gone emit failed for {}: {e}", payload.path);
             }
         },
-    )
+    )?;
+    crate::insights::collision_push::register_watch(&app, &canonical);
+    Ok(canonical)
 }
 
 /// [`start_watch_observed`] for a caller that does not need `repo-gone`.
@@ -1974,6 +1980,13 @@ pub fn unwatch(state: &WatcherState, repo_path: String) -> Result<(), String> {
     }
     crate::engine::gix_pool::set_active_worktrees(guard.len());
     drop(guard);
+    #[cfg(feature = "gui")]
+    {
+        for key in watch_lookup_keys(&repo_path) {
+            crate::insights::collision_push::unregister_watch(&key);
+        }
+        crate::insights::collision_push::unregister_watch(&repo_path);
+    }
     retire_sessions(retired)
 }
 
@@ -2031,6 +2044,8 @@ pub fn unwatch_all(state: &WatcherState) -> Result<(), String> {
         .map(|(_, session)| session)
         .collect();
     crate::engine::gix_pool::set_active_worktrees(0);
+    #[cfg(feature = "gui")]
+    crate::insights::collision_push::unregister_all();
     retire_sessions(retired)
 }
 
@@ -2334,8 +2349,16 @@ mod tests {
         while !seen.iter().all(|s| *s) && Instant::now() < deadline {
             for (idx, (_, dir)) in roots.iter().enumerate() {
                 if !seen[idx] {
-                    std::fs::write(dir.join(format!("probe-{probes}.txt")), b"x")
-                        .expect("write probe");
+                    // `CommonDirHub` enforces a strict ref/config allowlist on
+                    // `<common_dir>`, so probe an allowlisted file (`config`)
+                    // there while keeping fresh probe filenames for the other
+                    // two roots.
+                    let probe_path = if idx == 1 {
+                        dir.join("config")
+                    } else {
+                        dir.join(format!("probe-{probes}.txt"))
+                    };
+                    std::fs::write(probe_path, format!("probe-{probes}")).expect("write probe");
                 }
             }
             probes += 1;

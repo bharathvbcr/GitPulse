@@ -201,7 +201,7 @@ impl Observed {
 
     /// Nothing that changes the repository was started.
     fn assert_nothing_mutated(&self, label: &str) {
-        let mutating = ["branch", "tag", "push", "apply", "restore"];
+        let mutating = ["branch", "switch", "tag", "push", "apply", "restore"];
         let started: Vec<&Vec<String>> = self
             .spawned
             .iter()
@@ -289,6 +289,15 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     result.expect("rename branch");
     seen.assert_run_as_judged("rename branch", 1);
 
+    let (result, seen) = fx.observe(cmd_force_move_branch(
+        repo.clone(),
+        "feat/b".into(),
+        head.clone(),
+    ));
+    let prev_tip = result.expect("force move branch").output;
+    assert_eq!(prev_tip, head);
+    seen.assert_run_as_judged("force move branch", 1);
+
     let (result, seen) = fx.observe(cmd_delete_branch(repo.clone(), "feat/c".into(), false));
     result.expect("delete branch");
     seen.assert_run_as_judged("delete branch -d", 1);
@@ -343,6 +352,17 @@ fn every_judged_writer_runs_the_line_its_command_judged() {
     let (result, seen) = fx.observe(cmd_unstage_selective_patch(repo.clone(), one_line_patch()));
     result.expect("unstage a selected line");
     seen.assert_run_as_judged("unstage selective patch", 1);
+
+    // Run orphan creation on a clean fixture so switching to an unborn HEAD
+    // does not disturb earlier steps.
+    let orphan_fx = Fixture::new(ALLOW);
+    let (result, seen) = orphan_fx.observe(cmd_create_orphan_branch(
+        orphan_fx.repo.clone(),
+        "gh-pages".into(),
+    ));
+    let outcome = result.expect("create orphan branch").output;
+    assert!(!outcome.detached);
+    seen.assert_run_as_judged("create orphan branch", 1);
 }
 
 /// A gate that says Blocked stops each command family before anything runs.
@@ -372,6 +392,21 @@ fn a_blocked_ref_command_starts_no_mutating_child() {
     ));
     assert_blocked(result);
     seen.assert_nothing_mutated("rename branch");
+
+    let (result, seen) = fx.observe(cmd_force_move_branch(
+        repo.clone(),
+        "keep".into(),
+        head.clone(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("force move branch");
+
+    let (result, seen) = fx.observe(cmd_create_orphan_branch(
+        repo.clone(),
+        "orphan/blocked".into(),
+    ));
+    assert_blocked(result);
+    seen.assert_nothing_mutated("create orphan branch");
 
     let (result, seen) = fx.observe(cmd_create_tag(
         repo.clone(),

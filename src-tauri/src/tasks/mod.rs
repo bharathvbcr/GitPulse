@@ -402,6 +402,193 @@ pub fn scope(repo_path: &str, task_id: &str) -> Result<Option<TaskScope>, String
 /// Most task ids one [`scopes`] call reads.
 pub const MAX_SCOPE_IDS: usize = 64;
 
+/// Maximum number of `planned_symbols` entries accepted in one write.
+pub const MAX_PLANNED_SYMBOLS: usize = 64;
+
+/// Maximum UTF-8 byte length for a single symbol entry.
+pub const MAX_SYMBOL_BYTES: usize = 512;
+
+/// Outcome of writing structured `planned_symbols` to `dc-store`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SetPlannedSymbolsResult {
+    /// True when the symbols were persisted to `.devcouncil/state.sqlite`.
+    pub persisted: bool,
+    /// True when the repository has an initialized `.devcouncil/state.sqlite`.
+    pub store_available: bool,
+    /// True when the target task exists in `.devcouncil/state.sqlite`.
+    pub task_found: bool,
+    pub task_id: String,
+    pub planned_symbols: Vec<String>,
+    pub agent_appended_symbols: Vec<String>,
+    /// Human-readable status or fallback reason when `persisted` is false.
+    pub message: String,
+}
+
+fn is_disguising_symbol_char(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}' | '\u{FEFF}'
+        )
+}
+
+/// Validates, trims, and deduplicates a `planned_symbols` list.
+pub fn validate_planned_symbols(symbols: &[String]) -> Result<Vec<String>, String> {
+    let mut cleaned = Vec::with_capacity(symbols.len().min(MAX_PLANNED_SYMBOLS));
+    for (idx, raw) in symbols.iter().enumerate() {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.len() > MAX_SYMBOL_BYTES {
+            return Err(format!(
+                "planned_symbols entry {idx} exceeds {MAX_SYMBOL_BYTES} bytes"
+            ));
+        }
+        if trimmed.chars().any(is_disguising_symbol_char) {
+            return Err(format!(
+                "planned_symbols entry {idx} contains a control or invisible formatting character"
+            ));
+        }
+        if !cleaned.iter().any(|existing| existing == trimmed) {
+            cleaned.push(trimmed.to_string());
+        }
+        if cleaned.len() > MAX_PLANNED_SYMBOLS {
+            return Err(format!(
+                "planned_symbols exceeds the maximum of {MAX_PLANNED_SYMBOLS} symbols"
+            ));
+        }
+    }
+    Ok(cleaned)
+}
+
+/// Writes `planned_symbols` directly into `dc-store` for `task_id` without
+/// modifying `agent_appended_symbols` or any other task fields.
+///
+/// When the repository has no initialized `.devcouncil/state.sqlite` or the
+/// task is absent from that store, returns `Ok(SetPlannedSymbolsResult)` with
+/// `persisted: false` and an explicit `message` instead of creating a database.
+pub fn set_planned_symbols(
+    repo_path: &str,
+    task_id: &str,
+    symbols: &[String],
+) -> Result<SetPlannedSymbolsResult, String> {
+    let task_id = task_id.trim();
+    if task_id.is_empty() || task_id.len() > 128 || task_id.chars().any(is_disguising_symbol_char) {
+        return Err("task_id must be a non-empty identifier of at most 128 characters".into());
+    }
+    let cleaned = validate_planned_symbols(symbols)?;
+    let path = store_path(repo_path);
+    if !path.exists() {
+        return Ok(SetPlannedSymbolsResult {
+            persisted: false,
+            store_available: false,
+            task_found: false,
+            task_id: task_id.to_string(),
+            planned_symbols: cleaned,
+            agent_appended_symbols: Vec::new(),
+            message: format!(
+                "No initialized DevCouncil store ({}) found for this repository; symbol scope was not persisted.",
+                path.display()
+            ),
+        });
+    }
+
+    let store = dc_store::Store::open_existing(&path).map_err(|e| format!("{e}"))?;
+    let get_req = serde_json::json!({ "id": task_id }).to_string();
+    let existing_raw = match store.workbench_request("items.get", &get_req) {
+        Ok(raw) => raw,
+        Err(err) if err.code == "not_found" => {
+            return Ok(SetPlannedSymbolsResult {
+                persisted: false,
+                store_available: true,
+                task_found: false,
+                task_id: task_id.to_string(),
+                planned_symbols: cleaned,
+                agent_appended_symbols: Vec::new(),
+                message: format!(
+                    "Task {task_id} was not found in {}; symbol scope was not persisted.",
+                    path.display()
+                ),
+            });
+        }
+        Err(err) => return Err(format!("{err}")),
+    };
+    let existing: serde_json::Value =
+        serde_json::from_str(&existing_raw).map_err(|e| format!("items.get reply invalid: {e}"))?;
+    let item = &existing["item"];
+    let revision = item["revision"]
+        .as_i64()
+        .ok_or_else(|| format!("task {task_id} has no readable revision in dc-store"))?;
+    let title = item["title"]
+        .as_str()
+        .ok_or_else(|| format!("task {task_id} has no readable title in dc-store"))?;
+
+    let mut scope_obj = match item.get("scope") {
+        Some(serde_json::Value::Object(map)) => map.clone(),
+        _ => serde_json::Map::new(),
+    };
+    scope_obj.insert("planned_symbols".to_string(), serde_json::json!(cleaned));
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let mut put = serde_json::Map::new();
+    put.insert(
+        "request_id".to_string(),
+        serde_json::json!(format!("set-symbols-{task_id}-{now_ms}")),
+    );
+    put.insert("id".to_string(), serde_json::json!(task_id));
+    put.insert("expected_revision".to_string(), serde_json::json!(revision));
+    put.insert("title".to_string(), serde_json::json!(title));
+    if let Some(desc) = item.get("description").and_then(|v| v.as_str()) {
+        put.insert("description".to_string(), serde_json::json!(desc));
+    }
+    if let Some(kind) = item.get("kind").and_then(|v| v.as_str()) {
+        put.insert("kind".to_string(), serde_json::json!(kind));
+    }
+    if let Some(status) = item.get("status").and_then(|v| v.as_str()) {
+        put.insert("status".to_string(), serde_json::json!(status));
+    }
+    for key in [
+        "priority",
+        "position",
+        "severity",
+        "owner",
+        "due_at",
+        "labels",
+        "acceptance_criteria",
+        "repository_ids",
+        "primary_repository_id",
+        "home_workspace_id",
+    ] {
+        if let Some(value) = item.get(key) {
+            if !value.is_null() {
+                put.insert(key.to_string(), value.clone());
+            }
+        }
+    }
+    put.insert("scope".to_string(), serde_json::Value::Object(scope_obj));
+
+    let put_req = serde_json::Value::Object(put).to_string();
+    store
+        .workbench_request("items.put", &put_req)
+        .map_err(|e| format!("{e}"))?;
+
+    let saved = scope_in(&store, task_id)?
+        .ok_or_else(|| format!("task {task_id} could not be read back after updating symbols"))?;
+    Ok(SetPlannedSymbolsResult {
+        persisted: true,
+        store_available: true,
+        task_found: true,
+        task_id: saved.id,
+        planned_symbols: saved.planned_symbols,
+        agent_appended_symbols: saved.agent_appended_symbols,
+        message: String::new(),
+    })
+}
+
 /// The scopes of several tasks, read from one opening of the store.
 ///
 /// Ids the store does not hold are absent from the answer, as [`scope`]
@@ -551,6 +738,94 @@ mod tests {
         let s = scope(repo, "TASK-SYM").unwrap().expect("task");
         assert_eq!(s.planned_symbols, vec!["alpha::run", "beta::check"]);
         assert_eq!(s.agent_appended_symbols, vec!["gamma::helper"]);
+    }
+
+    #[test]
+    fn set_planned_symbols_writes_dc_store_preserves_appended_and_handles_missing_store() {
+        // Missing store returns persisted: false without creating state.sqlite.
+        let missing = tempfile::tempdir().unwrap();
+        let missing_repo = missing.path().to_str().unwrap();
+        let no_store = set_planned_symbols(missing_repo, "TASK-1", &["auth::verify".into()])
+            .expect("missing store is a structured fallback");
+        assert!(!no_store.persisted);
+        assert!(!no_store.store_available);
+        assert!(!no_store.task_found);
+        assert!(!store_path(missing_repo).exists());
+        assert!(!no_store.message.is_empty());
+
+        // Real git repo + dc-store: writes planned_symbols, keeps agent_appended_symbols separate,
+        // and intake::declared_symbols reads both back.
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().to_str().unwrap();
+        crate::engine::git_cli::git_global(&["init", repo]).unwrap();
+        crate::test_support::trust_repo(dir.path());
+        let db = store_path(repo);
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+        let store = dc_store::Store::open(&db).unwrap();
+        plant(
+            &store,
+            "TASK-WRITE",
+            "ready",
+            r#"{"planned_files":[{"path":"src/auth.rs","allowed_change":"modify"}],
+                "planned_symbols":["old::sym"]}"#,
+        );
+        let lease = store
+            .acquire(&dc_store::AcquireRequest {
+                task_id: "TASK-WRITE".into(),
+                owner: "worker-1".into(),
+                ttl_seconds: Some(60),
+                ..Default::default()
+            })
+            .unwrap();
+        store
+            .set_agent_appended_symbols("TASK-WRITE", &lease.token, "[]", r#"["worker::added"]"#)
+            .unwrap();
+        drop(store);
+
+        let updated = set_planned_symbols(
+            repo,
+            "TASK-WRITE",
+            &[
+                "  auth::verify  ".into(),
+                "session::refresh".into(),
+                "auth::verify".into(),
+            ],
+        )
+        .expect("write planned_symbols");
+        assert!(updated.persisted);
+        assert!(updated.store_available);
+        assert!(updated.task_found);
+        assert_eq!(
+            updated.planned_symbols,
+            vec!["auth::verify", "session::refresh"]
+        );
+        assert_eq!(updated.agent_appended_symbols, vec!["worker::added"]);
+
+        let read_back = scope(repo, "TASK-WRITE").unwrap().expect("task");
+        assert_eq!(read_back.planned_files, vec!["src/auth.rs"]);
+        assert_eq!(
+            read_back.planned_symbols,
+            vec!["auth::verify", "session::refresh"]
+        );
+        assert_eq!(read_back.agent_appended_symbols, vec!["worker::added"]);
+
+        let declared = crate::workbench::intake::declared_symbols(repo, "TASK-WRITE");
+        assert_eq!(
+            declared,
+            vec!["auth::verify", "session::refresh", "worker::added"]
+        );
+
+        // Absent task in an existing store returns task_found: false.
+        let absent = set_planned_symbols(repo, "TASK-MISSING", &["foo::bar".into()])
+            .expect("missing task is structured");
+        assert!(!absent.persisted);
+        assert!(absent.store_available);
+        assert!(!absent.task_found);
+
+        // Control characters are rejected.
+        let invalid = set_planned_symbols(repo, "TASK-WRITE", &["bad\x07sym".into()]);
+        assert!(invalid.is_err());
     }
 
     #[test]

@@ -21,6 +21,7 @@
     PrDryRunPlan,
     PrExecuteResult,
     PrMergeMethod,
+    PrOrderReport,
     PrPlanActionKind,
     PrSyncResult,
   } from "../../github/types";
@@ -30,12 +31,20 @@
     baseRef = null,
     mergeMethod = "squash",
     deleteBranch = false,
+    sharedPrOrder = null,
+    sharedPrOrderLoading = false,
+    sharedPrOrderError = null,
+    onRefreshPrOrder,
     onExecuted,
   }: {
     repoPath: string;
     baseRef?: string | null;
     mergeMethod?: PrMergeMethod;
     deleteBranch?: boolean;
+    sharedPrOrder?: PrOrderReport | null;
+    sharedPrOrderLoading?: boolean;
+    sharedPrOrderError?: string | null;
+    onRefreshPrOrder?: () => Promise<PrOrderReport | null>;
     onExecuted?: (message: string) => void;
   } = $props();
 
@@ -181,6 +190,12 @@
     clusterResult?.clusters.filter((c) => c.duplicate_prs.length > 0) ?? [],
   );
   const advisoryClusters = $derived(clusterResult?.advisory_clusters ?? []);
+  const sharedConflictPairs = $derived(
+    (sharedPrOrder?.conflicts ?? []).filter((c) => c.state === "conflict").length,
+  );
+  const planConflictPairs = $derived(
+    (dryRunPlan?.conflicts ?? []).filter((c) => c.state === "conflict").length,
+  );
   /**
    * The plan-hash prefix an approval receipt must name. The backend refuses a
    * receipt that does not, so the receipt says which plan was approved.
@@ -207,8 +222,36 @@
   data-testid="pr-orchestration-panel"
 >
   <div class="flex flex-wrap items-center justify-between gap-2">
-    <div class="flex items-center gap-2">
-      <span class="text-meta font-medium text-textPrimary">PR Orchestration Pipeline</span>
+    <div class="flex flex-wrap items-center gap-2">
+      <span class="text-meta font-medium text-textPrimary">Merge Queue &amp; Orchestration</span>
+      {#if sharedPrOrder?.available}
+        <span class="gp-chip" data-tone={sharedPrOrder.devmap_available ? "ok" : "neutral"} data-testid="pr-queue-devmap">
+          DevMap {sharedPrOrder.devmap_available ? "active" : "unavailable"}
+        </span>
+        <span class="gp-chip" data-tone="neutral">
+          {sharedPrOrder.prs_analyzed} PR{sharedPrOrder.prs_analyzed === 1 ? "" : "s"}
+        </span>
+        {#if sharedPrOrder.dependencies.length > 0}
+          <span class="gp-chip" data-tone="warn">
+            {sharedPrOrder.dependencies.length} dep{sharedPrOrder.dependencies.length === 1 ? "" : "s"}
+          </span>
+        {/if}
+        {#if sharedConflictPairs > 0}
+          <span class="gp-chip" data-tone="danger">
+            {sharedConflictPairs} conflict{sharedConflictPairs === 1 ? "" : "s"}
+          </span>
+        {/if}
+        {#if sharedPrOrder.cycles.length > 0}
+          <span class="gp-chip" data-tone="danger">
+            {sharedPrOrder.cycles.length} cycle{sharedPrOrder.cycles.length === 1 ? "" : "s"}
+          </span>
+        {/if}
+        {#if sharedPrOrder.from_cache}
+          <span class="gp-chip" data-tone="neutral">cached</span>
+        {/if}
+      {:else if sharedPrOrderLoading}
+        <span class="text-micro text-textMuted">Analyzing merge queue…</span>
+      {/if}
       {#if dryRunPlan}
         <span class="gp-chip" data-tone="neutral" title={dryRunPlan.plan_hash}>
           plan {shortHash(dryRunPlan.plan_hash)}
@@ -216,6 +259,18 @@
       {/if}
     </div>
     <div class="flex flex-wrap items-center gap-1.5">
+      {#if onRefreshPrOrder}
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={sharedPrOrderLoading}
+          data-testid="pr-queue-refresh"
+          onclick={() => void onRefreshPrOrder?.()}
+        >
+          {sharedPrOrderLoading ? "Refreshing…" : "Refresh queue"}
+        </button>
+      {/if}
       <label class="flex items-center gap-1 text-micro text-textMuted">
         <Checkbox
           ariaLabel="Offline sync only"
@@ -248,6 +303,14 @@
       </button>
     </div>
   </div>
+
+  {#if sharedPrOrderError}
+    <div class="gp-notice" data-tone="warn" role="status">{sharedPrOrderError}</div>
+  {:else if sharedPrOrder?.truncated}
+    <div class="text-micro text-warn">
+      Merge queue analysis truncated ({sharedPrOrder.prs_analyzed}/{sharedPrOrder.prs_total} PRs, {sharedPrOrder.pairs_checked}/{sharedPrOrder.pairs_total} pairs).
+    </div>
+  {/if}
 
   {#if syncError}
     <div class="gp-notice" data-tone="danger" role="alert">{syncError}</div>
@@ -331,9 +394,30 @@
         <span>
           Merge train against {dryRunPlan.base_ref} ({shortHash(dryRunPlan.base_sha)}):
           {dryRunPlan.ready_to_merge} merge · {dryRunPlan.duplicate_closures} close · {dryRunPlan.skipped} skipped
+          · DevMap {dryRunPlan.devmap_available ? "active" : "unavailable"}
+          {#if dryRunPlan.dependencies.length > 0}
+            · {dryRunPlan.dependencies.length} dep{dryRunPlan.dependencies.length === 1 ? "" : "s"}
+          {/if}
+          {#if planConflictPairs > 0}
+            · {planConflictPairs} conflict pair{planConflictPairs === 1 ? "" : "s"}
+          {/if}
+          {#if dryRunPlan.cycles.length > 0}
+            · {dryRunPlan.cycles.length} cycle{dryRunPlan.cycles.length === 1 ? "" : "s"}
+          {/if}
+          {#if dryRunPlan.order_from_cache}
+            · cached
+          {/if}
         </span>
         <span title={dryRunPlan.plan_hash}>sha256: {shortHash(dryRunPlan.plan_hash)}</span>
       </div>
+
+      {#if dryRunPlan.warnings.length > 0}
+        <div class="space-y-0.5" data-testid="pr-plan-warnings">
+          {#each dryRunPlan.warnings as warning, wIdx (wIdx)}
+            <div class="text-micro text-warn">• {warning}</div>
+          {/each}
+        </div>
+      {/if}
 
       {#if dryRunPlan.actions.length === 0}
         <div class="text-micro text-textMuted">
@@ -355,6 +439,19 @@
                 <span class="text-textMuted">{shortHash(step.head_sha)}</span>
                 {#if step.stacked_on}
                   <span class="gp-chip" data-tone="neutral">stacked on #{step.stacked_on}</span>
+                {/if}
+                {#if step.depends_on.length > 0}
+                  <span class="gp-chip" data-tone="warn" data-testid="pr-plan-deps">
+                    after {step.depends_on.map((n) => `#${n}`).join(", ")}
+                  </span>
+                {/if}
+                {#if step.conflicts_with.length > 0}
+                  <span class="gp-chip" data-tone="danger" data-testid="pr-plan-conflicts">
+                    conflicts {step.conflicts_with.map((n) => `#${n}`).join(", ")}
+                  </span>
+                {/if}
+                {#if step.in_cycle}
+                  <span class="gp-chip" data-tone="danger" data-testid="pr-plan-cycle">cycle</span>
                 {/if}
                 {#if step.is_locked_in}
                   <span class="gp-chip" data-tone="warn">locked branch</span>

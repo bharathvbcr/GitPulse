@@ -13,6 +13,8 @@ export interface ConsoleLaunchRequest {
   command: string;
   label: string;
   timeoutSecs?: number;
+  /** Optional pre-tokenized argv passed directly to `cmd_terminal_run`. */
+  argv?: string[];
 }
 
 const pending = writable<ConsoleLaunchRequest[]>([]);
@@ -30,7 +32,10 @@ export function enqueueConsoleLaunch(request: ConsoleLaunchRequest): void {
   if (current.length >= 2) {
     throw new Error("Two console commands are waiting. Let one finish, or cancel it.");
   }
-  pending.set([...current, { ...request, command }]);
+  pending.set([
+    ...current,
+    { ...request, command, ...(request.argv ? { argv: [...request.argv] } : {}) },
+  ]);
 }
 
 export function consumeConsoleLaunch(): ConsoleLaunchRequest | null {

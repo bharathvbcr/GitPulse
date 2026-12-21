@@ -122,6 +122,51 @@ describe("buildDevcouncilInstallCommand", () => {
     expect(got.command).toContain("powershell");
     expect(got.command).toContain("install.ps1");
     expect(got.command).toContain("-Components devmap");
+    expect(got.argv).toEqual([
+      "powershell",
+      "-NoProfile",
+      "-File",
+      "C:\\src\\DevCouncil\\scripts\\install.ps1",
+      "-Components",
+      "devmap",
+    ]);
+  });
+
+  it("stops on failing cargo install steps in Windows remote analysis installs", () => {
+    const got = buildDevcouncilInstallCommand({
+      preset: "analysis",
+      sourceCheckout: null,
+      windows: true,
+    });
+    expect(got.runnable).toBe(true);
+    expect(got.command).toContain("powershell -NoProfile -Command ");
+    expect(got.argv?.slice(0, 3)).toEqual(["powershell", "-NoProfile", "-Command"]);
+    const psScript = got.argv?.[3] ?? "";
+    expect(psScript.startsWith("$ErrorActionPreference = 'Stop'; ")).toBe(true);
+    const checks = psScript.match(/if \(\$LASTEXITCODE -ne 0\) \{ exit \$LASTEXITCODE \}/g) ?? [];
+    expect(checks).toHaveLength(4);
+    expect(psScript).toContain("devmap-cli; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+    expect(psScript).toContain("--bin dcstore dc-store; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+    expect(psScript).toContain("--bin dcverify dc-verify; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+    expect(psScript).toContain("--bin dcgrep dc-grep; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }");
+  });
+
+  it("preserves apostrophes in Windows checkout paths via argv while keeping PowerShell quoting in command", () => {
+    const got = buildDevcouncilInstallCommand({
+      preset: "analysis",
+      sourceCheckout: "C:\\Users\\O'Brien\\DevCouncil",
+      windows: true,
+    });
+    expect(got.runnable).toBe(true);
+    expect(got.command).toContain("'C:\\Users\\O''Brien\\DevCouncil\\scripts\\install.ps1'");
+    expect(got.argv).toEqual([
+      "powershell",
+      "-NoProfile",
+      "-File",
+      "C:\\Users\\O'Brien\\DevCouncil\\scripts\\install.ps1",
+      "-Components",
+      "analysis",
+    ]);
   });
 });
 
@@ -151,6 +196,21 @@ describe("buildManviInstallCommand", () => {
     const quoted = buildManviInstallCommand({ sourceCheckout: "/Users/o'brien/Manvi" });
     expect(quoted.runnable).toBe(true);
     expect(quoted.command).toContain("/Users/o'\\''brien/Manvi/manvi");
+    expect(quoted.argv).toEqual(["go", "-C", "/Users/o'brien/Manvi/manvi", "install", "./cmd/manvi"]);
+
+    const winQuoted = buildManviInstallCommand({
+      sourceCheckout: "C:\\Users\\O'Brien\\Manvi",
+      windows: true,
+    });
+    expect(winQuoted.runnable).toBe(true);
+    expect(winQuoted.command).toBe("go -C 'C:\\Users\\O''Brien\\Manvi\\manvi' install ./cmd/manvi");
+    expect(winQuoted.argv).toEqual([
+      "go",
+      "-C",
+      "C:\\Users\\O'Brien\\Manvi\\manvi",
+      "install",
+      "./cmd/manvi",
+    ]);
 
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\nbad" }).runnable).toBe(false);
     expect(buildManviInstallCommand({ sourceCheckout: "/tmp/Manvi\0bad" }).runnable).toBe(false);

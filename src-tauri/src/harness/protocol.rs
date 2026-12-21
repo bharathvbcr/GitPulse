@@ -82,6 +82,11 @@ pub struct HelloResult {
     /// advertise the identical operation.
     #[serde(default)]
     pub managed_providers: Option<Vec<String>>,
+    /// Optional managed runner capabilities advertised by `manvi serve` `hello`
+    /// (e.g. `"git_hooks_path"`, `"progress_supervisor"`). `None` means an older
+    /// Manvi build that predates the field.
+    #[serde(default)]
+    pub managed_capabilities: Option<Vec<String>>,
     /// Each served op's lane and server-side deadline. `None` means this Manvi
     /// predates the field and did not say; it is never read as "no deadlines".
     #[serde(default)]
@@ -164,6 +169,15 @@ impl HelloResult {
                 reason: "this Manvi build does not report which managed adapters it has".into(),
             },
         }
+    }
+
+    /// Returns whether the sidecar explicitly advertised `capability` in
+    /// `hello.managed_capabilities`. Returns `false` when the field is absent
+    /// (older Manvi builds that ignore unknown JSON fields).
+    pub fn supports_managed_capability(&self, capability: &str) -> bool {
+        self.managed_capabilities
+            .as_ref()
+            .is_some_and(|caps| caps.iter().any(|c| c == capability))
     }
 
     /// Classifies `self.contract_digest` against `expected` (normally

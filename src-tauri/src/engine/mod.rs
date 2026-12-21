@@ -39,6 +39,7 @@ pub mod remotes;
 pub mod repo_op;
 #[cfg(feature = "research-patch-fusion")]
 pub mod research_patch_fusion;
+pub mod research_runtime;
 #[cfg(feature = "research-semantic-collision")]
 pub mod research_semantic_collision;
 #[cfg(feature = "research-task-routing")]
@@ -91,7 +92,8 @@ pub use git_writer::{
     OpUndoExpectation, OpUndoOutcome, OpUndoPlan, RebaseActionKind, RebaseStep, ResetMode,
 };
 pub use provenance::{
-    write_session_note, ProvenanceFreshness, SessionEpisodeNote, VerificationNote,
+    hydrate_trailer_session_notes, write_session_note, ProvenanceFreshness, SessionEpisodeNote,
+    TrailerHydrationReport, VerificationNote,
 };
 pub use remotes::{RemoteChange, RemoteInfo, RemoteList};
 pub use repo_op::{OperationAction, OperationKind, RepoOperation};
