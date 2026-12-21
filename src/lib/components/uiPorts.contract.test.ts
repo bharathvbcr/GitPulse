@@ -40,3 +40,13 @@ describe("split broadcast input", () => {
     expect(fanOut).toMatch(/binary \|\| isTerminalReplyOnly\(data\)\) return;/);
   });
 });
+
+describe("task board card reads", () => {
+  it("lets only the newest verdict, lineage and readiness reads draw", () => {
+    const board = read("TaskBoard.svelte");
+    const reads = between(board, "async function loadVerdicts(", "function loadCardReads(");
+    expect(reads.match(/ticket === cardTicket/g)).toHaveLength(3);
+    expect(reads).not.toContain("generation === revision && !disposed");
+    expect(board).toContain("const ticket = ++cardTicket;");
+  });
+});
