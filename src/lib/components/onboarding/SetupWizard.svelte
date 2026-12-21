@@ -402,7 +402,7 @@
               <div class="flex items-center gap-1.5">
                 {#if $status}
                   <span class="gp-chip text-micro" data-tone={coreDevcouncilReady ? "ok" : "warn"} data-kind="label">
-                    devmap {coreDevcouncilReady ? "Ready" : "Missing"}
+                    DevMap {coreDevcouncilReady ? "Ready" : "Missing"}
                   </span>
                 {/if}
                 {#if $suite}
