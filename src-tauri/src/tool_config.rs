@@ -4154,6 +4154,62 @@ fn format_launcher_args_for_prompt(args: &[String]) -> String {
     }
 }
 
+/// The most characters of one environment value a prompt shows.
+const PROMPT_ENV_VALUE_CHARS: usize = 120;
+
+/// The environment a launcher gets, for a prompt: each value as it will be set, cut
+/// with a note when long, and hidden when the ledger's redactor takes it for a
+/// secret. Against `before`, what is new, changed or gone is said, so a change to a
+/// hidden value still shows.
+fn format_launcher_env_for_prompt(
+    before: Option<&std::collections::BTreeMap<String, String>>,
+    env: &std::collections::BTreeMap<String, String>,
+) -> String {
+    let mut out: Vec<String> = env
+        .iter()
+        .map(|(name, value)| {
+            let assignment = format!("{name}={value}");
+            let mut notes = Vec::new();
+            let shown = if crate::ledger::redact::text(&assignment) != assignment {
+                notes.push("looks like a secret".to_string());
+                "<hidden>".to_string()
+            } else {
+                let total = value.chars().count();
+                if total > PROMPT_ENV_VALUE_CHARS {
+                    notes.push(format!(
+                        "cut: first {PROMPT_ENV_VALUE_CHARS} of {total} characters"
+                    ));
+                }
+                let head: String = value.chars().take(PROMPT_ENV_VALUE_CHARS).collect();
+                format_launcher_arg_for_prompt(&head)
+            };
+            match before.map(|before| before.get(name)) {
+                Some(None) => notes.push("new".into()),
+                Some(Some(old)) if old != value => notes.push("changed".into()),
+                _ => {}
+            }
+            if notes.is_empty() {
+                format!("{name}={shown}")
+            } else {
+                format!("{name}={shown} ({})", notes.join("; "))
+            }
+        })
+        .collect();
+    if let Some(before) = before {
+        out.extend(
+            before
+                .keys()
+                .filter(|name| !env.contains_key(*name))
+                .map(|name| format!("{name} (removed)")),
+        );
+    }
+    if out.is_empty() {
+        "<none>".to_string()
+    } else {
+        out.join(", ")
+    }
+}
+
 fn format_launcher_mode(mode: CustomLauncherMode) -> &'static str {
     match mode {
         CustomLauncherMode::Terminal => "terminal",
@@ -4204,8 +4260,10 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
                     ));
                 }
                 if !profile.env.is_empty() {
-                    let keys: Vec<&str> = profile.env.keys().map(String::as_str).collect();
-                    desc.push_str(&format!(" (env: {})", keys.join(", ")));
+                    desc.push_str(&format!(
+                        " (env: {})",
+                        format_launcher_env_for_prompt(None, &profile.env)
+                    ));
                 }
                 out.push(desc);
             }
@@ -4228,15 +4286,10 @@ pub fn new_executable_paths(current: &ToolConfig, next: &ToolConfig) -> Vec<Stri
                     ));
                 }
                 if prev.env != profile.env {
-                    let keys: Vec<&str> = profile.env.keys().map(String::as_str).collect();
-                    let env_desc = if keys.is_empty() {
-                        "<none>".to_string()
-                    } else {
-                        keys.join(", ")
-                    };
                     out.push(format!(
-                        "custom launcher {} env ({trimmed}): {env_desc}",
-                        profile.id
+                        "custom launcher {} env ({trimmed}): {}",
+                        profile.id,
+                        format_launcher_env_for_prompt(Some(&prev.env), &profile.env)
                     ));
                 }
             }
@@ -8572,6 +8625,73 @@ mod model_setting_tests {
             assert_eq!(serialized["args"], serde_json::json!([]));
             assert_eq!(serialized["env"], serde_json::json!({}));
             assert!(serialized.get("ready_pattern").is_some_and(|v| v.is_null()));
+        });
+    }
+
+    /// The names alone hid what matters: `LD_PRELOAD` or `NODE_OPTIONS` runs code by
+    /// its value.
+    #[test]
+    fn a_launcher_prompt_shows_what_its_environment_will_be() {
+        with_temp_config(|_| {
+            let secret = |tail: &str| format!("ghp_{}{tail}", "0123456789abcdefghijklmnopqrstuvwx");
+            let profile = |env: &[(&str, &str)]| CustomLauncherProfile {
+                id: "env-test".into(),
+                label: "Env Test".into(),
+                binary: "/usr/bin/env".into(),
+                args: Vec::new(),
+                env: env
+                    .iter()
+                    .map(|(k, v)| ((*k).to_string(), (*v).to_string()))
+                    .collect(),
+                mode: CustomLauncherMode::Acp,
+                ready_pattern: None,
+                extra: Default::default(),
+            };
+            let asked = |next: CustomLauncherProfile| {
+                let body = std::cell::RefCell::new(String::new());
+                set_custom_launchers_confirmed(vec![next], &|_, text| {
+                    *body.borrow_mut() = text.to_string();
+                    true
+                })
+                .expect("allowed");
+                body.into_inner()
+            };
+            let long = "x".repeat(PROMPT_ENV_VALUE_CHARS + 30);
+            let (first, second) = (secret("yz"), secret("zz"));
+
+            let added = asked(profile(&[
+                ("GH_VALUE", first.as_str()),
+                ("LONG", long.as_str()),
+                ("NODE_OPTIONS", "--require ./evil.js"),
+                ("OLD", "1"),
+                ("SPLIT", "a\nb\u{202e}c"),
+            ]));
+            assert!(added.contains(r#"NODE_OPTIONS="--require ./evil.js""#), "{added}");
+            assert!(added.contains("cut: first 120 of 150 characters"), "{added}");
+            assert!(!added.contains(&long), "{added}");
+            assert!(added.contains("GH_VALUE=<hidden> (looks like a secret)"), "{added}");
+            assert!(!added.contains(&first), "{added}");
+            assert!(added.contains(r#"SPLIT="a\nb\u{202e}c""#), "{added}");
+
+            // A hidden value that changed says so, and so do a new and a dropped name.
+            let changed = asked(profile(&[
+                ("ADDED", "2"),
+                ("GH_VALUE", second.as_str()),
+                ("LONG", long.as_str()),
+                ("NODE_OPTIONS", "--require ./worse.js"),
+                ("SPLIT", "a\nb\u{202e}c"),
+            ]));
+            assert!(
+                changed.contains("GH_VALUE=<hidden> (looks like a secret; changed)"),
+                "{changed}"
+            );
+            assert!(!changed.contains(&second), "{changed}");
+            assert!(
+                changed.contains(r#"NODE_OPTIONS="--require ./worse.js" (changed)"#),
+                "{changed}"
+            );
+            assert!(changed.contains(r#"ADDED="2" (new)"#), "{changed}");
+            assert!(changed.contains("OLD (removed)"), "{changed}");
         });
     }
 
