@@ -729,6 +729,8 @@
    * instead of a sentence that points at the app the person is already in.
    */
   let trustNeeded = $state<string | null>(null);
+  let preflightBlocked = $state(false);
+  let overridePreflightConflicts = $state(false);
   let spawning = $state(false);
   let findOpen = $state(false);
   let findInput = $state<HTMLInputElement | null>(null);
@@ -2116,6 +2118,8 @@
             sessionId: !spawnResume || spawnResume.fork ? hostedId : null,
             reopenRowId,
             purpose: purpose ?? null,
+            prompt: initialPrompt ?? null,
+            overrideConflicts: overridePreflightConflicts,
             onOutput,
           }));
         },
@@ -2146,6 +2150,7 @@
           spawning = status === "starting";
           if (spawning) {
             trustNeeded = null;
+            preflightBlocked = false;
             withdrawOffer();
             osc7501Origin.onStatus(null);
             osc52Gate.discardHeld();
@@ -2170,6 +2175,8 @@
           if (taskRunId) reportAttemptStart(taskRunId, status, message);
         },
         started(spawned) {
+          overridePreflightConflicts = false;
+          preflightBlocked = false;
           shellPath = spawned.shell;
           onIsolation(spawned.isolation ?? null);
           // The backend's own id for this PTY, which is what a notification is
@@ -2311,6 +2318,7 @@
         admitted() { onAdmitted?.(); },
         refused(message) { return onRefused?.(message) ?? false; },
         trustRefused(path) { trustNeeded = path ?? repoPath; },
+        preflightRefused() { preflightBlocked = true; },
       },
     });
   }
@@ -4089,6 +4097,13 @@
         {#if trustNeeded}
           <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-trust-repository" onclick={() => void trustAndRestart()}>
             Trust this repository
+          </button>
+        {:else if preflightBlocked}
+          <button type="button" class="gp-btn" data-size="sm" data-testid="terminal-override-preflight" onclick={() => { overridePreflightConflicts = true; preflightBlocked = false; restart(); }}>
+            Override &amp; launch anyway
+          </button>
+          <button type="button" class="gp-btn" data-size="sm" onclick={restart}>
+            <RotateCw size={12} /> Try again
           </button>
         {:else}
           <button type="button" class="gp-btn" data-size="sm" onclick={restart}>

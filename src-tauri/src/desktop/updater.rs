@@ -43,8 +43,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-/// Upstream repository URL from `Cargo.toml`, so update endpoints cannot drift.
-pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+/// Dedicated public release repository hosting signed installers and the
+/// rolling `update-channels` manifests for all four Waylode channels
+/// (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`).
+///
+/// Deliberately a literal rather than `CARGO_PKG_REPOSITORY` so binary
+/// distribution and release credentials stay isolated from source repos.
+pub const REPOSITORY_URL: &str = "https://github.com/bharathvbcr/waylode-releases";
 
 /// Version of the running build.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,13 +62,14 @@ pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
 
 /// Embedded production Ed25519 minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
-/// Key ID: `134CAE792A6B5409`: the owner's release key, whose private half is the
-/// `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
+/// Key ID: `134CAE792A6B5409`: the unified release key, whose private half is
+/// the `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
 pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK";
 
-/// Peer edition / rotation minisign public key matching
+/// Peer edition / bridge rotation minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`).
-/// Key ID: `6B37F0E13B68AD97` (Waylode Labs release key), enabling in-place
+/// Key ID: `6B37F0E13B68AD97` (legacy Waylode Labs release key), enabling
+/// zero-downtime bridge rotation to unified key `134CAE792A6B5409` and in-place
 /// OSS-to-Labs upgrades without weakening signature verification.
 pub const EMBEDDED_UPDATER_NEXT_PUBKEY: Option<&str> = Some("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK");
 
@@ -400,6 +406,287 @@ impl LabsEntitlementState {
             Self::NotEntitled { reason } | Self::Revoked { reason } => Some(reason.clone()),
         }
     }
+}
+
+/// Filename under `~/.config/waylode/` storing an optional signed compact JWS
+/// Labs entitlement token for OSS-to-Labs in-place channel switching.
+pub const LABS_ENTITLEMENT_TOKEN_FILE: &str = "labs-entitlement.token";
+
+/// Maximum accepted byte length of a signed Labs entitlement token.
+pub const MAX_LABS_ENTITLEMENT_TOKEN_BYTES: usize = 8 * 1024;
+
+/// Maximum accepted lifetime (`exp - iat`) of a signed Labs entitlement token (30 days).
+pub const MAX_LABS_ENTITLEMENT_TOKEN_TTL_SECS: u64 = 30 * 86_400;
+
+/// Allowed clock skew when validating `iat` on a signed Labs entitlement token (5 minutes).
+const LABS_ENTITLEMENT_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Claims carried inside a signed RFC 8037 EdDSA (`Ed25519`) compact JWS Labs
+/// entitlement token used by OSS builds to authorize switching to `labs-*`
+/// channels without bundling the full cloud account service.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabsEntitlementTokenClaims {
+    pub sub: String,
+    pub labs: bool,
+    pub iat: u64,
+    pub exp: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabsEntitlementJwsHeader {
+    alg: String,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    if out == [0u8; 32] {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns the pinned Ed25519 verifying keys trusted for signed Labs
+/// entitlement tokens in OSS builds.
+///
+/// Uses `WAYLODE_RELAY_ROOT_PUBKEY_HEX` when injected at build time, plus the
+/// Ed25519 verifying keys from [`compiled_updater_keyring`].
+pub fn compiled_labs_entitlement_verifying_keys() -> Vec<VerifyingKey> {
+    let mut keys = Vec::new();
+    if let Some(hex) = option_env!("WAYLODE_RELAY_ROOT_PUBKEY_HEX") {
+        if let Some(raw) = decode_hex_32(hex) {
+            if let Ok(vk) = VerifyingKey::from_bytes(&raw) {
+                keys.push(vk);
+            }
+        }
+    }
+    if let Ok(keyring) = compiled_updater_keyring() {
+        for pubkey_b64 in keyring.keys() {
+            if let Ok((_, raw)) = parse_minisign_pubkey(pubkey_b64) {
+                if let Ok(vk) = VerifyingKey::from_bytes(&raw) {
+                    if !keys.contains(&vk) {
+                        keys.push(vk);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Verifies a compact RFC 8037 EdDSA (`Ed25519`) JWS Labs entitlement token
+/// (`header.payload.signature`) against `verifying_keys` at `now_unix`.
+///
+/// Always fails closed to [`LabsEntitlementState::NotEntitled`] on any
+/// structural, algorithm, signature, or lifetime error, and returns
+/// [`LabsEntitlementState::Revoked`] when a validly signed token carries
+/// `revoked: true`.
+pub fn verify_labs_entitlement_token_with_keys(
+    token: &str,
+    verifying_keys: &[VerifyingKey],
+    now_unix: u64,
+) -> LabsEntitlementState {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    }
+    if trimmed.len() > MAX_LABS_ENTITLEMENT_TOKEN_BYTES {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token exceeds maximum allowed size".to_string(),
+        };
+    }
+    if verifying_keys.is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "no trusted verifying keys configured for Labs entitlement tokens".to_string(),
+        };
+    }
+
+    let mut parts = trimmed.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "malformed Labs entitlement token".to_string(),
+        };
+    };
+
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let decode_canonical = |segment: &str| -> Option<Vec<u8>> {
+        if segment.is_empty() || segment.contains('=') {
+            return None;
+        }
+        let decoded = b64.decode(segment).ok()?;
+        if b64.encode(&decoded) != segment {
+            return None;
+        }
+        Some(decoded)
+    };
+
+    let (Some(header_bytes), Some(payload_bytes), Some(sig_bytes)) = (
+        decode_canonical(header_b64),
+        decode_canonical(payload_b64),
+        decode_canonical(sig_b64),
+    ) else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "invalid base64url encoding in Labs entitlement token".to_string(),
+        };
+    };
+
+    let header: LabsEntitlementJwsHeader = match serde_json::from_slice(&header_bytes) {
+        Ok(h) => h,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Labs entitlement token header".to_string(),
+            }
+        }
+    };
+    if header.alg != "EdDSA" || header.crit.is_some() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "unsupported Labs entitlement token algorithm or critical header".to_string(),
+        };
+    }
+
+    let sig_array: [u8; 64] = match sig_bytes.try_into() {
+        Ok(arr) => arr,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Ed25519 signature length in Labs entitlement token".to_string(),
+            }
+        }
+    };
+    let signature = Signature::from_bytes(&sig_array);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+
+    let verified = verifying_keys.iter().any(|vk| {
+        vk.verify_strict(signing_input.as_bytes(), &signature)
+            .is_ok()
+    });
+    if !verified {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token signature verification failed".to_string(),
+        };
+    }
+
+    let claims: LabsEntitlementTokenClaims = match serde_json::from_slice(&payload_bytes) {
+        Ok(c) => c,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Labs entitlement token claims".to_string(),
+            }
+        }
+    };
+
+    if claims.sub.trim().is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token missing subject".to_string(),
+        };
+    }
+    if claims.exp <= claims.iat
+        || claims.exp.saturating_sub(claims.iat) > MAX_LABS_ENTITLEMENT_TOKEN_TTL_SECS
+    {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token lifetime is invalid".to_string(),
+        };
+    }
+    if claims.iat > now_unix.saturating_add(LABS_ENTITLEMENT_CLOCK_SKEW_SECS) {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token is not yet valid".to_string(),
+        };
+    }
+    if claims.revoked {
+        return LabsEntitlementState::Revoked {
+            reason: "Waylode Labs account entitlement has been revoked".to_string(),
+        };
+    }
+    if claims.exp <= now_unix {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token has expired".to_string(),
+        };
+    }
+    if !claims.labs {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Current account does not have an active Labs entitlement".to_string(),
+        };
+    }
+
+    LabsEntitlementState::Entitled {
+        subject: Some(claims.sub),
+        expires_at_unix: Some(claims.exp),
+    }
+}
+
+/// Verifies a signed Labs entitlement token against the compiled-in verifying
+/// keys at the current wall-clock time.
+pub fn verify_labs_entitlement_token(token: &str) -> LabsEntitlementState {
+    let keys = compiled_labs_entitlement_verifying_keys();
+    verify_labs_entitlement_token_with_keys(token, &keys, now_unix_secs())
+}
+
+/// Loads and verifies `~/.config/waylode/labs-entitlement.token` from `dir`
+/// using symlink refusal (`O_NOFOLLOW`) and bounded reads.
+pub fn load_labs_entitlement_from_dir(
+    dir: &Path,
+    verifying_keys: &[VerifyingKey],
+    now_unix: u64,
+) -> LabsEntitlementState {
+    let path = dir.join(LABS_ENTITLEMENT_TOKEN_FILE);
+    if !path.exists() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    }
+    if refuse_if_symlink(&path).is_err() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "refusing symlinked Labs entitlement token file".to_string(),
+        };
+    }
+    let bytes = match read_regular_file_bytes(&path) {
+        Ok(b) if b.len() <= MAX_LABS_ENTITLEMENT_TOKEN_BYTES => b,
+        _ => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "unable to read Labs entitlement token file".to_string(),
+            }
+        }
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token file is not valid UTF-8".to_string(),
+        };
+    };
+    verify_labs_entitlement_token_with_keys(raw, verifying_keys, now_unix)
+}
+
+/// Resolves the Labs entitlement state for an OSS Waylode build from either an
+/// explicit signed token or `~/.config/waylode/labs-entitlement.token`.
+pub fn resolve_oss_labs_entitlement(explicit_token: Option<&str>) -> LabsEntitlementState {
+    let keys = compiled_labs_entitlement_verifying_keys();
+    let now = now_unix_secs();
+    if let Some(token) = explicit_token {
+        return verify_labs_entitlement_token_with_keys(token, &keys, now);
+    }
+    let Some(dir) = default_channel_path()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    };
+    load_labs_entitlement_from_dir(&dir, &keys, now)
 }
 
 /// Enforces Labs entitlement gating before fetching, subscribing to, or staging
@@ -1352,7 +1639,8 @@ pub fn compiled_updater_keyring() -> Result<UpdaterKeyring, UpdaterError> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| EMBEDDED_UPDATER_NEXT_PUBKEY.map(str::to_string));
     UpdaterKeyring::new(pubkey, next_pubkey)
 }
 
@@ -3121,12 +3409,15 @@ pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
 /// Validates an updater manifest or download URL against the strict host and
 /// path allowlist:
 /// - Enterprise `custom_base_url` pins URLs to the policy-specified HTTPS base.
-/// - Public OSS channels (`oss-stable`, `oss-beta`) only permit downloads from
+/// - Public OSS channels (`oss-stable`, `oss-beta`) permit downloads from
+///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`
+///   and legacy bridge downloads from
 ///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`.
 /// - Labs channels (`labs-stable`, `labs-beta`) permit the configured HTTPS
 ///   entitlement broker origin (`/v1/updates/channels/labs-...` and
-///   `/v1/updates/download/...`) as well as public `bharathvbcr/GitPulse`
-///   release downloads, while refusing arbitrary third-party hosts.
+///   `/v1/updates/download/...`) as well as public `bharathvbcr/waylode-releases`
+///   and legacy `bharathvbcr/GitPulse` release downloads, while refusing
+///   arbitrary third-party hosts.
 pub fn validate_updater_url(
     raw: &str,
     channel: ReleaseChannel,
@@ -3145,7 +3436,9 @@ pub fn validate_updater_url(
             .trim_end_matches(".git")
             .trim_end_matches('/')
     );
-    if url.starts_with(&public_releases_prefix) {
+    const LEGACY_PUBLIC_RELEASES_PREFIX: &str =
+        "https://github.com/bharathvbcr/GitPulse/releases/download/";
+    if url.starts_with(&public_releases_prefix) || url.starts_with(LEGACY_PUBLIC_RELEASES_PREFIX) {
         return Ok(url);
     }
 
@@ -4392,7 +4685,11 @@ mod tests {
     fn compiled_updater_endpoints_and_keyring_are_valid_https() {
         let keyring = compiled_updater_keyring().expect("compiled keyring must be valid");
         assert_eq!(keyring.active, EMBEDDED_UPDATER_PUBKEY);
-        assert_eq!(keyring.next.as_deref(), EMBEDDED_UPDATER_NEXT_PUBKEY);
+        assert_eq!(
+            keyring.next.as_deref(),
+            EMBEDDED_UPDATER_NEXT_PUBKEY,
+            "bridge keyring must expose EMBEDDED_UPDATER_NEXT_PUBKEY"
+        );
         let next_key = keyring
             .next
             .as_deref()
@@ -4402,13 +4699,114 @@ mod tests {
         let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
         assert_eq!(endpoints.len(), 4);
         for url in &endpoints {
-            assert!(url.starts_with("https://"), "endpoint must be HTTPS: {url}");
+            assert!(
+                url.starts_with("https://github.com/bharathvbcr/waylode-releases/releases/download/update-channels/"),
+                "endpoint must target dedicated release repository: {url}"
+            );
+        }
+    }
+
+    #[test]
+    fn labs_entitlement_token_verifier_validates_signatures_expiry_and_revocation() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let wrong_key = SigningKey::from_bytes(&[0x44; 32]).verifying_key();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let make_token = |alg: &str, claims: &LabsEntitlementTokenClaims, sk: &SigningKey| {
+            let header = b64.encode(format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#).as_bytes());
+            let payload = b64.encode(serde_json::to_vec(claims).unwrap());
+            let signing_input = format!("{header}.{payload}");
+            let sig = sk.sign(signing_input.as_bytes());
+            format!("{signing_input}.{}", b64.encode(sig.to_bytes()))
+        };
+
+        let now = 1_760_000_000u64;
+        let valid_claims = LabsEntitlementTokenClaims {
+            sub: "acct_1234567890abcdef".to_string(),
+            labs: true,
+            iat: now - 60,
+            exp: now + 3600,
+            revoked: false,
+        };
+        let valid_token = make_token("EdDSA", &valid_claims, &signing_key);
+        assert_eq!(
+            verify_labs_entitlement_token_with_keys(&valid_token, &[verifying_key], now),
+            LabsEntitlementState::Entitled {
+                subject: Some("acct_1234567890abcdef".to_string()),
+                expires_at_unix: Some(now + 3600),
+            }
+        );
+
+        // Wrong key fails closed.
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&valid_token, &[wrong_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // alg=none fails closed.
+        let none_token = make_token("none", &valid_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&none_token, &[verifying_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // Expired token fails closed.
+        let expired_claims = LabsEntitlementTokenClaims {
+            exp: now - 1,
+            iat: now - 3600,
+            ..valid_claims.clone()
+        };
+        let expired_token = make_token("EdDSA", &expired_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&expired_token, &[verifying_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // Revoked token returns Revoked so Labs->OSS downgrade can trigger.
+        let revoked_claims = LabsEntitlementTokenClaims {
+            revoked: true,
+            ..valid_claims
+        };
+        let revoked_token = make_token("EdDSA", &revoked_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&revoked_token, &[verifying_key], now),
+            LabsEntitlementState::Revoked { .. }
+        ));
+
+        // File loader reads regular token files and refuses symlinks.
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(LABS_ENTITLEMENT_TOKEN_FILE);
+        std::fs::write(&token_path, format!("{valid_token}\n")).unwrap();
+        assert!(matches!(
+            load_labs_entitlement_from_dir(dir.path(), &[verifying_key], now),
+            LabsEntitlementState::Entitled { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let link_path = link_dir.path().join(LABS_ENTITLEMENT_TOKEN_FILE);
+            std::os::unix::fs::symlink(&token_path, &link_path).unwrap();
+            assert!(matches!(
+                load_labs_entitlement_from_dir(link_dir.path(), &[verifying_key], now),
+                LabsEntitlementState::NotEntitled { .. }
+            ));
         }
     }
 
     #[test]
     fn updater_url_allowlist_permits_broker_for_labs_and_refuses_third_party_hosts() {
         let broker = Some("https://broker.example.test");
+        assert!(validate_updater_url(
+            "https://github.com/bharathvbcr/waylode-releases/releases/download/v0.3.0/Waylode.AppImage",
+            ReleaseChannel::OssStable,
+            None,
+            broker,
+        )
+        .is_ok());
         assert!(validate_updater_url(
             "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.AppImage",
             ReleaseChannel::OssStable,

@@ -6,25 +6,30 @@ use crate::desktop::updater::{
     check_channel_manifest_with_broker_async, compiled_updater_keyring, configured_broker_config,
     default_staging_dir, detect_install_method, download_and_stage_update_with_keyring,
     evaluate_update_readiness, load_channel, load_staged_update, query_broker_entitlement,
-    rollback_last_swap, set_channel_with_entitlement, ApplySwapOutcome, BusyWorkloadSnapshot,
-    DowngradePolicy, DowngradeReason, InstallKind, LabsEntitlementState, ReleaseChannel,
-    RollbackOutcome, StagedUpdate, UpdateCheck, UpdateReadiness, UpdaterBrokerConfig,
-    UpdaterChannelStatus, ValidatedUpdate, VerifiedUpdaterTarget,
+    resolve_oss_labs_entitlement, rollback_last_swap, set_channel_with_entitlement,
+    ApplySwapOutcome, BusyWorkloadSnapshot, DowngradePolicy, DowngradeReason, InstallKind,
+    LabsEntitlementState, ReleaseChannel, RollbackOutcome, StagedUpdate, UpdateCheck,
+    UpdateReadiness, UpdaterBrokerConfig, UpdaterChannelStatus, ValidatedUpdate,
+    VerifiedUpdaterTarget,
 };
 use crate::enterprise_policy::load_enterprise_policy;
 use std::path::PathBuf;
 
-async fn resolve_oss_entitlement() -> (LabsEntitlementState, Option<UpdaterBrokerConfig>) {
+async fn resolve_oss_entitlement(
+    entitlement_token: Option<&str>,
+) -> (LabsEntitlementState, Option<UpdaterBrokerConfig>) {
     if let Some(broker) = configured_broker_config() {
         let state = query_broker_entitlement(&broker).await;
+        if !matches!(state, LabsEntitlementState::NotEntitled { .. }) {
+            return (state, Some(broker));
+        }
+        let token_state = resolve_oss_labs_entitlement(entitlement_token);
+        if !matches!(token_state, LabsEntitlementState::NotEntitled { .. }) {
+            return (token_state, Some(broker));
+        }
         return (state, Some(broker));
     }
-    (
-        LabsEntitlementState::NotEntitled {
-            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
-        },
-        None,
-    )
+    (resolve_oss_labs_entitlement(entitlement_token), None)
 }
 
 #[tauri::command(async)]
@@ -33,9 +38,12 @@ pub async fn cmd_updater_channel_status() -> Result<UpdaterChannelStatus, IpcErr
 }
 
 #[tauri::command(async)]
-pub async fn cmd_updater_set_channel(channel: String) -> Result<UpdaterChannelStatus, IpcError> {
+pub async fn cmd_updater_set_channel(
+    channel: String,
+    entitlement_token: Option<String>,
+) -> Result<UpdaterChannelStatus, IpcError> {
     let parsed = ReleaseChannel::parse(&channel).map_err(|e| IpcError::from(e.to_string()))?;
-    let (entitlement, _broker) = resolve_oss_entitlement().await;
+    let (entitlement, _broker) = resolve_oss_entitlement(entitlement_token.as_deref()).await;
     off_thread(move || {
         set_channel_with_entitlement(parsed, &entitlement)
             .map_err(|e| CommandError::from(e.to_string()))?;
@@ -49,6 +57,7 @@ pub async fn cmd_updater_check(
     channel: Option<String>,
     manual: Option<bool>,
     confirm_labs_to_oss_downgrade: Option<bool>,
+    entitlement_token: Option<String>,
 ) -> Result<UpdateCheck, IpcError> {
     let current_channel = load_channel().unwrap_or(ReleaseChannel::OssStable);
     let requested = match channel {
@@ -57,7 +66,7 @@ pub async fn cmd_updater_check(
     };
     let (entitlement, broker) =
         if requested.requires_labs_entitlement() || current_channel.requires_labs_entitlement() {
-            resolve_oss_entitlement().await
+            resolve_oss_entitlement(entitlement_token.as_deref()).await
         } else {
             (
                 LabsEntitlementState::NotEntitled {
@@ -99,12 +108,13 @@ pub async fn cmd_updater_check(
 pub async fn cmd_updater_download_and_stage(
     target: VerifiedUpdaterTarget,
     is_downgrade: Option<bool>,
+    entitlement_token: Option<String>,
 ) -> Result<StagedUpdate, IpcError> {
     let staging_dir = default_staging_dir().map_err(|e| IpcError::from(e.to_string()))?;
     let keyring = compiled_updater_keyring().map_err(|e| IpcError::from(e.to_string()))?;
     let policy = load_enterprise_policy();
     let (entitlement, _broker) = if target.channel.requires_labs_entitlement() {
-        resolve_oss_entitlement().await
+        resolve_oss_entitlement(entitlement_token.as_deref()).await
     } else {
         (
             LabsEntitlementState::NotEntitled {

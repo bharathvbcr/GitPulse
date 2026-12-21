@@ -1,0 +1,436 @@
+<!-- SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram -->
+<!-- SPDX-License-Identifier: MIT OR Apache-2.0 -->
+
+<script lang="ts">
+  /**
+   * Local-first PR orchestration panel:
+   * - Syncs remote PR head refs (`cmd_github_pr_sync_refs`)
+   * - Runs 2-stage Patch-ID + AST duplicate clustering (`cmd_github_pr_cluster`)
+   * - Simulates cumulative merge trains inside ObjectQuarantine (`cmd_github_pr_plan_dry_run`)
+   * - Requires explicit human approval receipt + pinned `plan_hash` + `expected_head_shas`
+   *   before submitting remote mutations via `cmd_github_pr_execute_plan`.
+   */
+  import Checkbox from "../Checkbox.svelte";
+  import { invoke } from "../../ipc/invoke";
+  import { describeFailure } from "../../ui/copy/describeFailure";
+  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
+  import { shortHash } from "../../format";
+  import type {
+    PrClusterMatchKind,
+    PrClusterResult,
+    PrDryRunPlan,
+    PrExecuteResult,
+    PrMergeMethod,
+    PrPlanActionKind,
+    PrSyncResult,
+  } from "../../github/types";
+
+  let {
+    repoPath,
+    baseRef = null,
+    mergeMethod = "squash",
+    deleteBranch = false,
+    onExecuted,
+  }: {
+    repoPath: string;
+    baseRef?: string | null;
+    mergeMethod?: PrMergeMethod;
+    deleteBranch?: boolean;
+    onExecuted?: (message: string) => void;
+  } = $props();
+
+  let offlineSync = $state(true);
+  let syncLoading = $state(false);
+  let syncError = $state<string | null>(null);
+  let syncResult = $state<PrSyncResult | null>(null);
+
+  let analyzeLoading = $state(false);
+  let analyzeError = $state<string | null>(null);
+  let clusterResult = $state<PrClusterResult | null>(null);
+  let dryRunPlan = $state<PrDryRunPlan | null>(null);
+  let analyzeGuard: AsyncGuard | null = null;
+
+  let approvalReceipt = $state("");
+  let approvedBy = $state("");
+  let executeConfirmed = $state(false);
+  let executeLoading = $state(false);
+  let executeError = $state<string | null>(null);
+  let executeResult = $state<PrExecuteResult | null>(null);
+
+  function failure(verb: string, object: string, cause: unknown): string {
+    const copy = describeFailure({ verb, object }, cause);
+    return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+  }
+
+  function matchKindLabel(kind: PrClusterMatchKind): string {
+    return kind === "ast_type1_exact" ? "Stage-2 AST Type-1 Exact" : "Stage-1 Patch-ID";
+  }
+
+  function actionTone(kind: PrPlanActionKind): string {
+    if (kind === "merge") return "ok";
+    if (kind === "close_duplicate") return "accent";
+    if (kind === "skip_conflict") return "danger";
+    return "warn";
+  }
+
+  function actionLabel(kind: PrPlanActionKind): string {
+    switch (kind) {
+      case "merge":
+        return "merge";
+      case "close_duplicate":
+        return "close duplicate";
+      case "skip_conflict":
+        return "skip conflict";
+      case "skip_empty":
+        return "skip empty";
+      case "skip_unknown":
+        return "skip unknown";
+    }
+  }
+
+  async function runSync() {
+    syncLoading = true;
+    syncError = null;
+    try {
+      syncResult = await invoke<PrSyncResult>("cmd_github_pr_sync_refs", {
+        repoPath,
+        remote: null,
+        prNumbers: null,
+        offline: offlineSync,
+      });
+    } catch (error) {
+      syncError = failure("sync PR refs for", repoPath, error);
+    } finally {
+      syncLoading = false;
+    }
+  }
+
+  async function runAnalyzeAndPlan() {
+    analyzeGuard?.cancel();
+    const guard = createAsyncGuard();
+    analyzeGuard = guard;
+    analyzeLoading = true;
+    analyzeError = null;
+    executeResult = null;
+    executeError = null;
+    executeConfirmed = false;
+    try {
+      const [clustered, planned] = await Promise.all([
+        invoke<PrClusterResult>("cmd_github_pr_cluster", {
+          repoPath,
+          baseRef,
+          lockedBranches: null,
+        }),
+        invoke<PrDryRunPlan>("cmd_github_pr_plan_dry_run", {
+          repoPath,
+          baseRef,
+          mergeMethod,
+          deleteBranch,
+          lockedBranches: null,
+        }),
+      ]);
+      if (guard.isLive()) {
+        clusterResult = clustered;
+        dryRunPlan = planned;
+      }
+    } catch (error) {
+      if (guard.isLive()) {
+        analyzeError = failure("run PR orchestration dry-run for", repoPath, error);
+      }
+    } finally {
+      if (guard.isLive()) analyzeLoading = false;
+    }
+  }
+
+  async function runExecutePlan() {
+    if (!dryRunPlan) return;
+    executeLoading = true;
+    executeError = null;
+    try {
+      const expectedHeadShas: Record<number, string> = {};
+      for (const step of dryRunPlan.actions) {
+        expectedHeadShas[step.pr_number] = step.head_sha;
+      }
+      const res = await invoke<PrExecuteResult>("cmd_github_pr_execute_plan", {
+        repoPath,
+        planHash: dryRunPlan.plan_hash,
+        approvalReceipt: approvalReceipt.trim(),
+        approvedBy: approvedBy.trim() || null,
+        baseRef,
+        mergeMethod: dryRunPlan.merge_method,
+        deleteBranch,
+        lockedBranches: null,
+        expectedHeadShas,
+        rateLimitDelayMs: null,
+        admin: false,
+      });
+      executeResult = res;
+      if (res.ok) {
+        onExecuted?.(
+          `Executed PR plan ${shortHash(res.plan_hash)}: ${res.executed_count} completed, ${res.skipped_count} skipped.`,
+        );
+      }
+    } catch (error) {
+      executeError = failure("execute PR plan for", repoPath, error);
+    } finally {
+      executeLoading = false;
+    }
+  }
+
+  const duplicateClusters = $derived(
+    clusterResult?.clusters.filter((c) => c.duplicate_prs.length > 0) ?? [],
+  );
+  const advisoryClusters = $derived(clusterResult?.advisory_clusters ?? []);
+  const canExecute = $derived(
+    Boolean(
+      dryRunPlan &&
+        executeConfirmed &&
+        approvalReceipt.trim().length > 0 &&
+        !executeLoading &&
+        (dryRunPlan.ready_to_merge > 0 || dryRunPlan.duplicate_closures > 0),
+    ),
+  );
+</script>
+
+<div
+  class="rounded-lg border border-edge bg-surface/40 p-2.5 space-y-2"
+  data-testid="pr-orchestration-panel"
+>
+  <div class="flex flex-wrap items-center justify-between gap-2">
+    <div class="flex items-center gap-2">
+      <span class="text-meta font-medium text-textPrimary">PR Orchestration Pipeline</span>
+      {#if dryRunPlan}
+        <span class="gp-chip" data-tone="neutral" title={dryRunPlan.plan_hash}>
+          plan {shortHash(dryRunPlan.plan_hash)}
+        </span>
+      {/if}
+    </div>
+    <div class="flex flex-wrap items-center gap-1.5">
+      <label class="flex items-center gap-1 text-micro text-textMuted">
+        <Checkbox
+          ariaLabel="Offline sync only"
+          checked={offlineSync}
+          disabled={syncLoading}
+          onchange={(next) => (offlineSync = next)}
+        />
+        offline
+      </label>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        disabled={syncLoading}
+        data-testid="pr-orchestrate-sync"
+        onclick={() => void runSync()}
+      >
+        {syncLoading ? "Syncing…" : "Sync PR refs"}
+      </button>
+      <button
+        type="button"
+        class="gp-btn"
+        data-size="sm"
+        data-variant="primary"
+        disabled={analyzeLoading}
+        data-testid="pr-orchestrate-plan"
+        onclick={() => void runAnalyzeAndPlan()}
+      >
+        {analyzeLoading ? "Simulating…" : "Cluster & dry-run"}
+      </button>
+    </div>
+  </div>
+
+  {#if syncError}
+    <div class="gp-notice" data-tone="danger" role="alert">{syncError}</div>
+  {:else if syncResult}
+    <div class="flex flex-wrap gap-x-3 gap-y-1 text-micro font-mono text-textMuted">
+      <span>remote: {syncResult.remote} ({syncResult.offline ? "offline" : "fetched"})</span>
+      <span>local PR refs: {syncResult.total_local_refs}</span>
+    </div>
+    {#each syncResult.warnings as warning, wIdx (wIdx)}
+      <div class="text-micro text-warn">• {warning}</div>
+    {/each}
+  {/if}
+
+  {#if analyzeError}
+    <div class="gp-notice" data-tone="danger" role="alert">{analyzeError}</div>
+  {/if}
+
+  {#if clusterResult}
+    <div class="space-y-1.5" data-testid="pr-orchestrate-clusters">
+      <div class="flex flex-wrap gap-x-3 gap-y-1 text-micro font-mono text-textMuted">
+        <span>PRs: {clusterResult.total_prs}</span>
+        <span>clusters: {clusterResult.unique_clusters}</span>
+        <span>deterministic duplicates: {clusterResult.duplicate_count}</span>
+        <span>advisory overlaps: {advisoryClusters.length}</span>
+      </div>
+
+      {#if duplicateClusters.length > 0}
+        <div class="space-y-1">
+          <div class="text-micro font-medium text-textPrimary">Deterministic Duplicate Clusters</div>
+          {#each duplicateClusters as cluster (cluster.canonical_pr)}
+            <div
+              class="rounded border border-edge bg-background/60 px-2 py-1 text-micro font-mono space-y-0.5"
+              data-testid="pr-duplicate-cluster-row"
+            >
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="gp-chip" data-tone="accent">{matchKindLabel(cluster.match_kind)}</span>
+                <span class="text-textPrimary">canonical #{cluster.canonical_pr}</span>
+                <span class="text-textMuted">
+                  duplicates: {cluster.duplicate_prs.map((n) => `#${n}`).join(", ")}
+                </span>
+              </div>
+              <div class="text-textMuted">
+                patch-id: {shortHash(cluster.patch_id)}
+                {#if cluster.ast_type1_hash}
+                  · ast-type1: {shortHash(cluster.ast_type1_hash)}
+                {/if}
+              </div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+
+      {#if advisoryClusters.length > 0}
+        <div class="space-y-1" data-testid="pr-advisory-clusters">
+          <div class="text-micro font-medium text-warn">
+            Advisory AST Overlaps (review hint only — never auto-closed)
+          </div>
+          {#each advisoryClusters as adv, aIdx (`${adv.canonical_pr}-${aIdx}`)}
+            <div class="rounded border border-edge bg-background/60 px-2 py-1 text-micro font-mono">
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="gp-chip" data-tone="warn">
+                  {adv.match_kind === "ast_type2_structural"
+                    ? "AST Type-2 Structural"
+                    : `AST Type-3 Near-Clone (${Math.round(adv.similarity * 100)}%)`}
+                </span>
+                <span class="text-textPrimary">
+                  #{adv.canonical_pr} ↔ {adv.related_prs.map((n) => `#${n}`).join(", ")}
+                </span>
+              </div>
+              <div class="text-textMuted">{adv.reason}</div>
+            </div>
+          {/each}
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if dryRunPlan}
+    <div class="space-y-1.5 pt-2" data-testid="pr-orchestrate-dry-run">
+      <div class="flex flex-wrap items-center justify-between gap-2 text-micro font-mono text-textMuted">
+        <span>
+          Merge train against {dryRunPlan.base_ref} ({shortHash(dryRunPlan.base_sha)}):
+          {dryRunPlan.ready_to_merge} merge · {dryRunPlan.duplicate_closures} close · {dryRunPlan.skipped} skipped
+        </span>
+        <span title={dryRunPlan.plan_hash}>sha256: {shortHash(dryRunPlan.plan_hash)}</span>
+      </div>
+
+      {#if dryRunPlan.actions.length === 0}
+        <div class="text-micro text-textMuted">
+          No local PR refs found. Sync PR refs first to simulate a cumulative merge train.
+        </div>
+      {:else}
+        <div class="space-y-1">
+          {#each dryRunPlan.actions as step (step.pr_number)}
+            <div
+              class="rounded border border-edge bg-background/60 px-2 py-1 text-micro font-mono space-y-0.5"
+              data-testid="pr-plan-action-row"
+            >
+              <div class="flex flex-wrap items-center gap-1.5">
+                <span class="text-textMuted">#{step.order}</span>
+                <span class="text-textPrimary font-medium">PR #{step.pr_number}</span>
+                <span class="gp-chip" data-tone={actionTone(step.action)}>
+                  {actionLabel(step.action)}
+                </span>
+                <span class="text-textMuted">{shortHash(step.head_sha)}</span>
+                {#if step.stacked_on}
+                  <span class="gp-chip" data-tone="neutral">stacked on #{step.stacked_on}</span>
+                {/if}
+                {#if step.is_locked_in}
+                  <span class="gp-chip" data-tone="warn">locked branch</span>
+                {/if}
+              </div>
+              <div class="text-textMuted">{step.reason}</div>
+              {#if step.conflict_files.length > 0}
+                <div class="text-danger">
+                  Conflict files: {step.conflict_files.slice(0, 6).join(", ")}
+                </div>
+              {/if}
+            </div>
+          {/each}
+        </div>
+
+        <div
+          class="rounded border border-edge bg-background/50 p-2 space-y-1.5"
+          data-testid="pr-orchestrate-approval"
+        >
+          <div class="text-micro font-medium text-textPrimary">
+            Explicit Approval Gate (pinned to {shortHash(dryRunPlan.plan_hash)})
+          </div>
+          <div class="flex flex-wrap gap-1.5">
+            <input
+              type="text"
+              class="gp-field flex-1 min-w-40"
+              placeholder="Approval receipt ID (required)"
+              aria-label="Approval receipt ID"
+              bind:value={approvalReceipt}
+              disabled={executeLoading}
+              data-testid="pr-approval-receipt-input"
+            />
+            <input
+              type="text"
+              class="gp-field w-40"
+              placeholder="Approved by (optional)"
+              aria-label="Approved by"
+              bind:value={approvedBy}
+              disabled={executeLoading}
+            />
+          </div>
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="flex items-center gap-1.5 text-micro text-textMuted">
+              <Checkbox
+                ariaLabel="Confirm batch execution"
+                checked={executeConfirmed}
+                disabled={executeLoading}
+                onchange={(next) => (executeConfirmed = next)}
+              />
+              I reviewed plan {shortHash(dryRunPlan.plan_hash)} and approve remote execution
+            </label>
+            <button
+              type="button"
+              class="gp-btn"
+              data-variant="danger"
+              data-size="sm"
+              disabled={!canExecute}
+              data-testid="pr-orchestrate-execute"
+              onclick={() => void runExecutePlan()}
+            >
+              {executeLoading ? "Executing…" : "Execute Approved Plan"}
+            </button>
+          </div>
+        </div>
+      {/if}
+    </div>
+  {/if}
+
+  {#if executeError}
+    <div class="gp-notice" data-tone="danger" role="alert">{executeError}</div>
+  {:else if executeResult}
+    <div class="space-y-1 pt-2" data-testid="pr-orchestrate-result">
+      {#if executeResult.refusal}
+        <div class="gp-notice" data-tone="danger" role="alert">
+          Refused ({executeResult.refusal.code}): {executeResult.refusal.message}
+        </div>
+      {:else}
+        <div class="gp-notice" data-tone="ok">
+          Executed {executeResult.executed_count} action(s), skipped {executeResult.skipped_count}.
+        </div>
+      {/if}
+      {#each executeResult.actions as outcome (`${outcome.pr_number}-${outcome.status}`)}
+        <div class="text-micro font-mono text-textMuted">
+          PR #{outcome.pr_number} [{outcome.status}]: {outcome.detail}
+        </div>
+      {/each}
+    </div>
+  {/if}
+</div>

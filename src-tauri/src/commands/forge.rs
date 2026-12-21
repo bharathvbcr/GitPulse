@@ -279,6 +279,106 @@ pub async fn cmd_github_pr_order(
     .await
 }
 
+/// Syncs remote pull request head refs into `refs/waylode/pr/<n>/head` (or
+/// reports already-fetched local refs when `offline` is true).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_sync_refs(
+    repo_path: String,
+    remote: Option<String>,
+    pr_numbers: Option<Vec<u64>>,
+    offline: Option<bool>,
+) -> Result<crate::github::orchestrate::PrSyncResult, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrSyncRequest {
+            repo_path,
+            remote,
+            pr_numbers: pr_numbers.unwrap_or_default(),
+            offline: offline.unwrap_or(false),
+        };
+        crate::github::orchestrate::sync_pr_refs(&req)
+    })
+    .await
+}
+
+/// Runs 2-stage local PR duplicate clustering (`git patch-id --stable` plus
+/// Type-1/2/3 AST diff fingerprinting) strictly against locally fetched refs.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_cluster(
+    repo_path: String,
+    base_ref: Option<String>,
+    locked_branches: Option<Vec<String>>,
+) -> Result<crate::github::orchestrate::PrClusterResult, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrClusterRequest {
+            repo_path,
+            base_ref,
+            locked_branches: locked_branches.unwrap_or_default(),
+        };
+        crate::github::orchestrate::cluster_prs(&req)
+    })
+    .await
+}
+
+/// Runs cumulative speculative merge simulation inside `ObjectQuarantine` and
+/// returns a deterministic, SHA-256 `plan_hash`-pinned dry-run plan.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_plan_dry_run(
+    repo_path: String,
+    base_ref: Option<String>,
+    merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
+    delete_branch: Option<bool>,
+    locked_branches: Option<Vec<String>>,
+) -> Result<crate::github::orchestrate::PrDryRunPlan, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrPlanRequest {
+            repo_path,
+            base_ref,
+            merge_method: merge_method.unwrap_or_default(),
+            delete_branch: delete_branch.unwrap_or(false),
+            locked_branches: locked_branches.unwrap_or_default(),
+        };
+        crate::github::orchestrate::plan_dry_run(&req)
+    })
+    .await
+}
+
+/// Executes an approved PR dry-run plan via `gh`, failing closed with a typed
+/// `PrExecutionRefusal` and zero forge calls if `approval_receipt`,
+/// `plan_hash`, `expected_head_shas`, locked-branch rules, or `--admin` fail.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_pr_execute_plan(
+    repo_path: String,
+    plan_hash: String,
+    approval_receipt: String,
+    approved_by: Option<String>,
+    base_ref: Option<String>,
+    merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
+    delete_branch: Option<bool>,
+    locked_branches: Option<Vec<String>>,
+    expected_head_shas: Option<std::collections::BTreeMap<u64, String>>,
+    rate_limit_delay_ms: Option<u64>,
+    admin: Option<bool>,
+) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrExecuteRequest {
+            repo_path,
+            plan_hash,
+            approval_receipt,
+            approved_by,
+            base_ref,
+            merge_method: merge_method.unwrap_or_default(),
+            delete_branch: delete_branch.unwrap_or(false),
+            locked_branches: locked_branches.unwrap_or_default(),
+            expected_head_shas: expected_head_shas.unwrap_or_default(),
+            rate_limit_delay_ms,
+            admin: admin.unwrap_or(false),
+        };
+        crate::github::orchestrate::execute_plan(&req)
+    })
+    .await
+}
+
 /// Deterministic local-first PR and worktree triage (zero network calls).
 ///
 /// Combines local Git diff scope, cross-worktree collision risk, local cross-PR

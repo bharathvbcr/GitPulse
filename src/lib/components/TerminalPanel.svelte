@@ -6249,6 +6249,7 @@
           aria-expanded={recipesMenuOpen}
           disabled={!repoPath}
           title="Saved split-pane layout recipes"
+          aria-label="Saved split-pane layout recipes"
           onclick={() => (recipesMenuOpen = !recipesMenuOpen)}
         >
           <Bookmark size={13} />

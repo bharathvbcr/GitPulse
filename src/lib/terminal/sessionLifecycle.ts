@@ -84,6 +84,11 @@ export interface SessionHooks {
    * kind decides this, never the message; the view offers the trust prompt.
    */
   trustRefused?(path: string | null): void;
+  /**
+   * The backend refused to start an agent session because preflight blocked
+   * the launch (`preflight_blocked`). The view offers an explicit override path.
+   */
+  preflightRefused?(message: string): void;
 }
 
 /** One canonical owner of a tab's native process, even after its view is gone. */
@@ -191,13 +196,17 @@ export function createSessionLifecycle(options: {
     id = null;
     resizeWarned = false;
   }
-  /** Tells the view when a failed start was a trust refusal, by its kind. */
+  /** Tells the view when a failed start was a trust or preflight refusal, by its kind. */
   function noteTrustRefusal(error: unknown) {
     const refusal = readIpcError(error);
-    if (refusal?.kind !== "repository_trust_required" || disposed) return;
-    const detail = refusal.detail;
-    const named = detail && typeof detail === "object" ? (detail as { path?: unknown }).path : undefined;
-    hooks.trustRefused?.(typeof named === "string" && named ? named : null);
+    if (!refusal || disposed) return;
+    if (refusal.kind === "repository_trust_required") {
+      const detail = refusal.detail;
+      const named = detail && typeof detail === "object" ? (detail as { path?: unknown }).path : undefined;
+      hooks.trustRefused?.(typeof named === "string" && named ? named : null);
+    } else if (refusal.kind === "preflight_blocked") {
+      hooks.preflightRefused?.(refusal.message);
+    }
   }
   function fail(message: string, retain = false) {
     input?.dispose();

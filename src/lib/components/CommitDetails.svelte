@@ -650,7 +650,7 @@
           </button>
 
           {#if explainFailure}
-            <div class="mt-1.5 text-meta text-danger">{failureLine(explainFailure)}</div>
+            <div role="alert" class="mt-1.5 text-meta text-danger">{failureLine(explainFailure)}</div>
           {/if}
 
           {#if explanation && explanationFor === currentCommitId}

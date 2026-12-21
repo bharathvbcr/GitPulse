@@ -656,7 +656,7 @@
     <RunActivity {run} {now} {active} />
 
     {#if run.reason}<p>{run.reason}</p>{/if}
-    {#if run.state === "unresolved"}<div class="gp-notice" data-tone="danger">This run's outcome is unresolved and it still holds its checkout. Release it once its agent has stopped; another worktree can run meanwhile.</div>
+    {#if run.state === "unresolved"}<div role="alert" class="gp-notice" data-tone="danger">This run's outcome is unresolved and it still holds its checkout. Release it once its agent has stopped; another worktree can run meanwhile.</div>
     {:else if run.outcome_uncertain}<div class="gp-notice" data-tone="warn">Released without an observed exit. Review what it changed before relying on it.</div>{/if}
     {#if expired}<p>This preparation expired before it started, so it no longer holds its checkout. Cancel it to clear it from the history, then prepare a new run.</p>{/if}
     {#if message}<p class="gp-notice row-message" data-tone={message.tone === "error" ? "danger" : "info"} role={message.tone === "error" ? "alert" : "status"} data-testid="agent-run-message">{message.text}</p>{/if}

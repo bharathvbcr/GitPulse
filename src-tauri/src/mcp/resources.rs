@@ -1076,7 +1076,9 @@ mod tests {
                 "waylode_awake_session",
                 "waylode_pr_create",
                 "waylode_pr_review",
-                "waylode_pr_merge"
+                "waylode_pr_merge",
+                "waylode_pr_sync",
+                "waylode_pr_execute_plan"
             ])
         );
         assert_eq!(
