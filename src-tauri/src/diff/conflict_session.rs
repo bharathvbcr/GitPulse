@@ -1898,6 +1898,28 @@ pub fn build_resolved_proposal_tree(
     })
 }
 
+/// The tree a landing may use: always rebuilt here from the proposal and the
+/// per-file resolutions.
+///
+/// A tree OID supplied by a client is only a claim about that result. It may
+/// have been built from another proposal or from choices that changed since, and
+/// the landing answer is derived from `resolutions`, so a mismatch is refused.
+pub fn build_proposal_tree_for_landing(
+    repo_path: &str,
+    request: &BuildProposalTreeRequest,
+    claimed_tree_oid: Option<&str>,
+) -> Result<ResolvedProposalTree, CommandError> {
+    let built = build_resolved_proposal_tree(repo_path, request)?;
+    match claimed_tree_oid {
+        Some(claimed) if claimed != built.tree_oid => Err(format!(
+            "The supplied tree {claimed} does not match the resolutions for {}, which build {}. Nothing was landed; build the tree again",
+            request.proposal_ref, built.tree_oid
+        )
+        .into()),
+        _ => Ok(built),
+    }
+}
+
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;

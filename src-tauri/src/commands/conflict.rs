@@ -557,6 +557,7 @@ pub struct LandResolvedProposalInput {
     pub target_branch: String,
     pub expected_proposal_commit_oid: Option<String>,
     pub expected_target_tip_oid: Option<String>,
+    /// The tree the client believes `resolutions` build. Checked, never trusted.
     pub tree_oid: Option<String>,
     #[serde(default)]
     pub resolutions: Vec<ProposalFileResolutionInput>,
@@ -578,8 +579,7 @@ pub async fn cmd_land_resolved_proposal(
 ) -> Result<crate::engine::land_queue::ResolvedProposalLandOutcome, IpcError> {
     off_thread(move || {
         use crate::engine::land_proposals::{
-            extract_conflict_keys, read_proposal_by_ref, ConflictFileKey, FileResolutionVerdict,
-            LandAnswer,
+            read_proposal_by_ref, ConflictFileKey, FileResolutionVerdict, LandAnswer,
         };
         use crate::engine::land_queue::{global_land_queue, ResolvedProposalLandRequest};
         use std::collections::HashMap;
@@ -589,14 +589,9 @@ pub async fn cmd_land_resolved_proposal(
         let pkg = read_proposal_by_ref(&repo, &request.proposal_ref)?
             .ok_or_else(|| format!("Proposal ref {} does not exist", request.proposal_ref))?;
 
-        let (tree_oid, expected_target_tip_oid, keys) = if let Some(tree_oid) = request.tree_oid {
-            let target_tip = request
-                .expected_target_tip_oid
-                .unwrap_or_else(|| pkg.summary.tip_oid.clone());
-            let keys = extract_conflict_keys(&repo, &target_tip, &pkg.summary.source_commit_oid)?;
-            (tree_oid, target_tip, keys)
-        } else {
-            let engine_req = conflict_session::BuildProposalTreeRequest {
+        let built = conflict_session::build_proposal_tree_for_landing(
+            &repo_path,
+            &conflict_session::BuildProposalTreeRequest {
                 proposal_ref: request.proposal_ref.clone(),
                 expected_proposal_commit_oid: request.expected_proposal_commit_oid.clone(),
                 target_tip_oid: request.expected_target_tip_oid.clone(),
@@ -610,10 +605,9 @@ pub async fn cmd_land_resolved_proposal(
                         choice: r.choice.into(),
                     })
                     .collect(),
-            };
-            let built = conflict_session::build_resolved_proposal_tree(&repo_path, &engine_req)?;
-            (built.tree_oid, built.target_tip_oid, built.keys)
-        };
+            },
+            request.tree_oid.as_deref(),
+        )?;
 
         let choice_by_path: HashMap<&str, &ProposalResolutionChoiceInput> = request
             .resolutions
@@ -621,7 +615,8 @@ pub async fn cmd_land_resolved_proposal(
             .map(|r| (r.file_path.as_str(), &r.choice))
             .collect();
 
-        let mut verdicts: Vec<FileResolutionVerdict> = keys
+        let mut verdicts: Vec<FileResolutionVerdict> = built
+            .keys
             .into_iter()
             .map(|key| match choice_by_path.get(key.path.as_str()) {
                 Some(ProposalResolutionChoiceInput::SessionChoice(_)) => {
@@ -668,8 +663,8 @@ pub async fn cmd_land_resolved_proposal(
                 proposal_ref: request.proposal_ref,
                 target_branch: request.target_branch,
                 expected_proposal_commit_oid: request.expected_proposal_commit_oid,
-                expected_target_tip_oid,
-                tree_oid,
+                expected_target_tip_oid: built.target_tip_oid,
+                tree_oid: built.tree_oid,
                 answer: LandAnswer { files: verdicts },
                 resolver,
                 requested_by,
