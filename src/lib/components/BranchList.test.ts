@@ -854,3 +854,40 @@ describe("BranchList repoStatusViewState empty-state guards", () => {
     expect(body).toContain("No branches found");
   });
 });
+
+describe("BranchList orphan creation and force-move menu gating", () => {
+  it("renders an Orphan checkbox in the inline create form and dispatches createOrphanBranch when checked", () => {
+    const formStart = source.indexOf("<!-- Create branch form -->");
+    const formEnd = source.indexOf("<!-- Virtual Scroller Container -->", formStart);
+    expect(formStart).toBeGreaterThan(-1);
+    expect(formEnd).toBeGreaterThan(formStart);
+    const formMarkup = source.slice(formStart, formEnd);
+
+    expect(formMarkup).toContain("<Checkbox");
+    expect(formMarkup).toContain('label="Orphan"');
+    expect(formMarkup).toContain("checked={createOrphan}");
+
+    const submitBody = functionBody(source, "submitCreate");
+    expect(submitBody).toContain("if (createOrphan)");
+    expect(submitBody).toContain("askConfirm(");
+    expect(submitBody).toContain("repoStore.createOrphanBranch(name, target)");
+    expect(submitBody).toContain("repoStore.createBranch(name)");
+  });
+
+  it("gates Move branch to commit… to local non-current branches in the context menu", () => {
+    const localBlockStart = source.indexOf("{#if !b.is_remote}");
+    expect(localBlockStart).toBeGreaterThan(-1);
+    const nonCurrentStart = source.indexOf("{#if !b.is_current}", localBlockStart);
+    expect(nonCurrentStart).toBeGreaterThan(localBlockStart);
+    const nonCurrentEnd = source.indexOf("{/if}", nonCurrentStart);
+    const nonCurrentBlock = source.slice(nonCurrentStart, nonCurrentEnd);
+
+    expect(nonCurrentBlock).toContain("Move branch to commit…");
+    expect(nonCurrentBlock).toContain("runForceMove(b)");
+
+    const forceMoveBody = functionBody(source, "runForceMove");
+    expect(forceMoveBody).toContain("repoStore.captureTarget()");
+    expect(forceMoveBody).toContain("repoStore.forceMoveBranch(");
+    expect(forceMoveBody).toContain("offerForceMoveUndo(");
+  });
+});
