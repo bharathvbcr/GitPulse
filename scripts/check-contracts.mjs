@@ -112,6 +112,46 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     }
   }
 
+  // Verify protocol manifests agree with shared contracts schema-versions/v1.json
+  // (and therefore vendored Rust constants checked above) on host_contract_version.
+  const expectedHostContract = v1.devmap_formats.host_contract_version;
+  const protoSchemaPath = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(protoSchemaPath)) {
+    errors.push("missing protocols/schema-versions/v1.json");
+  } else {
+    const protoSchema = JSON.parse(readFileSync(protoSchemaPath, "utf8"));
+    const actualProtoHostContract = protoSchema?.devmap_formats?.host_contract_version;
+    if (actualProtoHostContract !== expectedHostContract) {
+      errors.push(
+        `protocols/schema-versions/v1.json: devmap_formats.host_contract_version is ${JSON.stringify(actualProtoHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+      );
+    }
+  }
+
+  const releaseTrainPath = path.join(root, "protocols", "release-train", "v1.json");
+  if (!existsSync(releaseTrainPath)) {
+    errors.push("missing protocols/release-train/v1.json");
+  } else {
+    const releaseTrain = JSON.parse(readFileSync(releaseTrainPath, "utf8"));
+    const topHostContract = releaseTrain?.schemas?.host_contract_version;
+    if (topHostContract !== expectedHostContract) {
+      errors.push(
+        `protocols/release-train/v1.json: schemas.host_contract_version is ${JSON.stringify(topHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+      );
+    }
+    const repos = releaseTrain?.repositories;
+    if (repos && typeof repos === "object") {
+      for (const [repoName, cfg] of Object.entries(repos)) {
+        const reqHostContract = cfg?.required_schemas?.host_contract_version;
+        if (reqHostContract !== undefined && reqHostContract !== expectedHostContract) {
+          errors.push(
+            `protocols/release-train/v1.json: repositories.${repoName}.required_schemas.host_contract_version is ${JSON.stringify(reqHostContract)}, shared contracts v1.json pins ${JSON.stringify(expectedHostContract)}`,
+          );
+        }
+      }
+    }
+  }
+
   // Verify compat.rs derives COMPAT_MANIFEST_DIGEST from build.rs rather than hardcoding a hex digest
   const compatPath = path.join(root, "src-tauri", "src", "tool_install", "compat.rs");
   if (!existsSync(compatPath)) {

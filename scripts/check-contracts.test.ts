@@ -19,6 +19,8 @@ function makeFixture(): string {
     recursive: true,
   });
   const filesToCopy = [
+    "protocols/schema-versions/v1.json",
+    "protocols/release-train/v1.json",
     "src-tauri/tauri.conf.json",
     "src-tauri/src/harness/protocol.rs",
     "src-tauri/src/mcp/devmap_parity.rs",
@@ -107,5 +109,27 @@ describe("check-contracts", () => {
     const res = checkContracts(root);
     expect(res.ok).toBe(false);
     expect(res.errors.some((e) => e.includes("WAYLODE_COMPAT_MANIFEST_DIGEST"))).toBe(true);
+  });
+
+  it("fails when protocols/schema-versions/v1.json host_contract_version drifts from shared contracts", () => {
+    const root = makeFixture();
+    const protoPath = path.join(root, "protocols", "schema-versions", "v1.json");
+    const doc = JSON.parse(readFileSync(protoPath, "utf8"));
+    doc.devmap_formats.host_contract_version = 3;
+    writeFileSync(protoPath, `${JSON.stringify(doc, null, 2)}\n`);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("protocols/schema-versions/v1.json") && e.includes("host_contract_version"))).toBe(true);
+  });
+
+  it("fails when protocols/release-train/v1.json host_contract_version drifts from shared contracts", () => {
+    const root = makeFixture();
+    const rtPath = path.join(root, "protocols", "release-train", "v1.json");
+    const doc = JSON.parse(readFileSync(rtPath, "utf8"));
+    doc.repositories.GitPulse.required_schemas.host_contract_version = 3;
+    writeFileSync(rtPath, `${JSON.stringify(doc, null, 2)}\n`);
+    const res = checkContracts(root);
+    expect(res.ok).toBe(false);
+    expect(res.errors.some((e) => e.includes("protocols/release-train/v1.json") && e.includes("GitPulse"))).toBe(true);
   });
 });
