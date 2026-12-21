@@ -931,6 +931,16 @@ pub struct LaunchPreflightVerdict {
     pub worktrees_unscanned: usize,
     pub truncated: bool,
     pub scan_errors: Vec<RadarScanError>,
+    #[serde(default)]
+    pub scope_source: crate::preflight_policy::PreflightScopeSource,
+    #[serde(default)]
+    pub inferred_files: Vec<String>,
+    #[serde(default)]
+    pub inferred_symbols: Vec<String>,
+    #[serde(default)]
+    pub policy_decision: crate::preflight_policy::PreflightGateDecision,
+    #[serde(default)]
+    pub policy_reason: Option<String>,
 }
 
 /// Maximum number of ranked candidates evaluated by the conflict-graph wave
@@ -8963,12 +8973,17 @@ pub fn evaluate_launch_preflight(
         || branch_divergence
             .as_ref()
             .is_some_and(|d| !d.merge_conflicts.is_empty());
-    let degraded =
-        report.truncated || report.worktrees_unscanned > 0 || !report.scan_errors.is_empty();
+    let unscoped_isolated =
+        req.isolate_worktree && candidate_files.is_empty() && candidate_symbols.is_empty();
+    let degraded = report.truncated
+        || report.worktrees_unscanned > 0
+        || !report.scan_errors.is_empty()
+        || unscoped_isolated;
 
     let summary = build_preflight_summary(
         blocked,
         degraded,
+        unscoped_isolated,
         &claim_hits,
         &dirty_hits,
         &semantic_hits,
@@ -8978,8 +8993,20 @@ pub fn evaluate_launch_preflight(
         &holding_lanes,
     );
 
+    let scope_source = if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
+        crate::preflight_policy::PreflightScopeSource::Explicit
+    } else {
+        crate::preflight_policy::PreflightScopeSource::Empty
+    };
+    let policy_decision = if blocked || degraded {
+        crate::preflight_policy::PreflightGateDecision::RequireOverride
+    } else {
+        crate::preflight_policy::PreflightGateDecision::Allow
+    };
+    let policy_reason = (blocked || degraded).then(|| summary.clone());
+
     Ok(LaunchPreflightVerdict {
-        ok: !blocked,
+        ok: !blocked && !degraded,
         blocked,
         degraded,
         summary,
@@ -8995,6 +9022,11 @@ pub fn evaluate_launch_preflight(
         worktrees_unscanned: report.worktrees_unscanned,
         truncated: report.truncated,
         scan_errors: report.scan_errors,
+        scope_source,
+        inferred_files: candidate_files,
+        inferred_symbols: candidate_symbols,
+        policy_decision,
+        policy_reason,
     })
 }
 
@@ -9002,6 +9034,7 @@ pub fn evaluate_launch_preflight(
 fn build_preflight_summary(
     blocked: bool,
     degraded: bool,
+    unscoped_isolated: bool,
     claim_hits: &[PreflightClaimHit],
     dirty_hits: &[PreflightDirtyHit],
     semantic_hits: &[PreflightSemanticHit],
@@ -9011,6 +9044,9 @@ fn build_preflight_summary(
     holding_lanes: &[String],
 ) -> String {
     if !blocked {
+        if unscoped_isolated {
+            return "Isolated worktree launch is unscoped (no explicit or inferred files/symbols); Layer 1 claim and dirty-worktree checks were skipped.".to_string();
+        }
         if degraded {
             return "No blocking conflicts found, but preflight coverage was partial.".to_string();
         }

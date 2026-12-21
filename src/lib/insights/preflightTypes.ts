@@ -53,6 +53,10 @@ export interface PreflightBranchDivergence {
   merge_conflicts: string[];
 }
 
+export type PreflightScopeSource = "explicit" | "inferred" | "empty";
+
+export type PreflightGateDecision = "allow" | "require_override" | "deny";
+
 export interface LaunchPreflightVerdict {
   ok: boolean;
   blocked: boolean;
@@ -70,6 +74,11 @@ export interface LaunchPreflightVerdict {
   worktrees_unscanned: number;
   truncated: boolean;
   scan_errors: RadarScanError[];
+  scope_source: PreflightScopeSource;
+  inferred_files: string[];
+  inferred_symbols: string[];
+  policy_decision: PreflightGateDecision;
+  policy_reason: string | null;
 }
 
 export interface LaunchPreflightParams {

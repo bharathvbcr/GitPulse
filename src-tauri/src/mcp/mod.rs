@@ -7252,8 +7252,21 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
             };
             let (repo_path, caller_session_id, caller_token, external_caller_id) =
                 resolve_orchestrate_context(&a.repo_path, a.caller_session_id, a.caller_token)?;
-            if !a.force.unwrap_or(false) {
-                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+            let mut extra_text = Vec::new();
+            if let Some(ref p) = a.prompt {
+                extra_text.push(p.clone());
+            }
+            if let Some(ref t) = a.title {
+                extra_text.push(t.clone());
+            }
+            if let Some(ref c) = a.command {
+                extra_text.push(c.clone());
+            }
+            let isolate_worktree =
+                a.isolate_worktree.unwrap_or(false) || a.worktree_branch.is_some();
+            let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&repo_path);
+            let gate_req = crate::preflight_policy::LaunchGateRequest {
+                preflight: crate::engine::agent_bus::LaunchPreflightRequest {
                     repo_path: repo_path.clone(),
                     checkout_path: a.cwd.clone().or_else(|| Some(repo_path.clone())),
                     target_branch: a.worktree_branch.clone(),
@@ -7262,21 +7275,32 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     exclude_agent_id: None,
                     exclude_session_id: caller_session_id.clone(),
                     exclude_run_id: None,
-                    isolate_worktree: a.isolate_worktree.unwrap_or(false)
-                        || a.worktree_branch.is_some(),
-                };
-                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
-                    .map_err(CommandError::into_message)?;
-                if verdict.blocked {
-                    return Ok(json!({
-                        "ok": false,
-                        "refused": true,
-                        "code": "preflight_conflict",
-                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
-                        "repo_path": repo_path,
-                        "preflight": verdict,
-                    }));
-                }
+                    isolate_worktree,
+                },
+                task_id: None,
+                task_title: a.title.clone(),
+                task_description: a.prompt.clone(),
+                extra_text,
+                override_conflicts: a.force.unwrap_or(false),
+                override_reason: None,
+                caller: "mcp.waylode_terminal_spawn".to_string(),
+                target_label: a
+                    .worktree_branch
+                    .clone()
+                    .or_else(|| a.title.clone())
+                    .unwrap_or_else(|| repo_path.clone()),
+            };
+            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+                return Ok(json!({
+                    "ok": false,
+                    "refused": true,
+                    "code": refusal.code,
+                    "reason": refusal.reason,
+                    "repo_path": repo_path,
+                    "policy": refusal.policy,
+                    "inferred_scope": refusal.inferred_scope,
+                    "preflight": refusal.verdict,
+                }));
             }
             let has_agent = a.model.is_some()
                 || a.mode.is_some()
@@ -7696,10 +7720,12 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                 handoff_id: &slug,
             })?;
 
-            // Run the unified 3-layer preflight conflict gate BEFORE creating any
-            // worktree, updating task state to `in_progress`, or registering lane claims.
-            if !a.force.unwrap_or(false) {
-                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+            // Run the unified fail-closed launch coordinator (deterministic scope
+            // inference + 3-layer preflight radar) BEFORE creating any worktree,
+            // updating task state to `in_progress`, or registering lane claims.
+            let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&a.repo_path);
+            let gate_req = crate::preflight_policy::LaunchGateRequest {
+                preflight: crate::engine::agent_bus::LaunchPreflightRequest {
                     repo_path: a.repo_path.clone(),
                     checkout_path: Some(a.repo_path.clone()),
                     target_branch: Some(branch.clone()),
@@ -7709,23 +7735,31 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     exclude_session_id: None,
                     exclude_run_id: None,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
-                };
-                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
-                    .map_err(CommandError::into_message)?;
-                if verdict.blocked {
-                    return Ok(json!({
-                        "ok": false,
-                        "refused": true,
-                        "code": "preflight_conflict",
-                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
-                        "task_id": a.task_id,
-                        "to_agent": a.to_agent,
-                        "branch": branch,
-                        "worktree_created": false,
-                        "task_updated": false,
-                        "preflight": verdict,
-                    }));
-                }
+                },
+                task_id: Some(a.task_id.clone()),
+                task_title: None,
+                task_description: a.instructions.clone(),
+                extra_text: vec![instructions.to_string()],
+                override_conflicts: a.force.unwrap_or(false),
+                override_reason: None,
+                caller: "mcp.waylode_kickoff_agent".to_string(),
+                target_label: format!("{}:{}", a.task_id, branch),
+            };
+            if let Err(refusal) = coordinator.enforce_launch_gate(gate_req) {
+                return Ok(json!({
+                    "ok": false,
+                    "refused": true,
+                    "code": refusal.code,
+                    "reason": refusal.reason,
+                    "task_id": a.task_id,
+                    "to_agent": a.to_agent,
+                    "branch": branch,
+                    "worktree_created": false,
+                    "task_updated": false,
+                    "policy": refusal.policy,
+                    "inferred_scope": refusal.inferred_scope,
+                    "preflight": refusal.verdict,
+                }));
             }
 
             // Provision or reuse an isolated worktree for `branch` when

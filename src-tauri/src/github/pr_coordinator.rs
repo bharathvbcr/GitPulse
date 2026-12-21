@@ -25,6 +25,7 @@ use super::{
 };
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
+use crate::preflight_policy::{decide_gate, PreflightGateDecision, PreflightPolicyOutcome};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest as _, Sha256};
 use std::collections::HashMap;
@@ -123,12 +124,14 @@ pub enum PrGateAction {
 /// Result of evaluating a preflight report against [`PrGatePolicy`].
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PrGateEvaluation {
+    pub decision: PreflightGateDecision,
     pub allowed: bool,
     pub overridden: bool,
     pub override_reason: Option<String>,
     pub blockers: Vec<String>,
     pub warnings: Vec<String>,
     pub policy: PrGatePolicy,
+    pub policy_outcome: PreflightPolicyOutcome,
 }
 
 /// Recorded audit entry when a caller explicitly overrides a blocked preflight gate.
@@ -237,18 +240,23 @@ pub fn evaluate_preflight_gate(
 ) -> Result<PrGateEvaluation, CommandError> {
     let mut blockers: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = report.warnings.clone();
+    let mut downgraded_to_advisory = false;
 
-    // 1. Stale head check (merge only).
+    // 1. Empty or stale head_oid check (merge only).
     if let PrGateAction::Merge {
         number,
         expected_head_oid,
     } = action
     {
-        if policy.block_on_stale_head
-            && !report.head_oid.is_empty()
-            && !expected_head_oid.is_empty()
-            && report.head_oid != *expected_head_oid
-        {
+        if expected_head_oid.trim().is_empty() {
+            blockers.push(format!(
+                "expected head_oid for PR #{number} is empty; refusing fail-closed"
+            ));
+        } else if report.head_oid.trim().is_empty() {
+            blockers.push(format!(
+                "preflight could not resolve head_oid for PR #{number}; refusing fail-closed"
+            ));
+        } else if policy.block_on_stale_head && report.head_oid != *expected_head_oid {
             blockers.push(format!(
                 "head commit for PR #{number} is stale (expected {}, found {})",
                 &expected_head_oid[..8.min(expected_head_oid.len())],
@@ -257,7 +265,7 @@ pub fn evaluate_preflight_gate(
         }
     }
 
-    // 2. Merge conflict check.
+    // 2. Mergeability check (conflict OR any non-clean state such as "unknown").
     let has_gh_conflict = report
         .blockers
         .iter()
@@ -289,7 +297,27 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_merge_conflict {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory conflict: {msg}"));
+        }
+    } else if report.mergeability.state != "clean" {
+        let detail = report
+            .mergeability
+            .reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|r| format!(" ({r})"))
+            .unwrap_or_default();
+        let msg = format!(
+            "mergeability state is '{}' against {}{detail}",
+            report.mergeability.state, report.base_ref
+        );
+        if matches!(action, PrGateAction::Merge { .. }) || policy.block_on_merge_conflict {
+            blockers.push(msg);
+        } else {
+            downgraded_to_advisory = true;
+            warnings.push(format!("Advisory mergeability: {msg}"));
         }
     }
 
@@ -309,6 +337,7 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_failing_checks {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory CI failure: {msg}"));
         }
     }
@@ -319,6 +348,7 @@ pub fn evaluate_preflight_gate(
         if policy.block_on_failed_ci_local && !policy.advisory_ci_local {
             blockers.push(msg);
         } else {
+            downgraded_to_advisory = true;
             warnings.push(format!("Advisory ci_local: {msg}"));
         }
     }
@@ -339,6 +369,7 @@ pub fn evaluate_preflight_gate(
     // while preserving structural blockers (e.g. detached HEAD or head == base).
     if let PrGateAction::Create { is_draft: true, .. } = action {
         if policy.allow_draft_pr_bypass && !blockers.is_empty() {
+            downgraded_to_advisory = true;
             for b in blockers.drain(..) {
                 warnings.push(format!("Draft PR advisory: {b}"));
             }
@@ -347,38 +378,59 @@ pub fn evaluate_preflight_gate(
 
     blockers.extend(structural_blockers);
 
+    // 6. Fail-closed catch-all for "unknown" or "blocked" preflight verdicts.
+    if report.verdict == "unknown" && blockers.is_empty() {
+        blockers.push("preflight verdict is 'unknown'; refusing fail-closed".to_string());
+    } else if report.verdict == "blocked" && blockers.is_empty() && !downgraded_to_advisory {
+        blockers.push("preflight verdict is 'blocked'; refusing fail-closed".to_string());
+    }
+
     let clean_reason = sanitize_override_reason(override_reason);
-
-    if blockers.is_empty() {
-        return Ok(PrGateEvaluation {
-            allowed: true,
-            overridden: false,
-            override_reason: None,
-            blockers,
-            warnings,
-            policy: policy.clone(),
-        });
-    }
-
-    if override_preflight {
-        return Ok(PrGateEvaluation {
-            allowed: true,
-            overridden: true,
-            override_reason: clean_reason,
-            blockers,
-            warnings,
-            policy: policy.clone(),
-        });
-    }
-
     let action_desc = match action {
         PrGateAction::Create { base_ref, .. } => format!("PR creation into {base_ref}"),
         PrGateAction::Merge { number, .. } => format!("merge for PR #{number}"),
     };
-    Err(CommandError::plain(format!(
-        "Preflight gate refused {action_desc}: {}. Resolve blockers or pass override_preflight=true.",
-        blockers.join("; ")
-    )))
+    let refusal_code = if report.verdict == "unknown"
+        || report.mergeability.state != "clean" && report.mergeability.state != "conflict"
+    {
+        "preflight_unknown"
+    } else {
+        "preflight_blocked"
+    };
+    let refusal_reason = if blockers.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Preflight gate refused {action_desc}: {}. Resolve blockers or pass override_preflight=true.",
+            blockers.join("; ")
+        )
+    };
+
+    let policy_outcome = decide_gate(
+        blockers.clone(),
+        warnings.clone(),
+        true,
+        override_preflight,
+        clean_reason.clone(),
+        refusal_code,
+        refusal_reason.clone(),
+        "Resolve blockers or pass override_preflight=true.",
+    );
+
+    if policy_outcome.allowed {
+        return Ok(PrGateEvaluation {
+            decision: policy_outcome.decision,
+            allowed: true,
+            overridden: policy_outcome.overridden,
+            override_reason: policy_outcome.override_reason.clone(),
+            blockers,
+            warnings,
+            policy: policy.clone(),
+            policy_outcome,
+        });
+    }
+
+    Err(CommandError::plain(refusal_reason))
 }
 
 // ---------------------------------------------------------------------------
@@ -1296,6 +1348,23 @@ mod tests {
             pending_checks: Vec::new(),
             warnings: Vec::new(),
             blockers: Vec::new(),
+            collision_radar: crate::github::pr_preflight::PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: crate::github::pr_preflight::PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 1,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
+                reason: None,
+            },
         }
     }
 
