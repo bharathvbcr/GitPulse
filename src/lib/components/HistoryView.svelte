@@ -253,7 +253,8 @@
                   applyPickaxe(pickaxeMode, "");
                 }
               }}
-              class="h-6 w-36 rounded-md border border-edge bg-surface px-2 text-xs text-textPrimary placeholder:text-textMuted focus:border-accent focus:outline-none"
+              class="gp-field w-36"
+              data-size="sm"
             />
           </div>
           <SettingSegment

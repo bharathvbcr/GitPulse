@@ -672,6 +672,28 @@ pub(super) fn js_factory_returned_object_member<'tree>(
     js_factory_returned_object(object, source)
 }
 
+/// Returns `true` when `value` (unwrapping transparent TS/JS wrappers such as
+/// `as T`, `satisfies T`, and parentheses) is a callable factory constructor
+/// call (`$constructor(...)` or `<expr>.$constructor(...)`, e.g.
+/// `core.$constructor("ZodPreprocess", ...)`).
+pub(super) fn js_callable_factory_initializer(value: Node, source: &str) -> bool {
+    let unwrapped = js_unwrap_value(value);
+    if unwrapped.kind() != "call_expression" {
+        return false;
+    }
+    let Some(callee) = unwrapped.child_by_field_name("function") else {
+        return false;
+    };
+    let callee = js_unwrap_value(callee);
+    match callee.kind() {
+        "identifier" => get_node_text(callee, source) == "$constructor",
+        "member_expression" => callee
+            .child_by_field_name("property")
+            .is_some_and(|prop| get_node_text(prop, source) == "$constructor"),
+        _ => false,
+    }
+}
+
 /// The function a wrapper call binds, when `value` is one: the first argument
 /// of a [`JS_FUNCTION_WRAPPERS`] call, through at most [`JS_WRAPPER_NESTING`]
 /// nested wrappers.

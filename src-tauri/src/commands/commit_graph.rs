@@ -6,7 +6,8 @@
 use super::*;
 use crate::engine::git_reader::FirstParentChain;
 use crate::graph::{
-    global_graph_cache, mainline_chain_ids, CommitGraphSlice, LaneHint, SessionKey, VisualCommitRow,
+    encode_commit_graph_slice, global_graph_cache, mainline_chain_ids, CommitGraphSlice, LaneHint,
+    SessionKey, VisualCommitRow,
 };
 use crate::ipc_error::CommandError;
 use crate::stack::StackedBranchNode;
@@ -31,15 +32,20 @@ pub(super) const UNBORN_HEAD_NOTICE: &str =
     "This repository has no commits yet, so the graph has no HEAD marker.";
 
 /// Fetches a viewport slice `[start_row .. start_row + count]` from a cached
-/// solved commit-graph session, along with boundary active-lane state and
-/// exact crossing edges entering `start_row`.
+/// solved commit-graph session as a `GPBG` v1 binary frame, along with boundary
+/// active-lane state and exact crossing edges entering `start_row`.
 #[tauri::command(async)]
 pub async fn cmd_get_commit_graph_slice(
     handle: String,
     start_row: usize,
     count: usize,
-) -> Result<CommitGraphSlice, IpcError> {
-    off_thread(move || commit_graph_slice(&handle, start_row, count)).await
+) -> Result<tauri::ipc::Response, IpcError> {
+    let bytes = off_thread(move || {
+        let slice = commit_graph_slice(&handle, start_row, count)?;
+        Ok(encode_commit_graph_slice(&slice))
+    })
+    .await?;
+    Ok(tauri::ipc::Response::new(bytes))
 }
 
 /// Synchronous inner implementation of [`cmd_get_commit_graph_slice`], testable
@@ -1470,10 +1476,9 @@ pub(super) fn stack_hierarchy(
 mod pushdown_tests {
     use super::*;
     use crate::procguard::LockedSpawn;
-    use std::process::Command;
 
     fn run_git(dir: &Path, args: &[&str]) {
-        let out = Command::new("git")
+        let out = crate::test_support::pinned_git_command()
             .current_dir(dir)
             .args(args)
             .output_locked()
@@ -1512,6 +1517,8 @@ mod pushdown_tests {
                 ],
             );
         }
+        // `commit_graph_page_full` admits only a repository a person approved.
+        crate::test_support::trust_repo(dir.path());
 
         let repo_path = dir
             .path()

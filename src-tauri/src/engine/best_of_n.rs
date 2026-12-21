@@ -415,6 +415,9 @@ pub struct CandidateRunOutcome {
     pub error: Option<String>,
 }
 
+/// Called once with a launched candidate's outcome when its agent finishes.
+pub type OnCandidateComplete = Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>;
+
 /// Handle to a live candidate agent session so cancellation or promotion can
 /// terminate it cleanly.
 pub struct ActiveCandidateHandle {
@@ -444,7 +447,7 @@ pub trait CandidateLauncher: Send + Sync {
     fn launch(
         &self,
         req: CandidateLaunchRequest,
-        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+        on_complete: OnCandidateComplete,
     ) -> Result<ActiveCandidateHandle, CommandError>;
 }
 
@@ -2136,19 +2139,18 @@ fn start_race_with_launcher_inner(
         let coord_cb = coord.clone();
         let cb_race_id = race.id.clone();
         let cb_cand_id = cand.id.clone();
-        let on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static> =
-            Box::new(move |outcome| {
-                coord_cb
-                    .as_ref()
-                    .clear_active_session(&cb_race_id, &cb_cand_id);
-                let _ = coord_cb.as_ref().record_candidate_run(
-                    &cb_race_id,
-                    &cb_cand_id,
-                    outcome.duration_ms,
-                    outcome.cost_usd,
-                    outcome.error,
-                );
-            });
+        let on_complete: OnCandidateComplete = Box::new(move |outcome| {
+            coord_cb
+                .as_ref()
+                .clear_active_session(&cb_race_id, &cb_cand_id);
+            let _ = coord_cb.as_ref().record_candidate_run(
+                &cb_race_id,
+                &cb_cand_id,
+                outcome.duration_ms,
+                outcome.cost_usd,
+                outcome.error,
+            );
+        });
 
         match launcher.launch(req, on_complete) {
             Ok(handle) => {
@@ -2296,15 +2298,12 @@ fn teardown_winner_lane(
 struct BestOfNSessionObserver {
     run_id: String,
     started_at: Instant,
-    on_complete: Mutex<Option<Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>>>,
+    on_complete: Mutex<Option<OnCandidateComplete>>,
 }
 
 #[cfg(feature = "gui")]
 impl BestOfNSessionObserver {
-    fn new(
-        run_id: String,
-        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
-    ) -> Self {
+    fn new(run_id: String, on_complete: OnCandidateComplete) -> Self {
         Self {
             run_id,
             started_at: Instant::now(),
@@ -2384,7 +2383,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
     fn launch(
         &self,
         req: CandidateLaunchRequest,
-        on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+        on_complete: OnCandidateComplete,
     ) -> Result<ActiveCandidateHandle, CommandError> {
         let provider = req.provider.trim();
         let wt_path = PathBuf::from(&req.worktree_path);
@@ -3040,12 +3039,7 @@ mod tests {
     struct MockCandidateLauncher {
         fail_provider: Option<String>,
         launched: Mutex<Vec<CandidateLaunchRequest>>,
-        callbacks: Mutex<
-            Vec<(
-                String,
-                Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
-            )>,
-        >,
+        callbacks: Mutex<Vec<(String, OnCandidateComplete)>>,
         terminated: Arc<Mutex<Vec<String>>>,
     }
 
@@ -3078,7 +3072,7 @@ mod tests {
         fn launch(
             &self,
             req: CandidateLaunchRequest,
-            on_complete: Box<dyn FnOnce(CandidateRunOutcome) + Send + 'static>,
+            on_complete: OnCandidateComplete,
         ) -> Result<ActiveCandidateHandle, CommandError> {
             if self.fail_provider.as_deref() == Some(req.provider.as_str()) {
                 return Err(CommandError::plain(format!(

@@ -1421,6 +1421,64 @@ impl Store {
         }))
     }
 
+    /// Symbols extracted for `(path, content_hash)` from retained historical
+    /// `file_payloads` and `payload_nodes` rows, even when a newer generation
+    /// has since indexed a different version of `path`.
+    ///
+    /// Returns `Ok(None)` when no retained payload matches `(path, content_hash)`.
+    /// When multiple payloads match the same `(file_id, content_hash)`, selects
+    /// the newest `payload_id` so one consistent extraction is returned.
+    pub fn symbols_for_file_by_content_hash(
+        &self,
+        path: &str,
+        content_hash: u64,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let snapshot = conn.unchecked_transaction()?;
+        let payload_id: Option<i64> = snapshot
+            .query_row(
+                "SELECT f.payload_id
+                 FROM file_payloads f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE p.path = ?1 AND f.content_hash = ?2
+                 ORDER BY f.payload_id DESC
+                 LIMIT 1",
+                params![path, content_hash as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload_id) = payload_id else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM payload_nodes n
+             JOIN file_payloads f ON f.payload_id = n.payload_id
+             JOIN paths p ON p.id = f.file_id
+             WHERE n.payload_id = ?1
+             ORDER BY n.span_start, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![payload_id], |row| {
+                let name: String = row.get(0)?;
+                let path: String = row.get(3)?;
+                let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+                Ok(StoredSymbol {
+                    name,
+                    qualified_name: row.get(1)?,
+                    kind: row.get(2)?,
+                    path,
+                    span_start,
+                    span_end,
+                    is_exported: row.get::<_, i64>(6)? != 0,
+                    content_hash: row.get::<_, i64>(7)? as u64,
+                })
+            })?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
     /// Symbols declared across a batch of `paths` in the latest generation.
     ///
     /// `None` when the store holds no generation. An empty `rows_by_path` with

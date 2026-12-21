@@ -4240,11 +4240,12 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         )
         .unwrap();
         let run_git = |args: &[&str]| -> String {
-            let out = Command::new("git")
-                .args(args)
-                .current_dir(origin)
-                .output()
-                .expect("run git in fixture");
+            // Fully qualified: the module's `LockedSpawn` import is unix-only,
+            // and this fixture runs on every platform.
+            let out = crate::procguard::LockedSpawn::output_locked(
+                Command::new("git").args(args).current_dir(origin),
+            )
+            .expect("run git in fixture");
             assert!(
                 out.status.success(),
                 "git {:?} failed: {}",

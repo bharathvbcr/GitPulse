@@ -11,10 +11,12 @@
    * what the reader sees. Sending goes through `confirmAndRunPrAction`.
    */
   import { untrack } from "svelte";
+  import { invoke } from "../../ipc/invoke";
+  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
   import { describeFailure } from "../../ui/copy/describeFailure";
   import { verdictLabel } from "../../stores/harnessStore";
   import { confirmAndRunPrAction } from "../../github/prActions";
-  import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
+  import type { PrPreflightReport } from "../../github/types";
   import {
     runPrTriage,
     triageRiskTone,
@@ -54,6 +56,77 @@
   let draft = $state(initialDraft?.draft ?? false);
   let busy = $state(false);
   let error = $state<string | null>(null);
+
+  // Local branch preflight before opening a PR
+  let preflight = $state<PrPreflightReport | null>(null);
+  let preflightLoading = $state(false);
+  let preflightError = $state<string | null>(null);
+  let preflightGuard: AsyncGuard | null = null;
+  let overridePreflight = $state(false);
+  let overrideReason = $state("");
+
+  function preflightTone(verdict: string): string {
+    if (verdict === "ready") return "ok";
+    if (verdict === "blocked") return "danger";
+    if (verdict === "warn") return "warn";
+    return "neutral";
+  }
+
+  async function loadPreflight(): Promise<PrPreflightReport | null> {
+    if (!headBranch || !base.trim()) {
+      preflight = null;
+      preflightError = null;
+      return null;
+    }
+    preflightGuard?.cancel();
+    const guard = createAsyncGuard();
+    preflightGuard = guard;
+    preflightLoading = true;
+    preflightError = null;
+    try {
+      const next = await invoke<PrPreflightReport>("cmd_github_pr_preflight", {
+        repoPath,
+        number: null,
+        baseRef: base.trim(),
+      });
+      if (guard.isLive()) {
+        preflight = next;
+        return next;
+      }
+      return null;
+    } catch (err) {
+      if (guard.isLive()) {
+        const copy = describeFailure({ verb: "run preflight for", object: headBranch }, err);
+        preflightError = copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
+      }
+      return null;
+    } finally {
+      if (guard.isLive()) preflightLoading = false;
+    }
+  }
+
+  $effect(() => {
+    void repoPath;
+    void headBranch;
+    const targetBase = base.trim();
+    overridePreflight = false;
+    overrideReason = "";
+    if (!headBranch || !targetBase) {
+      preflight = null;
+      return;
+    }
+    void loadPreflight();
+    return () => {
+      preflightGuard?.cancel();
+    };
+  });
+
+  const preflightBlocked = $derived(
+    preflight !== null &&
+      (preflight.verdict === "blocked" ||
+        preflight.mergeability.state === "conflict" ||
+        preflight.ci_note.status === "failed"),
+  );
 
   const draftKey = $derived(prCreateDraftKey(repoPath, headBranch));
   let hydratedDraftKey = initialDraftKey;
@@ -157,9 +230,33 @@
     busy = true;
     error = null;
     try {
+      let latestPreflight = preflight;
+      if (!latestPreflight) {
+        latestPreflight = await loadPreflight();
+      }
+      const isBlocked =
+        latestPreflight?.verdict === "blocked" ||
+        latestPreflight?.mergeability.state === "conflict" ||
+        latestPreflight?.ci_note.status === "failed";
+      if (isBlocked && !overridePreflight) {
+        const details = latestPreflight?.blockers.length
+          ? latestPreflight.blockers.join("; ")
+          : "local preflight policy gate refused PR creation";
+        error = `Preflight blocked PR creation: ${details}. Resolve blockers or check "Override preflight".`;
+        return;
+      }
+      const trimmedReason = overrideReason.trim();
       const result = await confirmAndRunPrAction(
         repoPath,
-        { kind: "create", title, body, base: base.trim(), draft },
+        {
+          kind: "create",
+          title,
+          body,
+          base: base.trim(),
+          draft,
+          override_preflight: overridePreflight,
+          ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
+        },
         slug,
         { headBranch },
       );
@@ -168,6 +265,8 @@
       title = "";
       body = "";
       draft = false;
+      overridePreflight = false;
+      overrideReason = "";
       onCreated(`${result.output || "Pull request opened."}${result.policy ? ` — ${verdictLabel(result.policy)}` : ""}`);
     } catch (err) {
       const copy = describeFailure({ verb: "open", object: "the pull request" }, err);
@@ -189,6 +288,40 @@
     <div class="text-meta text-textMuted font-mono">{headBranch} → <input class="gp-field inline-block w-40 text-meta!" data-size="sm" aria-label="Base branch" bind:value={base} disabled={busy} /></div>
     <input class="gp-field w-full" placeholder="Title" aria-label="Pull request title" bind:value={title} disabled={busy} />
     <textarea class="gp-field-multi w-full min-h-20 font-sans" placeholder="Description" aria-label="Pull request description" bind:value={body} disabled={busy}></textarea>
+    <div class="rounded-lg border border-edge bg-surface/40 p-2 space-y-1.5" data-testid="pr-create-preflight">
+      <div class="flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2">
+          <span class="text-meta font-medium text-textPrimary">Local Preflight</span>
+          {#if preflight}
+            <span class="gp-chip" data-tone={preflightTone(preflight.verdict)}>{preflight.verdict}</span>
+          {/if}
+        </div>
+        <button
+          type="button"
+          class="gp-btn"
+          data-size="sm"
+          disabled={preflightLoading || busy}
+          onclick={() => void loadPreflight()}
+        >{preflightLoading ? "Checking…" : "Re-run"}</button>
+      </div>
+      {#if preflightError}
+        <div class="text-danger text-meta">{preflightError}</div>
+      {:else if preflight}
+        <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
+          <span>tree: {preflight.working_tree_clean ? "clean" : `${preflight.dirty_files_count} dirty`}</span>
+          <span>local CI note: {preflight.ci_note.status}</span>
+          <span>merge-tree: {preflight.mergeability.state}</span>
+        </div>
+        {#each preflight.blockers as blocker, bIdx (bIdx)}
+          <div class="text-danger text-meta">• {blocker}</div>
+        {/each}
+        {#each preflight.warnings as warning, wIdx (wIdx)}
+          <div class="text-warn text-meta">• {warning}</div>
+        {/each}
+      {:else if preflightLoading}
+        <div class="text-meta text-textMuted">Running local preflight…</div>
+      {/if}
+    </div>
     {#if base.trim() && base.trim() !== headBranch}
       <div class="rounded-lg border border-edge bg-surface/60 p-2.5 space-y-1.5" data-testid="pr-create-local-triage">
         <div class="flex flex-wrap items-center justify-between gap-2">
@@ -246,8 +379,24 @@
         {/if}
       </div>
     {/if}
-    <div class="flex items-center gap-3">
+    <div class="flex flex-wrap items-center gap-3">
       <label class="flex items-center gap-1.5 text-meta text-textMuted"><Checkbox ariaLabel="Draft" checked={draft} disabled={busy} onchange={(next) => (draft = next)} /> draft</label>
+      {#if preflightBlocked}
+        <label class="flex items-center gap-1.5 text-meta text-warn">
+          <Checkbox ariaLabel="Override preflight" checked={overridePreflight} disabled={busy} onchange={(next) => (overridePreflight = next)} />
+          override preflight
+        </label>
+        {#if overridePreflight}
+          <input
+            class="gp-field w-52 text-meta!"
+            data-size="sm"
+            placeholder="Override reason (optional)"
+            aria-label="Preflight override reason"
+            bind:value={overrideReason}
+            disabled={busy}
+          />
+        {/if}
+      {/if}
       <span class="flex-1"></span>
       <button type="button" class="gp-btn" data-size="sm" onclick={() => void handleCancel()} disabled={busy}>Cancel</button>
       <button type="submit" class="gp-btn" data-variant="primary" data-size="sm" disabled={!ready || busy}>Open pull request…</button>

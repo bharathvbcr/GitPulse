@@ -17,7 +17,8 @@
 //! Compiles in both `gui` and `--no-default-features` headless builds.
 
 use crate::graph::{
-    CollapsedLinearRun, LaneConnection, RefDecoration, SupernodeMetadata, VisualCommitRow,
+    CollapsedLinearRun, CommitGraphSlice, CrossingEdge, LaneConnection, RefDecoration,
+    SupernodeMetadata, VisualCommitRow,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,18 @@ pub struct GraphPayloadMeta {
     pub total_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lane: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_active_lanes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_active_lane_colors: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossing_edges: Vec<CrossingEdge>,
+}
+
+fn is_empty_slice<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }
 
 /// JSON tail serialized at the end of a `GPBG` frame (everything except the
@@ -82,6 +95,14 @@ struct MetaTail<'a> {
     total_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_lane: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    boundary_active_lanes: &'a [u32],
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    boundary_active_lane_colors: &'a [u32],
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    crossing_edges: &'a [CrossingEdge],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     supernodes: Vec<(u32, &'a SupernodeMetadata)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +131,14 @@ struct OwnedMetaTail {
     total_rows: Option<usize>,
     #[serde(default)]
     max_lane: Option<u32>,
+    #[serde(default)]
+    start_row: Option<usize>,
+    #[serde(default)]
+    boundary_active_lanes: Vec<u32>,
+    #[serde(default)]
+    boundary_active_lane_colors: Vec<u32>,
+    #[serde(default)]
+    crossing_edges: Vec<CrossingEdge>,
     #[serde(default)]
     supernodes: Vec<(u32, SupernodeMetadata)>,
     #[serde(default)]
@@ -615,6 +644,10 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         handle: meta.handle.as_deref(),
         total_rows: meta.total_rows,
         max_lane: meta.max_lane,
+        start_row: meta.start_row,
+        boundary_active_lanes: &meta.boundary_active_lanes,
+        boundary_active_lane_colors: &meta.boundary_active_lane_colors,
+        crossing_edges: &meta.crossing_edges,
         supernodes,
         collapsed_runs,
     };
@@ -889,6 +922,39 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     out.extend_from_slice(&meta_json);
 
     out
+}
+
+/// Encodes a viewport [`CommitGraphSlice`] into the compact `GPBG` v1 binary format,
+/// carrying `start_row`, boundary active lanes, and crossing edges in the optional
+/// JSON metadata tail while encoding rows and lane-lifecycle segments in columnar blocks.
+pub fn encode_commit_graph_slice(slice: &CommitGraphSlice) -> Vec<u8> {
+    let meta = GraphPayloadMeta {
+        handle: Some(slice.handle.clone()),
+        start_row: Some(slice.start_row),
+        total_rows: Some(slice.total_rows),
+        max_lane: Some(slice.max_lane),
+        boundary_active_lanes: slice.boundary_active_lanes.clone(),
+        boundary_active_lane_colors: slice.boundary_active_lane_colors.clone(),
+        crossing_edges: slice.crossing_edges.clone(),
+        ..Default::default()
+    };
+    encode_graph_binary(&slice.rows, &meta)
+}
+
+/// Decodes a `GPBG` v1 binary viewport slice frame back into a [`CommitGraphSlice`].
+pub fn decode_commit_graph_slice(bytes: &[u8]) -> Result<CommitGraphSlice, BinaryGraphError> {
+    let decoded = decode_graph_binary(bytes)?;
+    let rows = decoded.materialize_rows()?;
+    Ok(CommitGraphSlice {
+        handle: decoded.meta.handle.unwrap_or_default(),
+        start_row: decoded.meta.start_row.unwrap_or(0),
+        total_rows: decoded.meta.total_rows.unwrap_or(rows.len()),
+        max_lane: decoded.meta.max_lane.unwrap_or(decoded.max_occupied_lane),
+        rows,
+        boundary_active_lanes: decoded.meta.boundary_active_lanes,
+        boundary_active_lane_colors: decoded.meta.boundary_active_lane_colors,
+        crossing_edges: decoded.meta.crossing_edges,
+    })
 }
 
 struct Cursor<'a> {
@@ -1276,6 +1342,10 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
             handle: tail.handle,
             total_rows: tail.total_rows,
             max_lane: tail.max_lane,
+            start_row: tail.start_row,
+            boundary_active_lanes: tail.boundary_active_lanes,
+            boundary_active_lane_colors: tail.boundary_active_lane_colors,
+            crossing_edges: tail.crossing_edges,
         },
         row_count,
         conn_count,
@@ -1528,6 +1598,18 @@ mod tests {
         };
         let window_unchanged_bytes = encode_graph_binary(&[], &window_unchanged_meta);
 
+        let slice_session = crate::graph::SolvedGraphSession::new(
+            "gh-parity-slice".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/parity".to_string(),
+                view_key: 7,
+                graph_token: Some("tok-parity-1".to_string()),
+            },
+            multi_rows.clone(),
+        );
+        let viewport_slice = slice_session.slice(2, 3);
+        let viewport_slice_bytes = encode_commit_graph_slice(&viewport_slice);
+
         let fixture = serde_json::json!({
             "multi_branch": {
                 "expected": fixture_payload_json(&multi_rows, &multi_meta),
@@ -1544,6 +1626,10 @@ mod tests {
             "window_unchanged": {
                 "expected": fixture_payload_json(&[], &window_unchanged_meta),
                 "binary_hex": bytes_to_hex(&window_unchanged_bytes),
+            },
+            "viewport_slice": {
+                "expected": serde_json::to_value(&viewport_slice).expect("serialize viewport slice fixture"),
+                "binary_hex": bytes_to_hex(&viewport_slice_bytes),
             },
         });
 
@@ -1601,5 +1687,59 @@ mod tests {
         assert!(materialized[0].supernode.is_none());
         assert_eq!(materialized[1].supernode, rows[1].supernode);
         assert!(materialized[2].supernode.is_none());
+    }
+
+    #[test]
+    fn round_trips_scrolled_viewport_slice_with_crossing_edges_and_boundary_lanes() {
+        let commits = vec![
+            commit(sha(10), vec![sha(8), sha(9)], "Merge feat into main", "Ada"),
+            commit(sha(9), vec![sha(7)], "feat: second commit", "Grace"),
+            commit(sha(8), vec![sha(6)], "main: advance", "Ada"),
+            commit(sha(7), vec![sha(6)], "feat: first commit", "Grace"),
+            commit(
+                sha(6),
+                vec![sha(5), sha(999)],
+                "Merge with dangling parent",
+                "Ada",
+            ),
+            commit(sha(5), vec![sha(4)], "middle commit", "Ada"),
+            commit(sha(4), vec![], "root commit", "Linus"),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec![sha(10)],
+            fallback_tip: Some(sha(10)),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(commits, &hint);
+        let session = crate::graph::SolvedGraphSession::new(
+            "gh-slice-1".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/repo".to_string(),
+                view_key: 42,
+                graph_token: Some("tok-slice".to_string()),
+            },
+            rows,
+        );
+        let slice = session.slice(2, 3);
+        assert_eq!(slice.start_row, 2);
+        assert_eq!(slice.rows.len(), 3);
+        assert!(!slice.boundary_active_lanes.is_empty());
+        assert!(!slice.crossing_edges.is_empty());
+
+        let bytes = encode_commit_graph_slice(&slice);
+        let decoded_raw = decode_graph_binary(&bytes).expect("decode raw binary slice");
+        assert!(!decoded_raw.segments.is_empty());
+        assert_eq!(decoded_raw.meta.start_row, Some(2));
+        assert_eq!(
+            decoded_raw.meta.boundary_active_lanes,
+            slice.boundary_active_lanes
+        );
+        assert_eq!(
+            decoded_raw.meta.boundary_active_lane_colors,
+            slice.boundary_active_lane_colors
+        );
+        assert_eq!(decoded_raw.meta.crossing_edges, slice.crossing_edges);
+
+        let round_tripped = decode_commit_graph_slice(&bytes).expect("decode commit graph slice");
+        assert_eq!(round_tripped, slice);
     }
 }

@@ -695,7 +695,7 @@
       class="gp-field"
       value={symbolScopeInput}
       disabled={locked}
-      placeholder="e.g. auth::verify_token, session::refresh"
+      placeholder="e.g. auth::verify, session::refresh"
       aria-label="Target symbols"
       data-testid="handoff-symbol-scope"
       oninput={(e) => {

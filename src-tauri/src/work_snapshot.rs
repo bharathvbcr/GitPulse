@@ -155,6 +155,9 @@ fn deduplicate_worktrees(worktrees: Vec<WorktreeInfo>) -> Vec<WorktreeInfo> {
     distinct
 }
 
+/// One worktree path and what probing it for a parked operation found.
+type ProbeOutcome = (String, Result<Option<RepoOperation>, String>);
+
 /// Probes up to [`MAX_OPERATION_PROBES`] non-bare worktrees for parked git
 /// operations using a bounded worker pool.
 fn probe_operations(worktrees: &[WorktreeInfo]) -> FacetResult<OperationsFacet> {
@@ -179,32 +182,31 @@ fn probe_operations(worktrees: &[WorktreeInfo]) -> FacetResult<OperationsFacet> 
         });
     }
 
-    let worker_count = probed.min(MAX_PROBE_WORKERS).max(1);
+    let worker_count = probed.clamp(1, MAX_PROBE_WORKERS);
     let next_idx = AtomicUsize::new(0);
-    let results: Vec<Vec<(String, Result<Option<RepoOperation>, String>)>> =
-        std::thread::scope(|scope| {
-            let mut handles = Vec::with_capacity(worker_count);
-            for _ in 0..worker_count {
-                handles.push(scope.spawn(|| {
-                    let mut local = Vec::new();
-                    loop {
-                        let idx = next_idx.fetch_add(1, Ordering::Relaxed);
-                        if idx >= probes.len() {
-                            break;
-                        }
-                        let path = probes[idx];
-                        let outcome = repo_op::detect(std::path::Path::new(path))
-                            .map_err(|e| e.into_message());
-                        local.push((path.to_string(), outcome));
+    let results: Vec<Vec<ProbeOutcome>> = std::thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(worker_count);
+        for _ in 0..worker_count {
+            handles.push(scope.spawn(|| {
+                let mut local = Vec::new();
+                loop {
+                    let idx = next_idx.fetch_add(1, Ordering::Relaxed);
+                    if idx >= probes.len() {
+                        break;
                     }
-                    local
-                }));
-            }
-            handles
-                .into_iter()
-                .map(|h| h.join().unwrap_or_default())
-                .collect()
-        });
+                    let path = probes[idx];
+                    let outcome =
+                        repo_op::detect(std::path::Path::new(path)).map_err(|e| e.into_message());
+                    local.push((path.to_string(), outcome));
+                }
+                local
+            }));
+        }
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_default())
+            .collect()
+    });
 
     let mut by_path = HashMap::with_capacity(probed);
     let mut failed = 0usize;

@@ -29,7 +29,7 @@
   import { clearTray, contextTrays, trayBytes, trayProblem, trayText } from "../terminal/contextTray";
   import { requestPin } from "../files/pinRequests";
   import { requestTreeReveal, treeRevealRequest } from "../files/revealRequests";
-  import { createSplitPublisher, livePeerIdsByTerminal, messageSplitAgent, reachableAgentsByGroup, splitPublishPayload } from "../terminal/splitPeers";
+  import { createSplitPublisher, messageSplitAgent, splitPublishPayload, startSplitPeersPolling } from "../terminal/splitPeers";
   import { fetchAgentPeers } from "../agents/collaboration";
   import { opensExplorerPage } from "../files/explorerPageGesture";
   import {
@@ -1747,36 +1747,22 @@
   $effect(() => {
     void splitPublishKey;
     const path = repoPath;
+    const isVisible = visible;
     const groups = untrack(() => splitPublish.groups);
-    if (!path || groups.length === 0) {
-      splitReach = {};
-      splitPeerIds = {};
-      return;
-    }
-    let cancelled = false;
-    const load = () =>
-      fetchAgentPeers(path).then(
-        (snapshot) => {
-          if (cancelled) return;
-          const byTerminal = livePeerIdsByTerminal(snapshot.peers);
-          splitPeerIds = byTerminal;
-          splitReach = reachableAgentsByGroup(groups, byTerminal);
-        },
-        () => {
-          if (cancelled) return;
-          splitReach = {};
-          splitPeerIds = {};
-        },
-      );
-    // Peers register a moment after their pane starts: look again shortly, then now and then.
-    const soon = setTimeout(load, 1_500);
-    const stopEvery = createAdaptiveTimer(() => void load(), 30_000);
-    void load();
-    return () => {
-      cancelled = true;
-      clearTimeout(soon);
-      stopEvery();
-    };
+    return startSplitPeersPolling({
+      visible: isVisible,
+      repoPath: path,
+      groups,
+      fetchPeers: fetchAgentPeers,
+      onUpdate: (byTerminal, reach) => {
+        splitPeerIds = byTerminal;
+        splitReach = reach;
+      },
+      onClear: () => {
+        splitReach = {};
+        splitPeerIds = {};
+      },
+    });
   });
   let collisionSummary = $state<CollisionRisk | null>(null);
   /** The header's ⋯ menu; the header owns drawing it, the panel closes it with the other chrome. */

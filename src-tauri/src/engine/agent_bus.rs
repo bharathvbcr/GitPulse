@@ -9416,10 +9416,22 @@ where
     let mut waves: Vec<WaveBatchWave> = Vec::new();
     let mut wave_index = 1usize;
 
+    // Priority comes from the candidate's rank, not its position: candidates
+    // that share a rank share a priority tier, so the topological hint below
+    // can break their tie. With distinct ranks (sorted by
+    // `prepare_wave_candidates`) the tiers equal the old positional weights.
+    let mut rank_tiers: Vec<usize> = candidates.iter().map(|c| c.rank).collect();
+    rank_tiers.sort_unstable();
+    rank_tiers.dedup();
+    let rank_weight = |i: usize| -> u64 {
+        let tier = rank_tiers.partition_point(|&rank| rank < candidates[i].rank);
+        ((rank_tiers.len() - tier) as u64) * 1_000
+    };
+
     while remaining_mask != 0 {
         // Compute per-node weights for this wave:
         // - Packing weight (100_000) maximizes safe parallel throughput per wave.
-        // - Rank priority weight ((n - i) * 1_000) keeps higher-ranked candidates first.
+        // - Rank priority weight (rank tier * 1_000) keeps higher-ranked candidates first.
         // - Topological hint (+250) prefers candidates with no remaining CSR
         //   prerequisites that unblock other remaining candidates (breaks equal-rank
         //   ties in favor of callees without overriding strict rank priority).
@@ -9428,7 +9440,7 @@ where
             if (remaining_mask & (1u32 << i)) == 0 {
                 continue;
             }
-            let base = 100_000u64 + ((n - i) as u64) * 1_000;
+            let base = 100_000u64 + rank_weight(i);
             let has_unmet_prereq = (prereq_mask[i] & remaining_mask) != 0;
             let unblocks_other = (0..n).any(|other| {
                 other != i
@@ -14993,6 +15005,44 @@ mod tests {
             .offending_paths
             .iter()
             .any(|p| p == "other.rs"));
+    }
+
+    /// Two candidates with the same rank share a priority tier, so the
+    /// topological hint decides: the callee goes first and the caller waits
+    /// for it. Weighting by list position instead gave the caller a 1_000
+    /// lead the 250 hint could never overcome.
+    #[test]
+    fn plan_wave_batch_breaks_an_equal_rank_tie_in_favor_of_the_callee() {
+        let raw = vec![
+            WaveBatchCandidate {
+                id: "caller".into(),
+                title: "Calls into the other task".into(),
+                rank: 1,
+                files: vec!["src/a.rs".into()],
+                symbols: vec!["a::fn1".into()],
+            },
+            WaveBatchCandidate {
+                id: "callee".into(),
+                title: "Is called by the other task".into(),
+                rank: 1,
+                files: vec!["src/b.rs".into()],
+                symbols: vec!["b::fn2".into()],
+            },
+        ];
+        let mut prepared = prepare_wave_candidates(&raw);
+        let mut nodes = vec![RoaringBitmap::new(); 2];
+        nodes[0].insert(10); // caller
+        nodes[1].insert(20); // callee
+        let plan = plan_wave_batch_core(&mut prepared, 2, true, &nodes, |nid| {
+            if nid == 10 {
+                vec![20]
+            } else {
+                Vec::new()
+            }
+        });
+        assert_eq!(plan.chosen_ids, vec!["callee"]);
+        assert_eq!(plan.waves.len(), 2);
+        assert_eq!(plan.waves[1].candidate_ids, vec!["caller"]);
     }
 
     #[test]
