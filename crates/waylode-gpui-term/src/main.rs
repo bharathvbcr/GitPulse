@@ -16,7 +16,7 @@ use waylode_gpui_term::bench::{
 use waylode_gpui_term::ptyd::{decode, read_frame, HostFrame, PtydClient, PROTOCOL};
 use waylode_gpui_term::terminal::TerminalPaneState;
 use waylode_gpui_term::view::{
-    PtyResizeCallback, PtyWriteCallback, RepaintSignal, TerminalPaneView,
+    PtyResizeCallback, PtyWriteCallback, RepaintSignal, TerminalFontConfig, TerminalPaneView,
 };
 
 struct CliArgs {
@@ -27,6 +27,8 @@ struct CliArgs {
     agent: bool,
     cols: u16,
     rows: u16,
+    font_family: Option<String>,
+    font_size: Option<f32>,
     exit_on_session_end: bool,
     json_out: Option<PathBuf>,
     md_out: Option<PathBuf>,
@@ -44,6 +46,8 @@ fn parse_args() -> Result<CliArgs, String> {
         agent: false,
         cols: 80,
         rows: 24,
+        font_family: None,
+        font_size: None,
         exit_on_session_end: false,
         json_out: None,
         md_out: None,
@@ -93,6 +97,23 @@ fn parse_args() -> Result<CliArgs, String> {
                     .ok()
                     .filter(|&v| v > 0)
                     .ok_or_else(|| format!("invalid --rows value {val:?}"))?;
+            }
+            "--font-family" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--font-family requires a font family name".to_owned())?;
+                out.font_family = Some(val);
+            }
+            "--font-size" => {
+                let val = args
+                    .next()
+                    .ok_or_else(|| "--font-size requires a positive number".to_owned())?;
+                let parsed = val
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|v| v.is_finite() && *v > 0.0)
+                    .ok_or_else(|| format!("invalid --font-size value {val:?}"))?;
+                out.font_size = Some(parsed);
             }
             "--bench-runs" => {
                 let val = args
@@ -409,16 +430,26 @@ fn main() {
             )
         };
 
+    let default_font = TerminalFontConfig::default();
+    let font_config = TerminalFontConfig::new(
+        cli.font_family
+            .map(gpui::SharedString::from)
+            .unwrap_or(default_font.family),
+        cli.font_size.unwrap_or(default_font.font_size_px),
+    );
+
     gpui_platform::application().run(move |cx| {
         let state = Arc::clone(&state);
+        let font_config = font_config.clone();
         let pty_write = Arc::clone(&pty_write);
         let pty_resize = Arc::clone(&pty_resize);
         let repaint_signal = Arc::clone(&repaint_signal);
         drop(
             cx.open_window(WindowOptions::default(), move |_window, cx| {
                 cx.new(|cx| {
-                    TerminalPaneView::with_resize_and_repaint_signal(
+                    TerminalPaneView::with_font_config(
                         state,
+                        font_config,
                         pty_write,
                         pty_resize,
                         Some(repaint_signal),

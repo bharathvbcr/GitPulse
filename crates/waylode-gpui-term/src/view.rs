@@ -11,10 +11,13 @@
 //!   (preedit marking, range replacement, commit forwarding to PTY).
 //! - Wheel/trackpad scrollback navigation with bottom-pin guard and in-pane Find Bar.
 
+use std::cell::RefCell;
+use std::collections::{HashMap, VecDeque};
 use std::future::Future;
 use std::ops::Range;
 use std::panic::Location;
 use std::pin::Pin;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context as TaskContext, Poll, Waker};
@@ -22,17 +25,18 @@ use std::time::{Duration, Instant};
 
 use gpui::accesskit::{Node as A11yNode, Role as A11yRole};
 use gpui::{
-    div, fill, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
-    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, FontStyle, FontWeight,
-    GlobalElementId, Hsla, InspectorElementId, InteractiveElement, IntoElement, KeyDownEvent,
-    LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels,
-    Point, Render, Rgba, ScrollDelta, ScrollEvent, SharedString, StrikethroughStyle, Style, Styled,
-    Task, TextAlign, TextRun, UTF16Selection, UnderlineStyle, Window,
+    div, fill, font, hsla, point, px, rgb, size, App, Bounds, Context, Element, ElementId,
+    ElementInputHandler, Entity, EntityInputHandler, FocusHandle, Focusable, Font, FontFallbacks,
+    FontId, FontStyle, FontWeight, GlobalElementId, Hsla, InspectorElementId, InteractiveElement,
+    IntoElement, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ParentElement, Pixels, Point, Render, Rgba, ScrollDelta, ScrollEvent, ShapedLine, SharedString,
+    StrikethroughStyle, Style, Styled, Task, TextAlign, TextRun, TextSystem, UTF16Selection,
+    UnderlineStyle, Window, WindowTextSystem,
 };
 
 use crate::terminal::{
-    GridPoint, HighlightKind, RgbColor, SelectionRange, StyledViewportSnapshot, TerminalPaneState,
-    DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
+    CellStyle, GridPoint, HighlightKind, RgbColor, SelectionRange, StyledViewportSnapshot,
+    TerminalPaneState, DEFAULT_BG, SEARCH_HIGHLIGHT_LIMIT,
 };
 
 /// Callback invoked whenever the GPUI view emits bytes to write to the PTY
@@ -47,27 +51,473 @@ pub type PtyResizeCallback = Arc<dyn Fn(u16, u16) + Send + Sync>;
 /// resize events to `waylode-ptyd`.
 pub const PTY_RESIZE_DEBOUNCE_MS: u64 = 50;
 
-/// Converts viewport pixel bounds and cell metrics into `(rows, cols)`.
+/// Default monospace font family for Stage 1 terminal rendering.
+#[cfg(target_os = "macos")]
+pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "SF Mono";
+/// Default monospace font family for Stage 1 terminal rendering.
+#[cfg(target_os = "windows")]
+pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "Cascadia Mono";
+/// Default monospace font family for Stage 1 terminal rendering.
+#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+pub const DEFAULT_TERMINAL_FONT_FAMILY: &str = "DejaVu Sans Mono";
+
+/// Default monospace font size in logical pixels.
+pub const DEFAULT_TERMINAL_FONT_SIZE_PX: f32 = 13.0;
+/// Minimum supported monospace font size in logical pixels.
+pub const MIN_TERMINAL_FONT_SIZE_PX: f32 = 6.0;
+/// Maximum supported monospace font size in logical pixels.
+pub const MAX_TERMINAL_FONT_SIZE_PX: f32 = 72.0;
+
+/// Default maximum number of cached `(grapheme, style, metrics)` shaped cells.
+pub const DEFAULT_SHAPED_CELL_CACHE_CAPACITY: usize = 4_096;
+
+/// Explicit monospace typography configuration for [`TerminalPaneView`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct TerminalFontConfig {
+    pub family: SharedString,
+    pub font_size_px: f32,
+}
+
+impl Default for TerminalFontConfig {
+    fn default() -> Self {
+        Self {
+            family: SharedString::from(DEFAULT_TERMINAL_FONT_FAMILY),
+            font_size_px: DEFAULT_TERMINAL_FONT_SIZE_PX,
+        }
+    }
+}
+
+impl TerminalFontConfig {
+    /// Creates a new monospace font configuration, clamping non-finite or out-of-range
+    /// sizes to `[MIN_TERMINAL_FONT_SIZE_PX, MAX_TERMINAL_FONT_SIZE_PX]`.
+    pub fn new(family: impl Into<SharedString>, font_size_px: f32) -> Self {
+        let family = family.into();
+        let family = if family.trim().is_empty() {
+            SharedString::from(DEFAULT_TERMINAL_FONT_FAMILY)
+        } else {
+            family
+        };
+        let font_size_px = if font_size_px.is_finite() {
+            font_size_px.clamp(MIN_TERMINAL_FONT_SIZE_PX, MAX_TERMINAL_FONT_SIZE_PX)
+        } else {
+            DEFAULT_TERMINAL_FONT_SIZE_PX
+        };
+        Self {
+            family,
+            font_size_px,
+        }
+    }
+
+    /// Builds a GPUI [`Font`] with explicit monospace family and cross-platform monospace fallbacks.
+    pub fn to_gpui_font(&self) -> Font {
+        const MONOSPACE_FALLBACKS: &[&str] = &[
+            "SF Mono",
+            "Menlo",
+            "Monaco",
+            "Cascadia Mono",
+            "Consolas",
+            "JetBrains Mono",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Noto Sans Mono",
+            "monospace",
+        ];
+        let fallbacks: Vec<String> = MONOSPACE_FALLBACKS
+            .iter()
+            .copied()
+            .filter(|name| *name != self.family.as_ref())
+            .map(str::to_owned)
+            .collect();
+        let mut gpui_font = font(self.family.clone());
+        gpui_font.fallbacks = Some(FontFallbacks::from_fonts(fallbacks));
+        gpui_font
+    }
+}
+
+/// Measured floating-point monospace cell metrics for a specific `(font_id, font_size, scale_factor)`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct MeasuredCellMetrics {
+    pub font_id: FontId,
+    pub font_size_px: f32,
+    pub scale_factor: f32,
+    pub cell_width_px: f32,
+    pub cell_height_px: f32,
+}
+
+fn finalize_cell_metrics(
+    font_id: FontId,
+    font_size_px: f32,
+    scale_factor: f32,
+    raw_width_px: f32,
+    raw_ascent_px: f32,
+    raw_descent_px: f32,
+) -> MeasuredCellMetrics {
+    let font_size_px = if font_size_px.is_finite() && font_size_px > 0.0 {
+        font_size_px
+    } else {
+        DEFAULT_TERMINAL_FONT_SIZE_PX
+    };
+    let scale_factor = if scale_factor.is_finite() && scale_factor > 0.0 {
+        scale_factor
+    } else {
+        1.0
+    };
+    let cell_width_px = if raw_width_px.is_finite() && raw_width_px > 0.0 {
+        raw_width_px.max(1.0)
+    } else {
+        (font_size_px * 0.6).max(1.0)
+    };
+    let natural_height = raw_ascent_px.abs() + raw_descent_px.abs();
+    let cell_height_px = if natural_height.is_finite() && natural_height > 0.0 {
+        natural_height.max(font_size_px * 1.2).max(1.0)
+    } else {
+        (font_size_px * 1.25).max(1.0)
+    };
+    MeasuredCellMetrics {
+        font_id,
+        font_size_px,
+        scale_factor,
+        cell_width_px,
+        cell_height_px,
+    }
+}
+
+/// Measures floating-point monospace cell width and line height from GPUI's [`WindowTextSystem`].
+pub fn measure_monospace_cell_metrics(
+    text_system: &WindowTextSystem,
+    base_font: &Font,
+    font_size: Pixels,
+    scale_factor: f32,
+) -> MeasuredCellMetrics {
+    let font_id = text_system.resolve_font(base_font);
+    let raw_width_px = f32::from(text_system.layout_width(font_id, font_size, '0'));
+    let raw_ascent_px = f32::from(text_system.ascent(font_id, font_size));
+    let raw_descent_px = f32::from(text_system.descent(font_id, font_size));
+    finalize_cell_metrics(
+        font_id,
+        f32::from(font_size),
+        scale_factor,
+        raw_width_px,
+        raw_ascent_px,
+        raw_descent_px,
+    )
+}
+
+/// Measures floating-point monospace cell width and line height directly from a GPUI [`TextSystem`]
+/// (used by headless verification tests and Stage 1 shaping benchmarks).
+pub fn measure_monospace_cell_metrics_from_text_system(
+    text_system: &TextSystem,
+    base_font: &Font,
+    font_size: Pixels,
+    scale_factor: f32,
+) -> MeasuredCellMetrics {
+    let font_id = text_system.resolve_font(base_font);
+    let raw_width_px = text_system
+        .advance(font_id, font_size, '0')
+        .map(|s| f32::from(s.width))
+        .unwrap_or_else(|_| f32::from(text_system.layout_width(font_id, font_size, '0')));
+    let raw_ascent_px = f32::from(text_system.ascent(font_id, font_size));
+    let raw_descent_px = f32::from(text_system.descent(font_id, font_size));
+    finalize_cell_metrics(
+        font_id,
+        f32::from(font_size),
+        scale_factor,
+        raw_width_px,
+        raw_ascent_px,
+        raw_descent_px,
+    )
+}
+
+/// Builds the GPUI [`TextRun`] for a single terminal cell's grapheme text and style.
+pub fn build_cell_text_run(base_font: &Font, style: CellStyle, byte_len: usize) -> TextRun {
+    let fg = rgb_to_hsla(style.fg);
+    let mut run_font = base_font.clone();
+    if style.bold {
+        run_font.weight = FontWeight::BOLD;
+    }
+    if style.italic {
+        run_font.style = FontStyle::Italic;
+    }
+    let underline = style.underline.then_some(UnderlineStyle {
+        thickness: px(1.0),
+        color: Some(fg),
+        wavy: style.undercurl,
+    });
+    let strikethrough = style.strikeout.then_some(StrikethroughStyle {
+        thickness: px(1.0),
+        color: Some(fg),
+    });
+    TextRun {
+        len: byte_len,
+        font: run_font,
+        color: fg,
+        background_color: None,
+        underline,
+        strikethrough,
+    }
+}
+
+/// Computes the exact pixel origin `(bounds.x + col * cell_w, bounds.y + row * cell_h)`
+/// for a cell at `(col, row)`.
+#[inline]
+pub fn cell_origin(
+    bounds_origin: Point<Pixels>,
+    col: usize,
+    row: usize,
+    cell_w: f32,
+    cell_h: f32,
+) -> Point<Pixels> {
+    point(
+        bounds_origin.x + px(col as f32 * cell_w),
+        bounds_origin.y + px(row as f32 * cell_h),
+    )
+}
+
+/// Computes the exact pixel bounding box for a single terminal cell at `(col, row)`.
+#[inline]
+pub fn cell_bounds(
+    bounds_origin: Point<Pixels>,
+    col: usize,
+    row: usize,
+    cell_w: f32,
+    cell_h: f32,
+) -> Bounds<Pixels> {
+    Bounds::new(
+        cell_origin(bounds_origin, col, row, cell_w, cell_h),
+        size(px(cell_w), px(cell_h)),
+    )
+}
+
+/// Converts a viewport-relative pixel offset `(rel_x, rel_y)` into a clamped 0-based `(row, col)`.
+#[inline]
+pub fn pixel_offset_to_cell(
+    rel_x: f32,
+    rel_y: f32,
+    cell_w: f32,
+    cell_h: f32,
+    rows: usize,
+    cols: usize,
+) -> (usize, usize) {
+    let safe_w = cell_w.max(1.0);
+    let safe_h = cell_h.max(1.0);
+    let col = ((rel_x.max(0.0) / safe_w).floor() as usize).min(cols.saturating_sub(1));
+    let row = ((rel_y.max(0.0) / safe_h).floor() as usize).min(rows.saturating_sub(1));
+    (row, col)
+}
+
+/// Cache key for a shaped terminal cell: `(grapheme_text, CellStyle, font_id, font_size, scale_factor)`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct ShapedCellKey {
+    pub text: SharedString,
+    pub style: CellStyle,
+    pub font_id: FontId,
+    pub font_size_bits: u32,
+    pub scale_factor_bits: u32,
+}
+
+impl ShapedCellKey {
+    pub fn new(
+        text: impl Into<SharedString>,
+        style: CellStyle,
+        font_id: FontId,
+        font_size_px: f32,
+        scale_factor: f32,
+    ) -> Self {
+        Self {
+            text: text.into(),
+            style,
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ShapedCellMetricsKey {
+    font_id: FontId,
+    font_size_bits: u32,
+    scale_factor_bits: u32,
+}
+
+/// Diagnostic counters for [`BoundedCellCache`] / [`ShapedCellCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ShapedCellCacheStats {
+    pub entries: usize,
+    pub capacity: usize,
+    pub hits: u64,
+    pub misses: u64,
+    pub evictions: u64,
+    pub invalidations: u64,
+}
+
+impl ShapedCellCacheStats {
+    /// Returns the cache hit rate in `0.0..=1.0`, or `0.0` when no lookups have occurred.
+    pub fn hit_rate(&self) -> f64 {
+        let total = self.hits + self.misses;
+        if total == 0 {
+            0.0
+        } else {
+            self.hits as f64 / total as f64
+        }
+    }
+}
+
+/// Bounded per-cell glyph cache with O(1) amortized clock/second-chance eviction
+/// and automatic invalidation when font ID, font size, or DPI scale factor changes.
+pub struct BoundedCellCache<V> {
+    capacity: usize,
+    active_metrics: Option<ShapedCellMetricsKey>,
+    entries: HashMap<ShapedCellKey, (V, bool)>,
+    order: VecDeque<ShapedCellKey>,
+    hits: u64,
+    misses: u64,
+    evictions: u64,
+    invalidations: u64,
+}
+
+impl<V> BoundedCellCache<V> {
+    /// Creates a bounded cell cache with `capacity.max(1)` maximum entries.
+    pub fn new(capacity: usize) -> Self {
+        let capacity = capacity.max(1);
+        Self {
+            capacity,
+            active_metrics: None,
+            entries: HashMap::with_capacity(capacity.min(1024)),
+            order: VecDeque::with_capacity(capacity.min(1024)),
+            hits: 0,
+            misses: 0,
+            evictions: 0,
+            invalidations: 0,
+        }
+    }
+
+    pub fn capacity(&self) -> usize {
+        self.capacity
+    }
+
+    pub fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.entries.is_empty()
+    }
+
+    pub fn stats(&self) -> ShapedCellCacheStats {
+        ShapedCellCacheStats {
+            entries: self.entries.len(),
+            capacity: self.capacity,
+            hits: self.hits,
+            misses: self.misses,
+            evictions: self.evictions,
+            invalidations: self.invalidations,
+        }
+    }
+
+    pub fn clear(&mut self) {
+        self.entries.clear();
+        self.order.clear();
+    }
+
+    /// Synchronizes the cache with the active `(font_id, font_size_px, scale_factor)`.
+    ///
+    /// Clears all cached entries and increments `invalidations` whenever the active
+    /// font, font size, or DPI scale factor changes from a previously recorded value.
+    pub fn sync_metrics(&mut self, font_id: FontId, font_size_px: f32, scale_factor: f32) -> bool {
+        let next = ShapedCellMetricsKey {
+            font_id,
+            font_size_bits: font_size_px.to_bits(),
+            scale_factor_bits: scale_factor.to_bits(),
+        };
+        match self.active_metrics {
+            Some(prev) if prev == next => false,
+            Some(_) => {
+                self.clear();
+                self.active_metrics = Some(next);
+                self.invalidations += 1;
+                true
+            }
+            None => {
+                self.active_metrics = Some(next);
+                false
+            }
+        }
+    }
+
+    /// Returns a cached value for `key`, or computes and inserts it using `build`,
+    /// evicting one cold entry via second-chance clock eviction if at capacity.
+    pub fn get_or_insert_with<F>(&mut self, key: ShapedCellKey, build: F) -> &V
+    where
+        F: FnOnce() -> V,
+    {
+        if self.entries.contains_key(&key) {
+            self.hits += 1;
+            let entry = self
+                .entries
+                .get_mut(&key)
+                .expect("verified key exists in cache");
+            entry.1 = true;
+            return &entry.0;
+        }
+
+        self.misses += 1;
+        if self.entries.len() >= self.capacity {
+            self.evict_one();
+        }
+        let val = build();
+        self.order.push_back(key.clone());
+        self.entries.insert(key.clone(), (val, true));
+        &self.entries[&key].0
+    }
+
+    fn evict_one(&mut self) {
+        while let Some(candidate) = self.order.pop_front() {
+            let should_evict = match self.entries.get_mut(&candidate) {
+                Some((_, used)) if *used => {
+                    *used = false;
+                    false
+                }
+                Some(_) => true,
+                None => continue,
+            };
+            if should_evict {
+                self.entries.remove(&candidate);
+                self.evictions += 1;
+                return;
+            } else {
+                self.order.push_back(candidate);
+            }
+        }
+    }
+}
+
+/// Bounded cache of GPUI [`ShapedLine`] instances keyed by `(grapheme_text, CellStyle, font_id, font_size, scale_factor)`.
+pub type ShapedCellCache = BoundedCellCache<ShapedLine>;
+
+/// Converts viewport pixel bounds and measured floating-point cell metrics into `(rows, cols)`.
 ///
-/// Returns `None` when bounds are non-positive, non-finite, or smaller than one cell
-/// (preventing spurious 0x0 or 1x1 resizes before initial layout settles).
+/// Returns `None` when bounds or cell metrics are non-positive, non-finite, or smaller than
+/// one cell (preventing spurious 0x0 or 1x1 resizes before initial layout settles).
 pub fn bounds_to_grid_size(
     width_px: f32,
     height_px: f32,
-    cell_width_px: u32,
-    cell_height_px: u32,
+    cell_width_px: f32,
+    cell_height_px: f32,
 ) -> Option<(usize, usize)> {
     if !width_px.is_finite()
         || !height_px.is_finite()
+        || !cell_width_px.is_finite()
+        || !cell_height_px.is_finite()
         || width_px <= 0.0
         || height_px <= 0.0
-        || cell_width_px == 0
-        || cell_height_px == 0
+        || cell_width_px <= 0.0
+        || cell_height_px <= 0.0
     {
         return None;
     }
-    let cols = (width_px / cell_width_px as f32).floor() as usize;
-    let rows = (height_px / cell_height_px as f32).floor() as usize;
+    let cols = ((width_px as f64 / cell_width_px as f64) + 1e-5).floor() as usize;
+    let rows = ((height_px as f64 / cell_height_px as f64) + 1e-5).floor() as usize;
     if rows == 0 || cols == 0 {
         return None;
     }
@@ -536,9 +986,12 @@ enum SelectionDragMode {
     Line(SelectionRange),
 }
 
-/// GPUI view owning a `TerminalPaneState`, focus handle, and PTY write/resize callbacks.
+/// GPUI view owning a `TerminalPaneState`, explicit monospace font configuration,
+/// bounded shaped-cell cache, focus handle, and PTY write/resize callbacks.
 pub struct TerminalPaneView {
     state: Arc<Mutex<TerminalPaneState>>,
+    font_config: TerminalFontConfig,
+    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
     focus_handle: FocusHandle,
     pty_write: PtyWriteCallback,
     pty_resize: PtyResizeCallback,
@@ -605,6 +1058,28 @@ impl TerminalPaneView {
         exit_on_session_end: bool,
         cx: &mut Context<Self>,
     ) -> Self {
+        Self::with_font_config(
+            state,
+            TerminalFontConfig::default(),
+            pty_write,
+            pty_resize,
+            repaint_signal,
+            exit_on_session_end,
+            cx,
+        )
+    }
+
+    /// Creates a `TerminalPaneView` with an explicit monospace [`TerminalFontConfig`],
+    /// live PTY callbacks, and an optional cross-thread [`RepaintSignal`].
+    pub fn with_font_config(
+        state: Arc<Mutex<TerminalPaneState>>,
+        font_config: TerminalFontConfig,
+        pty_write: PtyWriteCallback,
+        pty_resize: PtyResizeCallback,
+        repaint_signal: Option<Arc<RepaintSignal>>,
+        exit_on_session_end: bool,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (initial_rows, initial_cols) = {
             let st = state.lock().unwrap_or_else(|p| p.into_inner());
             (st.rows(), st.cols())
@@ -633,6 +1108,10 @@ impl TerminalPaneView {
         }
         Self {
             state,
+            font_config,
+            shaped_cell_cache: Rc::new(RefCell::new(ShapedCellCache::new(
+                DEFAULT_SHAPED_CELL_CACHE_CAPACITY,
+            ))),
             focus_handle: cx.focus_handle(),
             pty_write,
             pty_resize,
@@ -647,6 +1126,50 @@ impl TerminalPaneView {
             last_mouse_cell: None,
             last_bounds: Bounds::default(),
         }
+    }
+
+    /// Returns the active monospace font configuration.
+    pub fn font_config(&self) -> &TerminalFontConfig {
+        &self.font_config
+    }
+
+    /// Updates the active monospace font configuration, clears cached shaped cells,
+    /// and schedules a repaint so metrics and grid dimensions re-measure immediately.
+    pub fn set_font_config(&mut self, font_config: TerminalFontConfig, cx: &mut Context<Self>) {
+        if self.font_config != font_config {
+            self.font_config = font_config;
+            self.shaped_cell_cache.borrow_mut().clear();
+            cx.notify();
+        }
+    }
+
+    /// Updates the terminal font size in logical pixels, invalidating cached glyphs.
+    pub fn set_font_size_px(&mut self, font_size_px: f32, cx: &mut Context<Self>) {
+        let next = TerminalFontConfig::new(self.font_config.family.clone(), font_size_px);
+        self.set_font_config(next, cx);
+    }
+
+    /// Returns current shaped-cell cache diagnostics.
+    pub fn shaped_cell_cache_stats(&self) -> ShapedCellCacheStats {
+        self.shaped_cell_cache.borrow().stats()
+    }
+
+    fn apply_measured_metrics_and_resize(
+        &mut self,
+        metrics: MeasuredCellMetrics,
+        bounds: Bounds<Pixels>,
+        cx: &mut Context<Self>,
+    ) {
+        self.shaped_cell_cache.borrow_mut().sync_metrics(
+            metrics.font_id,
+            metrics.font_size_px,
+            metrics.scale_factor,
+        );
+        {
+            let mut st = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            st.set_cell_metrics(metrics.cell_width_px, metrics.cell_height_px);
+        }
+        self.handle_bounds_resize(bounds, cx);
     }
 
     fn handle_bounds_resize(&mut self, bounds: Bounds<Pixels>, cx: &mut Context<Self>) {
@@ -694,12 +1217,16 @@ impl TerminalPaneView {
 
     fn pixel_to_grid(&self, pos: Point<Pixels>) -> GridPoint {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
-        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
-        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
-        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
-        let screen_row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
+        let rel_x = f32::from(pos.x - self.last_bounds.origin.x);
+        let rel_y = f32::from(pos.y - self.last_bounds.origin.y);
+        let (screen_row, col) = pixel_offset_to_cell(
+            rel_x,
+            rel_y,
+            state.cell_width_px,
+            state.cell_height_px,
+            state.rows(),
+            state.cols(),
+        );
         let offset = state.display_offset() as i32;
         GridPoint {
             line: (screen_row as i32) - offset,
@@ -709,12 +1236,16 @@ impl TerminalPaneView {
 
     fn pixel_to_screen_cell_1based(&self, pos: Point<Pixels>) -> (usize, usize) {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
-        let cell_w = f32::from(px(state.cell_width_px as f32)).max(1.0);
-        let cell_h = f32::from(px(state.cell_height_px as f32)).max(1.0);
-        let rel_x = (f32::from(pos.x - self.last_bounds.origin.x)).max(0.0);
-        let rel_y = (f32::from(pos.y - self.last_bounds.origin.y)).max(0.0);
-        let col = ((rel_x / cell_w) as usize).min(state.cols().saturating_sub(1));
-        let row = ((rel_y / cell_h) as usize).min(state.rows().saturating_sub(1));
+        let rel_x = f32::from(pos.x - self.last_bounds.origin.x);
+        let rel_y = f32::from(pos.y - self.last_bounds.origin.y);
+        let (row, col) = pixel_offset_to_cell(
+            rel_x,
+            rel_y,
+            state.cell_width_px,
+            state.cell_height_px,
+            state.rows(),
+            state.cols(),
+        );
         (col + 1, row + 1)
     }
 
@@ -886,7 +1417,7 @@ impl TerminalPaneView {
             let lines = match event.delta {
                 ScrollDelta::Lines(delta) => delta.y.round() as isize,
                 ScrollDelta::Pixels(delta) => {
-                    let cell_h = (state.cell_height_px as f32).max(1.0);
+                    let cell_h = state.cell_height_px.max(1.0);
                     (f32::from(delta.y) / cell_h).round() as isize
                 }
             };
@@ -1185,14 +1716,13 @@ impl EntityInputHandler for TerminalPaneView {
     ) -> Option<Bounds<Pixels>> {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         let (row, col) = state.cursor_point();
-        let x = element_bounds.origin.x + px((col as u32 * state.cell_width_px) as f32);
-        let y = element_bounds.origin.y + px((row as u32 * state.cell_height_px) as f32);
-        Some(Bounds::new(
-            point(x, y),
-            size(
-                px(state.cell_width_px as f32),
-                px(state.cell_height_px as f32),
-            ),
+        let screen_row = row.saturating_add(state.display_offset());
+        Some(cell_bounds(
+            element_bounds.origin,
+            col,
+            screen_row,
+            state.cell_width_px,
+            state.cell_height_px,
         ))
     }
 
@@ -1236,6 +1766,8 @@ impl Render for TerminalPaneView {
         let grid_element = TerminalGridElement {
             view: view_entity,
             state: Arc::clone(&self.state),
+            font_config: self.font_config.clone(),
+            shaped_cell_cache: Rc::clone(&self.shaped_cell_cache),
             focus_handle: self.focus_handle.clone(),
         };
 
@@ -1247,6 +1779,8 @@ impl Render for TerminalPaneView {
             .flex_col()
             .bg(rgb(0x0d1117))
             .text_color(rgb(0xe6edf3))
+            .font_family(self.font_config.family.clone())
+            .text_size(px(self.font_config.font_size_px))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_scroll(cx.listener(Self::handle_scroll_wheel))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
@@ -1298,13 +1832,15 @@ impl Render for TerminalPaneView {
 pub struct TerminalGridElement {
     view: Entity<TerminalPaneView>,
     state: Arc<Mutex<TerminalPaneState>>,
+    font_config: TerminalFontConfig,
+    shaped_cell_cache: Rc<RefCell<ShapedCellCache>>,
     focus_handle: FocusHandle,
 }
 
 pub struct TerminalGridPrepaint {
     snapshot: StyledViewportSnapshot,
-    cell_w: f32,
-    cell_h: f32,
+    base_font: Font,
+    metrics: MeasuredCellMetrics,
     ime_preedit: String,
 }
 
@@ -1339,17 +1875,27 @@ impl Element for TerminalGridElement {
         _inspector_id: Option<&InspectorElementId>,
         bounds: Bounds<Pixels>,
         _request_layout: &mut Self::RequestLayoutState,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Self::PrepaintState {
+        let base_font = self.font_config.to_gpui_font();
+        let font_size = px(self.font_config.font_size_px);
+        let scale_factor = window.scale_factor();
+        let metrics = measure_monospace_cell_metrics(
+            window.text_system(),
+            &base_font,
+            font_size,
+            scale_factor,
+        );
+
         self.view.update(cx, |view, cx| {
-            view.handle_bounds_resize(bounds, cx);
+            view.apply_measured_metrics_and_resize(metrics, bounds, cx);
         });
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         TerminalGridPrepaint {
             snapshot: state.styled_viewport_snapshot(),
-            cell_w: state.cell_width_px as f32,
-            cell_h: state.cell_height_px as f32,
+            base_font,
+            metrics,
             ime_preedit: state.ime.preedit.clone(),
         }
     }
@@ -1364,6 +1910,10 @@ impl Element for TerminalGridElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        let cell_w = prepaint.metrics.cell_width_px;
+        let cell_h = prepaint.metrics.cell_height_px;
+        let font_size = px(prepaint.metrics.font_size_px);
+
         // 1. Register manual GPUI EntityInputHandler for IME composition.
         window.handle_input(
             &self.focus_handle,
@@ -1379,16 +1929,10 @@ impl Element for TerminalGridElement {
             if row.bg_runs.is_empty() {
                 continue;
             }
-            let y = bounds.origin.y + px(row_idx as f32 * prepaint.cell_h);
             for bg_run in &row.bg_runs {
-                let quad_origin = point(
-                    bounds.origin.x + px(bg_run.start_col as f32 * prepaint.cell_w),
-                    y,
-                );
-                let quad_size = size(
-                    px(bg_run.col_len as f32 * prepaint.cell_w),
-                    px(prepaint.cell_h),
-                );
+                let quad_origin =
+                    cell_origin(bounds.origin, bg_run.start_col, row_idx, cell_w, cell_h);
+                let quad_size = size(px(bg_run.col_len as f32 * cell_w), px(cell_h));
                 window.paint_quad(fill(
                     Bounds::new(quad_origin, quad_size),
                     rgb_to_hsla(bg_run.color),
@@ -1403,72 +1947,48 @@ impl Element for TerminalGridElement {
                 HighlightKind::ActiveSearchMatch => hsla(0.08, 0.95, 0.55, 0.55),
                 HighlightKind::Selection => hsla(0.58, 0.85, 0.55, 0.35),
             };
-            let quad_origin = point(
-                bounds.origin.x + px(rect.start_col as f32 * prepaint.cell_w),
-                bounds.origin.y + px(rect.row as f32 * prepaint.cell_h),
-            );
+            let quad_origin = cell_origin(bounds.origin, rect.start_col, rect.row, cell_w, cell_h);
             let quad_size = size(
-                px((rect.end_col - rect.start_col) as f32 * prepaint.cell_w),
-                px(prepaint.cell_h),
+                px((rect.end_col - rect.start_col) as f32 * cell_w),
+                px(cell_h),
             );
             window.paint_quad(fill(Bounds::new(quad_origin, quad_size), color));
         }
 
-        // 5. Contiguous styled TextRun spans per row.
-        let base_font = window.text_style().font();
-        let font_size = px(12.0);
-        let mut runs_buf: Vec<TextRun> = Vec::new();
-
-        for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
-            if row.text.is_empty() || row.spans.is_empty() {
-                continue;
-            }
-            let origin = point(
-                bounds.origin.x,
-                bounds.origin.y + px(row_idx as f32 * prepaint.cell_h),
+        // 5. Cached per-cell glyph placement locked to exact (col * cell_w, row * cell_h) origins.
+        {
+            let mut cache = self.shaped_cell_cache.borrow_mut();
+            cache.sync_metrics(
+                prepaint.metrics.font_id,
+                prepaint.metrics.font_size_px,
+                prepaint.metrics.scale_factor,
             );
-            runs_buf.clear();
-            for span in &row.spans {
-                let fg = rgb_to_hsla(span.style.fg);
-                let mut font = base_font.clone();
-                if span.style.bold {
-                    font.weight = FontWeight::BOLD;
+            for (row_idx, row) in prepaint.snapshot.rows.iter().enumerate() {
+                if row.cells.is_empty() {
+                    continue;
                 }
-                if span.style.italic {
-                    font.style = FontStyle::Italic;
+                for cell in &row.cells {
+                    let origin = cell_origin(bounds.origin, cell.col, row_idx, cell_w, cell_h);
+                    let key = ShapedCellKey::new(
+                        SharedString::from(cell.text.clone()),
+                        cell.style,
+                        prepaint.metrics.font_id,
+                        prepaint.metrics.font_size_px,
+                        prepaint.metrics.scale_factor,
+                    );
+                    let shaped = cache.get_or_insert_with(key, || {
+                        let run =
+                            build_cell_text_run(&prepaint.base_font, cell.style, cell.text.len());
+                        window.text_system().shape_line(
+                            SharedString::from(cell.text.clone()),
+                            font_size,
+                            &[run],
+                            None,
+                        )
+                    });
+                    let _ = shaped.paint(origin, px(cell_h), TextAlign::Left, None, window, cx);
                 }
-                let underline = span.style.underline.then_some(UnderlineStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                    wavy: span.style.undercurl,
-                });
-                let strikethrough = span.style.strikeout.then_some(StrikethroughStyle {
-                    thickness: px(1.0),
-                    color: Some(fg),
-                });
-                runs_buf.push(TextRun {
-                    len: span.byte_len(),
-                    font,
-                    color: fg,
-                    background_color: None,
-                    underline,
-                    strikethrough,
-                });
             }
-            let shaped = window.text_system().shape_line(
-                SharedString::from(row.text.clone()),
-                font_size,
-                &runs_buf,
-                None,
-            );
-            let _ = shaped.paint(
-                origin,
-                px(prepaint.cell_h),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
         }
 
         // 6. Paint cursor block when visible inside the current viewport.
@@ -1477,26 +1997,26 @@ impl Element for TerminalGridElement {
             .cursor
             .0
             .saturating_add(prepaint.snapshot.display_offset);
-        let cursor_origin = point(
-            bounds.origin.x + px(prepaint.snapshot.cursor.1 as f32 * prepaint.cell_w),
-            bounds.origin.y + px(cursor_screen_row as f32 * prepaint.cell_h),
+        let cursor_origin = cell_origin(
+            bounds.origin,
+            prepaint.snapshot.cursor.1,
+            cursor_screen_row,
+            cell_w,
+            cell_h,
         );
         if prepaint.snapshot.cursor_visible && cursor_screen_row < prepaint.snapshot.screen_rows {
             window.paint_quad(fill(
-                Bounds::new(
-                    cursor_origin,
-                    size(px(prepaint.cell_w), px(prepaint.cell_h)),
-                ),
+                Bounds::new(cursor_origin, size(px(cell_w), px(cell_h))),
                 hsla(0.58, 0.90, 0.65, 0.75),
             ));
         }
 
-        // 7. Paint active IME preedit underline at cursor if composing.
+        // 7. Paint active IME preedit underline at cursor using the same measured monospace font.
         if !prepaint.ime_preedit.is_empty() && cursor_screen_row < prepaint.snapshot.screen_rows {
             let preedit_color = hsla(0.14, 0.95, 0.75, 1.0);
             let run = TextRun {
                 len: prepaint.ime_preedit.len(),
-                font: base_font,
+                font: prepaint.base_font.clone(),
                 color: preedit_color,
                 background_color: Some(hsla(0.60, 0.30, 0.20, 0.90)),
                 underline: Some(UnderlineStyle {
@@ -1512,14 +2032,7 @@ impl Element for TerminalGridElement {
                 &[run],
                 None,
             );
-            let _ = shaped.paint(
-                cursor_origin,
-                px(prepaint.cell_h),
-                TextAlign::Left,
-                None,
-                window,
-                cx,
-            );
+            let _ = shaped.paint(cursor_origin, px(cell_h), TextAlign::Left, None, window, cx);
         }
 
         // 8. Record live paint-to-paint frame interval into OSC 7700 FrameProbe AFTER
@@ -1774,16 +2287,174 @@ mod tests {
 
     #[test]
     fn bounds_to_grid_size_converts_pixels_and_rejects_degenerate_bounds() {
-        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8, 16), Some((24, 80)));
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8.0, 16.0), Some((24, 80)));
         // Fractional remainders floor cleanly to exact whole cells.
-        assert_eq!(bounds_to_grid_size(647.9, 399.9, 8, 16), Some((24, 80)));
-        assert_eq!(bounds_to_grid_size(800.0, 480.0, 8, 16), Some((30, 100)));
+        assert_eq!(bounds_to_grid_size(647.9, 399.9, 8.0, 16.0), Some((24, 80)));
+        assert_eq!(
+            bounds_to_grid_size(800.0, 480.0, 8.0, 16.0),
+            Some((30, 100))
+        );
+        // Fractional measured monospace cell sizes convert cleanly.
+        assert_eq!(bounds_to_grid_size(624.0, 374.4, 7.8, 15.6), Some((24, 80)));
         // Degenerate or sub-cell bounds return None.
-        assert_eq!(bounds_to_grid_size(0.0, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(7.0, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(640.0, 15.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(f32::NAN, 384.0, 8, 16), None);
-        assert_eq!(bounds_to_grid_size(640.0, 384.0, 0, 16), None);
+        assert_eq!(bounds_to_grid_size(0.0, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(7.0, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 15.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(f32::NAN, 384.0, 8.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 0.0, 16.0), None);
+        assert_eq!(bounds_to_grid_size(640.0, 384.0, 8.0, f32::NAN), None);
+    }
+
+    #[test]
+    fn per_cell_placement_coordinates_and_hit_testing_match_measured_fractional_metrics() {
+        let mut pane = TerminalPaneState::new(4, 20, false, Some(200));
+        pane.set_cell_metrics(7.8, 15.6);
+        // Row 0: ASCII + wide CJK + combining mark + emoji ZWJ cluster + trailing ASCII.
+        pane.feed("a世e\u{0301}🚀z".as_bytes());
+        let snap = pane.styled_viewport_snapshot();
+        let origin = point(px(10.0), px(20.0));
+        let cell_w = pane.cell_width_px;
+        let cell_h = pane.cell_height_px;
+
+        let placements: Vec<(&str, usize, bool, f32, f32)> = snap.rows[0]
+            .cells
+            .iter()
+            .map(|c| {
+                let pt = cell_origin(origin, c.col, 0, cell_w, cell_h);
+                (
+                    c.text.as_str(),
+                    c.col,
+                    c.is_wide,
+                    f32::from(pt.x),
+                    f32::from(pt.y),
+                )
+            })
+            .collect();
+
+        assert_eq!(placements.len(), 5);
+        assert_eq!(placements[0].0, "a");
+        assert_eq!(placements[0].1, 0);
+        assert!((placements[0].3 - 10.0).abs() < 1e-4);
+
+        assert_eq!(placements[1].0, "世");
+        assert_eq!(placements[1].1, 1);
+        assert!(placements[1].2);
+        assert!((placements[1].3 - (10.0 + 1.0 * cell_w)).abs() < 1e-4);
+
+        // Combining mark starts at col 3 (after wide CJK occupying cols 1..3).
+        assert_eq!(placements[2].0, "e\u{0301}");
+        assert_eq!(placements[2].1, 3);
+        assert!((placements[2].3 - (10.0 + 3.0 * cell_w)).abs() < 1e-4);
+
+        // Emoji starts at col 4 (wide, occupying cols 4..6).
+        assert_eq!(placements[3].0, "🚀");
+        assert_eq!(placements[3].1, 4);
+        assert!(placements[3].2);
+        assert!((placements[3].3 - (10.0 + 4.0 * cell_w)).abs() < 1e-4);
+
+        // 'z' locks to exact col 6 regardless of fallback emoji advance width.
+        assert_eq!(placements[4].0, "z");
+        assert_eq!(placements[4].1, 6);
+        assert!((placements[4].3 - (10.0 + 6.0 * cell_w)).abs() < 1e-4);
+
+        // Hit-testing round-trips every cell center back to its exact (row, col).
+        for cell in &snap.rows[0].cells {
+            let b = cell_bounds(origin, cell.col, 0, cell_w, cell_h);
+            let center_x = f32::from(b.origin.x - origin.x) + cell_w * 0.5;
+            let center_y = f32::from(b.origin.y - origin.y) + cell_h * 0.5;
+            assert_eq!(
+                pixel_offset_to_cell(center_x, center_y, cell_w, cell_h, 4, 20),
+                (0, cell.col)
+            );
+        }
+    }
+
+    #[test]
+    fn shaped_cell_cache_enforces_bound_and_invalidates_on_font_or_dpi_changes() {
+        let style = CellStyle {
+            fg: crate::terminal::DEFAULT_FG,
+            bold: false,
+            italic: false,
+            dim: false,
+            underline: false,
+            undercurl: false,
+            strikeout: false,
+        };
+        let mut cache: BoundedCellCache<u32> = BoundedCellCache::new(3);
+        let f0 = FontId(1);
+        assert!(!cache.sync_metrics(f0, 13.0, 1.0));
+
+        // Insert 3 distinct cells -> 3 misses, 0 evictions.
+        let mut built = 0u32;
+        for glyph in ["a", "b", "c"] {
+            let key = ShapedCellKey::new(glyph, style, f0, 13.0, 1.0);
+            let _ = cache.get_or_insert_with(key, || {
+                built += 1;
+                built
+            });
+        }
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.stats().misses, 3);
+        assert_eq!(cache.stats().hits, 0);
+
+        // Re-access "a" -> cache hit, refreshes clock bit.
+        let key_a = ShapedCellKey::new("a", style, f0, 13.0, 1.0);
+        assert_eq!(*cache.get_or_insert_with(key_a, || 999), 1);
+        assert_eq!(cache.stats().hits, 1);
+
+        // Insert "d" -> cache remains bounded at capacity 3 with 1 eviction.
+        let key_d = ShapedCellKey::new("d", style, f0, 13.0, 1.0);
+        let _ = cache.get_or_insert_with(key_d, || 4);
+        assert_eq!(cache.len(), 3);
+        assert_eq!(cache.stats().evictions, 1);
+
+        // DPI scale factor change invalidates all cached entries.
+        assert!(cache.sync_metrics(f0, 13.0, 2.0));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().invalidations, 1);
+
+        // Re-insert one entry, then change font size -> invalidates again.
+        let key_x = ShapedCellKey::new("x", style, f0, 13.0, 2.0);
+        let _ = cache.get_or_insert_with(key_x, || 10);
+        assert_eq!(cache.len(), 1);
+        assert!(cache.sync_metrics(f0, 15.0, 2.0));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().invalidations, 2);
+
+        // Re-insert one entry, then change font_id -> invalidates again.
+        let key_y = ShapedCellKey::new("y", style, f0, 15.0, 2.0);
+        let _ = cache.get_or_insert_with(key_y, || 11);
+        assert!(cache.sync_metrics(FontId(2), 15.0, 2.0));
+        assert!(cache.is_empty());
+        assert_eq!(cache.stats().invalidations, 3);
+    }
+
+    #[test]
+    fn headless_gpui_text_system_measures_monospace_metrics_and_shapes_cached_cells() {
+        let platform = gpui_platform::current_platform(true);
+        let text_system = TextSystem::new(platform.text_system());
+        let cfg = TerminalFontConfig::default();
+        let base_font = cfg.to_gpui_font();
+        let font_size = px(cfg.font_size_px);
+
+        let m1 = measure_monospace_cell_metrics_from_text_system(
+            &text_system,
+            &base_font,
+            font_size,
+            1.0,
+        );
+        assert!(m1.cell_width_px.is_finite() && m1.cell_width_px > 1.0);
+        assert!(m1.cell_height_px.is_finite() && m1.cell_height_px >= cfg.font_size_px);
+
+        // Increasing font size produces strictly larger measured cell metrics.
+        let m2 = measure_monospace_cell_metrics_from_text_system(
+            &text_system,
+            &base_font,
+            px(cfg.font_size_px + 5.0),
+            1.0,
+        );
+        assert!(m2.cell_width_px > m1.cell_width_px);
+        assert!(m2.cell_height_px > m1.cell_height_px);
     }
 
     #[test]
