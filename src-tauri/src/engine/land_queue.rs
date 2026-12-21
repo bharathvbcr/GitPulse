@@ -288,6 +288,57 @@ impl LandQueueConfig {
         self.scratch_verification_policy
     }
 
+    /// Resolves the effective `(speculative_train_enabled, speculative_train_depth)`
+    /// for `repo`.
+    ///
+    /// Precedence:
+    /// 1. Explicit `LandQueueConfig` settings (`self.speculative_train_enabled == true`
+    ///    takes precedence over `.waylode/ci.toml`, and a non-default
+    ///    `self.speculative_train_depth` takes precedence over `.waylode/ci.toml`).
+    /// 2. Trusted `.waylode/ci.toml` `[land_queue]` keys (`speculative_train_enabled`,
+    ///    `speculative_train_depth`).
+    /// 3. Defaults (`false`, `1`).
+    ///
+    /// Fails closed to `(false, 1)` when `.waylode/ci.toml` exists in an untrusted
+    /// repository or fails to parse, so untrusted repositories cannot force
+    /// concurrent scratch worktrees.
+    pub fn resolve_speculative_train_config(&self, repo: &Path) -> (bool, usize) {
+        if self.speculative_train_enabled {
+            return (
+                true,
+                self.speculative_train_depth
+                    .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH),
+            );
+        }
+        match crate::ci_local::load_declarative_ci_config(repo) {
+            Ok(Some(ci_cfg)) => {
+                if let Some(lq) = ci_cfg.land_queue {
+                    if lq.speculative_train_enabled == Some(true) {
+                        let depth =
+                            if self.speculative_train_depth != DEFAULT_SPECULATIVE_TRAIN_DEPTH {
+                                self.speculative_train_depth
+                            } else {
+                                lq.speculative_train_depth
+                                    .unwrap_or(self.speculative_train_depth)
+                            };
+                        return (true, depth.clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH));
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(
+                    target: "land_queue",
+                    "failing closed speculative train config for {}: {}",
+                    repo.display(),
+                    err.message()
+                );
+                return (false, 1);
+            }
+        }
+        (false, 1)
+    }
+
     /// Returns `Some(reason)` if `target_branch` is protected and therefore
     /// refuses unverified (`verify_in_scratch == false`) landings.
     ///
@@ -2090,7 +2141,6 @@ impl LandQueueRegistry {
         };
 
         if attempt.members.is_empty() || is_invalidated(true) {
-            drop(attempt.quarantine);
             return;
         }
 
@@ -2171,6 +2221,9 @@ impl LandQueueRegistry {
                 }
             }
         }
+        // Explicitly drop the quarantine after verification completes without
+        // migrating objects into the live object store.
+        drop(attempt.quarantine);
     }
 
     /// Computes the active speculative merge-train depth for `(repo,
@@ -3767,6 +3820,10 @@ impl LandQueueRegistry {
             }
         };
 
+        // Keep `attempt.quarantine` alive through scratch verification and attach
+        // it to `PreparedAttempt` so objects are migrated into
+        // `<common>/objects/pack/` only upon promotion in
+        // `execute_speculative_or_rebuild` after `tip_matches` succeeds.
         let mut attempt = attempt;
         // Defer pack_and_migrate() until the front batch lands and this
         // speculative candidate is promoted for commit. Close the streaming
@@ -13584,6 +13641,431 @@ qa = "require_full_suite"
                 "missing DevMap index must preserve exact FIFO order, got {subjects:?}"
             );
         }
+    }
+
+    fn list_pack_files(repo: &Path) -> BTreeSet<String> {
+        let common = resolve_git_common_dir(repo).expect("resolve git common dir");
+        let pack_dir = common.join("objects").join("pack");
+        std::fs::read_dir(&pack_dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|e| e.ok())
+            .filter_map(|e| e.file_name().into_string().ok())
+            .filter(|name| name.ends_with(".pack") || name.ends_with(".idx"))
+            .collect()
+    }
+
+    #[test]
+    fn speculative_prefix_invalidation_leaves_no_orphan_packs() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let oid_front = make_branch_commit(repo, "pfx-front", "pfx_front.txt", "bad\n", &base);
+        let oid_next = make_branch_commit(repo, "pfx-next", "pfx_next.txt", "next\n", &base);
+
+        let front_entered = Arc::new(AtomicBool::new(false));
+        let release_front = Arc::new(AtomicBool::new(false));
+        let lookahead_verified = Arc::new(AtomicBool::new(false));
+        let packs_after_front: Arc<Mutex<Option<BTreeSet<String>>>> = Arc::new(Mutex::new(None));
+
+        let front_entered_v = Arc::clone(&front_entered);
+        let release_front_v = Arc::clone(&release_front);
+        let lookahead_verified_v = Arc::clone(&lookahead_verified);
+        let packs_after_front_v = Arc::clone(&packs_after_front);
+        let repo_v = repo.to_path_buf();
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+            if scratch.join("pfx_front.txt").exists() && !scratch.join("pfx_next.txt").exists() {
+                *packs_after_front_v.lock().unwrap() = Some(list_pack_files(&repo_v));
+                front_entered_v.store(true, Ordering::SeqCst);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                return Err(format!("front batch failed at {candidate}"));
+            }
+            if scratch.join("pfx_front.txt").exists() && scratch.join("pfx_next.txt").exists() {
+                lookahead_verified_v.store(true, Ordering::SeqCst);
+                return Ok(());
+            }
+            Ok(())
+        });
+
+        let registry = Arc::new(LandQueueRegistry::with_verifier(
+            LandQueueConfig {
+                window: Duration::from_millis(20),
+                initial_max_size: 1,
+                hard_cap: 1,
+                speculative_lookahead: true,
+                speculative_train_enabled: false,
+                scratch_pool_capacity: 2,
+                parallel_bisect_min_free_bytes: 0,
+                ..LandQueueConfig::default()
+            },
+            verifier,
+        ));
+
+        let reg1 = Arc::clone(&registry);
+        let r1 = repo.to_path_buf();
+        let h1 = std::thread::spawn(move || {
+            reg1.submit(LandRequest::new(r1, "pfx-front", "main", oid_front))
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(front_entered.load(Ordering::SeqCst));
+
+        // Enqueue the next branch while front is verifying so `run_speculative_prefix`
+        // pre-merges and verifies it in quarantine, then cancel it before it lands.
+        let cancel_next = Arc::new(AtomicBool::new(false));
+        let reg2 = Arc::clone(&registry);
+        let r2 = repo.to_path_buf();
+        let cancel_req = Arc::clone(&cancel_next);
+        let h2 = std::thread::spawn(move || {
+            let mut req = LandRequest::new(r2, "pfx-next", "main", oid_next);
+            req.cancel = Some(cancel_req);
+            reg2.submit(req)
+        });
+
+        let lookahead_deadline = Instant::now() + Duration::from_secs(5);
+        while !lookahead_verified.load(Ordering::SeqCst) && Instant::now() < lookahead_deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            lookahead_verified.load(Ordering::SeqCst),
+            "speculative prefix lookahead must verify quarantined candidate via alternates"
+        );
+
+        let baseline_packs = packs_after_front.lock().unwrap().clone().unwrap();
+        assert_eq!(
+            list_pack_files(repo),
+            baseline_packs,
+            "run_speculative_prefix must not migrate any .pack/.idx into <common>/objects/pack/"
+        );
+
+        cancel_next.store(true, Ordering::SeqCst);
+        release_front.store(true, Ordering::SeqCst);
+
+        let res1 = h1.join().unwrap();
+        assert!(matches!(res1, Err(LandError::Failed { .. })));
+        let _ = h2.join().unwrap();
+
+        assert_eq!(
+            list_pack_files(repo),
+            baseline_packs,
+            "invalidated speculative prefix must leave zero new .pack/.idx files"
+        );
+    }
+
+    #[test]
+    fn speculative_train_slot_defers_migration_until_promotion_and_drops_cleanly_on_invalidation() {
+        // Part A: Invalidated speculative slot leaves zero new packs.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let oid1 = make_branch_commit(repo, "inv-front", "inv_front.txt", "bad\n", &base);
+            let oid2 = make_branch_commit(repo, "inv-slot2", "inv_slot2.txt", "good\n", &base);
+
+            let front_entered = Arc::new(AtomicBool::new(false));
+            let release_front = Arc::new(AtomicBool::new(false));
+            let slot2_verified = Arc::new(AtomicBool::new(false));
+            let packs_after_front: Arc<Mutex<Option<BTreeSet<String>>>> =
+                Arc::new(Mutex::new(None));
+
+            let front_entered_v = Arc::clone(&front_entered);
+            let release_front_v = Arc::clone(&release_front);
+            let slot2_verified_v = Arc::clone(&slot2_verified);
+            let packs_after_front_v = Arc::clone(&packs_after_front);
+            let repo_v = repo.to_path_buf();
+
+            let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+                if scratch.join("inv_front.txt").exists() && !scratch.join("inv_slot2.txt").exists()
+                {
+                    *packs_after_front_v.lock().unwrap() = Some(list_pack_files(&repo_v));
+                    front_entered_v.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err(format!("front batch failed at {candidate}"));
+                }
+                if scratch.join("inv_front.txt").exists() && scratch.join("inv_slot2.txt").exists()
+                {
+                    slot2_verified_v.store(true, Ordering::SeqCst);
+                    return Ok(());
+                }
+                Ok(())
+            });
+
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(20),
+                    initial_max_size: 1,
+                    hard_cap: 1,
+                    speculative_train_enabled: true,
+                    speculative_train_depth: 2,
+                    speculative_lookahead: false,
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            ));
+
+            let reg1 = Arc::clone(&registry);
+            let r1 = repo.to_path_buf();
+            let h1 = std::thread::spawn(move || {
+                reg1.submit(LandRequest::new(r1, "inv-front", "main", oid1))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(front_entered.load(Ordering::SeqCst));
+
+            let cancel_slot2 = Arc::new(AtomicBool::new(false));
+            let reg2 = Arc::clone(&registry);
+            let r2 = repo.to_path_buf();
+            let cancel_req = Arc::clone(&cancel_slot2);
+            let h2 = std::thread::spawn(move || {
+                let mut req = LandRequest::new(r2, "inv-slot2", "main", oid2);
+                req.cancel = Some(cancel_req);
+                reg2.submit(req)
+            });
+
+            let slot2_deadline = Instant::now() + Duration::from_secs(5);
+            while !slot2_verified.load(Ordering::SeqCst) && Instant::now() < slot2_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(
+                slot2_verified.load(Ordering::SeqCst),
+                "speculative train slot must verify quarantined candidate"
+            );
+
+            let baseline_packs = packs_after_front.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                list_pack_files(repo),
+                baseline_packs,
+                "run_speculative_slot must not migrate packs before promotion"
+            );
+
+            cancel_slot2.store(true, Ordering::SeqCst);
+            release_front.store(true, Ordering::SeqCst);
+
+            let res1 = h1.join().unwrap();
+            assert!(matches!(res1, Err(LandError::Failed { .. })));
+            let _ = h2.join().unwrap();
+
+            assert_eq!(
+                list_pack_files(repo),
+                baseline_packs,
+                "invalidated speculative train slot must leave zero new .pack/.idx files"
+            );
+        }
+
+        // Part B: Promoted speculative slot stays unmigrated until promotion, then migrates and publishes cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let oid1 = make_branch_commit(repo, "promo-1", "promo1.txt", "one\n", &base);
+            let oid2 = make_branch_commit(repo, "promo-2", "promo2.txt", "two\n", &base);
+
+            let front_entered = Arc::new(AtomicBool::new(false));
+            let release_front = Arc::new(AtomicBool::new(false));
+            let slot2_verified = Arc::new(AtomicBool::new(false));
+            let packs_after_front: Arc<Mutex<Option<BTreeSet<String>>>> =
+                Arc::new(Mutex::new(None));
+
+            let front_entered_v = Arc::clone(&front_entered);
+            let release_front_v = Arc::clone(&release_front);
+            let slot2_verified_v = Arc::clone(&slot2_verified);
+            let packs_after_front_v = Arc::clone(&packs_after_front);
+            let repo_v = repo.to_path_buf();
+
+            let verifier: ScratchVerifier = Arc::new(move |scratch, _| {
+                if scratch.join("promo1.txt").exists() && !scratch.join("promo2.txt").exists() {
+                    *packs_after_front_v.lock().unwrap() = Some(list_pack_files(&repo_v));
+                    front_entered_v.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Ok(());
+                }
+                if scratch.join("promo1.txt").exists() && scratch.join("promo2.txt").exists() {
+                    slot2_verified_v.store(true, Ordering::SeqCst);
+                }
+                Ok(())
+            });
+
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(20),
+                    initial_max_size: 1,
+                    hard_cap: 1,
+                    speculative_train_enabled: true,
+                    speculative_train_depth: 2,
+                    speculative_lookahead: false,
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            ));
+
+            let reg1 = Arc::clone(&registry);
+            let r1 = repo.to_path_buf();
+            let h1 = std::thread::spawn(move || {
+                reg1.submit(LandRequest::new(r1, "promo-1", "main", oid1))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(front_entered.load(Ordering::SeqCst));
+
+            let reg2 = Arc::clone(&registry);
+            let r2 = repo.to_path_buf();
+            let h2 = std::thread::spawn(move || {
+                reg2.submit(LandRequest::new(r2, "promo-2", "main", oid2))
+            });
+
+            let slot2_deadline = Instant::now() + Duration::from_secs(5);
+            while !slot2_verified.load(Ordering::SeqCst) && Instant::now() < slot2_deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(slot2_verified.load(Ordering::SeqCst));
+
+            let baseline_packs = packs_after_front.lock().unwrap().clone().unwrap();
+            assert_eq!(
+                list_pack_files(repo),
+                baseline_packs,
+                "speculative slot must defer pack_and_migrate until promotion"
+            );
+
+            release_front.store(true, Ordering::SeqCst);
+
+            let out1 = h1.join().unwrap().expect("front batch must land");
+            let out2 = h2.join().unwrap().expect("promoted slot must land");
+            assert_eq!(out2.telemetry.speculative_train_hits, 1);
+            assert_eq!(out2.telemetry.train_invalidations, 0);
+            assert_ne!(out1.landed_oid, out2.landed_oid);
+            assert_eq!(git(repo, &["show", "main:promo1.txt"]), "one");
+            assert_eq!(git(repo, &["show", "main:promo2.txt"]), "two");
+            assert!(
+                list_pack_files(repo).len() > baseline_packs.len(),
+                "promoted speculative slot must migrate its quarantine pack before publishing"
+            );
+        }
+    }
+
+    #[test]
+    fn can_parallel_bisect_backs_off_under_load_shedding() {
+        let dir = init_repo();
+        let repo = dir.path();
+        let registry = LandQueueRegistry::new(LandQueueConfig {
+            scratch_pool_capacity: 2,
+            parallel_bisect_min_free_bytes: 0,
+            ..LandQueueConfig::default()
+        });
+
+        {
+            let _normal = crate::sysload::inject_governor(
+                crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Normal),
+            );
+            let cpus = std::thread::available_parallelism()
+                .map(std::num::NonZeroUsize::get)
+                .unwrap_or(1);
+            assert_eq!(
+                registry.can_parallel_bisect(repo),
+                cpus >= 2,
+                "under normal load, can_parallel_bisect should reflect CPU availability"
+            );
+        }
+
+        {
+            let _critical = crate::sysload::inject_governor(
+                crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Critical),
+            );
+            let shed = crate::sysload::shed();
+            assert!(
+                shed.background || shed.reactive,
+                "Critical pressure fixture must trigger load shedding"
+            );
+            assert!(
+                !registry.can_parallel_bisect(repo),
+                "can_parallel_bisect must return false under load shedding"
+            );
+        }
+    }
+
+    #[test]
+    fn effective_speculative_depth_honors_trusted_ci_toml_and_fails_closed_untrusted() {
+        use crate::procguard::LockedSpawn;
+        let _serial = crate::test_support::env::env_serial();
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        let init = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(repo)
+            .status_locked()
+            .expect("git init");
+        assert!(init.success());
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 3\n",
+        )
+        .unwrap();
+
+        let mut default_reg = LandQueueRegistry::new(LandQueueConfig::default());
+        default_reg.free_space_override = Some(|_| crate::sysload::Reading::Value(u64::MAX));
+
+        let _normal = crate::sysload::inject_governor(
+            crate::sysload::GovernorInput::test_pressure(crate::sysload::Level::Normal),
+        );
+
+        // Untrusted repository must fail closed to disabled / depth 1.
+        assert_eq!(
+            LandQueueConfig::default().resolve_speculative_train_config(repo),
+            (false, 1)
+        );
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 1);
+
+        // Once trusted, `.waylode/ci.toml` enables the train at depth 3.
+        crate::test_support::trust_repo(repo);
+        assert_eq!(
+            LandQueueConfig::default().resolve_speculative_train_config(repo),
+            (true, 3)
+        );
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 3);
+
+        // Trusted `.waylode/ci.toml` overrides `LandQueueConfig` depth (3),
+        // while removing `.waylode/ci.toml` falls back to explicit `LandQueueConfig` (4).
+        let mut explicit_reg = LandQueueRegistry::new(LandQueueConfig {
+            speculative_train_enabled: true,
+            speculative_train_depth: 4,
+            ..LandQueueConfig::default()
+        });
+        explicit_reg.free_space_override = Some(|_| crate::sysload::Reading::Value(u64::MAX));
+        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 3);
+        std::fs::remove_file(repo.join(".waylode/ci.toml")).unwrap();
+        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 4);
+
+        // Invalid `.waylode/ci.toml` fails closed to depth 1.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 0\n",
+        )
+        .unwrap();
+        assert_eq!(
+            LandQueueConfig::default().resolve_speculative_train_config(repo),
+            (false, 1)
+        );
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 1);
     }
 
     #[test]

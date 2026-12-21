@@ -1563,33 +1563,83 @@ pub(crate) fn git_spawn_quarantined_streaming(
     super::process::spawn_streaming(&mut command, &label, timeout)
 }
 
-/// Runs `git` in `repo` with a temporary `GIT_ALTERNATE_OBJECT_DIRECTORIES`
-/// entry (e.g. a quarantine object directory) so scratch worktrees can check
-/// out speculative commits without migrating objects into `<common>/objects`.
-pub(crate) fn git_text_with_alternates(
+/// Appends `extra` to an optional existing `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// value using the platform path-list separator (`:` on Unix, `;` on Windows)
+/// without overwriting any caller- or parent-provided alternates.
+pub(crate) fn join_alternate_object_dirs(
+    existing: Option<&std::ffi::OsStr>,
+    extra: &Path,
+) -> Result<std::ffi::OsString, CommandError> {
+    #[cfg(windows)]
+    let plain_extra = extra.to_str().and_then(simplified_windows_path);
+    #[cfg(windows)]
+    let extra = plain_extra.as_deref().map(Path::new).unwrap_or(extra);
+
+    let mut dirs: Vec<PathBuf> = existing
+        .filter(|v| !v.is_empty())
+        .map(std::env::split_paths)
+        .into_iter()
+        .flatten()
+        .filter(|p| !p.as_os_str().is_empty())
+        .collect();
+    dirs.push(extra.to_path_buf());
+    std::env::join_paths(dirs)
+        .map_err(|e| CommandError::from(format!("invalid GIT_ALTERNATE_OBJECT_DIRECTORIES: {e}")))
+}
+
+/// Runs `git` in `repo` with an optional extra alternate object directory
+/// appended to `GIT_ALTERNATE_OBJECT_DIRECTORIES`, returning the bounded run.
+pub(crate) fn git_captured_with_alternate_objects(
     repo: &Path,
     args: &[&str],
-    alternate_objects: &Path,
-) -> Result<String, CommandError> {
+    alternate_objects: Option<&Path>,
+) -> Result<BoundedRun, CommandError> {
+    let Some(alt_dir) = alternate_objects else {
+        return git_captured(repo, args);
+    };
     crate::repository_trust::require_git_safe(repo)?;
+    let alternates = join_alternate_object_dirs(
+        std::env::var_os("GIT_ALTERNATE_OBJECT_DIRECTORIES").as_deref(),
+        alt_dir,
+    )?;
     let sub = subcommand(args);
     let label = format!("git {sub}");
+    let timeout = hooks::default_timeout_for(sub);
     let mut command = git_command(Some(repo), args);
-    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects);
-    let run = run_bounded_capped(command, &label, DEFAULT_TIMEOUT, None, MAX_OUTPUT_BYTES)?;
-    if let Some(reason) = run.incomplete {
-        return Err(incomplete_is_failure(sub, reason).into());
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
+    run_bounded(command, &label, timeout, None)
+}
+
+/// Like [`git_text`], but when `alternate_objects` is `Some`, appends that
+/// directory to `GIT_ALTERNATE_OBJECT_DIRECTORIES` so Git commands can resolve
+/// quarantined commits without migrating them into `<common>/objects/pack/`.
+pub(crate) fn git_text_with_alternate_objects(
+    repo: &Path,
+    args: &[&str],
+    alternate_objects: Option<&Path>,
+) -> Result<String, CommandError> {
+    let Some(alt_dir) = alternate_objects else {
+        return git_text(repo, args);
+    };
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let out =
+        git_captured_with_alternate_objects(repo, args, Some(alt_dir))?.require_complete(&label)?;
+    if out.success {
+        return Ok(text_from_bytes(out.stdout));
     }
-    if !run.success {
-        let stderr = text_from_bytes(run.stderr);
-        let msg = stderr.trim();
-        return Err(if msg.is_empty() {
-            format!("{label} failed (exit {})", run.status_code).into()
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    let detail = if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else {
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        if !stdout.trim().is_empty() {
+            stdout.trim().to_string()
         } else {
-            format!("{label} failed: {msg}").into()
-        });
-    }
-    Ok(text_from_bytes(run.stdout))
+            format!("exited with status {}", out.status_code)
+        }
+    };
+    Err(CommandError::from(format!("{label} failed: {detail}")))
 }
 
 /// Runs `git` in `repo` with an explicit deadline instead of
