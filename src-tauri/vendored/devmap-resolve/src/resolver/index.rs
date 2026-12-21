@@ -13,7 +13,7 @@ impl Resolver {
         // The resolver indexes a complete snapshot. Resetting prevents stale
         // candidates and duplicate bindings when a caller reuses the object
         // for a rebuild.
-        self.file_index_meta.clear();
+        self.file_surface_digests.clear();
         self.symbol_index.clear();
         self.file_symbols.clear();
         self.selector_symbols.clear();
@@ -565,8 +565,9 @@ impl Resolver {
         self.rust_slice_impl_types.set(rust_slice_impl_types);
         self.build_structural_types(extractions);
         for ext in extractions {
-            let meta = self.compute_file_index_meta(ext);
-            self.file_index_meta.insert(ext.file_path.clone(), meta);
+            let digest = Self::compute_file_surface_digest(ext);
+            self.file_surface_digests
+                .insert(ext.file_path.clone(), digest);
         }
         self.refresh_bucket_fingerprints();
     }

@@ -13,7 +13,7 @@
 
 mod common;
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use common::fixture::{git, trust_repo};
@@ -21,8 +21,27 @@ use common::{interleave, Case, Report, Sample};
 use waylode_lib::engine::git_reader::GitReader;
 use waylode_lib::graph::RefScope;
 use waylode_lib::idle_trim::{current_rss_bytes, run_idle_trim_core};
+use waylode_lib::sysload::bench_active_workbench_runs_cached;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+use waylode_lib::sysload::{OsSensor, ProcessScanner, ScanContext, Sensor};
+use waylode_lib::watcher::debouncer::RepoFileWatcher;
+use waylode_lib::workbench::WorkbenchState;
 
 const TAB_COUNT: usize = 6;
+const SOAK_TICKS: usize = 3;
+
+fn emit_phase_marker(phase: &str) {
+    if std::env::var_os("WAYLODE_SOAK_EMIT_MARKERS").is_some() {
+        println!("WAYLODE_SOAK_PHASE={phase} pid={}", std::process::id());
+        let _ = std::io::Write::flush(&mut std::io::stdout());
+    }
+}
+
+fn seed_keep_awake_db(dir: &Path) -> PathBuf {
+    let db = dir.join("workbench-soak.sqlite");
+    let _state = WorkbenchState::bench_for_profile(&db);
+    db
+}
 
 fn self_cpu_us() -> u64 {
     let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
@@ -111,18 +130,55 @@ fn main() {
         .abs_diff(noise_rows[1].min().as_nanos()) as f64;
     report.extend(noise_rows);
 
+    let workbench_db = seed_keep_awake_db(temp.path());
+    let sampler_root = temp.path().to_path_buf();
     let repos_pre = repos.clone();
     let repos_post = repos.clone();
+    let db_pre = workbench_db.clone();
+    let sampler_root_pre = sampler_root.clone();
+    let tick_interval = soak / (SOAK_TICKS as u32);
 
     let cases = vec![
         Case::new("pre_hibernation multi_tab_active", move || {
             warm_multi_tab_caches(&repos_pre);
+            let watchers: Vec<RepoFileWatcher> = repos_pre
+                .iter()
+                .map(|repo| {
+                    let root = Path::new(repo);
+                    RepoFileWatcher::watch_repo(&root.join(".git"), Some(root), None)
+                        .expect("start active repo watcher")
+                })
+                .collect();
+            let active_watchers = watchers.len() as u64;
+            emit_phase_marker("pre_hibernation");
             let rss_before = current_rss_bytes();
             let cpu_before = self_cpu_us();
             let started = Instant::now();
-            std::thread::sleep(soak);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let mut sensor = OsSensor::new(&sampler_root_pre);
+            #[cfg(any(target_os = "macos", target_os = "linux"))]
+            let mut scanner = ProcessScanner::os();
+            let mut sampler_ticks = 0u64;
+            let mut keep_awake_polls = 0u64;
+            for _ in 0..SOAK_TICKS {
+                #[cfg(any(target_os = "macos", target_os = "linux"))]
+                {
+                    let _ = std::hint::black_box(sensor.sample());
+                    let view = scanner.scan(&ScanContext::here());
+                    assert!(
+                        view.ok,
+                        "soak host-load process scan failed: {:?}",
+                        view.error
+                    );
+                }
+                sampler_ticks += 1;
+                let _ = std::hint::black_box(bench_active_workbench_runs_cached(&db_pre));
+                keep_awake_polls += 1;
+                std::thread::sleep(tick_interval);
+            }
             let elapsed = started.elapsed();
             let cpu_delta_us = self_cpu_us().saturating_sub(cpu_before);
+            drop(watchers);
             let idle_cpu_pct = if elapsed.as_micros() > 0 {
                 (cpu_delta_us as f64 / elapsed.as_micros() as f64) * 100.0
             } else {
@@ -131,6 +187,9 @@ fn main() {
             Sample::default()
                 .elapsed(elapsed)
                 .counter("tabs", TAB_COUNT as u64)
+                .counter("active_watchers", active_watchers)
+                .counter("sampler_ticks", sampler_ticks)
+                .counter("keep_awake_polls", keep_awake_polls)
                 .metric("rss_bytes", rss_before as f64)
                 .metric("idle_cpu_pct", idle_cpu_pct)
                 .metric("noise_floor_ns", noise_floor_ns)
@@ -152,6 +211,7 @@ fn main() {
                 trim_report.os_allocator_trimmed,
                 "expected os_allocator_trimmed=true on Linux/macOS"
             );
+            emit_phase_marker("post_hibernation");
             let cpu_before = self_cpu_us();
             let soak_start = Instant::now();
             std::thread::sleep(soak);
@@ -185,7 +245,7 @@ fn main() {
 
     let rows = interleave(cases, report.opts.samples(5), report.opts.warmup(1));
     report.note(format!(
-        "idle_trim_soak: {TAB_COUNT} tabs warmed then trimmed via idle_trim::run_idle_trim_core, soak_window_ms={soak_ms}, noise_floor_ns={noise_floor_ns:.0}"
+        "idle_trim_soak: {TAB_COUNT} tabs with active watchers, {SOAK_TICKS} host-load sampler ticks & Keep-Awake polls pre-hibernation, trimmed via idle_trim::run_idle_trim_core, soak_window_ms={soak_ms}, noise_floor_ns={noise_floor_ns:.0}"
     ));
     report.extend(rows);
     report.finish();

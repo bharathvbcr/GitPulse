@@ -4,6 +4,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { get, writable } from "svelte/store";
 import { runBootSequence, type BootStepDeps, type BootStepName } from "./bootSequence";
+import { createBootCoordinator } from "./bootCoordinator";
 import type { BootSnapshot } from "./bootSnapshot";
 import { isMainReady, markMainReady, resetMainReadyForTest, whenMainReady } from "./bootReady";
 import {
@@ -404,6 +405,7 @@ function makeHealthySnapshot(overrides: Partial<BootSnapshot> = {}): BootSnapsho
         sessionAlerts: {} as never,
         desktopChrome: { show_status_icon: true, hide_dock_when_closed: false },
         notifications: { desktop_banners: true, sound: true, quiet_hours: false },
+        mutedRepositoryIds: [],
       },
       error: null,
     },
@@ -446,6 +448,21 @@ describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
             is_bare: false,
             common_dir: `${repoPath ?? ""}/.git`,
           } as never;
+        case "cmd_resolve_repo_paths_batch": {
+          const paths = Array.isArray(args?.repoPaths) ? (args.repoPaths as string[]) : [];
+          return paths.map((p) => ({
+            inputPath: p,
+            ok: true,
+            resolved: {
+              path: p,
+              name: p.split("/").pop() ?? "repo",
+              is_bare: false,
+              common_dir: `${p}/.git`,
+            },
+            error: null,
+            errorKind: null,
+          })) as never;
+        }
         case "cmd_watch_repo":
           return (repoPath ?? "") as never;
         case "cmd_get_status":
@@ -541,10 +558,11 @@ describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
 
     // Post-ready: cmd_main_ready releases sidecar probes and background tab hydration.
     markMainReady();
-    await store.hydrateDeferredTabs();
+    await store.hydrateBackgroundTabs();
     await Promise.resolve();
 
     expect(sidecarLog).toEqual(["cmd_harness_status"]);
+    expect(ipcCalls.filter((c) => c.cmd === "cmd_resolve_repo_paths_batch")).toHaveLength(1);
     const hydratedAfter = new Set(
       ipcCalls.filter((c) => c.cmd === "cmd_get_status" && c.repoPath).map((c) => c.repoPath),
     );
@@ -582,6 +600,198 @@ describe("coalesced boot snapshot and 4-tab startup IPC budget", () => {
     expect(h.log).toContain("take-pending-open");
     expect(h.log).toContain("open-repo:/repos/fallback-pending");
     expect(h.log).toContain("listen-repo-changed");
+  });
+});
+
+describe("BootCoordinator lifecycle and duplicate-IPC elimination", () => {
+  it("runs subscribeNativeShell and cmd_boot_snapshot concurrently in ready-gate", async () => {
+    const events: string[] = [];
+    let releaseShell!: () => void;
+    let releaseSnapshot!: () => void;
+
+    const coordinator = createBootCoordinator({
+      isTauri: () => true,
+      fetchBootSnapshot: () =>
+        new Promise<BootSnapshot>((resolve) => {
+          events.push("snapshot:start");
+          releaseSnapshot = () => {
+            events.push("snapshot:end");
+            resolve(makeHealthySnapshot());
+          };
+        }),
+      hydrateFeatures: () => {},
+      seedToolConfig: () => {},
+      seedHostPlatform: () => {},
+      installTransparency: async () => () => {},
+      seedIdleMemoryMode: () => {},
+      seedSessionAlertSettings: () => {},
+    });
+
+    expect(coordinator.phase).toBe("pre-paint");
+    const h = createHarness({
+      subscribeNativeShell: () =>
+        new Promise<() => void>((resolve) => {
+          events.push("shell:start");
+          releaseShell = () => {
+            events.push("shell:end");
+            resolve(() => {});
+          };
+        }),
+    });
+
+    const gatePromise = coordinator.runReadyGate(h.deps, [], {} as never);
+    expect(coordinator.phase).toBe("ready-gate");
+    // Both subscribeNativeShell and cmd_boot_snapshot started before either settled.
+    expect(events).toEqual(["shell:start", "snapshot:start"]);
+
+    releaseSnapshot();
+    releaseShell();
+    await gatePromise;
+    expect(events).toEqual(["shell:start", "snapshot:start", "snapshot:end", "shell:end"]);
+  });
+
+  it("fires zero duplicate startup IPCs on a healthy snapshot and disposes transparency handle on teardown", async () => {
+    const duplicateFallbacks: string[] = [];
+    const transparencyStop = vi.fn();
+    let seededDisplay: unknown = undefined;
+    let seededIdleMode: unknown = undefined;
+    let seededAlerts: unknown = undefined;
+
+    const healthy = makeHealthySnapshot({
+      windowState: {
+        ok: true,
+        data: {
+          hostPlatform: { os: "macos", arch: "aarch64" } as never,
+          accessibilityDisplay: { reduceTransparency: "reduced", reason: null, seq: 3 },
+          idleMemory: { mode: "aggressive" } as never,
+        },
+        error: null,
+      },
+      userConfig: {
+        ok: true,
+        data: {
+          schema: "waylode.config.v1",
+          sessionAlerts: {
+            enabled: true,
+            sound: true,
+            shell_bell: false,
+            configure_agents: true,
+            hook_bridge: true,
+            quiet_start: null,
+            quiet_end: null,
+          },
+          desktopChrome: { show_status_icon: true, hide_dock_when_closed: false },
+          notifications: { desktop_banners: true, sound: true, quiet_hours: false },
+          mutedRepositoryIds: ["repo-muted-1"],
+        },
+        error: null,
+      },
+    });
+
+    const coordinator = createBootCoordinator({
+      isTauri: () => true,
+      fetchBootSnapshot: async () => healthy,
+      hydrateFeatures: () => {},
+      seedToolConfig: () => {},
+      seedHostPlatform: () => {},
+      installTransparency: async (initialDisplay) => {
+        seededDisplay = initialDisplay;
+        return transparencyStop;
+      },
+      seedIdleMemoryMode: (mode) => {
+        seededIdleMode = mode;
+      },
+      seedSessionAlertSettings: (alerts) => {
+        seededAlerts = alerts;
+      },
+      loadFeaturesFallback: async () => {
+        duplicateFallbacks.push("cmd_get_features");
+      },
+      refreshToolConfigFallback: async () => {
+        duplicateFallbacks.push("cmd_tool_config");
+      },
+      loadHostPlatformFallback: async () => {
+        duplicateFallbacks.push("cmd_host_platform");
+      },
+      loadIdleMemoryModeFallback: async () => {
+        duplicateFallbacks.push("cmd_idle_memory_settings");
+      },
+      loadSessionAlertsFallback: async () => {
+        duplicateFallbacks.push("cmd_session_alerts");
+      },
+      loadNotificationSettingsFallback: async () => {
+        duplicateFallbacks.push("notifications.settings.get");
+        return { muted_repository_ids: [] };
+      },
+    });
+
+    const h = createHarness();
+    await coordinator.runReadyGate(h.deps, [], {} as never);
+    coordinator.enterPostReadyIdle();
+    expect(coordinator.phase).toBe("post-ready-idle");
+
+    const notifConfig = await coordinator.ensureNotificationConfig();
+    expect(notifConfig.mutedRepositoryIds).toEqual(["repo-muted-1"]);
+    expect(seededDisplay).toEqual({ reduceTransparency: "reduced", reason: null, seq: 3 });
+    expect(seededIdleMode).toBe("aggressive");
+    expect(seededAlerts).toMatchObject({ enabled: true, sound: true });
+    expect(duplicateFallbacks).toEqual([]);
+
+    coordinator.enterOnDemand();
+    expect(coordinator.phase).toBe("on-demand");
+
+    // Wait one microtask for installTransparency promise to register its cleanup handle.
+    await Promise.resolve();
+    coordinator.dispose();
+    expect(transparencyStop).toHaveBeenCalledTimes(1);
+    expect(coordinator.disposed).toBe(true);
+  });
+
+  it("falls back only for failed snapshot sections without re-reading healthy sections", async () => {
+    const fallbacks: string[] = [];
+    const partial = makeHealthySnapshot({
+      userConfig: { ok: false, data: null, error: "workbench store unavailable" },
+      features: { ok: false, data: null, error: "corrupt features" },
+    });
+
+    const coordinator = createBootCoordinator({
+      isTauri: () => true,
+      fetchBootSnapshot: async () => partial,
+      hydrateFeatures: () => {},
+      recordFeaturesError: () => {},
+      seedToolConfig: () => {},
+      seedHostPlatform: () => {},
+      installTransparency: async () => () => {},
+      seedIdleMemoryMode: () => {},
+      seedSessionAlertSettings: () => {},
+      loadFeaturesFallback: async () => {
+        fallbacks.push("features");
+      },
+      refreshToolConfigFallback: async () => {
+        fallbacks.push("toolConfig");
+      },
+      loadHostPlatformFallback: async () => {
+        fallbacks.push("hostPlatform");
+      },
+      loadIdleMemoryModeFallback: async () => {
+        fallbacks.push("idleMemory");
+      },
+      loadSessionAlertsFallback: async () => {
+        fallbacks.push("sessionAlerts");
+      },
+      loadNotificationSettingsFallback: async () => {
+        fallbacks.push("notifications.settings.get");
+        return { muted_repository_ids: ["repo-fallback"] };
+      },
+    });
+
+    const h = createHarness();
+    await coordinator.runReadyGate(h.deps, [], {} as never);
+    coordinator.enterPostReadyIdle();
+    const notif = await coordinator.ensureNotificationConfig();
+
+    expect(notif.mutedRepositoryIds).toEqual(["repo-fallback"]);
+    expect(fallbacks).toEqual(["features", "sessionAlerts", "notifications.settings.get"]);
   });
 });
 

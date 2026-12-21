@@ -190,23 +190,23 @@ function extractStageClaims(text: string, stage: "assemble" | "serialize" | "dec
     expect(perf).toContain("| lane_solver linear 100k | 41.07 ms |");
   });
 
-  it("covers all shared-harness benches in .github/workflows/benches.yml", () => {
+  it("covers all shared-harness benches in .github/workflows/benches.yml via Cargo.toml manifest discovery", async () => {
     const benchesDir = fileURLToPath(repoUrl("src-tauri/benches"));
     const sharedBenches = readdirSync(benchesDir)
       .filter((name) => name.endsWith(".rs"))
       .filter((name) => read(`src-tauri/benches/${name}`).includes("mod common;"))
       .map((name) => name.replace(/\.rs$/, ""))
       .sort();
-    expect(sharedBenches.length).toBeGreaterThanOrEqual(21);
+    expect(sharedBenches.length).toBeGreaterThanOrEqual(33);
 
     const workflow = read(".github/workflows/benches.yml");
-    const match = /BENCHES:\s*(.+)/.exec(workflow);
-    expect(match, ".github/workflows/benches.yml must define BENCHES").toBeTruthy();
-    const listed = match![1].trim().split(/\s+/);
-    const extended = [...workflow.matchAll(/--bench\s+([a-z0-9_]+)/g)]
-      .map((m) => m[1])
-      .filter((name) => name !== "bench");
-    const workflowBenches = [...new Set([...listed, ...extended])].sort();
-    expect(workflowBenches).toEqual(sharedBenches);
+    expect(workflow).toContain("node scripts/bench-manifest.mjs");
+    expect(workflow).not.toMatch(/^\s+BENCHES:/m);
+
+    const { discoverBenches } = await import("./bench-manifest.mjs");
+    const discovered = discoverBenches({ group: "all", platform: "all" })
+      .map((b) => b.name)
+      .sort();
+    expect(discovered).toEqual(sharedBenches);
   });
 });

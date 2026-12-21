@@ -462,7 +462,6 @@ export interface MergeQueuePlanReport {
   targets: MergeQueueTargetRisk[];
   recommended_order: string[];
   compatible_batches: MergeQueueCompatibleBatch[];
-  experimental_semantic_conflict_status?: string | null;
 }
 
 /** Previews compatible merge batches and recommended landing order without mutating refs. */

@@ -160,7 +160,22 @@ export const idleMemoryMode: Readable<IdleMemoryMode> = { subscribe: modeStore.s
 
 let activeShedder: IdleShedder | null = null;
 let stopSubscriptions: (() => void) | null = null;
+let modeSeeded = false;
 export { registerBootListenersPromise, waitForBootListeners } from "./bootListeners";
+
+/** Seeds the idle memory mode from a pre-fetched `cmd_boot_snapshot` payload. */
+export function seedIdleMemoryMode(raw: unknown): IdleMemoryMode {
+  const mode = normalizeIdleMemoryMode(raw);
+  modeSeeded = true;
+  modeStore.set(mode);
+  activeShedder?.setMode(mode);
+  return mode;
+}
+
+/** True once the idle memory mode has been seeded from `cmd_boot_snapshot`. */
+export function hasSeededIdleMemoryMode(): boolean {
+  return modeSeeded;
+}
 
 export async function loadIdleMemoryMode(
   deps: { isTauri?: () => boolean; invoke?: InvokeLike } = {},
@@ -215,6 +230,7 @@ export function stopIdleShedder(): void {
 
 export function resetIdleMemoryStateForTests(): void {
   stopIdleShedder();
+  modeSeeded = false;
   modeStore.set("balanced");
 }
 
