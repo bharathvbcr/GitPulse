@@ -5,6 +5,7 @@ import { describe, expect, it, vi } from "vitest";
 import { get } from "svelte/store";
 import fixture from "./fixtures/binary-graph-parity.fixture.json";
 import {
+  decodeBinaryCommitGraphSlice,
   decodeCommitGraphBinary,
   getBinaryRowsSignature,
   getLaneSegmentTable,
@@ -16,6 +17,7 @@ import {
   createGraphStore,
   graphPayloadSignature,
   type CommitGraphPayload,
+  type CommitGraphSlice,
 } from "../../stores/graphStore";
 
 function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
@@ -214,5 +216,91 @@ describe("GPBG binary commit-graph Rust-to-TypeScript wire parity", () => {
     for (const cut of [0, 32, 64, Math.floor(bytes.length / 2), bytes.length - 1]) {
       expect(() => decodeCommitGraphBinary(bytes.subarray(0, cut))).toThrow();
     }
+  });
+
+  it("decodes a scrolled GPBG binary CommitGraphSlice field-for-field with a non-null LaneSegmentTable", () => {
+    const entry = fixture.viewport_slice;
+    const expected = entry.expected as CommitGraphSlice;
+    const bytes = hexToBytes(entry.binary_hex);
+
+    const decoded = decodeBinaryCommitGraphSlice(bytes.buffer);
+    expect({
+      ...decoded,
+      rows: decoded.rows.map(materializeRow),
+    }).toEqual(expected);
+
+    // Segment table must remain attached so GraphRenderer stays on its fast path past row 250.
+    const segTable = getLaneSegmentTable(decoded.rows);
+    expect(segTable).not.toBeNull();
+    expect(segTable!.rowCount).toBe(expected.rows.length);
+    expect(segTable!.segmentCount).toBeGreaterThan(0);
+
+    // Unaligned Uint8Array view parity check.
+    const unalignedBacking = new Uint8Array(bytes.byteLength + 1);
+    unalignedBacking.set(bytes, 1);
+    const unaligned = decodeBinaryCommitGraphSlice(unalignedBacking.subarray(1));
+    expect({
+      ...unaligned,
+      rows: unaligned.rows.map(materializeRow),
+    }).toEqual(expected);
+    expect(getLaneSegmentTable(unaligned.rows)).not.toBeNull();
+
+    // Verify GraphRenderer produces identical primitives for binary vs legacy slice rows at rowOffset > 0.
+    const captureSliceOps = (rows: VisualCommitRow[]) => {
+      const ops: string[] = [];
+      const ctx = {
+        save: () => {},
+        restore: () => {},
+        clearRect: () => {},
+        beginPath: () => ops.push("beginPath"),
+        moveTo: (x: number, y: number) => ops.push(`M:${x.toFixed(1)},${y.toFixed(1)}`),
+        lineTo: (x: number, y: number) => ops.push(`L:${x.toFixed(1)},${y.toFixed(1)}`),
+        bezierCurveTo: (
+          cx1: number,
+          cy1: number,
+          cx2: number,
+          cy2: number,
+          x: number,
+          y: number,
+        ) =>
+          ops.push(
+            `C:${cx1.toFixed(1)},${cy1.toFixed(1)},${cx2.toFixed(1)},${cy2.toFixed(1)},${x.toFixed(1)},${y.toFixed(1)}`,
+          ),
+        arc: (x: number, y: number, r: number) => ops.push(`A:${x.toFixed(1)},${y.toFixed(1)},${r.toFixed(1)}`),
+        stroke: () => ops.push("stroke"),
+        fill: () => ops.push("fill"),
+        setLineDash: () => {},
+        lineWidth: 0,
+        lineCap: "butt",
+        lineJoin: "miter",
+        strokeStyle: "",
+        fillStyle: "",
+        globalAlpha: 1,
+        imageSmoothingEnabled: false,
+        canvas: { height: 600, width: 240 } as HTMLCanvasElement,
+      } as unknown as CanvasRenderingContext2D;
+
+      const renderer = new GraphRenderer();
+      renderer.render(
+        ctx,
+        rows,
+        expected.start_row,
+        expected.start_row + rows.length,
+        0,
+        undefined,
+        null,
+        {
+          rowOffset: expected.start_row,
+          crossingEdges: expected.crossing_edges,
+        },
+      );
+      return ops;
+    };
+
+    const legacyOps = captureSliceOps(expected.rows);
+    const binaryOps = captureSliceOps(decoded.rows);
+    expect(binaryOps.length).toBeGreaterThan(0);
+    expect(binaryOps.length).toBe(legacyOps.length);
+    expect([...binaryOps].sort()).toEqual([...legacyOps].sort());
   });
 });
