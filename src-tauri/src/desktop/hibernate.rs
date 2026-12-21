@@ -688,10 +688,16 @@ pub(crate) fn stage1_bench_url_from_env(
         }
     }
     let mut url = format!("index.html?stage1BenchSession={encoded}");
-    if let Some(c) = cols.and_then(|v| v.trim().parse::<u16>().ok()).filter(|&v| v > 0) {
+    if let Some(c) = cols
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&v| v > 0)
+    {
         url.push_str(&format!("&cols={c}"));
     }
-    if let Some(r) = rows.and_then(|v| v.trim().parse::<u16>().ok()).filter(|&v| v > 0) {
+    if let Some(r) = rows
+        .and_then(|v| v.trim().parse::<u16>().ok())
+        .filter(|&v| v > 0)
+    {
         url.push_str(&format!("&rows={r}"));
     }
     Some(url)
@@ -1586,7 +1592,10 @@ mod tests {
     #[test]
     fn stage1_bench_url_is_inactive_by_default_and_encodes_session() {
         assert_eq!(stage1_bench_url_from_env(None, None, None), None);
-        assert_eq!(stage1_bench_url_from_env(Some(""), Some("80"), Some("24")), None);
+        assert_eq!(
+            stage1_bench_url_from_env(Some(""), Some("80"), Some("24")),
+            None
+        );
         assert_eq!(stage1_bench_url_from_env(Some("   "), None, None), None);
         assert_eq!(
             stage1_bench_url_from_env(Some("term-123-1"), Some("80"), Some("24")),
