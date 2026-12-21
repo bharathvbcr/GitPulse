@@ -95,6 +95,7 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
 
     fn session_recorded(&self) {
         self.session_ledger.emit_view(&self.app);
+        crate::insights::collision_push::trigger_all_watched();
     }
 
     fn host_adopted(&self) {
@@ -157,5 +158,6 @@ impl<R: tauri::Runtime> SessionEvents for AppEvents<R> {
         if let Err(e) = self.app.emit("terminal-exit", ended.payload) {
             log::warn!(target: "terminal", "failed to emit terminal-exit event: {e}");
         }
+        crate::insights::collision_push::trigger_for_cwd(&ended.cwd);
     }
 }

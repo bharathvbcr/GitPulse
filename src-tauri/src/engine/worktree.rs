@@ -1436,6 +1436,11 @@ pub(crate) fn read_status_since(
     status_cell::read(dir, deadline, not_before)
 }
 
+/// Monotonic count of uncached worktree status scans executed through `status_cell`.
+pub fn status_scan_count() -> u64 {
+    status_cell::scan_count()
+}
+
 pub(crate) use status_cell::PorcelainRead;
 
 /// How long ago `dir`'s status was last read and kept in the cell it is shared
@@ -1508,8 +1513,15 @@ mod status_cell {
     use crate::watcher::vouch::{voucher_for, Voucher};
     use std::collections::HashMap;
     use std::path::{Path, PathBuf};
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError, TryLockError};
     use std::time::{Duration, Instant};
+
+    static STATUS_CELL_SCANS: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn scan_count() -> u64 {
+        STATUS_CELL_SCANS.load(Ordering::Relaxed)
+    }
 
     pub(super) const MAX_CELLS: usize = 512;
     /// The most one cell keeps. A status of a thousand changed files is a few
@@ -1890,6 +1902,7 @@ mod status_cell {
             fill: &fill,
             settled: false,
         };
+        STATUS_CELL_SCANS.fetch_add(1, Ordering::Relaxed);
         let outcome = spawn_porcelain(dir, deadline, None).map(|text| PorcelainRead {
             bytes: Arc::from(text),
             started: fill.started,
