@@ -469,6 +469,28 @@ pub fn parse_github_remote_url(url: &str) -> Option<GitHubRepoRef> {
     None
 }
 
+/// Parses an explicit `owner/repo` slug (for example `github.repository` from
+/// GitHub Actions) into a [`GitHubRepoRef`] targeting `github.com`, without
+/// inspecting any local Git repository or `.git/config`.
+///
+/// Reuses [`is_valid_repo_component`] so crafted slugs cannot inject CLI flags,
+/// path-traversal segments (`..`), or malformed REST endpoints into `gh api`.
+pub fn parse_github_repo_slug(slug: &str) -> Result<GitHubRepoRef, CommandError> {
+    let trimmed = slug.trim();
+    let mut parts = trimmed.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("invalid --repo-slug {slug:?} (expected owner/repo)").into());
+    };
+    if !is_valid_repo_component(owner) || !is_valid_repo_component(name) {
+        return Err(format!("invalid --repo-slug {slug:?} (expected owner/repo)").into());
+    }
+    Ok(GitHubRepoRef {
+        host: "github.com".to_string(),
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
 /// Hard upper bound for each parsed remote component (host, owner, name).
 ///
 /// Real hosts and GitHub names are far shorter; this only stops a crafted
@@ -3554,7 +3576,10 @@ pub struct RadarPublishOutcome {
     pub response: Value,
 }
 
-fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, CommandError> {
+/// Executes a pre-built [`RadarCheckRequest`] via `gh api` from a neutral
+/// working directory (`cwd = None`) so it never reads local repository config
+/// or requires repository execution trust.
+pub fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, CommandError> {
     let stdin_bytes = serde_json::to_vec(&request.payload)
         .map_err(|e| format!("could not serialize radar PR check payload: {e}"))?;
     let refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
@@ -3583,6 +3608,45 @@ fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, Com
         .map_err(|e| format!("could not parse gh api {} response: {e}", request.endpoint).into())
 }
 
+/// Publishes a collision radar result to an explicit [`GitHubRepoRef`] via
+/// `gh api` (Check Runs or Commit Statuses) without opening any local
+/// repository or reading `.git/config`.
+pub fn publish_radar_pr_check_for_remote(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let request = build_radar_check_request(remote, head_sha, report, target, options)?;
+    execute_radar_check_request(&request)
+}
+
+/// Publishes a collision radar result to an explicit [`GitHubRepoRef`] using
+/// Check Runs and automatically falling back to Commit Statuses on restricted
+/// tokens (e.g., fork PR tokens without `checks: write`), without opening any
+/// local repository or reading `.git/config`.
+pub fn publish_radar_pr_check_for_remote_with_fallback(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    options: &RadarCheckOptions,
+) -> Result<RadarPublishOutcome, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    publish_radar_pr_check_with_transport(
+        remote,
+        head_sha,
+        report,
+        options,
+        execute_radar_check_request,
+    )
+}
+
 /// Publishes a local-first collision radar result to a GitHub pull request
 /// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
 /// Waylode server.
@@ -3594,13 +3658,9 @@ pub fn publish_radar_pr_check(
     options: &RadarCheckOptions,
 ) -> Result<Value, CommandError> {
     let _repo = validate_repo_git_safe(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
     let remote = discover_github_remote_git_safe(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
-    execute_radar_check_request(&request)
+    publish_radar_pr_check_for_remote(&remote, head_sha, report, target, options)
 }
 
 /// Pure transport-injected helper that publishes a radar check via Check Runs
@@ -3666,18 +3726,9 @@ pub fn publish_radar_pr_check_with_fallback(
     options: &RadarCheckOptions,
 ) -> Result<RadarPublishOutcome, CommandError> {
     let _repo = validate_repo_git_safe(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
     let remote = discover_github_remote_git_safe(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    publish_radar_pr_check_with_transport(
-        &remote,
-        head_sha,
-        report,
-        options,
-        execute_radar_check_request,
-    )
+    publish_radar_pr_check_for_remote_with_fallback(&remote, head_sha, report, options)
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.

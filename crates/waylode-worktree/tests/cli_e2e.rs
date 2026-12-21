@@ -1204,6 +1204,256 @@ fn cli_radar_scan_admits_inert_repository_but_publish_needs_approval() {
     refused(&["--json", "radar", "--repo", repo_str]);
 }
 
+/// Repo-free `radar-publish` never opens a local repository or reads
+/// `.git/config`, so it works from a non-repo directory with an unapproved
+/// isolated profile while rejecting malformed `--repo-slug` inputs and
+/// preserving Check Run -> Commit Status fallback.
+#[test]
+fn cli_radar_publish_validates_slug_formats_payloads_and_falls_back_without_repo_trust() {
+    let home = tempfile::tempdir().unwrap();
+    let non_repo = tempfile::tempdir().unwrap();
+    let report_path = non_repo.path().join("radar-report.json");
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let details_url = "https://github.com/bharathvbcr/GitPulse/actions/runs/999";
+
+    // Saved `waylode-worktree --json radar` envelope with one confirmed ODB collision.
+    let saved_envelope = serde_json::json!({
+        "ok": false,
+        "collision": true,
+        "failed_layers": ["odb"],
+        "error": "ODB merge collision (1)",
+        "radar": {
+            "worktrees_scanned": 1,
+            "worktrees_unscanned": 0,
+            "lanes_registered": 0,
+            "csr_graph_available": false,
+            "csr_generation": null,
+            "claim_conflicts": [],
+            "semantic_conflicts": [],
+            "odb_merge_conflicts": [{
+                "worktree_a": "/tmp/ci-runner",
+                "branch_a": "feat/pr-10",
+                "worktree_b": "peer-ref:refs/waylode/pr/11/head",
+                "branch_b": "refs/waylode/pr/11/head",
+                "state": "conflict",
+                "paths": ["src/lib.rs"],
+                "paths_total": 1,
+                "reason": null
+            }],
+            "truncated": false,
+            "scan_errors": []
+        }
+    });
+    fs::write(
+        &report_path,
+        serde_json::to_string_pretty(&saved_envelope).unwrap(),
+    )
+    .unwrap();
+    let report_str = report_path.to_str().unwrap();
+
+    // 1. Invalid `--repo-slug` inputs must be rejected with exit 1.
+    for bad_slug in [
+        "not-a-slug",
+        "../evil/repo",
+        "owner/..",
+        "-owner/repo",
+        "owner/-repo",
+        "a/b/c",
+        "owner/repo?x=1",
+    ] {
+        let out = Command::new(bin_path())
+            .current_dir(non_repo.path())
+            .args([
+                "--json",
+                "radar-publish",
+                "--report",
+                report_str,
+                "--repo-slug",
+                bad_slug,
+                "--head-sha",
+                sha,
+                "--dry-run",
+            ])
+            .envs(profile_env(home.path()))
+            .output_locked()
+            .expect("run radar-publish with bad slug");
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "bad slug {bad_slug:?} must exit 1; stdout={}",
+            String::from_utf8_lossy(&out.stdout)
+        );
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(payload["ok"], false, "bad slug {bad_slug:?}: {payload}");
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("--repo-slug"),
+            "bad slug {bad_slug:?} error should mention --repo-slug: {payload}"
+        );
+    }
+
+    // 2. Dry-run Check Run formatting succeeds without any local repo or trust.
+    let cr_out = Command::new(bin_path())
+        .current_dir(non_repo.path())
+        .args([
+            "--json",
+            "radar-publish",
+            "--report",
+            report_str,
+            "--repo-slug",
+            "bharathvbcr/GitPulse",
+            "--head-sha",
+            sha,
+            "--publish-target",
+            "check-run",
+            "--check-name",
+            "waylode/collision-radar",
+            "--details-url",
+            details_url,
+            "--dry-run",
+        ])
+        .envs(profile_env(home.path()))
+        .output_locked()
+        .expect("run radar-publish check-run dry-run");
+    assert_eq!(
+        cr_out.status.code(),
+        Some(0),
+        "check-run dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cr_out.stdout),
+        String::from_utf8_lossy(&cr_out.stderr)
+    );
+    let cr: Value = serde_json::from_slice(&cr_out.stdout).unwrap();
+    assert_eq!(cr["ok"], true);
+    assert_eq!(cr["dry_run"], true);
+    assert_eq!(cr["target"], "check_run");
+    assert_eq!(cr["endpoint"], "repos/bharathvbcr/GitPulse/check-runs");
+    assert_eq!(cr["payload"]["name"], "waylode/collision-radar");
+    assert_eq!(cr["payload"]["head_sha"], sha);
+    assert_eq!(cr["payload"]["conclusion"], "failure");
+    assert_eq!(cr["payload"]["details_url"], details_url);
+
+    // 3. Dry-run Commit Status formatting succeeds without any local repo or trust.
+    let cs_out = Command::new(bin_path())
+        .current_dir(non_repo.path())
+        .args([
+            "--json",
+            "radar-publish",
+            "--report",
+            report_str,
+            "--repo-slug",
+            "bharathvbcr/GitPulse",
+            "--head-sha",
+            sha,
+            "--publish-target",
+            "commit-status",
+            "--check-name",
+            "waylode/collision-radar",
+            "--details-url",
+            details_url,
+            "--dry-run",
+        ])
+        .envs(profile_env(home.path()))
+        .output_locked()
+        .expect("run radar-publish commit-status dry-run");
+    assert_eq!(
+        cs_out.status.code(),
+        Some(0),
+        "commit-status dry-run failed: stdout={} stderr={}",
+        String::from_utf8_lossy(&cs_out.stdout),
+        String::from_utf8_lossy(&cs_out.stderr)
+    );
+    let cs: Value = serde_json::from_slice(&cs_out.stdout).unwrap();
+    assert_eq!(cs["ok"], true);
+    assert_eq!(cs["dry_run"], true);
+    assert_eq!(cs["target"], "commit_status");
+    assert_eq!(
+        cs["endpoint"],
+        format!("repos/bharathvbcr/GitPulse/statuses/{sha}")
+    );
+    assert_eq!(cs["payload"]["context"], "waylode/collision-radar");
+    assert_eq!(cs["payload"]["state"], "failure");
+    assert_eq!(cs["payload"]["target_url"], details_url);
+
+    // 4. Live transport auto-fallback from Check Run (403) to Commit Status
+    //    via a stub `gh` binary in PATH, still without any local repository.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let fake_bin = tempfile::tempdir().unwrap();
+        let gh_path = fake_bin.path().join("gh");
+        let gh_script = r#"#!/bin/sh
+if [ "$1" = "--version" ]; then
+  echo "gh version 2.70.0"
+  exit 0
+fi
+cat >/dev/null
+case "$*" in
+  *"/check-runs"*)
+    echo "HTTP 403: Resource not accessible by integration" >&2
+    exit 1
+    ;;
+  *"/statuses/"*)
+    echo '{"state":"failure","context":"waylode/collision-radar"}'
+    exit 0
+    ;;
+  *)
+    echo "unexpected gh args: $*" >&2
+    exit 1
+    ;;
+esac
+"#;
+        fs::write(&gh_path, gh_script).unwrap();
+        fs::set_permissions(&gh_path, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let existing_path = std::env::var("PATH").unwrap_or_default();
+        let test_path = format!("{}:{existing_path}", fake_bin.path().display());
+
+        let pub_out = Command::new(bin_path())
+            .current_dir(non_repo.path())
+            .args([
+                "--json",
+                "radar-publish",
+                "--report",
+                report_str,
+                "--repo-slug",
+                "bharathvbcr/GitPulse",
+                "--head-sha",
+                sha,
+                "--check-name",
+                "waylode/collision-radar",
+                "--details-url",
+                details_url,
+            ])
+            .envs(profile_env(home.path()))
+            .env("PATH", test_path)
+            .output_locked()
+            .expect("run radar-publish auto fallback");
+        assert_eq!(
+            pub_out.status.code(),
+            Some(0),
+            "radar-publish auto fallback failed: stdout={} stderr={}",
+            String::from_utf8_lossy(&pub_out.stdout),
+            String::from_utf8_lossy(&pub_out.stderr)
+        );
+        let published: Value = serde_json::from_slice(&pub_out.stdout).unwrap();
+        assert_eq!(published["ok"], true);
+        assert_eq!(published["target"], "commit_status");
+        assert_eq!(
+            published["endpoint"],
+            format!("repos/bharathvbcr/GitPulse/statuses/{sha}")
+        );
+        assert!(
+            published["fallback_from_error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("403"),
+            "expected fallback_from_error to record 403: {published}"
+        );
+    }
+}
+
 #[test]
 fn cli_cross_process_concurrent_claims_messages_and_auto_release_on_merge() {
     let home = tempfile::tempdir().unwrap();
