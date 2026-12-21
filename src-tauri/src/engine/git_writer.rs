@@ -13463,6 +13463,34 @@ mod tests {
         );
     }
 
+    /// Moving a branch another worktree has checked out would leave that worktree
+    /// showing the update as changes to undo.
+    #[test]
+    fn pulling_a_branch_another_worktree_has_checked_out_is_refused() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let parent = tempfile::tempdir().unwrap();
+        let other = parent.path().join("other");
+        git_ok(
+            local.path(),
+            &["worktree", "add", "-q", other.to_str().unwrap(), trunk],
+        );
+        let before = git_text(&other, &["rev-parse", "HEAD"]).unwrap();
+
+        let err = GitWriter::pull(&path, None, Some(trunk), None).unwrap_err();
+        assert!(err.message().contains("checked out"), "{}", err.message());
+        assert_eq!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+        assert_eq!(git_text(&other, &["status", "--porcelain"]).unwrap(), "");
+
+        // There it is an ordinary pull.
+        GitWriter::pull(other.to_str().unwrap(), None, Some(trunk), None).unwrap();
+        assert_ne!(git_text(&other, &["rev-parse", "HEAD"]).unwrap(), before);
+    }
+
     #[test]
     fn pull_with_rebase_replays_local_commits_without_a_merge() {
         let (local, _origin) = diverged_clone();
