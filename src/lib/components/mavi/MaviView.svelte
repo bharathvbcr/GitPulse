@@ -168,7 +168,7 @@
   }
 
   onMount(() => {
-    maviStore.init().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
+    maviStore.initMetadata().catch((e) => (initError = e instanceof Error ? e.message : String(e)));
     // The threads in the panes count as seen only while this view is on
     // screen: the window visible, and not covered by an expanded terminal
     // dock (which keeps the view mounted but inert underneath it).

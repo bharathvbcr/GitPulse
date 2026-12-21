@@ -72,6 +72,22 @@ const OK_GITHUB = {
 
 const OK_GRANTS = { available: true, path: "/repo/.devcouncil/harness-grants.json", grants: [], error: "" };
 
+const OK_COLLISIONS = {
+  ok: true,
+  error: "",
+  overlapping_files: 0,
+  worktrees_involved: 0,
+  scanned_worktrees: 1,
+  unscanned_worktrees: 0,
+  failed_worktrees: 0,
+  truncated: false,
+  shared_worktree_files: 0,
+  shared_worktrees: [],
+  sessions_ok: true,
+  sessions_error: "",
+  items: [],
+};
+
 function makeSnapshot(over: {
   tasks?: { ok: boolean; value: unknown; error: string | null };
   worktrees?: { ok: boolean; value: unknown; error: string | null };
@@ -80,6 +96,7 @@ function makeSnapshot(over: {
   scopes?: { ok: boolean; value: unknown; error: string | null };
   ledger?: { ok: boolean; value: unknown; error: string | null };
   grants?: { ok: boolean; value: unknown; error: string | null };
+  collisions?: { ok: boolean; value: unknown; error: string | null };
   truncation?: Partial<{
     operations_truncated: boolean;
     operations_probed: number;
@@ -132,6 +149,7 @@ function makeSnapshot(over: {
     },
     ledger: over.ledger ?? { ok: true, value: [], error: null },
     grants: over.grants ?? { ok: true, value: OK_GRANTS, error: null },
+    collisions: over.collisions ?? { ok: true, value: OK_COLLISIONS, error: null },
     truncation: {
       operations_truncated: false,
       operations_probed: 1,
@@ -614,12 +632,12 @@ it("loads 50 worktrees via one cmd_work_snapshot IPC and renders local rows befo
     operations: {
       ok: true,
       value: {
-        by_path: Object.fromEntries(worktrees.slice(0, MAX_OPERATION_PROBES).map((w) => [w.path, null])),
+        by_path: Object.fromEntries(worktrees.map((w) => [w.path, null])),
         failed: 0,
         first_error: null,
         total_candidates: 50,
-        probed: MAX_OPERATION_PROBES,
-        truncated: true,
+        probed: 50,
+        truncated: false,
       },
       error: null,
     },
@@ -647,9 +665,14 @@ it("loads 50 worktrees via one cmd_work_snapshot IPC and renders local rows befo
     },
     ledger: { ok: true, value: [], error: null },
     grants: { ok: true, value: OK_GRANTS, error: null },
+    collisions: {
+      ok: true,
+      value: { ...OK_COLLISIONS, scanned_worktrees: 50 },
+      error: null,
+    },
     truncation: {
-      operations_truncated: true,
-      operations_probed: MAX_OPERATION_PROBES,
+      operations_truncated: false,
+      operations_probed: 50,
       operations_total: 50,
       bindings_truncated: false,
       bindings_looked_up: 50,
@@ -667,23 +690,32 @@ it("loads 50 worktrees via one cmd_work_snapshot IPC and renders local rows befo
   });
 
   const localSnapshots: Awaited<ReturnType<typeof loadWork>>[] = [];
+  const collisionEvents: Array<{ risk: unknown; error: string | null }> = [];
   const loading = loadWork("/repo", {
     invoke: invoke as never,
     onLocal: (local) => {
       localSnapshots.push(local);
     },
-  } as Parameters<typeof loadWork>[1]);
+    onCollisions: (risk, error) => {
+      collisionEvents.push({ risk, error });
+    },
+  });
 
   // Wait for microtasks so cmd_work_snapshot settles while cmd_github_context is still pending.
   for (let i = 0; i < 10; i++) await Promise.resolve();
 
   expect(localSnapshots).toHaveLength(1);
   expect(localSnapshots[0].rows.find((r) => r.taskId === "TASK-1")?.title).toBe("Close the gate bypass");
-  expect(localSnapshots[0].sources.worktrees.detail).toContain(`${MAX_OPERATION_PROBES}`);
+  expect(localSnapshots[0].sources.worktrees.ok).toBe(true);
+  expect(localSnapshots[0].sources.worktrees.detail).toBe("");
+  expect(collisionEvents).toHaveLength(1);
+  expect(collisionEvents[0].error).toBeNull();
+  expect((collisionEvents[0].risk as { scanned_worktrees: number }).scanned_worktrees).toBe(50);
+  expect(MAX_OPERATION_PROBES).toBeGreaterThanOrEqual(50);
 
   const snapshotCalls = invoke.mock.calls.filter(([cmd]) => cmd === "cmd_work_snapshot");
   const legacyLocalCalls = invoke.mock.calls.filter(([cmd]) =>
-    ["cmd_task_view", "cmd_list_worktrees", "cmd_ledger_tail", "cmd_grants_view", "cmd_repo_operation", "cmd_worktree_task", "cmd_task_scopes"].includes(cmd),
+    ["cmd_task_view", "cmd_list_worktrees", "cmd_ledger_tail", "cmd_grants_view", "cmd_repo_operation", "cmd_worktree_task", "cmd_task_scopes", "cmd_collision_risk"].includes(cmd),
   );
   expect(snapshotCalls).toHaveLength(1);
   expect(legacyLocalCalls).toHaveLength(0);
@@ -709,4 +741,27 @@ it("loads 50 worktrees via one cmd_work_snapshot IPC and renders local rows befo
   const finalProjection = await loading;
   expect(finalProjection.sources.github.ok).toBe(true);
   expect(finalProjection.rows.find((r) => r.taskId === "TASK-1")?.pullRequests).toHaveLength(1);
+});
+
+it("isolates a failed or malformed embedded collisions facet without degrading worktree rows", async () => {
+  const onCollisions = vi.fn();
+  const invoke = fakeInvoke({
+    cmd_work_snapshot: makeSnapshot({
+      collisions: {
+        ok: false,
+        value: { ...OK_COLLISIONS, scanned_worktrees: NaN },
+        error: "deadline exceeded",
+      },
+    }),
+    cmd_github_context: OK_GITHUB,
+  });
+
+  const projection = await loadWork("/repo", {
+    invoke: invoke as never,
+    onCollisions,
+  });
+
+  expect(projection.sources.worktrees.ok).toBe(true);
+  expect(projection.rows.length).toBeGreaterThan(0);
+  expect(onCollisions).toHaveBeenCalledWith(null, expect.stringContaining("invalid response"));
 });

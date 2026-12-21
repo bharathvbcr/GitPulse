@@ -55,6 +55,9 @@ jobs:
           UPSTREAM_REPO: ${{ inputs.upstream_repo || github.event.client_payload.upstream_repo }}
           UPSTREAM_TAG: ${{ inputs.upstream_tag || github.event.client_payload.upstream_tag }}
           MANIFEST_REF: ${{ inputs.manifest_ref || 'main' }}
+          CONTRACTS_VERSION: ${{ github.event.client_payload.contracts_version || '' }}
+          CONTRACTS_MANIFEST_DIGEST: ${{ github.event.client_payload.contracts_manifest_digest || '' }}
+          SCHEMA_VERSIONS_DIGEST: ${{ github.event.client_payload.schema_versions_digest || '' }}
         run: |
           set -euo pipefail
           case "$UPSTREAM_TAG" in
@@ -66,7 +69,31 @@ jobs:
             *) echo "ERROR: invalid upstream tag: $UPSTREAM_TAG" >&2; exit 1 ;;
           esac
           gh api "repos/bharathvbcr/DevCouncil/contents/protocols/release-train/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/release-train/v1.json
-          gh api "repos/bharathvbcr/DevCouncil/contents/protocols/schema-versions/v1.json?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > protocols/schema-versions/v1.json
+          STAGING="$(mktemp -d)"
+          trap 'rm -rf "$STAGING"' EXIT
+          mkdir -p "$STAGING/packages/shared-contracts/schema-versions" "$STAGING/protocols/schema-versions"
+          for rel in \
+            packages/shared-contracts/manifest.json \
+            packages/shared-contracts/package.json \
+            packages/shared-contracts/schema-versions/v1.json \
+            packages/shared-contracts/devmap-tools.json \
+            packages/shared-contracts/serve.ops.schema.json \
+            protocols/schema-versions/compat-golden-vectors.json
+          do
+            gh api "repos/bharathvbcr/DevCouncil/contents/${rel}?ref=${MANIFEST_REF}" --jq '.content' | base64 -d > "${STAGING}/${rel}"
+          done
+          sync_args=(--from "$STAGING")
+          if [[ -n "$CONTRACTS_VERSION" ]]; then
+            sync_args+=(--expected-version "$CONTRACTS_VERSION")
+          fi
+          if [[ -n "$CONTRACTS_MANIFEST_DIGEST" ]]; then
+            sync_args+=(--expected-manifest-digest "$CONTRACTS_MANIFEST_DIGEST")
+          fi
+          if [[ -n "$SCHEMA_VERSIONS_DIGEST" ]]; then
+            sync_args+=(--expected-schema-versions-digest "$SCHEMA_VERSIONS_DIGEST")
+          fi
+          node scripts/sync-release-train-contracts.mjs "${sync_args[@]}"
+          node scripts/check-contracts.mjs
           node --input-type=module -e '
             import fs from "node:fs";
             import { spawnSync } from "node:child_process";
@@ -107,10 +134,10 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git checkout -B "$branch"
-          git add protocols/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs
-          git commit -s -m "chore(release-train): sync stack docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
+          git add protocols/ packages/shared-contracts/ README.md docs/ contracts/ src-tauri/src/tool_install/release.rs
+          git commit -s -m "chore(release-train): sync stack contracts and docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push origin "HEAD:refs/heads/${branch}"
           body="Automated stack release-train sync after verifying **${UPSTREAM_REPO}@${UPSTREAM_TAG}** release assets."
           if gh pr view "$branch" >/dev/null 2>&1; then
             gh pr edit "$branch" --title "chore(release-train): sync stack docs for ${UPSTREAM_REPO} ${UPSTREAM_TAG}" --body "$body"

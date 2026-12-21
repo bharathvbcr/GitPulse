@@ -12,6 +12,7 @@
 mod app_facets;
 pub mod claims;
 mod collision_memo;
+pub mod collision_push;
 mod entity_collision;
 #[cfg(test)]
 mod head_divergence_tests;
@@ -31,7 +32,8 @@ pub use app_facets::{
     APP_TTL as APP_FACETS_TTL,
 };
 pub use collision_memo::{
-    collision_for_path_memoized, MemoizedCollision, TTL as COLLISION_MEMO_TTL,
+    collision_for_path_memoized, collision_risk_memoized, MemoizedCollision,
+    TTL as COLLISION_MEMO_TTL,
 };
 pub use entity_collision::{
     classify_incoming, classify_overlapping_path, parse_old_side_ranges, EntityCollisionKind,
@@ -2637,6 +2639,10 @@ fn scan_holders_observed(
     }
 }
 
+/// Default deadline for repo-wide collision risk scans (`cmd_collision_risk`,
+/// embedded `WorkSnapshot` collisions, and backend push updates).
+pub const COLLISION_RISK_DEADLINE: Duration = Duration::from_secs(5);
+
 /// Overlapping dirty files across worktrees of `repo_path`, and dirty files
 /// in any worktree two live agent sessions share.
 ///
@@ -2644,6 +2650,43 @@ fn scan_holders_observed(
 /// is about to edit one file asks [`collision_for_path`] instead.
 pub fn collision_risk(repo_path: &str) -> CollisionRisk {
     collision_risk_observed(repo_path, &live_sessions::observe())
+}
+
+/// Computes repo-wide [`CollisionRisk`] directly from an already-scanned
+/// worktree slice (e.g. `list_worktrees_scanned(repo_path, ScanDepth::Dirty)`),
+/// reusing in-memory `StatusRead` entries with zero additional `git status`
+/// passes, bounded by `deadline`.
+pub fn collision_risk_from_worktrees(
+    repo_path: &str,
+    list: &[WorktreeInfo],
+    deadline: Option<&worktree::ScanDeadline>,
+) -> CollisionRisk {
+    if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        return empty_collisions("collision scan exceeded deadline".to_string());
+    }
+    let observation = live_sessions::observe();
+    collision_risk_from_worktrees_observed(repo_path, list, &observation, deadline)
+}
+
+/// [`collision_risk_from_worktrees`] over a caller-supplied live-session observation.
+pub(crate) fn collision_risk_from_worktrees_observed(
+    repo_path: &str,
+    list: &[WorktreeInfo],
+    observation: &live_sessions::Observation,
+    deadline: Option<&worktree::ScanDeadline>,
+) -> CollisionRisk {
+    if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        return empty_collisions("collision scan exceeded deadline".to_string());
+    }
+    let mut risk = collision_from_list(list, &live_in(observation, list), deadline);
+    if deadline.is_some_and(worktree::ScanDeadline::expired) {
+        if risk.claims_error.is_empty() {
+            risk.claims_error = "file claims skipped: collision scan deadline expired".into();
+        }
+    } else {
+        attach_file_claims(&mut risk, repo_path, None);
+    }
+    risk
 }
 
 /// [`collision_risk`] over a live-session observation the caller made.

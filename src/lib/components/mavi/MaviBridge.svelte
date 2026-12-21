@@ -23,13 +23,13 @@
   import { toastStore } from "../../stores/toastStore";
   import { repoStore } from "../../stores/repoStore";
   import { interfaceStore } from "../../stores/interfaceStore";
-  import { sessionAlerts, loadSessionAlerts } from "../../stores/sessionAlertsStore";
+  import { sessionAlerts } from "../../stores/sessionAlertsStore";
   import {
     notificationRoutingStore,
     routeNotification,
     type NotificationSeverity,
   } from "../../notifications/routing";
-  import { getNotificationSettings } from "../../workbench/client";
+  import { bootCoordinator } from "../../boot/bootCoordinator";
   import { agentEvents } from "../../terminal/agentEvents";
   import { terminalAttendance } from "../../stores/sessionAlertsStore";
   import { deferUntilMainReadyIdle } from "../../boot/postReady";
@@ -66,15 +66,16 @@
     let disposed = false;
     const cancel = deferUntilMainReadyIdle(() => {
       if (disposed) return;
-      void loadSessionAlerts().catch(() => {});
-      void getNotificationSettings()
-        .then((settings) => {
-          if (!disposed) profileMutedRepos = settings.muted_repository_ids;
+      void bootCoordinator
+        .ensureNotificationConfig()
+        .then(({ mutedRepositoryIds }) => {
+          if (!disposed) profileMutedRepos = mutedRepositoryIds;
         })
         .catch(() => {});
-      // After cmd_main_ready + idle: starting Mavi must never delay opening a repository.
+      // After cmd_main_ready + idle: initialize metadata only, deferring pane
+      // timeline replay until the user opens Mavi.
       void maviStore
-        .init()
+        .initMetadata()
         .catch(() => {})
         .finally(() => {
           if (!disposed) ready = true;

@@ -52,6 +52,24 @@ pub async fn write_async(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
+        if let Some(remote) = state.remote_session(&session_id) {
+            let bytes = if binary {
+                super::binary_input(&data)?
+            } else {
+                data.into_bytes()
+            };
+            if bytes.len() > super::MAX_PTY_INPUT_BYTES {
+                return Err(format!(
+                    "Terminal input is {} bytes; the per-write limit is {}",
+                    bytes.len(),
+                    super::MAX_PTY_INPUT_BYTES
+                ));
+            }
+            return state
+                .control
+                .run("terminal_write", move || remote.write(&bytes))
+                .await;
+        }
         write_to_host(&state.host, session_id, data, binary).await
     }
     #[cfg(not(unix))]
@@ -97,6 +115,12 @@ pub async fn resize_async(
 ) -> Result<(), String> {
     #[cfg(unix)]
     {
+        if let Some(remote) = state.remote_session(&session_id) {
+            return state
+                .control
+                .run("terminal_resize", move || remote.resize(rows, cols))
+                .await;
+        }
         let lane = state.host.geometry_lane(&session_id)?;
         let host = state.host.clone();
         lane.run("terminal_resize", move || {

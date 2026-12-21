@@ -112,13 +112,32 @@ pub(super) fn resolved_or_raw(path: &str) -> String {
     canonical_directory(path).unwrap_or_else(|_| path.to_owned())
 }
 
-/// `local:` keys name a directory and compare resolved; one that no longer
-/// resolves compares as written and so does not match (`repository_mismatch`).
-/// Any other key, such as `fixture:`, stays an exact string compare.
+/// Read a portable repository ID from `<common_git_dir>/waylode-repo-id`.
+fn read_portable_repo_id(common: &str) -> Option<String> {
+    let path = std::path::Path::new(common).join("waylode-repo-id");
+    let meta = std::fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 {
+        return None;
+    }
+    let raw = std::fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.starts_with("repo:") && trimmed.len() <= 72 {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+/// `local:` keys name a directory and compare resolved; `repo:` keys match the
+/// portable repository ID stored in `<common_git_dir>/waylode-repo-id`; any
+/// other key, such as `fixture:`, stays an exact string compare.
 fn same_registered_checkout(identity: &str, common: &str) -> bool {
-    match identity.strip_prefix("local:") {
-        Some(registered) => resolved_or_raw(registered) == common,
-        None => identity == format!("local:{common}"),
+    if let Some(registered) = identity.strip_prefix("local:") {
+        resolved_or_raw(registered) == common
+    } else if identity.starts_with("repo:") {
+        read_portable_repo_id(common).as_deref() == Some(identity)
+    } else {
+        identity == format!("local:{common}")
     }
 }
 
@@ -959,4 +978,33 @@ pub(super) fn list(input: &Input<'_>) -> Result<String> {
     ]);
     let mut rows = statement.query(params_from_iter(&bindings))?;
     page_response(input.conn, collect_page(&mut rows, p.limit)?, total)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::same_registered_checkout;
+    use std::fs;
+
+    #[test]
+    fn same_registered_checkout_matches_portable_repo_id_across_paths() {
+        let dir = std::env::temp_dir().join(format!("dc-store-portable-id-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let common = dir.canonicalize().unwrap();
+        let common_str = common.to_str().unwrap();
+        let id = "repo:11111111-2222-4333-8444-555555555555";
+        fs::write(common.join("waylode-repo-id"), format!("{id}\n")).unwrap();
+
+        assert!(same_registered_checkout(id, common_str));
+        assert!(!same_registered_checkout(
+            "repo:99999999-2222-4333-8444-555555555555",
+            common_str
+        ));
+        assert!(same_registered_checkout(
+            &format!("local:{common_str}"),
+            common_str
+        ));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

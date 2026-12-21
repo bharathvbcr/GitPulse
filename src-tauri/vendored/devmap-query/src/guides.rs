@@ -74,11 +74,23 @@ fn join_backticked_with_and(items: &[&str]) -> String {
     }
 }
 
+/// Non-core commands that remain recommended via the `devmap` CLI even when
+/// `guide_recommended` is restricted to default `core` MCP tools.
+const EXTRA_RECOMMENDED_CLI_TOOLS: &[&str] =
+    &["devmap_neighbors", "devmap_blast", "devmap_suspects"];
+
 fn manifest_recommended_mcp_list() -> String {
     let manifest = tool_manifest();
     let names: Vec<&str> = manifest
         .guide_recommended
         .iter()
+        .filter(|name| {
+            manifest
+                .tools
+                .iter()
+                .find(|entry| entry.name == **name)
+                .is_some_and(|entry| entry.profiles.iter().any(|p| p == "core"))
+        })
         .map(String::as_str)
         .collect();
     join_backticked(&names)
@@ -86,17 +98,19 @@ fn manifest_recommended_mcp_list() -> String {
 
 fn manifest_recommended_cli_list() -> String {
     let manifest = tool_manifest();
-    let cmds: Vec<&str> = manifest
+    let mut cmds: Vec<&str> = Vec::new();
+    for name in manifest
         .guide_recommended
         .iter()
-        .filter_map(|name| {
-            manifest
-                .tools
-                .iter()
-                .find(|entry| entry.name == *name)
-                .map(|entry| entry.cli.as_str())
-        })
-        .collect();
+        .map(String::as_str)
+        .chain(EXTRA_RECOMMENDED_CLI_TOOLS.iter().copied())
+    {
+        if let Some(entry) = manifest.tools.iter().find(|entry| entry.name == name) {
+            if !cmds.contains(&entry.cli.as_str()) {
+                cmds.push(entry.cli.as_str());
+            }
+        }
+    }
     join_backticked(&cmds)
 }
 
@@ -120,7 +134,8 @@ fn manifest_core_profile_caveat() -> String {
         .map(|entry| entry.name.as_str())
         .collect();
     format!(
-        "The Dev Map plugin serves only {} (`DEVMAP_MCP_TOOLS=core`); the CLI answers the rest.",
+        "Both standalone `devmap mcp` and the Dev Map plugin default to the {} `core` MCP tools ({}, `DEVMAP_MCP_TOOLS=core`); use the `devmap` CLI for the rest, or pass `--tools all` (`DEVMAP_MCP_TOOLS=all`) to expose all MCP tools.",
+        core_names.len(),
         join_backticked_with_and(&core_names)
     )
 }
@@ -793,7 +808,7 @@ On an `impact` answer read `unresolved_namesakes` before trusting the caller lis
 call sites that name the target but were never bound to it — an untyped receiver, a \
 module loaded by file path — are listed there as candidates to verify, and pass \
 `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) to separate the direct callers (band 1) from the rest of the walk. \
-`devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). \
+`devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). \
 {core_caveat} \
 Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and \
 check `repository.root` in the envelope before trusting the answer — Cursor shares one \
@@ -877,7 +892,7 @@ alwaysApply: true\n\
 \n\
 Use `{map_rel}` as the primary file index for this workspace. {preflight}\n\
 \n\
-Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap_blast` answers what a change affects and `devmap_suspects` what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
+Prefer DevMap MCP tools ({recommended_mcp}) or the matching `devmap` CLI commands. For a behaviour whose name you do not know, start with `devmap_ask_evidence`: ranked files, their source and the tests that reach them in one answer. `devmap blast` (MCP `devmap_blast` with `--tools all`) answers what a change affects and `devmap suspects` (MCP `devmap_suspects` with `--tools all`) what could have caused a symptom; they walk opposite directions and a `blast` report's `unattributed` list must be read before its `impacted` one, because changed lines inside no symbol make the impact a lower bound. An `impact` answer's `unresolved_namesakes` lists call sites that name the target but were never bound to it — candidates to verify before trusting the caller list — and `layers: true` (standalone `devmap mcp` or `devmap impact --layers` CLI only) separates the direct callers (band 1) from the rest of the walk. `devmap_blast` and `devmap_suspects` require `devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) or the `devmap` CLI (`devmap blast`, `devmap suspects`), while `layers: true` requires standalone `devmap mcp` or the `devmap` CLI — `waylode-mcp` serves a 12-tool `devmap_*` subset without them (use `waylode_codeintel_blast`, `waylode_codeintel_suspects`, or the `devmap` CLI on `waylode-mcp`). {core_caveat} Always pass `repo_path` (the absolute repository path) on every `devmap_*` call, and check `repository.root` in the envelope before trusting the answer — Cursor shares one MCP process across workspace tabs. Read `truncated` and `total` on every envelope before treating a list as complete. {gap_record}\n\
 \n\
 Before editing a symbol, run impact analysis. Before committing, review the diff and query affected tests. Neither the index nor a skill replaces source review and the repository's required verification commands.\n\
 \n\
@@ -3007,6 +3022,79 @@ mod tests {
             compact.contains(&manifest_core_nav_mcp_list()),
             "compact agent guide must contain manifest core navigation tools"
         );
+    }
+
+    #[test]
+    fn recommended_mcp_tools_are_core_and_guides_attribute_default_to_standalone_mcp() {
+        let manifest = tool_manifest();
+        let core_set: std::collections::HashSet<&str> = manifest
+            .tools
+            .iter()
+            .filter(|t| t.profiles.iter().any(|p| p == "core"))
+            .map(|t| t.name.as_str())
+            .collect();
+
+        // Every tool in manifest.guide_recommended and manifest_recommended_mcp_list()
+        // must belong to the core profile.
+        assert!(
+            !manifest.guide_recommended.is_empty(),
+            "guide_recommended must not be empty"
+        );
+        for name in &manifest.guide_recommended {
+            assert!(
+                core_set.contains(name.as_str()),
+                "guide_recommended contains non-core MCP tool `{name}`"
+            );
+        }
+
+        let recommended_mcp = manifest_recommended_mcp_list();
+        let parsed_mcp: Vec<&str> = recommended_mcp
+            .split(", ")
+            .map(|item| item.trim_matches('`'))
+            .collect();
+        assert!(!parsed_mcp.is_empty());
+        for tool in &parsed_mcp {
+            assert!(
+                core_set.contains(tool),
+                "manifest_recommended_mcp_list() advertised non-core MCP tool `{tool}`"
+            );
+        }
+
+        // Non-core CLI commands remain recommended via the CLI.
+        let recommended_cli = manifest_recommended_cli_list();
+        for cli_needle in ["devmap neighbors", "devmap blast", "devmap suspects"] {
+            assert!(
+                recommended_cli.contains(cli_needle),
+                "manifest_recommended_cli_list() lost CLI command `{cli_needle}`: {recommended_cli}"
+            );
+        }
+
+        // Generated guides must attribute the 11-tool default to standalone `devmap mcp`
+        // as well as the Dev Map plugin, and name `--tools all` / `DEVMAP_MCP_TOOLS=all`.
+        let reference = agent_reference_text(
+            &serde_json::json!({}),
+            ".devmap/repo_map.json",
+            ".devmap/code_graph.json",
+            ".devmap/devmap.sqlite",
+        );
+        let cursor = cursor_rule_text(".devmap/repo_map.json");
+        for (label, text) in [
+            ("agent_reference_text", &reference),
+            ("cursor_rule_text", &cursor),
+        ] {
+            assert!(
+                text.contains("Both standalone `devmap mcp` and the Dev Map plugin default to the 11 `core` MCP tools"),
+                "{label} must attribute the 11-tool default to both standalone `devmap mcp` and the plugin:\n{text}"
+            );
+            assert!(
+                text.contains("--tools all") && text.contains("DEVMAP_MCP_TOOLS=all"),
+                "{label} must name `--tools all` and `DEVMAP_MCP_TOOLS=all` for non-core MCP tools:\n{text}"
+            );
+            assert!(
+                !text.contains("`devmap_blast`, `devmap_suspects`, and `layers: true` require standalone `devmap mcp` or the `devmap` CLI"),
+                "{label} must not claim non-core devmap_blast/devmap_suspects work on bare standalone `devmap mcp`:\n{text}"
+            );
+        }
     }
 
     #[test]

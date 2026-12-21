@@ -767,6 +767,48 @@ describe("maviStore panes and shared context", () => {
     await vi.waitFor(() => expect(store.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
   });
 
+  it("initMetadata issues zero cmd_mavi_events calls while Mavi is closed and setViewing(true) replays restored panes", async () => {
+    const { THREADS_STORAGE_KEY } = await import("./threads");
+    const record = (key: string, sessionId: string) => ({
+      key,
+      sessionId,
+      title: key,
+      target: { kind: "local", root: "/r" },
+      mode: "ask",
+      model: null,
+      conversationId: null,
+      createdAt: 1,
+      lastActivityAt: 1,
+      seenAt: 1,
+      movedToTerminalAt: null,
+    });
+    storage.setItem(THREADS_STORAGE_KEY, JSON.stringify([record("a", "mavi-1"), record("b", "mavi-2")]));
+    storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: ["a", "b"], focused: 0 }));
+    host.live = [
+      summary("mavi-1", { target: { kind: "local", root: "/r" } }),
+      summary("mavi-2", { target: { kind: "local", root: "/r" } }),
+    ];
+    host.replays.set("mavi-1", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "left", turn: 1 }) }] });
+    host.replays.set("mavi-2", { entries: [{ seq: 1, line: line({ type: "mavi_user", text: "right", turn: 1 }) }] });
+
+    vi.resetModules();
+    const { maviClient } = await import("./client");
+    const eventsSpy = vi.spyOn(maviClient, "events");
+    const { maviStore } = await import("./store.svelte");
+
+    await maviStore.initMetadata();
+    expect(maviStore.panes.map((p) => p.key)).toEqual(["a", "b"]);
+    expect(eventsSpy).not.toHaveBeenCalled();
+    expect(maviStore.timelines.a).toBeUndefined();
+    expect(maviStore.timelines.b).toBeUndefined();
+
+    maviStore.setViewing(true);
+    await vi.waitFor(() => expect(maviStore.timelines.a?.items.some((i) => i.kind === "user")).toBe(true));
+    await vi.waitFor(() => expect(maviStore.timelines.b?.items.some((i) => i.kind === "user")).toBe(true));
+    expect(eventsSpy).toHaveBeenCalledTimes(2);
+    eventsSpy.mockRestore();
+  });
+
   it("restores a forgotten or duplicated thread in the layout as an empty pane", async () => {
     storage.setItem("gitpulse.mavi.panes", JSON.stringify({ keys: ["gone", "gone", 7], focused: 9 }));
     const store = await freshStore();

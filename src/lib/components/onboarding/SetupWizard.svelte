@@ -31,6 +31,7 @@
     runInstallStack,
     runVerify,
     setupOutcome,
+    setupStackOutcome,
     setWizardPreset,
     setWizardStep,
     setWizardTool,
@@ -72,6 +73,7 @@
   const installing = onboardingStore.installing;
   const progressLine = onboardingStore.progressLine;
   const lastOutcome = onboardingStore.lastOutcome;
+  const verifyByTool = onboardingStore.verifyByTool;
   const verify = onboardingStore.verify;
   const verifying = onboardingStore.verifying;
   const loadError = onboardingStore.loadError;
@@ -89,6 +91,7 @@
 
   let cloneParent = $state("");
   let cloneNote = $state<string | null>(null);
+  let cloning = $state(false);
   let copyNote = $state<string | null>(null);
   let copiedQuick = $state<string | null>(null);
 
@@ -177,6 +180,7 @@
     try {
       enqueueConsoleLaunch({
         command: installSpec.command,
+        argv: installSpec.argv,
         label: installSpec.label,
         timeoutSecs: installSpec.timeoutSecs,
       });
@@ -188,14 +192,24 @@
   }
 
   async function pickCloneParent() {
-    const picked = await invoke<string | null>("cmd_pick_folder");
-    if (picked) cloneParent = picked;
+    if (cloning) return;
+    try {
+      const picked = await invoke<string | null>("cmd_pick_folder");
+      if (picked) cloneParent = picked;
+    } catch (e) {
+      cloneNote = describeError(e, "setup-wizard");
+    }
   }
 
   async function doClone() {
-    if (!cloneParent) return;
+    if (!cloneParent || cloning) return;
+    cloning = true;
     cloneNote = "Cloning…";
-    cloneNote = await cloneSource($wizard.tool, cloneParent);
+    try {
+      cloneNote = await cloneSource($wizard.tool, cloneParent);
+    } finally {
+      cloning = false;
+    }
   }
 
   async function installSelected() {
@@ -216,7 +230,16 @@
     closeSetupWizard();
   }
 
-  const outcome = $derived(setupOutcome($verify, $wizard.tool));
+  const stackTools = $derived<ExternalTool[]>(
+    $stackInstall.failed && !$stackInstall.completed.includes($stackInstall.failed.tool)
+      ? [...$stackInstall.completed, $stackInstall.failed.tool]
+      : $stackInstall.completed,
+  );
+  const outcome = $derived(
+    stackTools.length > 0
+      ? setupStackOutcome($verifyByTool, stackTools)
+      : setupOutcome($verify, $wizard.tool),
+  );
 </script>
 
 {#snippet readFailure()}
@@ -372,11 +395,11 @@
               </div>
             </div>
 
-            {#if $installing !== null}
+            {#if $stackInstall.active || $installing !== null}
               <div class="space-y-1.5">
                 <div class="flex items-center justify-between gap-2">
                   <span class="text-meta text-textPrimary font-medium">
-                    {$stackInstall.currentLabel ?? `Installing ${$installing}…`}
+                    {$stackInstall.currentLabel ?? ($installing ? `Installing ${$installing}…` : "Installing…")}
                   </span>
                   <button type="button" class="gp-btn" data-size="sm" onclick={() => void cancelInstall()}>
                     Cancel
@@ -401,7 +424,7 @@
                 <button
                   type="button"
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1.5"
-                  disabled={!anyMissingInstallReady}
+                  disabled={$stackInstall.active || $installing !== null || !anyMissingInstallReady}
                   onclick={() => void runInstallStack({ devcouncilPreset: "analysis" })}
                 >
                   <Download size={12} />
@@ -454,7 +477,7 @@
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      disabled={$installing !== null || ($status ? !$status.devmap.install_ready : false)}
+                      disabled={$stackInstall.active || $installing !== null || ($status ? !$status.devmap.install_ready : false)}
                       onclick={() => void runInstall("devmap", null, "analysis")}
                     >
                       {$status?.devmap?.installed ? "Install suite" : "Install"}
@@ -482,7 +505,7 @@
                       type="button"
                       class="gp-btn"
                       data-size="sm"
-                      disabled={$installing !== null || ($status ? !$status.manvi.install_ready : false)}
+                      disabled={$stackInstall.active || $installing !== null || ($status ? !$status.manvi.install_ready : false)}
                       onclick={() => void runInstall("manvi")}
                     >
                       Install
@@ -526,13 +549,15 @@
             {/if}
           </div>
           <div class="flex flex-wrap gap-2 items-center">
-            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1.5" onclick={() => void pickCloneParent()}>
+            <button type="button" class="gp-btn text-meta inline-flex items-center gap-1.5" disabled={cloning} onclick={() => void pickCloneParent()}>
               <FolderOpen size={12} />
               Pick parent folder
             </button>
             {#if cloneParent}
               <span class="font-mono text-micro text-textMuted break-all">{cloneParent}</span>
-              <button type="button" class="gp-btn text-meta" onclick={() => void doClone()}>Clone</button>
+              <button type="button" class="gp-btn text-meta" disabled={cloning} onclick={() => void doClone()}>
+                {cloning ? "Cloning…" : "Clone"}
+              </button>
             {/if}
           </div>
           {#if cloneNote}
@@ -642,7 +667,8 @@
                   class="gp-btn gp-btn-primary text-meta inline-flex items-center gap-1"
                   disabled={$installing !== null ||
                     !$ladder ||
-                    !bestRung}
+                    !bestRung ||
+                    $stackInstall.active}
                   title={$installing ? `Installing ${$installing}…` : undefined}
                   onclick={() => void installSelected()}
                 >
@@ -874,13 +900,22 @@
             <div class="grid gap-2 sm:grid-cols-2">
               {#each (["devmap", "manvi"] as ExternalTool[]) as toolId (toolId)}
                 {@const st = toolId === "devmap" ? $status.devmap : $status.manvi}
+                {@const report = $verifyByTool[toolId]}
                 <div class="rounded-xl border border-edge bg-background/50 px-3 py-2 flex items-center justify-between gap-2">
                   <div class="min-w-0">
                     <div class="font-mono text-meta text-textPrimary font-medium">{toolId}</div>
                     <div class="text-micro text-textMuted truncate">{st.installed ? (st.version ?? "Installed") : "Not installed"}</div>
                   </div>
-                  <span class="gp-chip text-micro" data-tone={st.installed ? "ok" : "warn"} data-kind="label">
-                    {st.installed ? "Ready" : "Missing"}
+                  <span
+                    class="gp-chip text-micro"
+                    data-tone={report ? (report.ok ? "ok" : "warn") : st.installed ? "ok" : "warn"}
+                    data-kind="label"
+                  >
+                    {#if report}
+                      {report.ok ? "Verified" : "Verify failed"}
+                    {:else}
+                      {st.installed ? "Ready" : "Missing"}
+                    {/if}
                   </span>
                 </div>
               {/each}

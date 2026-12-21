@@ -5073,56 +5073,54 @@ pub(crate) fn execute_with_shell_reads(
                 external_caller_id.as_deref(),
                 &canonical_repo,
             )?;
-            if !force.unwrap_or(false) {
-                let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
-                    &canonical_repo,
-                    claimed_files.as_deref().unwrap_or(&[]),
-                    claimed_symbols.as_deref().unwrap_or(&[]),
-                    &[
-                        prompt.as_deref().unwrap_or(""),
-                        title.as_deref().unwrap_or(""),
-                        command.as_deref().unwrap_or(""),
-                    ],
-                );
-                let checkout_path = cwd
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty() && *s != ".")
-                    .map(|sub| {
-                        let p = Path::new(sub);
-                        if p.is_absolute() {
-                            sub.to_string()
-                        } else {
-                            repo_buf.join(p).to_string_lossy().into_owned()
-                        }
-                    })
-                    .unwrap_or_else(|| canonical_repo.clone());
-                let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
+            let checkout_path = cwd
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty() && *s != ".")
+                .map(|sub| {
+                    let p = Path::new(sub);
+                    if p.is_absolute() {
+                        sub.to_string()
+                    } else {
+                        repo_buf.join(p).to_string_lossy().into_owned()
+                    }
+                })
+                .unwrap_or_else(|| canonical_repo.clone());
+            let gate_req = crate::preflight_policy::LaunchGateRequest {
+                preflight: crate::engine::agent_bus::LaunchPreflightRequest {
                     repo_path: canonical_repo.clone(),
                     checkout_path: Some(checkout_path),
                     target_branch: worktree_branch.clone(),
-                    candidate_files: resolved_scope.candidate_files,
-                    candidate_symbols: resolved_scope.candidate_symbols,
-                    scope_source: resolved_scope.source,
+                    candidate_files: claimed_files.unwrap_or_default(),
+                    candidate_symbols: claimed_symbols.unwrap_or_default(),
+                    scope_source: crate::preflight_policy::PreflightScopeSource::default(),
                     exclude_agent_id: None,
                     exclude_session_id: caller_session_id.clone(),
                     exclude_run_id: None,
                     isolate_worktree: isolate_worktree.unwrap_or(false)
                         || worktree_branch.is_some(),
-                };
-                match crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req) {
-                    Ok(verdict) if verdict.blocked => {
-                        return Err(crate::engine::agent_bus::format_preflight_refusal(&verdict));
-                    }
-                    Ok(_) => {}
-                    Err(err) => {
-                        if repo_buf.join(".git").exists() {
-                            return Err(format!(
-                                "Preflight conflict check failed ({}). Pass --force to override preflight.",
-                                err.message()
-                            ));
-                        }
-                    }
+                },
+                task_id: None,
+                task_title: title.clone(),
+                task_description: prompt.clone(),
+                extra_text: command.iter().cloned().collect(),
+                override_conflicts: force.unwrap_or(false),
+                override_reason: None,
+                caller: "orchestrate.spawn".to_string(),
+                target_label: worktree_branch
+                    .clone()
+                    .or_else(|| title.clone())
+                    .unwrap_or_else(|| canonical_repo.clone()),
+            };
+            if let Err(refusal) =
+                crate::preflight_policy::LaunchCoordinator::for_repo(&canonical_repo)
+                    .enforce_launch_gate(gate_req)
+            {
+                // A directory that is not a Git checkout has no worktrees,
+                // claims or branches for the gate to read: its evaluation
+                // error is not a refusal. Every other refusal stands.
+                if refusal.error.is_none() || repo_buf.join(".git").exists() {
+                    return Err(refusal.reason);
                 }
             }
             let res = spawn_child_internal(
@@ -10353,7 +10351,10 @@ pub(crate) mod tests {
                 worktree_branch: Some(branch.into()),
                 pool_id: None,
                 claimed_files: None,
-                claimed_symbols: None,
+                // A declared scope gets the spawn past the launch gate, which
+                // refuses an unscoped isolated launch, so the isolation check
+                // under test is the one that answers.
+                claimed_symbols: Some(vec!["contained_lane".into()]),
                 force: None,
             },
         )

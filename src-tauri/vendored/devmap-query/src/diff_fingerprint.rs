@@ -907,7 +907,8 @@ pub fn compute_working_tree_diff_fingerprint(
     ))
 }
 
-#[cfg(all(test, feature = "parse"))]
+#[cfg(test)]
+#[cfg(feature = "parse")]
 mod tests {
     use super::*;
     use std::process::Command;

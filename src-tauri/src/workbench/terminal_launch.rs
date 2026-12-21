@@ -369,17 +369,33 @@ fn check_task_readiness(
     Ok(())
 }
 
-/// Runs the shared 3-layer preflight conflict gate before any worktree is
-/// provisioned or any attempt is committed to the store.
+/// Runs the unified fail-closed launch preflight coordinator (deterministic
+/// scope inference + 3-layer collision radar + policy enforcement) before any
+/// worktree is provisioned or any attempt is committed to the store.
 fn check_launch_preflight(
     state: &WorkbenchState,
     input: &Preparation,
     repo_root: &str,
 ) -> Result<(), WorkbenchError> {
-    if input.override_conflicts {
-        return Ok(());
+    // `checkout()` vetted this root moments ago, but the gate must not pass a
+    // root it cannot judge as though it had judged it: a root that no longer
+    // resolves, or resolves bare, refuses here, override or not.
+    let resolved = resolve_repo(repo_root).map_err(|e| {
+        WorkbenchError::new(
+            "preflight_error",
+            format!(
+                "Launch preflight could not resolve the repository at {repo_root} ({}), so the launch cannot be checked.",
+                e.into_message()
+            ),
+        )
+    })?;
+    if resolved.is_bare {
+        return Err(unavailable(
+            "A terminal task requires a working checkout; this repository is bare.",
+        ));
     }
-    let task_item = state
+
+    let task_record = state
         .with_store(|store| {
             query(
                 store,
@@ -388,50 +404,40 @@ fn check_launch_preflight(
             )
         })
         .ok();
-    let title = task_item
+    let title = task_record
         .as_ref()
-        .and_then(|task| task["item"]["title"].as_str())
-        .unwrap_or_default()
-        .to_owned();
-    let description = task_item
+        .and_then(|task| task["item"]["title"].as_str().map(str::to_owned));
+    let description = task_record
         .as_ref()
-        .and_then(|task| task["item"]["description"].as_str())
-        .unwrap_or_default()
-        .to_owned();
-    let declared_files = super::intake::declared_paths(repo_root, &input.task_id, &description);
-    let declared_symbols = super::intake::declared_symbols(repo_root, &input.task_id);
-    let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
-        repo_root,
-        &declared_files,
-        &declared_symbols,
-        &[&title, &description],
-    );
-    let req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: repo_root.to_string(),
-        checkout_path: Some(input.repo_path.clone()),
-        target_branch: None,
-        candidate_files: resolved_scope.candidate_files,
-        candidate_symbols: resolved_scope.candidate_symbols,
-        scope_source: resolved_scope.source,
-        exclude_agent_id: None,
-        exclude_session_id: None,
-        exclude_run_id: Some(input.id.clone()),
-        isolate_worktree: input.worktree,
+        .and_then(|task| task["item"]["description"].as_str().map(str::to_owned));
+
+    let coordinator = crate::preflight_policy::LaunchCoordinator::for_repo(&resolved.path);
+    let gate_req = crate::preflight_policy::LaunchGateRequest {
+        preflight: crate::engine::agent_bus::LaunchPreflightRequest {
+            repo_path: resolved.path.clone(),
+            checkout_path: Some(input.repo_path.clone()),
+            target_branch: None,
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            scope_source: crate::preflight_policy::PreflightScopeSource::default(),
+            exclude_agent_id: None,
+            exclude_session_id: None,
+            exclude_run_id: Some(input.id.clone()),
+            isolate_worktree: input.worktree,
+        },
+        task_id: Some(input.task_id.clone()),
+        task_title: title,
+        task_description: description,
+        extra_text: Vec::new(),
+        override_conflicts: input.override_conflicts,
+        override_reason: None,
+        caller: "workbench.prepare".to_string(),
+        target_label: input.task_id.clone(),
     };
-    match crate::engine::agent_bus::evaluate_launch_preflight(&req) {
-        Ok(verdict) if verdict.blocked => Err(WorkbenchError::new(
-            "preflight_conflict",
-            crate::engine::agent_bus::format_preflight_refusal(&verdict),
-        )),
-        Ok(_) => Ok(()),
-        Err(err) => Err(WorkbenchError::new(
-            "preflight_error",
-            format!(
-                "Preflight conflict check failed ({}). Confirm override_conflicts to launch anyway.",
-                err.message()
-            ),
-        )),
-    }
+    coordinator
+        .enforce_launch_gate(gate_req)
+        .map(|_| ())
+        .map_err(|refusal| WorkbenchError::new(&refusal.code, refusal.reason))
 }
 
 fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value, WorkbenchError> {
@@ -1088,8 +1094,13 @@ mod tests {
         state
             .register(root.to_str().unwrap(), "repo", "register")
             .unwrap();
-        state.request("items.put", &json!({"id":"task","request_id":"task","expected_revision":0,"title":"Preserve E42","description":"Exact saved instructions","repository_ids":["repo"],"primary_repository_id":"repo"}).to_string()).unwrap();
+        state.request("items.put", &json!({"id":"task","request_id":"task","expected_revision":0,"title":"Preserve E42","description":SEED_DESCRIPTION,"repository_ids":["repo"],"primary_repository_id":"repo"}).to_string()).unwrap();
     }
+
+    /// The seeded task's instructions. They name a symbol, so the launch gate
+    /// infers a scope from them and an isolated launch of this task is judged
+    /// rather than refused as unscoped (`preflight_degraded`).
+    const SEED_DESCRIPTION: &str = "Exact saved instructions for `preserve_e42`";
 
     #[test]
     fn preparing_a_run_records_declared_claims_for_planned_files() {
@@ -1158,6 +1169,9 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
+        // Unwritable `.git/gitpulse` store now fails closed in preflight
+        // instead of swallowing the error, while explicit override still
+        // allows preparation and logs a warning if claim recording fails.
         let failed = blocked_state
             .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
             .unwrap_err();
@@ -1236,7 +1250,7 @@ mod tests {
         let restored = host(&db).request("runs.get", r#"{"id":"run"}"#).unwrap();
         assert_eq!(
             restored["item"]["brief"]["task"]["description"],
-            "Exact saved instructions"
+            SEED_DESCRIPTION
         );
     }
 
@@ -3082,5 +3096,100 @@ mod tests {
             "strict unscoped block must name holding lane: {}",
             unscoped_err.message
         );
+    }
+
+    #[test]
+    fn prepare_kind_blocks_unscoped_isolated_on_clean_repo_and_preserves_repository_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+        // Instructions that name no file or symbol, so nothing can be inferred.
+        state
+            .request(
+                "items.put",
+                &json!({"id":"task","request_id":"unscope","expected_revision":1,"title":"Preserve E42","description":"Exact saved instructions","repository_ids":["repo"],"primary_repository_id":"repo"})
+                    .to_string(),
+            )
+            .unwrap();
+
+        // 1. Unscoped isolated launch on a clean repo (no sibling claims) refuses with
+        //    `preflight_degraded`, and explicit override succeeds.
+        let mut unscoped = prepare(&root);
+        unscoped["id"] = json!("run-unscoped");
+        unscoped["request_id"] = json!("req-unscoped");
+        unscoped["source_revision"] = json!(2);
+        unscoped["worktree"] = json!(true);
+        let degraded_err = state
+            .request("runs.prepare_terminal", &unscoped.to_string())
+            .unwrap_err();
+        assert_eq!(degraded_err.code, "preflight_degraded");
+
+        unscoped["override_conflicts"] = json!(true);
+        let ok = state
+            .request("runs.prepare_terminal", &unscoped.to_string())
+            .unwrap();
+        assert_eq!(ok["item"]["state"], "prepared");
+
+        // 2. Non-git directory still returns `repository_unavailable`.
+        let non_git = tempfile::tempdir().unwrap();
+        let mut bad = prepare(non_git.path());
+        bad["id"] = json!("run-nongit");
+        bad["request_id"] = json!("req-nongit");
+        let bad_err = state
+            .request("runs.prepare_terminal", &bad.to_string())
+            .unwrap_err();
+        assert_eq!(bad_err.code, "repository_unavailable");
+    }
+
+    /// The launch gate itself refuses a root it cannot resolve as a working
+    /// repository, rather than reporting what a gate that ran and passed
+    /// reports. `checkout()` refuses these earlier on the request path, so the
+    /// gate is called directly: the checkout can change between the two.
+    #[test]
+    fn launch_preflight_fails_closed_when_the_root_is_not_a_working_repository() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = host(&dir.path().join("profile.sqlite"));
+
+        let plain = dir.path().join("plain");
+        std::fs::create_dir_all(&plain).unwrap();
+        let input = super::parse(&prepare(&plain).to_string()).unwrap();
+        let err = super::check_launch_preflight(&state, &input, plain.to_str().unwrap())
+            .expect_err("a directory that is not a repository must refuse");
+        assert_eq!(err.code, "preflight_error", "{}", err.message);
+
+        let bare = dir.path().join("bare.git");
+        git_global(&["init", "--bare", bare.to_str().unwrap()]).unwrap();
+        crate::test_support::trust_repo(&bare);
+        let input = super::parse(&prepare(&bare).to_string()).unwrap();
+        let err = super::check_launch_preflight(&state, &input, bare.to_str().unwrap())
+            .expect_err("a bare repository must refuse");
+        assert_eq!(err.code, "repository_unavailable", "{}", err.message);
+    }
+
+    /// The worktree lifecycle fixture reaches provisioning through the real
+    /// launch gate: its task carries scope, so no override is needed and none
+    /// is recorded.
+    #[test]
+    fn worktree_lifecycle_fixture_passes_the_launch_gate_without_an_override() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        let input = with_worktree(&root, "f00dcafe-9");
+        let prepared = state
+            .request("runs.prepare_terminal", &input.to_string())
+            .unwrap();
+        assert_eq!(prepared["item"]["state"], "prepared");
+        let canonical = std::fs::canonicalize(&root).unwrap();
+        let audits =
+            crate::preflight_policy::LaunchCoordinator::for_repo(canonical.to_str().unwrap())
+                .override_audit_records();
+        assert!(audits.is_empty(), "no override may be recorded: {audits:?}");
     }
 }

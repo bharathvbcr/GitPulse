@@ -938,10 +938,12 @@ pub async fn cmd_terminal_grant_to_parent(
     .map_err(|e| e.to_string())?
 }
 
-/// Enforces 3-layer launch preflight for agent launchers spawned through
-/// `cmd_terminal_spawn`. Plain interactive shells (`None`, `"shell"`, or any
-/// arbitrary shell binary where `Launcher::from_name` is `None`) remain
-/// ungated.
+/// Enforces the launch preflight gate for agent launchers spawned through
+/// `cmd_terminal_spawn`, through the same [`crate::preflight_policy::LaunchCoordinator`]
+/// every other launch path uses. Plain interactive shells (`None`, `"shell"`,
+/// or any arbitrary shell binary where `Launcher::from_name` is `None`) remain
+/// ungated, as do directories outside any Git checkout, which have no
+/// worktrees, claims or branches to inspect.
 pub(crate) fn enforce_terminal_spawn_preflight(
     repo_path: &str,
     checkout_path: &std::path::Path,
@@ -955,10 +957,9 @@ pub(crate) fn enforce_terminal_spawn_preflight(
         .map(str::trim)
         .and_then(crate::terminal::session_identity::Launcher::from_name)
         .is_some_and(|l| l != crate::terminal::session_identity::Launcher::Shell);
-    if !is_agent_launcher || override_conflicts {
+    if !is_agent_launcher {
         return Ok(());
     }
-    // Non-Git directories have no worktrees, claims, or branches to inspect.
     let Some(git_root) = crate::engine::git_cli::find_git_root(checkout_path)
         .or_else(|| crate::engine::git_cli::find_git_root(std::path::Path::new(repo_path)))
     else {
@@ -966,44 +967,50 @@ pub(crate) fn enforce_terminal_spawn_preflight(
     };
     let git_root_str = git_root.to_string_lossy().into_owned();
     let checkout_str = checkout_path.to_string_lossy().into_owned();
-    let args_joined = args.map(|items| items.join(" ")).unwrap_or_default();
-    let resolved_scope = crate::engine::scope_inference::resolve_launch_scope(
-        &git_root_str,
-        &[],
-        &[],
-        &[prompt.unwrap_or(""), args_joined.as_str()],
-    );
-    let preflight_req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: git_root_str,
-        checkout_path: Some(checkout_str),
-        target_branch: None,
-        candidate_files: resolved_scope.candidate_files,
-        candidate_symbols: resolved_scope.candidate_symbols,
-        scope_source: resolved_scope.source,
-        exclude_agent_id: None,
-        exclude_session_id: session_id.map(str::to_owned),
-        exclude_run_id: None,
-        isolate_worktree: false,
+    let extra_text: Vec<String> = [
+        prompt.unwrap_or("").to_owned(),
+        args.map(|items| items.join(" ")).unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|text| !text.trim().is_empty())
+    .collect();
+    let gate_req = crate::preflight_policy::LaunchGateRequest {
+        preflight: crate::engine::agent_bus::LaunchPreflightRequest {
+            repo_path: git_root_str.clone(),
+            checkout_path: Some(checkout_str.clone()),
+            target_branch: None,
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            scope_source: crate::preflight_policy::PreflightScopeSource::default(),
+            exclude_agent_id: None,
+            exclude_session_id: session_id.map(str::to_owned),
+            exclude_run_id: None,
+            isolate_worktree: false,
+        },
+        task_id: None,
+        task_title: None,
+        task_description: None,
+        extra_text,
+        override_conflicts,
+        override_reason: None,
+        caller: "ipc.cmd_terminal_spawn".to_string(),
+        target_label: checkout_str,
     };
-    match crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req) {
-        Ok(verdict) if verdict.blocked => Err(CommandError::typed(
-            crate::ipc_error::IpcErrorKind::PreflightBlocked,
-            crate::engine::agent_bus::format_preflight_refusal(&verdict),
-        )),
-        Ok(_) => Ok(()),
-        Err(err)
-            if err.origin() == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired) =>
-        {
-            Err(err)
-        }
-        Err(err) => Err(CommandError::typed(
-            crate::ipc_error::IpcErrorKind::PreflightBlocked,
-            format!(
-                "Preflight conflict check failed ({}). Override preflight to launch anyway.",
-                err.message()
+    crate::preflight_policy::LaunchCoordinator::for_repo(&git_root_str)
+        .enforce_launch_gate(gate_req)
+        .map(|_| ())
+        .map_err(|refusal| match refusal.error {
+            Some(err)
+                if err.origin()
+                    == Some(crate::ipc_error::IpcErrorKind::RepositoryTrustRequired) =>
+            {
+                err
+            }
+            _ => CommandError::typed(
+                crate::ipc_error::IpcErrorKind::PreflightBlocked,
+                refusal.reason,
             ),
-        )),
-    }
+        })
 }
 
 #[cfg(test)]

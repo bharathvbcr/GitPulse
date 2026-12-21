@@ -12,7 +12,8 @@ import { describeDestination, resolveSection } from "../views/viewRegistry";
 import { createDiffSelection } from "./diffSelection";
 import { sameRepo, type PathIdentityOptions } from "./paths";
 import type { ViewTab } from "./persist";
-import type { DiffPayload, RepoSession } from "./storeTypes";
+import type { CommitTarget, DiffPayload, RepoSession } from "./storeTypes";
+import type { CommitSessionSelection } from "../commit/sessionAttribution";
 
 export type ViewSessionPatch =
   | Partial<RepoSession>
@@ -460,7 +461,23 @@ export function createViewNavigation(deps: ViewNavigationDeps) {
     setAmending: (isAmending: boolean) => {
       const session = deps.activeSession();
       if (!session) return;
-      deps.applyToSession(session.id, session.generation, { isAmending });
+      deps.applyToSession(session.id, session.generation, {
+        isAmending,
+        ...(isAmending ? { commitTarget: null } : {}),
+      });
+    },
+    setCommitTarget: (commitTarget: CommitTarget | null) => {
+      const session = deps.activeSession();
+      if (!session) return;
+      deps.applyToSession(session.id, session.generation, {
+        commitTarget,
+        ...(commitTarget ? { isAmending: false } : {}),
+      });
+    },
+    setSelectedCommitSession: (selectedCommitSession: CommitSessionSelection) => {
+      const session = deps.activeSession();
+      if (!session) return;
+      deps.applyToSession(session.id, session.generation, { selectedCommitSession });
     },
   };
 }

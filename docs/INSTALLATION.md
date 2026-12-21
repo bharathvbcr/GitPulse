@@ -403,7 +403,7 @@ that it could not check, rather than claiming the app is up to date.
 store (dc-store) migrates one way: a profile migrated to a newer schema cannot be
 read back by a host built against an older one.
 <!-- BEGIN GENERATED: gitpulse-install-schema-compat -->
-(The `dc-store` vendored in this tree is store schema 11 with workbench schema 19; DevMap requires `MIN_READER_SCHEMA_VERSION` 30 and host contract 4.)
+(The `dc-store` vendored in this tree is store schema 12 with workbench schema 20; DevMap requires `MIN_READER_SCHEMA_VERSION` 30 and host contract 4.)
 <!-- END GENERATED: gitpulse-install-schema-compat -->
 Waylode, Manvi and DevCouncil
 share that profile, so update all three together, built from the same dc-store

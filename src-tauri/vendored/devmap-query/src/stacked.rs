@@ -97,9 +97,15 @@ impl MergedDocstrings {
     }
 }
 
-/// Format of both the lease and the published manifest. 2 moved the base into
-/// the lane (`stack/`); a v1 lease named a shared cache entry.
-pub const STACK_FORMAT_VERSION: u32 = 2;
+/// Format of both the lease and the published manifest.
+/// - Format 1 named an unpinned shared cache entry (refused).
+/// - Format 2 copied the base into the lane's private `stack/` directory (read-compatible).
+/// - Format 3 pins a shared content-addressed immutable blob under
+///   `<common_git_dir>/devmap/bases/blobs/<sha256>/` and registers an active
+///   lease under `<common_git_dir>/devmap/bases/leases/`.
+pub const STACK_FORMAT_VERSION: u32 = 3;
+/// Legacy Format-2 stack lease version accepted on read during migration.
+pub const STACK_FORMAT_VERSION_V2: u32 = 2;
 pub const DEFAULT_REBASE_DIRTY_FILES: usize = 250;
 pub const DEFAULT_REBASE_DELTA_BYTES: u64 = 16 * 1024 * 1024;
 
@@ -238,7 +244,12 @@ fn parse_base_dir_name(name: &str) -> Option<(u32, String)> {
 }
 
 /// What a lane admitted at provision, and so what every later open must find.
-/// The base itself is the lane's own clone in `<state>/codeintel/stack/`.
+///
+/// In Format 3 (`STACK_FORMAT_VERSION = 3`), the base lives as an immutable
+/// content-addressed blob under `<common_git_dir>/devmap/bases/blobs/<sha256>/`
+/// and the lane stores only `stack_lease.json` and `delta.sqlite`.
+/// Format-2 leases (`base_blob_sha256: None`) remain readable during migration
+/// and serve their private `<state>/codeintel/stack/` copy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StackLease {
@@ -246,20 +257,119 @@ pub struct StackLease {
     pub generation_id: u32,
     pub head_sha: String,
     pub source_repo_root: String,
-    /// The private `base.sqlite`: sha256 and `(len, mtime_ns, ctime_ns, ino, dev)`.
+    /// Portable repository ID (`repo:<uuid>` or `repo:root:<sha256>`) anchored
+    /// in `<common_git_dir>/waylode-repo-id`, allowing a migrated worktree to
+    /// authenticate its donor across host path and inode changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_id: Option<String>,
+    /// Content-addressed blob SHA-256 under `<common_git_dir>/devmap/bases/blobs/<sha256>`
+    /// (Format 3). Absent in Format-2 leases.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_blob_sha256: Option<String>,
+    /// Canonical `<common_git_dir>` recorded at provision (Format 3). Open paths
+    /// always re-derive `common_git_dir` via git rather than trusting this field.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub common_git_dir: Option<String>,
+    /// The base `base.sqlite`: sha256 and `(len, mtime_ns, ctime_ns, ino, dev)`.
     pub base: FileRecord,
-    /// The private CSR sidecar, when the donor had one.
+    /// The CSR sidecar, when the donor had one.
     #[serde(default)]
     pub csr: Option<FileRecord>,
     pub worktree_root: String,
+    /// Worktree path relative to the donor repository root (`.` for main checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_rel_path: Option<String>,
     pub leased_at_unix_ms: u64,
     pub rebases_after_dirty_files: usize,
     pub rebases_after_delta_bytes: u64,
 }
 
+/// Filename inside `<common_git_dir>` storing the portable repository ID.
+const PORTABLE_REPO_ID_FILE: &str = "waylode-repo-id";
+
+/// Read a validated portable repository ID from `<common_git_dir>/waylode-repo-id`
+/// without spawning Git.
+pub fn read_portable_repo_id(common_git_dir: &Path) -> Option<String> {
+    let path = common_git_dir.join(PORTABLE_REPO_ID_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if is_valid_portable_repo_id(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_valid_portable_repo_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("repo:") else {
+        return false;
+    };
+    if let Some(hex) = rest.strip_prefix("root:") {
+        return hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    }
+    !rest.is_empty()
+        && rest.len() <= 64
+        && rest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
+fn relative_worktree_path(donor_root: &Path, worktree_root: &Path) -> String {
+    if donor_root == worktree_root {
+        return ".".to_owned();
+    }
+    if let Ok(rel) = worktree_root.strip_prefix(donor_root) {
+        let joined: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("/");
+        }
+    }
+    // Compute relative path with `..` segments when worktree is a sibling.
+    let donor_comps: Vec<_> = donor_root.components().collect();
+    let wt_comps: Vec<_> = worktree_root.components().collect();
+    let common = donor_comps
+        .iter()
+        .zip(wt_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts = Vec::new();
+    for _ in common..donor_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for comp in &wt_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
+}
+
 impl StackLease {
-    /// The lane's private directory holding its base (and CSR sidecar).
+    /// Directory holding this lane's `base.sqlite` (and optional `base.sqlite.csr`):
+    /// `<common_git_dir>/devmap/bases/blobs/<sha256>` for Format-3 leases, or the
+    /// lane's private `<state>/codeintel/stack/` for Format-2 leases.
     pub fn base_dir(&self) -> PathBuf {
+        if self.format_version == STACK_FORMAT_VERSION {
+            if let Some(blob_sha) = &self.base_blob_sha256 {
+                let common = self
+                    .common_git_dir
+                    .as_deref()
+                    .map(PathBuf::from)
+                    .or_else(|| registered_common_git_dir(Path::new(&self.worktree_root)));
+                if let Some(common) = common {
+                    return base_blob_dir(&common, blob_sha);
+                }
+            }
+        }
         stack_dir(Path::new(&self.worktree_root))
     }
 
@@ -267,9 +377,85 @@ impl StackLease {
         self.base_dir().join(BASE_SQLITE)
     }
 
+    /// Resolve `base.sqlite` relative to `worktree_root` instead of the
+    /// persisted absolute `self.worktree_root`, so a migrated worktree opens
+    /// its own local copy after a mount-path change.
+    pub fn base_sqlite_path_for_root(&self, worktree_root: &Path) -> PathBuf {
+        stack_dir(worktree_root).join(BASE_SQLITE)
+    }
+
+    /// Verify that `base_sqlite` matches this lease's recorded byte length and
+    /// `sha256` content digest. Fails closed on any mismatch or I/O error.
+    pub fn verify_base_content(&self, base_sqlite: &Path) -> Result<()> {
+        let file = File::open(base_sqlite)
+            .with_context(|| format!("cannot open base snapshot {}", base_sqlite.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("cannot stat base snapshot {}", base_sqlite.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "base snapshot {} is not a regular file",
+                base_sqlite.display()
+            );
+        }
+        if meta.len() != self.base.len {
+            bail!(
+                "base snapshot {} length mismatch: recorded {} bytes, found {} bytes",
+                base_sqlite.display(),
+                self.base.len,
+                meta.len()
+            );
+        }
+        let actual_sha = sha256_of_open_file(&file)?;
+        if actual_sha != self.base.sha256 {
+            bail!(
+                "base snapshot {} sha256 mismatch: recorded {}, found {}",
+                base_sqlite.display(),
+                self.base.sha256,
+                actual_sha
+            );
+        }
+        Ok(())
+    }
+
     pub fn read_from(path: &Path) -> Result<Self> {
         parse_lease(&read_lease_bytes(path)?, path)
     }
+}
+
+/// Active worktree lease entry recorded under `<common_git_dir>/devmap/bases/leases/`.
+/// GC validates `worktree_root` via git before allowing the referenced blob to be evicted.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct BaseLeaseRecord {
+    pub format_version: u32,
+    pub worktree_root: String,
+    pub blob_sha256: String,
+    pub generation_id: u32,
+    pub head_sha: String,
+    pub source_repo_root: String,
+    pub leased_at_unix_ms: u64,
+}
+
+/// Fast donor-to-blob reuse index written under `<common_git_dir>/devmap/bases/donors/<src8>.json`
+/// under the bases lock so subsequent lane provisions reuse the sealed CAS blob in O(1)
+/// without re-staging or re-hashing gigabyte stores.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DonorBlobPointer {
+    format_version: u32,
+    generation_id: u32,
+    head_sha: String,
+    source_repo_root: String,
+    epoch: String,
+    blob_sha256: String,
+    base: FileRecord,
+    #[serde(default)]
+    csr: Option<FileRecord>,
+}
+
+fn is_sha256_hex(text: &str) -> bool {
+    text.len() == 64 && text.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 /// The lane's private base directory: `<state>/codeintel/stack/`.
@@ -287,7 +473,8 @@ fn restack_hint(lease_path: &Path) -> String {
     )
 }
 
-/// Parse a lease, refusing another format by name before looking at its fields.
+/// Parse a lease, refusing unsupported formats by name before looking at its fields.
+/// Accepts Format 3 (shared CAS blob) and legacy Format 2 (private `stack/` copy).
 fn parse_lease(raw: &[u8], path: &Path) -> Result<StackLease> {
     // serde's messages quote the offending value or field name, which is the
     // file's own text: bounded and escaped like every other lease echo.
@@ -303,16 +490,35 @@ fn parse_lease(raw: &[u8], path: &Path) -> Result<StackLease> {
     let version = value
         .get("format_version")
         .and_then(serde_json::Value::as_u64);
-    if version != Some(u64::from(STACK_FORMAT_VERSION)) {
+    if version != Some(u64::from(STACK_FORMAT_VERSION))
+        && version != Some(u64::from(STACK_FORMAT_VERSION_V2))
+    {
         bail!(
             "stack lease {} is format {} but this devmap reads format {STACK_FORMAT_VERSION} \
-             (a v1 lease named a shared base that lanes no longer read); {}",
+             (or legacy format {STACK_FORMAT_VERSION_V2}); {}",
             path.display(),
             version.map_or_else(|| "unknown".to_string(), |v| v.to_string()),
             restack_hint(path)
         );
     }
-    serde_json::from_value(value).map_err(invalid)
+    let lease: StackLease = serde_json::from_value(value).map_err(invalid)?;
+    if lease.format_version == STACK_FORMAT_VERSION {
+        match lease.base_blob_sha256.as_deref() {
+            Some(sha) if is_sha256_hex(sha) => {}
+            _ => bail!(
+                "invalid stack lease {}: format {STACK_FORMAT_VERSION} requires a valid 64-hex base_blob_sha256; {}",
+                path.display(),
+                restack_hint(path)
+            ),
+        }
+    } else if lease.base_blob_sha256.is_some() {
+        bail!(
+            "invalid stack lease {}: format {STACK_FORMAT_VERSION_V2} must not set base_blob_sha256; {}",
+            path.display(),
+            restack_hint(path)
+        );
+    }
+    Ok(lease)
 }
 
 /// What one collection of `<common_git_dir>/devmap/bases/` did. Every count is
@@ -353,15 +559,20 @@ pub struct GcBasesReport {
     /// nothing.
     #[serde(default)]
     pub skipped_due_to_lock: bool,
+    /// Expired worktree leases removed from `<common_git_dir>/devmap/bases/leases/`.
+    #[serde(default)]
+    pub removed_expired_leases: usize,
     /// One line per entry that could not be judged or removed. A strict pass
     /// ([`gc_bases_with_policy`]) turns any of these into an error.
     #[serde(default)]
     pub failures: Vec<String>,
 }
 
-/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (1 GiB). A
-/// sealed base of a large repository is a few hundred MB.
-pub const DEFAULT_BASES_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (4 GiB).
+/// Raised from 1 GiB so large repositories (e.g. GitPulse at ~1.04 GiB) do not
+/// thrash against the default ceiling; blobs pinned by live leases or a live
+/// donor's newest generation are also exempt from `Eviction::OverBudget`.
+pub const DEFAULT_BASES_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default age (from the manifest's `created_at_unix_ms`) past which a base
 /// is collected even when it is its donor's newest (7 days).
 pub const DEFAULT_BASES_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -571,23 +782,67 @@ pub fn bases_root_dir(common_git_dir: &Path) -> PathBuf {
     common_git_dir.join("devmap").join("bases")
 }
 
+/// Content-addressed immutable blob store: `<common_git_dir>/devmap/bases/blobs/`.
+pub fn bases_blobs_dir(common_git_dir: &Path) -> PathBuf {
+    bases_root_dir(common_git_dir).join("blobs")
+}
+
+/// Active worktree lease registry: `<common_git_dir>/devmap/bases/leases/`.
+pub fn bases_leases_dir(common_git_dir: &Path) -> PathBuf {
+    bases_root_dir(common_git_dir).join("leases")
+}
+
+/// Per-donor O(1) blob reuse pointers: `<common_git_dir>/devmap/bases/donors/`.
+fn bases_donors_dir(common_git_dir: &Path) -> PathBuf {
+    bases_root_dir(common_git_dir).join("donors")
+}
+
+/// Path to one content-addressed blob directory: `<common_git_dir>/devmap/bases/blobs/<sha256>`.
+pub fn base_blob_dir(common_git_dir: &Path, sha256: &str) -> PathBuf {
+    bases_blobs_dir(common_git_dir).join(sha256)
+}
+
+/// Path to the lease registry file for canonical worktree `wt_canon`.
+pub fn lease_registry_path(common_git_dir: &Path, wt_canon: &Path) -> PathBuf {
+    let wt_hash = &sha256_str_hex(&wt_canon.to_string_lossy())[..32];
+    bases_leases_dir(common_git_dir).join(format!("{wt_hash}.json"))
+}
+
 pub fn base_generation_dir(common_git_dir: &Path, key: &BaseKey) -> PathBuf {
     bases_root_dir(common_git_dir).join(key.dir_name())
 }
 
-/// Publish or reuse an immutable `chmod 0444` base snapshot at
-/// `<common_git_dir>/devmap/bases/gen-<G>-<head12>-<src8>/` from `source_root`'s
-/// latest generation (`OQ1`).
+fn donor_pointer_path(common_git_dir: &Path, source_repo_root: &str) -> PathBuf {
+    let src8 = &sha256_str_hex(source_repo_root)[..8];
+    bases_donors_dir(common_git_dir).join(format!("{src8}.json"))
+}
+
+fn blob_stage_dir_name(pid: u32, unix_ms: u64) -> String {
+    format!(".stage-blob-{pid}-{unix_ms}")
+}
+
+fn parse_blob_stage_dir_name(name: &str) -> Option<(u32, u64)> {
+    let rest = name.strip_prefix(".stage-blob-")?;
+    let (pid, unix_ms) = rest.rsplit_once('-')?;
+    let all_digits = |t: &str| !t.is_empty() && t.bytes().all(|b| b.is_ascii_digit());
+    if !all_digits(pid) || !all_digits(unix_ms) {
+        return None;
+    }
+    Some((pid.parse().ok()?, unix_ms.parse().ok()?))
+}
+
+/// Publish or reuse an immutable `chmod 0444` content-addressed base blob at
+/// `<common_git_dir>/devmap/bases/blobs/<sha256>/` from `source_root`'s latest
+/// generation (`OQ1`).
 ///
 /// The donor must be a built, committed, clean checkout whose latest generation
 /// was indexed at its current `HEAD`: those three facts together mean the base
 /// holds exactly `HEAD`'s tree, so the delta (worktree against `HEAD`) is the
 /// only difference a lane can have from it.
 ///
-/// The entry is a cache line. Nothing reads it after provision, so one that
-/// fails verification is replaced. Publishes under the bases lock, as every
-/// publisher does: a collection holding that lock may then treat any
-/// `.stage-*` directory it finds as one no publisher is writing.
+/// Publishes under the bases lock, as every publisher does: a collection holding
+/// that lock may then treat any `.stage-*` directory it finds as one no publisher
+/// is writing.
 pub fn publish_base_snapshot(source_root: &Path) -> Result<(PathBuf, BaseManifest)> {
     let source_canon = source_root
         .canonicalize()
@@ -602,8 +857,9 @@ pub fn publish_base_snapshot(source_root: &Path) -> Result<(PathBuf, BaseManifes
     publish_base_snapshot_with(&source_canon, true)
 }
 
-/// The staging directory a publish of `key` by `pid` at `unix_ms` writes:
+/// The staging directory a legacy publish of `key` by `pid` at `unix_ms` writes:
 /// `.stage-<entry>-<pid>-<unix_ms>`. [`parse_stage_dir_name`] reads it back.
+#[allow(dead_code)]
 fn stage_dir_name(key: &BaseKey, pid: u32, unix_ms: u64) -> String {
     format!(".stage-{}-{pid}-{unix_ms}", key.dir_name())
 }
@@ -622,9 +878,85 @@ fn parse_stage_dir_name(name: &str) -> Option<(u32, u64)> {
     Some((pid.parse().ok()?, unix_ms.parse().ok()?))
 }
 
+fn try_reuse_donor_blob(common_git_dir: &Path, key: &BaseKey) -> Option<(PathBuf, BaseManifest)> {
+    let ptr_path = donor_pointer_path(common_git_dir, &key.source_repo_root);
+    let raw = fs::read(&ptr_path).ok()?;
+    let ptr: DonorBlobPointer = serde_json::from_slice(&raw).ok()?;
+    if ptr.format_version != STACK_FORMAT_VERSION
+        || ptr.generation_id != key.generation_id
+        || ptr.head_sha != key.head_sha
+        || ptr.source_repo_root != key.source_repo_root
+        || ptr.epoch != key.epoch
+        || !is_sha256_hex(&ptr.blob_sha256)
+    {
+        return None;
+    }
+    let blob_dir = base_blob_dir(common_git_dir, &ptr.blob_sha256);
+    let pinned = PinnedDir::open(&blob_dir, false).ok()?;
+    for suffix in SQLITE_SIDECARS {
+        require_child_absent(&pinned, &format!("{BASE_SQLITE}{suffix}"), "published blob").ok()?;
+    }
+    let sqlite_file =
+        open_sealed_child(&pinned, BASE_SQLITE, "published base.sqlite", None).ok()?;
+    if file_record(&sqlite_file, ptr.base.sha256.clone()).ok()? != ptr.base {
+        return None;
+    }
+    match &ptr.csr {
+        Some(csr_rec) => {
+            let csr_file =
+                open_sealed_child(&pinned, BASE_CSR, "published base.sqlite.csr", None).ok()?;
+            if file_record(&csr_file, csr_rec.sha256.clone()).ok()? != *csr_rec {
+                return None;
+            }
+        }
+        None => {
+            require_child_absent(&pinned, BASE_CSR, "published blob").ok()?;
+        }
+    }
+    let manifest = read_base_manifest(&blob_dir).ok()?;
+    check_manifest_matches(&manifest, key, &blob_dir).ok()?;
+    if manifest.base_sqlite_sha256 != ptr.blob_sha256 {
+        return None;
+    }
+    Some((blob_dir, manifest))
+}
+
+fn write_donor_blob_pointer(
+    common_git_dir: &Path,
+    key: &BaseKey,
+    blob_dir: &Path,
+    manifest: &BaseManifest,
+) -> Result<()> {
+    let donors_dir = bases_donors_dir(common_git_dir);
+    fs::create_dir_all(&donors_dir)
+        .with_context(|| format!("cannot create {}", donors_dir.display()))?;
+    let pinned = PinnedDir::open(blob_dir, false)?;
+    let sqlite_file = open_sealed_child(&pinned, BASE_SQLITE, "published base.sqlite", None)?;
+    let base_rec = file_record(&sqlite_file, manifest.base_sqlite_sha256.clone())?;
+    let csr_rec = match &manifest.csr_sha256 {
+        Some(sha) => {
+            let csr_file = open_sealed_child(&pinned, BASE_CSR, "published base.sqlite.csr", None)?;
+            Some(file_record(&csr_file, sha.clone())?)
+        }
+        None => None,
+    };
+    let ptr = DonorBlobPointer {
+        format_version: STACK_FORMAT_VERSION,
+        generation_id: key.generation_id,
+        head_sha: key.head_sha.clone(),
+        source_repo_root: key.source_repo_root.clone(),
+        epoch: key.epoch.clone(),
+        blob_sha256: manifest.base_sqlite_sha256.clone(),
+        base: base_rec,
+        csr: csr_rec,
+    };
+    let ptr_path = donor_pointer_path(common_git_dir, &key.source_repo_root);
+    write_atomic(&ptr_path, &serde_json::to_vec_pretty(&ptr)?)?;
+    Ok(())
+}
+
 /// [`publish_base_snapshot`] without taking the bases lock, which the caller
-/// holds; with `reuse` false an existing entry is replaced without being
-/// looked at: the one place a cache entry is removed.
+/// holds; with `reuse` false an existing blob is replaced without being reused.
 fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBuf, BaseManifest)> {
     let source_canon = source_root
         .canonicalize()
@@ -659,26 +991,17 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
         key
     };
 
-    let bases_dir = bases_root_dir(&common_git_dir);
-    fs::create_dir_all(&bases_dir)
-        .with_context(|| format!("cannot create {}", bases_dir.display()))?;
-    let final_dir = base_generation_dir(&common_git_dir, &key);
-    if fs::symlink_metadata(&final_dir).is_ok() {
-        // A rebuilt donor restarts its generation ids, so its new base can meet
-        // an old one of the same name whose bytes differ; an entry can also be
-        // of another format or damaged. No lane reads the entry, so none of
-        // those is a conflict: replace it.
-        if let Some(existing) = reuse
-            .then(|| verify_base_dir(&final_dir, &key).ok())
-            .flatten()
-        {
-            return Ok((final_dir, existing));
+    let blobs_dir = bases_blobs_dir(&common_git_dir);
+    fs::create_dir_all(&blobs_dir)
+        .with_context(|| format!("cannot create {}", blobs_dir.display()))?;
+
+    if reuse {
+        if let Some(existing) = try_reuse_donor_blob(&common_git_dir, &key) {
+            return Ok(existing);
         }
-        remove_readonly_tree(&final_dir)
-            .with_context(|| format!("cannot replace base {}", final_dir.display()))?;
     }
 
-    let stage_dir = bases_dir.join(stage_dir_name(&key, std::process::id(), now_unix_ms()));
+    let stage_dir = blobs_dir.join(blob_stage_dir_name(std::process::id(), now_unix_ms()));
     let _ = remove_readonly_tree(&stage_dir);
     fs::create_dir_all(&stage_dir)
         .with_context(|| format!("cannot create {}", stage_dir.display()))?;
@@ -750,24 +1073,35 @@ fn publish_base_snapshot_with(source_root: &Path, reuse: bool) -> Result<(PathBu
         }
     };
 
+    let final_dir = base_blob_dir(&common_git_dir, &manifest.base_sqlite_sha256);
+    if fs::symlink_metadata(&final_dir).is_ok() {
+        if reuse {
+            if let Ok(existing) = verify_base_dir(&final_dir, &key) {
+                let _ = remove_readonly_tree(&stage_dir);
+                let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
+                return Ok((final_dir, existing));
+            }
+        }
+        remove_readonly_tree(&final_dir)
+            .with_context(|| format!("cannot replace base blob {}", final_dir.display()))?;
+    }
+
     match fs::rename(&stage_dir, &final_dir) {
         Ok(()) => {
             // A swap by rename now needs an explicit chmod first.
             set_dir_mode(&final_dir, 0o555)?;
+            let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &manifest);
             Ok((final_dir, manifest))
         }
         Err(err) => {
             let _ = remove_readonly_tree(&stage_dir);
             if fs::symlink_metadata(&final_dir).is_ok() {
-                // A concurrent publisher won the rename: it must be the same key.
                 let existing = verify_base_dir(&final_dir, &key)?;
+                let _ = write_donor_blob_pointer(&common_git_dir, &key, &final_dir, &existing);
                 Ok((final_dir, existing))
             } else {
                 Err(err).with_context(|| {
-                    format!(
-                        "cannot publish staged base snapshot to {}",
-                        final_dir.display()
-                    )
+                    format!("cannot publish staged base blob to {}", final_dir.display())
                 })
             }
         }
@@ -835,35 +1169,52 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
     }
 }
 
-/// Refuse `file` unless it is the one the lease recorded: same length, times,
-/// inode and device. An in-place edit that restores `mtime` still moves
-/// `ctime`, which user space cannot set.
+/// Refuse `file` unless it matches the admitted file: fast-path on identical
+/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When host device or inode
+/// changed (such as after a filesystem copy, archive unpack, or VM rebuild),
+/// verify byte length and `sha256` content digest before admitting. Same-inode
+/// metadata changes (such as an in-place rename swap) and any length or
+/// content mismatch fail closed.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
-    if now != *record {
+    if now == *record {
+        return Ok(());
+    }
+    let same_inode = now.dev == record.dev && now.ino == record.ino && now.ino_hi == record.ino_hi;
+    if !same_inode && now.len == record.len {
+        let actual_sha = sha256_of_open_file(file)?;
+        if actual_sha == record.sha256 {
+            return Ok(());
+        }
         bail!(
             "the lane's {what} was replaced or modified after it was admitted \
-             (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
-            (
-                record.len,
-                record.mtime_ns,
-                record.ctime_ns,
-                record.ino,
-                record.dev,
-                record.ino_hi
-            ),
-            (
-                now.len,
-                now.mtime_ns,
-                now.ctime_ns,
-                now.ino,
-                now.dev,
-                now.ino_hi
-            ),
+             (recorded sha256 {}, now {}); {}",
+            record.sha256,
+            actual_sha,
             restack_hint(lease_path)
         );
     }
-    Ok(())
+    bail!(
+        "the lane's {what} was replaced or modified after it was admitted \
+         (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
+        (
+            record.len,
+            record.mtime_ns,
+            record.ctime_ns,
+            record.ino,
+            record.dev,
+            record.ino_hi
+        ),
+        (
+            now.len,
+            now.mtime_ns,
+            now.ctime_ns,
+            now.ino,
+            now.dev,
+            now.ino_hi
+        ),
+        restack_hint(lease_path)
+    );
 }
 
 /// Open `name` in `dir` by descriptor and refuse it unless it is sealed. With
@@ -1144,7 +1495,12 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
 /// `Path::components` normalises it away, so it resolves to the same root.
 ///
 /// Every lease value this echoes goes through [`lease_text`].
-fn check_lease_matches_base(store: &Store, lease: &StackLease, lease_path: &Path) -> Result<()> {
+fn check_lease_matches_base(
+    store: &Store,
+    lease: &StackLease,
+    lease_path: &Path,
+    wt_canon: &Path,
+) -> Result<()> {
     let held = StoredIdentity::read(store)?;
     let mismatch = |field: &str, lease_says: &str, store_holds: String| {
         anyhow::anyhow!(
@@ -1177,11 +1533,18 @@ fn check_lease_matches_base(store: &Store, lease: &StackLease, lease_path: &Path
                 std::path::Component::CurDir | std::path::Component::ParentDir
             )
         });
-    let root_matches = !not_canonical_shape
+    let portable_id_matches = lease.source_repo_id.as_deref().is_some_and(|lease_id| {
+        registered_common_git_dir(wt_canon)
+            .and_then(|common| read_portable_repo_id(&common))
+            .as_deref()
+            == Some(lease_id)
+    });
+    let root_matches = (!not_canonical_shape
         && held
             .root
             .as_deref()
-            .is_some_and(|stored| same_root(Path::new(stored), claimed));
+            .is_some_and(|stored| same_root(Path::new(stored), claimed)))
+        || (portable_id_matches && held.root.is_some());
     if !root_matches {
         return Err(mismatch(
             "source_repo_root",
@@ -1245,71 +1608,46 @@ fn require_child_absent(dir: &PinnedDir, name: &str, what: &str) -> Result<()> {
     }
 }
 
-/// Admit one cache entry into the lane directory `private`, reading the entry
-/// only through descriptors: the entry's directory is pinned with
-/// `O_DIRECTORY|O_NOFOLLOW`, each file is opened relative to it and checked
-/// (regular, `0444`, no `-wal`/`-shm`/`-journal`), and what is cloned out is the
-/// open file, not a name. The clone is then held to `published`, the manifest
-/// [`publish_base_snapshot`] returned (whose sha256s it computed itself; the
-/// manifest inside the entry is never read here), and the SQLite handle opened
-/// on the clone must report the donor's generation, `HEAD` and root.
+/// Admit one content-addressed shared blob in place (Format 3) with zero file
+/// copies into the lane directory.
 ///
-/// So a swap of the entry's directory or files at any moment leaves the lane
-/// with either the admitted bytes or a refusal.
-fn admit_published_base(
+/// The blob directory is pinned with `O_DIRECTORY|O_NOFOLLOW`, checked for
+/// absent SQLite sidecars, each file is opened relative to it and verified
+/// sealed (`0444`), and the open SQLite handle is checked against `key`
+/// (generation, `HEAD`, donor root, epoch). The resulting [`FileRecord`]s pin
+/// the exact inode/device/size/timestamps of the shared immutable blob so every
+/// subsequent query open validates descriptor identity in O(1) without rehashing.
+fn admit_shared_blob(
     entry: &Path,
     key: &BaseKey,
     published: &BaseManifest,
-    private: &Path,
 ) -> Result<AdmittedBase> {
     let dir = PinnedDir::open(entry, false)
-        .with_context(|| format!("cannot pin published base {}", entry.display()))?;
-    let what = format!("published base {}", entry.display());
+        .with_context(|| format!("cannot pin published base blob {}", entry.display()))?;
+    let what = format!("published base blob {}", entry.display());
     for suffix in SQLITE_SIDECARS {
         require_child_absent(&dir, &format!("{BASE_SQLITE}{suffix}"), &what)?;
     }
     let open_entry = |name: &str| open_sealed_child(&dir, name, &format!("published {name}"), None);
-    let sqlite_src = open_entry(BASE_SQLITE)?;
-    let csr_src = match published.csr_sha256 {
-        Some(_) => Some(open_entry(BASE_CSR)?),
+    let sqlite_file = open_entry(BASE_SQLITE)?;
+    let sqlite_path = entry.join(BASE_SQLITE);
+    {
+        let admitted = Store::open_immutable_snapshot_file(&sqlite_file, &sqlite_path, None)
+            .context("the shared base blob failed admission")?;
+        check_store_holds_key(&admitted, key, &what)
+            .context("the shared base blob changed while it was being admitted")?;
+    }
+    let sqlite_record = file_record(&sqlite_file, published.base_sqlite_sha256.clone())?;
+
+    let csr_record = match &published.csr_sha256 {
+        Some(expected) => {
+            let csr_file = open_entry(BASE_CSR)?;
+            Some(file_record(&csr_file, expected.clone())?)
+        }
         None => {
             require_child_absent(&dir, BASE_CSR, &what)?;
             None
         }
-    };
-
-    // Clone the open file, then admit the clone: it is a separate inode in the
-    // lane's own directory, so what is hashed is what will be served.
-    let admit_clone = |source: &File,
-                       name: &str,
-                       expected_sha: &str|
-     -> Result<(File, PathBuf, FileRecord)> {
-        let path = private.join(name);
-        clone_or_copy_file(source, &path)?;
-        set_file_readonly(&path)?;
-        let clone = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-        let sha = sha256_of_open_file(&clone)?;
-        if sha != expected_sha {
-            bail!(
-                "{what} holds {name} bytes that hash to {sha}, not the {expected_sha} publish verified; \
-                 the cache entry changed while it was being admitted"
-            );
-        }
-        let record = file_record(&clone, sha)?;
-        Ok((clone, path, record))
-    };
-
-    let (sqlite, sqlite_path, sqlite_record) =
-        admit_clone(&sqlite_src, BASE_SQLITE, &published.base_sqlite_sha256)?;
-    {
-        let admitted = Store::open_immutable_snapshot_file(&sqlite, &sqlite_path, None)
-            .context("the cloned base failed admission")?;
-        check_store_holds_key(&admitted, key, &format!("the clone of {what}"))
-            .context("the cache entry changed while it was being admitted")?;
-    }
-    let csr_record = match (csr_src, &published.csr_sha256) {
-        (Some(src), Some(expected)) => Some(admit_clone(&src, BASE_CSR, expected)?.2),
-        _ => None,
     };
     Ok(AdmittedBase {
         sqlite: sqlite_record,
@@ -1635,69 +1973,73 @@ pub fn provision_stacked_worktree_with_gc(
 
     let final_stack = stack_dir(&wt_canon);
     let lease_path = stack_lease_path(&wt_canon);
-    let stage = final_stack.with_file_name(format!(
-        "stack.stage-{}-{}",
-        std::process::id(),
-        now_unix_ms()
-    ));
 
     // Everything that can fail comes before the lease: a failed provision must
     // not leave a leased lane behind a non-zero exit. `delta.sqlite` is not
     // created here either; only a sync or a build creates it.
-    let admit_once = |entry: &Path, verified: &BaseManifest| -> Result<AdmittedBase> {
-        let _ = fs::remove_dir_all(&stage);
-        fs::create_dir_all(&stage).with_context(|| format!("cannot create {}", stage.display()))?;
-        admit_published_base(entry, &key, verified, &stage)
-    };
-    let admitted = admit_once(&published, &manifest)
-        .or_else(|first| {
-            // The entry held what its manifest said but not what the donor
-            // built (an impostor, or a rebuilt donor that reused the name):
-            // publish replaces it, and the fresh one is admitted once more.
+    let (manifest, key, admitted) = match admit_shared_blob(&published, &key, &manifest) {
+        Ok(admitted) => (manifest, key, admitted),
+        Err(first) => {
+            // The cached blob failed admission (corrupt or stale): replace it
+            // once under the bases lock and admit the fresh blob.
             let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
-            admit_once(&entry, &verified).with_context(|| {
-                format!("the replacement cache entry was refused too (first refusal: {first:#})")
-            })
-        })
-        .and_then(|admitted| {
-            seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
-            Ok(admitted)
-        });
-    let admitted = match admitted {
-        Ok(admitted) => admitted,
-        Err(err) => {
-            let _ = fs::remove_dir_all(&stage);
-            return Err(err);
+            let fresh_key = BaseKey::of_manifest(&verified)?;
+            let admitted = admit_shared_blob(&entry, &fresh_key, &verified).with_context(|| {
+                format!("the replacement cache blob was refused too (first refusal: {first:#})")
+            })?;
+            (verified, fresh_key, admitted)
         }
     };
+    seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
 
+    let leased_at_unix_ms = now_unix_ms();
+    let blob_sha256 = manifest.base_sqlite_sha256.clone();
     let lease = StackLease {
         format_version: STACK_FORMAT_VERSION,
         generation_id: key.generation_id,
         head_sha: key.head_sha.clone(),
         source_repo_root: key.source_repo_root.clone(),
+        source_repo_id: read_portable_repo_id(&common_git_dir),
+        base_blob_sha256: Some(blob_sha256.clone()),
+        common_git_dir: Some(common_git_dir.to_string_lossy().into_owned()),
         base: admitted.sqlite,
         csr: admitted.csr,
         worktree_root: wt_canon.to_string_lossy().into_owned(),
-        leased_at_unix_ms: now_unix_ms(),
+        worktree_rel_path: Some(relative_worktree_path(&source_canon, &wt_canon)),
+        leased_at_unix_ms,
         rebases_after_dirty_files: DEFAULT_REBASE_DIRTY_FILES,
         rebases_after_delta_bytes: DEFAULT_REBASE_DELTA_BYTES,
     };
+    let registry_record = BaseLeaseRecord {
+        format_version: STACK_FORMAT_VERSION,
+        worktree_root: wt_canon.to_string_lossy().into_owned(),
+        blob_sha256,
+        generation_id: key.generation_id,
+        head_sha: key.head_sha.clone(),
+        source_repo_root: key.source_repo_root.clone(),
+        leased_at_unix_ms,
+    };
+    let reg_dir = bases_leases_dir(&common_git_dir);
+    let reg_path = lease_registry_path(&common_git_dir, &wt_canon);
+
     let placed = (|| -> Result<()> {
-        // The previous lease goes first: between here and the new lease the
-        // lane is plainly unstacked, never leased to a base that is not there.
+        fs::create_dir_all(&reg_dir)
+            .with_context(|| format!("cannot create {}", reg_dir.display()))?;
+        // Register the active lease under the bases lock BEFORE placing the
+        // lane's stack_lease.json so no GC sweep can ever race and evict the blob.
+        write_atomic(&reg_path, &serde_json::to_vec_pretty(&registry_record)?)
+            .map(|_| ())
+            .with_context(|| format!("cannot write lease registry {}", reg_path.display()))?;
+        // Remove any previous lease and any legacy Format-2 private `stack/` dir.
         remove_lease_and_base(&lease_path, &final_stack)?;
-        fs::rename(&stage, &final_stack)
-            .with_context(|| format!("cannot place {}", final_stack.display()))?;
         write_atomic(&lease_path, &serde_json::to_vec_pretty(&lease)?)
             .map(|_| ())
             .with_context(|| format!("cannot write the lease {}", lease_path.display()))
             .inspect_err(|_| {
-                let _ = fs::remove_dir_all(&final_stack);
+                let _ = fs::remove_file(&reg_path);
             })
     })();
     if let Err(err) = placed {
-        let _ = fs::remove_dir_all(&stage);
         return Err(err.context(restack_hint(&lease_path)));
     }
     let gc = gc_policy.map(|policy| {
@@ -1859,32 +2201,156 @@ struct PublishedEntry {
     created_at_unix_ms: u64,
     orphaned: bool,
     protected: bool,
+    leased: bool,
+    is_cas_blob: bool,
     eviction: Option<Eviction>,
+}
+
+/// Inspect `<common_canon>/devmap/bases/leases/` under the bases lock:
+/// validate each registered worktree via git and verify its `stack_lease.json`
+/// still points at the recorded blob (and has not been superseded by a standalone
+/// `devmap.sqlite`). Expire and delete dead/invalid lease files; return the set
+/// of actively leased blob SHA-256 digests.
+fn scan_and_expire_leases_locked(
+    common_canon: &Path,
+    report: &mut GcBasesReport,
+) -> HashSet<String> {
+    let mut active_blobs = HashSet::new();
+    let leases_dir = bases_leases_dir(common_canon);
+    let entries = match fs::read_dir(&leases_dir) {
+        Ok(entries) => entries,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return active_blobs,
+        Err(err) => {
+            report.failures.push(format!(
+                "cannot read lease registry {}: {err}",
+                leases_dir.display()
+            ));
+            return active_blobs;
+        }
+    };
+    for entry in entries {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(err) => {
+                report.failures.push(format!(
+                    "cannot read entry in {}: {err}",
+                    leases_dir.display()
+                ));
+                continue;
+            }
+        };
+        let path = entry.path();
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(m) => m,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                report
+                    .failures
+                    .push(format!("cannot inspect {}: {err}", path.display()));
+                continue;
+            }
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let is_json = path.extension().and_then(|e| e.to_str()) == Some("json");
+        if !is_json {
+            continue;
+        }
+        let parsed: Option<BaseLeaseRecord> = fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice(&raw).ok());
+        let Some(rec) = parsed else {
+            if fs::remove_file(&path).is_ok() {
+                report.removed_expired_leases += 1;
+            }
+            continue;
+        };
+        if !is_sha256_hex(&rec.blob_sha256) {
+            if fs::remove_file(&path).is_ok() {
+                report.removed_expired_leases += 1;
+            }
+            continue;
+        }
+        let wt_path = Path::new(&rec.worktree_root);
+        let worktree_gone = match donor_is_gone(wt_path, common_canon) {
+            Ok(gone) => gone,
+            Err(err) => {
+                report.failures.push(format!(
+                    "cannot tell whether leased worktree {} still exists: {err:#}",
+                    wt_path.display()
+                ));
+                // Fail closed (keep blob pinned) when inspection fails with an I/O error.
+                active_blobs.insert(rec.blob_sha256);
+                continue;
+            }
+        };
+        if worktree_gone && is_locked_git_worktree(wt_path, common_canon) {
+            // A locked git worktree may be temporarily unmounted; keep its blob pinned.
+            active_blobs.insert(rec.blob_sha256);
+            continue;
+        }
+        let still_leased = !worktree_gone
+            && !store_path(wt_path).is_file()
+            && StackLease::read_from(&stack_lease_path(wt_path))
+                .ok()
+                .is_some_and(|l| {
+                    l.format_version == STACK_FORMAT_VERSION
+                        && l.base_blob_sha256.as_deref() == Some(rec.blob_sha256.as_str())
+                });
+        if still_leased {
+            active_blobs.insert(rec.blob_sha256);
+        } else {
+            match fs::remove_file(&path) {
+                Ok(()) => report.removed_expired_leases += 1,
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                Err(err) => report.failures.push(format!(
+                    "cannot remove expired lease {}: {err}",
+                    path.display()
+                )),
+            }
+        }
+    }
+    active_blobs
+}
+
+/// Remove donor pointers whose target blob no longer exists on disk.
+fn prune_stale_donor_pointers(common_canon: &Path) {
+    let donors_dir = bases_donors_dir(common_canon);
+    let Ok(entries) = fs::read_dir(&donors_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let stale = fs::read(&path)
+            .ok()
+            .and_then(|raw| serde_json::from_slice::<DonorBlobPointer>(&raw).ok())
+            .is_none_or(|ptr| !base_blob_dir(common_canon, &ptr.blob_sha256).is_dir());
+        if stale {
+            let _ = fs::remove_file(&path);
+        }
+    }
 }
 
 /// The collection itself. The caller holds the bases lock, and that is the
 /// safety argument for every removal here:
 ///
 /// - Provision and [`publish_base_snapshot`] hold the same lock from before
-///   they create a `.stage-*` directory until it is renamed into place or
-///   removed, so while this runs no publisher is writing one. A staging
-///   directory found now was left by a publisher that did not finish. The
-///   owner pid in its name is still checked (a live pid other than this one
-///   keeps it until `stage_grace_window`), so a publisher from a build that
-///   predates the lock in `publish_base_snapshot` is not raced either.
-/// - No lease names a shared entry: a format-2 lease names the lane's private
-///   clone in `<state>/codeintel/stack/`, admitted under this lock before the
-///   lease was written. So an entry no provision is admitting (none is, under
-///   the lock) is referenced by nothing, and removing it costs a re-publish at
-///   most. `protected_key` keeps the entry a provision just admitted.
-/// - Only real directories named `gen-<G>-<head12>-<src8>` or
-///   `.stage-<entry>-<pid>-<ms>` are touched. Symlinks, files, legacy
-///   `gen-<G>` entries and anything else are left alone; removal never
-///   follows a symlink.
-///
-/// Work is bounded: at most [`MAX_GC_SCAN_ENTRIES`] entries are read, and
-/// removals stop at `max_removals` or `time_budget`, the rest counted in
-/// `deferred`.
+///   they create a `.stage-*` directory until it is renamed into place and the
+///   worktree lease is registered in `leases/`.
+/// - Active Format-3 worktree leases under `<common_git_dir>/devmap/bases/leases/`
+///   are validated against git worktree registration before any blob in
+///   `blobs/<sha256>/` may be evicted. Blobs referenced by live leases are
+///   exempt from all evictions; blobs that are a live donor's newest generation
+///   are exempt from `Eviction::OverBudget`.
+/// - Legacy Format-2 `gen-<G>-<head12>-<src8>` directories directly under
+///   `bases/` are also collected for backwards compatibility.
+/// - Work is bounded: at most [`MAX_GC_SCAN_ENTRIES`] entries are read, and
+///   removals stop at `max_removals` or `time_budget`, the rest counted in
+///   `deferred`.
 fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<GcBasesReport> {
     let started = Instant::now();
     let bases_dir = bases_root_dir(common_canon);
@@ -1893,15 +2359,21 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
     let now_ms = now_unix_ms();
     let protected_name = policy.protected_key.as_ref().map(BaseKey::dir_name);
 
+    let active_leased_blobs = scan_and_expire_leases_locked(common_canon, &mut report);
+
     let mut published: Vec<PublishedEntry> = Vec::new();
     let mut stale_stages: Vec<(PathBuf, u64)> = Vec::new();
+    let mut scanned = 0usize;
+
+    // 1. Scan legacy `gen-<G>-<head12>-<src8>` and `.stage-*` entries directly under `bases/`.
     let entries =
         fs::read_dir(&bases_dir).with_context(|| format!("cannot read {}", bases_dir.display()))?;
-    for (seen, entry) in entries.enumerate() {
-        if seen >= MAX_GC_SCAN_ENTRIES {
+    for entry in entries {
+        if scanned >= MAX_GC_SCAN_ENTRIES {
             report.scan_truncated = true;
             break;
         }
+        scanned += 1;
         let entry = match entry {
             Ok(entry) => entry,
             Err(err) => {
@@ -1969,6 +2441,8 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
                 bytes,
                 created_at_unix_ms,
                 orphaned,
+                leased: false,
+                is_cas_blob: false,
                 eviction: None,
             });
         } else if let Some((pid, created_ms)) = parse_stage_dir_name(name) {
@@ -1988,9 +2462,125 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
         }
     }
 
+    // 2. Scan Format-3 content-addressed blobs under `bases/blobs/<sha256>/`.
+    let blobs_dir = bases_blobs_dir(common_canon);
+    if !report.scan_truncated {
+        match fs::read_dir(&blobs_dir) {
+            Ok(blob_entries) => {
+                for entry in blob_entries {
+                    if scanned >= MAX_GC_SCAN_ENTRIES {
+                        report.scan_truncated = true;
+                        break;
+                    }
+                    scanned += 1;
+                    let entry = match entry {
+                        Ok(entry) => entry,
+                        Err(err) => {
+                            report.failures.push(format!(
+                                "cannot read an entry of {}: {err}",
+                                blobs_dir.display()
+                            ));
+                            continue;
+                        }
+                    };
+                    let file_name = entry.file_name();
+                    let Some(name) = file_name.to_str() else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let meta = match fs::symlink_metadata(&path) {
+                        Ok(meta) => meta,
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+                        Err(err) => {
+                            report
+                                .failures
+                                .push(format!("cannot inspect {}: {err}", path.display()));
+                            continue;
+                        }
+                    };
+                    if !meta.is_dir() {
+                        continue;
+                    }
+                    if is_sha256_hex(name) {
+                        let manifest = read_base_manifest(&path).ok();
+                        let (gen_id, src8, created_at_unix_ms, protected) = match &manifest {
+                            Some(m) => {
+                                let src8 = sha256_str_hex(&m.source_repo_root)[..8].to_string();
+                                let is_protected =
+                                    policy.protected_key.as_ref().is_some_and(|pk| {
+                                        pk.generation_id == m.generation_id
+                                            && pk.head_sha == m.head_sha
+                                            && pk.source_repo_root == m.source_repo_root
+                                            && pk.epoch == m.epoch
+                                    });
+                                (m.generation_id, src8, m.created_at_unix_ms, is_protected)
+                            }
+                            None => (0, String::new(), mtime_unix_ms(&meta), false),
+                        };
+                        let leased = active_leased_blobs.contains(name);
+                        let orphaned = match &manifest {
+                            Some(m) if policy.reclaim_orphaned_donors => {
+                                match donor_is_gone(Path::new(&m.source_repo_root), common_canon) {
+                                    Ok(gone) => gone,
+                                    Err(err) => {
+                                        report.failures.push(format!(
+                                            "cannot tell whether the donor of {} still exists: {err:#}",
+                                            path.display()
+                                        ));
+                                        false
+                                    }
+                                }
+                            }
+                            _ => false,
+                        };
+                        let (bytes, size_failure) = dir_size_bytes(&path);
+                        if let Some(failure) = size_failure {
+                            report.failures.push(failure);
+                        }
+                        published.push(PublishedEntry {
+                            gen_id,
+                            src8,
+                            protected,
+                            name: name.to_string(),
+                            path,
+                            bytes,
+                            created_at_unix_ms,
+                            orphaned,
+                            leased,
+                            is_cas_blob: true,
+                            eviction: None,
+                        });
+                    } else if let Some((pid, created_ms)) = parse_blob_stage_dir_name(name) {
+                        let owner_gone =
+                            pid != own_pid && !devmap_store::seed::process_is_alive(pid);
+                        let past_grace = policy.stage_grace_window.is_some_and(|grace| {
+                            u128::from(now_ms.saturating_sub(created_ms)) >= grace.as_millis()
+                        });
+                        if owner_gone || past_grace {
+                            let (bytes, size_failure) = dir_size_bytes(&path);
+                            if let Some(failure) = size_failure {
+                                report.failures.push(failure);
+                            }
+                            stale_stages.push((path, bytes));
+                        } else {
+                            report.retained_stages += 1;
+                        }
+                    }
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => report
+                .failures
+                .push(format!("cannot read {}: {err}", blobs_dir.display())),
+        }
+    }
+
     // The newest generation of each live donor stays published.
     let mut newest: BTreeMap<&str, (u32, u64, &str)> = BTreeMap::new();
-    for entry in published.iter().filter(|e| !e.orphaned || e.protected) {
+    for entry in published
+        .iter()
+        .filter(|e| (!e.orphaned || e.protected) && !e.src8.is_empty())
+    {
         let rank = (entry.gen_id, entry.created_at_unix_ms, entry.name.as_str());
         newest
             .entry(entry.src8.as_str())
@@ -2000,7 +2590,7 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
     let newest_names: HashSet<String> = newest.values().map(|(_, _, n)| (*n).to_string()).collect();
     let max_age_ms = policy.max_age.map(|age| age.as_millis());
     for entry in &mut published {
-        if entry.protected {
+        if entry.protected || entry.leased {
             continue;
         }
         entry.eviction = if entry.orphaned {
@@ -2016,22 +2606,38 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
         };
     }
     if let Some(max_bytes) = policy.max_bytes {
+        let mut kept_count = published.iter().filter(|e| e.eviction.is_none()).count();
         let mut kept_bytes = published
             .iter()
             .filter(|e| e.eviction.is_none())
             .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
         let mut by_age: Vec<usize> = (0..published.len())
-            .filter(|&i| published[i].eviction.is_none() && !published[i].protected)
+            .filter(|&i| {
+                let e = &published[i];
+                if e.eviction.is_some() || e.protected || e.leased {
+                    return false;
+                }
+                // Format-3 CAS blobs that are a live donor's newest generation
+                // are exempt from Eviction::OverBudget so >max_bytes stores do
+                // not thrash on re-publish.
+                if e.is_cas_blob && !e.orphaned && newest_names.contains(&e.name) {
+                    return false;
+                }
+                true
+            })
             .collect();
         by_age.sort_by(|&a, &b| {
             let key = |e: &PublishedEntry| (e.created_at_unix_ms, e.gen_id, e.name.clone());
             key(&published[a]).cmp(&key(&published[b]))
         });
         for i in by_age {
-            if kept_bytes <= max_bytes {
+            // Never evict the last surviving live-donor base under OverBudget,
+            // even when a single repository store exceeds `max_bytes`.
+            if kept_bytes <= max_bytes || kept_count <= 1 {
                 break;
             }
             kept_bytes = kept_bytes.saturating_sub(published[i].bytes);
+            kept_count = kept_count.saturating_sub(1);
             published[i].eviction = Some(Eviction::OverBudget);
         }
     }
@@ -2096,6 +2702,7 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
             )),
         }
     }
+    prune_stale_donor_pointers(common_canon);
     report.retained_generations.sort_unstable();
     report.removed_generations.sort_unstable();
     Ok(report)
@@ -2120,6 +2727,34 @@ fn donor_is_gone(source_root: &Path, common_canon: &Path) -> Result<bool> {
         }
     }
     Ok(registered_common_git_dir(source_root).as_deref() != Some(common_canon))
+}
+
+/// True when `common_canon/worktrees/<name>/locked` exists for a git worktree
+/// whose `gitdir` points at `wt_path/.git` (for example, an unmounted worktree).
+fn is_locked_git_worktree(wt_path: &Path, common_canon: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(common_canon.join("worktrees")) else {
+        return false;
+    };
+    let expected_gitdir = wt_path.join(".git");
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        if !dir.join("locked").exists() {
+            continue;
+        }
+        let Ok(raw) = fs::read_to_string(dir.join("gitdir")) else {
+            continue;
+        };
+        let gitdir = Path::new(raw.trim());
+        if gitdir == expected_gitdir {
+            return true;
+        }
+        if let Some(parent) = gitdir.parent() {
+            if parent == wt_path {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 fn mtime_unix_ms(meta: &fs::Metadata) -> u64 {
@@ -2201,18 +2836,31 @@ struct LaneBase {
 }
 
 /// Read the lease of the canonical worktree `wt_canon`, refuse it unless it is
-/// this lane's, and open the lane's own `base.sqlite`: its directory by
-/// descriptor, the file checked against the identity the lease admitted, the
-/// connection bound to that descriptor. Nothing under `bases/` is named.
+/// this lane's, and open its `base.sqlite` by descriptor:
+/// - Format 3: resolves `<common_git_dir>` via git (never trusting an arbitrary
+///   path from the lease), opens `<common_git_dir>/devmap/bases/blobs/<sha256>`
+///   with `O_DIRECTORY|O_NOFOLLOW`, validates sealed `0444` mode + descriptor
+///   identity (`FileRecord`) in O(1) without rehashing, and opens SQLite in
+///   immutable mode.
+/// - Format 2 (migration compatibility): opens the lane's private `stack/` dir
+///   by descriptor with the same checks.
 fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result<LaneBase> {
     let lease_path = stack_lease_path(wt_canon);
     let hint = restack_hint(&lease_path);
     let lease = parse_lease(&read_lease_bytes(&lease_path)?, &lease_path)?;
 
     // The lease must belong to the lane being opened: one copied in from
-    // another lane or repository records another root.
+    // another lane or repository records another root. When a worktree moved
+    // to a new mount path, accept it if the portable repository ID anchored in
+    // `<common_git_dir>/waylode-repo-id` matches `lease.source_repo_id`.
     let lease_root = Path::new(&lease.worktree_root).canonicalize().ok();
-    if lease_root.as_deref() != Some(wt_canon) {
+    let portable_match = lease.source_repo_id.as_deref().is_some_and(|lease_id| {
+        registered_common_git_dir(wt_canon)
+            .and_then(|common| read_portable_repo_id(&common))
+            .as_deref()
+            == Some(lease_id)
+    });
+    if lease_root.as_deref() != Some(wt_canon) && !portable_match {
         bail!(
             "stack lease in {} was issued for {} (refusing a lease that belongs to another lane); {hint}",
             wt_canon.display(),
@@ -2220,14 +2868,38 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
         );
     }
 
-    let stack = stack_dir(wt_canon);
-    let pinned = PinnedDir::open(&stack, false).with_context(|| {
+    let base_dir = if lease.format_version == STACK_FORMAT_VERSION {
+        let blob_sha = lease.base_blob_sha256.as_deref().ok_or_else(|| {
+            anyhow::anyhow!(
+                "stack lease {} (format {STACK_FORMAT_VERSION}) is missing base_blob_sha256; {hint}",
+                lease_path.display()
+            )
+        })?;
+        if !is_sha256_hex(blob_sha) {
+            bail!(
+                "stack lease {} has invalid base_blob_sha256 {}; {hint}",
+                lease_path.display(),
+                lease_text(blob_sha)
+            );
+        }
+        let common_git_dir = registered_common_git_dir(wt_canon).ok_or_else(|| {
+            anyhow::anyhow!(
+                "{} is not a registered git worktree; cannot resolve shared base blob; {hint}",
+                wt_canon.display()
+            )
+        })?;
+        base_blob_dir(&common_git_dir, blob_sha)
+    } else {
+        stack_dir(wt_canon)
+    };
+
+    let pinned = PinnedDir::open(&base_dir, false).with_context(|| {
         format!(
             "cannot open the lane's base directory {}; {hint}",
-            stack.display()
+            base_dir.display()
         )
     })?;
-    let base_sqlite_path = stack.join(BASE_SQLITE);
+    let base_sqlite_path = base_dir.join(BASE_SQLITE);
     let base_file = open_sealed_child(
         &pinned,
         BASE_SQLITE,
@@ -2242,7 +2914,7 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                     base_sqlite_path.display()
                 )
             })?;
-    check_lease_matches_base(&base, &lease, &lease_path)?;
+    check_lease_matches_base(&base, &lease, &lease_path, wt_canon)?;
     Ok(LaneBase {
         lease,
         lease_path,
@@ -2252,39 +2924,155 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
     })
 }
 
-/// Open the base of the lane whose private `base.sqlite` is `base_sqlite`, with
-/// the same lease and identity checks as [`StackedStore::open`], for readers
+/// Open the base of a stacked lane given its `base.sqlite` path, for readers
 /// that want only the SQLite store (the MCP engine) and are handed a path.
+///
+/// Supports both:
+/// - Format-2 lane paths (`<state>/codeintel/stack/base.sqlite`), validated
+///   against the sibling `stack_lease.json`.
+/// - Format-3 shared CAS blob paths (`<common_git_dir>/devmap/bases/blobs/<sha256>/base.sqlite`),
+///   validated via descriptor pinning, sealed `0444` mode, absent SQLite
+///   sidecars, and `manifest.json` consistency.
 pub fn open_lane_base_store(base_sqlite: &Path) -> Result<Store> {
-    let lease_path = base_sqlite
+    if let Some(lease_path) = base_sqlite
         .parent()
         .and_then(Path::parent)
         .map(|codeintel| codeintel.join("stack_lease.json"))
-        .with_context(|| {
-            format!(
-                "{} is not inside a lane's stack/ directory",
-                base_sqlite.display()
-            )
-        })?;
-    let lease = StackLease::read_from(&lease_path)?;
-    let wt_canon = Path::new(&lease.worktree_root)
-        .canonicalize()
-        .with_context(|| {
-            format!(
-                "cannot canonicalize {}; {}",
-                lease_text(&lease.worktree_root),
-                restack_hint(&lease_path)
-            )
-        })?;
-    if stack_lease_path(&wt_canon) != lease_path {
+        .filter(|p| p.is_file())
+    {
+        let lease = StackLease::read_from(&lease_path)?;
+        let wt_canon = match Path::new(&lease.worktree_root).canonicalize() {
+            Ok(canon) if stack_lease_path(&canon) == lease_path => canon,
+            _ => {
+                // Migrated worktree: derive the live worktree root from
+                // `<worktree_root>/<state>/codeintel/stack_lease.json`.
+                let derived = lease_path
+                    .parent()
+                    .and_then(Path::parent)
+                    .and_then(Path::parent)
+                    .and_then(|p| p.canonicalize().ok())
+                    .with_context(|| {
+                        format!(
+                            "cannot canonicalize {}; {}",
+                            lease_text(&lease.worktree_root),
+                            restack_hint(&lease_path)
+                        )
+                    })?;
+                if stack_lease_path(&derived) != lease_path {
+                    bail!(
+                        "{} is not the lane's own base for lease {}; {}",
+                        base_sqlite.display(),
+                        lease_path.display(),
+                        restack_hint(&lease_path)
+                    );
+                }
+                derived
+            }
+        };
+        return open_lane_base(&wt_canon, None).map(|lane| lane.base);
+    }
+
+    // Format-3 content-addressed blob path: .../bases/blobs/<sha256>/base.sqlite
+    let blob_dir = base_sqlite.parent().with_context(|| {
+        format!(
+            "{} is not inside a lane's stack/ or bases/blobs/<sha256>/ directory",
+            base_sqlite.display()
+        )
+    })?;
+    let blob_name = blob_dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
+    let is_blobs_child = blob_dir
+        .parent()
+        .and_then(|p| p.file_name())
+        .and_then(|n| n.to_str())
+        == Some("blobs");
+    if !is_blobs_child
+        || !is_sha256_hex(blob_name)
+        || base_sqlite.file_name().and_then(|n| n.to_str()) != Some(BASE_SQLITE)
+    {
         bail!(
-            "{} is not the lane's own base for lease {}; {}",
-            base_sqlite.display(),
-            lease_path.display(),
-            restack_hint(&lease_path)
+            "{} is not inside a lane's stack/ or bases/blobs/<sha256>/ directory",
+            base_sqlite.display()
         );
     }
-    open_lane_base(&wt_canon, None).map(|lane| lane.base)
+    // If registered Format-3 leases reference this blob, validate through
+    // `open_lane_base` so any lease-level tampering is caught consistently.
+    if let Some(leases_dir) = blob_dir
+        .parent()
+        .and_then(Path::parent)
+        .map(|bases| bases.join("leases"))
+    {
+        if let Ok(entries) = fs::read_dir(&leases_dir) {
+            let mut matched = false;
+            let mut first_err: Option<anyhow::Error> = None;
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|e| e.to_str()) != Some("json") {
+                    continue;
+                }
+                let Ok(raw) = fs::read(&path) else {
+                    continue;
+                };
+                let Ok(rec) = serde_json::from_slice::<BaseLeaseRecord>(&raw) else {
+                    continue;
+                };
+                if rec.blob_sha256 != blob_name {
+                    continue;
+                }
+                let wt = Path::new(&rec.worktree_root);
+                if !stack_lease_path(wt).exists() {
+                    continue;
+                }
+                matched = true;
+                match open_lane_base(wt, None) {
+                    Ok(lane) => return Ok(lane.base),
+                    Err(err) => {
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
+                }
+            }
+            if matched {
+                if let Some(err) = first_err {
+                    return Err(err);
+                }
+            }
+        }
+    }
+    let pinned = PinnedDir::open(blob_dir, false)
+        .with_context(|| format!("cannot pin shared base blob {}", blob_dir.display()))?;
+    let what = format!("shared base blob {}", blob_dir.display());
+    for suffix in SQLITE_SIDECARS {
+        require_child_absent(&pinned, &format!("{BASE_SQLITE}{suffix}"), &what)?;
+    }
+    let base_file = open_sealed_child(&pinned, BASE_SQLITE, "shared base blob", None)?;
+    let manifest = read_base_manifest(blob_dir)?;
+    if manifest.format_version != STACK_FORMAT_VERSION
+        || manifest.schema_version != CURRENT_SCHEMA_VERSION
+        || manifest.base_sqlite_sha256 != blob_name
+    {
+        bail!(
+            "{what} manifest disagrees with blob identity (format={}, schema={}, sha256={})",
+            manifest.format_version,
+            manifest.schema_version,
+            manifest.base_sqlite_sha256
+        );
+    }
+    let base = Store::open_immutable_snapshot_file(&base_file, base_sqlite, None)
+        .with_context(|| format!("cannot open shared base blob {}", base_sqlite.display()))?;
+    let held = StoredIdentity::read(&base)?;
+    let epoch = base.pending_watermark()?;
+    if held.generation != Some(manifest.generation_id)
+        || held.head.as_deref() != Some(manifest.head_sha.as_str())
+        || epoch.epoch() != manifest.epoch
+        || !held
+            .root
+            .as_deref()
+            .is_some_and(|r| same_root(Path::new(r), Path::new(&manifest.source_repo_root)))
+    {
+        bail!("{what} SQLite contents disagree with its manifest");
+    }
+    Ok(base)
 }
 
 /// What `seed --sync-delta` found in a lane.
@@ -7310,12 +8098,22 @@ fn note_unretired_stack(target_db: &Path, retired: Result<()>) {
     }
 }
 
-/// Remove a lane's lease, private base and delta. The lease goes first, so an
-/// interruption never leaves a lease naming a base that is gone.
+/// Remove a lane's lease, registry entry, any legacy Format-2 private base, and delta.
+/// The lease goes first, so an interruption never leaves a lease naming a base that is gone.
 fn retire_stack(worktree_root: &Path) -> Result<()> {
     remove_lease_and_base(&stack_lease_path(worktree_root), &stack_dir(worktree_root))?;
+    unregister_worktree_lease_best_effort(worktree_root);
     discard_staged(&stack_delta_path(worktree_root));
     Ok(())
+}
+
+fn unregister_worktree_lease_best_effort(worktree_root: &Path) {
+    let wt_canon = worktree_root
+        .canonicalize()
+        .unwrap_or_else(|_| worktree_root.to_path_buf());
+    if let Some(common_git_dir) = registered_common_git_dir(&wt_canon) {
+        let _ = fs::remove_file(lease_registry_path(&common_git_dir, &wt_canon));
+    }
 }
 
 /// Remove a lane's lease, then its private base; already gone is fine. The lease
@@ -7485,15 +8283,12 @@ fn extract_target_delta_for_added(
 }
 
 #[cfg(feature = "parse")]
-fn extract_target_delta_for_modified(
+fn extract_target_delta_from_extractions(
     rel_path: &str,
-    base_source: &str,
-    target_source: &str,
+    base_ext: &Extraction,
+    target_ext: &Extraction,
     delta: &mut crate::overlay::TargetConflictDelta,
 ) {
-    let base_ext = devmap_extract::extract_file(rel_path, base_source);
-    let target_ext = devmap_extract::extract_file(rel_path, target_source);
-
     let base_syms: HashSet<String> = base_ext
         .symbols
         .iter()
@@ -7525,12 +8320,12 @@ fn extract_target_delta_for_modified(
         }
     }
 
-    let base_calls: BTreeSet<(String, String)> = extract_delta_edges(rel_path, &base_ext)
+    let base_calls: BTreeSet<(String, String)> = extract_delta_edges(rel_path, base_ext)
         .into_iter()
         .filter(|e| e.edge_kind == "Calls")
         .map(|e| (e.source_symbol, e.target_symbol))
         .collect();
-    for edge in extract_delta_edges(rel_path, &target_ext) {
+    for edge in extract_delta_edges(rel_path, target_ext) {
         if edge.edge_kind == "Calls"
             && !base_calls.contains(&(edge.source_symbol.clone(), edge.target_symbol.clone()))
         {
@@ -7570,6 +8365,7 @@ fn insert_file_wide_nodes(
     rel_path: &str,
     rows: &[StoredSymbol],
     dirty: &mut RoaringBitmap,
+    declaration_changed: &mut RoaringBitmap,
     node_symbols: &mut HashMap<u32, crate::overlay::SemanticSymbolRef>,
 ) {
     let mut all_names = Vec::with_capacity(rows.len() * 3);
@@ -7593,6 +8389,7 @@ fn insert_file_wide_nodes(
     }
     for nid in lookup.matching_nodes_file_wide(rel_path, &all_names) {
         dirty.insert(nid);
+        declaration_changed.insert(nid);
         node_symbols
             .entry(nid)
             .or_insert_with(|| crate::overlay::SemanticSymbolRef {
@@ -7606,6 +8403,7 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) commit_sha: Option<String>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
+    pub(crate) declaration_changed: RoaringBitmap,
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
     pub(crate) delta: crate::overlay::TargetConflictDelta,
     pub(crate) touched_files: std::collections::BTreeSet<String>,
@@ -7700,6 +8498,7 @@ pub(crate) fn collect_target_dirty_nodes(
     }
 
     let mut dirty = RoaringBitmap::new();
+    let mut declaration_changed = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
     let mut delta = crate::overlay::TargetConflictDelta::default();
     let touched_files: std::collections::BTreeSet<String> =
@@ -7724,7 +8523,14 @@ pub(crate) fn collect_target_dirty_nodes(
             .map(|page| page.rows)
             .unwrap_or_default();
         if kind == ConflictDeltaKind::Deleted {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         }
 
@@ -7741,33 +8547,49 @@ pub(crate) fn collect_target_dirty_nodes(
 
         #[cfg(feature = "parse")]
         let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
-        #[cfg(not(feature = "parse"))]
-        let target_source_opt: Option<String> = None;
 
         #[cfg(feature = "parse")]
-        if let Some(ref target_source) = target_source_opt {
-            match base_source_opt.as_deref() {
-                Some(base_source) => {
-                    extract_target_delta_for_modified(
+        let parsed_pair: Option<(Extraction, Extraction)> =
+            match (base_source_opt.as_deref(), target_source_opt.as_deref()) {
+                (Some(base_source), Some(target_source)) => {
+                    let base_ext = devmap_extract::extract_file(&rel_path, base_source);
+                    let target_ext = devmap_extract::extract_file(&rel_path, target_source);
+                    extract_target_delta_from_extractions(
                         &rel_path,
-                        base_source,
-                        target_source,
+                        &base_ext,
+                        &target_ext,
                         &mut delta,
                     );
+                    Some((base_ext, target_ext))
                 }
-                None => {
+                (None, Some(target_source)) => {
                     extract_target_delta_for_added(&rel_path, target_source, &mut delta);
+                    None
                 }
-            }
-        }
+                _ => None,
+            };
 
         if rows.is_empty() {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         }
 
         let Some(base_source) = base_source_opt.as_deref() else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
 
@@ -7798,11 +8620,25 @@ pub(crate) fn collect_target_dirty_nodes(
             )
         };
         let Ok(diff_bytes) = diff_bytes else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
         let Ok(diff_text) = std::str::from_utf8(&diff_bytes) else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
 
@@ -7811,24 +8647,104 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        let Some(touched) =
-            crate::overlay::resolve_hunk_touched_symbols(base_source, &rows, &hunks)
-        else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+        let hunk_res =
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, &rows, &hunks);
+        if hunk_res.has_unparsed {
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
+        }
+
+        #[cfg(feature = "parse")]
+        let clean_extractions = parsed_pair
+            .as_ref()
+            .filter(|(base_ext, target_ext)| {
+                devmap_extract::is_indexable_source(&rel_path)
+                    && crate::overlay::is_clean_tree_sitter_pair(base_ext, target_ext)
+            })
+            .zip(target_source_opt.as_deref());
+
+        #[cfg(feature = "parse")]
+        let (touched, decl_maps) = if let Some(((base_ext, target_ext), target_source)) =
+            clean_extractions
+        {
+            if hunk_res.has_outside_span && crate::overlay::has_removed_import(base_ext, target_ext)
+            {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
+            let touched = if hunk_res.has_outside_span {
+                crate::overlay::resolve_outside_span_dirty_symbols(
+                    base_source,
+                    target_source,
+                    base_ext,
+                    target_ext,
+                    &rows,
+                    &hunk_res.matched,
+                )
+            } else {
+                crate::overlay::filter_semantically_unchanged_symbols_from_extractions(
+                    base_ext,
+                    target_ext,
+                    hunk_res.matched,
+                )
+            };
+            let base_map = crate::overlay::index_unique_extracted_symbols(&base_ext.symbols);
+            let target_map = crate::overlay::index_unique_extracted_symbols(&target_ext.symbols);
+            (touched, Some((base_map, target_map)))
+        } else if hunk_res.has_outside_span {
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
+            continue;
+        } else {
+            (hunk_res.matched, None)
         };
 
-        let touched = match target_source_opt.as_deref() {
-            Some(target_source) => crate::overlay::filter_semantically_unchanged_symbols(
+        #[cfg(not(feature = "parse"))]
+        let touched = if hunk_res.has_outside_span {
+            insert_file_wide_nodes(
+                lookup,
                 &rel_path,
-                base_source,
-                target_source,
-                touched,
-            ),
-            None => touched,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
+            continue;
+        } else {
+            hunk_res.matched
         };
 
         for row in touched {
+            #[cfg(feature = "parse")]
+            let is_decl_changed = match decl_maps.as_ref() {
+                Some((base_map, target_map)) => {
+                    crate::overlay::symbol_declaration_changed(row, base_map, target_map)
+                }
+                None => true,
+            };
+            #[cfg(not(feature = "parse"))]
+            let is_decl_changed = true;
+
             let candidates = candidate_names_for_stored_symbol(&rel_path, row);
             let sym_ref = crate::overlay::SemanticSymbolRef {
                 file_path: rel_path.clone(),
@@ -7840,6 +8756,9 @@ pub(crate) fn collect_target_dirty_nodes(
             };
             for nid in lookup.matching_nodes(&rel_path, &candidates) {
                 dirty.insert(nid);
+                if is_decl_changed {
+                    declaration_changed.insert(nid);
+                }
                 node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
             }
         }
@@ -7849,6 +8768,7 @@ pub(crate) fn collect_target_dirty_nodes(
         commit_sha,
         merge_base_sha,
         dirty,
+        declaration_changed,
         node_symbols,
         delta,
         touched_files,
@@ -8482,6 +9402,7 @@ mod tests {
         );
 
         let lease_a = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_eq!(lease_a.generation_id, 1);
         let entry_a = published_dir(&anchor, &lease_a);
         assert!(entry_a.is_dir());
@@ -8501,21 +9422,20 @@ mod tests {
             ],
         );
         let lease_b = provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_eq!(lease_b.generation_id, 2);
 
         let common = registered_common_git_dir(&anchor).unwrap();
 
-        // A corrupt lease changes nothing: GC reads no lease. The newest entry of
-        // the donor stays, the older one goes, although lane-a was admitted from it.
-        fs::write(stack_lease_path(&lane_a), b"{corrupt-json").unwrap();
+        // In Format 3, lane-a holds a live lease on gen 1, so GC retains both
+        // gen 1 (leased) and gen 2 (newest + leased).
         let gc1 = gc_unused_bases(&common).unwrap();
-        assert_eq!(gc1.retained_generations, vec![2]);
-        assert_eq!(gc1.removed_generations, vec![1]);
-        assert!(!entry_a.exists(), "the non-newest entry must be deleted");
+        assert_eq!(gc1.retained_generations, vec![1, 2]);
+        assert!(gc1.removed_generations.is_empty());
+        assert!(entry_a.is_dir(), "the leased entry must be retained");
 
-        // Restore a valid lease with a low dirty-file threshold (2 files). The
-        // lane serves its own clone, so the deleted source entry is irrelevant:
-        // it opens, and its auto-rebase promotes the admitted base.
+        // Configure a low dirty-file threshold (2 files) on lane-a and auto-rebase
+        // it to a standalone store.
         let mut custom_lease = lease_a.clone();
         custom_lease.rebases_after_dirty_files = 2;
         fs::write(
@@ -8539,14 +9459,16 @@ mod tests {
         assert!(promoted_db.is_file());
         assert!(!stack_lease_path(&lane_a).exists());
         assert!(
-            !lease_a.base_dir().exists(),
-            "materialize retires the lane's private base"
+            !lease_registry_path(&common, &lane_a.canonicalize().unwrap()).exists(),
+            "materialize unregisters the lane's Format-3 lease"
         );
         drop(stacked_a);
 
+        // Now that lane-a's lease is retired, GC reclaims the unreferenced gen 1 blob.
         let gc2 = gc_unused_bases(&common).unwrap();
-        assert!(gc2.removed_generations.is_empty());
+        assert_eq!(gc2.removed_generations, vec![1]);
         assert_eq!(gc2.retained_generations, vec![2]);
+        assert!(!entry_a.exists(), "the unreferenced entry must be deleted");
 
         let _ = remove_readonly_tree(&root);
     }
@@ -8570,6 +9492,9 @@ mod tests {
     /// may tamper to prove that nothing reads it after provision.
     #[cfg(feature = "parse")]
     fn published_dir(anchor: &Path, lease: &StackLease) -> PathBuf {
+        if lease.format_version == STACK_FORMAT_VERSION {
+            return lease.base_dir();
+        }
         let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
         base_generation_dir(
             &common,
@@ -8659,12 +9584,15 @@ mod tests {
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lane_c = add_lane(&anchor, &root, "lane-c");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let honest_manifest = fs::read(entry.join("manifest.json")).unwrap();
 
         // Bytes that no longer hash to the manifest: nobody reads the entry, so
         // it is a bad cache line, replaced, not a conflict.
         corrupt_last_byte(&entry.join("base.sqlite"));
+        let _ = publish_base_snapshot(&anchor)
+            .expect("an entry whose bytes no longer hash to the manifest is replaced");
         let lease_b = provision_stacked_worktree(&anchor, &lane_b)
             .expect("an entry whose bytes no longer hash to the manifest is replaced");
         assert_eq!(lease_b.base.sha256, lease.base.sha256);
@@ -8681,13 +9609,16 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+        let _ = publish_base_snapshot(&anchor).expect("a manifest for another head is replaced");
         provision_stacked_worktree(&anchor, &lane_c)
             .expect("a manifest for another head is replaced");
         let republished: BaseManifest =
             serde_json::from_slice(&fs::read(&manifest_path).unwrap()).unwrap();
         assert_eq!(republished.head_sha, lease.head_sha);
-        // lane-a was admitted from the entry that was corrupted afterwards and
-        // still serves its own clone.
+        // In Format 3, replacing the corrupted shared blob changes its inode, so
+        // lane-a fails closed on stale stat identity until re-provisioned.
+        assert!(StackedStore::open(&lane_a).is_err());
+        provision_stacked_worktree(&anchor, &lane_a).unwrap();
         let a = StackedStore::open(&lane_a).unwrap();
         assert!(!symbol_names(&a, "src/svc.go").is_empty());
         let _ = remove_readonly_tree(&root);
@@ -8718,18 +9649,30 @@ mod tests {
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base_sqlite = lease.base_sqlite_path();
 
-        // An identical-looking, valid, 0444 file under another inode is refused.
+        make_tree_writable(&lease.base_dir());
+        // A same-content 0444 copy under another inode (as after a filesystem
+        // copy or VM rebuild) is admitted via content sha256 + byte length.
+        let migrated_copy = lease.base_dir().join("migrated.sqlite");
+        fs::copy(&base_sqlite, &migrated_copy).unwrap();
+        set_file_readonly(&migrated_copy).unwrap();
+        set_file_writable(&base_sqlite).unwrap();
+        fs::rename(&migrated_copy, &base_sqlite).unwrap();
+        let reopened = StackedStore::open(&lane)
+            .expect("a copied base.sqlite with matching sha256 must open after inode change");
+        drop(reopened);
+
+        // A modified 0444 file (same length, flipped byte) under another inode
+        // MUST still be refused (fail closed on sha256 mismatch).
         let impostor = lease.base_dir().join("impostor.sqlite");
-        fs::copy(&base_sqlite, &impostor).unwrap();
+        let mut bytes = fs::read(&base_sqlite).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&impostor, &bytes).unwrap();
         set_file_readonly(&impostor).unwrap();
-        // Windows refuses to rename over a read-only file (os error 5); Unix
-        // ignores the target's mode. Clearing the sealed original's flag is
-        // the attacker's first step there and changes nothing being tested:
-        // the file that ends up named base.sqlite is the sealed impostor.
         set_file_writable(&base_sqlite).unwrap();
         fs::rename(&impostor, &base_sqlite).unwrap();
         let err = StackedStore::open(&lane)
-            .expect_err("a swapped base.sqlite must be refused")
+            .expect_err("a tampered base.sqlite must be refused")
             .to_string();
         assert!(
             err.contains("replaced or modified"),
@@ -8846,6 +9789,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
 
         // Advance the donor to generation 2 and stack lane-b on it.
         fs::write(anchor.join("src/extra.rs"), "pub fn gen2() {}\n").unwrap();
@@ -8861,16 +9805,18 @@ mod tests {
             ],
         );
         provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let common = registered_common_git_dir(&anchor).unwrap();
 
-        // lane-a becomes unreachable: unmounted and locked. GC reads no lease, so
-        // it neither refuses nor can hurt the lane.
+        // lane-a becomes unreachable: unmounted and locked. Because it is locked
+        // in git, Format-3 GC keeps its leased blob pinned so remounting does
+        // not strand lane-a.
         let moved = root.join("lane-a.unmounted");
         fs::rename(&lane_a, &moved).unwrap();
         fs::write(common.join("worktrees/lane-a/locked"), "unmounted\n").unwrap();
         let report = gc_unused_bases(&common).expect("an unverifiable worktree does not stop GC");
-        assert_eq!(report.removed_generations, vec![1]);
-        assert_eq!(report.retained_generations, vec![2]);
+        assert!(report.removed_generations.is_empty(), "{report:?}");
+        assert_eq!(report.retained_generations, vec![1, 2]);
 
         // Mounted again, lane-a still serves the base it was admitted with.
         fs::rename(&moved, &lane_a).unwrap();
@@ -9632,10 +10578,12 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let manifest = entry.join("manifest.json");
         let good = fs::read(&manifest).unwrap();
-        make_tree_writable(&entry);
+        set_dir_mode(&entry, 0o755).unwrap();
+        set_file_writable(&manifest).unwrap();
         let head_of = |lane: &Path| {
             StackedStore::open(lane)
                 .expect("a lane does not read the cache manifest")
@@ -9666,6 +10614,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease_a = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         // donor advances: new commit, new generation
         fs::write(anchor.join("src/more.rs"), "pub fn more() {}\n").unwrap();
         run_git_ok(&anchor, &["add", "."]);
@@ -9680,18 +10629,32 @@ mod tests {
             ],
         );
         let lease_b = provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_ne!(
             published_dir(&anchor, &lease_a),
             published_dir(&anchor, &lease_b)
         );
         let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        // While lane_a holds a live lease on gen 1, Format-3 GC retains both gen 1 and gen 2.
         let rep = gc_unused_bases(&common).unwrap();
+        assert!(rep.removed_generations.is_empty(), "{rep:?}");
+        assert_eq!(rep.retained_generations, vec![1, 2], "{rep:?}");
+        assert!(published_dir(&anchor, &lease_a).is_dir());
+        assert!(published_dir(&anchor, &lease_b).is_dir());
+        StackedStore::open(&lane_a).expect("lane-a kept its leased base after GC");
+        StackedStore::open(&lane_b).expect("lane-b kept its base after GC");
+        // Once lane_a is removed, GC expires its lease and reclaims gen 1 while keeping gen 2.
+        run_git_ok(
+            &anchor,
+            &["worktree", "remove", "--force", lane_a.to_str().unwrap()],
+        );
+        let rep = gc_unused_bases(&common).unwrap();
+        assert_eq!(rep.removed_expired_leases, 1, "{rep:?}");
         assert_eq!(rep.removed_generations, vec![1], "{rep:?}");
         assert_eq!(rep.retained_generations, vec![2], "{rep:?}");
         assert!(!published_dir(&anchor, &lease_a).exists());
         assert!(published_dir(&anchor, &lease_b).is_dir());
-        StackedStore::open(&lane_a).expect("lane-a lost its base after GC");
-        StackedStore::open(&lane_b).expect("lane-b lost its base after GC");
+        StackedStore::open(&lane_b).expect("lane-b still opens after GC");
         // collecting again changes nothing
         let rep = gc_unused_bases(&common).unwrap();
         assert!(rep.removed_generations.is_empty(), "{rep:?}");
@@ -9784,7 +10747,8 @@ mod tests {
             "a failed provision left a base"
         );
         let strays: Vec<_> = fs::read_dir(stack_dir(&canon).parent().unwrap())
-            .unwrap()
+            .into_iter()
+            .flatten()
             .flatten()
             .filter(|e| e.file_name().to_string_lossy().starts_with("stack"))
             .collect();
@@ -9801,6 +10765,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         make_tree_writable(&entry);
         fs::write(entry.join("manifest.json"), vec![b' '; 2 << 20]).unwrap();
@@ -9809,6 +10774,7 @@ mod tests {
             .expect_err("a 2 MiB manifest must be refused, not slurped")
             .to_string();
         assert!(err.contains("larger than"), "unexpected error: {err}");
+        let _ = publish_base_snapshot(&anchor).expect("the bad entry is replaced");
         provision_stacked_worktree(&anchor, &lane_b).expect("the bad entry is replaced");
         assert!(fs::metadata(entry.join("manifest.json")).unwrap().len() < 4096);
         let _ = remove_readonly_tree(&root);
@@ -9853,15 +10819,21 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         corrupt_last_byte(&entry.join("base.sqlite"));
         set_dir_mode(&entry, 0o555).unwrap();
 
-        // lane-a stands on its own clone, so nothing is "leased" in the cache:
-        // the damaged entry is replaced for lane-b and lane-a is unaffected.
+        // In Format 3, the damaged shared blob is replaced for lane-b; lane-a
+        // fails closed on stale stat identity until re-provisioned.
         provision_stacked_worktree(&anchor, &lane_b).expect("a damaged entry is replaced");
         StackedStore::open(&lane_b).expect("the replacement base opens");
-        StackedStore::open(&lane_a).expect("lane-a is unaffected");
+        assert!(
+            StackedStore::open(&lane_a).is_err(),
+            "lane-a fails closed after shared blob replacement"
+        );
+        provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        StackedStore::open(&lane_a).expect("re-provisioned lane-a opens");
         let _ = remove_readonly_tree(&root);
     }
 
@@ -10181,6 +11153,7 @@ mod tests {
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base_dir = lease.base_dir();
+        set_dir_mode(&base_dir, 0o755).unwrap();
         let sqlite = base_dir.join("base.sqlite");
         let hold = base_dir.join("hold.sqlite");
         fs::rename(&sqlite, &hold).unwrap();
@@ -10209,6 +11182,7 @@ mod tests {
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base_dir = lease.base_dir();
+        make_tree_writable(&base_dir);
         let away = root.join("away-stack");
         fs::rename(&base_dir, &away).unwrap();
         std::os::unix::fs::symlink(&away, &base_dir).unwrap();
@@ -10243,7 +11217,14 @@ mod tests {
         let moved = elsewhere.join("bases");
         fs::rename(&bases, &moved).unwrap();
         std::os::unix::fs::symlink(&moved, &bases).unwrap();
-        StackedStore::open(&lane).expect("open names nothing under bases/");
+        // In Format 3, shared blobs live under bases/, so symlinked bases/
+        // must be refused on both open and provision (no links followed).
+        let open_err = StackedStore::open(&lane)
+            .expect_err("opening through a symlinked bases/ must be refused");
+        assert!(
+            format!("{open_err:#}").contains("cannot open the lane's base directory"),
+            "{open_err:#}"
+        );
         let err = provision_stacked_worktree(&anchor, &lane2)
             .expect_err("provisioning through a symlinked bases/ must be refused");
         assert!(
@@ -10351,19 +11332,22 @@ mod tests {
         let _ = remove_readonly_tree(&root);
     }
 
-    /// The donor may be moved or deleted after provision: the lane's base is its
-    /// own clone, and the lease's root check must not need the donor's path.
+    /// A linked donor checkout may be moved or deleted after provision: the
+    /// lane's base lives in the shared CAS store under common_git_dir, so the
+    /// lease's root check must not need the donor's path.
     #[cfg(all(feature = "parse", unix))]
     #[test]
     fn a_lane_still_opens_after_its_donor_checkout_is_moved() {
         let root = temp_repo_dir("lease-donor-moved");
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
+        let donor = add_lane(&anchor, &root, "donor");
+        index_tree(&donor, &["src/svc.go", "src/routes.ts", "src/limits.rs"]);
         let lane = add_lane(&anchor, &root, "lane");
-        provision_stacked_worktree(&anchor, &lane).unwrap();
-        fs::rename(&anchor, root.join("anchor-moved")).unwrap();
+        provision_stacked_worktree(&donor, &lane).unwrap();
+        fs::rename(&donor, root.join("donor-moved")).unwrap();
         assert!(
-            !anchor.exists(),
+            !donor.exists(),
             "fixture: the donor is gone from its old path"
         );
         StackedStore::open(&lane).expect("a lane opens without its donor");
@@ -10388,6 +11372,7 @@ mod tests {
         let sqlite = lease.base_sqlite_path();
         let empty = root.join("empty.sqlite");
         drop(Store::open(&empty).unwrap());
+        make_tree_writable(&lease.base_dir());
         set_file_writable(&sqlite).unwrap();
         fs::remove_file(&sqlite).unwrap();
         fs::copy(&empty, &sqlite).unwrap();
@@ -10418,6 +11403,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let mp = entry.join("manifest.json");
         make_tree_writable(&entry);
@@ -10432,6 +11418,8 @@ mod tests {
             read_base_manifest(&entry).is_err(),
             "fixture: the manifest is legacy"
         );
+        let _ = publish_base_snapshot(&anchor)
+            .expect("a legacy entry is replaced on the first publish, not refused");
         provision_stacked_worktree(&anchor, &lane_b)
             .expect("a legacy entry is replaced on the first provision, not refused");
         assert_eq!(
@@ -10452,16 +11440,20 @@ mod tests {
         let lane1 = add_lane(&anchor, &root, "lane-1");
         let lane2 = add_lane(&anchor, &root, "lane-2");
         let lease = provision_stacked_worktree(&anchor, &lane1).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         corrupt_last_byte(&published_dir(&anchor, &lease).join("base.sqlite"));
         // lane-1 becomes unverifiable (unmounted)
         let away = root.join("lane-1.away");
         fs::rename(&lane1, &away).unwrap();
-        provision_stacked_worktree(&anchor, &lane2)
-            .expect("the damaged entry is replaced; no lane stands on it");
+        provision_stacked_worktree(&anchor, &lane2).expect("the damaged entry is replaced");
         let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
-        gc_unused_bases(&common).expect("GC reads no lease");
+        gc_unused_bases(&common).expect("GC succeeds while lane-1 is away");
         fs::rename(&away, &lane1).unwrap();
-        let s = StackedStore::open(&lane1).expect("lane-1's own base is intact");
+        // In Format 3, replacing the corrupted shared blob changes its inode;
+        // lane-1 fails closed until re-provisioned, after which it opens cleanly.
+        assert!(StackedStore::open(&lane1).is_err());
+        provision_stacked_worktree(&anchor, &lane1).unwrap();
+        let s = StackedStore::open(&lane1).expect("re-provisioned lane-1 opens");
         assert!(!symbol_names(&s, "src/svc.go").is_empty());
         let _ = remove_readonly_tree(&root);
     }
@@ -10478,6 +11470,7 @@ mod tests {
         let lane = add_lane(&anchor, &root, "lane");
         let lane_new = add_lane(&anchor, &root, "lane-new");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let old_entry = published_dir(&anchor, &lease);
         let mut stacked = StackedStore::open(&lane).unwrap();
         let admitted_head = stacked.base_store().latest_generation_head_sha().unwrap();
@@ -10495,22 +11488,27 @@ mod tests {
             ],
         );
         let lease_new = provision_stacked_worktree(&anchor, &lane_new).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_ne!(published_dir(&anchor, &lease_new), old_entry);
         let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        // While `lane` holds a live Format-3 lease on gen 1, GC retains gen 1 so
+        // `lane` can materialize cleanly.
         let report = gc_unused_bases(&common).unwrap();
-        assert_eq!(report.removed_generations, vec![1], "{report:?}");
-        assert!(
-            !old_entry.exists(),
-            "no lease scan: the older entry is collected"
-        );
+        assert!(report.removed_generations.is_empty(), "{report:?}");
+        assert_eq!(report.retained_generations, vec![1, 2], "{report:?}");
+        assert!(old_entry.is_dir(), "leased entry is retained until retired");
         let path = stacked
             .materialize_seeded_store()
-            .expect("the lane owns what it admitted");
+            .expect("the lane materializes its leased base");
         let promoted = Store::open_read_only(&path).unwrap();
         assert_eq!(
             promoted.latest_generation_head_sha().unwrap(),
             admitted_head
         );
+        // Once materialized, `lane`'s lease is retired and GC reclaims gen 1.
+        let report2 = gc_unused_bases(&common).unwrap();
+        assert_eq!(report2.removed_generations, vec![1], "{report2:?}");
+        assert!(!old_entry.exists(), "unreferenced older entry is collected");
         let _ = remove_readonly_tree(&root);
     }
 
@@ -10537,7 +11535,6 @@ mod tests {
         let store = stacked.materialize_seeded_store().unwrap();
         drop(stacked);
         // The interrupted state: the store is placed, the lease is still there.
-        fs::create_dir_all(lease.base_dir()).unwrap();
         fs::write(stack_lease_path(&wt), &lease_bytes).unwrap();
         fs::write(stack_delta_path(&wt), b"stale delta").unwrap();
 
@@ -10564,7 +11561,15 @@ mod tests {
             !stack_lease_path(&wt).exists(),
             "the stale lease is retired"
         );
-        assert!(!lease.base_dir().exists(), "and the private base");
+        let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
+        assert!(
+            !lease_registry_path(&common, &wt).exists(),
+            "the Format-3 lease registry entry is retired"
+        );
+        assert!(
+            lease.base_dir().is_dir(),
+            "the shared CAS blob is not deleted by retiring one lane"
+        );
         assert!(!stack_delta_path(&wt).exists(), "and the delta");
         assert!(store.is_file(), "the store stays");
         let _ = remove_readonly_tree(&root);
@@ -10898,6 +11903,7 @@ mod tests {
             .iter()
             .map(|l| provision_stacked_worktree(&anchor, l).unwrap())
             .collect();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let admitted_head = StackedStore::open(&lanes[0])
             .unwrap()
             .base_store()
@@ -10905,21 +11911,22 @@ mod tests {
             .unwrap();
         let entry = published_dir(&anchor, &leases[0]);
 
-        // lane a: the entry's bytes are corrupted.
-        corrupt_last_byte(&entry.join("base.sqlite"));
-        // lane b: the entry becomes a plain file.
-        // lane c: the whole cache disappears (checked last, after b).
+        // All 3 lanes share the exact same Format-3 CAS blob with zero per-lane copies.
+        assert_eq!(leases[0].base_dir(), leases[1].base_dir());
+        assert_eq!(leases[1].base_dir(), leases[2].base_dir());
         for lane in &lanes {
-            let s = StackedStore::open(lane).expect("a corrupted entry is not read by open");
+            assert!(!stack_dir(&lane.canonicalize().unwrap()).exists());
+            let s = StackedStore::open(lane).expect("healthy shared blob opens");
             assert_eq!(
                 s.base_store().latest_generation_head_sha().unwrap(),
                 admitted_head
             );
         }
+        // Materializing lane a promotes a standalone copy and leaves the shared blob intact for b & c.
         let mut a = StackedStore::open(&lanes[0]).unwrap();
         let path = a
             .materialize_seeded_store()
-            .expect("materialize clones the admitted file");
+            .expect("materialize clones the shared blob");
         assert_eq!(
             Store::open_read_only(&path)
                 .unwrap()
@@ -10928,37 +11935,25 @@ mod tests {
             admitted_head
         );
 
+        // Corrupting the shared blob causes Format-3 open to fail closed on stat identity.
+        corrupt_last_byte(&entry.join("base.sqlite"));
+        assert!(
+            StackedStore::open(&lanes[1]).is_err(),
+            "corrupted shared blob must be refused"
+        );
+
+        // Removing the shared blob directory also fails closed with recovery guidance.
         remove_readonly_tree(&entry).unwrap();
         fs::write(&entry, b"not a directory").unwrap();
-        let mut b =
-            StackedStore::open(&lanes[1]).expect("a file where the entry was changes nothing");
-        assert_eq!(
-            b.base_store().latest_generation_head_sha().unwrap(),
-            admitted_head
-        );
-        let path = b.materialize_seeded_store().unwrap();
-        assert_eq!(
-            Store::open_read_only(&path)
-                .unwrap()
-                .latest_generation_head_sha()
-                .unwrap(),
-            admitted_head
+        assert!(
+            StackedStore::open(&lanes[1]).is_err(),
+            "non-directory where blob was must be refused"
         );
 
         remove_readonly_tree(&bases_dir_of(&anchor)).unwrap();
-        let mut c = StackedStore::open(&lanes[2]).expect("no cache at all changes nothing");
-        assert_eq!(
-            c.base_store().latest_generation_head_sha().unwrap(),
-            admitted_head
-        );
-        assert!(!symbol_names(&c, "src/svc.go").is_empty());
-        let path = c.materialize_seeded_store().unwrap();
-        assert_eq!(
-            Store::open_read_only(&path)
-                .unwrap()
-                .latest_generation_head_sha()
-                .unwrap(),
-            admitted_head
+        assert!(
+            StackedStore::open(&lanes[2]).is_err(),
+            "missing shared CAS store must be refused"
         );
         let _ = remove_readonly_tree(&root);
     }
@@ -10973,22 +11968,19 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
         let key = BaseKey::of_manifest(&manifest).unwrap();
-        let stage = root.join("stage");
         let admit = || {
-            let _ = fs::remove_dir_all(&stage);
-            fs::create_dir_all(&stage).unwrap();
-            admit_published_base(&entry, &key, &manifest, &stage)
+            admit_shared_blob(&entry, &key, &manifest)
                 .map(|_| ())
                 .map_err(|e| format!("{e:#}"))
         };
         admit().expect("an honest entry is admitted");
-        let admitted = fs::metadata(stage.join("base.sqlite")).unwrap();
+        let admitted = fs::metadata(entry.join("base.sqlite")).unwrap();
         {
             use std::os::unix::fs::PermissionsExt;
             assert_eq!(
                 admitted.permissions().mode() & 0o777,
                 0o444,
-                "the clone is 0444"
+                "the shared blob is 0444"
             );
         }
 
@@ -11060,7 +12052,7 @@ mod tests {
         provision_stacked_worktree(&anchor, &lane).expect("re-provisioning replaces a v1 lease");
         let s = StackedStore::open(&lane).unwrap();
         assert_eq!(s.lease().format_version, STACK_FORMAT_VERSION);
-        assert_eq!(STACK_FORMAT_VERSION, 2);
+        assert_eq!(STACK_FORMAT_VERSION, 3);
         let _ = remove_readonly_tree(&root);
     }
 
@@ -11086,13 +12078,14 @@ mod tests {
         assert!(err.contains("writable") && err.contains(hint), "{err}");
         set_file_readonly(&lease.base_sqlite_path()).unwrap();
 
+        make_tree_writable(&lease.base_dir());
         fs::remove_file(lease.base_sqlite_path()).unwrap();
         let err = format!(
             "{:#}",
             StackedStore::open(&lane).expect_err("a missing base")
         );
         assert!(err.contains(hint), "{err}");
-        fs::remove_dir_all(lease.base_dir()).unwrap();
+        remove_readonly_tree(&lease.base_dir()).unwrap();
         let err = format!(
             "{:#}",
             StackedStore::open(&lane).expect_err("a missing stack dir")
@@ -11128,13 +12121,28 @@ mod tests {
             Some(lease.head_sha.as_str())
         );
         drop(store);
-        // A same-content file under another inode is not the admitted file.
+        make_tree_writable(&lease.base_dir());
+        // A same-content copy under another inode opens via sha256 + length verification.
+        let migrated = lease.base_dir().join("migrated.sqlite");
+        fs::copy(&base, &migrated).unwrap();
+        set_file_readonly(&migrated).unwrap();
+        set_file_writable(&base).unwrap();
+        fs::rename(&migrated, &base).unwrap();
+        let reopened = open_lane_base_store(&base)
+            .expect("a same-content copied base opens after inode change");
+        drop(reopened);
+
+        // A modified file under another inode is refused (sha256 mismatch).
         let impostor = lease.base_dir().join("impostor.sqlite");
-        fs::copy(&base, &impostor).unwrap();
+        let mut bytes = fs::read(&base).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&impostor, &bytes).unwrap();
         set_file_readonly(&impostor).unwrap();
+        set_file_writable(&base).unwrap();
         fs::rename(&impostor, &base).unwrap();
         let Err(err) = open_lane_base_store(&base) else {
-            panic!("a swapped base is refused")
+            panic!("a tampered base is refused")
         };
         let err = format!("{err:#}");
         assert!(err.contains("replaced or modified"), "{err}");
@@ -13383,8 +14391,8 @@ mod tests {
         let anchor = root.join("anchor");
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
-        provision_stacked_worktree(&anchor, &lane).unwrap();
-        let base_sqlite = stack_dir(&lane.canonicalize().unwrap()).join(BASE_SQLITE);
+        let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let base_sqlite = lease.base_sqlite_path();
 
         let plain = Store::open_immutable_snapshot(&base_sqlite, None).unwrap();
         let stored = plain
@@ -13535,8 +14543,9 @@ mod tests {
                 "{tag}: stored root = {:?}",
                 store.stored_latest_generation_repo_root()
             );
-            let lease_path = stack_lease_path(lane.canonicalize().unwrap());
-            let res = check_lease_matches_base(&store, &lease, &lease_path);
+            let lane_canon = lane.canonicalize().unwrap();
+            let lease_path = stack_lease_path(&lane_canon);
+            let res = check_lease_matches_base(&store, &lease, &lease_path, &lane_canon);
             assert!(
                 res.is_err(),
                 "{tag}: a base with no recorded root passed the claim check"
@@ -15834,7 +16843,7 @@ pub fn beta() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn semantic_conflicts_unplaced_import_hunk_falls_back_to_file_wide() {
+    fn semantic_conflicts_unplaced_import_hunk_uses_ast_diff_and_fails_closed_on_syntax_error() {
         let root = temp_repo_dir("sem-fallback");
         let anchor = root.join("anchor");
         fs::create_dir_all(anchor.join("src")).unwrap();
@@ -15852,7 +16861,7 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["commit", "-m", "init"]);
         index_tree(&anchor, &["src/shared.rs"]);
 
-        // Branch A edits the top-level import (outside any function symbol span)
+        // Branch A adds a clean top-level import (outside any function symbol span).
         run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
         fs::write(
             anchor.join("src/shared.rs"),
@@ -15860,6 +16869,19 @@ pub fn alpha() -> i32 {
         )
         .unwrap();
         run_git_ok(&anchor, &["commit", "-am", "edit import"]);
+
+        // Branch A-broken adds a top-level import AND a syntax error -> must fail closed.
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a-broken"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            format!(
+                "{}\npub fn broken( {{ {{{{\n",
+                base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;")
+            ),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit import with syntax error"]);
 
         // Branch B edits alpha()
         run_git_ok(&anchor, &["checkout", "main"]);
@@ -15873,21 +16895,352 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["checkout", "main"]);
 
         let store = Store::open(store_path(&anchor)).unwrap();
-        let report =
+        // Clean import addition does not falsely mark untouched alpha() dirty.
+        let clean_report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
+        assert!(clean_report.csr_graph_available);
+        assert_eq!(
+            clean_report.direct_dirty_node_overlap, 0,
+            "clean top-level import hunk must not mark untouched alpha dirty: {clean_report:?}"
+        );
 
-        assert!(report.csr_graph_available);
+        // Non-clean parse with outside-span hunk still fails closed to file-wide marking.
+        let broken_report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a-broken",
+            "branch-b",
+            Some("main"),
+            16,
+        )
+        .unwrap();
+        assert!(broken_report.csr_graph_available);
         assert!(
-            report.direct_dirty_node_overlap >= 1,
-            "unplaced top-level import hunk must fall back to file-wide marking: {report:?}"
+            broken_report.direct_dirty_node_overlap >= 1,
+            "unclean parse with outside-span hunk must fall back to file-wide marking: {broken_report:?}"
         );
         assert!(
-            report
+            broken_report
                 .direct_symbols
                 .iter()
                 .any(|s| s.qualified_name.ends_with("alpha")),
-            "fallback overlap should include alpha: {report:?}"
+            "fallback overlap should include alpha: {broken_report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn top_level_edit_narrows_dirty_symbols_via_ast_filter_when_clean() {
+        let root = temp_repo_dir("sem-narrow-clean");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A adds a top-level import (outside symbol spans -> resolve_hunk_touched_symbols
+        // returns None) and edits alpha(), leaving beta() semantically unchanged.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        let branch_a_src = base_src
+            .replace("use std::fmt;", "use std::fmt;\nuse std::io;")
+            .replace("acc += step * 3 + input;", "acc += step * 7 + input;");
+        fs::write(anchor.join("src/shared.rs"), branch_a_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "top-level import + alpha edit"]);
+
+        // Branch B edits only beta().
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        let branch_b_src =
+            base_src.replace("total += idx * 5 + value;", "total += idx * 9 + value;");
+        fs::write(anchor.join("src/shared.rs"), branch_b_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "beta edit"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let csr = store
+            .open_latest_csr_sidecar()
+            .unwrap()
+            .expect("csr sidecar");
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+        let col_a =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-a").unwrap();
+
+        let dirty_names_a: Vec<&str> = col_a
+            .node_symbols
+            .values()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert!(
+            dirty_names_a.iter().any(|n| n.ends_with("alpha")),
+            "AST-changed alpha must be marked dirty: {dirty_names_a:?}"
+        );
+        assert!(
+            !dirty_names_a.iter().any(|n| n.ends_with("beta")),
+            "AST-unchanged beta must NOT be marked dirty on clean top-level edit: {dirty_names_a:?}"
+        );
+
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.direct_dirty_node_overlap, 0,
+            "disjoint beta edit must not collide with narrowed branch-a: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn top_level_edit_falls_back_to_file_wide_on_unparseable_target() {
+        let root = temp_repo_dir("sem-narrow-parse-fail");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A adds a top-level syntax error so tree-sitter fails to parse cleanly.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-broken"]);
+        let broken_src = format!("use std::io;\nfn broken( {{\n{base_src}");
+        fs::write(anchor.join("src/shared.rs"), broken_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "broken syntax"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let csr = store
+            .open_latest_csr_sidecar()
+            .unwrap()
+            .expect("csr sidecar");
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+        let col =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-broken").unwrap();
+
+        let dirty_names: Vec<&str> = col
+            .node_symbols
+            .values()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert!(
+            dirty_names.iter().any(|n| n.ends_with("alpha"))
+                && dirty_names.iter().any(|n| n.ends_with("beta")),
+            "unparseable target must fail closed to file-wide marking: {dirty_names:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn top_level_edit_falls_back_to_file_wide_without_parse_feature() {
+        use devmap_store::{
+            CsrGraphReader, CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine,
+        };
+        use std::process::Command;
+
+        let root =
+            std::env::temp_dir().join(format!("devmap-stacked-no-parse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&anchor)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "DevMap Test")
+                .env("GIT_AUTHOR_EMAIL", "test@devmap.local")
+                .env("GIT_COMMITTER_NAME", "DevMap Test")
+                .env("GIT_COMMITTER_EMAIL", "test@devmap.local")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_string()
+        };
+
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let alpha_start = base_src.find("pub fn alpha").unwrap() as i64;
+        let beta_start = base_src.find("pub fn beta").unwrap() as i64;
+        let alpha_end = beta_start.saturating_sub(2);
+        let beta_end = base_src.len() as i64;
+
+        let db_path = anchor.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json) VALUES (1, 1.0, ?1, '{}')",
+                rusqlite::params![head_sha],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paths (id, path) VALUES (1, 'src/shared.rs')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+                 VALUES (1, 1, 1, 'rust', '\"Clean\"', '\"TreeSitter\"', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (row_id, file_id, payload_id, valid_from, valid_to)
+                 VALUES (1, 1, 1, 1, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0, 'alpha', 'src/shared.rs::alpha', 'function', ?1, ?2, 1),
+                        (1, 1, 'beta', 'src/shared.rs::beta', 'function', ?3, ?4, 1)",
+                rusqlite::params![alpha_start, alpha_end, beta_start, beta_end],
+            )
+            .unwrap();
+        }
+
+        git(&["checkout", "-b", "branch-top"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;"),
+        )
+        .unwrap();
+        git(&["commit", "-am", "top-level import"]);
+        git(&["checkout", "main"]);
+
+        let file_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs");
+        let alpha_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs::alpha");
+        let beta_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs::beta");
+        let mut writer = CsrGraphWriter::new(1);
+        writer.add_node(CsrNodeRecord {
+            node_id: 0,
+            file_path_hash: file_hash,
+            name_hash: alpha_hash,
+            ..Default::default()
+        });
+        writer.add_node(CsrNodeRecord {
+            node_id: 1,
+            file_path_hash: file_hash,
+            name_hash: beta_hash,
+            ..Default::default()
+        });
+        let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        let col =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-top").unwrap();
+        assert!(
+            col.dirty.contains(0) && col.dirty.contains(1),
+            "without parse feature, top-level edit must fail closed to file-wide marking: dirty={:?}",
+            col.dirty
         );
 
         let _ = remove_readonly_tree(&root);
@@ -16834,5 +18187,267 @@ pub fn beta() -> i32 {
         drop(standalone_store);
         drop(stacked);
         let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn collect_target_dirty_nodes_outside_span_ast_diff_avoids_spurious_dirty_and_fails_closed_on_syntax_error(
+    ) {
+        let root = temp_repo_dir("dirty-outside-span-ast");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    if b > 10 {
+        b - 3
+    } else {
+        b + 3
+    }
+}
+
+pub fn beta(y: i32) -> i32 {
+    y + 1
+}
+";
+        fs::write(root.join("src/lib.rs"), base_src).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        let db_path = root.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let ext = devmap_extract::extract_file("src/lib.rs", base_src);
+        let exts = vec![ext];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &base_sha,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+        let csr = store.open_latest_csr_sidecar().unwrap().unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        // Branch 1: adds a top-level import and a new sibling function without touching alpha or beta.
+        git(&["checkout", "-b", "add-import-and-sibling"]);
+        let branch1_src = format!(
+            "use std::collections::HashMap;\n{base_src}\npub fn gamma(z: i32) -> i32 {{\n    z * 3\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &branch1_src).unwrap();
+        git(&["commit", "-am", "add import and gamma"]);
+
+        // Branch 2: adds a different top-level import and a different new sibling function.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "add-other-sibling"]);
+        let branch2_src = format!(
+            "use std::collections::BTreeSet;\n{base_src}\npub fn delta_fn(w: i32) -> i32 {{\n    w * 4\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &branch2_src).unwrap();
+        git(&["commit", "-am", "add import and delta_fn"]);
+
+        // Branch 3: adds a top-level import AND introduces a syntax error -> must fail closed.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "syntax-error"]);
+        let broken_src = format!("use std::io;\n{base_src}\npub fn broken( {{ {{{{\n");
+        fs::write(root.join("src/lib.rs"), &broken_src).unwrap();
+        git(&["commit", "-am", "broken syntax"]);
+
+        // Branch 4: removes an existing top-level import -> must fail closed.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "remove-import"]);
+        let removed_import_src = base_src.replace("use std::fmt;\n", "");
+        fs::write(root.join("src/lib.rs"), &removed_import_src).unwrap();
+        git(&["commit", "-am", "remove import"]);
+
+        git(&["checkout", "main"]);
+
+        let col1 =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import-and-sibling")
+                .unwrap();
+        assert!(
+            col1.dirty.is_empty(),
+            "adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
+            col1.node_symbols
+        );
+        assert!(col1.declaration_changed.is_empty());
+
+        let col2 =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-other-sibling")
+                .unwrap();
+        assert!(
+            col2.dirty.is_empty(),
+            "second branch adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
+            col2.node_symbols
+        );
+
+        let col_broken =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "syntax-error").unwrap();
+        assert!(
+            !col_broken.dirty.is_empty(),
+            "syntax error with outside-span hunk must fail closed to file-wide dirty marking"
+        );
+        assert_eq!(
+            col_broken.declaration_changed, col_broken.dirty,
+            "fail-closed file-wide fallback must mark all dirty nodes in declaration_changed"
+        );
+
+        let col_removed_import =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "remove-import").unwrap();
+        assert!(
+            !col_removed_import.dirty.is_empty(),
+            "removing a file-scope import must fail closed to file-wide dirty marking"
+        );
+        assert_eq!(
+            col_removed_import.declaration_changed, col_removed_import.dirty,
+            "removed-import fallback must mark all dirty nodes in declaration_changed"
+        );
+
+        drop(csr);
+        drop(store);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn collect_target_dirty_nodes_without_parse_feature_fails_closed_on_outside_span_hunk() {
+        use devmap_store::{
+            CsrGraphReader, CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine,
+        };
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-stacked-noparse-outside-span-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let base_src = "use std::fmt;\n\npub fn alpha() -> i32 {\n    1\n}\n";
+        fs::write(root.join("src/lib.rs"), base_src).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-b", "add-import"]);
+        fs::write(root.join("src/lib.rs"), format!("use std::io;\n{base_src}")).unwrap();
+        git(&["commit", "-am", "add import"]);
+        git(&["checkout", "main"]);
+
+        let db_path = root.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let alpha_start = base_src.find("pub fn alpha").unwrap() as i64;
+        let alpha_end = base_src.len() as i64;
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json) VALUES (1, 1.0, ?1, '{}')",
+                rusqlite::params![&base_sha],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO paths (id, path) VALUES (1, 'src/lib.rs')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+                 VALUES (1, 1, 0, 'rust', '\"Clean\"', '{\"TreeSitter\":{\"grammar\":\"rust\",\"grammar_version\":\"0\"}}', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (row_id, file_id, payload_id, valid_from, valid_to)
+                 VALUES (1, 1, 1, 1, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0, 'alpha', 'src/lib.rs::alpha', 'Function', ?1, ?2, 1)",
+                rusqlite::params![alpha_start, alpha_end],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .latest_symbols_for_file("src/lib.rs")
+                .unwrap()
+                .map(|p| p.rows.len()),
+            Some(1),
+            "test fixture must expose indexed symbol rows"
+        );
+
+        let mut writer = CsrGraphWriter::new(1);
+        writer.add_node(CsrNodeRecord {
+            node_id: 0,
+            file_path_hash: IncrementalDigestEngine::hash_bytes(b"src/lib.rs"),
+            name_hash: IncrementalDigestEngine::hash_bytes(b"src/lib.rs::alpha"),
+            ..Default::default()
+        });
+        let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        let col =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import").unwrap();
+        assert!(
+            col.dirty.contains(0),
+            "--no-default-features must fail closed to file-wide dirty marking on outside-span hunks"
+        );
+        assert_eq!(
+            col.declaration_changed, col.dirty,
+            "--no-default-features must mark all dirty nodes in declaration_changed"
+        );
+
+        drop(csr);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
     }
 }

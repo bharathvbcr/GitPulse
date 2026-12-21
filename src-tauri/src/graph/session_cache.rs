@@ -36,6 +36,12 @@ pub const DEFAULT_VIEWPORT_SLICE_ROWS: usize = 250;
 /// and every block-level window-hash fold to ~391 constant-time operations.
 pub const GRAPH_BLOCK_TARGET_ROWS: usize = 256;
 
+/// Span threshold (in rows) above which a connector is rendered by the frontend
+/// long-connector overlay (`GraphRenderer.drawLongConnectors`) rather than baked
+/// into static strip tiles. Must stay synchronized with `LOOKBACK_ROWS` in
+/// `src/lib/canvas/GraphRenderer.ts`.
+pub const LONG_EDGE_LOOKBACK_ROWS: usize = 60;
+
 /// Mersenne prime `2^61 - 1` for branch-free associative polynomial hashing.
 const POLY_M61: u64 = (1u64 << 61) - 1;
 /// Two independent odd polynomial bases `< POLY_M61`.
@@ -278,12 +284,15 @@ pub fn window_key_from_session(
     finalize_window_key(seq_digest, refs, default_branch, head_id, None)
 }
 
-/// An edge whose child sits above `start_row` (`child_row < start_row`) and
-/// whose target lands inside or crosses past the slice (`target_row >= start_row`).
+/// A non-dangling edge crossing either boundary of a viewport slice:
+/// - top-crossing: `child_row < start_row && target_row >= start_row`, or
+/// - bottom-exiting long or closing: `start_row <= child_row < end_row && target_row >= end_row`
+///   where either `target_row - child_row > LONG_EDGE_LOOKBACK_ROWS` or
+///   `!is_merge && from_lane != to_lane`.
 ///
 /// Supplied by [`SolvedGraphSession::slice`] so `GraphRenderer` can stroke
-/// long-span branch connectors accurately at any scroll offset without holding
-/// the full commit array in the WebView.
+/// long-span branch connectors and hit-test closing descents accurately at any
+/// scroll offset without holding the full commit array in the WebView.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct CrossingEdge {
     pub child_row: usize,
@@ -306,8 +315,9 @@ pub struct CommitGraphSlice {
     pub boundary_active_lanes: Vec<u32>,
     /// Matching palette color indices for `boundary_active_lanes`.
     pub boundary_active_lane_colors: Vec<u32>,
-    /// Non-dangling edges crossing into or through `[start_row .. start_row + rows.len())`
-    /// from rows strictly above `start_row`.
+    /// Non-dangling edges crossing into `[start_row .. start_row + rows.len())`
+    /// from rows strictly above `start_row`, plus bottom-exiting long or closing
+    /// edges starting inside the slice and targeting rows at or below the slice end.
     pub crossing_edges: Vec<CrossingEdge>,
 }
 
@@ -1333,6 +1343,67 @@ impl SolvedGraphSession {
         result
     }
 
+    /// Returns every non-dangling edge crossing either boundary of `[start_row .. end_row)`:
+    /// - all top-crossing edges (`child_row < start_row && target_row >= start_row`), and
+    /// - all bottom-exiting long (`target_row - child_row > LONG_EDGE_LOOKBACK_ROWS`) or
+    ///   closing (`!is_merge && from_lane != to_lane`) edges with
+    ///   `start_row <= child_row < end_row && target_row >= end_row`.
+    ///
+    /// Uses per-block `span_edges` and `block_max_target` summaries and returns
+    /// results sorted deterministically by `(child_row, target_row, from_lane, to_lane)`.
+    pub fn crossing_edges_for_slice(&self, start_row: usize, end_row: usize) -> Vec<CrossingEdge> {
+        let total = self.total_rows;
+        let start = start_row.min(total);
+        let end = end_row.min(total);
+        if start >= end {
+            return Vec::new();
+        }
+
+        let mut result = self.crossing_edges_at(start);
+
+        if end < total {
+            let start_vrow = self.row_origin + start as i64;
+            let end_vrow = self.row_origin + end as i64;
+            if let (Some(lo_block), Some(hi_block)) = (
+                self.block_index_for_vrow(start_vrow),
+                self.block_index_for_vrow(end_vrow - 1),
+            ) {
+                for b in lo_block..=hi_block {
+                    let block = &self.blocks[b];
+                    if block.block_max_target < end_vrow {
+                        continue;
+                    }
+                    for edge in &block.span_edges {
+                        if edge.child_vrow < start_vrow {
+                            continue;
+                        }
+                        if edge.child_vrow >= end_vrow {
+                            break;
+                        }
+                        if edge.target_vrow >= end_vrow {
+                            let span = (edge.target_vrow - edge.child_vrow) as usize;
+                            let is_long = span > LONG_EDGE_LOOKBACK_ROWS;
+                            let is_closing = !edge.is_merge && edge.from_lane != edge.to_lane;
+                            if is_long || is_closing {
+                                result.push(CrossingEdge {
+                                    child_row: (edge.child_vrow - self.row_origin) as usize,
+                                    target_row: (edge.target_vrow - self.row_origin) as usize,
+                                    from_lane: edge.from_lane,
+                                    to_lane: edge.to_lane,
+                                    color_index: edge.color_index,
+                                    is_merge: edge.is_merge,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            result.sort_unstable_by_key(|e| (e.child_row, e.target_row, e.from_lane, e.to_lane));
+        }
+
+        result
+    }
+
     /// Extracts `[start_row .. start_row + count]` with boundary active-lane state
     /// and crossing edges without mutating any solved lane or offset.
     ///
@@ -1494,7 +1565,7 @@ impl SolvedGraphSession {
             }
         }
 
-        let crossing_edges = self.crossing_edges_at(start);
+        let crossing_edges = self.crossing_edges_for_slice(start, end);
         CommitGraphSlice {
             handle: self.handle.clone(),
             start_row: start,
@@ -1913,15 +1984,27 @@ mod tests {
                 assert!(slice.boundary_active_lane_colors.is_empty());
             }
 
-            // Independently compute every non-dangling edge with child < start && target >= start.
+            // Independently compute every non-dangling edge crossing the top boundary
+            // (`child < start && target >= start`) plus bottom-exiting long or closing edges
+            // (`start <= child < expected_end && target >= expected_end`).
             let mut expected_crossing = Vec::new();
-            for (child, row) in full.rows.iter().enumerate().take(start) {
+            for (child, row) in full.rows.iter().enumerate().take(expected_end) {
                 for conn in &row.connections {
                     if conn.is_dangling {
                         continue;
                     }
-                    let target = child + conn.to_row_offset as usize;
-                    if target >= start && target < full.rows.len() {
+                    let offset = conn.to_row_offset as usize;
+                    let target = child + offset;
+                    if target >= full.rows.len() {
+                        continue;
+                    }
+                    let is_top_crossing = child < start && target >= start;
+                    let is_bottom_exiting = child >= start
+                        && target >= expected_end
+                        && offset > 1
+                        && (offset > LONG_EDGE_LOOKBACK_ROWS
+                            || (!conn.is_merge && conn.from_lane != conn.to_lane));
+                    if is_top_crossing || is_bottom_exiting {
                         expected_crossing.push(CrossingEdge {
                             child_row: child,
                             target_row: target,
@@ -2219,6 +2302,210 @@ mod tests {
             shared >= 3,
             "expected at least 3 untouched middle blocks to be Arc-shared (got {shared} of {})",
             updated.block_count()
+        );
+    }
+
+    #[test]
+    fn slice_emits_bottom_exiting_long_and_closing_edges_deterministically() {
+        use crate::graph::LaneConnection;
+
+        let total = 200usize;
+        let mut rows: Vec<VisualCommitRow> = (0..total)
+            .map(|i| VisualCommitRow {
+                id: format!("{i:040x}"),
+                parent_ids: if i + 1 < total {
+                    vec![format!("{:040x}", i + 1)]
+                } else {
+                    Vec::new()
+                },
+                summary: format!("commit {i}"),
+                author_name: "Ada".to_string(),
+                author_email: "ada@example.com".to_string(),
+                timestamp: 1_700_000_000 - i as i64,
+                lane: 0,
+                color_index: 0,
+                active_lanes: vec![0],
+                active_lane_colors: vec![0],
+                connections: if i + 1 < total {
+                    vec![LaneConnection {
+                        from_lane: 0,
+                        to_lane: 0,
+                        to_row_offset: 1,
+                        is_merge: false,
+                        color_index: 0,
+                        is_dangling: false,
+                    }]
+                } else {
+                    Vec::new()
+                },
+                is_merge: false,
+                is_root: i + 1 == total,
+                is_mainline: true,
+                collapsed_run: None,
+                supernode: None,
+            })
+            .collect();
+
+        // Top-crossing edge entering slice [20..80): row 5 -> row 110 (long merge).
+        rows[5].connections.push(LaneConnection {
+            from_lane: 0,
+            to_lane: 1,
+            to_row_offset: 105,
+            is_merge: true,
+            color_index: 1,
+            is_dangling: false,
+        });
+        // Bottom-exiting long closing edge: row 30 -> row 120 (span 90 > 60).
+        rows[30].connections.push(LaneConnection {
+            from_lane: 2,
+            to_lane: 0,
+            to_row_offset: 90,
+            is_merge: false,
+            color_index: 2,
+            is_dangling: false,
+        });
+        // Bottom-exiting long merge edge: row 40 -> row 130 (span 90 > 60).
+        rows[40].connections.push(LaneConnection {
+            from_lane: 0,
+            to_lane: 3,
+            to_row_offset: 90,
+            is_merge: true,
+            color_index: 3,
+            is_dangling: false,
+        });
+        // Bottom-exiting short closing edge: row 70 -> row 90 (span 20 <= 60, closing).
+        rows[70].connections.push(LaneConnection {
+            from_lane: 4,
+            to_lane: 0,
+            to_row_offset: 20,
+            is_merge: false,
+            color_index: 4,
+            is_dangling: false,
+        });
+        // Bottom-exiting short same-lane edge: row 72 -> row 92 (span 20 <= 60, non-closing).
+        // Must NOT be emitted in crossing_edges.
+        rows[72].connections.push(LaneConnection {
+            from_lane: 0,
+            to_lane: 0,
+            to_row_offset: 20,
+            is_merge: false,
+            color_index: 0,
+            is_dangling: false,
+        });
+        // Bottom-exiting short merge edge: row 74 -> row 94 (span 20 <= 60, merge).
+        // Must NOT be emitted in crossing_edges.
+        rows[74].connections.push(LaneConnection {
+            from_lane: 0,
+            to_lane: 5,
+            to_row_offset: 20,
+            is_merge: true,
+            color_index: 5,
+            is_dangling: false,
+        });
+        // Slice-internal closing edge: row 25 -> row 50 (stays inside [20..80)).
+        // Must NOT be emitted in crossing_edges.
+        rows[25].connections.push(LaneConnection {
+            from_lane: 6,
+            to_lane: 0,
+            to_row_offset: 25,
+            is_merge: false,
+            color_index: 6,
+            is_dangling: false,
+        });
+
+        let session = SolvedGraphSession::new(
+            "gh-bottom-exit".to_string(),
+            SessionKey {
+                repo_path: "/r/bottom-exit".to_string(),
+                view_key: 99,
+                graph_token: Some("tok-be".to_string()),
+            },
+            rows,
+        );
+
+        let slice = session.slice(20, 60);
+        assert_eq!(slice.start_row, 20);
+        assert_eq!(slice.rows.len(), 60);
+
+        let expected = vec![
+            // Top-crossing long merge
+            CrossingEdge {
+                child_row: 5,
+                target_row: 110,
+                from_lane: 0,
+                to_lane: 1,
+                color_index: 1,
+                is_merge: true,
+            },
+            // Top-crossing unit edge from row 19 -> row 20
+            CrossingEdge {
+                child_row: 19,
+                target_row: 20,
+                from_lane: 0,
+                to_lane: 0,
+                color_index: 0,
+                is_merge: false,
+            },
+            // Bottom-exiting long closing edge
+            CrossingEdge {
+                child_row: 30,
+                target_row: 120,
+                from_lane: 2,
+                to_lane: 0,
+                color_index: 2,
+                is_merge: false,
+            },
+            // Bottom-exiting long merge edge
+            CrossingEdge {
+                child_row: 40,
+                target_row: 130,
+                from_lane: 0,
+                to_lane: 3,
+                color_index: 3,
+                is_merge: true,
+            },
+            // Bottom-exiting short closing edge
+            CrossingEdge {
+                child_row: 70,
+                target_row: 90,
+                from_lane: 4,
+                to_lane: 0,
+                color_index: 4,
+                is_merge: false,
+            },
+        ];
+        assert_eq!(slice.crossing_edges, expected);
+
+        // Also verify start_row == 0 still emits bottom-exiting long/closing edges.
+        let top_slice = session.slice(0, 60);
+        assert_eq!(
+            top_slice.crossing_edges,
+            vec![
+                CrossingEdge {
+                    child_row: 5,
+                    target_row: 110,
+                    from_lane: 0,
+                    to_lane: 1,
+                    color_index: 1,
+                    is_merge: true,
+                },
+                CrossingEdge {
+                    child_row: 30,
+                    target_row: 120,
+                    from_lane: 2,
+                    to_lane: 0,
+                    color_index: 2,
+                    is_merge: false,
+                },
+                CrossingEdge {
+                    child_row: 40,
+                    target_row: 130,
+                    from_lane: 0,
+                    to_lane: 3,
+                    color_index: 3,
+                    is_merge: true,
+                },
+            ]
         );
     }
 }

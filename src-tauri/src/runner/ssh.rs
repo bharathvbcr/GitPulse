@@ -365,6 +365,25 @@ pub fn reattach_command(tmux: &str, sid: &str) -> Result<String, RunnerRefusal> 
     ))
 }
 
+/// The remote command for a runner's persistent `waylode-ptyd connect` bridge.
+/// Validates that `waylode_ptyd` is an absolute single-line path and POSIX-quotes
+/// it through [`sh_quote`], ensuring `$HOME/.waylode-runner/ptyd` exists before
+/// execing `waylode-ptyd connect --dir "$HOME/.waylode-runner/ptyd"`.
+pub fn ptyd_connect_command(waylode_ptyd: &str) -> Result<String, RunnerRefusal> {
+    if !waylode_ptyd.starts_with('/') || !is_remote_text(waylode_ptyd) {
+        return Err(RunnerRefusal::new(
+            Code::RunnerNotReady,
+            "The recorded waylode-ptyd path is empty, not absolute, or holds a line break.",
+        ));
+    }
+    let quoted_bin = sh_quote(waylode_ptyd)?;
+    Ok(format!(
+        "umask 077 && mkdir -p \"$HOME/{}/ptyd\" && exec {quoted_bin} connect --dir \"$HOME/{}/ptyd\"",
+        wire::RUNNER_DIR,
+        wire::RUNNER_DIR,
+    ))
+}
+
 /// What one ssh call came back with.
 #[derive(Debug)]
 pub struct Run {
@@ -527,6 +546,31 @@ pub fn run(
         status: out.status_code,
         stdout: out.stdout,
         stderr: stderr_tail(&out.stderr),
+    })
+}
+
+/// Spawns a long-lived clean-pipe `ssh` child (stdin/stdout/stderr piped) with
+/// all `GITPULSE_*`, `WAYLODE_*`, and [`crate::runner::launch::STRIPPED_ENV`]
+/// variables scrubbed and spawned under `procguard::LockedSpawn`.
+pub fn spawn_stream(env: &SshEnv, argv: &[String]) -> Result<std::process::Child, RunnerRefusal> {
+    use crate::procguard::LockedSpawn as _;
+    use std::process::Stdio;
+
+    if !env.available() {
+        return Err(RunnerRefusal::new(
+            Code::SshUnavailable,
+            "/usr/bin/ssh is not available here, so remote runners cannot be used.",
+        ));
+    }
+    let mut cmd = command(env, argv);
+    cmd.stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    cmd.spawn_locked().map_err(|error| {
+        RunnerRefusal::new(
+            Code::RunnerUnreachable,
+            format!("ssh stream could not start: {error}"),
+        )
     })
 }
 

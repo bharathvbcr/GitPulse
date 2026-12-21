@@ -112,6 +112,7 @@ export interface CommitSessionContext {
   transcriptPath?: string | null;
   summary?: string | null;
 }
+export type { CommitSessionSelection } from "../commit/sessionAttribution";
 import {
   ACTIVATION_FRESH_MS,
   createHydrationController,
@@ -940,12 +941,19 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       allowSecrets: boolean = false,
       noVerify: boolean = false,
       sessionContext?: CommitSessionContext | null,
+      target?: { fixupTarget?: string | null; squashTarget?: string | null } | null,
     ) => {
+      const fixupTarget = target?.fixupTarget ?? undefined;
+      const squashTarget = target?.squashTarget ?? undefined;
       const label = message.trim()
         ? message.split("\n")[0].slice(0, 80)
-        : amend
-          ? "amend (--no-edit)"
-          : "";
+        : fixupTarget
+          ? `fixup! ${fixupTarget.slice(0, 8)}`
+          : squashTarget
+            ? `squash! ${squashTarget.slice(0, 8)}`
+            : amend
+              ? "amend (--no-edit)"
+              : "";
       return runMutating("commit", label, (path) =>
         invokeFn("cmd_commit", {
           repoPath: path,
@@ -954,6 +962,8 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
           allowSecrets,
           noVerify,
           ...(sessionContext ? { sessionContext } : {}),
+          ...(fixupTarget ? { fixupTarget } : {}),
+          ...(squashTarget ? { squashTarget } : {}),
         }),
       );
     },
@@ -1028,9 +1038,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false) =>
+    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
       runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit }),
+        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
       ),
     revertCommits: async (commits: string[], noCommit = false) =>
       runMutating("revert", commits.join(", "), (path) =>
@@ -1407,9 +1417,18 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         ontoCommit,
       });
     },
-    rebaseInteractive: (ontoCommit: string, steps: RebaseStep[]) =>
+    rebaseInteractive: (
+      ontoCommit: string,
+      steps: RebaseStep[],
+      updateRefs: boolean = false,
+    ) =>
       runMutating("rebase", ontoCommit, (path) =>
-        invokeFn("cmd_rebase_interactive", { repoPath: path, ontoCommit, steps }),
+        invokeFn("cmd_rebase_interactive", {
+          repoPath: path,
+          ontoCommit,
+          steps,
+          ...(updateRefs ? { updateRefs } : {}),
+        }),
       ),
     mergeBranch: async (branchName: string, mode: MergeMode = "default") =>
       runMutating(mode === "squash" ? "merge-squash" : "merge", branchName, (path) =>
