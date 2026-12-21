@@ -133,7 +133,7 @@
   import { sessionCountLabel, sessionIsLive, sessionListCommand, sessionListNotice, sessionStatusLabel } from "../terminal/sessionList";
   import { forgetEndedTail } from "../terminal/endedBuffer";
   import { panelTabCounts } from "../terminal/panelTabCounts";
-  import { activityAttentionLabel, activityToAgentStatus, sessionActivity } from "../terminal/sessionActivity";
+  import { activityAttentionLabel, activityToAgentStatus, sessionActivity, isTerminalReplyOnly } from "../terminal/sessionActivity";
   import { scrollbackSnapshots } from "../terminal/scrollbackSnapshot";
   import { createPrewarmLedger, pageWarmCount, whenIdle, PREWARM_GAP_MS, PREWARM_SETTLE_MAX_MS, PREWARM_START_DELAY_MS } from "../terminal/prewarm";
   import { hasRenderedBox } from "../terminal/viewControls";
@@ -898,7 +898,9 @@
   });
 
   function handlePanePtyInput(sourceTabId: string, data: string, binary: boolean) {
-    if (!broadcastInput || !splitRoot) return;
+    // xterm's own focus, cursor, attribute and mouse reports answer the program
+    // in this pane; typed into another pane's program they are stray input.
+    if (!broadcastInput || !splitRoot || binary || isTerminalReplyOnly(data)) return;
     for (const targetId of broadcastTargets) {
       if (targetId === sourceTabId) continue;
       sessions[targetId]?.sendRawInput(data, binary);

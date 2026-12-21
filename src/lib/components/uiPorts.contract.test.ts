@@ -32,3 +32,11 @@ describe("Mavi approval shortcuts", () => {
     expect(read("mavi/MaviPane.svelte")).toMatch(/<MaviTimeline\s+\{focused\}/);
   });
 });
+
+describe("split broadcast input", () => {
+  it("does not copy one pane's terminal replies or binary reports into the others", () => {
+    const panel = read("TerminalPanel.svelte");
+    const fanOut = between(panel, "function handlePanePtyInput(", "let recipeBranchSeq");
+    expect(fanOut).toMatch(/binary \|\| isTerminalReplyOnly\(data\)\) return;/);
+  });
+});
