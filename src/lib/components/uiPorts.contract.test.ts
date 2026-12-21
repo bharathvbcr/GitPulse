@@ -112,3 +112,10 @@ describe("workspace import list keys", () => {
     expect(modal).toContain("(`${mcp.source}\\u0000${mcp.name}\\u0000${mcp.command}`)");
   });
 });
+
+describe("terminal font family change", () => {
+  it("refits the grid to the new cell size", () => {
+    const session = read("TerminalSession.svelte");
+    expect(between(session, "function applyTheme()", "appliedTheme = next;")).toContain('refitAfterMetricsChange("font")');
+  });
+});

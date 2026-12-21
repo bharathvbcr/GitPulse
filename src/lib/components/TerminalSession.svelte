@@ -894,12 +894,15 @@
     );
   }
 
+  // A new font family changes the cell size without changing the box, which no
+  // resize observer reports, so it asks for the refit itself.
   function applyTheme() {
     if (!term) return;
     const nextFont = resolvedTermFontFamily();
     const fontChanged = term.options.fontFamily !== nextFont;
     if (fontChanged) {
       term.options.fontFamily = nextFont;
+      refitAfterMetricsChange("font");
     }
     const next = termTheme();
     if (sameTheme(appliedTheme, next)) {
