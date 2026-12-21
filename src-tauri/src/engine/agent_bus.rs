@@ -7309,6 +7309,7 @@ fn merge_file_claims_into_radar_holders(
     struct GroupedFileClaim {
         session_id: Option<String>,
         paths: BTreeSet<String>,
+        symbols: BTreeSet<String>,
         ts_ms: u64,
     }
 
@@ -7330,9 +7331,16 @@ fn merge_file_claims_into_radar_holders(
             .or_insert_with(|| GroupedFileClaim {
                 session_id: fc.session_id.clone(),
                 paths: BTreeSet::new(),
+                symbols: BTreeSet::new(),
                 ts_ms: fc.ts_ms,
             });
         entry.paths.insert(fc.path);
+        for raw_symbol in fc.claimed_symbols {
+            let trimmed = raw_symbol.trim();
+            if !trimmed.is_empty() {
+                entry.symbols.insert(trimmed.to_string());
+            }
+        }
         entry.ts_ms = entry.ts_ms.max(fc.ts_ms);
     }
 
@@ -7343,6 +7351,7 @@ fn merge_file_claims_into_radar_holders(
         let GroupedFileClaim {
             session_id,
             paths,
+            symbols,
             ts_ms,
         } = group;
         let lane_agent_from_run = holder_id.strip_prefix("run:lane:").map(str::to_string);
@@ -7356,6 +7365,12 @@ fn merge_file_claims_into_radar_holders(
             let mut merged: BTreeSet<String> = existing.claimed_files.iter().cloned().collect();
             merged.extend(paths);
             existing.claimed_files = merged.into_iter().collect();
+            if !symbols.is_empty() {
+                let mut merged_symbols: BTreeSet<String> =
+                    existing.claimed_symbols.iter().cloned().collect();
+                merged_symbols.extend(symbols);
+                existing.claimed_symbols = merged_symbols.into_iter().collect();
+            }
             continue;
         }
         holders.push(AgentLaneClaim {
@@ -7364,7 +7379,7 @@ fn merge_file_claims_into_radar_holders(
             worktree_path: Some(wt_key),
             sparse_cone: Vec::new(),
             claimed_files: paths.into_iter().collect(),
-            claimed_symbols: Vec::new(),
+            claimed_symbols: symbols.into_iter().collect(),
             updated_at_ms: ts_ms,
             expires_at_ms: None,
             owner_pid: None,
@@ -7714,6 +7729,11 @@ fn scan_parallel_agent_radar_internal(
         Some((csr, _)) => compute_semantic_conflicts(&overlays, csr),
         None => Vec::new(),
     };
+    crate::engine::research_runtime::on_worktree_radar_semantic_scan(
+        &anchor_path,
+        &overlays,
+        csr_opt.as_ref().map(|(csr, _)| csr),
+    );
     if semantic_conflicts.len() > MAX_RADAR_CONFLICTS_PER_LAYER {
         semantic_conflicts.truncate(MAX_RADAR_CONFLICTS_PER_LAYER);
         truncated = true;
@@ -8765,6 +8785,14 @@ pub fn evaluate_launch_preflight(
                 map_candidate_scope_to_csr_nodes(&anchor_path, &candidate_files, &candidate_symbols)
             {
                 if !cand_bits.is_empty() {
+                    crate::engine::research_runtime::on_worktree_preflight_semantic_scan(
+                        &anchor_path,
+                        checkout_ref,
+                        req.target_branch.as_deref(),
+                        &cand_bits,
+                        &overlays,
+                        csr,
+                    );
                     let cand_vec = cand_bits.to_vec();
                     let cand_label = req
                         .target_branch
@@ -15401,5 +15429,96 @@ mod tests {
                 "expected all 6 conflicting pairs at {total_branches} branches, got {conflicts:?}"
             );
         }
+    }
+
+    #[test]
+    fn merge_file_claims_into_radar_holders_preserves_claimed_symbols() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        fs::create_dir_all(&root).unwrap();
+        let git_in = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .args(args)
+                .current_dir(&root)
+                .status()
+                .expect("spawn git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        git_in(&["init", "-b", "main"]);
+        git_in(&["config", "user.email", "test@example.com"]);
+        git_in(&["config", "user.name", "Test"]);
+        fs::write(root.join("lib.rs"), "pub fn alpha() {}\n").unwrap();
+        git_in(&["add", "."]);
+        git_in(&["commit", "-m", "init"]);
+        crate::test_support::trust_repo(&root);
+
+        let now = crate::insights::claims::now_ms();
+        let claims_file = root.join(".git/gitpulse/file-claims.jsonl");
+        fs::create_dir_all(claims_file.parent().unwrap()).unwrap();
+        let row_new = serde_json::json!({
+            "v": 1,
+            "source": "declared",
+            "session_id": null,
+            "run_id": "run-sym-new",
+            "path": "lib.rs",
+            "worktree": root.to_string_lossy(),
+            "ts_ms": now,
+            "cwd": null,
+            "claimed_symbols": ["auth::verify", "session::refresh"]
+        });
+        let row_existing = serde_json::json!({
+            "v": 1,
+            "source": "declared",
+            "session_id": null,
+            "run_id": "lane:agent-existing",
+            "path": "other.rs",
+            "worktree": root.to_string_lossy(),
+            "ts_ms": now,
+            "cwd": null,
+            "claimed_symbols": ["billing::charge"]
+        });
+        fs::write(&claims_file, format!("{}\n{}\n", row_new, row_existing)).unwrap();
+
+        let existing_holder = AgentLaneClaim {
+            agent_id: "agent-existing".to_string(),
+            branch: "main".to_string(),
+            worktree_path: Some(root.to_string_lossy().into_owned()),
+            sparse_cone: Vec::new(),
+            claimed_files: vec!["existing.rs".to_string()],
+            claimed_symbols: vec!["core::init".to_string()],
+            updated_at_ms: now,
+            expires_at_ms: None,
+            owner_pid: None,
+            owner_proc_start_ns: None,
+            owner_proc_identity: None,
+            session_id: None,
+        };
+        let mut scan_errors = Vec::new();
+        let merged = merge_file_claims_into_radar_holders(
+            &root,
+            &[existing_holder],
+            &[],
+            &mut scan_errors,
+            &root,
+        );
+        assert!(scan_errors.is_empty(), "{scan_errors:?}");
+
+        let new_holder = merged
+            .iter()
+            .find(|h| h.agent_id == "run:run-sym-new")
+            .expect("new holder created from file-claims.jsonl");
+        assert_eq!(
+            new_holder.claimed_symbols,
+            vec!["auth::verify", "session::refresh"]
+        );
+
+        let updated_existing = merged
+            .iter()
+            .find(|h| h.agent_id == "agent-existing")
+            .expect("existing holder preserved");
+        assert_eq!(
+            updated_existing.claimed_symbols,
+            vec!["billing::charge", "core::init"]
+        );
     }
 }

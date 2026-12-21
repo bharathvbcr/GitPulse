@@ -504,17 +504,22 @@ pub fn resolve_cell_colors_and_style(cell: &Cell) -> (CellStyle, RgbColor) {
     (style, bg)
 }
 
-/// A contiguous UTF-8 byte span sharing identical [`CellStyle`] within a [`StyledRow`].
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StyledSpan {
-    pub byte_range: Range<usize>,
-    pub style: CellStyle,
-}
+/// Fallback monospace cell width in pixels before GPUI font metrics are measured.
+pub const DEFAULT_CELL_WIDTH_PX: f32 = 8.0;
+/// Fallback monospace cell height in pixels before GPUI font metrics are measured.
+pub const DEFAULT_CELL_HEIGHT_PX: f32 = 16.0;
 
-impl StyledSpan {
-    pub fn byte_len(&self) -> usize {
-        self.byte_range.end - self.byte_range.start
-    }
+/// A single occupied terminal cell ready for per-cell glyph shaping and placement.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StyledCell {
+    /// 0-based grid column of this cell's leading origin.
+    pub col: usize,
+    /// True when this cell occupies two terminal columns (`Flags::WIDE_CHAR`).
+    pub is_wide: bool,
+    /// Full UTF-8 grapheme text (`cell.c` plus any zero-width combining/ZWJ scalars).
+    pub text: String,
+    /// Resolved foreground color and text decorations/weight/style.
+    pub style: CellStyle,
 }
 
 /// A contiguous horizontal background quad for cells whose effective background
@@ -526,42 +531,11 @@ pub struct BackgroundRun {
     pub color: RgbColor,
 }
 
-/// Kind of a column-anchored text run within a [`StyledRow`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TextRunKind {
-    /// Contiguous single-width cells (width 1, no zero-width combining marks).
-    /// Shaped in a single `shape_line` call with `force_width: Some(px(cell_w))`.
-    SingleWidth,
-    /// A single cell containing a `WIDE_CHAR` (2 columns) or zero-width combining
-    /// cluster (1 or 2 columns), painted at its exact grid column origin.
-    AnchoredCluster,
-}
-
-/// A column-anchored text run within a [`StyledRow`] that preserves exact grid
-/// column offsets across `WIDE_CHAR_SPACER` cells and zero-width clusters.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct AnchoredTextRun {
-    /// Starting 0-based grid column where this run must be painted.
-    pub start_col: usize,
-    /// Number of grid columns spanned by this run (`2` for wide glyphs, `1` for
-    /// single-width combining clusters, or the number of cells for `SingleWidth`).
-    pub col_len: usize,
-    /// UTF-8 text for this run.
-    pub text: String,
-    /// Contiguous same-style spans with byte ranges relative to `self.text`.
-    pub spans: Vec<StyledSpan>,
-    /// Shaping mode for this run.
-    pub kind: TextRunKind,
-}
-
 /// One visible viewport row in a unified styled snapshot.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StyledRow {
-    pub text: String,
-    pub spans: Vec<StyledSpan>,
+    pub cells: Vec<StyledCell>,
     pub bg_runs: Vec<BackgroundRun>,
-    /// Column-anchored text runs preserving `WIDE_CHAR_SPACER` column offsets.
-    pub runs: Vec<AnchoredTextRun>,
 }
 
 /// Semantic kind of a highlight overlay rectangle.
@@ -620,27 +594,12 @@ pub struct TerminalPaneState {
     pub ime: ImeCompositionState,
     scanner: ReplyScanner,
     pub frame_probe: FrameProbe,
-    /// Measured monospace cell width in logical pixels (updated in `prepaint`).
     pub cell_width_px: f32,
-    /// Measured monospace cell line height in logical pixels (updated in `prepaint`).
     pub cell_height_px: f32,
     /// Optional status banner (e.g. attach output-loss or session-ended notice).
     pub session_status: Option<String>,
     /// True once the attached daemon session has ended or disconnected.
     pub session_ended: bool,
-}
-
-/// Default fallback cell width in logical pixels before GPUI `TextSystem` measurement.
-pub const DEFAULT_CELL_WIDTH_PX: f32 = 8.0;
-/// Default fallback cell height in logical pixels before GPUI `TextSystem` measurement.
-pub const DEFAULT_CELL_HEIGHT_PX: f32 = 16.0;
-
-fn rounded_cell_px(value: f32, fallback: u32) -> u32 {
-    if value.is_finite() && value > 0.0 {
-        (value.round() as u32).max(1)
-    } else {
-        fallback.max(1)
-    }
 }
 
 impl TerminalPaneState {
@@ -669,21 +628,29 @@ impl TerminalPaneState {
         }
     }
 
-    /// Updates the measured floating-point cell dimensions if both values are
-    /// finite and strictly positive.
-    pub fn set_cell_metrics(&mut self, cell_width_px: f32, cell_height_px: f32) {
-        if cell_width_px.is_finite()
-            && cell_width_px > 0.0
-            && cell_height_px.is_finite()
-            && cell_height_px > 0.0
-        {
-            self.cell_width_px = cell_width_px;
-            self.cell_height_px = cell_height_px;
-        }
-    }
-
     pub fn core(&self) -> &VtCore {
         &self.core
+    }
+
+    /// Updates the measured floating-point monospace cell dimensions.
+    ///
+    /// Ignores non-finite or non-positive measurements and returns `true` when
+    /// either dimension changed.
+    pub fn set_cell_metrics(&mut self, cell_width_px: f32, cell_height_px: f32) -> bool {
+        if !cell_width_px.is_finite()
+            || !cell_height_px.is_finite()
+            || cell_width_px <= 0.0
+            || cell_height_px <= 0.0
+        {
+            return false;
+        }
+        let width = cell_width_px.max(1.0);
+        let height = cell_height_px.max(1.0);
+        let changed = self.cell_width_px.to_bits() != width.to_bits()
+            || self.cell_height_px.to_bits() != height.to_bits();
+        self.cell_width_px = width;
+        self.cell_height_px = height;
+        changed
     }
 
     pub fn scrollback_limit(&self) -> usize {
@@ -915,9 +882,6 @@ impl TerminalPaneState {
     }
 
     /// Returns the 1-based cursor, dimensions, and theme colors for PTY query replies.
-    ///
-    /// Rounds floating-point measured cell dimensions to positive integers so
-    /// XTWINOPS `CSI 14 t` and `CSI 16 t` replies report accurate pixel sizes.
     pub fn query_context(&self) -> QueryContext {
         let (row, col) = self.cursor_point();
         QueryContext {
@@ -925,8 +889,8 @@ impl TerminalPaneState {
             cursor_col_1based: col + 1,
             rows: self.rows(),
             cols: self.cols(),
-            cell_width_px: rounded_cell_px(self.cell_width_px, DEFAULT_CELL_WIDTH_PX as u32),
-            cell_height_px: rounded_cell_px(self.cell_height_px, DEFAULT_CELL_HEIGHT_PX as u32),
+            cell_width_px: self.cell_width_px,
+            cell_height_px: self.cell_height_px,
             ..QueryContext::default()
         }
     }
@@ -1349,11 +1313,13 @@ impl TerminalPaneState {
             let grid_line = (r as i32) - offset_i32;
             let row = &grid[Line(grid_line)];
 
-            // 1. Collect contiguous non-default background quads across all columns,
-            //    keeping wide-glyph spacer columns aligned with their leading cell.
+            // 1. Collect contiguous non-default background quads, occupied per-cell
+            //    glyph entries, and clean AccessKit text in a single pass across all
+            //    columns, keeping wide-glyph spacer columns aligned with their leading cell.
             let mut bg_runs: Vec<BackgroundRun> = Vec::new();
+            let mut cells: Vec<StyledCell> = Vec::new();
+            let mut a11y_row = String::new();
             let mut prev_wide_bg: Option<RgbColor> = None;
-            let mut last_text_col: Option<usize> = None;
 
             for col in 0..screen_cols {
                 let cell = &row[Column(col)];
@@ -1408,128 +1374,37 @@ impl TerminalPaneState {
                 }
 
                 if !second_half && !margin_blank {
-                    let has_glyph = cell.c != ' ' && cell.c != '\t';
+                    let base_ch = if cell.c == '\t' || cell.c == '\0' {
+                        ' '
+                    } else {
+                        cell.c
+                    };
+                    a11y_row.push(base_ch);
+                    if let Some(extra) = cell.zerowidth() {
+                        a11y_row.extend(extra.iter());
+                    }
+
+                    let has_glyph = base_ch != ' ';
                     let has_zw = cell.zerowidth().is_some();
                     let has_decor = style.underline || style.strikeout;
                     if has_glyph || has_zw || has_decor {
-                        last_text_col = Some(col);
-                    }
-                }
-            }
-
-            // 2. Build UTF-8 row text, contiguous same-style spans, and column-anchored
-            //    runs up to last_text_col. `WIDE_CHAR_SPACER` cells are omitted from text
-            //    and `a11y_lines` while their column offsets are preserved in `runs`.
-            let mut text = String::new();
-            let mut spans: Vec<StyledSpan> = Vec::new();
-            let mut runs: Vec<AnchoredTextRun> = Vec::new();
-            if let Some(end_col) = last_text_col {
-                for col in 0..=end_col {
-                    let cell = &row[Column(col)];
-                    let second_half = cell.flags.contains(Flags::WIDE_CHAR_SPACER)
-                        && col > 0
-                        && row[Column(col - 1)].flags.contains(Flags::WIDE_CHAR);
-                    let margin_blank = cell.flags.contains(Flags::LEADING_WIDE_CHAR_SPACER)
-                        && col + 1 == screen_cols;
-                    if second_half || margin_blank {
-                        continue;
-                    }
-
-                    let (style, _bg) = resolve_cell_colors_and_style(cell);
-                    let ch = if cell.c == '\t' { ' ' } else { cell.c };
-                    let extra = cell.zerowidth();
-
-                    let start_byte = text.len();
-                    text.push(ch);
-                    if let Some(zw) = extra {
-                        text.extend(zw.iter());
-                    }
-                    let end_byte = text.len();
-
-                    if let Some(last) = spans.last_mut() {
-                        if last.style == style && last.byte_range.end == start_byte {
-                            last.byte_range.end = end_byte;
-                        } else {
-                            spans.push(StyledSpan {
-                                byte_range: start_byte..end_byte,
-                                style,
-                            });
+                        let mut text = String::new();
+                        text.push(base_ch);
+                        if let Some(extra) = cell.zerowidth() {
+                            text.extend(extra.iter());
                         }
-                    } else {
-                        spans.push(StyledSpan {
-                            byte_range: start_byte..end_byte,
+                        cells.push(StyledCell {
+                            col,
+                            is_wide: cell.flags.contains(Flags::WIDE_CHAR),
+                            text,
                             style,
                         });
                     }
-
-                    let is_wide = cell.flags.contains(Flags::WIDE_CHAR);
-                    let has_zw = extra.is_some_and(|zw| !zw.is_empty());
-                    if is_wide || has_zw {
-                        let mut cluster_text = String::with_capacity(end_byte - start_byte);
-                        cluster_text.push(ch);
-                        if let Some(zw) = extra {
-                            cluster_text.extend(zw.iter());
-                        }
-                        let cluster_len = cluster_text.len();
-                        runs.push(AnchoredTextRun {
-                            start_col: col,
-                            col_len: if is_wide { 2 } else { 1 },
-                            text: cluster_text,
-                            spans: vec![StyledSpan {
-                                byte_range: 0..cluster_len,
-                                style,
-                            }],
-                            kind: TextRunKind::AnchoredCluster,
-                        });
-                    } else if let Some(last_run) = runs.last_mut().filter(|run| {
-                        run.kind == TextRunKind::SingleWidth && run.start_col + run.col_len == col
-                    }) {
-                        let run_start_byte = last_run.text.len();
-                        last_run.text.push(ch);
-                        let run_end_byte = last_run.text.len();
-                        last_run.col_len += 1;
-                        if let Some(last_span) = last_run.spans.last_mut() {
-                            if last_span.style == style
-                                && last_span.byte_range.end == run_start_byte
-                            {
-                                last_span.byte_range.end = run_end_byte;
-                            } else {
-                                last_run.spans.push(StyledSpan {
-                                    byte_range: run_start_byte..run_end_byte,
-                                    style,
-                                });
-                            }
-                        } else {
-                            last_run.spans.push(StyledSpan {
-                                byte_range: run_start_byte..run_end_byte,
-                                style,
-                            });
-                        }
-                    } else {
-                        let mut run_text = String::new();
-                        run_text.push(ch);
-                        let run_len = run_text.len();
-                        runs.push(AnchoredTextRun {
-                            start_col: col,
-                            col_len: 1,
-                            text: run_text,
-                            spans: vec![StyledSpan {
-                                byte_range: 0..run_len,
-                                style,
-                            }],
-                            kind: TextRunKind::SingleWidth,
-                        });
-                    }
                 }
             }
 
-            a11y_lines.push(text.trim_end_matches(' ').to_owned());
-            styled_rows.push(StyledRow {
-                text,
-                spans,
-                bg_runs,
-                runs,
-            });
+            a11y_lines.push(a11y_row.trim_end_matches(' ').to_owned());
+            styled_rows.push(StyledRow { cells, bg_runs });
         }
 
         // 3. Collect highlight rectangles clamped to visible rows and wide-glyph boundaries.
@@ -1776,7 +1651,7 @@ mod tests {
     }
 
     #[test]
-    fn styled_snapshot_resolves_ansi16_256_truecolor_and_sgr_span_batching() {
+    fn styled_snapshot_resolves_ansi16_256_truecolor_and_per_cell_entries() {
         let mut pane = TerminalPaneState::new(6, 60, false, Some(200));
         // Row 0: ANSI 16 Red fg + Green bg, then 256-color index 196 (cube red) + grayscale 240,
         // then 24-bit RGB truecolor fg (12, 34, 56) & bg (78, 90, 123).
@@ -1790,16 +1665,18 @@ mod tests {
 
         let snap = pane.styled_viewport_snapshot();
 
-        // Row 0 checks: 3 contiguous spans ("RED", "C256", "RGB") and 3 background runs.
+        // Row 0 checks: 10 per-cell entries with exact columns and resolved colors, plus 3 background runs.
         let r0 = &snap.rows[0];
-        assert_eq!(r0.text, "REDC256RGB");
-        assert_eq!(r0.spans.len(), 3);
-        assert_eq!(&r0.text[r0.spans[0].byte_range.clone()], "RED");
-        assert_eq!(r0.spans[0].style.fg, ANSI_16_PALETTE[1]);
-        assert_eq!(&r0.text[r0.spans[1].byte_range.clone()], "C256");
-        assert_eq!(r0.spans[1].style.fg, resolve_indexed_color(196));
-        assert_eq!(&r0.text[r0.spans[2].byte_range.clone()], "RGB");
-        assert_eq!(r0.spans[2].style.fg, RgbColor::new(12, 34, 56));
+        let r0_text: String = r0.cells.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(r0_text, "REDC256RGB");
+        assert_eq!(r0.cells.len(), 10);
+        for (idx, cell) in r0.cells.iter().enumerate() {
+            assert_eq!(cell.col, idx);
+            assert!(!cell.is_wide);
+        }
+        assert_eq!(r0.cells[0].style.fg, ANSI_16_PALETTE[1]);
+        assert_eq!(r0.cells[3].style.fg, resolve_indexed_color(196));
+        assert_eq!(r0.cells[7].style.fg, RgbColor::new(12, 34, 56));
 
         assert_eq!(r0.bg_runs.len(), 3);
         assert_eq!(
@@ -1827,18 +1704,19 @@ mod tests {
             }
         );
 
-        // Row 1 checks: SGR flags.
+        // Row 1 checks: SGR flags per cell.
         let r1 = &snap.rows[1];
-        assert_eq!(r1.text, "BOITDMULSTIV");
-        assert_eq!(r1.spans.len(), 6);
-        assert!(r1.spans[0].style.bold);
-        assert!(r1.spans[1].style.italic);
-        assert!(r1.spans[2].style.dim);
-        assert_eq!(r1.spans[2].style.fg, DEFAULT_FG.dimmed());
-        assert!(r1.spans[3].style.underline);
-        assert!(r1.spans[4].style.strikeout);
+        let r1_text: String = r1.cells.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(r1_text, "BOITDMULSTIV");
+        assert_eq!(r1.cells.len(), 12);
+        assert!(r1.cells[0].style.bold);
+        assert!(r1.cells[2].style.italic);
+        assert!(r1.cells[4].style.dim);
+        assert_eq!(r1.cells[4].style.fg, DEFAULT_FG.dimmed());
+        assert!(r1.cells[6].style.underline);
+        assert!(r1.cells[8].style.strikeout);
         // INVERSE swaps DEFAULT_FG and DEFAULT_BG.
-        assert_eq!(r1.spans[5].style.fg, DEFAULT_BG);
+        assert_eq!(r1.cells[10].style.fg, DEFAULT_BG);
         assert_eq!(
             r1.bg_runs,
             vec![BackgroundRun {
@@ -1848,15 +1726,87 @@ mod tests {
             }]
         );
 
-        // Row 2 checks: UTF-8 byte offsets stay exact across wide glyph + combining mark.
+        // Row 2 checks: Wide glyph occupies col 1 (is_wide = true), skipping spacer col 2,
+        // so the combining mark grapheme starts at exact col 3 and 'z' at col 4.
         let r2 = &snap.rows[2];
-        assert_eq!(r2.text, "a🚀é\u{0301}z");
-        let total_span_bytes: usize = r2.spans.iter().map(StyledSpan::byte_len).sum();
-        assert_eq!(total_span_bytes, r2.text.len());
-        assert_eq!(r2.spans.len(), 2);
-        assert_eq!(&r2.text[r2.spans[0].byte_range.clone()], "a🚀");
-        assert_eq!(&r2.text[r2.spans[1].byte_range.clone()], "é\u{0301}z");
-        assert_eq!(r2.spans[1].style.fg, ANSI_16_PALETTE[2]);
+        assert_eq!(r2.cells.len(), 4);
+        assert_eq!(r2.cells[0].col, 0);
+        assert_eq!(r2.cells[0].text, "a");
+        assert!(!r2.cells[0].is_wide);
+        assert_eq!(r2.cells[1].col, 1);
+        assert_eq!(r2.cells[1].text, "🚀");
+        assert!(r2.cells[1].is_wide);
+        assert_eq!(r2.cells[2].col, 3);
+        assert_eq!(r2.cells[2].text, "é\u{0301}");
+        assert!(!r2.cells[2].is_wide);
+        assert_eq!(r2.cells[2].style.fg, ANSI_16_PALETTE[2]);
+        assert_eq!(r2.cells[3].col, 4);
+        assert_eq!(r2.cells[3].text, "z");
+        assert_eq!(r2.cells[3].style.fg, ANSI_16_PALETTE[2]);
+
+        // Clean a11y_lines preserved across all rows.
+        let a11y_rows: Vec<&str> = snap.a11y.visible_text.lines().collect();
+        assert_eq!(a11y_rows[0], "REDC256RGB");
+        assert_eq!(a11y_rows[1], "BOITDMULSTIV");
+        assert_eq!(a11y_rows[2], "a🚀é\u{0301}z");
+    }
+
+    #[test]
+    fn styled_snapshot_preserves_exact_columns_for_spaces_cjk_zwj_and_decorated_spaces() {
+        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
+        // Row 0: spaces between glyphs are omitted from StyledCell list while column indices stay exact.
+        pane.feed("A  世界  e\u{0301} \x1b[4m \x1b[0m Z".as_bytes());
+
+        let snap = pane.styled_viewport_snapshot();
+        let r0 = &snap.rows[0];
+        let cols_and_text: Vec<(usize, bool, &str)> = r0
+            .cells
+            .iter()
+            .map(|c| (c.col, c.is_wide, c.text.as_str()))
+            .collect();
+        assert_eq!(
+            cols_and_text,
+            vec![
+                (0, false, "A"),
+                (3, true, "世"),
+                (5, true, "界"),
+                (9, false, "e\u{0301}"),
+                (11, false, " "), // underlined space is preserved
+                (13, false, "Z"),
+            ]
+        );
+        assert!(r0.cells[4].style.underline);
+        // Clean a11y_lines retains interior spaces.
+        assert_eq!(
+            snap.a11y.visible_text.lines().next(),
+            Some("A  世界  e\u{0301}   Z")
+        );
+    }
+
+    #[test]
+    fn set_cell_metrics_updates_floating_point_metrics_and_xtwinops_context() {
+        let mut pane = TerminalPaneState::new(24, 80, false, Some(200));
+        assert_eq!(pane.cell_width_px, DEFAULT_CELL_WIDTH_PX);
+        assert_eq!(pane.cell_height_px, DEFAULT_CELL_HEIGHT_PX);
+
+        assert!(!pane.set_cell_metrics(f32::NAN, 16.0));
+        assert!(!pane.set_cell_metrics(8.0, 0.0));
+        assert!(!pane.set_cell_metrics(-4.0, 16.0));
+
+        assert!(pane.set_cell_metrics(7.8, 15.6));
+        assert!(!pane.set_cell_metrics(7.8, 15.6));
+        assert_eq!(pane.cell_width_px, 7.8);
+        assert_eq!(pane.cell_height_px, 15.6);
+
+        let ctx = pane.query_context();
+        assert_eq!(ctx.cell_width_px, 7.8);
+        assert_eq!(ctx.cell_height_px, 15.6);
+
+        let replies = pane.feed(b"\x1b[14t\x1b[16t");
+        assert_eq!(
+            replies,
+            vec![b"\x1b[4;374;624t".to_vec(), b"\x1b[6;16;8t".to_vec()]
+        );
     }
 
     #[test]
@@ -2066,109 +2016,5 @@ mod tests {
         assert_eq!(plain_range.start, GridPoint { line: 2, col: 0 });
         assert_eq!(plain_range.end, GridPoint { line: 2, col: 11 });
         assert_eq!(pane.extract_selection(plain_range), "plain line");
-    }
-
-    #[test]
-    fn fractional_cell_metrics_round_to_positive_integers_for_xtwinops_replies() {
-        let mut pane = TerminalPaneState::new(24, 80, false, Some(200));
-        pane.set_cell_metrics(7.6, 15.4);
-        assert_eq!(pane.cell_width_px, 7.6);
-        assert_eq!(pane.cell_height_px, 15.4);
-
-        let ctx = pane.query_context();
-        assert_eq!(ctx.cell_width_px, 8);
-        assert_eq!(ctx.cell_height_px, 15);
-
-        let replies = pane.feed(b"\x1b[16t\x1b[14t");
-        assert_eq!(
-            replies,
-            vec![b"\x1b[6;15;8t".to_vec(), b"\x1b[4;360;640t".to_vec(),]
-        );
-
-        // Very small positive fractional dimensions clamp to 1px in integer replies.
-        pane.set_cell_metrics(0.4, 0.49);
-        let tiny_ctx = pane.query_context();
-        assert_eq!(tiny_ctx.cell_width_px, 1);
-        assert_eq!(tiny_ctx.cell_height_px, 1);
-
-        // Non-finite or non-positive updates are ignored.
-        pane.set_cell_metrics(f32::NAN, 18.0);
-        pane.set_cell_metrics(9.0, 0.0);
-        pane.set_cell_metrics(-4.0, 18.0);
-        assert_eq!(pane.cell_width_px, 0.4);
-        assert_eq!(pane.cell_height_px, 0.49);
-    }
-
-    #[test]
-    fn styled_row_runs_preserve_wide_char_spacer_columns_and_clean_a11y_lines() {
-        let mut pane = TerminalPaneState::new(4, 30, false, Some(200));
-        // Row 0: pure single-width ASCII + box-drawing across multiple SGR colors -> 1 batched run.
-        pane.feed("\x1b[31m┌──\x1b[32mOK──┐\x1b[0m\r\n".as_bytes());
-        // Row 1: mixed ASCII, CJK, emoji, and combining mark:
-        // col 0: 'a'
-        // col 1..3: '世' (WIDE_CHAR + WIDE_CHAR_SPACER)
-        // col 3: 'b'
-        // col 4..6: '🚀' (WIDE_CHAR + WIDE_CHAR_SPACER)
-        // col 6: 'e\u{0301}' (zero-width combining cluster)
-        // col 7..9: "xy"
-        pane.feed("a世b🚀e\u{0301}xy".as_bytes());
-
-        let snap = pane.styled_viewport_snapshot();
-
-        // Row 0 stays batched in one SingleWidth run with two styled spans.
-        let r0 = &snap.rows[0];
-        assert_eq!(r0.runs.len(), 1);
-        assert_eq!(r0.runs[0].kind, TextRunKind::SingleWidth);
-        assert_eq!(r0.runs[0].start_col, 0);
-        assert_eq!(r0.runs[0].col_len, 8);
-        assert_eq!(r0.runs[0].text, "┌──OK──┐");
-        assert_eq!(r0.runs[0].spans.len(), 2);
-        assert_eq!(
-            &r0.runs[0].text[r0.runs[0].spans[0].byte_range.clone()],
-            "┌──"
-        );
-        assert_eq!(
-            &r0.runs[0].text[r0.runs[0].spans[1].byte_range.clone()],
-            "OK──┐"
-        );
-
-        // Row 1 splits cleanly around WIDE_CHAR_SPACER and zero-width clusters.
-        let r1 = &snap.rows[1];
-        assert_eq!(r1.runs.len(), 6);
-
-        assert_eq!(r1.runs[0].kind, TextRunKind::SingleWidth);
-        assert_eq!(r1.runs[0].start_col, 0);
-        assert_eq!(r1.runs[0].col_len, 1);
-        assert_eq!(r1.runs[0].text, "a");
-
-        assert_eq!(r1.runs[1].kind, TextRunKind::AnchoredCluster);
-        assert_eq!(r1.runs[1].start_col, 1);
-        assert_eq!(r1.runs[1].col_len, 2);
-        assert_eq!(r1.runs[1].text, "世");
-
-        assert_eq!(r1.runs[2].kind, TextRunKind::SingleWidth);
-        assert_eq!(r1.runs[2].start_col, 3);
-        assert_eq!(r1.runs[2].col_len, 1);
-        assert_eq!(r1.runs[2].text, "b");
-
-        assert_eq!(r1.runs[3].kind, TextRunKind::AnchoredCluster);
-        assert_eq!(r1.runs[3].start_col, 4);
-        assert_eq!(r1.runs[3].col_len, 2);
-        assert_eq!(r1.runs[3].text, "🚀");
-
-        assert_eq!(r1.runs[4].kind, TextRunKind::AnchoredCluster);
-        assert_eq!(r1.runs[4].start_col, 6);
-        assert_eq!(r1.runs[4].col_len, 1);
-        assert_eq!(r1.runs[4].text, "e\u{0301}");
-
-        assert_eq!(r1.runs[5].kind, TextRunKind::SingleWidth);
-        assert_eq!(r1.runs[5].start_col, 7);
-        assert_eq!(r1.runs[5].col_len, 2);
-        assert_eq!(r1.runs[5].text, "xy");
-
-        // Accessibility snapshot remains free of synthetic spacer padding.
-        let a11y_lines: Vec<&str> = snap.a11y.visible_text.lines().collect();
-        assert_eq!(a11y_lines[0], "┌──OK──┐");
-        assert_eq!(a11y_lines[1], "a世b🚀e\u{0301}xy");
     }
 }

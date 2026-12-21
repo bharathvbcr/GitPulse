@@ -377,6 +377,7 @@ describe("check:workflows", () => {
       const smokeBlock = job!.slice(smoke, nextest);
       expect(smokeBlock, `${name} smoke check invokes check-sidecar-smoke.mjs`).toContain("node scripts/check-sidecar-smoke.mjs");
       expect(smokeBlock, `${name} smoke check scans pinned manvi/go.mod`).toContain("--manvi-go-mod");
+      expect(smokeBlock, `${name} smoke check verifies Manvi shared contracts`).toContain("--manvi-root");
       expect(smokeBlock, `${name} smoke check verifies DevCouncil schema manifest`).toContain("--schema-manifest");
     }
   });

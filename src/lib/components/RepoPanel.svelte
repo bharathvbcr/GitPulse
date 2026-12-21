@@ -41,7 +41,20 @@
     Plus,
     Trash2,
     Download,
+    SlidersHorizontal,
+    EyeOff,
+    RotateCcw,
   } from "@lucide/svelte";
+  import { identityProblem } from "../repos/gitPreflight";
+  import {
+    CURATED_SELECT_SETTINGS,
+    describeGitExclude,
+    describeRepoConfig,
+    effectiveConfigEntry,
+    localConfigEntry,
+    scopeBadgeLabel,
+    type ConfigEntry,
+  } from "../repos/repoConfig";
   import { DEFAULT_AUTO_FETCH_MINUTES, MAX_AUTO_FETCH_MINUTES, MIN_AUTO_FETCH_MINUTES } from "../repos/autoFetch";
   import {
     describeRemotes,
@@ -92,6 +105,21 @@
   let submodulesError = $state<string | null>(null);
   let submodulesLoaded = $state(false);
   let submodulesTruncated = $state(false);
+
+  let configEntries = $state<ConfigEntry[]>([]);
+  let configError = $state<string | null>(null);
+  let configLoaded = $state(false);
+  let identityNameDraft = $state("");
+  let identityEmailDraft = $state("");
+  let identityNameSaved = $state("");
+  let identityEmailSaved = $state("");
+  let identityError = $state<string | null>(null);
+
+  let excludeSaved = $state("");
+  let excludeDraft = $state("");
+  let excludeError = $state<string | null>(null);
+  let excludeLoaded = $state(false);
+  const excludeDirty = $derived(excludeDraft !== excludeSaved);
 
   let busy = $state<string | null>(null);
   let stashMessage = $state("");
@@ -164,6 +192,18 @@
     stashPaths = [];
     pullStrategy = "config";
     pullRebaseConfig = null;
+    identityNameDraft = "";
+    identityEmailDraft = "";
+    identityNameSaved = "";
+    identityEmailSaved = "";
+    identityError = null;
+    excludeSaved = "";
+    excludeDraft = "";
+    excludeError = null;
+    excludeLoaded = false;
+    configEntries = [];
+    configError = null;
+    configLoaded = false;
     const setting = path ? repoStore.autoFetchSetting(path) : null;
     autoFetchOn = setting?.enabled ?? false;
     autoFetchMinutes = setting?.minutes ?? DEFAULT_AUTO_FETCH_MINUTES;
@@ -284,6 +324,46 @@
           if (active.isLive()) submodulesLoaded = true;
         }
       })(),
+      (async () => {
+        try {
+          const entries = await repoStore.listRepoConfig();
+          if (!active.isLive()) return;
+          const nextName = effectiveConfigEntry(entries, "user.name")?.value ?? "";
+          const nextEmail = effectiveConfigEntry(entries, "user.email")?.value ?? "";
+          if (!configLoaded || identityNameDraft === identityNameSaved) {
+            identityNameDraft = nextName;
+          }
+          if (!configLoaded || identityEmailDraft === identityEmailSaved) {
+            identityEmailDraft = nextEmail;
+          }
+          identityNameSaved = nextName;
+          identityEmailSaved = nextEmail;
+          configEntries = entries;
+          configError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          configEntries = [];
+          configError = reportPanelError("config", err);
+        } finally {
+          if (active.isLive()) configLoaded = true;
+        }
+      })(),
+      (async () => {
+        try {
+          const text = await repoStore.readGitExclude();
+          if (!active.isLive()) return;
+          if (!excludeLoaded || excludeDraft === excludeSaved) {
+            excludeDraft = text;
+          }
+          excludeSaved = text;
+          excludeError = null;
+        } catch (err) {
+          if (!active.isLive()) return;
+          excludeError = reportPanelError("exclude", err);
+        } finally {
+          if (active.isLive()) excludeLoaded = true;
+        }
+      })(),
     ]);
   }
 
@@ -399,6 +479,71 @@
 
   const initializable = $derived(initializableSubmodules(submodules));
   const syncable = $derived(submodules.filter(canSync));
+
+  async function refreshPullRebaseConfig() {
+    try {
+      pullRebaseConfig = await repoStore.pullRebaseConfig();
+    } catch {
+      pullRebaseConfig = null;
+    }
+  }
+
+  async function saveIdentity() {
+    const err = identityProblem(identityNameDraft, identityEmailDraft);
+    identityError = err;
+    if (err) return;
+    const name = identityNameDraft.trim();
+    const email = identityEmailDraft.trim();
+    await run("config-identity", async () => {
+      const nameOutcome = await repoStore.setRepoConfig("user.name", name);
+      if (!nameOutcome.ok) return nameOutcome;
+      const emailOutcome = await repoStore.setRepoConfig("user.email", email);
+      if (emailOutcome.ok) {
+        identityNameSaved = name;
+        identityEmailSaved = email;
+        identityNameDraft = name;
+        identityEmailDraft = email;
+        identityError = null;
+      }
+      return emailOutcome;
+    });
+  }
+
+  async function saveConfigKey(key: string, value: string) {
+    if (!value) return;
+    await run(`config-set-${key}`, async () => {
+      const outcome = await repoStore.setRepoConfig(key, value);
+      if (outcome.ok && key === "pull.rebase") {
+        await refreshPullRebaseConfig();
+      }
+      return outcome;
+    });
+  }
+
+  async function unsetConfigKey(key: string) {
+    await run(`config-unset-${key}`, async () => {
+      const outcome = await repoStore.unsetRepoConfig(key);
+      if (outcome.ok && key === "pull.rebase") {
+        await refreshPullRebaseConfig();
+      }
+      return outcome;
+    });
+  }
+
+  async function saveGitExclude() {
+    const next = excludeDraft;
+    await run("git-exclude-save", async () => {
+      const outcome = await repoStore.writeGitExclude(next);
+      if (outcome.ok) {
+        excludeSaved = next;
+      }
+      return outcome;
+    });
+  }
+
+  function revertGitExclude() {
+    excludeDraft = excludeSaved;
+  }
 </script>
 
 <!-- `embedded` drops the pane chrome so this can be a section inside the Work
@@ -958,6 +1103,238 @@
             </li>
           {/each}
         </ul>
+      {/if}
+    </section>
+
+    <!-- Repository Config -->
+    <section class="gp-card rounded-2xl p-4">
+      <header class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <SlidersHorizontal size={15} class="shrink-0 text-accent" />
+          <h2 class="font-semibold text-textPrimary">Repository Config</h2>
+          <span class="truncate text-meta {configError ? 'text-danger' : 'text-textMuted'}">
+            {configError ? "Couldn't read config" : configLoaded ? describeRepoConfig(configEntries) : null}{#if !configError && !configLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+          </span>
+        </div>
+        <button
+          type="button"
+          class="gp-icon-btn"
+          data-size="sm"
+          onclick={() => void load()}
+          disabled={busy !== null}
+          title="Refresh repository config"
+          aria-label="Refresh repository config"
+        >
+          <RefreshCw size={11} />
+        </button>
+      </header>
+
+      {#if configError}
+        <p role="alert" class="text-meta text-danger">{configError}</p>
+      {:else if !configLoaded}
+        <Skeleton variant="rect" height="8rem" />
+      {:else}
+        {@const nameEffective = effectiveConfigEntry(configEntries, "user.name")}
+        {@const nameLocal = localConfigEntry(configEntries, "user.name")}
+        {@const emailEffective = effectiveConfigEntry(configEntries, "user.email")}
+        {@const emailLocal = localConfigEntry(configEntries, "user.email")}
+
+        <!-- Proactive local Git identity -->
+        <form
+          class="mb-4 rounded-xl border border-edgeSoft p-3 space-y-2.5"
+          onsubmit={(event) => { event.preventDefault(); void saveIdentity(); }}
+        >
+          <div class="flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-medium text-textPrimary">Local Identity</h3>
+              <p class="text-meta text-textMuted">Override commit author name and email for this repository.</p>
+            </div>
+            <button
+              type="submit"
+              class="gp-btn"
+              data-size="sm"
+              data-variant="primary"
+              disabled={busy !== null}
+            >
+              {#if busy === "config-identity"}<Loader2 size={11} class="animate-spin" />{/if}
+              Save identity
+            </button>
+          </div>
+          <div class="grid grid-cols-1 gap-2.5 sm:grid-cols-2">
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2 text-meta">
+                <label class="font-mono text-textMuted" for="repo-config-user-name">user.name</label>
+                <div class="flex items-center gap-1.5">
+                  <span class="rounded-md border border-edgeSoft px-1.5 py-0.5 text-micro text-textMuted">
+                    {scopeBadgeLabel(nameEffective?.scope ?? null)}
+                  </span>
+                  {#if nameLocal}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busy !== null}
+                      title="Remove local user.name override"
+                      onclick={() => void unsetConfigKey("user.name")}
+                    >
+                      <RotateCcw size={10} /> Reset to inherited
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              <input
+                id="repo-config-user-name"
+                class="gp-field w-full"
+                bind:value={identityNameDraft}
+                placeholder="Your Name"
+                maxlength={256}
+                disabled={busy !== null}
+              />
+            </div>
+            <div class="space-y-1">
+              <div class="flex items-center justify-between gap-2 text-meta">
+                <label class="font-mono text-textMuted" for="repo-config-user-email">user.email</label>
+                <div class="flex items-center gap-1.5">
+                  <span class="rounded-md border border-edgeSoft px-1.5 py-0.5 text-micro text-textMuted">
+                    {scopeBadgeLabel(emailEffective?.scope ?? null)}
+                  </span>
+                  {#if emailLocal}
+                    <button
+                      type="button"
+                      class="gp-btn"
+                      data-size="sm"
+                      disabled={busy !== null}
+                      title="Remove local user.email override"
+                      onclick={() => void unsetConfigKey("user.email")}
+                    >
+                      <RotateCcw size={10} /> Reset to inherited
+                    </button>
+                  {/if}
+                </div>
+              </div>
+              <input
+                id="repo-config-user-email"
+                class="gp-field w-full"
+                bind:value={identityEmailDraft}
+                placeholder="you@example.org"
+                maxlength={320}
+                disabled={busy !== null}
+              />
+            </div>
+          </div>
+          {#if identityError}
+            <p role="alert" class="text-meta text-danger">{identityError}</p>
+          {/if}
+        </form>
+
+        <!-- Curated local Git settings -->
+        <ul class="space-y-2">
+          {#each CURATED_SELECT_SETTINGS as setting (setting.key)}
+            {@const effective = effectiveConfigEntry(configEntries, setting.key)}
+            {@const local = localConfigEntry(configEntries, setting.key)}
+            {@const currentValue = effective?.value ?? ""}
+            <li class="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-edgeSoft px-3 py-2">
+              <div class="min-w-0 flex-1">
+                <div class="flex items-center gap-2">
+                  <span class="font-mono font-medium text-textPrimary">{setting.label}</span>
+                  <span class="rounded-md border border-edgeSoft px-1.5 py-0.5 text-micro text-textMuted">
+                    {scopeBadgeLabel(effective?.scope ?? null)}
+                  </span>
+                </div>
+                <p class="mt-0.5 text-meta text-textMuted">{setting.description}</p>
+              </div>
+              <div class="flex items-center gap-1.5">
+                <select
+                  class="gp-select"
+                  data-size="sm"
+                  aria-label={setting.key}
+                  value={currentValue}
+                  disabled={busy !== null}
+                  onchange={(event) => void saveConfigKey(setting.key, event.currentTarget.value)}
+                >
+                  {#if !setting.options.some((opt) => opt.value === currentValue)}
+                    <option value={currentValue}>
+                      {currentValue ? `${currentValue} (custom)` : "Inherited (unset)"}
+                    </option>
+                  {/if}
+                  {#each setting.options as opt (opt.value)}
+                    <option value={opt.value}>{opt.label}</option>
+                  {/each}
+                </select>
+                {#if local}
+                  <button
+                    type="button"
+                    class="gp-btn"
+                    data-size="sm"
+                    disabled={busy !== null}
+                    title={`Remove local ${setting.key} override`}
+                    onclick={() => void unsetConfigKey(setting.key)}
+                  >
+                    {#if busy === `config-unset-${setting.key}`}<Loader2 size={10} class="animate-spin" />{:else}<RotateCcw size={10} />{/if}
+                    Reset to inherited
+                  </button>
+                {/if}
+              </div>
+            </li>
+          {/each}
+        </ul>
+      {/if}
+    </section>
+
+    <!-- Local Exclude -->
+    <section class="gp-card rounded-2xl p-4">
+      <header class="mb-3 flex items-center justify-between gap-2">
+        <div class="flex items-center gap-2 min-w-0">
+          <EyeOff size={15} class="shrink-0 text-accent" />
+          <h2 class="font-semibold text-textPrimary">Local Exclude</h2>
+          <span class="truncate text-meta {excludeError ? 'text-danger' : 'text-textMuted'}">
+            {excludeError ? "Couldn't read exclude" : excludeLoaded ? describeGitExclude(excludeSaved) : null}{#if !excludeError && !excludeLoaded}<div class="w-28"><Skeleton variant="text" height="0.625rem" /></div>{/if}
+          </span>
+        </div>
+        {#if excludeDirty}
+          <span class="text-meta text-warn">Unsaved changes</span>
+        {/if}
+      </header>
+
+      <p class="mb-2 text-meta text-textMuted">
+        Patterns in <code class="font-mono">.git/info/exclude</code> stay local to this repository and its linked worktrees without modifying <code class="font-mono">.gitignore</code>.
+      </p>
+
+      {#if excludeError}
+        <p role="alert" class="text-meta text-danger">{excludeError}</p>
+      {:else if !excludeLoaded}
+        <Skeleton variant="rect" height="6rem" />
+      {:else}
+        <textarea
+          class="gp-field-multi w-full font-mono text-xs leading-relaxed"
+          rows={6}
+          bind:value={excludeDraft}
+          disabled={busy !== null}
+          aria-label="Local exclude patterns"
+          placeholder={"# Patterns ignored only in this clone\n.env.local\n*.tmp"}
+        ></textarea>
+        <div class="mt-2 flex items-center gap-2">
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            data-variant="primary"
+            disabled={busy !== null || !excludeDirty}
+            onclick={() => void saveGitExclude()}
+          >
+            {#if busy === "git-exclude-save"}<Loader2 size={11} class="animate-spin" />{/if}
+            Save
+          </button>
+          <button
+            type="button"
+            class="gp-btn"
+            data-size="sm"
+            disabled={busy !== null || !excludeDirty}
+            onclick={revertGitExclude}
+          >
+            Revert
+          </button>
+        </div>
       {/if}
     </section>
   </div>

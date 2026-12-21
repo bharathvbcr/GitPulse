@@ -377,7 +377,7 @@ describe("the ops GitPulse names are served", () => {
     expect(prepAt, "prepare_params not found").toBeGreaterThanOrEqual(0);
     const prepRest = managedRs.slice(prepAt);
     const prepKeys = paramKeys(prepRest.slice(0, prepRest.search(/\n\}\n/)));
-    expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations"]));
+    expect(prepKeys).toEqual(expect.arrayContaining(["id", "request_id", "expected_revision", "max_continuations", "git_hooks_path"]));
     expect(undeclared(prepKeys, "ManagedPrepareParams")).toEqual([]);
     expect(missingRequired(prepKeys, "ManagedPrepareParams")).toEqual([]);
   });

@@ -617,6 +617,249 @@ pub fn status_index_health(
     (devmap_store::IndexState::Ready, None)
 }
 
+/// Severity rank for monotonic `index_state` merging:
+/// `schema_mismatch` > `missing_store` > `unbuilt` > `degraded` > `stale` > `ready`.
+pub fn index_state_rank(state: devmap_store::IndexState) -> u8 {
+    match state {
+        devmap_store::IndexState::Ready => 0,
+        devmap_store::IndexState::Stale => 1,
+        devmap_store::IndexState::Degraded => 2,
+        devmap_store::IndexState::Unbuilt => 3,
+        devmap_store::IndexState::MissingStore => 4,
+        devmap_store::IndexState::SchemaMismatch => 5,
+    }
+}
+
+/// Parse a wire `index_state` string into its typed [`devmap_store::IndexState`].
+pub fn parse_index_state(raw: &str) -> Option<devmap_store::IndexState> {
+    match raw {
+        "ready" => Some(devmap_store::IndexState::Ready),
+        "stale" => Some(devmap_store::IndexState::Stale),
+        "degraded" => Some(devmap_store::IndexState::Degraded),
+        "unbuilt" => Some(devmap_store::IndexState::Unbuilt),
+        "missing_store" => Some(devmap_store::IndexState::MissingStore),
+        "schema_mismatch" => Some(devmap_store::IndexState::SchemaMismatch),
+        _ => None,
+    }
+}
+
+/// Find the worst nested `index_state` (and its `recovery_action`, if any) in
+/// child objects up to depth 4, excluding the top-level object itself.
+pub fn worst_nested_index_health(
+    value: &Value,
+) -> Option<(devmap_store::IndexState, Option<Value>)> {
+    const MAX_DEPTH: usize = 4;
+
+    fn walk(
+        value: &Value,
+        depth: usize,
+        best: &mut Option<(u8, devmap_store::IndexState, Option<Value>)>,
+    ) {
+        match value {
+            Value::Object(map) => {
+                if depth > 0 {
+                    if let Some(raw) = map.get("index_state").and_then(Value::as_str) {
+                        if let Some(state) = parse_index_state(raw) {
+                            let rank = index_state_rank(state);
+                            let recovery = map
+                                .get("recovery_action")
+                                .filter(|v| v.is_object())
+                                .cloned();
+                            let replace = match best {
+                                None => true,
+                                Some((best_rank, _, best_recovery)) => {
+                                    rank > *best_rank
+                                        || (rank == *best_rank
+                                            && best_recovery.is_none()
+                                            && recovery.is_some())
+                                }
+                            };
+                            if replace {
+                                *best = Some((rank, state, recovery));
+                            }
+                        }
+                    }
+                }
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                for child in map.values() {
+                    walk(child, depth + 1, best);
+                }
+            }
+            Value::Array(items) => {
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                for child in items {
+                    walk(child, depth + 1, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut best = None;
+    walk(value, 0, &mut best);
+    best.map(|(_, state, recovery)| (state, recovery))
+}
+
+/// Derive `(IndexState, Option<RecoveryAction>)` from an opened store and a
+/// JSON payload, using `Store::store_health()` (cached per generation) and
+/// source freshness.
+pub fn derive_store_json_health(
+    store: &devmap_store::Store,
+    repo_root: &std::path::Path,
+    value: &Value,
+) -> (
+    devmap_store::IndexState,
+    Option<devmap_store::RecoveryAction>,
+) {
+    derive_store_json_health_with_freshness(store, repo_root, value, None)
+}
+
+/// Like [`derive_store_json_health`], with an optional pre-computed freshness
+/// override (for stacked worktree lanes whose delta freshness differs from the
+/// base store).
+pub fn derive_store_json_health_with_freshness(
+    store: &devmap_store::Store,
+    repo_root: &std::path::Path,
+    value: &Value,
+    freshness_override: Option<Option<bool>>,
+) -> (
+    devmap_store::IndexState,
+    Option<devmap_store::RecoveryAction>,
+) {
+    let health = match store.store_health() {
+        Ok(health) => health,
+        Err(_) => {
+            return (
+                devmap_store::IndexState::Degraded,
+                Some(devmap_store::RecoveryAction::for_repo_root(repo_root)),
+            );
+        }
+    };
+    let payload_fresh = value
+        .as_object()
+        .and_then(|obj| obj.get("source_freshness"))
+        .and_then(|sf| sf.get("fresh"))
+        .and_then(Value::as_bool);
+    let is_fresh = match payload_fresh {
+        Some(false) => false,
+        Some(true) => true,
+        None => match freshness_override {
+            Some(fresh) => fresh != Some(false),
+            None => store.query_source_freshness().fresh != Some(false),
+        },
+    };
+    status_index_health(
+        true,
+        false,
+        health.generation_id,
+        is_fresh,
+        health.search_index_damage.is_some(),
+        health.extraction_obsolete,
+        health.degraded_reason.as_deref(),
+        Some(repo_root),
+    )
+}
+
+/// Monotonically merge store health and payload health signals onto a JSON
+/// response object so a hardcoded `"index_state": "ready"` can never mask a
+/// stale, degraded, unbuilt, missing-store, or schema-mismatched state.
+pub fn stamp_json_index_health(
+    value: &mut Value,
+    repo_root: &std::path::Path,
+    store_verdict: Option<(
+        devmap_store::IndexState,
+        Option<devmap_store::RecoveryAction>,
+    )>,
+) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+
+    fn merge(
+        best: &mut (devmap_store::IndexState, Option<Value>),
+        candidate_state: devmap_store::IndexState,
+        candidate_recovery: Option<Value>,
+    ) {
+        let best_rank = index_state_rank(best.0);
+        let cand_rank = index_state_rank(candidate_state);
+        if cand_rank > best_rank {
+            best.0 = candidate_state;
+            best.1 = if candidate_state.is_ready() {
+                None
+            } else {
+                candidate_recovery.or_else(|| best.1.take())
+            };
+        } else if cand_rank == best_rank && !best.0.is_ready() && best.1.is_none() {
+            best.1 = candidate_recovery;
+        }
+    }
+
+    let mut best: (devmap_store::IndexState, Option<Value>) =
+        (devmap_store::IndexState::Ready, None);
+
+    // 1. Existing top-level `index_state` and `recovery_action` on the payload.
+    if let Some(raw) = object.get("index_state").and_then(Value::as_str) {
+        if let Some(state) = parse_index_state(raw) {
+            let recovery = object
+                .get("recovery_action")
+                .filter(|v| v.is_object())
+                .cloned();
+            merge(&mut best, state, recovery);
+        }
+    }
+
+    // 2. Worst nested `index_state` across composite envelopes.
+    if let Some((nested_state, nested_recovery)) = worst_nested_index_health(value) {
+        merge(&mut best, nested_state, nested_recovery);
+    }
+
+    // 3. Store-derived health verdict (when backed by a repository store).
+    if let Some((store_state, store_recovery)) = store_verdict {
+        let rec_val = store_recovery.and_then(|r| serde_json::to_value(r).ok());
+        merge(&mut best, store_state, rec_val);
+    }
+
+    // 4. Payload-level `unavailable` non-empty array (e.g. graph_health panels).
+    if object
+        .get("unavailable")
+        .and_then(Value::as_array)
+        .is_some_and(|rows| !rows.is_empty())
+    {
+        merge(&mut best, devmap_store::IndexState::Degraded, None);
+    }
+
+    // 5. Payload-level `stale` boolean, non-empty `stale` array, or `source_freshness.fresh == false`.
+    let payload_stale = object.get("stale").and_then(Value::as_bool) == Some(true)
+        || object
+            .get("stale")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        || object
+            .get("source_freshness")
+            .and_then(|sf| sf.get("fresh"))
+            .and_then(Value::as_bool)
+            == Some(false);
+    if payload_stale {
+        merge(&mut best, devmap_store::IndexState::Stale, None);
+    }
+
+    if let Some(object) = value.as_object_mut() {
+        object.insert("index_state".into(), json!(best.0.as_str()));
+        if !best.0.is_ready() {
+            let recovery = best.1.or_else(|| {
+                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(repo_root)).ok()
+            });
+            if let Some(rec) = recovery {
+                object.insert("recovery_action".into(), rec);
+            }
+        }
+    }
+}
+
 /// Canonical preview delta properties returned by `devmap preview` and proxied
 /// by `waylode-mcp`.
 pub fn preview_delta_properties() -> Map<String, Value> {
@@ -1075,5 +1318,63 @@ mod tests {
             crate::overlay::MAX_SEMANTIC_CONFLICTS_LIMIT + 1
         )
         .is_err());
+    }
+
+    #[test]
+    fn stamp_json_index_health_merges_monotonically_and_blocks_hardcoded_ready() {
+        let root = std::path::Path::new("/tmp/devmap-contract-test");
+
+        // 1. Hardcoded "ready" on payload cannot mask a stale, degraded, unbuilt,
+        //    missing_store, or schema_mismatch store verdict.
+        for worst in [
+            devmap_store::IndexState::Stale,
+            devmap_store::IndexState::Degraded,
+            devmap_store::IndexState::Unbuilt,
+            devmap_store::IndexState::MissingStore,
+            devmap_store::IndexState::SchemaMismatch,
+        ] {
+            let mut payload = json!({"index_state": "ready", "ok": true});
+            stamp_json_index_health(
+                &mut payload,
+                root,
+                Some((worst, Some(devmap_store::RecoveryAction::build_index()))),
+            );
+            assert_eq!(
+                payload["index_state"],
+                json!(worst.as_str()),
+                "hardcoded ready must not mask {worst:?}"
+            );
+            assert!(
+                payload["recovery_action"].is_object(),
+                "non-ready {worst:?} must include recovery_action"
+            );
+        }
+
+        // 2. A healthy Ready store verdict never downgrades a worse payload state.
+        let mut degraded_payload = json!({"index_state": "degraded", "available": false});
+        stamp_json_index_health(
+            &mut degraded_payload,
+            root,
+            Some((devmap_store::IndexState::Ready, None)),
+        );
+        assert_eq!(degraded_payload["index_state"], json!("degraded"));
+        assert!(degraded_payload["recovery_action"].is_object());
+
+        // 3. Boolean `stale: true` and non-empty `unavailable` arrays upgrade hardcoded `ready`.
+        let mut stale_bool = json!({"index_state": "ready", "stale": true});
+        stamp_json_index_health(&mut stale_bool, root, None);
+        assert_eq!(stale_bool["index_state"], json!("stale"));
+        assert!(stale_bool["recovery_action"].is_object());
+
+        let mut unavailable_arr = json!({"index_state": "ready", "unavailable": ["hotspots"]});
+        stamp_json_index_health(&mut unavailable_arr, root, None);
+        assert_eq!(unavailable_arr["index_state"], json!("degraded"));
+        assert!(unavailable_arr["recovery_action"].is_object());
+
+        // 4. Non-store tools (store_verdict = None) with clean payload preserve `ready`.
+        let mut non_store = json!({"ok": true});
+        stamp_json_index_health(&mut non_store, root, None);
+        assert_eq!(non_store["index_state"], json!("ready"));
+        assert!(non_store.get("recovery_action").is_none());
     }
 }

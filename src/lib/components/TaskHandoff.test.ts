@@ -279,10 +279,14 @@ describe("the agent handoff has one implementation", () => {
     expect(form).toContain("override_conflicts");
   });
 
-  it("loads structured symbol scopes, lets the user edit them, forwards candidateSymbols into preflight, and shows symbol-claim refusals", () => {
+  it("loads structured symbol scopes, lets the user edit them, saves them before launch, forwards candidateSymbols into preflight, and shows symbol-claim refusals", () => {
     expect(form).toContain("planned_symbols");
     expect(form).toContain("agent_appended_symbols");
     expect(form).toContain("candidateSymbols");
+    expect(form).toContain("setTaskPlannedSymbols");
+    const launch = form.slice(form.indexOf("export async function launch()"));
+    expect(launch.indexOf("setTaskPlannedSymbols")).toBeGreaterThan(-1);
+    expect(launch.indexOf("setTaskPlannedSymbols")).toBeLessThan(launch.indexOf("prepareTaskRun(preparation)"));
     expect(form).toContain('data-testid="handoff-symbol-scope"');
     expect(form).toContain('data-testid="handoff-loaded-symbols"');
     expect(form).toContain('data-testid="handoff-checked-symbols"');
