@@ -205,6 +205,16 @@ pub struct PrTriageBatchEntry {
     pub budget_exhausted: bool,
     pub advisor_status: String,
     pub advisory_label: Option<String>,
+    /// Canonical PR number if this PR is a deterministic exact duplicate of another local PR.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<u64>,
+    /// Cluster match kind (`"patch_id"`, `"ast_type1_exact"`, `"ast_type2_structural"`,
+    /// or `"ast_type3_near_clone"`) when duplicate or near-duplicate cluster membership is found.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_cluster_kind: Option<String>,
+    /// Peer PR numbers in the same deterministic or advisory duplicate cluster.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub duplicate_peers: Vec<u64>,
 }
 
 /// Result of a budgeted local batch PR triage pass (zero network calls).
@@ -449,6 +459,78 @@ pub fn triage_pr_batch_with_budget(
     let repo_collision_risk = crate::insights::collision_risk(repo_path);
     let mut peer_diff_cache: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
 
+    // Optionally enrich batch entries with local duplicate cluster annotations
+    // when local PR refs exist and wall-clock budget remains.
+    let cluster_annotations: BTreeMap<u64, (Option<u64>, String, Vec<u64>)> =
+        if !local_pr_refs.is_empty() && started.elapsed() < wall_budget {
+            let base_ref = slice.first().and_then(|p| p.base_ref.clone());
+            crate::github::orchestrate::cluster_prs(&crate::github::orchestrate::PrClusterRequest {
+                repo_path: repo_path.to_string(),
+                base_ref,
+                locked_branches: Vec::new(),
+            })
+            .ok()
+            .map(|clustered| {
+                let mut map: BTreeMap<u64, (Option<u64>, String, Vec<u64>)> = BTreeMap::new();
+                // Advisory clusters first so deterministic clusters take precedence.
+                for adv in &clustered.advisory_clusters {
+                    if adv.related_prs.is_empty() {
+                        continue;
+                    }
+                    let kind = match adv.match_kind {
+                        crate::github::orchestrate::PrAdvisoryMatchKind::AstType2Structural => {
+                            "ast_type2_structural"
+                        }
+                        crate::github::orchestrate::PrAdvisoryMatchKind::AstType3NearClone => {
+                            "ast_type3_near_clone"
+                        }
+                    };
+                    let mut all_members = Vec::with_capacity(adv.related_prs.len() + 1);
+                    all_members.push(adv.canonical_pr);
+                    all_members.extend(adv.related_prs.iter().copied());
+                    for &member in &all_members {
+                        let peers: Vec<u64> = all_members
+                            .iter()
+                            .copied()
+                            .filter(|&n| n != member)
+                            .collect();
+                        map.entry(member)
+                            .or_insert_with(|| (None, kind.to_string(), peers));
+                    }
+                }
+                for cluster in &clustered.clusters {
+                    if cluster.duplicate_prs.is_empty() {
+                        continue;
+                    }
+                    let kind = match cluster.match_kind {
+                        crate::github::orchestrate::PrClusterMatchKind::PatchId => "patch_id",
+                        crate::github::orchestrate::PrClusterMatchKind::AstType1Exact => {
+                            "ast_type1_exact"
+                        }
+                    };
+                    map.insert(
+                        cluster.canonical_pr,
+                        (None, kind.to_string(), cluster.duplicate_prs.clone()),
+                    );
+                    for &dup in &cluster.duplicate_prs {
+                        let mut peers = vec![cluster.canonical_pr];
+                        peers.extend(
+                            cluster
+                                .duplicate_prs
+                                .iter()
+                                .copied()
+                                .filter(|&other| other != dup),
+                        );
+                        map.insert(dup, (Some(cluster.canonical_pr), kind.to_string(), peers));
+                    }
+                }
+                map
+            })
+            .unwrap_or_default()
+        } else {
+            BTreeMap::new()
+        };
+
     let mut remaining_impact_queries = max_impact_queries;
     let mut items = Vec::with_capacity(slice.len());
     let mut triaged_count: u32 = 0;
@@ -478,6 +560,9 @@ pub fn triage_pr_batch_with_budget(
                 budget_exhausted: true,
                 advisor_status: "not_asked".to_string(),
                 advisory_label: None,
+                duplicate_of: None,
+                duplicate_cluster_kind: None,
+                duplicate_peers: Vec::new(),
             });
             continue;
         }
@@ -518,8 +603,18 @@ pub fn triage_pr_batch_with_budget(
                 remaining_impact_queries.saturating_sub(summary.checked_files as usize);
             summary
         };
-        let (deterministic_risk, reasons) =
+        let (deterministic_risk, mut reasons) =
             compute_deterministic_risk(&diff, &collisions, &stack_conflicts, &impact);
+        let (duplicate_of, duplicate_cluster_kind, duplicate_peers) =
+            match cluster_annotations.get(&pr.number) {
+                Some((dup_of, kind, peers)) => {
+                    if let Some(canonical) = dup_of {
+                        reasons.push(format!("Exact duplicate of PR #{canonical} ({kind})."));
+                    }
+                    (*dup_of, Some(kind.clone()), peers.clone())
+                }
+                None => (None, None, Vec::new()),
+            };
         triaged_count = triaged_count.saturating_add(1);
         items.push(PrTriageBatchEntry {
             number: pr.number,
@@ -539,6 +634,9 @@ pub fn triage_pr_batch_with_budget(
             budget_exhausted: false,
             advisor_status: "not_asked".to_string(),
             advisory_label: None,
+            duplicate_of,
+            duplicate_cluster_kind,
+            duplicate_peers,
         });
     }
 

@@ -105,6 +105,16 @@ export function ungrantedCommands(capabilitiesPath, registered, invoked) {
 export const ORPHAN_ALLOWLIST = Object.freeze({
   cmd_ledger_status:
     "Kept registered for external callers; the UI hot path moved to combined cmd_ledger_sync.",
+  cmd_github_pr_sync:
+    "Control-plane IPC handler wired ahead of the desktop PR orchestration UI panel.",
+  cmd_github_pr_local_list:
+    "Control-plane IPC handler wired ahead of the desktop PR orchestration UI panel.",
+  cmd_github_pr_cluster:
+    "Control-plane IPC handler wired ahead of the desktop PR orchestration UI panel.",
+  cmd_github_pr_plan:
+    "Control-plane IPC handler wired ahead of the desktop PR orchestration UI panel.",
+  cmd_github_pr_execute:
+    "Control-plane IPC handler wired ahead of the desktop PR orchestration UI panel.",
 });
 
 // "coverage" is deliberately absent: src/lib/coverage holds production invoke

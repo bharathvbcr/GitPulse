@@ -279,6 +279,55 @@ pub async fn cmd_github_pr_order(
     .await
 }
 
+/// Syncs PR head refs (`refs/pull/<n>/head`) into local `refs/waylode/pr/<n>/head`
+/// off the main UI thread.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_sync(
+    req: crate::github::orchestrate::PrSyncRequest,
+) -> Result<crate::github::orchestrate::PrSyncResult, IpcError> {
+    off_thread(move || crate::github::orchestrate::sync_pr_refs(&req)).await
+}
+
+/// Lists locally fetched PR refs with commit metadata, merge-base, and stack
+/// detection strictly locally (zero network calls, zero object writes).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_local_list(
+    req: crate::github::orchestrate::PrListRequest,
+) -> Result<crate::github::orchestrate::PrListResult, IpcError> {
+    off_thread(move || crate::github::orchestrate::list_prs(&req)).await
+}
+
+/// Clusters locally fetched PR refs using Stage-1 canonical `git patch-id` and
+/// Stage-2 AST diff-fingerprinting (deterministic + advisory clusters, strictly local).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_cluster(
+    req: crate::github::orchestrate::PrClusterRequest,
+) -> Result<crate::github::orchestrate::PrClusterResult, IpcError> {
+    off_thread(move || crate::github::orchestrate::cluster_prs(&req)).await
+}
+
+/// Builds a deterministic, quarantined dry-run merge and duplicate-closure plan
+/// with a SHA-256 `plan_hash` strictly locally (zero `.git/objects` writes).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_plan(
+    req: crate::github::orchestrate::PrPlanRequest,
+) -> Result<crate::github::orchestrate::PrDryRunPlan, IpcError> {
+    off_thread(move || crate::github::orchestrate::plan_dry_run(&req)).await
+}
+
+/// Executes an approved PR merge plan after verifying repository trust and
+/// fail-closed `plan_hash` / `approval_receipt` guards.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_execute(
+    req: crate::github::orchestrate::PrExecuteRequest,
+) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
+    off_thread(move || {
+        crate::repository_trust::require(std::path::Path::new(&req.repo_path))?;
+        crate::github::orchestrate::execute_plan(&req)
+    })
+    .await
+}
+
 /// Deterministic local-first PR and worktree triage (zero network calls).
 ///
 /// Combines local Git diff scope, cross-worktree collision risk, local cross-PR

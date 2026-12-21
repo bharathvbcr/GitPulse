@@ -5,7 +5,7 @@
 //! while the product transitions from GitPulse to Waylode. These tests hold the
 //! alias to the same path as the listed name: same schema, same refusals, same
 //! answer, nothing legacy listed by default, opt-in `WAYLODE_MCP_EXPOSE_LEGACY=1`
-//! listing all 84 legacy aliases alongside the 97 canonical tools, and
+//! listing all 89 legacy aliases alongside the 102 canonical tools, and
 //! `WAYLODE_MCP_NO_DEVMAP=1` suppressing the 13 embedded `devmap_*` tools.
 
 use super::*;
@@ -68,18 +68,18 @@ fn every_listed_tool_has_its_alias_and_none_is_listed_by_default() {
         .remove(LEGACY_NO_DEVMAP_ENV);
 
     let names = listed();
-    let expected_canonical = 84 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 89 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
         expected_canonical,
-        "expected 84 waylode_* + {} devmap_*",
+        "expected 89 waylode_* + {} devmap_*",
         devmap_parity::TOOL_NAMES.len()
     );
     let own: Vec<&String> = names
         .iter()
         .filter(|n| n.starts_with(TOOL_PREFIX))
         .collect();
-    assert_eq!(own.len(), 84, "expected 84 waylode_* tools");
+    assert_eq!(own.len(), 89, "expected 89 waylode_* tools");
     for name in &names {
         assert!(
             !name.starts_with(TOOL_ALIAS_PREFIX),
@@ -101,11 +101,11 @@ fn expose_legacy_lists_all_75_deprecated_aliases_beside_canonical_87() {
     let _on = guard.set(EXPOSE_LEGACY_ENV, "1");
 
     let names = listed();
-    let expected_canonical = 84 + devmap_parity::TOOL_NAMES.len();
+    let expected_canonical = 89 + devmap_parity::TOOL_NAMES.len();
     assert_eq!(
         names.len(),
-        expected_canonical + 84,
-        "expected {expected_canonical} canonical + 84 legacy tools"
+        expected_canonical + 89,
+        "expected {expected_canonical} canonical + 89 legacy tools"
     );
     assert!(names.contains(&"waylode_insights".to_string()));
     assert!(names.contains(&"gitpulse_insights".to_string()));
@@ -134,8 +134,8 @@ fn no_devmap_env_suppresses_embedded_devmap_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        84,
-        "expected 84 waylode_* tools with NO_DEVMAP=1"
+        89,
+        "expected 89 waylode_* tools with NO_DEVMAP=1"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
     assert!(names.contains(&"waylode_insights".to_string()));
@@ -153,8 +153,8 @@ fn no_devmap_and_expose_legacy_combined_lists_150_tools() {
     let names = listed();
     assert_eq!(
         names.len(),
-        168,
-        "expected 84 canonical waylode_* + 84 legacy gitpulse_* tools"
+        178,
+        "expected 89 canonical waylode_* + 89 legacy gitpulse_* tools"
     );
     assert!(names.iter().all(|n| !n.starts_with("devmap_")));
 }

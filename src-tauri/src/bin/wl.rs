@@ -1,7 +1,7 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`).
+//! Dedicated headless `wl` CLI binary (`status`, `doctor`, `open`, `worktree`, `daemon`, `pr`).
 //!
 //! Compiles with `--no-default-features` (no `gui`, Tauri, GTK, or WebKit2GTK)
 //! so headless Linux servers, containers, and remote SSH hosts can run the full
@@ -22,6 +22,7 @@ SUBCOMMANDS:\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     daemon --serve-stdio [--repo <path>]     Run Waylode as a headless workspace daemon over stdio\n\
+    pr <sync|list|cluster|plan|execute>      Local-first PR sync, clustering, dry-run plan, and execute\n\
 \n\
 OPTIONS:\n\
     -h, --help                               Print this help message\n\
