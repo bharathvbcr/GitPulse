@@ -700,9 +700,32 @@ pub(crate) fn launch_collision_plan(
     Ok(Some(plan))
 }
 
+/// Environment variable carrying the materialized `<git-common-dir>/waylode-hooks`
+/// shim directory from collision-gate setup into `terminal::spawn_at_with_isolation`,
+/// which attaches it session-scoped via `GIT_CONFIG_COUNT`/`GIT_CONFIG_KEY_*`/`GIT_CONFIG_VALUE_*`
+/// after `normalize_task_environment` and merged with any isolation `GIT_CONFIG_*` entries.
+pub(crate) const COLLISION_HOOKS_PATH_ENV: &str = "WAYLODE_COLLISION_HOOKS_PATH";
+
+/// Merges key-value overrides into an optional process environment map.
+/// Returns `env` unchanged when `overrides` is empty.
+pub(crate) fn merge_env_overrides(
+    env: Option<std::collections::HashMap<String, String>>,
+    overrides: Vec<(String, String)>,
+) -> Option<std::collections::HashMap<String, String>> {
+    if overrides.is_empty() {
+        return env;
+    }
+    let mut merged = env.unwrap_or_default();
+    for (key, value) in overrides {
+        merged.insert(key, value);
+    }
+    Some(merged)
+}
+
 /// Applies non-CLI collision-guard wiring for `provider` in `repo_root`
-/// (installing the local git `pre-push` gate when required by the provider's
-/// transport) and returns the environment overrides to attach to the launch.
+/// (materializing the untracked `<git-common-dir>/waylode-hooks` shim directory
+/// when required by the provider's transport) and returns the environment
+/// overrides to attach to the launch.
 pub(crate) fn apply_provider_collision_gate(
     provider: &str,
     repo_root: &Path,
@@ -712,16 +735,24 @@ pub(crate) fn apply_provider_collision_gate(
         hook: hook_binary,
         ..LaunchOptions::default()
     };
-    let Ok(Some(plan)) = launch_collision_plan(provider, &opts) else {
+    let Ok(Some(mut plan)) = launch_collision_plan(provider, &opts) else {
         return Vec::new();
     };
     if plan.install_pre_push_gate {
-        if let Err(err) = crate::hooks::pre_push::install_pre_push_hook(repo_root, hook_binary) {
-            log::warn!(
-                target: "workbench",
-                "could not install local pre-push collision gate for {provider} in {}: {err}",
-                repo_root.display()
-            );
+        match crate::hooks::pre_push::materialize_hooks_shim_dir(repo_root, hook_binary) {
+            Ok(shim_dir) => {
+                plan.env_overrides.push((
+                    COLLISION_HOOKS_PATH_ENV.to_owned(),
+                    shim_dir.to_string_lossy().into_owned(),
+                ));
+            }
+            Err(err) => {
+                log::warn!(
+                    target: "workbench",
+                    "could not materialize local pre-push collision shim for {provider} in {}: {err}",
+                    repo_root.display()
+                );
+            }
         }
     }
     plan.env_overrides
@@ -4214,16 +4245,44 @@ mod hook_launch_tests {
             );
         }
 
-        // Applying the gate for Codex installs the local pre-push hook in the repo.
+        // Applying the gate for Codex materializes the untracked shim directory
+        // under `<git-common-dir>/waylode-hooks` and returns `WAYLODE_COLLISION_HOOKS_PATH`.
         let repo = crate::test_support::git_repo();
         let env = super::apply_provider_collision_gate("codex", repo.path(), Some(Path::new(HOOK)));
         assert!(env.iter().any(|(k, _)| k == "WAYLODE_HOOK_PATH"));
-        let hook_path = crate::hooks::pre_push::resolve_hooks_dir(repo.path())
-            .unwrap()
-            .join("pre-push");
-        assert!(hook_path.is_file(), "pre-push hook must be installed");
+        assert!(env
+            .iter()
+            .any(|(k, v)| k == "WAYLODE_COLLISION_GUARD_MODE" && v == "pre-push"));
+        let expected_shim_dir = crate::hooks::pre_push::shim_hooks_dir(repo.path()).unwrap();
+        assert!(
+            env.iter().any(|(k, v)| k == super::COLLISION_HOOKS_PATH_ENV
+                && v == expected_shim_dir.to_string_lossy().as_ref()),
+            "{env:?}"
+        );
+        let hook_path = expected_shim_dir.join("pre-push");
+        assert!(hook_path.is_file(), "pre-push shim must be materialized");
         let content = std::fs::read_to_string(&hook_path).unwrap();
         assert!(content.contains("pre-push"), "{content}");
+
+        // `merge_env_overrides` merges into both `None` and existing maps.
+        let merged_none = super::merge_env_overrides(None, env.clone()).unwrap();
+        assert_eq!(
+            merged_none.get("WAYLODE_HOOK_PATH").map(String::as_str),
+            Some(HOOK)
+        );
+        let mut existing = std::collections::HashMap::new();
+        existing.insert("USER_VAR".to_owned(), "keep".to_owned());
+        let merged_some = super::merge_env_overrides(Some(existing), env).unwrap();
+        assert_eq!(
+            merged_some.get("USER_VAR").map(String::as_str),
+            Some("keep")
+        );
+        assert_eq!(
+            merged_some
+                .get("WAYLODE_COLLISION_GUARD_MODE")
+                .map(String::as_str),
+            Some("pre-push")
+        );
     }
 
     #[test]
