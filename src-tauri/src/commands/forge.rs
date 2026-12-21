@@ -364,8 +364,11 @@ pub async fn cmd_github_pr_execute_plan(
     admin: Option<bool>,
 ) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
     off_thread(move || {
-        // A click in the panel: the command gate judges it as the user's own
-        // action, as `cmd_github_pr_action` does through `policy::guard`.
+        // A click in the panel: admit the rest of this command body as
+        // interactive work for this repository (process admission priority
+        // and the follow-up refresh), as `cmd_github_pr_action` does through
+        // `policy::guard`. It changes no gate: `execute_plan` still judges
+        // every command line through `harness::guard_command`.
         crate::engine::process::mark_user_action(&repo_path);
         let req = crate::github::orchestrate::PrExecuteRequest {
             repo_path,

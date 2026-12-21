@@ -2364,6 +2364,20 @@ mod tests {
         assert!(exec.merges.is_empty());
     }
 
+    /// The production merge gate, not a stand-in: on a trusted repository
+    /// whose pull request cannot be read (no forge remote, or no `gh` at all,
+    /// whichever this machine has), it refuses rather than admitting a merge.
+    #[test]
+    fn the_production_merge_gate_refuses_a_pull_request_it_cannot_read() {
+        let dir = init_repo();
+        let sha = create_pr_ref(dir.path(), "main", 1, "a.txt", "a\n", "PR 1");
+        let repo = dir.path().to_string_lossy().to_string();
+        let refused = HarnessPrGates
+            .merge_gate(&repo, 1, &sha)
+            .expect_err("a merge gate that read no pull request must refuse");
+        assert!(!refused.message().is_empty());
+    }
+
     #[test]
     fn stage2_ast_clustering_type1_merges_and_type2_type3_stay_advisory() {
         let dir = init_repo();
