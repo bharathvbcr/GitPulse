@@ -1062,7 +1062,7 @@
                       <span>Loading models…</span>
                     </div>
                   {:else if activeCatalogError && pickerModelsForActiveAgent.length === 0}
-                    <p class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
+                    <p role="alert" class="px-2.5 py-1.5 text-micro text-warn leading-snug">{activeCatalogError}</p>
                   {:else if pickerModelsForActiveAgent.length === 0}
                     <p class="px-2.5 py-1.5 text-micro text-textMuted">No models listed.</p>
                   {/if}
@@ -1359,7 +1359,7 @@
   {/if}
 
   {#if mode === "bypass" && agent === "claude"}
-    <div class="gp-notice w-full mx-0" data-tone="danger">
+    <div role="alert" class="gp-notice w-full mx-0" data-tone="danger">
       <Checkbox
         label="I understand the agent will run any command and edit any file without asking."
         checked={acknowledged}

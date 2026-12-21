@@ -37,6 +37,7 @@ import { MergeTeardownFailure } from "../branches/mergeTeardown";
 import type { WaveBatchCandidate, WaveBatchPlanResult } from "../insights/preflightTypes";
 import { identityKey, isCaseInsensitiveFs, type PathIdentityOptions } from "../repos/paths";
 import { formatError } from "../ui/formatError";
+import type { PreflightScopeSource } from "../insights/preflightTypes";
 import type { ReadinessCheck } from "./readiness";
 
 export const DEFAULT_WAVE_SIZE = 3;
@@ -88,6 +89,8 @@ export interface WaveRecord {
   seq: number;
   /** The person allowed launching from a ranking with unchecked verification; kept so a restart honours the same choice. Absent is not allowed. */
   acceptUnchecked?: boolean;
+  /** The person explicitly overrode preflight conflict/unscoped blocks for this wave. Absent is strict (no override). */
+  overridePreflight?: boolean;
   /** The Suggest next panel's priority filter the wave asks with, kept so a restart asks the same. Absent is any priority. */
   maxPriority?: number;
 }
@@ -174,7 +177,7 @@ export interface WaveDeps {
    * Per-candidate 3-layer preflight conflict verdicts (dirty worktree paths,
    * active claims, 1-hop semantic dependencies, and ODB merge conflicts).
    */
-  preflight?(candidates: readonly { id: string; files: readonly string[]; symbols?: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
+  preflight?(candidates: readonly { id: string; title?: string; files: readonly string[]; symbols?: readonly string[] }[], signal: AbortSignal): Promise<ReadonlyMap<string, CandidatePreflight>>;
   /**
    * Rust conflict-graph batch scheduler (file overlap, symbol overlap, and
    * 1-hop DevMap CSR links). When provided, replaces greedy flat-file batch
@@ -249,6 +252,7 @@ export interface CandidatePreflight {
   blocked: boolean;
   reason: string;
   degraded?: string;
+  scopeSource?: PreflightScopeSource;
 }
 export interface BatchPlan {
   chosen: Candidate[];
@@ -274,6 +278,7 @@ export function planBatch(
   readiness?: ReadonlyMap<string, ReadinessCheck>,
   preflight?: ReadonlyMap<string, CandidatePreflight>,
   graphPlan?: WaveBatchPlanResult,
+  overridePreflight = false,
 ): BatchPlan {
   const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
   // A scope with any entry that cannot be read is an unknown scope, which runs alone.
@@ -306,8 +311,12 @@ export function planBatch(
       continue;
     }
     const verdict = preflight?.get(candidate.id);
-    if (verdict?.blocked) {
-      skipped.push({ id: candidate.id, title: candidate.title, reason: verdict.reason || "blocked by preflight conflict check" });
+    if (verdict?.blocked && !overridePreflight) {
+      const detail = verdict.reason || "blocked by preflight conflict check";
+      const reason = verdict.scopeSource === "empty" && !/unscoped/i.test(detail)
+        ? `unscoped isolated launch blocked: ${detail}`
+        : detail;
+      skipped.push({ id: candidate.id, title: candidate.title, reason });
       continue;
     }
     eligible.push(candidate);
@@ -331,7 +340,9 @@ export function planBatch(
         continue;
       }
       const verdict = preflight?.get(candidate.id);
-      if (verdict?.degraded) {
+      if (verdict?.blocked && overridePreflight) {
+        notices.push({ id: candidate.id, title: candidate.title, reason: `preflight overridden (${verdict.reason || "conflict"})` });
+      } else if (verdict?.degraded) {
         notices.push({ id: candidate.id, title: candidate.title, reason: verdict.degraded });
       }
       chosen.push(candidate);
@@ -360,7 +371,9 @@ export function planBatch(
       skipped.push({ id: candidate.id, title: candidate.title, reason: unknown ? `its file scope is unknown next to "${clash.title}"` : path ? `its files overlap "${clash.title}" on ${path}` : `its files overlap "${clash.title}"` });
       continue;
     }
-    if (verdict?.degraded) {
+    if (verdict?.blocked && overridePreflight) {
+      notices.push({ id: candidate.id, title: candidate.title, reason: `preflight overridden (${verdict.reason || "conflict"})` });
+    } else if (verdict?.degraded) {
       notices.push({ id: candidate.id, title: candidate.title, reason: verdict.degraded });
     }
     chosen.push(candidate);
@@ -416,8 +429,8 @@ function validPriority(value: unknown): value is number {
 }
 
 /** Starts a new wave and returns at once; `finished` settles when it stops running. */
-export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
-  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true };
+export async function startWave(input: { repositoryId: string; n: number; waves: number; acceptUnchecked?: boolean; overridePreflight?: boolean; maxPriority?: number }, deps: WaveDeps): Promise<WaveRunner> {
+  const record: WaveRecord = { v: 1, id: deps.id(), repositoryId: input.repositoryId, n: clampWaveSize(input.n), batchesLeft: clampWaves(input.waves), batch: 0, state: "running", members: [], attempted: [], note: "", seq: 0, acceptUnchecked: input.acceptUnchecked === true, ...(input.overridePreflight === true ? { overridePreflight: true } : {}) };
   if (validPriority(input.maxPriority)) record.maxPriority = input.maxPriority;
   return drive(record, deps, true);
 }
@@ -500,6 +513,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
       ? await deps.preflight(
           open.map((c) => ({
             id: c.id,
+            title: c.title,
             files: scopes.get(c.id) ?? [],
             symbols: symbolScopes?.get(c.id) ?? [],
           })),
@@ -522,7 +536,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         const keys = rawFiles.map((p) => scopeKey(p, opts));
         const mine = keys.includes(null) ? [] : (keys as string[]);
         if (claimed.held.some((row) => scopesOverlap(mine, [row.path], opts))) continue;
-        if (preflight?.get(candidate.id)?.blocked) continue;
+        if (preflight?.get(candidate.id)?.blocked && record.overridePreflight !== true) continue;
         graphCandidates.push({
           id: candidate.id,
           title: candidate.title,
@@ -540,7 +554,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         }
       }
     }
-    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, graphPlan);
+    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, graphPlan, record.overridePreflight === true);
     if (graphFallbackNotice) {
       plan.notices.push({ id: "conflict-graph", title: "Conflict graph", reason: graphFallbackNotice });
     }

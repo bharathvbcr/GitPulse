@@ -47,7 +47,11 @@
   import { prefersReducedMotion } from "../motion/easing";
   import { INITIAL_GRAPH_PAINT, stepGraphPaint, type GraphPaintState } from "../motion/graphPaint";
   import { nextLoadLimit } from "../stores/graphLimits";
-  import { resolveCurrentCommitId, scrollTopForNewFilter } from "../graph/currentCommit";
+  import {
+    resolveCurrentCommitId,
+    scrollTopForNewFilter,
+    scrollTopForSteppedCommit,
+  } from "../graph/currentCommit";
   import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
   import {
     clampGraphScrollLeft,
@@ -839,9 +843,15 @@
     if (!nextRow) return false;
     repoStore.selectHistoryCommit(nextRow.id);
     if (scrollEl) {
-      const targetTop = nextIndex * rowHeight;
-      if (targetTop < scrollEl.scrollTop || targetTop + rowHeight > scrollEl.scrollTop + containerHeight) {
-        scrollEl.scrollTop = Math.max(0, targetTop - Math.floor(containerHeight / 3));
+      const nextScrollTop = scrollTopForSteppedCommit({
+        sliceStart,
+        nextIndex,
+        rowHeight,
+        scrollTop: scrollEl.scrollTop,
+        containerHeight,
+      });
+      if (nextScrollTop !== null) {
+        scrollEl.scrollTop = nextScrollTop;
       }
     }
     return true;

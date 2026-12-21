@@ -305,7 +305,7 @@
         >{preflightLoading ? "Checking…" : "Re-run"}</button>
       </div>
       {#if preflightError}
-        <div class="text-danger text-meta">{preflightError}</div>
+        <div role="alert" class="text-danger text-meta">{preflightError}</div>
       {:else if preflight}
         <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
           <span>tree: {preflight.working_tree_clean ? "clean" : `${preflight.dirty_files_count} dirty`}</span>
