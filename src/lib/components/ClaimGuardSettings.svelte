@@ -13,7 +13,7 @@
   import {
     getClaimGuardSettings,
     saveClaimGuardSettings,
-    type ClaimGuardSettings,
+    type ClaimGuardSettingsView,
   } from "../diff/turnCheckpoints";
   import type { SharedCheckoutGuardMode } from "../tools/externalTools";
 
@@ -37,7 +37,7 @@
     },
   ];
 
-  let settings = $state<ClaimGuardSettings>({
+  let settings = $state<ClaimGuardSettingsView>({
     shared_checkout_guard: "ask",
     cross_worktree_claim_guard: "ask",
   });
@@ -57,7 +57,7 @@
   }
 
   async function updateGuard(
-    field: keyof ClaimGuardSettings,
+    field: keyof ClaimGuardSettingsView,
     next: SharedCheckoutGuardMode,
   ) {
     if (busy || settings[field] === next) return;

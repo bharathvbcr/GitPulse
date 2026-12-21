@@ -6,7 +6,7 @@
 //! with a portable bare-command CLI fallback for Codex.
 //!
 //! Every plugin bundle uses bare `waylode-mcp` and `waylode-hook` commands,
-//! gated on `~/.local/bin` symlinks and [`PathProbeStatus::Ok`]. Every managed
+//! gated on `~/.local/bin` symlinks and [`PluginPathProbeStatus::Ok`]. Every managed
 //! plugin directory carries `.waylode-managed` and fails closed when a target
 //! directory is a symlink, non-directory, or lacks the Waylode ownership marker.
 
@@ -151,7 +151,7 @@ pub enum PluginOperation {
 /// Result of verifying that `~/.local/bin` is on `PATH` and unshadowed.
 #[derive(Serialize, Clone, Debug, PartialEq, Eq)]
 #[serde(tag = "status", rename_all = "snake_case")]
-pub enum PathProbeStatus {
+pub enum PluginPathProbeStatus {
     /// `~/.local/bin` is on `PATH` and neither `waylode-mcp` nor `waylode-hook`
     /// is shadowed by an earlier directory on `PATH`.
     Ok,
@@ -170,19 +170,19 @@ pub enum PathProbeStatus {
     },
 }
 
-impl PathProbeStatus {
+impl PluginPathProbeStatus {
     pub fn is_ok(&self) -> bool {
-        matches!(self, PathProbeStatus::Ok)
+        matches!(self, PluginPathProbeStatus::Ok)
     }
 
     pub fn detail(&self) -> String {
         match self {
-            PathProbeStatus::Ok => "~/.local/bin is on PATH and unshadowed.".into(),
-            PathProbeStatus::MissingFromPath { local_bin, .. } => format!(
+            PluginPathProbeStatus::Ok => "~/.local/bin is on PATH and unshadowed.".into(),
+            PluginPathProbeStatus::MissingFromPath { local_bin, .. } => format!(
                 "{} is not on PATH; bare `waylode-mcp` and `waylode-hook` plugin commands cannot resolve.",
                 local_bin.display()
             ),
-            PathProbeStatus::Shadowed {
+            PluginPathProbeStatus::Shadowed {
                 binary,
                 expected,
                 found,
@@ -197,18 +197,21 @@ impl PathProbeStatus {
 
     pub fn remediation(&self) -> Vec<String> {
         match self {
-            PathProbeStatus::Ok => Vec::new(),
-            PathProbeStatus::MissingFromPath { remediation, .. }
-            | PathProbeStatus::Shadowed { remediation, .. } => remediation.clone(),
+            PluginPathProbeStatus::Ok => Vec::new(),
+            PluginPathProbeStatus::MissingFromPath { remediation, .. }
+            | PluginPathProbeStatus::Shadowed { remediation, .. } => remediation.clone(),
         }
     }
 }
 
 /// Probes whether `local_bin` is present in `path_env` and not shadowed for
 /// `waylode-mcp` or `waylode-hook`.
-pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -> PathProbeStatus {
+pub fn probe_path_status(
+    local_bin: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+) -> PluginPathProbeStatus {
     let Some(raw_path) = path_env.filter(|p| !p.is_empty()) else {
-        return PathProbeStatus::MissingFromPath {
+        return PluginPathProbeStatus::MissingFromPath {
             local_bin: local_bin.to_path_buf(),
             remediation: missing_path_remediation(local_bin),
         };
@@ -218,7 +221,7 @@ pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -
     let local_idx = entries.iter().position(|dir| same_file(dir, local_bin));
 
     let Some(local_idx) = local_idx else {
-        return PathProbeStatus::MissingFromPath {
+        return PluginPathProbeStatus::MissingFromPath {
             local_bin: local_bin.to_path_buf(),
             remediation: missing_path_remediation(local_bin),
         };
@@ -236,7 +239,7 @@ pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -
             if candidate.is_file() {
                 let expected = local_bin.join(bin);
                 if !same_file(&candidate, &expected) {
-                    return PathProbeStatus::Shadowed {
+                    return PluginPathProbeStatus::Shadowed {
                         binary: bin.to_string(),
                         expected,
                         found: candidate.clone(),
@@ -251,7 +254,7 @@ pub fn probe_path_status(local_bin: &Path, path_env: Option<&std::ffi::OsStr>) -
         }
     }
 
-    PathProbeStatus::Ok
+    PluginPathProbeStatus::Ok
 }
 
 fn ps_quote(text: &str) -> String {
@@ -363,7 +366,7 @@ pub struct PluginStep {
 pub struct PluginPlan {
     pub operation: PluginOperation,
     pub dry_run: bool,
-    pub path_status: PathProbeStatus,
+    pub path_status: PluginPathProbeStatus,
     pub claude_profiles: Vec<PathBuf>,
     pub steps: Vec<PluginStep>,
 }
@@ -493,7 +496,7 @@ fn plan_install_or_status(
     env: &PluginEnv<'_>,
     opts: &PluginOptions,
     local_bin: &Path,
-    path_status: &PathProbeStatus,
+    path_status: &PluginPathProbeStatus,
     claude_profiles: &[PathBuf],
     steps: &mut Vec<PluginStep>,
 ) {
@@ -2239,14 +2242,17 @@ mod tests {
 
         // Missing from PATH
         let missing = probe_path_status(&local_bin, Some(cargo_bin.as_os_str()));
-        assert!(matches!(missing, PathProbeStatus::MissingFromPath { .. }));
+        assert!(matches!(
+            missing,
+            PluginPathProbeStatus::MissingFromPath { .. }
+        ));
         assert!(!missing.remediation().is_empty());
 
         // Present and unshadowed
         let ok_path = std::env::join_paths([&local_bin, &cargo_bin]).unwrap();
         assert_eq!(
             probe_path_status(&local_bin, Some(&ok_path)),
-            PathProbeStatus::Ok
+            PluginPathProbeStatus::Ok
         );
 
         // Shadowed by earlier binary in ~/.cargo/bin
@@ -2259,7 +2265,7 @@ mod tests {
         std::fs::write(local_bin.join(bin_name), b"new").unwrap();
         let shadowed_path = std::env::join_paths([&cargo_bin, &local_bin]).unwrap();
         let shadowed = probe_path_status(&local_bin, Some(&shadowed_path));
-        assert!(matches!(shadowed, PathProbeStatus::Shadowed { .. }));
+        assert!(matches!(shadowed, PluginPathProbeStatus::Shadowed { .. }));
         assert!(!shadowed.remediation().is_empty());
     }
 
@@ -2311,7 +2317,7 @@ mod tests {
 
         let outcome = execute(&env, &opts);
         assert!(outcome.results.is_empty());
-        assert_eq!(outcome.plan.path_status, PathProbeStatus::Ok);
+        assert_eq!(outcome.plan.path_status, PluginPathProbeStatus::Ok);
         assert!(outcome
             .plan
             .steps
