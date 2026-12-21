@@ -20,6 +20,7 @@ pub struct RepoStatusSummary {
 pub struct WaylodeStatusReport {
     pub ok: bool,
     pub version: &'static str,
+    pub install_method: &'static str,
     pub sandbox: SandboxSupport,
     pub harness: crate::harness::HarnessStatus,
     pub mcp: crate::insights::McpInfo,
@@ -41,6 +42,7 @@ fn absolutize(raw: &str) -> Result<PathBuf, String> {
 }
 
 pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
+    let install_method = crate::desktop::updater::detect_install_method();
     let sandbox = probe_sandbox_support();
     let harness = crate::harness::HarnessStatus::probe();
     let mcp = crate::insights::mcp_info();
@@ -76,6 +78,7 @@ pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
             WaylodeStatusReport {
                 ok: true,
                 version: env!("CARGO_PKG_VERSION"),
+                install_method,
                 sandbox,
                 harness,
                 mcp,
@@ -91,6 +94,7 @@ pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
         Ok(None) => WaylodeStatusReport {
             ok: true,
             version: env!("CARGO_PKG_VERSION"),
+            install_method,
             sandbox,
             harness,
             mcp,
@@ -100,6 +104,7 @@ pub fn build_status_report(repo_arg: Option<&str>) -> WaylodeStatusReport {
         Err(error) => WaylodeStatusReport {
             ok: false,
             version: env!("CARGO_PKG_VERSION"),
+            install_method,
             sandbox,
             harness,
             mcp,
@@ -119,6 +124,7 @@ pub fn run(repo_arg: Option<&str>, json: bool) -> i32 {
     } else {
         let mut out = std::io::stdout().lock();
         let _ = writeln!(out, "Waylode v{}", report.version);
+        let _ = writeln!(out, "Install method: {}", report.install_method);
         let _ = writeln!(
             out,
             "Sandbox: {} ({})",
@@ -202,6 +208,7 @@ mod tests {
 
         let json = serde_json::to_value(&report).expect("json");
         assert_eq!(json["ok"], true);
+        assert!(json["install_method"].is_string());
         assert!(json["sandbox"].is_object());
         assert!(json["mcp"]["server_name"].is_string());
     }

@@ -127,14 +127,14 @@ impl HostConfig {
     /// benchmark harness, connects to that socket's directory instead of the
     /// user's default runtime directory. Inactive in all normal launches.
     pub fn for_app() -> Result<Self, String> {
-        let dir = if let Some(bench_socket) = std::env::var_os("WAYLODE_STAGE1_BENCH_SOCKET")
-            .filter(|v| !v.is_empty())
+        let dir = if let Some(bench_socket) =
+            std::env::var_os("WAYLODE_STAGE1_BENCH_SOCKET").filter(|v| !v.is_empty())
         {
             let path = PathBuf::from(bench_socket);
             if path.extension().and_then(|e| e.to_str()) == Some("sock") {
-                path.parent()
-                    .map(PathBuf::from)
-                    .ok_or_else(|| "WAYLODE_STAGE1_BENCH_SOCKET has no parent directory".to_owned())?
+                path.parent().map(PathBuf::from).ok_or_else(|| {
+                    "WAYLODE_STAGE1_BENCH_SOCKET has no parent directory".to_owned()
+                })?
             } else {
                 path
             }
