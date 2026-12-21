@@ -2269,6 +2269,10 @@ pub fn extract_conflict_keys(
 /// Uses only local Git stage blobs and deterministic parsers. Never mutates the
 /// working tree or `.git/index`, never invokes external models or network calls,
 /// and validates every resolved buffer with [`ConflictResolver::validate_marker_free`].
+// Proposal parking now delegates to `conflict_resolver::resolve_conflict_file`,
+// leaving `validate_resolved_bytes` as the sole production entry point here
+// while unit tests continue to exercise the legacy mechanical pre-resolver.
+#[allow(dead_code)]
 pub(crate) mod mechanical_resolver {
     use super::{
         git_captured, is_full_lowercase_oid, without_lazy_fetch, ExtractedConflictFile,
