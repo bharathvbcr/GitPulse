@@ -609,6 +609,9 @@ const MASTER_CLOSED: &str = "the terminal has closed";
 struct SessionEntry {
     master: SharedMaster,
     writer: Arc<Mutex<Box<dyn Write + Send>>>,
+    /// Bracketed-paste state of the input stream, across chunked writes.
+    #[cfg(unix)]
+    paste_state: Arc<Mutex<input::PasteState>>,
     child: Arc<Mutex<Box<dyn Child + Send + Sync>>>,
     dead: Arc<AtomicBool>,
     flow: Arc<OutputFlow>,
@@ -6690,6 +6693,8 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
     let entry = SessionEntry {
         master: master.clone(),
         writer: writer_arc,
+        #[cfg(unix)]
+        paste_state: Arc::new(Mutex::new(input::PasteState::default())),
         child: child.clone(),
         dead: dead.clone(),
         flow: output_flow.clone(),
@@ -7744,6 +7749,12 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
             })
             .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?
     };
+    #[cfg(unix)]
+    let paste_state = engine
+        .lock_sessions()
+        .get(session_id)
+        .map(|session| session.paste_state.clone())
+        .ok_or_else(|| format!("Terminal session '{session_id}' not found"))?;
     note_erase_input(data);
     // Only human keystrokes dismiss a standing permission dialog; agent/peer
     // writes are already refused while one is open and must never clear it.
@@ -7759,7 +7770,7 @@ pub(in crate::terminal) fn engine_write_pty_bytes_with_origin(
     }
     #[cfg(unix)]
     {
-        input::write(&writer, &dead, data)
+        input::write_with_paste_state(&writer, &dead, &paste_state, data)
     }
     #[cfg(not(unix))]
     {
