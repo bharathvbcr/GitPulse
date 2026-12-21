@@ -53,10 +53,13 @@ export interface PreflightBranchDivergence {
   merge_conflicts: string[];
 }
 
+export type PreflightScopeSource = "explicit" | "inferred" | "empty";
+
 export interface LaunchPreflightVerdict {
   ok: boolean;
   blocked: boolean;
   degraded: boolean;
+  scope_source?: PreflightScopeSource;
   summary: string;
   offending_paths: string[];
   holding_lanes: string[];
@@ -79,6 +82,7 @@ export interface LaunchPreflightParams {
   candidateFiles?: string[];
   candidateSymbols?: string[];
   isolateWorktree?: boolean;
+  promptText?: string;
 }
 
 export interface WaveBatchCandidate {

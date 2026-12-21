@@ -150,6 +150,8 @@ describe("channel-manifests.yml", () => {
   it("supports stable, labs, beta, and nightly channels and labs-* release tags", () => {
     expect(manifests).toMatch(/stable,\s*labs,\s*beta/);
     expect(manifests).toContain("startsWith(github.event.release.tag_name, 'labs-')");
+    expect(manifests).toContain("bharathvbcr/waylode-releases");
+    expect(manifests).toContain("secrets.WAYLODE_RELEASES_TOKEN");
   });
 });
 

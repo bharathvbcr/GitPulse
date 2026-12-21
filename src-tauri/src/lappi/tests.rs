@@ -2152,6 +2152,7 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
         delete_branch: true,
         head_oid: "0123456789abcdef".to_string(),
         override_preflight: false,
+        override_reason: None,
     };
     assert_eq!(
         super::pr_triage::record_pr_outcome_gated(

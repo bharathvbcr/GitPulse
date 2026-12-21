@@ -2641,15 +2641,15 @@ fn resolve_repo_build_cache_dir(repo: &std::path::Path) -> Option<std::path::Pat
 }
 
 /// Computes the shared build-cache environment variables to inject into an
-/// agent PTY shell, preserving any explicit overrides already present in
-/// `env_lookup`.
+/// agent PTY shell or non-PTY worktree command, preserving any explicit
+/// overrides already present in `env_lookup`.
 ///
 /// - Injects `RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`,
 ///   `WAYLODE_WORKTREE_ROOT`, and `CARGO_INCREMENTAL=0` when `waylode_rustc`
 ///   is available and the user has not set explicit overrides.
 /// - Injects `PNPM_STORE_DIR` and `UV_CACHE_DIR` when resolved and not
 ///   already overridden by the user.
-fn agent_build_cache_env<'a>(
+pub fn agent_build_cache_env<'a>(
     env_lookup: impl Fn(&str) -> Option<String>,
     repo_root: &std::path::Path,
     waylode_rustc: Option<&std::path::Path>,
@@ -2706,27 +2706,49 @@ fn agent_build_cache_env<'a>(
     pairs
 }
 
-/// Applies shared build-cache environment variables to an agent PTY command
-/// without clobbering any explicit host or caller overrides.
-fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+/// Resolves the shared build-cache environment map for `worktree_root` using
+/// `env_lookup` to avoid clobbering any explicit host or caller overrides.
+///
+/// Shared by both interactive PTY spawns ([`inject_agent_build_cache_env`]) and
+/// non-PTY CLI / MCP worktree commands so both paths hit the same Rust, pnpm,
+/// and uv caches.
+pub fn resolve_shared_build_cache_env_with(
+    worktree_root: &std::path::Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
     let waylode_rustc = resolve_waylode_rustc_bin();
     let build_cache_dir = waylode_rustc
         .as_ref()
-        .and_then(|_| resolve_repo_build_cache_dir(repo));
+        .and_then(|_| resolve_repo_build_cache_dir(worktree_root));
     let pnpm_store_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("pnpm");
     let uv_cache_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("uv");
-    let pairs = agent_build_cache_env(
-        |key| {
-            cmd.get_env(key)
-                .map(|v| v.to_string_lossy().into_owned())
-                .or_else(|| std::env::var(key).ok())
-        },
-        repo,
+    agent_build_cache_env(
+        env_lookup,
+        worktree_root,
         waylode_rustc.as_deref(),
         build_cache_dir.as_deref(),
         pnpm_store_dir.as_deref(),
         uv_cache_dir.as_deref(),
-    );
+    )
+}
+
+/// Resolves the shared build-cache environment map for a non-PTY command in
+/// `worktree_root`, preserving any explicit overrides already set in the
+/// current process environment.
+pub fn resolve_shared_build_cache_env(
+    worktree_root: &std::path::Path,
+) -> Vec<(&'static str, String)> {
+    resolve_shared_build_cache_env_with(worktree_root, |key| std::env::var(key).ok())
+}
+
+/// Applies shared build-cache environment variables to an agent PTY command
+/// without clobbering any explicit host or caller overrides.
+fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+    let pairs = resolve_shared_build_cache_env_with(repo, |key| {
+        cmd.get_env(key)
+            .map(|v| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var(key).ok())
+    });
     for (name, value) in pairs {
         cmd.env(name, value);
     }
@@ -2985,7 +3007,7 @@ fn build_pty_command(
     // `env` overrides are applied, so a Waylode or waylode-ptyd started
     // inside an existing agent shell never leaks a parent token or triggers a
     // nested-session error.
-    const SCRUB_ENV_KEYS: [&str; 20] = [
+    const SCRUB_ENV_KEYS: [&str; 21] = [
         crate::agent_env::CLAUDE_CODE,
         crate::agent_env::CLAUDE_CODE_ENTRYPOINT,
         orchestrate::SESSION_TOKEN_ENV,
@@ -3006,6 +3028,7 @@ fn build_pty_command(
         crate::sysload::LEGACY_RUN_ID_ENV,
         crate::hooks::AGENT_KIND_ENV,
         crate::hooks::LEGACY_AGENT_KIND_ENV,
+        crate::workbench::terminal_command::COLLISION_HOOKS_PATH_ENV,
     ];
     let inherited_scrub_vars: Vec<String> = cmd
         .iter_full_env_as_str()
@@ -3711,6 +3734,44 @@ fn normalize_task_environment(cmd: &mut CommandBuilder, cwd: &std::path::Path) {
     cmd.env("PWD", cwd);
 }
 
+/// Reads existing `GIT_CONFIG_KEY_<i>` / `GIT_CONFIG_VALUE_<i>` entries from
+/// `cmd` up to `GIT_CONFIG_COUNT` so they can be preserved across environment
+/// scrubbing or merged with additional session-scoped Git config overrides.
+fn extract_git_config_env(cmd: &CommandBuilder) -> Vec<(String, String)> {
+    let count = cmd
+        .get_env("GIT_CONFIG_COUNT")
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    let mut entries = Vec::with_capacity(count);
+    for idx in 0..count {
+        let key_name = format!("GIT_CONFIG_KEY_{idx}");
+        let val_name = format!("GIT_CONFIG_VALUE_{idx}");
+        if let (Some(k), Some(v)) = (
+            cmd.get_env(&key_name).and_then(|s| s.to_str()),
+            cmd.get_env(&val_name).and_then(|s| s.to_str()),
+        ) {
+            entries.push((k.to_owned(), v.to_owned()));
+        }
+    }
+    entries
+}
+
+/// Appends a `(key, value)` Git config override to `cmd` using Git's
+/// `GIT_CONFIG_COUNT`, `GIT_CONFIG_KEY_*`, and `GIT_CONFIG_VALUE_*` convention
+/// without clobbering existing entries (such as those injected by OS sandboxing
+/// or the Git signing broker).
+pub(crate) fn append_git_config_env(cmd: &mut CommandBuilder, key: &str, value: &str) {
+    let count = cmd
+        .get_env("GIT_CONFIG_COUNT")
+        .and_then(|v| v.to_str())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    cmd.env(format!("GIT_CONFIG_KEY_{count}"), key);
+    cmd.env(format!("GIT_CONFIG_VALUE_{count}"), value);
+    cmd.env("GIT_CONFIG_COUNT", (count + 1).to_string());
+}
+
 #[cfg(test)]
 #[test]
 fn task_environment_replaces_root_overrides_but_preserves_auth_and_parent_settings() {
@@ -3780,6 +3841,91 @@ fn task_environment_replaces_root_overrides_but_preserves_auth_and_parent_settin
     assert_eq!(
         ordinary.get_env("DEVCOUNCIL_ROOT"),
         Some(OsStr::new("fixture-parent-root"))
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn append_git_config_env_merges_with_os_sandbox_and_signing_broker_without_clobbering() {
+    use std::ffi::OsStr;
+
+    // 1. Empty command starts at index 0.
+    let mut empty = CommandBuilder::new("codex");
+    empty.env_clear();
+    append_git_config_env(&mut empty, "core.hooksPath", "/repo/.git/waylode-hooks");
+    assert_eq!(empty.get_env("GIT_CONFIG_COUNT"), Some(OsStr::new("1")));
+    assert_eq!(
+        empty.get_env("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("core.hooksPath"))
+    );
+    assert_eq!(
+        empty.get_env("GIT_CONFIG_VALUE_0"),
+        Some(OsStr::new("/repo/.git/waylode-hooks"))
+    );
+
+    // 2. OS sandbox `commit.gpgsign=false` (index 0) is preserved when appending `core.hooksPath`.
+    let mut sandboxed = CommandBuilder::new("codex");
+    sandboxed.env_clear();
+    sandboxed.env("GIT_CONFIG_COUNT", "1");
+    sandboxed.env("GIT_CONFIG_KEY_0", "commit.gpgsign");
+    sandboxed.env("GIT_CONFIG_VALUE_0", "false");
+    append_git_config_env(&mut sandboxed, "core.hooksPath", "/repo/.git/waylode-hooks");
+    assert_eq!(sandboxed.get_env("GIT_CONFIG_COUNT"), Some(OsStr::new("2")));
+    assert_eq!(
+        sandboxed.get_env("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("commit.gpgsign"))
+    );
+    assert_eq!(
+        sandboxed.get_env("GIT_CONFIG_VALUE_0"),
+        Some(OsStr::new("false"))
+    );
+    assert_eq!(
+        sandboxed.get_env("GIT_CONFIG_KEY_1"),
+        Some(OsStr::new("core.hooksPath"))
+    );
+    assert_eq!(
+        sandboxed.get_env("GIT_CONFIG_VALUE_1"),
+        Some(OsStr::new("/repo/.git/waylode-hooks"))
+    );
+
+    // 3. Git signing broker entries (indices 0..2) are preserved when appending `core.hooksPath`.
+    let mut signing = CommandBuilder::new("codex");
+    signing.env_clear();
+    for (k, v) in crate::isolation::git_signing_broker::signing_lane_env(
+        "http://127.0.0.1:9999",
+        "tok",
+        crate::isolation::git_signing_broker::SigningFormat::Ssh,
+        std::path::Path::new("/tmp/waylode-git-sign"),
+    ) {
+        signing.env(k, v);
+    }
+    let preserved = extract_git_config_env(&signing);
+    normalize_task_environment(&mut signing, std::path::Path::new("/repo"));
+    assert!(signing.get_env("GIT_CONFIG_COUNT").is_none());
+    for (k, v) in preserved {
+        append_git_config_env(&mut signing, &k, &v);
+    }
+    append_git_config_env(&mut signing, "core.hooksPath", "/repo/.git/waylode-hooks");
+    assert_eq!(signing.get_env("GIT_CONFIG_COUNT"), Some(OsStr::new("4")));
+    assert_eq!(
+        signing.get_env("GIT_CONFIG_KEY_0"),
+        Some(OsStr::new("gpg.format"))
+    );
+    assert_eq!(
+        signing.get_env("GIT_CONFIG_KEY_1"),
+        Some(OsStr::new("gpg.ssh.program"))
+    );
+    assert_eq!(
+        signing.get_env("GIT_CONFIG_KEY_2"),
+        Some(OsStr::new("user.signingkey"))
+    );
+    assert_eq!(
+        signing.get_env("GIT_CONFIG_KEY_3"),
+        Some(OsStr::new("core.hooksPath"))
+    );
+    assert_eq!(
+        signing.get_env("GIT_CONFIG_VALUE_3"),
+        Some(OsStr::new("/repo/.git/waylode-hooks"))
     );
 }
 
@@ -5087,6 +5233,7 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
     launcher: session_identity::Launcher,
     program: String,
     args: Vec<String>,
+    env: Option<HashMap<String, String>>,
     output: OutputSink,
     observer: Arc<dyn SessionObserver>,
     isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
@@ -5105,7 +5252,7 @@ pub(crate) fn spawn_tracked_session_isolated<R: tauri::Runtime>(
         cols,
         Some(program),
         Some(args),
-        None,
+        env,
         output,
         events,
         Some(observer),
@@ -6125,7 +6272,26 @@ fn start_session_with<O: SessionObserver + ?Sized + 'static>(
         }
     }
     if run_id.is_some() {
+        let preserved_isolation_git_cfg = if isolation.is_some() && container_lane.is_none() {
+            extract_git_config_env(&cmd)
+        } else {
+            Vec::new()
+        };
         normalize_task_environment(&mut cmd, &repo);
+        for (k, v) in preserved_isolation_git_cfg {
+            append_git_config_env(&mut cmd, &k, &v);
+        }
+    }
+    if container_lane.is_none() {
+        if let Some(hooks_path) = env
+            .as_ref()
+            .and_then(|e| e.get(crate::workbench::terminal_command::COLLISION_HOOKS_PATH_ENV))
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            append_git_config_env(&mut cmd, "core.hooksPath", hooks_path);
+        }
     }
 
     // The shared child handle serializes termination with reaping. The reader

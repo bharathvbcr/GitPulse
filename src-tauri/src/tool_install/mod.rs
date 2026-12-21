@@ -3282,12 +3282,181 @@ mod tests {
             env!("WAYLODE_DEVMAP_REV"),
             build_sidecar_pins::extract_devmap_rev(&vendor_json).unwrap()
         );
+        assert_eq!(
+            compat::DC_COMPAT_PIN_REV,
+            build_sidecar_pins::extract_dc_compat_rev(&sidecar_pins_json).unwrap()
+        );
         let expected_manvi = build_sidecar_pins::extract_manvi_rev(&sidecar_pins_json).unwrap();
         assert_eq!(env!("WAYLODE_MANVI_REV"), expected_manvi);
         assert_eq!(
             env!("WAYLODE_MANVI_GO_INSTALL"),
             build_sidecar_pins::manvi_go_install_spec(&expected_manvi)
         );
+    }
+
+    #[test]
+    fn live_compat_and_contract_handshake_against_real_binaries() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let workspace_parent = manifest_dir
+            .parent()
+            .and_then(Path::parent)
+            .unwrap_or_else(|| Path::new(".."));
+        let exe = |name: &str| {
+            if cfg!(windows) {
+                format!("{name}.exe")
+            } else {
+                name.to_string()
+            }
+        };
+        let find_live = |env_var: &str, candidates: &[PathBuf]| -> Option<PathBuf> {
+            if let Ok(v) = std::env::var(env_var) {
+                let trimmed = v.trim();
+                if !trimmed.is_empty() {
+                    return Some(PathBuf::from(trimmed));
+                }
+            }
+            candidates.iter().find(|p| p.is_file()).cloned()
+        };
+
+        let dc_compat = find_live(
+            "WAYLODE_LIVE_DC_COMPAT_BIN",
+            &[
+                workspace_parent
+                    .join("DevCouncil/rust/target/release")
+                    .join(exe("dc-compat")),
+                workspace_parent
+                    .join("DevCouncil/rust/target/debug")
+                    .join(exe("dc-compat")),
+            ],
+        );
+        let devmap = find_live(
+            "WAYLODE_LIVE_DEVMAP_BIN",
+            &[
+                workspace_parent
+                    .join("DevCouncil/rust/target/release")
+                    .join(exe("devmap")),
+                workspace_parent
+                    .join("DevCouncil/rust/target/debug")
+                    .join(exe("devmap")),
+            ],
+        );
+        let manvi = find_live(
+            "WAYLODE_LIVE_MANVI_BIN",
+            &[
+                PathBuf::from("/tmp").join(exe("manvi-live")),
+                workspace_parent.join("Manvi/manvi").join(exe("manvi")),
+            ],
+        );
+
+        let require_all = std::env::var("WAYLODE_LIVE_REQUIRE_BINARIES").as_deref() == Ok("1");
+        if dc_compat.is_none() || devmap.is_none() || manvi.is_none() {
+            if require_all {
+                panic!(
+                    "WAYLODE_LIVE_REQUIRE_BINARIES=1 but missing live binaries: dc-compat={dc_compat:?} devmap={devmap:?} manvi={manvi:?}"
+                );
+            }
+            return;
+        }
+
+        let dc_compat = dc_compat.unwrap();
+        let devmap = devmap.unwrap();
+        let manvi = manvi.unwrap();
+
+        // Do NOT stub DC_COMPAT_BINARY; resolve real dc-compat via PATH.
+        let prev_override = std::env::var_os(compat::ENV_COMPAT_BINARY);
+        let prev_path = std::env::var_os("PATH");
+        std::env::remove_var(compat::ENV_COMPAT_BINARY);
+        let mut path_entries = vec![dc_compat.parent().unwrap().to_path_buf()];
+        if let Some(ref cur) = prev_path {
+            path_entries.extend(std::env::split_paths(cur));
+        }
+        let joined_path = std::env::join_paths(path_entries).expect("join PATH");
+        std::env::set_var("PATH", &joined_path);
+
+        let result = std::panic::catch_unwind(|| {
+            // 1. Real dc-compat verifies real devmap (validating COMPAT_MANIFEST_DIGEST too).
+            let compat_res = compat::verify_binary("devmap", devmap.to_str().unwrap())
+                .expect("real dc-compat must accept real devmap with matching manifest digest");
+            assert!(
+                compat_res.ok && compat_res.status == "compatible",
+                "real dc-compat rejected real devmap: {compat_res:?}"
+            );
+
+            // 2. Real devmap doctor --json contract bundle matches Waylode's expected contract.
+            let expected = expected_contract_manifest();
+            let devmap_out = Command::new(&devmap)
+                .args(["doctor", "--json"])
+                .current_dir(std::env::temp_dir())
+                .output()
+                .expect("run real devmap doctor --json");
+            assert!(
+                devmap_out.status.success(),
+                "devmap doctor --json failed: {}",
+                String::from_utf8_lossy(&devmap_out.stderr)
+            );
+            let devmap_doc: serde_json::Value =
+                serde_json::from_slice(&devmap_out.stdout).expect("parse devmap doctor --json");
+            let devmap_parsed = parse_doctor_json(&devmap_doc);
+            assert_eq!(
+                evaluate_contract_compatibility(
+                    "devmap",
+                    &expected,
+                    devmap_parsed.contract_package_version.as_deref(),
+                    devmap_parsed.contract_manifest_digest.as_deref(),
+                    true,
+                ),
+                ContractCheck::Match,
+                "real devmap contract metadata mismatched Waylode expected {expected:?}"
+            );
+
+            // 3. Real manvi serve hello handshake contract bundle matches Waylode's expected contract.
+            let mut child = Command::new(&manvi)
+                .arg("serve")
+                .current_dir(std::env::temp_dir())
+                .stdin(std::process::Stdio::piped())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::piped())
+                .spawn()
+                .expect("spawn real manvi serve");
+            {
+                use std::io::Write as _;
+                let mut stdin = child.stdin.take().expect("manvi serve stdin");
+                writeln!(
+                    stdin,
+                    "{{\"id\":\"1\",\"op\":\"hello\",\"params\":{{\"protocol\":1,\"host\":\"waylode-live-test\"}}}}"
+                )
+                .expect("write hello request");
+            }
+            let manvi_out = child.wait_with_output().expect("wait real manvi serve");
+            let stdout_text = String::from_utf8_lossy(&manvi_out.stdout);
+            let first_line = stdout_text
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .expect("manvi serve hello response line");
+            let hello_doc: serde_json::Value =
+                serde_json::from_str(first_line).expect("parse manvi serve hello JSON");
+            assert_eq!(hello_doc["ok"], serde_json::json!(true), "{hello_doc}");
+            let manvi_ver = hello_doc["result"]["contract_package_version"].as_str();
+            let manvi_dig = hello_doc["result"]["contract_manifest_digest"].as_str();
+            assert_eq!(
+                evaluate_contract_compatibility("manvi", &expected, manvi_ver, manvi_dig, true),
+                ContractCheck::Match,
+                "real manvi serve hello metadata ({manvi_ver:?}, {manvi_dig:?}) mismatched Waylode expected {expected:?}"
+            );
+        });
+
+        match prev_override {
+            Some(v) => std::env::set_var(compat::ENV_COMPAT_BINARY, v),
+            None => std::env::remove_var(compat::ENV_COMPAT_BINARY),
+        }
+        match prev_path {
+            Some(v) => std::env::set_var("PATH", v),
+            None => std::env::remove_var("PATH"),
+        }
+        if let Err(payload) = result {
+            std::panic::resume_unwind(payload);
+        }
     }
 
     #[test]

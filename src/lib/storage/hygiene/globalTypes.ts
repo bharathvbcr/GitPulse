@@ -21,6 +21,8 @@ export interface CleanerConfig {
   clone_budget?: CloneBudget;
   /** Absolute directories listed (never cleaned) in the preview's long-lived data section. Omitted from the wire while empty. */
   long_lived_paths?: string[];
+  /** Whether safe repository-scoped `worktree_caches` may be reclaimed automatically without a prior desktop preview (defaults to true; set false for manual-only cleanup). Omitted from the wire while true. */
+  auto_worktree_caches?: boolean;
 }
 /** `scope` is "repository", "worktree-cache", "prune-worktree", "agent-session-scratch", "agent-repo-scratch" or "agent-claude-target"; for the last three `path` is absolute. `evidence` says who made an agent scratch build and why it is believed idle. */
 export interface CleanerCandidate { repo_path: string; path: string; provider: string; bytes: number; scope: string; private_bytes?: number; evidence?: string[]; }

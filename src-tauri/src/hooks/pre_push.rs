@@ -309,12 +309,22 @@ pub fn check_collisions(
     report
 }
 
+const PASSTHROUGH_MARKER: &str = "# waylode-collision-guard passthrough";
+
+/// Returns the untracked Waylode shim hooks directory (`<git-common-dir>/waylode-hooks`)
+/// used for session-scoped `core.hooksPath` hook chaining.
+pub fn shim_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
+    let common = resolve_git_common_dir(repo_root).map_err(|e| e.into_message())?;
+    Ok(common.join("waylode-hooks"))
+}
+
 /// Resolves the directory where Git executes repository hooks for `repo_root`
-/// (honoring `core.hooksPath` when configured, else `<git-common-dir>/hooks`).
+/// via `git rev-parse --git-path hooks` (honoring local, global, and worktree
+/// `core.hooksPath` configuration, else `<git-common-dir>/hooks`).
 pub fn resolve_hooks_dir(repo_root: &Path) -> Result<PathBuf, String> {
     if let Ok(out) = git_captured_with_stdin_timeout(
         repo_root,
-        &["config", "--local", "--get", "core.hooksPath"],
+        &["rev-parse", "--git-path", "hooks"],
         b"",
         Duration::from_secs(2),
     ) {
@@ -339,82 +349,200 @@ fn posix_single_quote(raw: &str) -> String {
     format!("'{}'", raw.replace('\'', r"'\''"))
 }
 
+#[cfg(unix)]
+fn is_runnable_hook(path: &Path) -> bool {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path)
+        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
+}
+
+#[cfg(not(unix))]
+fn is_runnable_hook(path: &Path) -> bool {
+    path.is_file()
+}
+
+/// Computes a repo-relative hooks directory path when `hooks_dir` lives inside
+/// the tracked working tree (e.g. `.githooks`), excluding `.git*` directories
+/// so linked worktrees resolve `.githooks` against their own top-level while
+/// `<git-common-dir>/hooks` stays absolute.
+fn repo_relative_hooks_dir(repo_root: &Path, hooks_dir: &Path) -> Option<PathBuf> {
+    let rel = hooks_dir
+        .strip_prefix(repo_root)
+        .ok()
+        .map(Path::to_path_buf)
+        .or_else(|| {
+            let canon_root = std::fs::canonicalize(repo_root).ok()?;
+            let canon_hooks = std::fs::canonicalize(hooks_dir).ok()?;
+            canon_hooks
+                .strip_prefix(&canon_root)
+                .ok()
+                .map(Path::to_path_buf)
+        })?;
+    let first = rel.components().next()?;
+    let first_str = first.as_os_str().to_string_lossy();
+    if first_str.is_empty() || first_str == ".git" || first_str == "." {
+        return None;
+    }
+    Some(rel)
+}
+
+fn hook_target_assignment(repo_root: &Path, hooks_dir: &Path, hook_name: &str) -> String {
+    if let Some(rel_dir) = repo_relative_hooks_dir(repo_root, hooks_dir) {
+        let rel_hook = rel_dir.join(hook_name);
+        let rel_str = rel_hook.to_string_lossy().replace('\\', "/");
+        format!("orig_hook=\"$repo_root/\"{}", posix_single_quote(&rel_str))
+    } else {
+        let abs_hook = hooks_dir.join(hook_name);
+        format!(
+            "orig_hook={}",
+            posix_single_quote(&abs_hook.to_string_lossy())
+        )
+    }
+}
+
 fn managed_pre_push_block(hook_binary: Option<&Path>) -> String {
     let invocation = match hook_binary {
         Some(bin) => {
             let quoted = posix_single_quote(&bin.to_string_lossy());
             format!(
-                "if [ -x {quoted} ]; then\n  {quoted} pre-push --repo \"$(git rev-parse --show-toplevel)\"\nelif command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$(git rev-parse --show-toplevel)\"\nfi"
+                "if [ -x {quoted} ]; then\n  {quoted} pre-push --repo \"$repo_root\" </dev/null\nelif command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" </dev/null\nfi"
             )
         }
-        None => "if command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$(git rev-parse --show-toplevel)\"\nfi".to_string(),
+        None => "if command -v waylode-hook >/dev/null 2>&1; then\n  waylode-hook pre-push --repo \"$repo_root\" </dev/null\nfi".to_string(),
     };
     format!("{HOOK_MARKER_START}\n{invocation}\n{HOOK_MARKER_END}\n")
 }
 
-/// Installs or updates the local Waylode `pre-push` collision gate in
-/// `repo_root`'s git hooks directory without clobbering existing user hook
-/// logic. Returns the path of the installed `pre-push` hook script.
-pub fn install_pre_push_hook(
+fn build_pre_push_shim(
     repo_root: &Path,
     hook_binary: Option<&Path>,
-) -> Result<PathBuf, String> {
-    let hooks_dir = resolve_hooks_dir(repo_root)?;
-    std::fs::create_dir_all(&hooks_dir).map_err(|e| {
-        format!(
-            "could not create hooks directory {}: {e}",
-            hooks_dir.display()
-        )
-    })?;
-    let hook_path = hooks_dir.join("pre-push");
+    original_hooks_dir: Option<&Path>,
+) -> String {
     let block = managed_pre_push_block(hook_binary);
+    let mut script = format!(
+        "#!/usr/bin/env bash\nset -euo pipefail\n\nrepo_root=\"$(git rev-parse --show-toplevel)\"\n{block}"
+    );
+    if let Some(orig_dir) = original_hooks_dir {
+        let assign = hook_target_assignment(repo_root, orig_dir, "pre-push");
+        script.push_str(&format!(
+            "\n{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\"\nfi\n"
+        ));
+    }
+    script
+}
 
-    let updated = if hook_path.exists() {
-        let existing = std::fs::read_to_string(&hook_path)
-            .map_err(|e| format!("could not read {}: {e}", hook_path.display()))?;
-        if let (Some(start), Some(end)) = (
-            existing.find(HOOK_MARKER_START),
-            existing.find(HOOK_MARKER_END),
-        ) {
-            if start <= end {
-                let after_end = end + HOOK_MARKER_END.len();
-                let tail = existing[after_end..].trim_start_matches('\n');
-                let mut rebuilt = String::new();
-                rebuilt.push_str(&existing[..start]);
-                rebuilt.push_str(&block);
-                rebuilt.push_str(tail);
-                rebuilt
-            } else {
-                format!("{existing}\n{block}")
-            }
-        } else {
-            let mut combined = existing;
-            if !combined.ends_with('\n') {
-                combined.push('\n');
-            }
-            combined.push('\n');
-            combined.push_str(&block);
-            combined
-        }
-    } else {
-        format!("#!/usr/bin/env bash\nset -euo pipefail\n\n{block}")
-    };
+fn build_passthrough_shim(repo_root: &Path, original_hooks_dir: &Path, hook_name: &str) -> String {
+    let assign = hook_target_assignment(repo_root, original_hooks_dir, hook_name);
+    format!(
+        "#!/usr/bin/env bash\n{PASSTHROUGH_MARKER}\nset -euo pipefail\nrepo_root=\"$(git rev-parse --show-toplevel)\"\n{assign}\nif [ -x \"$orig_hook\" ]; then\n  exec \"$orig_hook\" \"$@\"\nfi\n"
+    )
+}
 
-    std::fs::write(&hook_path, updated)
-        .map_err(|e| format!("could not write {}: {e}", hook_path.display()))?;
+fn write_executable_script(path: &Path, content: &str) -> Result<(), String> {
+    std::fs::write(path, content)
+        .map_err(|e| format!("could not write {}: {e}", path.display()))?;
 
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let mut perms = std::fs::metadata(&hook_path)
-            .map_err(|e| format!("could not stat {}: {e}", hook_path.display()))?
+        let mut perms = std::fs::metadata(path)
+            .map_err(|e| format!("could not stat {}: {e}", path.display()))?
             .permissions();
         perms.set_mode(perms.mode() | 0o755);
-        std::fs::set_permissions(&hook_path, perms)
-            .map_err(|e| format!("could not chmod {}: {e}", hook_path.display()))?;
+        std::fs::set_permissions(path, perms)
+            .map_err(|e| format!("could not chmod {}: {e}", path.display()))?;
     }
 
-    Ok(hook_path)
+    Ok(())
+}
+
+/// Materializes an untracked Waylode shim hooks directory at
+/// `<git-common-dir>/waylode-hooks` without modifying tracked repository hook
+/// files. Generates a `pre-push` shim that runs `waylode-hook pre-push` first
+/// (aborting on non-zero exit) and chains to the resolved original `pre-push`
+/// hook with stdin and arguments preserved, plus pass-through shims for all
+/// other runnable hooks in the resolved original hooks directory.
+///
+/// Returns the shim hooks directory path (`<git-common-dir>/waylode-hooks`).
+pub fn materialize_hooks_shim_dir(
+    repo_root: &Path,
+    hook_binary: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let shim_dir = shim_hooks_dir(repo_root)?;
+    std::fs::create_dir_all(&shim_dir).map_err(|e| {
+        format!(
+            "could not create waylode hooks shim directory {}: {e}",
+            shim_dir.display()
+        )
+    })?;
+
+    let resolved_original = resolve_hooks_dir(repo_root)?;
+    let original_hooks_dir = if same_path(&resolved_original, &shim_dir) {
+        None
+    } else {
+        Some(resolved_original)
+    };
+
+    // Write the `pre-push` collision-gate shim.
+    let pre_push_script =
+        build_pre_push_shim(repo_root, hook_binary, original_hooks_dir.as_deref());
+    write_executable_script(&shim_dir.join("pre-push"), &pre_push_script)?;
+
+    // Track which pass-through shims should exist so stale ones are removed.
+    let mut active_passthroughs: HashSet<String> = HashSet::new();
+    if let Some(ref orig_dir) = original_hooks_dir {
+        if orig_dir.is_dir() {
+            if let Ok(entries) = std::fs::read_dir(orig_dir) {
+                for entry in entries.flatten() {
+                    let path = entry.path();
+                    let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                        continue;
+                    };
+                    if name == "pre-push" || name.starts_with('.') {
+                        continue;
+                    }
+                    if !is_runnable_hook(&path) {
+                        continue;
+                    }
+                    let shim = build_passthrough_shim(repo_root, orig_dir, &name);
+                    write_executable_script(&shim_dir.join(&name), &shim)?;
+                    active_passthroughs.insert(name);
+                }
+            }
+        }
+    }
+
+    // Remove stale pass-through shims that were previously generated by Waylode
+    // when the corresponding hook no longer exists in the original hooks dir.
+    if let Ok(entries) = std::fs::read_dir(&shim_dir) {
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+                continue;
+            };
+            if name == "pre-push" || active_passthroughs.contains(&name) {
+                continue;
+            }
+            let path = entry.path();
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                if content.contains(PASSTHROUGH_MARKER) {
+                    let _ = std::fs::remove_file(&path);
+                }
+            }
+        }
+    }
+
+    Ok(shim_dir)
+}
+
+/// Materializes the untracked Waylode `pre-push` collision-gate shim directory
+/// under `<git-common-dir>/waylode-hooks` without modifying tracked repository
+/// hook files. Returns the path of the generated `pre-push` shim script.
+pub fn install_pre_push_hook(
+    repo_root: &Path,
+    hook_binary: Option<&Path>,
+) -> Result<PathBuf, String> {
+    let shim_dir = materialize_hooks_shim_dir(repo_root, hook_binary)?;
+    Ok(shim_dir.join("pre-push"))
 }
 
 #[cfg(test)]
@@ -523,26 +651,246 @@ mod tests {
         let hooks_dir = resolve_hooks_dir(repo.path()).unwrap();
         std::fs::create_dir_all(&hooks_dir).unwrap();
         let pre_push_path = hooks_dir.join("pre-push");
-        std::fs::write(&pre_push_path, "#!/usr/bin/env bash\necho user-hook\n").unwrap();
+        let original_user_hook = "#!/usr/bin/env bash\necho user-hook\n";
+        std::fs::write(&pre_push_path, original_user_hook).unwrap();
 
         let fake_bin = Path::new("/opt/waylode/waylode-hook");
         let installed = install_pre_push_hook(repo.path(), Some(fake_bin)).unwrap();
-        assert_eq!(installed, pre_push_path);
+        let expected_shim = shim_hooks_dir(repo.path()).unwrap().join("pre-push");
+        assert_eq!(installed, expected_shim);
+        // Existing user hook must never be modified on disk.
+        assert_eq!(
+            std::fs::read_to_string(&pre_push_path).unwrap(),
+            original_user_hook
+        );
+
         let first = std::fs::read_to_string(&installed).unwrap();
-        assert!(first.contains("echo user-hook"), "{first}");
         assert!(first.contains(HOOK_MARKER_START), "{first}");
         assert!(
             first.contains("'/opt/waylode/waylode-hook' pre-push"),
             "{first}"
         );
+        assert!(first.contains("exec \"$orig_hook\" \"$@\""), "{first}");
 
-        // Second install updates in place without duplicating the managed block.
+        // Second install is idempotent.
         install_pre_push_hook(repo.path(), Some(fake_bin)).unwrap();
         let second = std::fs::read_to_string(&installed).unwrap();
         assert_eq!(
             second.matches(HOOK_MARKER_START).count(),
             1,
             "managed block must not duplicate: {second}"
+        );
+        assert_eq!(first, second);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn tracked_githooks_stay_clean_and_shim_chains_gate_stdin_args_and_other_hooks() {
+        use std::io::Write as _;
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::{Command, Stdio};
+
+        let repo = git_repo();
+        let root = repo.path();
+        let githooks = root.join(".githooks");
+        std::fs::create_dir_all(&githooks).unwrap();
+
+        let trace_dir = tempfile::tempdir().unwrap();
+        let downstream_args_file = trace_dir.path().join("downstream_args.txt");
+        let downstream_stdin_file = trace_dir.path().join("downstream_stdin.txt");
+        let downstream_ran_file = trace_dir.path().join("downstream_ran.txt");
+        let pre_commit_ran_file = trace_dir.path().join("pre_commit_ran.txt");
+
+        // Mirror GitPulse's own tracked `.githooks/pre-push` that omits `set -e`
+        // and terminates with `exit $status`.
+        let tracked_pre_push = githooks.join("pre-push");
+        let pre_push_body = format!(
+            "#!/usr/bin/env bash\n\
+             echo ran > {}\n\
+             printf '%s\\n' \"$*\" > {}\n\
+             cat > {}\n\
+             status=0\n\
+             exit $status\n",
+            posix_single_quote(&downstream_ran_file.to_string_lossy()),
+            posix_single_quote(&downstream_args_file.to_string_lossy()),
+            posix_single_quote(&downstream_stdin_file.to_string_lossy()),
+        );
+        std::fs::write(&tracked_pre_push, &pre_push_body).unwrap();
+        std::fs::set_permissions(&tracked_pre_push, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        let tracked_pre_commit = githooks.join("pre-commit");
+        let pre_commit_body = format!(
+            "#!/usr/bin/env bash\necho pre-commit-ok > {}\nexit 0\n",
+            posix_single_quote(&pre_commit_ran_file.to_string_lossy()),
+        );
+        std::fs::write(&tracked_pre_commit, &pre_commit_body).unwrap();
+        std::fs::set_permissions(&tracked_pre_commit, std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+
+        git_in(root, &["add", ".githooks"]);
+        git_in(root, &["commit", "-m", "add tracked hooks"]);
+        git_in(root, &["config", "core.hooksPath", ".githooks"]);
+
+        // 1. Failing waylode-hook aborts immediately without running downstream `.githooks/pre-push`
+        //    and leaves `git status` completely clean.
+        let failing_hook = trace_dir.path().join("waylode-hook-fail");
+        std::fs::write(
+            &failing_hook,
+            "#!/usr/bin/env bash\necho blocked >&2\nexit 1\n",
+        )
+        .unwrap();
+        std::fs::set_permissions(&failing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shim_dir = materialize_hooks_shim_dir(root, Some(&failing_hook)).unwrap();
+        assert_eq!(shim_dir, shim_hooks_dir(root).unwrap());
+        assert_eq!(
+            std::fs::read_to_string(&tracked_pre_push).unwrap(),
+            pre_push_body,
+            "tracked .githooks/pre-push must never be mutated"
+        );
+        let status_out = Command::new("git")
+            .current_dir(root)
+            .args(["status", "--porcelain"])
+            .output()
+            .unwrap();
+        assert!(
+            status_out.stdout.is_empty(),
+            "working tree must remain clean: {}",
+            String::from_utf8_lossy(&status_out.stdout)
+        );
+
+        let mut fail_child = Command::new(shim_dir.join("pre-push"))
+            .current_dir(root)
+            .args(["origin", "https://example.test/repo.git"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        fail_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(b"refs/heads/main 1111 refs/heads/main 0000\n")
+            .unwrap();
+        let fail_output = fail_child.wait_with_output().unwrap();
+        assert_eq!(fail_output.status.code(), Some(1));
+        assert!(
+            !downstream_ran_file.exists(),
+            "downstream pre-push must NOT run when collision gate fails"
+        );
+
+        // 2. Passing waylode-hook chains to `.githooks/pre-push` with stdin and args preserved.
+        let passing_hook = trace_dir.path().join("waylode-hook-pass");
+        std::fs::write(&passing_hook, "#!/usr/bin/env bash\nexit 0\n").unwrap();
+        std::fs::set_permissions(&passing_hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        let shim_dir = materialize_hooks_shim_dir(root, Some(&passing_hook)).unwrap();
+        let ref_line = "refs/heads/main 1111111111111111111111111111111111111111 refs/heads/main 0000000000000000000000000000000000000000\n";
+        let mut pass_child = Command::new(shim_dir.join("pre-push"))
+            .current_dir(root)
+            .args(["origin", "https://example.test/repo.git"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        pass_child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(ref_line.as_bytes())
+            .unwrap();
+        let pass_output = pass_child.wait_with_output().unwrap();
+        assert!(
+            pass_output.status.success(),
+            "passing gate + downstream must succeed: {}",
+            String::from_utf8_lossy(&pass_output.stderr)
+        );
+        assert!(downstream_ran_file.exists());
+        assert_eq!(
+            std::fs::read_to_string(&downstream_args_file)
+                .unwrap()
+                .trim(),
+            "origin https://example.test/repo.git"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&downstream_stdin_file).unwrap(),
+            ref_line,
+            "stdin ref lines must be forwarded intact to downstream pre-push"
+        );
+
+        // 3. Other repository hooks (`pre-commit`) still execute when `GIT_CONFIG_COUNT`
+        //    points `core.hooksPath` at `<git-common-dir>/waylode-hooks`.
+        assert!(shim_dir.join("pre-commit").is_file());
+        std::fs::write(root.join("hello.txt"), "hello\n").unwrap();
+        git_in(root, &["add", "hello.txt"]);
+        let commit_out = Command::new("git")
+            .current_dir(root)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "core.hooksPath")
+            .env("GIT_CONFIG_VALUE_0", &shim_dir)
+            .args(["commit", "-m", "verify pre-commit passthrough"])
+            .output()
+            .unwrap();
+        assert!(
+            commit_out.status.success(),
+            "git commit with shim core.hooksPath failed: {}",
+            String::from_utf8_lossy(&commit_out.stderr)
+        );
+        assert!(
+            pre_commit_ran_file.exists(),
+            "pre-commit hook in .githooks must still run via pass-through shim"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_hooks_dir_honors_worktree_and_prevents_self_chaining() {
+        let repo = git_repo();
+        let root = repo.path();
+        std::fs::create_dir_all(root.join(".githooks")).unwrap();
+        git_in(root, &["config", "core.hooksPath", ".githooks"]);
+
+        let resolved = resolve_hooks_dir(root).unwrap();
+        assert!(
+            same_path(&resolved, &root.join(".githooks")),
+            "expected .githooks, got {}",
+            resolved.display()
+        );
+
+        // Linked worktree also resolves `.githooks` via `git rev-parse --git-path hooks`.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt-linked");
+        git_in(
+            root,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/hooks-check",
+                wt_path.to_str().unwrap(),
+            ],
+        );
+        let wt_resolved = resolve_hooks_dir(&wt_path).unwrap();
+        assert!(
+            wt_resolved.ends_with(".githooks"),
+            "linked worktree must honor core.hooksPath: {}",
+            wt_resolved.display()
+        );
+
+        // Pointing core.hooksPath directly at the shim dir must never self-chain.
+        let shim_dir = shim_hooks_dir(root).unwrap();
+        git_in(
+            root,
+            &["config", "core.hooksPath", shim_dir.to_str().unwrap()],
+        );
+        materialize_hooks_shim_dir(root, Some(Path::new("/opt/waylode/waylode-hook"))).unwrap();
+        let shim_content = std::fs::read_to_string(shim_dir.join("pre-push")).unwrap();
+        assert!(
+            !shim_content.contains("exec \"$orig_hook\""),
+            "shim must not self-chain when core.hooksPath already points to shim_dir: {shim_content}"
         );
     }
 }

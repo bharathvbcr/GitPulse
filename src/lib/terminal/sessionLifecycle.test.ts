@@ -904,3 +904,30 @@ describe("a start the backend refuses because the repository is not trusted", ()
     }
   });
 });
+
+describe("a start the backend refuses because launch preflight blocked it", () => {
+  function refusing(error: unknown) {
+    const registry = createSessionRegistry();
+    const transport = { spawn: vi.fn(async () => { throw error; }), write: vi.fn(async () => {}), resize: vi.fn(async () => {}), kill: vi.fn(async () => {}), detach: vi.fn(async () => true) };
+    const hooks = { state: vi.fn(), started: vi.fn(), output: vi.fn(), exit: vi.fn(), reset: vi.fn(), warning: vi.fn(), preflightRefused: vi.fn() };
+    const owner = createSessionLifecycle({ key: "tab-p", repoPath: "/repo", label: "Claude", launcher: "claude", registry, transport, hooks,
+      bus: { prepare: async () => () => {}, pendingCount: () => 0, openOutput: () => ({ channel: {}, bind: () => {}, release: () => {} }), subscribe: () => () => {} },
+    });
+    return { owner, hooks };
+  }
+
+  it("hands the view the preflight refusal message so it can offer an explicit override", async () => {
+    const { owner, hooks } = refusing(new IpcError("preflight_blocked", "Launch blocked: unscoped isolated launch while sibling lane holds src/a.rs"));
+    await owner.start();
+    expect(hooks.state).toHaveBeenLastCalledWith("error", expect.stringContaining("unscoped isolated launch"));
+    expect(hooks.preflightRefused).toHaveBeenCalledWith(expect.stringContaining("unscoped isolated launch"));
+    owner.dispose(); await flush();
+  });
+
+  it("does not fire preflightRefused for unrelated error kinds", async () => {
+    const { owner, hooks } = refusing(new IpcError("unclassified", "Launch blocked: something else"));
+    await owner.start();
+    expect(hooks.preflightRefused).not.toHaveBeenCalled();
+    owner.dispose(); await flush();
+  });
+});

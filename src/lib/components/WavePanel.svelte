@@ -34,6 +34,7 @@
   /** A stop was pressed and the wave has not settled: a merge in flight is let finish first. */
   let stopping = $state(false);
   let acceptUnchecked = $state(false);
+  let overridePreflight = $state(false);
   let names = $state<Record<string, string>>({});
   let stopPoll: (() => void) | null = null;
   let disposed = false;
@@ -94,7 +95,7 @@
   async function start() {
     if (!repositoryId || busy || running) return;
     busy = true; error = "";
-    try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(maxPriority === "all" ? {} : { maxPriority }) })); }
+    try { watch(await beginWave({ repositoryId, n: clampWaveSize(size), waves: clampWaves(waves), acceptUnchecked, ...(overridePreflight ? { overridePreflight: true } : {}), ...(maxPriority === "all" ? {} : { maxPriority }) })); }
     catch (cause) { if (!disposed) error = failure("start", "the wave", cause); }
     finally { if (!disposed) busy = false; }
   }
@@ -122,6 +123,9 @@
     </label>
     <div title="Allow a wave to start from a ranking in which some tasks were not checked for a failed verification. A board whose links were not read is never launched from.">
       <Checkbox label="Allow unchecked ranking" checked={acceptUnchecked} disabled={running || busy} testId="wave-accept-unchecked" onchange={(next) => { acceptUnchecked = next; }} />
+    </div>
+    <div title="Override preflight conflict and unscoped-launch blocks for this wave.">
+      <Checkbox label="Override preflight" checked={overridePreflight} disabled={running || busy} testId="wave-override-preflight" onchange={(next) => { overridePreflight = next; }} />
     </div>
     {#if running}
       <button type="button" class="gp-btn" data-size="sm" onclick={() => void stop()} disabled={busy} data-testid="wave-stop">Stop</button>
