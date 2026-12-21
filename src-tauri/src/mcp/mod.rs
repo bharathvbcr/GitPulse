@@ -5828,8 +5828,8 @@ fn build_tools() -> Vec<Value> {
         ),
         tool(
             "waylode_pr_checks",
-            "Inspect pull request Check Runs and annotations",
-            "Return every structured Check Run and Status Context from a pull request's `statusCheckRollup`, optionally fetching on-demand failure annotations via `gh api` when `include_annotations` is true. Read-only.",
+            "Inspect pull request Check Runs, annotations, and logs",
+            "Return every structured Check Run and Status Context from a pull request's `statusCheckRollup`, optionally fetching on-demand failure annotations via `gh api` when `include_annotations` is true and cached Actions job logs via `gh api` when `include_logs` is true. Read-only.",
             PrChecksArgs::properties(),
             &PrChecksArgs::required(),
             json!({
@@ -5839,9 +5839,10 @@ fn build_tools() -> Vec<Value> {
                     "head_oid": { "type": "string" },
                     "ci_status": { "type": "string" },
                     "checks": { "type": "array", "items": { "type": "object" } },
-                    "annotations": { "type": "array", "items": { "type": "object" } }
+                    "annotations": { "type": "array", "items": { "type": "object" } },
+                    "logs": { "type": "array", "items": { "type": "object" } }
                 },
-                "required": ["number", "head_oid", "ci_status", "checks", "annotations"]
+                "required": ["number", "head_oid", "ci_status", "checks", "annotations", "logs"]
             }),
         ),
         tool(

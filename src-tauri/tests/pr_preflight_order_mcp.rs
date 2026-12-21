@@ -204,6 +204,31 @@ fn mcp_advertises_all_eight_pr_tools_and_matches_schema_snapshot() {
             "schema snapshot mismatch for {name}"
         );
     }
+
+    // Verify waylode_pr_checks documents include_logs and requires logs in outputSchema.
+    let pr_checks = tools
+        .iter()
+        .find(|t| t["name"] == "waylode_pr_checks")
+        .expect("waylode_pr_checks tool");
+    let description = pr_checks["description"]
+        .as_str()
+        .expect("waylode_pr_checks description");
+    assert!(
+        description.contains("include_logs"),
+        "waylode_pr_checks description should document include_logs: {description}"
+    );
+    assert_eq!(
+        pr_checks["outputSchema"]["properties"]["logs"],
+        json!({ "type": "array", "items": { "type": "object" } }),
+        "waylode_pr_checks outputSchema must declare logs array"
+    );
+    let required_outputs = pr_checks["outputSchema"]["required"]
+        .as_array()
+        .expect("waylode_pr_checks outputSchema.required array");
+    assert!(
+        required_outputs.contains(&json!("logs")),
+        "waylode_pr_checks outputSchema.required must include logs: {required_outputs:?}"
+    );
 }
 
 #[test]
