@@ -4132,10 +4132,22 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ]
     }
 
-    /// Effective Git configuration entries for `repo_path` with their scopes.
+    /// Effective Git configuration entries for the keys the panel edits
+    /// ([`Self::REPO_CONFIG_EDITABLE`]), with their scopes.
+    ///
+    /// Only those keys cross IPC. The full `git config --list` also carries
+    /// every scope's remote URLs (which can embed a token), `http.*.extraheader`
+    /// authorization headers and credential settings; the webview reads none of
+    /// them, so none of them leave the backend.
     pub fn list_repo_config(repo_path: &str) -> Result<Vec<ConfigEntry>, CommandError> {
         let repo = validate_repo(repo_path)?;
-        config_entries_fresh(&repo)
+        let mut entries = config_entries_fresh(&repo)?;
+        entries.retain(|entry| {
+            Self::REPO_CONFIG_EDITABLE
+                .iter()
+                .any(|(key, _)| entry.key.eq_ignore_ascii_case(key))
+        });
+        Ok(entries)
     }
 
     /// Sets a validated local Git config key under the repository mutation lock.
@@ -15386,6 +15398,54 @@ mod move_path_leftovers {
             }),
             "pull.rebase local override should be removed"
         );
+    }
+
+    /// The listing is the panel's six keys and nothing else: a token in a
+    /// remote URL, an `http.*.extraheader` and a credential helper set in the
+    /// same repository never reach the webview.
+    #[test]
+    fn list_repo_config_returns_only_editable_keys() {
+        use crate::procguard::LockedSpawn;
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+        for (key, value) in [
+            (
+                "remote.origin.url",
+                "https://ada:tok-sentinel-value@example.invalid/r.git",
+            ),
+            (
+                "http.https://example.invalid/.extraheader",
+                "AUTHORIZATION: bearer tok-sentinel-value",
+            ),
+            ("credential.helper", "tok-sentinel-value"),
+        ] {
+            let out = std::process::Command::new("git")
+                .args(["config", "--local", key, value])
+                .current_dir(dir.path())
+                .output_locked()
+                .expect("spawn git config");
+            assert!(out.status.success(), "seed {key}");
+        }
+        GitWriter::set_repo_config_value(path, "user.name", "Ada Lovelace").unwrap();
+
+        let entries = GitWriter::list_repo_config(path).unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|e| !e.value.contains("tok-sentinel-value")),
+            "a credential-bearing value crossed IPC: {entries:?}"
+        );
+        assert!(
+            entries.iter().all(|e| GitWriter::REPO_CONFIG_EDITABLE
+                .iter()
+                .any(|(key, _)| e.key.eq_ignore_ascii_case(key))),
+            "a non-editable key crossed IPC: {entries:?}"
+        );
+        assert!(entries.iter().any(|e| {
+            e.scope == crate::engine::git_reader::ConfigScope::Local
+                && e.key == "user.name"
+                && e.value == "Ada Lovelace"
+        }));
     }
 
     /// Every value the panel can write keeps an inert repository inert, except
