@@ -141,3 +141,12 @@ Give the owner:
 A pull request that is "merged" only because auto-merge was turned on has not merged yet.
 
 Release `coordinator.lock`, unless a calling skill holds it.
+
+## MCP PR Orchestration Tools
+
+Use these canonical Waylode MCP tools for local PR triage and wave execution:
+- `waylode_pr_sync`
+- `waylode_pr_list_refs`
+- `waylode_pr_cluster`
+- `waylode_pr_plan_dry_run`
+- `waylode_pr_execute_plan`

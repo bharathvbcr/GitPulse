@@ -596,9 +596,11 @@ jobs:
             echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
             exit 1
           fi
-          echo "devmap_rev=$DEVMAP_REV" >> "$GITHUB_OUTPUT"
-          echo "dc_compat_rev=$DC_COMPAT_REV" >> "$GITHUB_OUTPUT"
-          echo "manvi_rev=$MANVI_REV" >> "$GITHUB_OUTPUT"
+          {
+            echo "devmap_rev=$DEVMAP_REV"
+            echo "dc_compat_rev=$DC_COMPAT_REV"
+            echo "manvi_rev=$MANVI_REV"
+          } >> "$GITHUB_OUTPUT"
 
       - name: Checkout DevCouncil Sidecar Sources
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7

@@ -177,3 +177,12 @@ wayloded --interval 300 /path/to/repo
 ```
 
 It serves no MCP requests (that is `waylode-mcp`'s job) and never takes a lease. See [[Architecture]].
+
+### PR Orchestration & Task Symbol Scope Tools
+
+- `waylode_pr_sync`: Sync pull request metadata and refs for local PR orchestration.
+- `waylode_pr_list_refs`: List tracked pull request refs and branch heads for the active repository.
+- `waylode_pr_cluster`: Partition open pull requests into conflict clusters for wave-based merging.
+- `waylode_pr_plan_dry_run`: Run a dry-run merge plan across clustered pull requests without mutating the working tree.
+- `waylode_pr_execute_plan`: Execute a verified PR merge plan with preflight guards.
+- `waylode_set_task_symbols`: Persist structured planned symbol scopes for a task in `dc-store`.
