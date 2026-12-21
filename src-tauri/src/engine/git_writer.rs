@@ -4143,12 +4143,19 @@ Unset the local override with `git config --local --unset-all user.name` and \
         argv
     }
 
-    pub fn pull(
+    /// The argv (after `git`) a pull of `branch` runs, resolved once so the gate
+    /// judges exactly what [`Self::pull_planned`] executes.
+    ///
+    /// `git pull` only ever updates the branch HEAD is on. Naming another branch
+    /// without a remote therefore fast-forwards that branch from its own upstream
+    /// with a non-forced fetch refspec, and leaves HEAD and the working tree alone.
+    /// Everything else is [`Self::pull_argv`].
+    pub fn plan_pull(
         repo_path: &str,
         remote: Option<&str>,
         branch: Option<&str>,
         rebase: Option<bool>,
-    ) -> Result<String, CommandError> {
+    ) -> Result<Vec<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         if let Some(remote) = remote {
             crate::engine::remotes::require_configured(&repo, remote)?;
@@ -4156,6 +4163,32 @@ Unset the local override with `git config --local --unset-all user.name` and \
         for name in remote.into_iter().chain(branch) {
             validate_agent_ref_name(name)?;
         }
+        if let (None, Some(name)) = (remote, branch) {
+            if read_head_branch(&repo)?.as_deref() != Some(name) {
+                return plan_branch_fast_forward(&repo, name);
+            }
+        }
+        Ok(Self::pull_argv(remote, branch, rebase)
+            .into_iter()
+            .map(String::from)
+            .collect())
+    }
+
+    pub fn pull(
+        repo_path: &str,
+        remote: Option<&str>,
+        branch: Option<&str>,
+        rebase: Option<bool>,
+    ) -> Result<String, CommandError> {
+        Self::pull_planned(
+            repo_path,
+            &Self::plan_pull(repo_path, remote, branch, rebase)?,
+        )
+    }
+
+    /// Runs an argv [`Self::plan_pull`] made.
+    pub fn pull_planned(repo_path: &str, args: &[String]) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
         // Canonical lock order: per-worktree lock before common-directory lock.
         let _wt_lock = worktree_mutation_lock(&repo);
         let _wt_guard = _wt_lock
@@ -4165,10 +4198,13 @@ Unset the local override with `git config --local --unset-all user.name` and \
         let _guard = _repo_lock
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // A pull that does not fast-forward records a merge or replays local
-        // commits, and either one writes the configured identity.
-        Self::refuse_fixture_identity(&repo, false)?;
-        git_text_network(&repo, &Self::pull_argv(remote, branch, rebase))
+        let args: Vec<&str> = args.iter().map(String::as_str).collect();
+        if args.first() == Some(&"pull") {
+            // A pull that does not fast-forward records a merge or replays local
+            // commits, and either one writes the configured identity.
+            Self::refuse_fixture_identity(&repo, false)?;
+        }
+        git_text_network(&repo, &args)
     }
 
     /// `pull.rebase` as configured for `repo` (`true`, `false`, `merges`,
@@ -6587,7 +6623,7 @@ fn plan_push_argv(
             // would turn any caller-supplied word into a push target. The
             // remote is resolved explicitly, from a configured name.
             validate_push_branch(branch)?;
-            let remote = implicit_push_remote(repo)?;
+            let remote = implicit_push_remote(repo, branch)?;
             validate_agent_ref_name(&remote)?;
             args.push(remote);
             args.push(branch.to_string());
@@ -6596,21 +6632,43 @@ fn plan_push_argv(
     Ok(args)
 }
 
-/// The configured remote a push with no named remote goes to: the current
-/// branch's own `branch.<name>.remote` when it names a configured remote,
-/// else the same choice an unpublished branch makes.
-fn implicit_push_remote(repo: &Path) -> Result<String, CommandError> {
+/// The configured remote a push of `branch` with no named remote goes to: that
+/// branch's own `branch.<name>.remote` when it names a configured remote, then
+/// the checked-out branch's, else the same choice an unpublished branch makes.
+fn implicit_push_remote(repo: &Path, branch: &str) -> Result<String, CommandError> {
     // Detached HEAD is an answer (no branch, so no branch remote); a HEAD or
     // config read that failed is not, and must not fall through to a default.
-    if let Some(branch) = read_head_branch(repo)? {
-        let key = format!("branch.{branch}.remote");
-        if let Some(configured) = config_get_exact(repo, &key)? {
+    let head = read_head_branch(repo)?;
+    for name in std::iter::once(branch).chain(head.as_deref()) {
+        if let Some(configured) = config_get_exact(repo, &format!("branch.{name}.remote"))? {
             if crate::engine::remotes::list_names(repo)?.contains(&configured) {
                 return Ok(configured);
             }
         }
     }
     unpublished_push_remote(repo)
+}
+
+/// The fetch that fast-forwards local `branch`, which HEAD is not on, from the
+/// upstream its own configuration names. No leading `+`, so git refuses a branch
+/// that has diverged; git also refuses one checked out in another worktree.
+fn plan_branch_fast_forward(repo: &Path, branch: &str) -> Result<Vec<String>, CommandError> {
+    validate_push_branch(branch)?;
+    let read = |key: &str| config_get_exact(repo, &format!("branch.{branch}.{key}"));
+    let (Some(remote), Some(merge)) = (read("remote")?, read("merge")?) else {
+        return Err(format!("`{branch}` has no upstream branch to pull from.").into());
+    };
+    crate::engine::remotes::require_configured(repo, &remote)?;
+    validate_agent_ref_name(&remote)?;
+    let Some(upstream) = merge.strip_prefix("refs/heads/") else {
+        return Err(format!("The upstream of `{branch}` ({merge}) is not a branch.").into());
+    };
+    validate_push_branch(upstream)?;
+    Ok(vec![
+        "fetch".to_string(),
+        remote,
+        format!("refs/heads/{upstream}:refs/heads/{branch}"),
+    ])
 }
 
 /// The one validator for a branch, tag, remote or revision name that reaches a
@@ -12228,6 +12286,12 @@ mod tests {
         git_in(repo.path(), &["config", "--unset", "branch.main.remote"]);
         let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
         assert_eq!(argv, vec!["push", "origin", "feat"]);
+
+        // The pushed branch's own remote outranks the checked-out branch's.
+        git_in(repo.path(), &["config", "branch.main.remote", "origin"]);
+        git_in(repo.path(), &["config", "branch.feat.remote", "team"]);
+        let argv = GitWriter::plan_push(&repo_path(&repo), None, Some("feat"), false).unwrap();
+        assert_eq!(argv, vec!["push", "team", "feat"]);
     }
 
     #[test]
@@ -13356,6 +13420,47 @@ mod tests {
         git_ok(local.path(), &["add", "mine.txt"]);
         git_ok(local.path(), &["commit", "-q", "-m", "mine"]);
         (local, origin)
+    }
+
+    /// Pull on a branch that is not checked out used to run a bare `git pull`,
+    /// which merged HEAD's upstream into HEAD and left the named branch behind.
+    #[test]
+    fn pulling_another_branch_fast_forwards_it_and_leaves_head_alone() {
+        let (local, _origin) = diverged_clone();
+        let path = repo_path(&local);
+        let trunk = git_text(local.path(), &["branch", "--show-current"]).unwrap();
+        let trunk = trunk.trim();
+        git_ok(local.path(), &["branch", "mine-kept"]);
+        git_ok(local.path(), &["checkout", "-q", "-b", "work"]);
+        git_ok(local.path(), &["branch", "-f", trunk, "HEAD~1"]);
+        let head = git_text(local.path(), &["rev-parse", "HEAD"]).unwrap();
+
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some(trunk), None).unwrap(),
+            [
+                "fetch".to_string(),
+                "origin".to_string(),
+                format!("refs/heads/{trunk}:refs/heads/{trunk}"),
+            ]
+        );
+        GitWriter::pull(&path, None, Some(trunk), None).unwrap();
+        let rev = |name: &str| git_text(local.path(), &["rev-parse", name]).unwrap();
+        assert_eq!(rev(trunk), rev(&format!("refs/remotes/origin/{trunk}")));
+        assert_eq!(rev("HEAD"), head, "HEAD must not move");
+        assert!(!local.path().join("theirs.txt").exists());
+
+        // Diverged: refused, not forced. No upstream: refused, not guessed.
+        git_ok(local.path(), &["branch", "-f", trunk, "mine-kept"]);
+        assert!(GitWriter::pull(&path, None, Some(trunk), None).is_err());
+        assert_eq!(rev(trunk), rev("mine-kept"));
+        let err = GitWriter::plan_pull(&path, None, Some("mine-kept"), None).unwrap_err();
+        assert!(err.message().contains("no upstream"), "{}", err.message());
+
+        // The checked-out branch still takes git's own pull.
+        assert_eq!(
+            GitWriter::plan_pull(&path, None, Some("work"), None).unwrap(),
+            ["pull"]
+        );
     }
 
     #[test]
