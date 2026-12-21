@@ -14,15 +14,26 @@ import { render } from "svelte/server";
 import ConflictEditor, {
   adoptResolutions,
   buildAutoResolveApplyRequest,
+  buildProposalResolutionsPayload,
   canFinalizeConflictSave,
   clearCustomDraftsForDocument,
   conflictDraftKey,
+  createInitialProposalFileState,
+  evaluateProposalFileResolution,
   flushCustomDrafts,
+  hasConflictMarkers,
+  materializeProposalDocument,
+  MAX_PROPOSAL_CONTENT_BYTES,
   resolutionTierLabel,
   summarizeAutoResolveOutcome,
   type ConflictCustomDrafts,
+  type ProposalFileEditState,
 } from "./ConflictEditor.svelte";
-import type { AutoResolveAllOutcome } from "../diff/conflictSession";
+import type {
+  AutoResolveAllOutcome,
+  ProposalSessionFile,
+  ProposalSessionSnapshot,
+} from "../diff/conflictSession";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"),
@@ -574,5 +585,234 @@ describe("ConflictEditor ODB proposal discovery and handoff", () => {
     expect(refreshFn).toContain("proposalListGuard = guard");
     expect(refreshFn).toContain("if (!guard.isLive() || $currentRepoPath !== repo) return;");
     expect(refreshFn).toContain("guard.isLive() && $currentRepoPath === repo");
+  });
+});
+
+function makeProposalFile(overrides: {
+  file_path?: string;
+  proposed_marker_free?: boolean;
+  proposed_text?: string | null;
+  document?: ConflictDocument | null;
+}): ProposalSessionFile {
+  const filePath = overrides.file_path ?? "src/app.ts";
+  const defaultDoc: ConflictDocument = {
+    file_path: filePath,
+    segments: [{ Conflict: chunk(0, "Unresolved") }],
+    total_conflicts: 1,
+    marker_size: 7,
+    diagnostics: [],
+    crlf: false,
+    trailing_newline: true,
+    final_crlf: false,
+    normal_crlf_flags: [],
+  };
+  const doc = overrides.document === undefined ? defaultDoc : overrides.document;
+  return {
+    file_path: filePath,
+    key: {
+      path: filePath,
+      base_oid: "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      ours_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      theirs_oid: "cccccccccccccccccccccccccccccccccccccccc",
+      base_mode: "100644",
+      ours_mode: "100644",
+      theirs_mode: "100644",
+    },
+    proposed_mode: "100644",
+    proposed_oid: "dddddddddddddddddddddddddddddddddddddddd",
+    proposed_marker_free: overrides.proposed_marker_free ?? false,
+    proposed_text:
+      overrides.proposed_text === undefined
+        ? "<<<<<<< HEAD\nours 0\n=======\ntheirs 0\n>>>>>>> feature\n"
+        : overrides.proposed_text,
+    snapshot: {
+      file_path: filePath,
+      revision: `rev-${filePath}`,
+      operation: "merge",
+      document: doc,
+      stages: [],
+      reason: null,
+      worktree_mode: "100644",
+    },
+  };
+}
+
+function makeProposalSnapshot(files: ProposalSessionFile[]): ProposalSessionSnapshot {
+  return {
+    repo_path: "/tmp/demo-repo",
+    proposal_ref: "refs/waylode/proposals/demo/1",
+    proposal_commit_oid: "1111111111111111111111111111111111111111",
+    target_branch: "main",
+    tip_oid: "2222222222222222222222222222222222222222",
+    source_commit_oid: "3333333333333333333333333333333333333333",
+    requested_by: "agent-a",
+    resolver: "mechanical-pre-resolver",
+    files,
+  };
+}
+
+describe("ConflictEditor unified Pure-ODB proposal workspace", () => {
+  it("detects Git conflict markers consistently with backend ConflictResolver rules", () => {
+    expect(hasConflictMarkers("clean file\nexport const x = 1;\n")).toBe(false);
+    expect(hasConflictMarkers("=======\nnot a conflict marker alone\n")).toBe(false);
+    expect(hasConflictMarkers("<<<<<<<HEAD\nmissing space after marker\n")).toBe(false);
+    expect(hasConflictMarkers("<<<<<<< HEAD\nours\n")).toBe(true);
+    expect(hasConflictMarkers(">>>>>>> feature\n")).toBe(true);
+    expect(hasConflictMarkers("|||||||\nbase\n")).toBe(true);
+    expect(hasConflictMarkers("<<<<<<<\tbranch\n")).toBe(true);
+    expect(hasConflictMarkers("<<<<<<< HEAD\n", 9)).toBe(false);
+    expect(hasConflictMarkers("<<<<<<<<< HEAD\n", 9)).toBe(true);
+  });
+
+  it("initializes marker-free proposal files to accept_proposal and marker-containing files as unresolved (never Ours)", () => {
+    const cleanFile = makeProposalFile({
+      file_path: "package.json",
+      proposed_marker_free: true,
+      proposed_text: '{"name":"demo"}\n',
+      document: {
+        file_path: "package.json",
+        segments: [{ Normal: '{"name":"demo"}\n' }],
+        total_conflicts: 0,
+        marker_size: 7,
+        diagnostics: [],
+        crlf: false,
+        trailing_newline: true,
+        final_crlf: false,
+        normal_crlf_flags: [[false]],
+      },
+    });
+    const cleanState = createInitialProposalFileState(cleanFile);
+    expect(cleanState.mode).toBe("accept_proposal");
+    const cleanEval = evaluateProposalFileResolution(cleanFile, cleanState);
+    expect(cleanEval.resolved).toBe(true);
+    expect(cleanEval.choice).toBe("AcceptProposal");
+
+    const conflictedFile = makeProposalFile({
+      file_path: "src/main.ts",
+      proposed_marker_free: false,
+    });
+    const conflictedState = createInitialProposalFileState(conflictedFile);
+    expect(conflictedState.mode).toBe("chunks");
+    expect(conflictedState.choices).toEqual(["Unresolved"]);
+    const conflictedEval = evaluateProposalFileResolution(conflictedFile, conflictedState);
+    expect(conflictedEval.resolved).toBe(false);
+    expect(conflictedEval.badge).toBe("0/1");
+
+    const malformedFile = makeProposalFile({
+      file_path: "src/broken.ts",
+      proposed_marker_free: false,
+      proposed_text: "<<<<<<< HEAD\nunclosed conflict\n",
+      document: {
+        file_path: "src/broken.ts",
+        segments: [],
+        total_conflicts: 0,
+        marker_size: 7,
+        diagnostics: ["Unclosed conflict marker at line 1"],
+        crlf: false,
+        trailing_newline: true,
+        final_crlf: false,
+        normal_crlf_flags: [],
+      },
+    });
+    const malformedState = createInitialProposalFileState(malformedFile);
+    expect(malformedState.mode).toBe("content");
+    expect(malformedState.fullText).toContain("<<<<<<< HEAD");
+    const malformedEval = evaluateProposalFileResolution(malformedFile, malformedState);
+    expect(malformedEval.resolved).toBe(false);
+    expect(malformedEval.badge).toBe("Custom · markers");
+  });
+
+  it("builds typed ConflictFileResolution payloads and blocks when any file is unresolved, has markers, or exceeds limits", () => {
+    const cleanFile = makeProposalFile({
+      file_path: "a.json",
+      proposed_marker_free: true,
+      proposed_text: "{}\n",
+      document: null,
+    });
+    const chunkFile = makeProposalFile({
+      file_path: "b.ts",
+      proposed_marker_free: false,
+    });
+    const customFile = makeProposalFile({
+      file_path: "c.ts",
+      proposed_marker_free: false,
+    });
+    const oursFile = makeProposalFile({
+      file_path: "d.ts",
+      proposed_marker_free: false,
+    });
+    const theirsFile = makeProposalFile({
+      file_path: "e.ts",
+      proposed_marker_free: false,
+    });
+
+    const snapshot = makeProposalSnapshot([cleanFile, chunkFile, customFile, oursFile, theirsFile]);
+    const states: Record<string, ProposalFileEditState> = {
+      "a.json": createInitialProposalFileState(cleanFile),
+      "b.ts": createInitialProposalFileState(chunkFile),
+      "c.ts": {
+        ...createInitialProposalFileState(customFile),
+        mode: "content",
+        fullText: "<<<<<<< HEAD\nstill has markers\n",
+      },
+      "d.ts": { ...createInitialProposalFileState(oursFile), mode: "ours" },
+      "e.ts": { ...createInitialProposalFileState(theirsFile), mode: "theirs" },
+    };
+
+    expect(buildProposalResolutionsPayload(snapshot, states)).toBeNull();
+
+    // Resolve b.ts with a custom hunk and c.ts with clean full-file text
+    states["b.ts"] = {
+      ...states["b.ts"],
+      choices: [{ Custom: "merged(ours, theirs)" }],
+    };
+    states["c.ts"] = {
+      ...states["c.ts"],
+      fullText: "export const fixed = true;\n",
+    };
+
+    const ready = buildProposalResolutionsPayload(snapshot, states);
+    expect(ready).toEqual([
+      { file_path: "a.json", revision: "rev-a.json", choice: "AcceptProposal" },
+      { file_path: "b.ts", revision: "rev-b.ts", choice: { SessionChoice: { Chunks: [{ Custom: "merged(ours, theirs)" }] } } },
+      { file_path: "c.ts", revision: "rev-c.ts", choice: { SessionChoice: { Content: "export const fixed = true;\n" } } },
+      { file_path: "d.ts", revision: "rev-d.ts", choice: { SessionChoice: "Ours" } },
+      { file_path: "e.ts", revision: "rev-e.ts", choice: { SessionChoice: "Theirs" } },
+    ]);
+
+    // Custom hunk containing markers must be rejected
+    states["b.ts"] = {
+      ...states["b.ts"],
+      choices: [{ Custom: "<<<<<<< HEAD\nbad\n" }],
+    };
+    expect(buildProposalResolutionsPayload(snapshot, states)).toBeNull();
+
+    // Oversized custom content must be rejected
+    states["b.ts"] = { ...states["b.ts"], choices: ["AcceptBothOursFirst"] };
+    states["c.ts"] = {
+      ...states["c.ts"],
+      fullText: "x".repeat(MAX_PROPOSAL_CONTENT_BYTES + 1),
+    };
+    expect(buildProposalResolutionsPayload(snapshot, states)).toBeNull();
+  });
+
+  it("materializes proposal documents without mutating the snapshot document", () => {
+    const file = makeProposalFile({ file_path: "src/lib.ts", proposed_marker_free: false });
+    const state = createInitialProposalFileState(file);
+    state.choices = ["AcceptTheirs"];
+
+    const materialized = materializeProposalDocument(file, state);
+    expect(materialized?.segments[0].Conflict?.resolution).toBe("AcceptTheirs");
+    expect(file.snapshot.document?.segments[0].Conflict?.resolution).toBe("Unresolved");
+  });
+
+  it("wires unified proposal workspace to ConflictComparison, previewConflict, and isolated state without touching conflictSessions", () => {
+    expect(source).toContain("let inProposalMode = $derived(proposalSnapshot !== null);");
+    expect(source).toContain("Exit proposal mode");
+    expect(source).toContain("disabled={!allProposalFilesResolved || proposalBuilding || proposalLanding}");
+    expect(source).toContain("disabled={!allProposalFilesResolved || proposalLanding || proposalBuilding || !proposalTargetBranch.trim()}");
+    expect(source).toContain("proposalFileStates");
+    expect(source).toContain("resetProposalWorkspaceState()");
+    expect(source).toContain('invoke<string>("cmd_preview_conflict", { document: doc })');
   });
 });
