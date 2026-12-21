@@ -56,6 +56,13 @@
     }),
   );
 
+  function handleRowKeydown(event: KeyboardEvent, path: string) {
+    if (event.key === "Enter" || event.key === " ") {
+      event.preventDefault();
+      onSelectFile?.(path);
+    }
+  }
+
   /** Choosing the level that is already chosen clears the filter, as the buttons always did. */
   function toggleLevel(next: RiskFilter) {
     selectedLevel = selectedLevel === next ? "all" : next;
@@ -175,8 +182,10 @@
           {#each filteredHotspots as hotspot (hotspot.path)}
             {@const badge = getRiskBadge(hotspot.riskLevel)}
             <tr
-              class="hover:bg-surfaceHover/60 transition-colors duration-(--gp-dur-instant) group cursor-pointer"
+              tabindex="0"
+              class="hover:bg-surfaceHover/60 focus-visible:outline-hidden focus-visible:ring-1 focus-visible:ring-inset focus-visible:ring-accent/70 transition-colors duration-(--gp-dur-instant) group cursor-pointer"
               onclick={() => onSelectFile?.(hotspot.path)}
+              onkeydown={(event) => handleRowKeydown(event, hotspot.path)}
             >
               <td class="py-2 px-3 font-mono text-textPrimary flex items-center gap-1.5 truncate max-w-xs sm:max-w-md">
                 <FileCode size={13} class="text-textMuted shrink-0" />

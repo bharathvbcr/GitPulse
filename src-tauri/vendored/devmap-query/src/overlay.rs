@@ -294,6 +294,102 @@ pub fn resolve_hunk_touched_symbols<'a>(
     Some(touched_indices.into_iter().map(|i| &symbols[i]).collect())
 }
 
+/// Filters hunk-touched symbols by comparing base and target AST `declaration_hash`
+/// and `BodySignature.exact` (`nodes >= MIN_SIGNATURE_NODES`).
+///
+/// A symbol is excluded from the dirty set ONLY when:
+/// - both `base_source` and `target_source` parse cleanly with a tree-sitter grammar,
+/// - the symbol resolves uniquely in both extractions,
+/// - both sides carry a `declaration_hash` and they match, and
+/// - both sides carry a `BodySignature` with `nodes >= MIN_SIGNATURE_NODES` and
+///   identical `exact` hashes.
+///
+/// Symbols below `MIN_SIGNATURE_NODES`, unparsed/partial files, or ambiguous
+/// matches are never suppressed (fail closed).
+#[cfg(feature = "parse")]
+pub fn filter_semantically_unchanged_symbols<'a>(
+    rel_path: &str,
+    base_source: &str,
+    target_source: &str,
+    touched: Vec<&'a StoredSymbol>,
+) -> Vec<&'a StoredSymbol> {
+    use devmap_extract::clonesig::MIN_SIGNATURE_NODES;
+    use devmap_extract::model::{ExtractedSymbol, ExtractionEngine, ParseOutcome, SymbolKind};
+
+    if touched.is_empty() || !devmap_extract::is_indexable_source(rel_path) {
+        return touched;
+    }
+
+    let base_ext = devmap_extract::extract_file(rel_path, base_source);
+    let target_ext = devmap_extract::extract_file(rel_path, target_source);
+    let both_clean = matches!(base_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(target_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
+        && matches!(target_ext.engine, ExtractionEngine::TreeSitter { .. });
+    if !both_clean {
+        return touched;
+    }
+
+    fn index_unique(symbols: &[ExtractedSymbol]) -> HashMap<String, Option<&ExtractedSymbol>> {
+        let mut map: HashMap<String, Option<&ExtractedSymbol>> = HashMap::new();
+        for sym in symbols.iter().filter(|s| s.kind != SymbolKind::File) {
+            let key = if sym.qualified_name.is_empty() {
+                sym.name.clone()
+            } else {
+                sym.qualified_name.clone()
+            };
+            map.entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(sym));
+        }
+        map
+    }
+
+    let base_map = index_unique(&base_ext.symbols);
+    let target_map = index_unique(&target_ext.symbols);
+
+    touched
+        .into_iter()
+        .filter(|row| {
+            let key = if row.qualified_name.is_empty() {
+                row.name.as_str()
+            } else {
+                row.qualified_name.as_str()
+            };
+            let Some(Some(b_sym)) = base_map.get(key) else {
+                return true;
+            };
+            let Some(Some(t_sym)) = target_map.get(key) else {
+                return true;
+            };
+            let decl_matches = match (b_sym.declaration_hash, t_sym.declaration_hash) {
+                (Some(bd), Some(td)) => bd == td,
+                _ => false,
+            };
+            let body_matches = match (b_sym.body_signature, t_sym.body_signature) {
+                (Some(bb), Some(tb))
+                    if bb.nodes >= MIN_SIGNATURE_NODES && tb.nodes >= MIN_SIGNATURE_NODES =>
+                {
+                    bb.exact == tb.exact
+                }
+                _ => false,
+            };
+            !(decl_matches && body_matches)
+        })
+        .collect()
+}
+
+/// Without the `parse` feature, conservatively keep all hunk-touched symbols dirty.
+#[cfg(not(feature = "parse"))]
+pub fn filter_semantically_unchanged_symbols<'a>(
+    _rel_path: &str,
+    _base_source: &str,
+    _target_source: &str,
+    touched: Vec<&'a StoredSymbol>,
+) -> Vec<&'a StoredSymbol> {
+    touched
+}
+
 /// Scoped CSR digest lookup matching resolved symbols by `(file_path_hash, name_hash)`
 /// (plus leaf callee nodes with `file_path_hash == 0`), reserving the file-only match
 /// strictly for file-wide fallback.
@@ -1330,5 +1426,113 @@ mod tests {
         });
         assert_eq!(overlay.delta_edges.len(), 1);
         assert_eq!(overlay.delta_edges[0].kind, "calls");
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn filter_semantically_unchanged_excludes_comment_only_edits_and_keeps_logic_or_small() {
+        let base_src = r#"
+pub fn big_fn(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 0;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 1000 {
+        return 1000;
+    }
+    total
+}
+
+pub fn tiny_fn(x: i64) -> i64 {
+    x + 1
+}
+"#;
+        let comment_only_target = r#"
+pub fn big_fn(items: &[i64], factor: i64) -> i64 {
+    // Pure comment and whitespace edit inside indexed function
+    let mut total: i64 = 0;
+
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 1000 {
+        return 1000;
+    }
+    total
+}
+
+pub fn tiny_fn(x: i64) -> i64 {
+    // Comment in tiny function (< MIN_SIGNATURE_NODES)
+    x + 1
+}
+"#;
+        let logic_edit_target = base_src.replace("return 1000;", "return 2000;");
+
+        let ext = devmap_extract::extract_file("src/lib.rs", base_src);
+        let stored: Vec<StoredSymbol> = ext
+            .symbols
+            .iter()
+            .filter(|s| s.kind != devmap_extract::model::SymbolKind::File)
+            .map(|s| StoredSymbol {
+                name: s.name.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: format!("{:?}", s.kind),
+                path: "src/lib.rs".to_string(),
+                span_start: s.span.start_byte,
+                span_end: s.span.end_byte,
+                is_exported: s.is_exported,
+                content_hash: 0,
+            })
+            .collect();
+        let big_sym = stored.iter().find(|s| s.name == "big_fn").unwrap();
+        let tiny_sym = stored.iter().find(|s| s.name == "tiny_fn").unwrap();
+
+        // Pure comment/whitespace edit on big_fn -> excluded (zero dirty symbols).
+        let filtered_big = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            comment_only_target,
+            vec![big_sym],
+        );
+        assert!(
+            filtered_big.is_empty(),
+            "comment-only edit inside indexed function must produce zero dirty symbols"
+        );
+
+        // Small function (< MIN_SIGNATURE_NODES) -> never suppressed.
+        let filtered_tiny = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            comment_only_target,
+            vec![tiny_sym],
+        );
+        assert_eq!(filtered_tiny.len(), 1);
+
+        // Logic edit on big_fn -> stays dirty.
+        let filtered_logic = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            &logic_edit_target,
+            vec![big_sym],
+        );
+        assert_eq!(filtered_logic.len(), 1);
+
+        // Parse error on target -> fails closed (keeps dirty).
+        let broken_target = "pub fn big_fn( { {{{{";
+        let filtered_broken = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            broken_target,
+            vec![big_sym],
+        );
+        assert_eq!(filtered_broken.len(), 1);
     }
 }

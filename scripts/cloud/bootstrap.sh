@@ -9,7 +9,7 @@
 # and aarch64:
 #   - Waylode headless: wayloded, waylode-mcp, waylode-hook, waylode-ptyd
 #   - DevCouncil:       devmap, dcstore, dcverify, dcgrep
-#   - Manvi:            manvi
+#   - Manvi:            manvi, manvi-proxy-bridge
 #
 # Source compilation is disabled by default and only runs when --from-source
 # (or WAYLODE_FROM_SOURCE=1) is explicitly requested.
@@ -42,9 +42,9 @@ MANVI_RELEASE_BASE="${MANVI_RELEASE_BASE:-https://github.com/bharathvbcr/Manvi/r
 WAYLODE_REPO_URL="${WAYLODE_REPO_URL:-https://github.com/bharathvbcr/GitPulse.git}"
 DEVMAP_REPO_URL="${DEVMAP_REPO_URL:-https://github.com/bharathvbcr/DevCouncil.git}"
 MANVI_REPO_URL="${MANVI_REPO_URL:-https://github.com/bharathvbcr/Manvi.git}"
-WAYLODE_SOURCE_DIR="${WAYLODE_SOURCE_DIR:-}"
-DEVMAP_SOURCE_DIR="${DEVMAP_SOURCE_DIR:-}"
-MANVI_SOURCE_DIR="${MANVI_SOURCE_DIR:-}"
+WAYLODE_SOURCE_DIR="${WAYLODE_SOURCE_DIR:-${WAYLODE_SRC_DIR:-}}"
+DEVMAP_SOURCE_DIR="${DEVMAP_SOURCE_DIR:-${DEVMAP_SRC_DIR:-}}"
+MANVI_SOURCE_DIR="${MANVI_SOURCE_DIR:-${MANVI_SRC_DIR:-}}"
 DOWNLOAD_TIMEOUT="${WAYLODE_DOWNLOAD_TIMEOUT:-120}"
 TRUST_FOLDER=""
 SKIP_WAYLODE=0
@@ -117,12 +117,12 @@ arch="$(uname -m)"
 case "$arch" in
   x86_64|amd64)
     RUST_TRIPLE="x86_64-unknown-linux-gnu"
-    ARCH="amd64"
+    RELEASE_ARCH="amd64"
     MANVI_ARCH="amd64"
     ;;
   aarch64|arm64)
     RUST_TRIPLE="aarch64-unknown-linux-gnu"
-    ARCH="arm64"
+    RELEASE_ARCH="arm64"
     MANVI_ARCH="arm64"
     ;;
   *)
@@ -160,18 +160,24 @@ fetch_file() {
   fi
 }
 
-clone_repo() {
-  url="$1"
-  ref="$2"
-  dest="$3"
+prepare_source_tree() {
+  override_dir="$1"
+  repo_url="$2"
+  ref="$3"
+  clone_dest="$4"
+  if [ -n "$override_dir" ]; then
+    printf '%s\n' "$override_dir"
+    return 0
+  fi
   if ! command -v git >/dev/null 2>&1; then
-    printf 'bootstrap.sh: --from-source requires git to clone %s\n' "$url" >&2
+    printf 'bootstrap.sh: --from-source requested but git is not installed\n' >&2
     return 1
   fi
-  if ! git clone --depth 1 --branch "$ref" "$url" "$dest" >/dev/null 2>&1; then
-    rm -rf "$dest"
-    git clone --depth 1 "$url" "$dest"
+  if ! git clone --depth 1 --branch "$ref" "$repo_url" "$clone_dest" >/dev/null 2>&1; then
+    rm -rf "$clone_dest"
+    git clone --depth 1 "$repo_url" "$clone_dest" >/dev/null
   fi
+  printf '%s\n' "$clone_dest"
 }
 
 mkdir -p "$BIN_DIR"
@@ -196,11 +202,7 @@ if [ "$FROM_SOURCE" = "1" ]; then
   fi
 
   if [ "$SKIP_WAYLODE" = "0" ]; then
-    waylode_src="$WAYLODE_SOURCE_DIR"
-    if [ -z "$waylode_src" ]; then
-      waylode_src="$TMP_DIR/src/waylode"
-      clone_repo "$WAYLODE_REPO_URL" "$WAYLODE_VERSION" "$waylode_src"
-    fi
+    waylode_src="$(prepare_source_tree "$WAYLODE_SOURCE_DIR" "$WAYLODE_REPO_URL" "$WAYLODE_VERSION" "$TMP_DIR/src-waylode")"
     cargo build \
       --manifest-path "$waylode_src/src-tauri/Cargo.toml" \
       --locked \
@@ -217,36 +219,32 @@ if [ "$FROM_SOURCE" = "1" ]; then
   fi
 
   if [ "$SKIP_DEVMAP" = "0" ]; then
-    devmap_src="$DEVMAP_SOURCE_DIR"
-    if [ -z "$devmap_src" ]; then
-      devmap_src="$TMP_DIR/src/devcouncil"
-      clone_repo "$DEVMAP_REPO_URL" "$DEVMAP_VERSION" "$devmap_src"
+    devmap_src="$(prepare_source_tree "$DEVMAP_SOURCE_DIR" "$DEVMAP_REPO_URL" "$DEVMAP_VERSION" "$TMP_DIR/src-devcouncil")"
+    devmap_manifest="$devmap_src/rust/Cargo.toml"
+    if [ ! -f "$devmap_manifest" ] && [ -f "$devmap_src/Cargo.toml" ]; then
+      devmap_manifest="$devmap_src/Cargo.toml"
     fi
     cargo build \
-      --manifest-path "$devmap_src/Cargo.toml" \
+      --manifest-path "$devmap_manifest" \
       --locked \
       --release \
       --target-dir "$TMP_DIR/target-devmap" \
-      --bin devmap \
-      --bin dcstore \
-      --bin dcverify \
-      --bin dcgrep
+      -p devmap-cli --bin devmap \
+      -p dc-store --bin dcstore \
+      -p dc-verify --bin dcverify \
+      -p dc-grep --bin dcgrep
     for bin in devmap dcstore dcverify dcgrep; do
       install -m 0755 "$TMP_DIR/target-devmap/release/${bin}" "$BIN_DIR/${bin}"
     done
   fi
 
   if [ "$SKIP_MANVI" = "0" ]; then
-    manvi_src="$MANVI_SOURCE_DIR"
-    if [ -z "$manvi_src" ]; then
-      manvi_src="$TMP_DIR/src/manvi"
-      clone_repo "$MANVI_REPO_URL" "$MANVI_VERSION" "$manvi_src"
-    fi
+    manvi_src="$(prepare_source_tree "$MANVI_SOURCE_DIR" "$MANVI_REPO_URL" "$MANVI_VERSION" "$TMP_DIR/src-manvi")"
     manvi_mod="$manvi_src/manvi"
-    if [ ! -f "$manvi_mod/go.mod" ]; then
+    if [ ! -d "$manvi_mod" ]; then
       manvi_mod="$manvi_src"
     fi
-    (cd "$manvi_mod" && CGO_ENABLED=0 go build -o "$TMP_DIR/manvi" ./cmd/manvi)
+    (cd "$manvi_mod" && CGO_ENABLED=0 go build -trimpath -o "$TMP_DIR/manvi" ./cmd/manvi)
     install -m 0755 "$TMP_DIR/manvi" "$BIN_DIR/manvi"
   fi
   printf 'bootstrap.sh: source build completed into %s\n' "$BIN_DIR"
@@ -264,7 +262,7 @@ else
   fi
 
   if [ "$SKIP_DEVMAP" = "0" ]; then
-    archive="devcouncil_${DEVMAP_VERSION}_linux_${ARCH}.tar.gz"
+    archive="devcouncil_${DEVMAP_VERSION}_linux_${RELEASE_ARCH}.tar.gz"
     fetch_file "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}" "$TMP_DIR/${archive}"
     fetch_file "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}.sha256" "$TMP_DIR/${archive}.sha256"
     (cd "$TMP_DIR" && verify_sha256 "${archive}.sha256")
@@ -277,15 +275,24 @@ else
 
   if [ "$SKIP_MANVI" = "0" ]; then
     asset="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"
+    bridge_asset="manvi-proxy-bridge-${MANVI_VERSION}-linux-${MANVI_ARCH}"
     fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${asset}" "$TMP_DIR/${asset}"
+    fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${bridge_asset}" "$TMP_DIR/${bridge_asset}"
     fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" "$TMP_DIR/MANVI_SHA256SUMS"
-    grep "[[:space:]]${asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi.sha256" || true
+    grep -E "[[:space:]](\*)?${asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi.sha256" || true
     if [ ! -s "$TMP_DIR/manvi.sha256" ]; then
       printf 'bootstrap.sh: checksum entry missing for %s\n' "$asset" >&2
       exit 1
     fi
     (cd "$TMP_DIR" && verify_sha256 "manvi.sha256")
     install -m 0755 "$TMP_DIR/${asset}" "$BIN_DIR/manvi"
+    grep -E "[[:space:]](\*)?${bridge_asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi-proxy-bridge.sha256" || true
+    if [ ! -s "$TMP_DIR/manvi-proxy-bridge.sha256" ]; then
+      printf 'bootstrap.sh: checksum entry missing for %s\n' "$bridge_asset" >&2
+      exit 1
+    fi
+    (cd "$TMP_DIR" && verify_sha256 "manvi-proxy-bridge.sha256")
+    install -m 0755 "$TMP_DIR/${bridge_asset}" "$BIN_DIR/manvi-proxy-bridge"
   fi
 fi
 

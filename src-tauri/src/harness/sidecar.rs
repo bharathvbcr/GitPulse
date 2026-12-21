@@ -1210,23 +1210,13 @@ fn create_scratch_under(root: &std::path::Path, unique: &str) -> Result<PathBuf,
 
 const MANVI_BIN_ENV: &str = "WAYLODE_MANVI_BIN";
 const LEGACY_MANVI_BIN_ENV: &str = "GITPULSE_MANVI_BIN";
-
-fn explicit_manvi_bin_env() -> Option<(&'static str, String)> {
-    if let Ok(explicit) = std::env::var(MANVI_BIN_ENV) {
-        if !explicit.is_empty() {
-            return Some((MANVI_BIN_ENV, explicit));
-        }
-    }
-    if let Ok(explicit) = std::env::var(LEGACY_MANVI_BIN_ENV) {
-        return Some((LEGACY_MANVI_BIN_ENV, explicit));
-    }
-    None
-}
+const MANVI_EXPLICIT_ENVS: &[&str] = &[MANVI_BIN_ENV, LEGACY_MANVI_BIN_ENV];
 
 /// Resolves the `manvi` binary (cached, including negative answers).
 ///
-/// Order: test override → `WAYLODE_MANVI_BIN` / `GITPULSE_MANVI_BIN` (refuse if set but missing) →
-/// saved config → shared PATH + GUI-fallback search.
+/// Order: test override → `WAYLODE_MANVI_BIN` / `GITPULSE_MANVI_BIN` (refuse if set
+/// but missing or not executable) → saved config → `WAYLODE_BIN_DIR` →
+/// `current_exe().parent()` → `app_bin_dir_path()` → shared PATH + GUI-fallback search.
 pub fn resolve_binary() -> Option<String> {
     #[cfg(test)]
     if test_binary_absent() {
@@ -1236,10 +1226,11 @@ pub fn resolve_binary() -> Option<String> {
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
     }
-    if let Some((_var, explicit)) = explicit_manvi_bin_env() {
-        let path = PathBuf::from(&explicit);
-        // A path somebody typed is a statement: do not search past a typo.
-        return if path.is_file() { Some(explicit) } else { None };
+    match crate::tool_install::companion::check_explicit_env(MANVI_EXPLICIT_ENVS) {
+        Ok(Some(resolved)) => return Some(resolved.path),
+        // A path somebody typed is a statement: do not search past a typo or non-executable file.
+        Err(_) => return None,
+        Ok(None) => {}
     }
     crate::tool_capability::resolve_cached(crate::tool_install::ExternalTool::Manvi, || {
         resolve_binary_uncached().ok_or_else(resolve_binary_absence)
@@ -1257,34 +1248,21 @@ pub fn resolve_binary_uncached() -> Option<String> {
     if let Some(explicit) = test_binary_override() {
         return Some(explicit);
     }
-    if let Some((_var, explicit)) = explicit_manvi_bin_env() {
-        let path = PathBuf::from(&explicit);
-        return if path.is_file() { Some(explicit) } else { None };
-    }
-    if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Manvi) {
-        return None;
-    }
-    if let Some(saved) = crate::tool_config::saved_binary(crate::tool_install::ExternalTool::Manvi)
-    {
-        return Some(saved);
-    }
-    let bin_name = if cfg!(windows) { "manvi.exe" } else { "manvi" };
-    if let Ok(app_bin) = crate::tool_install::release::app_bin_dir() {
-        let candidate = app_bin.join(bin_name);
-        if candidate.is_file() {
-            return Some(candidate.display().to_string());
-        }
-    }
-    crate::engine::process::find_external_tool(bin_name)
+    crate::tool_install::companion::resolve_companion(
+        crate::tool_install::companion::CompanionQuery {
+            bin_name: "manvi",
+            explicit_envs: MANVI_EXPLICIT_ENVS,
+            managed: Some(crate::tool_install::ExternalTool::Manvi),
+        },
+    )
+    .ok()
+    .map(|resolved| resolved.path)
 }
 
 /// Why [`resolve_binary`] returned `None` — broken override vs absent.
 pub fn resolve_binary_absence() -> String {
-    if let Some((var, explicit)) = explicit_manvi_bin_env() {
-        let path = PathBuf::from(&explicit);
-        if !path.is_file() {
-            return format!("{var} is set to {explicit}, but that path is not a file");
-        }
+    if let Err(err) = crate::tool_install::companion::check_explicit_env(MANVI_EXPLICIT_ENVS) {
+        return err.into_message();
     }
     if crate::tool_config::is_disabled(crate::tool_install::ExternalTool::Manvi) {
         return "manvi is disabled in GitPulse settings".into();

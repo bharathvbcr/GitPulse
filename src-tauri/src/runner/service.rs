@@ -1311,9 +1311,10 @@ impl RunnerService {
             ));
         }
         let body = format!(
-            "Host {alias}\n  HostName {host}\n  User {user}\n  IdentityFile {identity}\n  IdentitiesOnly yes\n",
+            "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  IdentityFile {identity}\n  IdentitiesOnly yes\n",
             alias = reg.alias,
             host = reg.host,
+            port = reg.effective_port(),
             user = reg.user,
             identity = reg.identity_file,
         );
@@ -1571,11 +1572,13 @@ impl RunnerService {
                         Ok(key) => key,
                         Err(msg) => return Err(abandon(refuse(Code::HostKeyUnknown, msg))),
                     };
+                    let port = outcome.registration.effective_port();
+                    let port_str = port.to_string();
                     let known_hosts_path = match self.write_pinned_known_hosts(
                         &id,
                         &super::hostkey::host_key_line(
                             &outcome.registration.host,
-                            "22",
+                            &port_str,
                             &key_type,
                             &key_b64,
                         ),
@@ -1597,7 +1600,7 @@ impl RunnerService {
                         known_hosts_file: known_hosts_path.to_str().map(str::to_string),
                     };
                     let target = format!(
-                        "{}@{}:22",
+                        "{}@{}:{port}",
                         outcome.registration.user, outcome.registration.host
                     );
                     (

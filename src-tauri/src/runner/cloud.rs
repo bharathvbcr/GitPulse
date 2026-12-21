@@ -44,7 +44,6 @@ use super::registry;
 use super::service::plain;
 use super::ssh::{is_recorded_path, stderr_tail, validate_alias};
 use crate::engine::process::run_bounded_capped;
-use base64::Engine as _;
 use serde_json::{json, Value};
 use std::ffi::OsString;
 use std::io::Write as _;
@@ -889,6 +888,7 @@ impl Provisioner for CloudProvisioner {
                 alias,
                 user,
                 host,
+                port: None,
                 identity_file: identity_file.to_string(),
                 host_public_key: key,
                 transport: RunnerTransport::Ssh,
@@ -990,6 +990,7 @@ impl Provisioner for SshGenericProvisioner {
             alias: req.alias.clone(),
             user: cfg.user().to_string(),
             host: endpoint.to_string(),
+            port: None,
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
             transport: RunnerTransport::Ssh,
@@ -1017,6 +1018,31 @@ impl Provisioner for SshGenericProvisioner {
 /// Embedded POSIX bootstrap script delivered via cloud-init `write_files` so
 /// rendered `user-data` bundles are completely self-contained.
 const BOOTSTRAP_SCRIPT: &str = include_str!("../../../scripts/cloud/bootstrap.sh");
+
+fn indent_yaml_block(text: &str, spaces: usize) -> String {
+    let prefix = " ".repeat(spaces);
+    let mut out = String::with_capacity(text.len() + 256);
+    for line in text.lines() {
+        if !line.is_empty() {
+            out.push_str(&prefix);
+            out.push_str(line);
+        }
+        out.push('\n');
+    }
+    out
+}
+
+/// Resolves the staged cloud-init `user-data` path inside the runner state
+/// directory (`<state_dir>/cloud-init/<alias>/user-data`).
+pub fn cloud_init_user_data_path(state_path: &Path, alias: &str) -> Option<PathBuf> {
+    Some(
+        state_path
+            .parent()?
+            .join("cloud-init")
+            .join(alias)
+            .join("user-data"),
+    )
+}
 
 /// Renders a declarative `cloud-init` user-data payload for any cloud or
 /// hypervisor (Hetzner, GCP, Libvirt, etc.). Security invariant: only the
@@ -1055,7 +1081,7 @@ pub fn render_cloud_init_user_data(
         }
         None => String::new(),
     };
-    let bootstrap_b64 = base64::engine::general_purpose::STANDARD.encode(BOOTSTRAP_SCRIPT);
+    let bootstrap_block = indent_yaml_block(BOOTSTRAP_SCRIPT, 6);
     Ok(format!(
         "#cloud-config\n\
          package_update: true\n\
@@ -1065,6 +1091,7 @@ pub fn render_cloud_init_user_data(
            - git\n\
            - openssh-server\n\
            - tar\n\
+           - xz-utils\n\
          users:\n\
            - name: {user}\n\
              shell: /bin/sh\n\
@@ -1075,9 +1102,10 @@ pub fn render_cloud_init_user_data(
            - path: /usr/local/share/waylode/bootstrap.sh\n\
              permissions: '0755'\n\
              owner: root:root\n\
-             encoding: b64\n\
-             content: {bootstrap_b64}\n\
+             content: |\n\
+         {bootstrap_block}\
          runcmd:\n\
+           - [sh, -c, \"mkdir -p /usr/local/bin /var/lib/waylode\"]\n\
            - [sh, -c, \"su - {user} -c '/usr/local/share/waylode/bootstrap.sh{trust_cmd}'\"]\n"
     ))
 }
@@ -1179,16 +1207,15 @@ impl Provisioner for CloudInitProvisioner {
             alias: req.alias.clone(),
             user: cfg.user().to_string(),
             host: endpoint.to_string(),
+            port: None,
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
             transport: RunnerTransport::Ssh,
         };
         registration.validate()?;
-
         let seed = self.seed_dir(&req.alias);
         write_private_file(&seed.join("user-data"), user_data.as_bytes())?;
         write_private_file(&seed.join("meta-data"), meta_data.as_bytes())?;
-
         Ok(ProvisionOutcome {
             resource_id: format!("cloud-init/{}/{}", cfg.region, req.alias),
             registration,
@@ -1441,6 +1468,7 @@ impl Provisioner for OciProvisioner {
                 alias: req.alias.clone(),
                 user: cfg.user().to_string(),
                 host: "127.0.0.1".to_string(),
+                port: None,
                 identity_file: String::new(),
                 host_public_key: String::new(),
                 transport: RunnerTransport::OciExec {
@@ -1501,6 +1529,7 @@ impl Provisioner for OciProvisioner {
             alias: req.alias.clone(),
             user: cfg.user().to_string(),
             host: endpoint.to_string(),
+            port: None,
             identity_file: identity_file.to_string(),
             host_public_key: host_public_key.to_string(),
             transport: RunnerTransport::Ssh,

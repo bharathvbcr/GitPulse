@@ -109,6 +109,14 @@ pub fn extract_devmap_rev(vendor_json: &str) -> Result<String, String> {
         .ok_or_else(|| "vendored/VENDOR.json has no devcouncil devmap-* crate entry".to_string())
 }
 
+/// Reads and validates `"dc_compat_rev"` from `sidecar-pins.json`.
+pub fn extract_dc_compat_rev(sidecar_pins_json: &str) -> Result<String, String> {
+    let rev = extract_json_string(sidecar_pins_json, "dc_compat_rev")
+        .ok_or_else(|| "sidecar-pins.json has no \"dc_compat_rev\" string field".to_string())?;
+    let validated = validate_full_sha("sidecar-pins.json dc_compat_rev", rev)?;
+    Ok(validated.to_string())
+}
+
 /// Reads and validates `"manvi_rev"` from `sidecar-pins.json`.
 pub fn extract_manvi_rev(sidecar_pins_json: &str) -> Result<String, String> {
     let rev = extract_json_string(sidecar_pins_json, "manvi_rev")

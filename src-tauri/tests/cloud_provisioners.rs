@@ -1,0 +1,319 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! End-to-end integration tests for SSH-backed OCI (`podman`/`docker`),
+//! self-contained `cloud-init`, and `Registration::port` propagation.
+
+#![cfg_attr(not(unix), allow(dead_code, unused_imports))]
+
+mod common;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use tempfile::TempDir;
+use waylode_lib::runner::cloud::{
+    cloud_init_user_data_path, config_path, render_cloud_init_user_data, save_config, CloudConfig,
+    CloudInitProvisioner, OciProvisioner,
+};
+use waylode_lib::runner::provision::{
+    BudgetCapConfig, ProvisionRequest, Provisioner, Registration, RunnerTransport, Teardown,
+    PROVIDER_CLOUD_INIT, PROVIDER_OCI_LOCAL, PROVIDER_OCI_REMOTE,
+};
+use waylode_lib::runner::registry::{self, RunnersFile};
+use waylode_lib::runner::service::{Deps, RunnerService};
+use waylode_lib::runner::ssh::SshEnv;
+
+const GOOD_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample";
+
+fn sample_req(alias: &str) -> ProvisionRequest {
+    ProvisionRequest {
+        alias: alias.into(),
+        label: "Headless Runner".into(),
+        kind: "ephemeral_cloud".into(),
+        size: "small".into(),
+        region: "local".into(),
+        idle_destroy_after_s: 1800,
+        estimated_hourly_cents: 5,
+    }
+}
+
+fn setup_state_dir() -> (TempDir, PathBuf, String) {
+    let dir = TempDir::new().unwrap();
+    let ssh_dir = dir.path().join("ssh");
+    std::fs::create_dir(&ssh_dir).unwrap();
+    std::fs::write(ssh_dir.join("id_ed25519"), "PRIVATE-KEY-NEVER-EMBEDDED\n").unwrap();
+    std::fs::write(
+        ssh_dir.join("id_ed25519.pub"),
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop dev@workstation\n",
+    )
+    .unwrap();
+    let state = dir.path().join(registry::FILE_NAME);
+    registry::save(
+        Some(&state),
+        &RunnersFile {
+            version: registry::VERSION,
+            runners: vec![],
+            provision_budget: Some(BudgetCapConfig {
+                monthly_cap_cents: 500,
+                current_spend_cents: 0,
+                hard_stop: Some(true),
+            }),
+        },
+    )
+    .unwrap();
+    let id_file = ssh_dir.join("id_ed25519").to_str().unwrap().to_string();
+    (dir, state, id_file)
+}
+
+#[cfg(unix)]
+fn write_fake_oci_binary(dir: &Path, name: &str, host_key: &str) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let bin = dir.join(name);
+    let state_dir = dir.join(format!("{name}-containers"));
+    std::fs::create_dir_all(&state_dir).unwrap();
+    let log_file = dir.join(format!("{name}.log"));
+    let script = format!(
+        "#!/bin/sh\n\
+         set -eu\n\
+         printf '%s\\n' \"$*\" >> '{log}'\n\
+         cmd=\"${{1:-}}\"\n\
+         shift || true\n\
+         case \"$cmd\" in\n\
+           run)\n\
+             cname=''\n\
+             while [ $# -gt 0 ]; do\n\
+               if [ \"$1\" = '--name' ]; then cname=\"${{2:-}}\"; shift 2; continue; fi\n\
+               shift\n\
+             done\n\
+             printf '%s\\n' '{key}' > '{state}'/\"$cname\"\n\
+             printf 'cid-%s\\n' \"$cname\"\n\
+             ;;\n\
+           exec)\n\
+             cname=\"${{1:-}}\"\n\
+             if [ ! -f '{state}'/\"$cname\" ]; then\n\
+               printf 'Error: no such container: %s\\n' \"$cname\" >&2\n\
+               exit 1\n\
+             fi\n\
+             cat '{state}'/\"$cname\"\n\
+             ;;\n\
+           rm)\n\
+             cname=''\n\
+             for arg in \"$@\"; do cname=\"$arg\"; done\n\
+             if [ ! -f '{state}'/\"$cname\" ]; then\n\
+               printf 'Error: No such container: %s\\n' \"$cname\" >&2\n\
+               exit 1\n\
+             fi\n\
+             rm -f '{state}'/\"$cname\"\n\
+             printf '%s\\n' \"$cname\"\n\
+             ;;\n\
+           *)\n\
+             printf 'unexpected subcommand: %s\\n' \"$cmd\" >&2\n\
+             exit 2\n\
+             ;;\n\
+         esac\n",
+        log = log_file.display(),
+        key = host_key,
+        state = state_dir.display(),
+    );
+    std::fs::write(&bin, script).unwrap();
+    std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    log_file
+}
+
+#[test]
+fn registration_port_defaults_to_22_and_validates_bounds() {
+    let mut reg = Registration {
+        alias: "oci-1".into(),
+        user: "waylode".into(),
+        host: "127.0.0.1".into(),
+        port: None,
+        identity_file: "/home/dev/.ssh/id_ed25519".into(),
+        host_public_key: GOOD_KEY.into(),
+        transport: RunnerTransport::Ssh,
+    };
+    assert_eq!(reg.effective_port(), 22);
+    assert!(reg.validate().is_ok());
+
+    reg.port = Some(22220);
+    assert_eq!(reg.effective_port(), 22220);
+    assert!(reg.validate().is_ok());
+
+    reg.port = Some(0);
+    assert!(reg.validate().is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn cloud_init_provisioner_writes_self_contained_user_data_and_cleans_up() {
+    let (_dir, state, id_file) = setup_state_dir();
+    let cfg = CloudConfig {
+        version: 1,
+        provider: PROVIDER_CLOUD_INIT.into(),
+        region: "eu-central".into(),
+        profile: None,
+        owner_tag: "team:infra".into(),
+        monthly_budget_cap_cents: 0,
+        identity_file: Some(id_file),
+        user: Some("waylode".into()),
+        arch: Some("x86_64".into()),
+        subnet_id: None,
+        security_group_ids: vec![],
+        instance_type: None,
+        idle_destroy_after_s: Some(1800),
+        max_lifetime_s: None,
+        endpoint: Some("vm.internal".into()),
+        host_public_key: Some(GOOD_KEY.into()),
+        oci_image: None,
+        oci_runtime: None,
+    };
+    save_config(&config_path(&state), &cfg).unwrap();
+
+    let prov = CloudInitProvisioner::new(state.clone());
+    let req = sample_req("ci-runner-1");
+    let out = prov.provision(&req).unwrap();
+    assert_eq!(out.resource_id, "cloud-init/eu-central/ci-runner-1");
+    assert_eq!(out.registration.effective_port(), 22);
+
+    let yaml_path = cloud_init_user_data_path(&state, &req.alias).unwrap();
+    let yaml = std::fs::read_to_string(&yaml_path).unwrap();
+    assert!(yaml.starts_with("#cloud-config"));
+    assert!(yaml.contains("xz-utils"));
+    assert!(yaml.contains("write_files:"));
+    assert!(yaml.contains("path: /usr/local/share/waylode/bootstrap.sh"));
+    assert!(yaml.contains("permissions: '0755'"));
+    assert!(yaml.contains("devcouncil_${DEVMAP_VERSION}_linux_${RELEASE_ARCH}.tar.gz"));
+    assert!(yaml.contains("manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"));
+    assert!(!yaml.contains("PRIVATE-KEY-NEVER-EMBEDDED"));
+
+    let rendered = render_cloud_init_user_data(
+        "waylode",
+        "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIlaptop dev@workstation",
+        Some("/workspace"),
+    )
+    .unwrap();
+    assert!(rendered.contains("--trust-folder '/workspace'"));
+
+    assert_eq!(prov.teardown(&out.resource_id), Teardown::Destroyed);
+    assert!(!yaml_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn oci_provisioner_executes_podman_exec_locally_and_ssh_remotely() {
+    let _serial = common::env::env_serial();
+    let (dir, state, id_file) = setup_state_dir();
+    let rt_dir = dir.path().join("bin");
+    std::fs::create_dir_all(&rt_dir).unwrap();
+    let podman_log = write_fake_oci_binary(&rt_dir, "podman", GOOD_KEY);
+    let ssh_log = rt_dir.join("ssh.log");
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+        let ssh_bin = rt_dir.join("ssh");
+        std::fs::write(
+            &ssh_bin,
+            format!(
+                "#!/bin/sh\nprintf '%s\\n' \"$*\" >> '{}'\nexit 0\n",
+                ssh_log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&ssh_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let old_path = std::env::var("PATH").unwrap_or_default();
+    let _path_guard =
+        common::env::bind_env(&_serial).set("PATH", format!("{}:{old_path}", rt_dir.display()));
+
+    // 1. oci_local with podman through RunnerService uses OciExec transport (no ssh_config / known_hosts).
+    let local_cfg = CloudConfig {
+        version: 1,
+        provider: PROVIDER_OCI_LOCAL.into(),
+        region: "local".into(),
+        profile: None,
+        owner_tag: "team:infra".into(),
+        monthly_budget_cap_cents: 0,
+        identity_file: None,
+        user: Some("waylode".into()),
+        arch: Some("x86_64".into()),
+        subnet_id: None,
+        security_group_ids: vec![],
+        instance_type: None,
+        idle_destroy_after_s: Some(1800),
+        max_lifetime_s: None,
+        endpoint: None,
+        host_public_key: None,
+        oci_image: Some("ghcr.io/bharathvbcr/waylode-headless:v0.2.0".into()),
+        oci_runtime: Some("podman".into()),
+    };
+    save_config(&config_path(&state), &local_cfg).unwrap();
+
+    let oci_local = Arc::new(OciProvisioner::new(state.clone(), false));
+    let service = RunnerService::new(Deps {
+        state_path: Some(state.clone()),
+        ssh: SshEnv {
+            ssh: PathBuf::from("/usr/bin/false"),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: Some(oci_local.clone()),
+        tokens: Arc::new(waylode_lib::runner::mac_signin::NoTokens),
+    });
+
+    let req = sample_req("oci-local-1");
+    let view = service.provision_vm(req).unwrap();
+    let stored = registry::load(Some(&state))
+        .unwrap()
+        .runners
+        .into_iter()
+        .find(|r| r.id == view.id)
+        .unwrap();
+    assert_eq!(stored.target, "podman://waylode-oci-local-1");
+    assert_eq!(stored.ssh.config_file, None);
+    assert_eq!(stored.ssh.known_hosts_file, None);
+    assert_eq!(
+        stored.transport,
+        RunnerTransport::OciExec {
+            runtime: "podman".into(),
+            container: "waylode-oci-local-1".into(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode/workspace".into()),
+        }
+    );
+
+    let plog = std::fs::read_to_string(&podman_log).unwrap();
+    assert!(plog.contains("run -d --name waylode-oci-local-1"), "{plog}");
+    assert!(plog.contains(":/home/waylode/workspace"), "{plog}");
+    assert!(plog.contains("sleep infinity"), "{plog}");
+
+    let resource_id = stored.provisioner.unwrap().resource_id;
+    assert_eq!(oci_local.teardown(&resource_id), Teardown::Destroyed);
+    assert_eq!(oci_local.teardown(&resource_id), Teardown::AlreadyGone);
+
+    // 2. oci_remote with docker over pinned SSH
+    let mut remote_cfg = local_cfg.clone();
+    remote_cfg.provider = PROVIDER_OCI_REMOTE.into();
+    remote_cfg.endpoint = Some("oci-host.internal".into());
+    remote_cfg.identity_file = Some(id_file);
+    remote_cfg.host_public_key = Some(GOOD_KEY.into());
+    remote_cfg.oci_runtime = Some("docker".into());
+    save_config(&config_path(&state), &remote_cfg).unwrap();
+
+    let oci_remote = OciProvisioner::new(state.clone(), true);
+    let remote_out = oci_remote.provision(&sample_req("oci-remote-1")).unwrap();
+    assert_eq!(remote_out.registration.host, "oci-host.internal");
+    assert_eq!(remote_out.registration.transport, RunnerTransport::Ssh);
+    assert_eq!(remote_out.registration.host_public_key, GOOD_KEY);
+    assert_eq!(
+        oci_remote.teardown(&remote_out.resource_id),
+        Teardown::Destroyed
+    );
+    let slog = std::fs::read_to_string(&ssh_log).unwrap();
+    assert!(slog.contains("StrictHostKeyChecking=yes"), "{slog}");
+    assert!(slog.contains("waylode@oci-host.internal"), "{slog}");
+    assert!(slog.contains("docker"), "{slog}");
+}

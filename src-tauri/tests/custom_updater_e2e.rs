@@ -442,6 +442,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
     }
 
     // 4. Busy workspace defers swap, while live waylode-ptyd terminals allow swap.
+    let keyring = UpdaterKeyring::single(&pubkey).expect("valid test keyring");
     let install_target = tmp.path().join("Waylode.AppImage");
     std::fs::write(&install_target, old_bytes).unwrap();
     let busy_err = apply_staged_update_with_health_check(
@@ -450,7 +451,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             active_build_leases: 1,
             active_agent_runs: 0,
@@ -475,7 +476,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             refused_kind,
             &install_target,
             "0.2.0",
-            &pubkey,
+            &keyring,
             &BusyWorkloadSnapshot::default(),
             &PolicyLoadOutcome::Absent,
             |_| Ok(()),
@@ -501,7 +502,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
             InstallKind::LinuxAppImage,
             &install_target,
             "0.2.0",
-            &pubkey,
+            &keyring,
             &BusyWorkloadSnapshot::default(),
             &disabled_policy,
             |_| Ok(()),
@@ -516,7 +517,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             ptyd_preserved_terminals: 3,
             ..Default::default()
@@ -544,7 +545,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::LinuxAppImage,
         &install_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot {
             ptyd_preserved_terminals: 3,
             ..Default::default()
@@ -583,7 +584,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::MacOsAppBundle,
         &mac_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |p| {
@@ -606,7 +607,7 @@ fn private_staging_verification_atomic_swap_and_automatic_rollback() {
         InstallKind::WindowsMsi,
         &win_msi_target,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |_| Ok(()),
@@ -644,7 +645,7 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
         format!("untrusted comment: minisign public key: e2e-next\n{next_pub_body}\n");
     let next_pub = base64::engine::general_purpose::STANDARD.encode(next_pub_text.as_bytes());
 
-    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub))
+    let rotated_keyring = UpdaterKeyring::new(&active_pub, Some(next_pub.clone()))
         .expect("rotated keyring with active + next must construct");
 
     let base_url = "https://github.com/bharathvbcr/GitPulse";
@@ -713,4 +714,108 @@ fn keyring_rotation_and_compiled_endpoints_contract() {
     .expect("manifest signed with `active` key must also verify");
     assert!(active_decision.offer_update);
     assert_eq!(active_decision.validated.version, "0.5.1");
+
+    // Verify both staging AND applying payloads signed by either the active OSS key
+    // or the peer/next Labs key succeed with the dual-key keyring.
+    let tmp = tempfile::tempdir().unwrap();
+    let staging_dir = tmp.path().join("staging");
+    let install_target = tmp.path().join("Waylode.AppImage");
+    std::fs::write(&install_target, b"initial-oss-binary").unwrap();
+
+    let labs_payload = b"signed-labs-upgrade-payload";
+    let labs_sig = minisign_ed(
+        &next_signing,
+        &next_key_id,
+        "Waylode_0.5.0-labs.1_amd64.AppImage",
+        "0.5.0-labs.1",
+        labs_payload,
+    );
+    let labs_target = waylode_lib::desktop::updater::VerifiedUpdaterTarget {
+        version: "0.5.0-labs.1".to_string(),
+        channel: ReleaseChannel::LabsStable,
+        platform: "linux-x86_64-appimage".to_string(),
+        file_name: "Waylode_0.5.0-labs.1_amd64.AppImage".to_string(),
+        url: "https://broker.example.test/v1/updates/download/labs-0.5.0-labs.1/Waylode_0.5.0-labs.1_amd64.AppImage?exp=9999999999&sub=u1&sig=abcd".to_string(),
+        sha256: sha256_hex(labs_payload),
+        signature: labs_sig,
+        critical: false,
+        notes_url: String::new(),
+    };
+    let entitled = LabsEntitlementState::Entitled {
+        subject: Some("acct-1".to_string()),
+        expires_at_unix: None,
+    };
+    let staged_labs =
+        waylode_lib::desktop::updater::stage_verified_payload_with_keyring_and_space_check(
+            &staging_dir,
+            &labs_target,
+            labs_payload,
+            &rotated_keyring,
+            &entitled,
+            false,
+            None,
+        )
+        .expect("peer/next key payload must stage with dual-key keyring");
+
+    let applied_labs = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged_labs,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.4.0",
+        &rotated_keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("peer/next key payload must apply with dual-key keyring");
+    assert!(applied_labs.applied);
+    assert_eq!(std::fs::read(&install_target).unwrap(), labs_payload);
+
+    // Downgrade back to OSS binary signed by the active key.
+    let oss_payload = b"signed-oss-downgrade-payload";
+    let oss_sig = minisign_ed(
+        &active_signing,
+        &active_key_id,
+        "Waylode_0.4.1_amd64.AppImage",
+        "0.4.1",
+        oss_payload,
+    );
+    let oss_target = waylode_lib::desktop::updater::VerifiedUpdaterTarget {
+        version: "0.4.1".to_string(),
+        channel: ReleaseChannel::OssStable,
+        platform: "linux-x86_64-appimage".to_string(),
+        file_name: "Waylode_0.4.1_amd64.AppImage".to_string(),
+        url: "https://github.com/bharathvbcr/waylode-releases/releases/download/v0.4.1/Waylode_0.4.1_amd64.AppImage".to_string(),
+        sha256: sha256_hex(oss_payload),
+        signature: oss_sig,
+        critical: false,
+        notes_url: String::new(),
+    };
+    let staged_oss =
+        waylode_lib::desktop::updater::stage_verified_payload_with_keyring_and_space_check(
+            &staging_dir,
+            &oss_target,
+            oss_payload,
+            &rotated_keyring,
+            &not_entitled,
+            true,
+            None,
+        )
+        .expect("active key payload must stage with dual-key keyring");
+
+    let applied_oss = apply_staged_update_with_health_check(
+        &staging_dir,
+        &staged_oss,
+        InstallKind::LinuxAppImage,
+        &install_target,
+        "0.5.0-labs.1",
+        &rotated_keyring,
+        &BusyWorkloadSnapshot::default(),
+        &PolicyLoadOutcome::Absent,
+        |_| Ok(()),
+    )
+    .expect("active key payload must apply with dual-key keyring");
+    assert!(applied_oss.applied);
+    assert_eq!(std::fs::read(&install_target).unwrap(), oss_payload);
 }

@@ -18,6 +18,7 @@
   import { graphStore } from "./lib/stores/graphStore";
   import { themeStore } from "./lib/stores/themeStore";
   import { filterStore } from "./lib/stores/filterStore";
+  import { stripInertGrepFlags } from "./lib/filter/graphFilterTokens";
   import { interfaceStore } from "./lib/stores/interfaceStore";
   import { toastStore } from "./lib/stores/toastStore";
   import { watchIncidents } from "./lib/terminal/incidentWatch";
@@ -1548,7 +1549,7 @@
   $effect(() => {
     graphScheduler.sync({
       path: trustRequired ? null : $currentRepoPath,
-      query: $filterStore.searchQuery,
+      query: stripInertGrepFlags($filterStore.searchQuery),
       revision: $filterStore.selectedBranch,
       // Which refs the graph walks is part of WHICH GRAPH this is, so a
       // change to it re-arms a fetch through the same single owner as a

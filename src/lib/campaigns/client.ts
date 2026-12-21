@@ -102,6 +102,19 @@ export interface BestOfNRaceView {
   candidates: BestOfNCandidateResult[];
 }
 
+/** Mirrors Rust engine::best_of_n::MIN_RACE_CANDIDATES. */
+export const MIN_RACE_CANDIDATES = 2;
+/** Mirrors Rust engine::best_of_n::MAX_RACE_CANDIDATES. */
+export const MAX_RACE_CANDIDATES = 8;
+/** Mirrors Rust engine::best_of_n::BEST_OF_N_UPDATED_EVENT. */
+export const BEST_OF_N_UPDATED_EVENT = "best-of-n-updated";
+
+/** Mirrors Rust engine::best_of_n::BestOfNUpdatedEvent. */
+export interface BestOfNUpdatedEvent {
+  repo_path: string;
+  race: BestOfNRaceView;
+}
+
 export interface ComparisonRow {
   rank: number;
   candidate_id: string;
@@ -325,4 +338,72 @@ export function formatDurationMs(ms: number): string {
   if (!Number.isFinite(ms) || ms < 0) return "—";
   if (ms < 1000) return `${Math.round(ms)}ms`;
   return `${(ms / 1000).toFixed(1)}s`;
+}
+
+/**
+ * Normalizes candidate specifications before invoking `startBestOfNRace`,
+ * trimming labels/providers and converting blank model strings to `null`.
+ */
+export function normalizeCandidateSpecs(
+  specs: readonly BestOfNCandidateSpec[],
+): BestOfNCandidateSpec[] {
+  return specs.map((spec) => {
+    const trimmedModel = spec.model?.trim() ?? "";
+    return {
+      label: spec.label.trim(),
+      provider: spec.provider.trim(),
+      model: trimmedModel.length > 0 ? trimmedModel : null,
+    };
+  });
+}
+
+/**
+ * Applies a pushed `BestOfNRaceView` update to the current race list in place,
+ * or prepends the race if it was not yet present.
+ */
+export function applyBestOfNRaceUpdate(
+  races: readonly BestOfNRaceView[],
+  updated: BestOfNRaceView,
+): BestOfNRaceView[] {
+  let matched = false;
+  const next = races.map((race) => {
+    if (race.id !== updated.id) return race;
+    matched = true;
+    return updated;
+  });
+  return matched ? next : [updated, ...next];
+}
+
+/**
+ * Keeps an existing cached `ComparisonMatrix` aligned with pushed candidate
+ * status/metric updates until `compareBestOfNRace` returns fresh rankings.
+ */
+export function syncMatrixWithRaceUpdate(
+  matrices: Readonly<Record<string, ComparisonMatrix>>,
+  updated: BestOfNRaceView,
+): Record<string, ComparisonMatrix> {
+  const existing = matrices[updated.id];
+  if (!existing) return { ...matrices };
+  const byId = new Map(updated.candidates.map((cand) => [cand.id, cand]));
+  return {
+    ...matrices,
+    [updated.id]: {
+      ...existing,
+      rows: existing.rows.map((row) => {
+        const cand = byId.get(row.candidate_id);
+        if (!cand) return row;
+        return {
+          ...row,
+          status: cand.status,
+          ci_passed: cand.ci_passed,
+          files_changed: cand.files_changed,
+          insertions: cand.insertions,
+          deletions: cand.deletions,
+          duration_ms: cand.duration_ms,
+          cost_usd: cand.cost_usd,
+          score: cand.score,
+        };
+      }),
+    },
+  };
 }

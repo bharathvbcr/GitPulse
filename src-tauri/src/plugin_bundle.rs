@@ -2106,6 +2106,7 @@ pub fn format_outcome_text(outcome: &PluginOutcome) -> String {
 mod tests {
     use super::*;
     use crate::agent_connect::CliRun;
+    use crate::procguard::LockedSpawn;
     use std::cell::RefCell;
 
     #[derive(Clone, Debug)]
@@ -2877,7 +2878,7 @@ mod tests {
         let out = Command::new("/bin/sh")
             .env("PATH", "")
             .args(["-c", cmd])
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             out.status.success(),

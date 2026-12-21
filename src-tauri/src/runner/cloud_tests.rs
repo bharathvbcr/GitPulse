@@ -836,16 +836,20 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     let ci_out = ci_driver.provision(&req()).unwrap();
     assert!(ci_out.resource_id.starts_with("cloud-init/"));
     let staged_dir = fx.dir.path().join("cloud-init").join(&req().alias);
-    let staged_user_data = std::fs::read_to_string(staged_dir.join("user-data")).unwrap();
+    let ci_yaml_path = cloud_init_user_data_path(&fx.state, &req().alias).unwrap();
+    assert_eq!(ci_yaml_path, staged_dir.join("user-data"));
+    let staged_user_data = std::fs::read_to_string(&ci_yaml_path).unwrap();
     let staged_meta_data = std::fs::read_to_string(staged_dir.join("meta-data")).unwrap();
     assert!(staged_user_data.starts_with("#cloud-config"));
     assert!(staged_user_data.contains("write_files:"));
-    assert!(staged_user_data.contains("/usr/local/share/waylode/bootstrap.sh"));
-    assert!(staged_user_data.contains("encoding: b64"));
+    assert!(staged_user_data.contains("path: /usr/local/share/waylode/bootstrap.sh"));
+    assert!(staged_user_data.contains("permissions: '0755'"));
+    assert!(staged_user_data.contains("xz-utils"));
     assert!(!staged_user_data.contains("PRIVATE-KEY"));
     assert!(staged_meta_data.contains("instance-id:"));
     assert!(staged_meta_data.contains("local-hostname: gp-cloud-1"));
     assert_eq!(ci_driver.teardown(&ci_out.resource_id), Teardown::Destroyed);
+    assert!(!ci_yaml_path.exists());
 
     let userdata = render_cloud_init_user_data(
         "waylode",
@@ -854,6 +858,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     )
     .unwrap();
     assert!(userdata.starts_with("#cloud-config"));
+    assert!(userdata.contains("write_files:"));
     assert!(userdata.contains("/usr/local/share/waylode/bootstrap.sh"));
     assert!(userdata.contains("--trust-folder '/workspace'"));
     assert!(!userdata.contains("PRIVATE KEY"));
