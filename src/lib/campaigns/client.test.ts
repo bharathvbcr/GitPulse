@@ -17,6 +17,7 @@ import {
   createCampaign,
   exportCampaignReplayBundle,
   formatDurationMs,
+  formatPromotionNotice,
   getBestOfNCandidateCompareDiff,
   getBestOfNCandidateCompareFiles,
   listBestOfNRaces,
@@ -95,13 +96,38 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
       candidates,
     });
 
-    invokeMock.mockResolvedValueOnce({ id: "race-1", winner_id: "cand-1" });
-    await promoteBestOfNWinner("/repo", "race-1", "cand-1");
+    const promotionResponse = {
+      race: { id: "race-1", winner_id: "cand-1", title: "Fix bug" },
+      report: {
+        race_id: "race-1",
+        winner_id: "cand-1",
+        winner_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        merge: {
+          merged: true,
+          merged_branch: "race/race-1/cand-1",
+          target_branch: "main",
+          commits_merged: 2,
+          before_oid: "11111111",
+          after_oid: "22222222deadbeef",
+          base_oid: "11111111",
+          worktree_removed: false,
+          removal_error: "Winner worktree has uncommitted changes, so it was kept.",
+          branch_deleted: false,
+          branch_error: null,
+        },
+        retired: [],
+      },
+    };
+    invokeMock.mockResolvedValueOnce(promotionResponse);
+    const promoted = await promoteBestOfNWinner("/repo", "race-1", "cand-1");
     expect(invokeMock).toHaveBeenLastCalledWith("cmd_best_of_n_promote", {
       repoPath: "/repo",
       raceId: "race-1",
       candidateId: "cand-1",
     });
+    expect(promoted.report.merge.commits_merged).toBe(2);
+    expect(promoted.report.merge.removal_error).toContain("uncommitted changes");
 
     invokeMock.mockResolvedValueOnce({ race_id: "race-1", rows: [] });
     await verifyBestOfNCandidate("/repo", "race-1", "cand-1");
@@ -253,5 +279,55 @@ describe("campaigns/client — Campaign DAGs & Best-of-N IPCs", () => {
     expect(synced["race-1"]?.rows[0]?.status).toBe("completed");
     expect(synced["race-1"]?.rows[0]?.files_changed).toBe(2);
     expect(syncMatrixWithRaceUpdate({}, readyRace)).toEqual({});
+  });
+
+  it("formats PromotionReport notices with commits_merged, target OID, and teardown warnings", () => {
+    const clean = formatPromotionNotice("Fix bug", {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        commits_merged: 1,
+        before_oid: "11111111",
+        after_oid: "abcdef1234567890",
+        base_oid: "11111111",
+        worktree_removed: true,
+        removal_error: null,
+        branch_deleted: true,
+        branch_error: null,
+      },
+      retired: [],
+    });
+    expect(clean.hasWarnings).toBe(false);
+    expect(clean.message).toContain("landed 1 commit into main (abcdef12)");
+
+    const withWarnings = formatPromotionNotice("Fix bug", {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1",
+        target_branch: "main",
+        commits_merged: 3,
+        before_oid: "11111111",
+        after_oid: "deadbeef00000000",
+        base_oid: "11111111",
+        worktree_removed: false,
+        removal_error: "Worktree locked by another process.",
+        branch_deleted: false,
+        branch_error: "Branch could not be deleted.",
+      },
+      retired: [],
+    });
+    expect(withWarnings.hasWarnings).toBe(true);
+    expect(withWarnings.message).toContain("landed 3 commits into main (deadbeef)");
+    expect(withWarnings.message).toContain("Worktree locked by another process.");
+    expect(withWarnings.message).toContain("Branch could not be deleted.");
   });
 });

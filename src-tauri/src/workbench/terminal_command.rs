@@ -1309,6 +1309,55 @@ pub(crate) fn prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, Str
     }
 }
 
+/// The argv that hands `text` to `launcher`'s CLI for non-interactive headless
+/// execution (used by Best-of-N candidate runners).
+///
+/// Unlike [`prompt_args`], which starts an interactive TUI with an opening
+/// prompt, every supported provider here is invoked in print/exec mode with
+/// structured JSON/NDJSON output where supported and `--` before the prompt so
+/// option-shaped prompts cannot be misread as flags. Interactive-only
+/// providers such as `manvi` (and unrecognized providers without a known
+/// non-interactive contract) are refused.
+pub(crate) fn headless_prompt_args(launcher: &str, text: &str) -> Result<Vec<String>, String> {
+    match launcher.trim() {
+        "claude" => Ok(vec![
+            "-p".to_owned(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--verbose".to_owned(),
+            "--".to_owned(),
+            text.to_owned(),
+        ]),
+        "codex" => Ok(vec![
+            "exec".to_owned(),
+            "--json".to_owned(),
+            "--".to_owned(),
+            text.to_owned(),
+        ]),
+        "grok" => Ok(vec![
+            "-p".to_owned(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--".to_owned(),
+            text.to_owned(),
+        ]),
+        "agy" => Ok(vec![
+            "-p".to_owned(),
+            "--output-format".to_owned(),
+            "stream-json".to_owned(),
+            "--".to_owned(),
+            text.to_owned(),
+        ]),
+        "manvi" => Err(
+            "manvi is interactive-only and does not support headless Best-of-N execution"
+                .to_owned(),
+        ),
+        other => Err(format!(
+            "Unsupported headless Best-of-N provider '{other}': expected one of claude, codex, grok, agy"
+        )),
+    }
+}
+
 /// Refuses raw session/resume flags in caller-supplied `args` (`--resume`,
 /// `-r`, `--session-id`, `--continue`, `-c`, `--conversation`, `--fork`,
 /// `--fork-session`, or `flag=value` variants) before any `--` prompt
@@ -4744,5 +4793,38 @@ mod hook_launch_tests {
             .unwrap();
             assert!(grok_spec.unwrap().owner.is_waylode_os_sandbox());
         }
+    }
+
+    #[test]
+    fn headless_prompt_args_builds_non_interactive_structured_flags_and_refuses_interactive_only() {
+        assert_eq!(
+            super::headless_prompt_args("claude", "fix the bug").unwrap(),
+            vec![
+                "-p",
+                "--output-format",
+                "stream-json",
+                "--verbose",
+                "--",
+                "fix the bug"
+            ]
+        );
+        assert_eq!(
+            super::headless_prompt_args("codex", "--leading-dash").unwrap(),
+            vec!["exec", "--json", "--", "--leading-dash"]
+        );
+        assert_eq!(
+            super::headless_prompt_args("grok", "fix the bug").unwrap(),
+            vec!["-p", "--output-format", "stream-json", "--", "fix the bug"]
+        );
+        assert_eq!(
+            super::headless_prompt_args("agy", "fix the bug").unwrap(),
+            vec!["-p", "--output-format", "stream-json", "--", "fix the bug"]
+        );
+        assert!(super::headless_prompt_args("manvi", "fix the bug")
+            .unwrap_err()
+            .contains("interactive-only"));
+        assert!(super::headless_prompt_args("unknown-cli", "fix the bug")
+            .unwrap_err()
+            .contains("Unsupported headless Best-of-N provider"));
     }
 }

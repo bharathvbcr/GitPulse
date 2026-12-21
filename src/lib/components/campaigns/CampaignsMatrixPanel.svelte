@@ -30,6 +30,7 @@
     createCampaign,
     exportCampaignReplayBundle,
     formatDurationMs,
+    formatPromotionNotice,
     getBestOfNCandidateCompareDiff,
     getBestOfNCandidateCompareFiles,
     listBestOfNRaces,
@@ -85,6 +86,7 @@
   let busy = $state(false);
   let error = $state<string | null>(null);
   let notice = $state<string | null>(null);
+  let noticeTone = $state<"ok" | "warn">("ok");
   let replayExport = $state<ReplayBundleExport | null>(null);
 
   // Campaign creator state
@@ -119,6 +121,7 @@
     replayExport = null;
     error = null;
     notice = null;
+    noticeTone = "ok";
     verifyingKey = null;
     comparingRaceId = null;
     cancellingRaceId = null;
@@ -536,6 +539,7 @@
       files_changed: c.files_changed,
       insertions: c.insertions,
       deletions: c.deletions,
+      dirty_files: c.dirty_files ?? 0,
       duration_ms: c.duration_ms,
       cost_usd: c.cost_usd,
       score: c.score,
@@ -548,8 +552,10 @@
     if (!repo) return;
     busy = true;
     error = null;
+    notice = null;
+    noticeTone = "ok";
     try {
-      const updated = await promoteBestOfNWinner(repo, raceId, candidateId);
+      const { race: updated, report } = await promoteBestOfNWinner(repo, raceId, candidateId);
       if ($currentRepoPath !== repo) return;
       races = races.map((r) => (r.id === updated.id ? updated : r));
       const refreshed = await compareBestOfNRace(repo, raceId).catch(() => null);
@@ -557,7 +563,9 @@
       if (refreshed) {
         matrices = { ...matrices, [raceId]: refreshed };
       }
-      notice = `Promoted winner ${candidateId} for race "${updated.title}".`;
+      const formatted = formatPromotionNotice(updated.title, report);
+      notice = formatted.message;
+      noticeTone = formatted.hasWarnings ? "warn" : "ok";
     } catch (err) {
       if ($currentRepoPath === repo) {
         error = formatError(err);
@@ -616,7 +624,7 @@
     <div class="gp-notice text-meta" data-tone="danger" role="alert">{error}</div>
   {/if}
   {#if notice}
-    <div class="gp-notice text-meta" data-tone="ok" role="status">{notice}</div>
+    <div class="gp-notice text-meta" data-tone={noticeTone} role="status">{notice}</div>
   {/if}
 
   {#if tab === "campaigns"}
@@ -890,7 +898,16 @@
                         </div>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">
-                        {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
+                        <div class="flex flex-col gap-0.5 items-start">
+                          <span>
+                            {c.files_changed}f · <span class="text-ok">+{c.insertions}</span> <span class="text-danger">-{c.deletions}</span>
+                          </span>
+                          {#if (c.dirty_files ?? 0) > 0}
+                            <span class="gp-chip" data-tone="warn" data-testid="candidate-dirty-badge">
+                              {c.dirty_files} uncommitted
+                            </span>
+                          {/if}
+                        </div>
                       </td>
                       <td class="py-1.5 pr-3 font-mono text-micro">{formatDurationMs(c.duration_ms)}</td>
                       <td class="py-1.5 pr-3 font-mono text-micro">${c.cost_usd.toFixed(3)}</td>

@@ -11,6 +11,7 @@ import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
 import {
   applyBestOfNRaceUpdate,
   BEST_OF_N_UPDATED_EVENT,
+  formatPromotionNotice,
   MAX_RACE_CANDIDATES,
   MIN_RACE_CANDIDATES,
   normalizeCandidateSpecs,
@@ -363,5 +364,36 @@ describe("CampaignsMatrixPanel", () => {
     // Additions are capped at MAX_RACE_CANDIDATES (8).
     for (let i = 0; i < 12; i++) addCandidate();
     expect(candidates).toHaveLength(MAX_RACE_CANDIDATES);
+  });
+
+  it("surfaces PromotionReport commits_merged, removal_error, and dirty_files warning in CampaignsMatrixPanel", () => {
+    expect(source).toContain("formatPromotionNotice");
+    expect(source).toContain("const { race: updated, report } = await promoteBestOfNWinner");
+    expect(source).toContain("candidate-dirty-badge");
+    expect(source).toContain("data-tone={noticeTone}");
+
+    const formatted = formatPromotionNotice("Parallel fix", {
+      race_id: "race-1",
+      winner_id: "cand-1",
+      winner_branch: "race/race-1/cand-1-claude",
+      target_branch: "main",
+      merge: {
+        merged: true,
+        merged_branch: "race/race-1/cand-1-claude",
+        target_branch: "main",
+        commits_merged: 2,
+        before_oid: "abc12345",
+        after_oid: "998877665544",
+        base_oid: "abc12345",
+        worktree_removed: false,
+        removal_error: "Winner worktree could not be removed cleanly.",
+        branch_deleted: true,
+        branch_error: null,
+      },
+      retired: [],
+    });
+    expect(formatted.hasWarnings).toBe(true);
+    expect(formatted.message).toContain("landed 2 commits into main (99887766)");
+    expect(formatted.message).toContain("Winner worktree could not be removed cleanly.");
   });
 });

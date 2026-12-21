@@ -693,6 +693,7 @@ fn make_metrics(
             insertions,
             deletions,
         },
+        dirty_files: 0,
         duration_ms,
         cost_usd,
     }

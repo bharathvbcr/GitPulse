@@ -26,11 +26,9 @@ use crate::ipc_error::{CommandError, IpcError};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, OnceLock};
-#[cfg(any(feature = "gui", feature = "research-patch-fusion"))]
-use std::time::Instant;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 #[cfg(feature = "research-patch-fusion")]
 use crate::engine::process::DEFAULT_TIMEOUT;
@@ -50,6 +48,11 @@ pub const MIN_RACE_CANDIDATES: usize = 2;
 pub const MAX_RACE_CANDIDATES: usize = 8;
 /// Tauri event name emitted whenever a Best-of-N race or candidate changes state.
 pub const BEST_OF_N_UPDATED_EVENT: &str = "best-of-n-updated";
+/// Default wall-clock timeout per candidate agent run (15 minutes).
+pub const DEFAULT_CANDIDATE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
+/// Maximum bytes retained for a single line while scanning candidate NDJSON output.
+#[cfg(any(feature = "gui", test))]
+const MAX_CAPTURE_LINE_BYTES: usize = 256 * 1024;
 
 static RACE_SEQ: AtomicU64 = AtomicU64::new(1);
 
@@ -191,6 +194,8 @@ impl DiffMetrics {
 pub struct CandidateMetrics {
     pub ci: Option<CiVerdictSummary>,
     pub diff: DiffMetrics,
+    #[serde(default)]
+    pub dirty_files: usize,
     pub duration_ms: u64,
     pub cost_usd: f64,
 }
@@ -273,6 +278,8 @@ pub struct ComparisonRow {
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
+    #[serde(default)]
+    pub dirty_files: usize,
     pub duration_ms: u64,
     pub cost_usd: f64,
     pub score: f64,
@@ -328,6 +335,14 @@ pub struct PromotionReport {
     pub retired: Vec<RetiredCandidateOutcome>,
 }
 
+/// Composite IPC response for `cmd_best_of_n_promote` returning both the
+/// updated race view and the full [`PromotionReport`].
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct BestOfNPromotionResponse {
+    pub race: BestOfNRaceView,
+    pub report: PromotionReport,
+}
+
 /// IPC view matching Wave-3 frontend contract (`BestOfNCandidateResult`).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct BestOfNCandidateResult {
@@ -342,6 +357,8 @@ pub struct BestOfNCandidateResult {
     pub files_changed: usize,
     pub insertions: usize,
     pub deletions: usize,
+    #[serde(default)]
+    pub dirty_files: usize,
     pub duration_ms: u64,
     pub cost_usd: f64,
     pub score: f64,
@@ -387,6 +404,7 @@ impl BestOfNRace {
                     files_changed: c.metrics.diff.files_changed,
                     insertions: c.metrics.diff.insertions,
                     deletions: c.metrics.diff.deletions,
+                    dirty_files: c.metrics.dirty_files,
                     duration_ms: c.metrics.duration_ms,
                     cost_usd: c.metrics.cost_usd,
                     score: c.score.composite_score,
@@ -425,6 +443,7 @@ pub type OnCandidateComplete = Box<dyn FnOnce(CandidateRunOutcome) + Send + 'sta
 pub struct ActiveCandidateHandle {
     pub session_id: Option<String>,
     stop: Option<Box<dyn FnOnce() + Send>>,
+    cancel_watchdog: Option<mpsc::Sender<()>>,
 }
 
 impl ActiveCandidateHandle {
@@ -432,12 +451,28 @@ impl ActiveCandidateHandle {
         Self {
             session_id,
             stop: Some(Box::new(stop)),
+            cancel_watchdog: None,
         }
     }
 
+    fn attach_watchdog_cancel(&mut self, cancel_tx: mpsc::Sender<()>) {
+        self.cancel_watchdog = Some(cancel_tx);
+    }
+
     pub fn terminate(mut self) {
+        if let Some(cancel) = self.cancel_watchdog.take() {
+            let _ = cancel.send(());
+        }
         if let Some(stop) = self.stop.take() {
             stop();
+        }
+    }
+}
+
+impl Drop for ActiveCandidateHandle {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel_watchdog.take() {
+            let _ = cancel.send(());
         }
     }
 }
@@ -481,12 +516,24 @@ pub type RaceUpdateEmitter = Arc<dyn Fn(BestOfNUpdatedEvent) + Send + Sync>;
 
 /// Coordinates Best-of-N candidate worktree races with durable per-repository
 /// JSON persistence under `<git-common-dir>/gitpulse/races/<race_id>.json`.
-#[derive(Default)]
 pub struct BestOfNCoordinator {
     races: Mutex<BTreeMap<String, BestOfNRace>>,
     hydrated_repos: Mutex<HashSet<PathBuf>>,
     active_sessions: Mutex<BTreeMap<(String, String), ActiveCandidateHandle>>,
     on_race_updated: Mutex<Option<RaceUpdateEmitter>>,
+    candidate_timeout_ms: AtomicU64,
+}
+
+impl Default for BestOfNCoordinator {
+    fn default() -> Self {
+        Self {
+            races: Mutex::new(BTreeMap::new()),
+            hydrated_repos: Mutex::new(HashSet::new()),
+            active_sessions: Mutex::new(BTreeMap::new()),
+            on_race_updated: Mutex::new(None),
+            candidate_timeout_ms: AtomicU64::new(DEFAULT_CANDIDATE_TIMEOUT.as_millis() as u64),
+        }
+    }
 }
 
 /// Summary of repository hydration and `.gitpulse/races/` worktree reconciliation.
@@ -538,6 +585,23 @@ pub struct RaceFusionEvaluation {
 impl BestOfNCoordinator {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Configures the per-candidate wall-clock timeout enforced on launched runs.
+    pub fn with_candidate_timeout(self, timeout: Duration) -> Self {
+        self.set_candidate_timeout(timeout);
+        self
+    }
+
+    /// Updates the per-candidate wall-clock timeout enforced on newly launched runs.
+    pub fn set_candidate_timeout(&self, timeout: Duration) {
+        self.candidate_timeout_ms
+            .store(timeout.as_millis() as u64, Ordering::Relaxed);
+    }
+
+    /// Returns the configured per-candidate wall-clock timeout.
+    pub fn candidate_timeout(&self) -> Duration {
+        Duration::from_millis(self.candidate_timeout_ms.load(Ordering::Relaxed))
     }
 
     /// Creates a coordinator with an injected race-update event emitter (used by
@@ -1143,6 +1207,7 @@ impl BestOfNCoordinator {
 
         let diff =
             compute_worktree_diff_metrics(Path::new(&wt_path), &base_oid).unwrap_or_default();
+        let dirty_files = compute_worktree_dirty_file_count(Path::new(&wt_path));
 
         let mut guard = self
             .races
@@ -1162,6 +1227,7 @@ impl BestOfNCoordinator {
         cand.metrics.duration_ms = duration_ms;
         cand.metrics.cost_usd = cost_usd.max(0.0);
         cand.metrics.diff = diff;
+        cand.metrics.dirty_files = dirty_files;
         cand.error = error.clone();
         cand.status = if error.is_some() {
             CandidateStatus::Failed
@@ -1300,6 +1366,10 @@ impl BestOfNCoordinator {
             if let Some(diff) = diff_override {
                 cand.metrics.diff = diff;
             }
+            if Path::new(&cand.worktree_path).is_dir() {
+                cand.metrics.dirty_files =
+                    compute_worktree_dirty_file_count(Path::new(&cand.worktree_path));
+            }
             cand.metrics.ci = Some(ci.clone());
             if cand.metrics.duration_ms == 0 {
                 cand.metrics.duration_ms = report.total_duration_ms;
@@ -1410,6 +1480,39 @@ impl BestOfNCoordinator {
         .ok()
         .and_then(|s| s.trim().parse::<usize>().ok())
         .unwrap_or(0);
+
+        match user_changed_paths(&winner.worktree_path) {
+            Ok((dirty, truncated)) if !dirty.is_empty() || truncated => {
+                let count = dirty.len();
+                let suffix = if truncated { "+" } else { "" };
+                let preview = dirty.iter().take(5).cloned().collect::<Vec<_>>().join(", ");
+                let detail = if preview.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({preview})")
+                };
+                return Err(CommandError::plain(format!(
+                    "Cannot promote '{}': winner worktree has {count}{suffix} uncommitted file(s){detail}. Commit or discard changes in '{}' before promoting.",
+                    winner.id, winner.worktree_path
+                )));
+            }
+            Ok(_) => {}
+            Err(err) => {
+                return Err(CommandError::plain(format!(
+                    "Cannot promote '{}': unable to verify whether winner worktree '{}' is clean: {}",
+                    winner.id,
+                    winner.worktree_path,
+                    err.into_message()
+                )));
+            }
+        }
+
+        if commits_merged == 0 {
+            return Err(CommandError::plain(format!(
+                "Cannot promote '{}': branch '{}' has 0 commits ahead of '{}'. Commit changes in '{}' before promoting.",
+                winner.id, winner.branch, target, winner.worktree_path
+            )));
+        }
 
         let actor_kind = {
             let provider = winner.provider.trim();
@@ -1946,8 +2049,10 @@ fn recover_orphaned_race_dir(
         } else {
             DiffMetrics::default()
         };
+        let dirty_files = compute_worktree_dirty_file_count(&wt_dir);
         let metrics = CandidateMetrics {
             diff,
+            dirty_files,
             ..CandidateMetrics::default()
         };
         let score = score_candidate(&metrics);
@@ -2107,6 +2212,7 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
             files_changed: c.metrics.diff.files_changed,
             insertions: c.metrics.diff.insertions,
             deletions: c.metrics.diff.deletions,
+            dirty_files: c.metrics.dirty_files,
             duration_ms: c.metrics.duration_ms,
             cost_usd: c.metrics.cost_usd,
             score: c.score.composite_score,
@@ -2138,9 +2244,9 @@ fn build_comparison_matrix(race: &BestOfNRace) -> ComparisonMatrix {
     }
 }
 
-/// Computes `DiffMetrics` for a candidate worktree against `base_oid`
-/// (including committed changes `base_oid..HEAD` plus any uncommitted worktree
-/// changes).
+/// Computes committed `DiffMetrics` for a candidate worktree (`base_oid..HEAD`),
+/// excluding uncommitted working-tree edits (which are tracked separately via
+/// [`compute_worktree_dirty_file_count`]).
 pub fn compute_worktree_diff_metrics(
     worktree_path: &Path,
     base_oid: &str,
@@ -2149,7 +2255,8 @@ pub fn compute_worktree_diff_metrics(
     let mut totals = DiffMetrics::default();
     let mut files = HashSet::new();
 
-    if let Ok(out) = git_captured(&repo, &["diff", "--numstat", base_oid]) {
+    let range = format!("{base_oid}..HEAD");
+    if let Ok(out) = git_captured(&repo, &["diff", "--numstat", &range]) {
         if out.success {
             let text = String::from_utf8_lossy(&out.stdout);
             parse_numstat_into(&text, &mut files, &mut totals);
@@ -2157,6 +2264,14 @@ pub fn compute_worktree_diff_metrics(
     }
     totals.files_changed = files.len();
     Ok(totals)
+}
+
+/// Counts uncommitted (staged, unstaged, or untracked) paths inside a candidate
+/// worktree so the comparison matrix can flag dirty lanes before promotion.
+pub fn compute_worktree_dirty_file_count(worktree_path: &Path) -> usize {
+    user_changed_paths(&worktree_path.to_string_lossy())
+        .map(|(paths, _)| paths.len())
+        .unwrap_or(0)
 }
 
 fn parse_numstat_into(stdout: &str, files: &mut HashSet<String>, totals: &mut DiffMetrics) {
@@ -2193,6 +2308,8 @@ fn start_race_with_launcher_inner(
     let mut launched_ids = Vec::with_capacity(race.candidates.len());
     let mut launch_errors: Vec<(String, String)> = Vec::new();
 
+    let timeout = coord.as_ref().candidate_timeout();
+
     for cand in &race.candidates {
         let req = CandidateLaunchRequest {
             race_id: race.id.clone(),
@@ -2203,10 +2320,20 @@ fn start_race_with_launcher_inner(
             model: cand.model.clone(),
             prompt: race.prompt.clone(),
         };
+        let started_at = Instant::now();
+        let completed = Arc::new(AtomicBool::new(false));
+        let (done_tx, done_rx) = mpsc::channel::<()>();
+
         let coord_cb = coord.clone();
         let cb_race_id = race.id.clone();
         let cb_cand_id = cand.id.clone();
+        let cb_completed = Arc::clone(&completed);
+        let cb_done_tx = done_tx.clone();
         let on_complete: OnCandidateComplete = Box::new(move |outcome| {
+            if cb_completed.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            let _ = cb_done_tx.send(());
             coord_cb
                 .as_ref()
                 .clear_active_session(&cb_race_id, &cb_cand_id);
@@ -2220,16 +2347,58 @@ fn start_race_with_launcher_inner(
         });
 
         match launcher.launch(req, on_complete) {
-            Ok(handle) => {
-                coord
-                    .as_ref()
-                    .active_sessions
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .insert((race.id.clone(), cand.id.clone()), handle);
+            Ok(mut handle) => {
+                if !timeout.is_zero() && !completed.load(Ordering::Acquire) {
+                    handle.attach_watchdog_cancel(done_tx);
+                    let wd_coord = coord.clone();
+                    let wd_race_id = race.id.clone();
+                    let wd_cand_id = cand.id.clone();
+                    let wd_completed = Arc::clone(&completed);
+                    let _ = std::thread::Builder::new()
+                        .name(format!("best-of-n-timeout-{}", cand.id))
+                        .spawn(move || {
+                            if matches!(
+                                done_rx.recv_timeout(timeout),
+                                Err(mpsc::RecvTimeoutError::Timeout)
+                            ) {
+                                if wd_completed.swap(true, Ordering::AcqRel) {
+                                    return;
+                                }
+                                let active = wd_coord
+                                    .as_ref()
+                                    .active_sessions
+                                    .lock()
+                                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                                    .remove(&(wd_race_id.clone(), wd_cand_id.clone()));
+                                if let Some(handle) = active {
+                                    handle.terminate();
+                                }
+                                let elapsed_ms = started_at.elapsed().as_millis() as u64;
+                                let _ = wd_coord.as_ref().record_candidate_run(
+                                    &wd_race_id,
+                                    &wd_cand_id,
+                                    elapsed_ms,
+                                    0.0,
+                                    Some(format!(
+                                        "Candidate timed out after {}ms and was terminated.",
+                                        timeout.as_millis()
+                                    )),
+                                );
+                            }
+                        });
+                }
+                if !completed.load(Ordering::Acquire) {
+                    coord
+                        .as_ref()
+                        .active_sessions
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .insert((race.id.clone(), cand.id.clone()), handle);
+                }
                 launched_ids.push(cand.id.clone());
             }
             Err(err) => {
+                let _ = done_tx.send(());
                 launch_errors.push((cand.id.clone(), err.into_message()));
             }
         }
@@ -2362,21 +2531,148 @@ fn teardown_winner_lane(
     )
 }
 
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", test))]
+fn strip_ansi_escapes(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if ch == '\x1b' {
+            if let Some(&'[') = chars.peek() {
+                chars.next();
+                for c in chars.by_ref() {
+                    if ('@'..='~').contains(&c) {
+                        break;
+                    }
+                }
+            }
+        } else {
+            out.push(ch);
+        }
+    }
+    out
+}
+
+#[cfg(any(feature = "gui", test))]
+fn extract_cost_usd_from_json(value: &serde_json::Value) -> Option<f64> {
+    value
+        .get("totalCostUsd")
+        .or_else(|| value.get("total_cost_usd"))
+        .or_else(|| value.get("costUsd"))
+        .or_else(|| value.get("cost_usd"))
+        .or_else(|| value.pointer("/tokenUsage/totalCostUsd"))
+        .or_else(|| value.pointer("/usage/total_cost_usd"))
+        .or_else(|| value.pointer("/usage/cost_usd"))
+        .or_else(|| value.pointer("/result/total_cost_usd"))
+        .and_then(serde_json::Value::as_f64)
+        .filter(|cost| cost.is_finite() && *cost >= 0.0)
+}
+
+#[cfg(any(feature = "gui", test))]
+#[derive(Default)]
+struct CandidateOutputCapture {
+    line_buf: Vec<u8>,
+    discarding_long_line: bool,
+    cost_usd: Option<f64>,
+}
+
+#[cfg(any(feature = "gui", test))]
+impl CandidateOutputCapture {
+    fn push_chunk(&mut self, chunk: Option<&[u8]>) {
+        match chunk {
+            Some(bytes) => {
+                for &b in bytes {
+                    if b == b'\n' {
+                        if !self.discarding_long_line {
+                            self.parse_current_line();
+                        }
+                        self.line_buf.clear();
+                        self.discarding_long_line = false;
+                    } else if !self.discarding_long_line {
+                        if self.line_buf.len() < MAX_CAPTURE_LINE_BYTES {
+                            self.line_buf.push(b);
+                        } else {
+                            self.line_buf.clear();
+                            self.discarding_long_line = true;
+                        }
+                    }
+                }
+            }
+            None => self.flush(),
+        }
+    }
+
+    fn flush(&mut self) {
+        if !self.discarding_long_line && !self.line_buf.is_empty() {
+            self.parse_current_line();
+        }
+        self.line_buf.clear();
+        self.discarding_long_line = false;
+    }
+
+    fn parse_current_line(&mut self) {
+        let raw = String::from_utf8_lossy(&self.line_buf);
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        let parsed = serde_json::from_str::<serde_json::Value>(trimmed)
+            .ok()
+            .or_else(|| {
+                let cleaned = strip_ansi_escapes(trimmed);
+                let clean_trimmed = cleaned.trim();
+                serde_json::from_str::<serde_json::Value>(clean_trimmed).ok()
+            });
+        if let Some(value) = parsed {
+            if let Some(cost) = extract_cost_usd_from_json(&value) {
+                self.cost_usd = Some(cost);
+            }
+        }
+    }
+
+    fn finish_and_get_cost(&mut self) -> f64 {
+        self.flush();
+        self.cost_usd.unwrap_or(0.0)
+    }
+}
+
+#[cfg(any(feature = "gui", test))]
 struct BestOfNSessionObserver {
+    #[cfg_attr(not(feature = "gui"), allow(dead_code))]
     run_id: String,
     started_at: Instant,
+    output_capture: Arc<Mutex<CandidateOutputCapture>>,
     on_complete: Mutex<Option<OnCandidateComplete>>,
 }
 
-#[cfg(feature = "gui")]
+#[cfg(any(feature = "gui", test))]
 impl BestOfNSessionObserver {
     fn new(run_id: String, on_complete: OnCandidateComplete) -> Self {
         Self {
             run_id,
             started_at: Instant::now(),
+            output_capture: Arc::new(Mutex::new(CandidateOutputCapture::default())),
             on_complete: Mutex::new(Some(on_complete)),
         }
+    }
+
+    #[cfg(test)]
+    fn ingest_output(&self, chunk: Option<&[u8]>) {
+        self.output_capture
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .push_chunk(chunk);
+    }
+
+    #[cfg(feature = "gui")]
+    fn output_sink(&self) -> crate::terminal::OutputSink {
+        let capture = Arc::clone(&self.output_capture);
+        crate::terminal::OutputSink::from_fn(move |_session_id, chunk| {
+            capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push_chunk(chunk);
+            Ok(())
+        })
     }
 
     fn fire(&self, error: Option<String>) {
@@ -2386,13 +2682,61 @@ impl BestOfNSessionObserver {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .take();
         if let Some(on_complete) = cb {
+            let cost_usd = self
+                .output_capture
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .finish_and_get_cost();
             on_complete(CandidateRunOutcome {
                 duration_ms: self.started_at.elapsed().as_millis() as u64,
-                cost_usd: 0.0,
+                cost_usd,
                 error,
             });
         }
     }
+}
+
+#[cfg(any(feature = "gui", test))]
+struct PreparedCandidateLaunch {
+    args: Vec<String>,
+    isolation: Option<crate::isolation::policy::IsolationSpawnSpec>,
+}
+
+#[cfg(any(feature = "gui", test))]
+fn prepare_candidate_launch(
+    provider: &str,
+    worktree_path: &Path,
+    prompt: &str,
+    launch_options: &crate::workbench::terminal_command::LaunchOptions<'_>,
+    isolation_policy: &crate::isolation::policy::IsolationPolicy,
+) -> Result<PreparedCandidateLaunch, CommandError> {
+    let prompt_argv = crate::workbench::terminal_command::headless_prompt_args(provider, prompt)
+        .map_err(CommandError::plain)?;
+    let with_flags = crate::workbench::terminal_command::with_launch_flags(
+        Some(provider),
+        launch_options,
+        Some(prompt_argv),
+    )
+    .map_err(CommandError::plain)?;
+    let with_permission = crate::workbench::terminal_command::apply_permission_mode(
+        Some(provider),
+        Some("preapproved"),
+        false,
+        with_flags,
+    )
+    .map_err(CommandError::plain)?;
+    let (args, isolation) = crate::workbench::terminal_command::apply_isolation_posture(
+        Some(provider),
+        Some("preapproved"),
+        worktree_path,
+        isolation_policy,
+        with_permission,
+    )
+    .map_err(CommandError::plain)?;
+    Ok(PreparedCandidateLaunch {
+        args: args.unwrap_or_default(),
+        isolation,
+    })
 }
 
 #[cfg(feature = "gui")]
@@ -2474,27 +2818,21 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             None => defaults.model_for(provider).cloned(),
         };
 
-        let prompt_argv = crate::workbench::terminal_command::prompt_args(provider, &req.prompt)
+        let launch_options = crate::workbench::terminal_command::LaunchOptions {
+            notify: crate::tool_config::session_alerts().configure_agents,
+            setting_sources: sources.as_deref(),
+            model: model_choice.as_ref(),
+            hook: hook.binary(),
+        };
+        let isolation_policy = crate::isolation::effective::effective_isolation_policy()
             .map_err(CommandError::plain)?;
-        let with_flags = crate::workbench::terminal_command::with_launch_flags(
-            Some(provider),
-            &crate::workbench::terminal_command::LaunchOptions {
-                notify: crate::tool_config::session_alerts().configure_agents,
-                setting_sources: sources.as_deref(),
-                model: model_choice.as_ref(),
-                hook: hook.binary(),
-            },
-            Some(prompt_argv),
-        )
-        .map_err(CommandError::plain)?;
-        let args = crate::workbench::terminal_command::apply_permission_mode(
-            Some(provider),
-            None,
-            false,
-            with_flags,
-        )
-        .map_err(CommandError::plain)?
-        .unwrap_or_default();
+        let prepared = prepare_candidate_launch(
+            provider,
+            &wt_path,
+            &req.prompt,
+            &launch_options,
+            &isolation_policy,
+        )?;
 
         let launcher_kind = crate::terminal::session_identity::Launcher::from_name(provider)
             .unwrap_or(crate::terminal::session_identity::Launcher::Shell);
@@ -2502,6 +2840,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             format!("{}:{}", req.race_id, req.candidate_id),
             on_complete,
         ));
+        let output_sink = observer.output_sink();
         let spawned = crate::terminal::spawn_tracked_session_isolated(
             &self.app,
             &self.terminals,
@@ -2510,11 +2849,11 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             120,
             launcher_kind,
             provider.to_owned(),
-            args,
+            prepared.args,
             crate::workbench::terminal_command::merge_env_overrides(None, collision_env),
-            crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
+            output_sink,
             observer,
-            None,
+            prepared.isolation,
         )?;
         let session_id = spawned.id;
         let terminals = self.terminals.clone();
@@ -2589,14 +2928,14 @@ pub async fn cmd_best_of_n_promote(
     race_id: String,
     candidate_id: String,
     require_ci_pass: Option<bool>,
-) -> Result<BestOfNRaceView, IpcError> {
+) -> Result<BestOfNPromotionResponse, IpcError> {
     shared_coordinator().ensure_tauri_emitter(&app);
     crate::commands::off_thread(move || {
         let (expected_repo, _) =
             shared_coordinator().hydrate_and_verify_ownership(&repo_path, &race_id)?;
         crate::repository_trust::require(&expected_repo)?;
         let mut gate = |argv: &[&str]| harness_policy_gate(&expected_repo, argv);
-        shared_coordinator().promote_winner(
+        let report = shared_coordinator().promote_winner(
             &race_id,
             &candidate_id,
             None,
@@ -2605,7 +2944,10 @@ pub async fn cmd_best_of_n_promote(
             &mut gate,
         )?;
         let updated = shared_coordinator().get_race(&race_id)?;
-        Ok(updated.to_view())
+        Ok(BestOfNPromotionResponse {
+            race: updated.to_view(),
+            report,
+        })
     })
     .await
 }
@@ -2764,6 +3106,7 @@ mod tests {
                 insertions: 5,
                 deletions: 2,
             },
+            dirty_files: 0,
             duration_ms: 5_000,
             cost_usd: 0.05,
         });
@@ -2774,6 +3117,7 @@ mod tests {
                 insertions: 200,
                 deletions: 80,
             },
+            dirty_files: 0,
             duration_ms: 60_000,
             cost_usd: 0.80,
         });
@@ -2784,6 +3128,7 @@ mod tests {
                 insertions: 1,
                 deletions: 0,
             },
+            dirty_files: 0,
             duration_ms: 1_000,
             cost_usd: 0.01,
         });
@@ -3680,5 +4025,406 @@ mod tests {
             assert_eq!(last.race.id, race2.id);
             assert_eq!(last.race.status, RaceStatus::Cancelled.as_str());
         }
+    }
+
+    #[test]
+    fn headless_candidate_launch_uses_preapproved_mode_and_contained_isolation_spec() {
+        let (_dir, root) = init_repo();
+        let policy = crate::isolation::policy::IsolationPolicy {
+            posture: crate::isolation::policy::IsolationPosture::Contained,
+            ..Default::default()
+        };
+        let options = crate::workbench::terminal_command::LaunchOptions {
+            notify: false,
+            setting_sources: None,
+            model: None,
+            hook: None,
+        };
+
+        let claude =
+            prepare_candidate_launch("claude", &root, "Fix the bug", &options, &policy).unwrap();
+        assert!(claude.args.iter().any(|a| a == "-p"), "{:?}", claude.args);
+        assert!(
+            claude
+                .args
+                .windows(2)
+                .any(|w| w == ["--output-format", "stream-json"]),
+            "{:?}",
+            claude.args
+        );
+        assert!(
+            claude
+                .args
+                .windows(2)
+                .any(|w| w == ["--permission-mode", "dontAsk"]),
+            "{:?}",
+            claude.args
+        );
+        assert!(
+            claude.isolation.is_some(),
+            "Contained posture must produce a non-None IsolationSpawnSpec for claude"
+        );
+
+        let codex =
+            prepare_candidate_launch("codex", &root, "Fix the bug", &options, &policy).unwrap();
+        assert!(codex.args.iter().any(|a| a == "exec"), "{:?}", codex.args);
+        assert!(codex.args.iter().any(|a| a == "--json"), "{:?}", codex.args);
+        assert!(
+            codex
+                .args
+                .windows(2)
+                .any(|w| w == ["--ask-for-approval", "never"]),
+            "{:?}",
+            codex.args
+        );
+        assert!(
+            codex.isolation.is_some(),
+            "Contained posture must produce a non-None IsolationSpawnSpec for codex"
+        );
+
+        for provider in ["grok", "agy"] {
+            let prepared =
+                prepare_candidate_launch(provider, &root, "Fix the bug", &options, &policy)
+                    .unwrap();
+            assert!(
+                prepared.args.iter().any(|a| a == "-p"),
+                "{provider}: {:?}",
+                prepared.args
+            );
+            assert!(
+                !prepared.args.iter().any(|a| a == "--prompt-interactive"),
+                "{provider} must not launch interactive TUI: {:?}",
+                prepared.args
+            );
+            assert!(
+                prepared.isolation.is_some(),
+                "Contained posture must produce a non-None IsolationSpawnSpec for {provider}"
+            );
+        }
+
+        let manvi_err = prepare_candidate_launch("manvi", &root, "Fix the bug", &options, &policy)
+            .err()
+            .expect("manvi must be refused for headless Best-of-N");
+        assert!(
+            manvi_err.message().contains("interactive-only"),
+            "{}",
+            manvi_err.message()
+        );
+    }
+
+    #[test]
+    fn session_observer_parses_ndjson_total_cost_usd_and_breaks_matrix_ties() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Cost tie-break",
+                "Implement feature identically",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Expensive Claude".into(),
+                        provider: "claude".into(),
+                        model: Some("opus".into()),
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Cheaper Codex".into(),
+                        provider: "codex".into(),
+                        model: Some("gpt-5-codex".into()),
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        // Both candidates produce identical committed diffs and identical CI results.
+        for cand in &race.candidates {
+            let wt = PathBuf::from(&cand.worktree_path);
+            std::fs::write(wt.join("lib.rs"), "pub fn v() -> i32 { 42 }\n").unwrap();
+            git(&wt, &["add", "."]);
+            git(&wt, &["commit", "-qm", "identical fix"]);
+        }
+
+        let captured_expensive = Arc::new(Mutex::new(None));
+        let slot1 = Arc::clone(&captured_expensive);
+        let obs1 = BestOfNSessionObserver::new(
+            format!("{}:cand-1", race.id),
+            Box::new(move |outcome| {
+                *slot1.lock().unwrap() = Some(outcome);
+            }),
+        );
+        // Split NDJSON line across chunks and wrap with ANSI escape codes.
+        obs1.ingest_output(Some(b"{\"type\":\"assistant\",\"message\":\"working\"}\n"));
+        obs1.ingest_output(Some(b"\x1b[32m{\"type\":\"result\",\"total_cost_usd\":"));
+        obs1.ingest_output(Some(b"0.42}\x1b[0m\n"));
+        obs1.ingest_output(None);
+        obs1.fire(None);
+
+        let captured_cheap = Arc::new(Mutex::new(None));
+        let slot2 = Arc::clone(&captured_cheap);
+        let obs2 = BestOfNSessionObserver::new(
+            format!("{}:cand-2", race.id),
+            Box::new(move |outcome| {
+                *slot2.lock().unwrap() = Some(outcome);
+            }),
+        );
+        obs2.ingest_output(Some(
+            b"{\"type\":\"turn.completed\",\"usage\":{\"total_cost_usd\":0.05}}\n",
+        ));
+        obs2.ingest_output(None);
+        obs2.fire(None);
+
+        let out1 = captured_expensive.lock().unwrap().take().unwrap();
+        let out2 = captured_cheap.lock().unwrap().take().unwrap();
+        assert!((out1.cost_usd - 0.42).abs() < 1e-9, "got {}", out1.cost_usd);
+        assert!((out2.cost_usd - 0.05).abs() < 1e-9, "got {}", out2.cost_usd);
+
+        coordinator
+            .record_candidate_run(&race.id, "cand-1", 5_000, out1.cost_usd, None)
+            .unwrap();
+        coordinator
+            .record_candidate_run(&race.id, "cand-2", 5_000, out2.cost_usd, None)
+            .unwrap();
+        coordinator
+            .record_candidate_verification(&race.id, "cand-1", &ci_report(3, 0, 1_000), None)
+            .unwrap();
+        let matrix = coordinator
+            .record_candidate_verification(&race.id, "cand-2", &ci_report(3, 0, 1_000), None)
+            .unwrap();
+
+        assert_eq!(matrix.rows[0].candidate_id, "cand-2");
+        assert!((matrix.rows[0].cost_usd - 0.05).abs() < 1e-9);
+        assert_eq!(matrix.rows[1].candidate_id, "cand-1");
+        assert!((matrix.rows[1].cost_usd - 0.42).abs() < 1e-9);
+        assert!(matrix.rows[0].score > matrix.rows[1].score);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn hanging_candidate_subprocess_times_out_terminates_and_marks_failed() {
+        struct HangingScriptLauncher {
+            killed_children: Arc<Mutex<Vec<Arc<Mutex<std::process::Child>>>>>,
+        }
+
+        impl CandidateLauncher for HangingScriptLauncher {
+            fn launch(
+                &self,
+                req: CandidateLaunchRequest,
+                on_complete: OnCandidateComplete,
+            ) -> Result<ActiveCandidateHandle, CommandError> {
+                if req.candidate_id == "cand-2" {
+                    // Fast synthetic script that exits immediately.
+                    on_complete(CandidateRunOutcome {
+                        duration_ms: 10,
+                        cost_usd: 0.01,
+                        error: None,
+                    });
+                    return Ok(ActiveCandidateHandle::new(None, || {}));
+                }
+                let child = Command::new("sh")
+                    .args(["-c", "sleep 60"])
+                    .current_dir(&req.worktree_path)
+                    .spawn()
+                    .map_err(|e| CommandError::plain(e.to_string()))?;
+                let child_arc = Arc::new(Mutex::new(child));
+                self.killed_children
+                    .lock()
+                    .unwrap()
+                    .push(Arc::clone(&child_arc));
+                let killer = Arc::clone(&child_arc);
+                // Keep on_complete alive inside a watcher that never fires unless killed.
+                let _ = std::thread::spawn(move || {
+                    let _ = on_complete;
+                });
+                Ok(ActiveCandidateHandle::new(
+                    Some("hang-sess".into()),
+                    move || {
+                        if let Ok(mut guard) = killer.lock() {
+                            let _ = guard.kill();
+                            let _ = guard.wait();
+                        }
+                    },
+                ))
+            }
+        }
+
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator =
+            Arc::new(BestOfNCoordinator::new().with_candidate_timeout(Duration::from_millis(150)));
+        let children = Arc::new(Mutex::new(Vec::new()));
+        let launcher = HangingScriptLauncher {
+            killed_children: Arc::clone(&children),
+        };
+
+        let race = coordinator
+            .start_race_with_launcher(
+                &root_str,
+                "Timeout test",
+                "Do work",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Hanging".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Fast".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+                &launcher,
+            )
+            .expect("start race");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let final_race = loop {
+            let current = coordinator.get_race(&race.id).unwrap();
+            if current.candidates[0].status == CandidateStatus::Failed {
+                break current;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "Timed out waiting for watchdog to mark hanging candidate Failed; status={:?}",
+                current.candidates[0].status
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        };
+
+        assert_eq!(final_race.candidates[0].status, CandidateStatus::Failed);
+        assert!(
+            final_race.candidates[0]
+                .error
+                .as_deref()
+                .unwrap_or_default()
+                .contains("timed out"),
+            "{:?}",
+            final_race.candidates[0].error
+        );
+        assert_eq!(final_race.status, RaceStatus::ReadyForSelection);
+
+        // Verify the hanging subprocess was actually killed.
+        let child_list = children.lock().unwrap();
+        assert_eq!(child_list.len(), 1);
+        let exited = child_list[0].lock().unwrap().try_wait().unwrap();
+        assert!(exited.is_some(), "hanging subprocess must have exited");
+    }
+
+    #[test]
+    fn promote_winner_refuses_dirty_or_zero_commit_winner_and_keeps_losers_intact() {
+        let (_dir, root) = init_repo();
+        let root_str = root.to_string_lossy().into_owned();
+        let coordinator = BestOfNCoordinator::new();
+
+        let race = coordinator
+            .create_race(
+                &root_str,
+                "Dirty winner gate",
+                "Edit lib.rs",
+                &[
+                    BestOfNCandidateSpec {
+                        label: "Dirty Winner".into(),
+                        provider: "claude".into(),
+                        model: None,
+                    },
+                    BestOfNCandidateSpec {
+                        label: "Clean Loser".into(),
+                        provider: "codex".into(),
+                        model: None,
+                    },
+                ],
+                None,
+            )
+            .expect("create race");
+
+        let c1_wt = PathBuf::from(&race.candidates[0].worktree_path);
+        let c2_wt = PathBuf::from(&race.candidates[1].worktree_path);
+        let c2_branch = race.candidates[1].branch.clone();
+
+        // Candidate 1 leaves uncommitted edits and 0 commits.
+        std::fs::write(c1_wt.join("lib.rs"), "pub fn v() -> i32 { 777 }\n").unwrap();
+        // Candidate 2 makes a real commit.
+        std::fs::write(c2_wt.join("lib.rs"), "pub fn v() -> i32 { 888 }\n").unwrap();
+        git(&c2_wt, &["add", "."]);
+        git(&c2_wt, &["commit", "-qm", "c2 committed"]);
+
+        coordinator
+            .record_candidate_run(&race.id, "cand-1", 1_000, 0.02, None)
+            .unwrap();
+        coordinator
+            .record_candidate_run(&race.id, "cand-2", 1_200, 0.03, None)
+            .unwrap();
+        coordinator
+            .record_candidate_verification(&race.id, "cand-1", &ci_report(2, 0, 500), None)
+            .unwrap();
+        let matrix = coordinator
+            .record_candidate_verification(&race.id, "cand-2", &ci_report(2, 0, 500), None)
+            .unwrap();
+
+        let c1_row = matrix
+            .rows
+            .iter()
+            .find(|r| r.candidate_id == "cand-1")
+            .unwrap();
+        assert_eq!(
+            c1_row.files_changed, 0,
+            "committed diff must exclude uncommitted edits"
+        );
+        assert_eq!(
+            c1_row.dirty_files, 1,
+            "dirty_files must flag uncommitted edits"
+        );
+
+        let mut gate = |argv: &[&str]| harness_policy_gate(&root, argv);
+        let dirty_err = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .expect_err("dirty winner must be refused before landing");
+        assert!(
+            dirty_err.message().contains("uncommitted"),
+            "{}",
+            dirty_err.message()
+        );
+
+        // Race remains ReadyForSelection and losing worktree + branch stay intact.
+        let after_dirty = coordinator.get_race(&race.id).unwrap();
+        assert_eq!(after_dirty.status, RaceStatus::ReadyForSelection);
+        assert!(after_dirty.winner_id.is_none());
+        assert!(c1_wt.is_dir(), "winner worktree must remain intact");
+        assert!(c2_wt.is_dir(), "loser worktree must remain intact");
+        let branch_check = git_captured(&root, &["rev-parse", "--verify", &c2_branch]).unwrap();
+        assert!(branch_check.success, "loser branch must remain intact");
+
+        // Discard uncommitted edit so cand-1 is clean but still has 0 commits ahead of main.
+        git(&c1_wt, &["checkout", "--", "lib.rs"]);
+        let zero_commit_err = coordinator
+            .promote_winner(&race.id, "cand-1", None, false, true, &mut gate)
+            .expect_err("zero-commit winner must be refused before landing");
+        assert!(
+            zero_commit_err.message().contains("0 commits ahead"),
+            "{}",
+            zero_commit_err.message()
+        );
+        assert_eq!(
+            coordinator.get_race(&race.id).unwrap().status,
+            RaceStatus::ReadyForSelection
+        );
+        assert!(c2_wt.is_dir(), "loser worktree must still remain intact");
+    }
+
+    #[test]
+    fn persisted_candidate_metrics_without_dirty_files_deserialize_with_default_zero() {
+        let legacy_json = r#"{
+            "ci": null,
+            "diff": { "files_changed": 1, "insertions": 3, "deletions": 1 },
+            "duration_ms": 1200,
+            "cost_usd": 0.04
+        }"#;
+        let metrics: CandidateMetrics = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(metrics.dirty_files, 0);
+        assert_eq!(metrics.diff.files_changed, 1);
     }
 }

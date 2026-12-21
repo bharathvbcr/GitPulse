@@ -85,6 +85,7 @@ export interface BestOfNCandidateResult {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -128,6 +129,7 @@ export interface ComparisonRow {
   files_changed: number;
   insertions: number;
   deletions: number;
+  dirty_files?: number;
   duration_ms: number;
   cost_usd: number;
   score: number;
@@ -141,6 +143,44 @@ export interface ComparisonMatrix {
   recommended_winner_id: string | null;
   tie_break_rule: string;
   rows: ComparisonRow[];
+}
+
+export interface RetiredCandidateOutcome {
+  candidate_id: string;
+  branch: string;
+  worktree_path: string;
+  worktree_removed: boolean;
+  branch_deleted: boolean;
+  error: string | null;
+}
+
+export interface PromotionMergeSummary {
+  merged: boolean;
+  merged_branch: string;
+  target_branch: string;
+  commits_merged: number;
+  before_oid: string;
+  after_oid: string | null;
+  base_oid: string | null;
+  worktree_removed: boolean;
+  removal_error: string | null;
+  branch_deleted: boolean;
+  branch_error: string | null;
+  candidate_oid?: string | null;
+}
+
+export interface PromotionReport {
+  race_id: string;
+  winner_id: string;
+  winner_branch: string;
+  target_branch: string;
+  merge: PromotionMergeSummary;
+  retired: RetiredCandidateOutcome[];
+}
+
+export interface BestOfNPromotionResponse {
+  race: BestOfNRaceView;
+  report: PromotionReport;
 }
 
 export function listCampaigns(repoPath: string): Promise<CampaignDagView[]> {
@@ -195,8 +235,8 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
-): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_promote", {
+): Promise<BestOfNPromotionResponse> {
+  return invoke<BestOfNPromotionResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
@@ -399,11 +439,42 @@ export function syncMatrixWithRaceUpdate(
           files_changed: cand.files_changed,
           insertions: cand.insertions,
           deletions: cand.deletions,
+          dirty_files: cand.dirty_files ?? row.dirty_files ?? 0,
           duration_ms: cand.duration_ms,
           cost_usd: cand.cost_usd,
           score: cand.score,
         };
       }),
     },
+  };
+}
+
+/**
+ * Formats the user-facing notice after a Best-of-N winner promotion succeeds,
+ * including landed commit count, target commit OID, and any worktree/branch
+ * teardown warnings from `PromotionReport`.
+ */
+export function formatPromotionNotice(
+  raceTitle: string,
+  report: PromotionReport,
+): { message: string; hasWarnings: boolean } {
+  const commits = report.merge.commits_merged;
+  const commitWord = commits === 1 ? "commit" : "commits";
+  const targetOid = report.merge.after_oid?.slice(0, 8);
+  const oidPart = targetOid ? ` (${targetOid})` : "";
+  const warnings: string[] = [];
+  if (report.merge.removal_error) {
+    warnings.push(`Worktree cleanup warning: ${report.merge.removal_error}`);
+  }
+  if (report.merge.branch_error) {
+    warnings.push(`Branch cleanup warning: ${report.merge.branch_error}`);
+  }
+  const base = `Promoted winner ${report.winner_id} for race "${raceTitle}": landed ${commits} ${commitWord} into ${report.target_branch}${oidPart}.`;
+  if (warnings.length === 0) {
+    return { message: base, hasWarnings: false };
+  }
+  return {
+    message: `${base} ${warnings.join(" ")}`,
+    hasWarnings: true,
   };
 }
