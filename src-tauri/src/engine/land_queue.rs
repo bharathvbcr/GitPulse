@@ -1620,12 +1620,15 @@ impl LandQueueRegistry {
             Some(&pkg.summary.source_commit_oid),
             &message,
         )?;
-        // Defer pack_and_migrate() until after scratch verification, decide_land,
-        // and target-tip re-verification so failures or stale tips drop the
-        // quarantine cleanly without leaking orphaned packs into `<common>/objects/pack/`.
-        quarantine.close_stream();
+        // Packed before verification, like an ordinary landing. The scratch
+        // checkout's HEAD names this commit: while it existed only in the
+        // quarantine, every git command in a verification step failed with "bad
+        // object HEAD", and a crash left a worktree HEAD that broke `git gc`. A
+        // landing that fails from here on leaves one unreachable pack for gc.
+        quarantine.pack_and_migrate()?;
+        drop(quarantine);
 
-        // Fail-closed scratch verification on the quarantined merge commit.
+        // Fail-closed scratch verification on the merge commit.
         let policy = self
             .config
             .resolve_verification_policy(&req.repo, &target_branch);
@@ -1636,12 +1639,9 @@ impl LandQueueRegistry {
                 ))
             }
             ScratchVerificationPolicy::AcceptNarrowed
-            | ScratchVerificationPolicy::PromoteToFullSuite => pre_resolve_affected_manifest(
-                &req.repo,
-                &actual_tip,
-                &candidate_commit_oid,
-                Some(&quarantine),
-            ),
+            | ScratchVerificationPolicy::PromoteToFullSuite => {
+                pre_resolve_affected_manifest(&req.repo, &actual_tip, &candidate_commit_oid, None)
+            }
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
         let mut gate = |args: &[&str]| harness_policy_gate(&req.repo, args);
@@ -1650,11 +1650,10 @@ impl LandQueueRegistry {
             verify_outcome = Some(outcome);
             Ok(())
         };
-        let report = verify_candidate_in_scratch_in_slot_with_alternates(
+        let report = verify_candidate_in_scratch_in_slot(
             &req.repo,
             &candidate_commit_oid,
             0,
-            Some(quarantine.path()),
             &mut verifier,
             &mut gate,
         )
@@ -1666,10 +1665,32 @@ impl LandQueueRegistry {
             });
         }
 
-        // Refresh the quarantine deadline after potentially long scratch verification
-        // before querying the quarantined tree or packing objects.
-        quarantine.deadline = Instant::now() + DEFAULT_TIMEOUT;
-        let verified_tree_oid = quarantine.tree_of(&candidate_commit_oid)?;
+        let verified_tree_run = git_captured(
+            &req.repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("{candidate_commit_oid}^{{tree}}"),
+            ],
+        )
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?
+        .require_complete("git rev-parse")
+        .map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        if !verified_tree_run.success {
+            return Err(LandError::Failed {
+                message: format!(
+                    "failed to resolve verified tree for {candidate_commit_oid}: {}",
+                    String::from_utf8_lossy(&verified_tree_run.stderr).trim()
+                ),
+            });
+        }
+        let verified_tree_oid = String::from_utf8_lossy(&verified_tree_run.stdout)
+            .trim()
+            .to_string();
 
         let decision = decide_land(&LandDecisionInput {
             answer: Some(&req.answer),
@@ -1684,20 +1705,6 @@ impl LandQueueRegistry {
                     .unwrap_or_else(|| "decide_land blocked resolved proposal".to_string()),
             });
         }
-
-        // Re-verify the target branch tip immediately before migrating quarantined
-        // objects so stale-tip races drop the quarantine cleanly without leaking packs.
-        let current_tip = read_target_tip(&req.repo, &target_branch)?;
-        if current_tip != actual_tip {
-            return Err(LandError::CasExhausted {
-                message: format!(
-                    "target branch {target_branch} moved from {actual_tip} to {current_tip} during verification"
-                ),
-            });
-        }
-
-        quarantine.pack_and_migrate()?;
-        drop(quarantine);
 
         let green_ref_advanced =
             matches!(verify_outcome, Some(ScratchVerifyOutcome::FullSuitePassed));
@@ -6187,6 +6194,20 @@ fn verify_candidate_in_scratch_pooled_with_alternates(
         free_space,
         pool_capacity,
         alternate_objects,
+    )
+}
+
+/// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
+/// against it.
+fn verify_candidate_in_scratch_in_slot(
+    repo: &Path,
+    candidate: &str,
+    slot_index: usize,
+    verifier: &mut CandidateVerifier<'_>,
+    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
+) -> Result<ScratchReport, IntegrateFailure> {
+    verify_candidate_in_scratch_in_slot_with_alternates(
+        repo, candidate, slot_index, None, verifier, gate,
     )
 }
 
@@ -15638,8 +15659,7 @@ qa = "require_full_suite"
     }
 
     #[test]
-    fn land_resolved_proposal_defers_quarantine_migration_on_verify_policy_and_stale_tip_failures()
-    {
+    fn a_refused_proposal_landing_keeps_the_ref_and_leaves_a_usable_repository() {
         use crate::engine::land_proposals::{FileResolutionVerdict, LandAnswer, ResolutionOrigin};
 
         fn list_pack_entries(repo: &Path) -> Vec<String> {
@@ -15671,28 +15691,45 @@ qa = "require_full_suite"
 
         let baseline_packs = list_pack_entries(repo);
 
-        // 1. Failing scratch verification: verify runs against quarantine alternate
-        //    (candidate commit is not yet in main ODB) and leaves zero new packs.
+        // A refused landing may leave the candidate it verified as one pack that
+        // nothing references, which `git gc` prunes.
+        let at_most_one_new_pack = |before: &[String], when: &str| {
+            let new = list_pack_entries(repo)
+                .into_iter()
+                .filter(|name| name.ends_with(".pack") && !before.contains(name))
+                .count();
+            assert!(new <= 1, "{when} left {new} new packs");
+        };
+        let main_unmoved = |when: &str| {
+            assert_eq!(
+                git(repo, &["rev-parse", "refs/heads/main"]),
+                main_oid,
+                "{when}"
+            );
+            assert!(
+                git_text(repo, &["rev-parse", "--verify", &summary.ref_name]).is_ok(),
+                "{when} must keep the proposal"
+            );
+        };
+
+        // 1. Failing scratch verification. The steps run git themselves, with no
+        //    object-directory override, in the checkout they were given.
         let candidate_seen = Arc::new(Mutex::new(None::<String>));
         let candidate_seen_v = Arc::clone(&candidate_seen);
-        let repo_for_v = repo.to_path_buf();
         let failing_registry = LandQueueRegistry::with_verifier(
             LandQueueConfig::default(),
             Arc::new(move |scratch, candidate| {
-                // Scratch worktree was checked out using the quarantine alternate.
                 let content = std::fs::read_to_string(scratch.join("shared.txt"))
                     .map_err(|e| e.to_string())?;
                 assert_eq!(content, "line1\nmerged-by-proposal\nline3\n");
-                // Candidate commit must NOT exist in the main ODB during verification.
-                let in_main = git_captured(
-                    &repo_for_v,
-                    &["cat-file", "-e", &format!("{candidate}^{{commit}}")],
-                )
-                .unwrap();
-                assert!(
-                    !in_main.success,
-                    "candidate commit {candidate} was migrated into main ODB before scratch verification"
-                );
+                for args in [
+                    ["status", "--porcelain"].as_slice(),
+                    &["log", "-1", "--oneline"],
+                    &["rev-parse", "HEAD^{tree}"],
+                ] {
+                    git_text(scratch, args)
+                        .map_err(|e| format!("git {args:?} in scratch: {}", e.message()))?;
+                }
                 *candidate_seen_v.lock().unwrap() = Some(candidate.to_string());
                 Err("scratch tests failed".to_string())
             }),
@@ -15710,18 +15747,18 @@ qa = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect_err("failing scratch verification must abort landing");
         assert!(err.to_string().contains("scratch tests failed"), "{err}");
         assert!(candidate_seen.lock().unwrap().is_some());
-        assert_eq!(
-            list_pack_entries(repo),
-            baseline_packs,
-            "failed scratch verification must leave zero new .pack/.idx files"
-        );
+        at_most_one_new_pack(&baseline_packs, "a failed verification");
+        main_unmoved("a failed verification");
 
-        // 2. Rejected decide_land (held verdict): leaves zero new packs.
+        // 2. Rejected decide_land (held or unresolved answer): writes nothing.
+        let baseline_packs = list_pack_entries(repo);
         let held_answer = LandAnswer {
             files: built
                 .keys
@@ -15736,6 +15773,31 @@ qa = "require_full_suite"
             LandQueueConfig::default(),
             Arc::new(|_scratch, _candidate| Ok(())),
         );
+        let unresolved_answer = LandAnswer {
+            files: built
+                .keys
+                .iter()
+                .cloned()
+                .map(|k| FileResolutionVerdict::unresolved(k, ResolutionOrigin::Model))
+                .collect(),
+        };
+        passing_registry
+            .land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: unresolved_answer,
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                session: None,
+                resolver_session: None,
+                cancel: None,
+            })
+            .expect_err("unresolved verdict must be rejected");
         let held_err = passing_registry
             .land_resolved_proposal(ResolvedProposalLandRequest {
                 repo: repo.to_path_buf(),
@@ -15748,6 +15810,8 @@ qa = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
             .expect_err("held verdict must be rejected");
@@ -15760,16 +15824,47 @@ qa = "require_full_suite"
             baseline_packs,
             "decide_land rejection must leave zero new .pack/.idx files"
         );
+        main_unmoved("a held answer");
 
-        // 3. Target branch advances during scratch verification: stale-tip re-check
-        //    aborts before pack_and_migrate and leaves zero new packs.
-        let stale_candidate = Arc::new(Mutex::new(None::<String>));
-        let stale_candidate_v = Arc::clone(&stale_candidate);
+        // 3. The process dies during verification: nothing resets the pooled
+        //    checkout's HEAD. A panic unwinds past that reset the same way.
+        let crashing_registry = LandQueueRegistry::with_verifier(
+            LandQueueConfig::default(),
+            Arc::new(|_scratch, _candidate| panic!("simulated crash during verification")),
+        );
+        let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            crashing_registry.land_resolved_proposal(ResolvedProposalLandRequest {
+                repo: repo.to_path_buf(),
+                proposal_ref: summary.ref_name.clone(),
+                target_branch: "main".to_string(),
+                expected_proposal_commit_oid: Some(summary.proposal_commit_oid.clone()),
+                expected_target_tip_oid: main_oid.clone(),
+                tree_oid: built.tree_oid.clone(),
+                answer: ok_answer.clone(),
+                resolver: "test-model".to_string(),
+                requested_by: "tester".to_string(),
+                commit_message: None,
+                session: None,
+                resolver_session: None,
+                cancel: None,
+            })
+        }));
+        assert!(crashed.is_err(), "the verifier must have run");
+        let gc = git_captured(repo, &["gc", "--quiet"]).unwrap();
+        assert!(
+            gc.success,
+            "git gc after a crash during verification: {}",
+            String::from_utf8_lossy(&gc.stderr)
+        );
+        main_unmoved("a crash during verification");
+
+        // 4. Target branch advances during scratch verification: the landing's
+        //    compare-and-swap refuses the moved tip.
+        let baseline_packs = list_pack_entries(repo);
         let repo_for_race = repo.to_path_buf();
         let racing_registry = LandQueueRegistry::with_verifier(
             LandQueueConfig::default(),
-            Arc::new(move |_scratch, candidate| {
-                *stale_candidate_v.lock().unwrap() = Some(candidate.to_string());
+            Arc::new(move |_scratch, _candidate| {
                 std::fs::write(repo_for_race.join("concurrent.txt"), "raced\n").unwrap();
                 git(&repo_for_race, &["add", "concurrent.txt"]);
                 git(&repo_for_race, &["commit", "-m", "concurrent tip advance"]);
@@ -15788,24 +15883,18 @@ qa = "require_full_suite"
                 resolver: "test-model".to_string(),
                 requested_by: "tester".to_string(),
                 commit_message: None,
+                session: None,
+                resolver_session: None,
                 cancel: None,
             })
-            .expect_err("stale tip during verification must fail before migration");
+            .expect_err("a target that moved during verification must be refused");
         assert!(race_err.to_string().contains("moved from"), "{race_err}");
+        at_most_one_new_pack(&baseline_packs, "a moved target");
         assert_eq!(
-            list_pack_entries(repo),
-            baseline_packs,
-            "stale-tip failure must leave zero new .pack/.idx files"
+            git(repo, &["log", "-1", "--format=%s", "refs/heads/main"]),
+            "concurrent tip advance",
+            "the concurrent commit must stay main's tip"
         );
-        let leaked_oid = stale_candidate.lock().unwrap().clone().unwrap();
-        let check = git_captured(
-            repo,
-            &["cat-file", "-e", &format!("{leaked_oid}^{{commit}}")],
-        )
-        .unwrap();
-        assert!(
-            !check.success,
-            "stale-tip candidate commit {leaked_oid} must not exist in main ODB"
-        );
+        assert_eq!(git(repo, &["rev-parse", "refs/heads/main~1"]), main_oid);
     }
 }

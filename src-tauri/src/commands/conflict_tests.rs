@@ -338,6 +338,61 @@ fn a_landing_refuses_a_tree_its_resolutions_do_not_build() {
     assert_eq!(landed.tree_oid, current);
 }
 
+/// Steps run by a landing get no object-directory override, so the commit they
+/// test has to be in the repository. The run's own verification note is read
+/// back the same way.
+#[test]
+fn a_ci_step_that_runs_git_passes_and_the_landed_commit_keeps_its_verification_note() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    let (summary, _tip) = parked_proposal(
+        repo,
+        "[[step]]\nname = \"git in scratch\"\nprogram = \"make\"\nargs = [\"check\"]\n",
+    );
+    let landed = land_shared_txt(
+        repo,
+        &summary,
+        None,
+        Some(ProposalResolutionChoiceInput::AcceptProposal),
+    )
+    .expect("a step that runs git in the scratch checkout must pass");
+    let note = crate::engine::git_cli::git_text(
+        repo,
+        &[
+            "notes",
+            "--ref=refs/notes/gitpulse/verification",
+            "show",
+            &landed.landed_oid,
+        ],
+    )
+    .expect("the landed commit must keep its verification note");
+    assert!(note.contains("git in scratch=passed"), "{note}");
+}
+
+#[test]
+fn a_landing_records_its_verification_note_even_when_no_step_runs_git() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    let (summary, _tip) = parked_proposal(repo, PASSING_CI_STEP);
+    let landed = land_shared_txt(
+        repo,
+        &summary,
+        None,
+        Some(ProposalResolutionChoiceInput::AcceptProposal),
+    )
+    .expect("land");
+    let noted = crate::engine::git_cli::git_text(
+        repo,
+        &[
+            "notes",
+            "--ref=refs/notes/gitpulse/verification",
+            "show",
+            &landed.landed_oid,
+        ],
+    );
+    assert!(noted.is_ok(), "no verification note on the landed commit");
+}
+
 fn seed_conflict_test_devmap(
     repo: &std::path::Path,
     head_sha: &str,
