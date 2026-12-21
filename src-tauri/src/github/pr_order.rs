@@ -38,8 +38,62 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
-/// Hard cap on the number of open pull requests analyzed in one ordering call.
+/// Hard cap on the number of open pull requests analyzed in one interactive ordering call.
 pub const MAX_ORDER_PRS: usize = 32;
+
+/// Higher analysis cap used for repo-level orchestration plans (`plan_dry_run`).
+pub const MAX_ORCHESTRATION_ORDER_PRS: usize = 128;
+
+/// Maximum DevMap artifact size hashed for content fingerprinting (8 MiB).
+const MAX_DEVMAP_FINGERPRINT_HASH_BYTES: u64 = 8 * 1024 * 1024;
+
+/// Unified pull request metadata accepted by [`PrCoordinator`] from either
+/// live GitHub API responses or locally synced `refs/waylode/pr/*` refs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrSnapshotEntry {
+    pub number: u64,
+    pub title: String,
+    pub head_ref: String,
+    pub base_ref: String,
+    pub head_oid: String,
+    /// Optional pre-resolved base commit SHA; resolved locally when `None`.
+    pub base_oid: Option<String>,
+    pub url: String,
+    pub is_draft: bool,
+}
+
+/// Configuration for [`PrCoordinator`] PR ordering snapshots.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrSnapshotOptions {
+    /// Maximum number of open pull requests to analyze in this snapshot.
+    pub max_prs: usize,
+    /// Maximum number of pairwise quarantined merge checks to run.
+    pub max_pairs: usize,
+    /// Wall-clock budget for pairwise quarantined merge checks.
+    pub budget: Duration,
+}
+
+impl Default for PrSnapshotOptions {
+    fn default() -> Self {
+        Self {
+            max_prs: MAX_ORDER_PRS,
+            max_pairs: MAX_MERGE_PAIRS,
+            budget: ORDER_TOTAL_BUDGET,
+        }
+    }
+}
+
+impl PrSnapshotOptions {
+    /// Snapshot options tailored for orchestration dry-run planning, using
+    /// [`MAX_ORCHESTRATION_ORDER_PRS`] and the caller's wall-clock budget.
+    pub fn for_orchestration(budget: Duration) -> Self {
+        Self {
+            max_prs: MAX_ORCHESTRATION_ORDER_PRS,
+            max_pairs: MAX_MERGE_PAIRS,
+            budget,
+        }
+    }
+}
 
 /// Wall-clock budget for pairwise quarantined merges during cross-PR ordering.
 const ORDER_TOTAL_BUDGET: Duration = Duration::from_secs(25);
@@ -122,7 +176,7 @@ pub struct PrOrderReport {
 }
 
 impl PrOrderReport {
-    fn unavailable(reason: impl Into<String>) -> Self {
+    pub(crate) fn unavailable(reason: impl Into<String>) -> Self {
         let msg = reason.into();
         Self {
             ok: false,
@@ -595,7 +649,14 @@ pub(crate) fn run_pairwise_pr_merges_cached(
     max_pairs: usize,
     budget: Duration,
     coordinator: Option<&PrCoordinator>,
-) -> (Vec<PrConflictPair>, usize, usize, bool, Option<String>) {
+) -> (
+    Vec<PrConflictPair>,
+    usize,
+    usize,
+    bool,
+    bool,
+    Option<String>,
+) {
     let mut pairs: Vec<(usize, usize)> = Vec::new();
     for i in 0..candidates.len() {
         for j in (i + 1)..candidates.len() {
@@ -604,7 +665,7 @@ pub(crate) fn run_pairwise_pr_merges_cached(
     }
     let pairs_total = pairs.len();
     if pairs_total == 0 {
-        return (Vec::new(), 0, 0, false, None);
+        return (Vec::new(), 0, 0, false, false, None);
     }
 
     if let Err(reason) = refuse_partial_clone(repo) {
@@ -621,13 +682,21 @@ pub(crate) fn run_pairwise_pr_merges_cached(
                 reason: Some(msg.clone()),
             })
             .collect();
-        return (unknowns, pairs_total, 0, pairs_total > max_pairs, Some(msg));
+        return (
+            unknowns,
+            pairs_total,
+            0,
+            pairs_total > max_pairs,
+            false,
+            Some(msg),
+        );
     }
 
     let started = Instant::now();
     let overall = started.checked_add(budget).unwrap_or(started);
     let selected: Vec<(usize, usize)> = pairs.into_iter().take(max_pairs).collect();
     let mut truncated = selected.len() < pairs_total;
+    let mut budget_exceeded = false;
     let mut results: Vec<Option<PrConflictPair>> = vec![None; selected.len()];
     let mut pairs_checked = 0usize;
     let mut uncached_indices: Vec<usize> = Vec::new();
@@ -671,6 +740,7 @@ pub(crate) fn run_pairwise_pr_merges_cached(
                     let b = &candidates[j];
                     if Instant::now() >= overall {
                         truncated = true;
+                        budget_exceeded = true;
                         results[slot] = Some(PrConflictPair {
                             pr_a: a.number,
                             pr_b: b.number,
@@ -747,13 +817,27 @@ pub(crate) fn run_pairwise_pr_merges_cached(
                     });
                 }
                 let flattened = results.into_iter().flatten().collect();
-                return (flattened, pairs_total, pairs_checked, truncated, Some(msg));
+                return (
+                    flattened,
+                    pairs_total,
+                    pairs_checked,
+                    truncated,
+                    true,
+                    Some(msg),
+                );
             }
         }
     }
 
     let flattened = results.into_iter().flatten().collect();
-    (flattened, pairs_total, pairs_checked, truncated, None)
+    (
+        flattened,
+        pairs_total,
+        pairs_checked,
+        truncated,
+        budget_exceeded,
+        None,
+    )
 }
 
 fn resolve_base_oid_for_order(repo: &Path, base_ref: &str, remote_name: &str) -> Option<String> {
@@ -783,40 +867,46 @@ fn commit_exists_locally(repo: &Path, oid: &str) -> bool {
             .unwrap_or(false)
 }
 
-fn devmap_mtime_signature(repo: &Path) -> String {
-    let cg_path = code_graph_path(repo);
-    let cg_sig = std::fs::metadata(&cg_path)
+fn file_artifact_fingerprint(path: &Path) -> String {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return "missing".to_string();
+    };
+    let mtime = meta
+        .modified()
         .ok()
-        .map(|m| {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}:{}", mtime, m.len())
-        })
-        .unwrap_or_else(|| "missing".to_string());
-    let rm_path = repo.join(".devcouncil/repo_map.json");
-    let rm_sig = std::fs::metadata(&rm_path)
-        .ok()
-        .map(|m| {
-            let mtime = m
-                .modified()
-                .ok()
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_nanos())
-                .unwrap_or(0);
-            format!("{}:{}", mtime, m.len())
-        })
-        .unwrap_or_else(|| "missing".to_string());
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+    if len <= MAX_DEVMAP_FINGERPRINT_HASH_BYTES {
+        if let Ok(bytes) = std::fs::read(path) {
+            let digest = Sha256::digest(&bytes);
+            return format!("{mtime}:{len}:{digest:x}");
+        }
+    }
+    format!("{mtime}:{len}")
+}
+
+/// Computes a deterministic fingerprint of the repository's DevMap artifacts
+/// (`code_graph.json` and `repo_map.json`) so `PrCoordinator` invalidates
+/// cached order snapshots immediately whenever DevMap changes.
+pub(crate) fn devmap_artifact_fingerprint(repo: &Path) -> String {
+    let cg_sig = file_artifact_fingerprint(&code_graph_path(repo));
+    let rm_sig = file_artifact_fingerprint(&repo.join(".devcouncil/repo_map.json"));
     format!("cg={cg_sig}|rm={rm_sig}")
 }
 
-fn build_order_snapshot_key(
+/// Builds a deterministic cache key for a repo-level [`PrOrderReport`] snapshot
+/// keyed by canonical repo path, DevMap artifact fingerprint, truncation state,
+/// and sorted `(pr_number, head_oid, base_oid)` tuples.
+///
+/// Keying by resolved `base_oid` (`base_sha`) rather than raw `base_ref` names
+/// lets live GitHub PR ordering (`order_pull_requests`) and local-ref
+/// orchestration (`plan_dry_run`) share cached snapshots for identical commits.
+pub(crate) fn build_snapshot_key(
     repo: &Path,
-    prs: &[GhOrderPr],
-    base_oids: &HashMap<String, String>,
+    prs: &[PrSnapshotEntry],
+    base_oids: &HashMap<u64, String>,
     prs_total: usize,
     prs_truncated: bool,
 ) -> String {
@@ -824,27 +914,19 @@ fn build_order_snapshot_key(
     let canonical = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
     hasher.update(canonical.to_string_lossy().as_bytes());
     hasher.update(b"|");
-    hasher.update(devmap_mtime_signature(repo).as_bytes());
+    hasher.update(devmap_artifact_fingerprint(repo).as_bytes());
     hasher.update(format!("|total={prs_total}|trunc={prs_truncated}|").as_bytes());
 
-    let mut entries: Vec<(u64, &str, &str, &str)> = prs
+    let mut entries: Vec<(u64, &str, &str)> = prs
         .iter()
         .map(|pr| {
-            let base_oid = base_oids
-                .get(&pr.base_ref_name)
-                .map(String::as_str)
-                .unwrap_or("");
-            (
-                pr.number,
-                pr.head_ref_oid.as_str(),
-                pr.base_ref_name.as_str(),
-                base_oid,
-            )
+            let base_oid = base_oids.get(&pr.number).map(String::as_str).unwrap_or("");
+            (pr.number, pr.head_oid.as_str(), base_oid)
         })
         .collect();
-    entries.sort_by_key(|(num, _, _, _)| *num);
-    for (num, head_oid, base_ref, base_oid) in entries {
-        hasher.update(format!("{num}:{head_oid}:{base_ref}:{base_oid};").as_bytes());
+    entries.sort_by_key(|(num, _, _)| *num);
+    for (num, head_oid, base_oid) in entries {
+        hasher.update(format!("{num}:{head_oid}:{base_oid};").as_bytes());
     }
     format!("{:x}", hasher.finalize())
 }
@@ -896,10 +978,12 @@ pub(crate) fn compute_pr_order_report(
         candidates,
         prs_total,
         prs_truncated,
+        MAX_ORDER_PRS,
         max_pairs,
         budget,
         None,
     )
+    .0
 }
 
 pub(crate) fn compute_pr_order_report_with_coordinator(
@@ -907,18 +991,19 @@ pub(crate) fn compute_pr_order_report_with_coordinator(
     candidates: Vec<OrderCandidate>,
     prs_total: usize,
     prs_truncated: bool,
+    pr_cap: usize,
     max_pairs: usize,
     budget: Duration,
     coordinator: Option<&PrCoordinator>,
-) -> PrOrderReport {
+) -> (PrOrderReport, bool) {
     let mut warnings: Vec<String> = Vec::new();
     if prs_truncated {
         warnings.push(format!(
-            "Open pull request count ({prs_total}) exceeded cap ({MAX_ORDER_PRS}); ordering is truncated"
+            "Open pull request count ({prs_total}) exceeded cap ({pr_cap}); ordering is truncated"
         ));
     }
 
-    let (conflicts, pairs_total, pairs_checked, pairs_truncated, merge_warning) =
+    let (conflicts, pairs_total, pairs_checked, pairs_truncated, budget_exceeded, merge_warning) =
         run_pairwise_pr_merges_cached(repo, &candidates, max_pairs, budget, coordinator);
     if let Some(w) = merge_warning {
         warnings.push(w);
@@ -1014,64 +1099,87 @@ pub(crate) fn compute_pr_order_report_with_coordinator(
     }
 
     let truncated = prs_truncated || pairs_truncated;
-    PrOrderReport {
-        ok: !truncated,
-        available: true,
-        error: None,
-        prs_total,
-        prs_analyzed: candidates.len(),
-        pairs_total,
-        pairs_checked,
-        truncated,
-        devmap_available,
-        order,
-        conflicts,
-        dependencies,
-        cycles,
-        unindexed_files,
-        warnings,
-        from_cache: false,
-    }
+    (
+        PrOrderReport {
+            ok: !truncated,
+            available: true,
+            error: None,
+            prs_total,
+            prs_analyzed: candidates.len(),
+            pairs_total,
+            pairs_checked,
+            truncated,
+            devmap_available,
+            order,
+            conflicts,
+            dependencies,
+            cycles,
+            unindexed_files,
+            warnings,
+            from_cache: false,
+        },
+        budget_exceeded,
+    )
 }
 
-/// Core cached ordering pipeline for a fetched list of open PRs.
-///
-/// Separated from `gh pr list` so unit tests can exercise snapshot cache hits,
-/// zero-fetch guarantees, incremental pairwise reuse, and invalidation on
-/// `head_oid`, `base_oid`, or DevMap `code_graph.json` mtime changes.
-fn order_prs_with_coordinator<F>(
+/// Core cached ordering pipeline operating on unified [`PrSnapshotEntry`]
+/// metadata (from either live GitHub API or locally synced `refs/waylode/pr/*`
+/// refs).
+pub(crate) fn order_snapshot_entries_with_coordinator<F>(
     repo: &Path,
     remote_name: &str,
-    prs: Vec<GhOrderPr>,
+    mut entries: Vec<PrSnapshotEntry>,
     prs_total: usize,
     prs_truncated: bool,
+    options: PrSnapshotOptions,
     coordinator: &PrCoordinator,
     mut fetch_pr_head: F,
 ) -> PrOrderReport
 where
     F: FnMut(&mut StagingRefSet, &str, u64) -> Result<String, String>,
 {
-    let mut base_oids: HashMap<String, String> = HashMap::new();
-    for pr in &prs {
-        if !base_oids.contains_key(&pr.base_ref_name) {
-            if let Some(oid) = resolve_base_oid_for_order(repo, &pr.base_ref_name, remote_name) {
-                base_oids.insert(pr.base_ref_name.clone(), oid);
+    let effective_total = prs_total.max(entries.len());
+    let effective_truncated = prs_truncated || entries.len() > options.max_prs;
+    if entries.len() > options.max_prs {
+        entries.sort_by_key(|e| e.number);
+        entries.truncate(options.max_prs);
+    }
+
+    let mut base_ref_cache: HashMap<String, String> = HashMap::new();
+    let mut base_oids: HashMap<u64, String> = HashMap::new();
+    for pr in &entries {
+        if let Some(ref oid) = pr.base_oid {
+            if is_full_oid(oid) {
+                base_oids.insert(pr.number, oid.clone());
+                continue;
             }
+        }
+        if let Some(cached_oid) = base_ref_cache.get(&pr.base_ref) {
+            base_oids.insert(pr.number, cached_oid.clone());
+        } else if let Some(oid) = resolve_base_oid_for_order(repo, &pr.base_ref, remote_name) {
+            base_ref_cache.insert(pr.base_ref.clone(), oid.clone());
+            base_oids.insert(pr.number, oid);
         }
     }
 
-    let snapshot_key = build_order_snapshot_key(repo, &prs, &base_oids, prs_total, prs_truncated);
+    let snapshot_key = build_snapshot_key(
+        repo,
+        &entries,
+        &base_oids,
+        effective_total,
+        effective_truncated,
+    );
     if let Some(cached) = coordinator.get_order_snapshot(&snapshot_key) {
         return cached;
     }
 
     let mut staging = StagingRefSet::new(repo.to_path_buf());
-    let mut candidates = Vec::with_capacity(prs.len());
+    let mut candidates = Vec::with_capacity(entries.len());
 
-    for pr in prs {
-        let mut head_oid = pr.head_ref_oid.clone();
+    for pr in entries {
+        let mut head_oid = pr.head_oid.clone();
         let mut fetch_error = None;
-        let base_oid = base_oids.get(&pr.base_ref_name).map(String::as_str);
+        let base_oid = base_oids.get(&pr.number).map(String::as_str);
 
         // Skip network ref fetch when the exact head_oid already exists locally.
         if !commit_exists_locally(repo, &head_oid) {
@@ -1102,8 +1210,8 @@ where
         candidates.push(OrderCandidate {
             number: pr.number,
             title: sanitize_gh_title(&pr.title),
-            head_ref: pr.head_ref_name,
-            base_ref: pr.base_ref_name,
+            head_ref: pr.head_ref,
+            base_ref: pr.base_ref,
             head_oid,
             url: pr.url,
             is_draft: pr.is_draft,
@@ -1112,47 +1220,180 @@ where
         });
     }
 
-    let report = compute_pr_order_report_with_coordinator(
+    let (report, budget_exceeded) = compute_pr_order_report_with_coordinator(
         repo,
         candidates,
-        prs_total,
-        prs_truncated,
-        MAX_MERGE_PAIRS,
-        ORDER_TOTAL_BUDGET,
+        effective_total,
+        effective_truncated,
+        options.max_prs,
+        options.max_pairs,
+        options.budget,
         Some(coordinator),
     );
 
     // Explicitly drop staging refs before returning so cleanup is guaranteed.
     drop(staging);
 
-    // Only cache complete, available snapshots without transient fetch errors.
-    if report.available && report.order.iter().all(|e| e.fetch_error.is_none()) {
+    // Only cache complete, available snapshots without transient fetch or budget errors.
+    if report.available && !budget_exceeded && report.order.iter().all(|e| e.fetch_error.is_none())
+    {
         coordinator.put_order_snapshot(snapshot_key, &report);
     }
 
     report
 }
 
-/// Computes cross-PR conflicts and DevMap-grounded topological merge order for
-/// open pull requests in `repo_path`, backed by the shared [`PrCoordinator`] cache.
-pub fn order_pull_requests(
+impl From<GhOrderPr> for PrSnapshotEntry {
+    fn from(pr: GhOrderPr) -> Self {
+        Self {
+            number: pr.number,
+            title: pr.title,
+            head_ref: pr.head_ref_name,
+            base_ref: pr.base_ref_name,
+            head_oid: pr.head_ref_oid,
+            base_oid: None,
+            url: pr.url,
+            is_draft: pr.is_draft,
+        }
+    }
+}
+
+#[cfg(test)]
+fn order_prs_with_coordinator<F>(
+    repo: &Path,
+    remote_name: &str,
+    prs: Vec<GhOrderPr>,
+    prs_total: usize,
+    prs_truncated: bool,
+    coordinator: &PrCoordinator,
+    fetch_pr_head: F,
+) -> PrOrderReport
+where
+    F: FnMut(&mut StagingRefSet, &str, u64) -> Result<String, String>,
+{
+    let entries: Vec<PrSnapshotEntry> = prs.into_iter().map(PrSnapshotEntry::from).collect();
+    order_snapshot_entries_with_coordinator(
+        repo,
+        remote_name,
+        entries,
+        prs_total,
+        prs_truncated,
+        PrSnapshotOptions::default(),
+        coordinator,
+        fetch_pr_head,
+    )
+}
+
+/// Computes a repo-level [`PrOrderReport`] from locally synced `refs/waylode/pr/*`
+/// (and legacy `refs/remotes/pr/*`) refs without invoking `gh` or network fetches.
+pub(crate) fn order_local_refs_with_coordinator(
+    repo_path: &str,
+    base_ref: Option<&str>,
+    pr_numbers: Option<&[u64]>,
+    options: PrSnapshotOptions,
+    coordinator: &PrCoordinator,
+) -> Result<PrOrderReport, CommandError> {
+    let list = super::orchestrate::list_prs(&super::orchestrate::PrListRequest {
+        repo_path: repo_path.to_string(),
+        base_ref: base_ref.map(str::to_string),
+        locked_branches: Vec::new(),
+    })?;
+    let repo = PathBuf::from(&list.repo_path);
+    let base_sha = git_text(
+        &repo,
+        &[
+            "rev-parse",
+            "--verify",
+            &format!("{}^{{commit}}", list.base_ref),
+        ],
+    )
+    .ok()
+    .map(|s| s.trim().to_string())
+    .filter(|s| is_full_oid(s));
+
+    let mut entries: Vec<PrSnapshotEntry> = list
+        .prs
+        .into_iter()
+        .map(|pr| PrSnapshotEntry {
+            number: pr.number,
+            title: pr.title,
+            head_ref: pr.ref_name,
+            base_ref: pr.base_ref,
+            head_oid: pr.head_sha,
+            base_oid: base_sha.clone(),
+            url: String::new(),
+            is_draft: false,
+        })
+        .collect();
+
+    if let Some(filter) = pr_numbers {
+        if !filter.is_empty() {
+            let allowed: HashSet<u64> = filter.iter().copied().collect();
+            entries.retain(|pr| allowed.contains(&pr.number));
+        }
+    }
+
+    let prs_total = entries.len();
+    let prs_truncated = prs_total > options.max_prs;
+    if prs_truncated {
+        entries.sort_by_key(|e| e.number);
+        entries.truncate(options.max_prs);
+    }
+
+    let report = order_snapshot_entries_with_coordinator(
+        &repo,
+        "origin",
+        entries,
+        prs_total,
+        prs_truncated,
+        options,
+        coordinator,
+        |_staging, _rname, num| {
+            Err(format!(
+                "local commit for PR #{num} is missing in offline mode"
+            ))
+        },
+    );
+    Ok(report)
+}
+
+/// Computes a repo-level [`PrOrderReport`] via `PrCoordinator`, preferring live
+/// GitHub PR metadata when `gh` is available and falling back to local
+/// `refs/waylode/pr/*` refs when `gh` is unavailable or offline.
+pub(crate) fn order_repo_snapshot_with_coordinator(
     repo_path: &str,
     pr_numbers: Option<&[u64]>,
+    options: PrSnapshotOptions,
+    coordinator: &PrCoordinator,
 ) -> Result<PrOrderReport, CommandError> {
     let repo = validate_repo_git_safe(repo_path)?;
+    let fallback_or_unavailable = |reason: String| -> Result<PrOrderReport, CommandError> {
+        if let Ok(mut local_report) =
+            order_local_refs_with_coordinator(repo_path, None, pr_numbers, options, coordinator)
+        {
+            if local_report.available && local_report.prs_total > 0 {
+                local_report
+                    .warnings
+                    .push(format!("Using local refs/waylode/pr/* fallback ({reason})"));
+                return Ok(local_report);
+            }
+        }
+        Ok(PrOrderReport::unavailable(reason))
+    };
+
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Ok(PrOrderReport::unavailable(reason));
+        return fallback_or_unavailable(reason);
     }
     let remote = match discover_github_remote(repo_path)? {
         Some(r) => r,
-        None => return Ok(PrOrderReport::unavailable("No GitHub remote configured")),
+        None => return fallback_or_unavailable("No GitHub remote configured".to_string()),
     };
     let remote_v = git_text(&repo, &["remote", "-v"]).unwrap_or_default();
     let remote_name = pick_named_github_remote(&remote_v)
         .map(|r| r.name)
         .unwrap_or_else(|| "origin".to_string());
 
-    let fetch_limit = (MAX_ORDER_PRS + 1).to_string();
+    let fetch_limit = options.max_prs.saturating_add(1).to_string();
     let stdout = match run_gh(
         &remote,
         &[
@@ -1169,15 +1410,13 @@ pub fn order_pull_requests(
         Some(&repo),
     ) {
         Ok(out) => out,
-        Err(err) => return Ok(PrOrderReport::unavailable(err.into_message())),
+        Err(err) => return fallback_or_unavailable(err.into_message()),
     };
 
     let mut prs: Vec<GhOrderPr> = match serde_json::from_slice(&stdout) {
         Ok(parsed) => parsed,
         Err(err) => {
-            return Ok(PrOrderReport::unavailable(format!(
-                "Could not parse gh pr list output: {err}"
-            )));
+            return fallback_or_unavailable(format!("Could not parse gh pr list output: {err}"));
         }
     };
 
@@ -1189,20 +1428,31 @@ pub fn order_pull_requests(
     }
 
     let prs_total = prs.len();
-    let prs_truncated = prs.len() > MAX_ORDER_PRS;
-    prs.truncate(MAX_ORDER_PRS);
+    let prs_truncated = prs.len() > options.max_prs;
+    prs.truncate(options.max_prs);
 
-    let coordinator = PrCoordinator::for_repo(repo_path);
-    let report = order_prs_with_coordinator(
+    let entries: Vec<PrSnapshotEntry> = prs.into_iter().map(PrSnapshotEntry::from).collect();
+    let report = order_snapshot_entries_with_coordinator(
         &repo,
         &remote_name,
-        prs,
+        entries,
         prs_total,
         prs_truncated,
-        &coordinator,
+        options,
+        coordinator,
         |staging, rname, num| staging.fetch_pr_head(rname, num),
     );
     Ok(report)
+}
+
+/// Computes cross-PR conflicts and DevMap-grounded topological merge order for
+/// open pull requests in `repo_path`, backed by the shared [`PrCoordinator`] cache.
+pub fn order_pull_requests(
+    repo_path: &str,
+    pr_numbers: Option<&[u64]>,
+) -> Result<PrOrderReport, CommandError> {
+    let coordinator = PrCoordinator::for_repo(repo_path);
+    coordinator.order_snapshot(repo_path, pr_numbers, PrSnapshotOptions::default())
 }
 
 #[cfg(test)]
@@ -1543,6 +1793,161 @@ mod tests {
         assert!(
             !r4.from_cache,
             "advancing base_oid must invalidate order snapshot cache"
+        );
+    }
+
+    #[test]
+    fn coordinator_local_ref_snapshot_shares_cache_with_live_entries_and_works_offline() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "src/core.rs", "pub fn core() {}\n", "base core");
+        make_commit(root, "src/app.rs", "pub fn app() {}\n", "base app");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // PR #10 modifies src/app.rs (downstream)
+        git_in(root, &["checkout", "-b", "pr-10", &base_branch]);
+        let oid_10 = make_commit(root, "src/app.rs", "pub fn app() { /* 10 */ }\n", "pr10");
+        git_in(root, &["update-ref", "refs/waylode/pr/10/head", &oid_10]);
+
+        // PR #20 modifies src/core.rs (upstream)
+        git_in(root, &["checkout", "-b", "pr-20", &base_branch]);
+        let oid_20 = make_commit(root, "src/core.rs", "pub fn core() { /* 20 */ }\n", "pr20");
+        git_in(root, &["update-ref", "refs/waylode/pr/20/head", &oid_20]);
+
+        // Write DevMap code_graph.json where src/app.rs imports src/core.rs
+        let cg_path = code_graph_path(root);
+        fs::create_dir_all(cg_path.parent().unwrap()).unwrap();
+        fs::write(
+            &cg_path,
+            serde_json::to_vec(&json!({
+                "nodes": [
+                    { "id": "src/core.rs", "path": "src/core.rs", "kind": "file" },
+                    { "id": "src/app.rs", "path": "src/app.rs", "kind": "file" }
+                ],
+                "edges": [
+                    { "source": "src/app.rs", "target": "src/core.rs", "kind": "imports" }
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let coord = PrCoordinator::with_cache_dir(
+            root.to_path_buf(),
+            cache_dir.path().to_path_buf(),
+            10 * 1024 * 1024,
+        );
+
+        // 1. Prime cache via live-metadata-style GhOrderPr entries (base_ref = branch name).
+        let live_prs = vec![
+            GhOrderPr {
+                number: 10,
+                title: "PR 10".into(),
+                head_ref_name: "pr-10".into(),
+                base_ref_name: base_branch.clone(),
+                head_ref_oid: oid_10.clone(),
+                is_draft: false,
+                url: "https://github.com/o/r/pull/10".into(),
+            },
+            GhOrderPr {
+                number: 20,
+                title: "PR 20".into(),
+                head_ref_name: "pr-20".into(),
+                base_ref_name: base_branch.clone(),
+                head_ref_oid: oid_20.clone(),
+                is_draft: false,
+                url: "https://github.com/o/r/pull/20".into(),
+            },
+        ];
+        let live_report = order_prs_with_coordinator(
+            root,
+            "origin",
+            live_prs,
+            2,
+            false,
+            &coord,
+            |_staging, _rname, _num| Err("unexpected network fetch".into()),
+        );
+        assert!(!live_report.from_cache);
+        assert!(live_report.devmap_available);
+        let live_order: Vec<u64> = live_report.order.iter().map(|e| e.number).collect();
+        assert_eq!(live_order, vec![20, 10]);
+
+        // 2. Offline local-ref snapshot against refs/waylode/pr/* hits the exact same cache!
+        let local_report = coord
+            .order_snapshot_from_local_refs(
+                &root.to_string_lossy(),
+                Some(&base_branch),
+                None,
+                PrSnapshotOptions::for_orchestration(ORDER_TOTAL_BUDGET),
+            )
+            .expect("local ref snapshot");
+        assert!(
+            local_report.from_cache,
+            "local-ref snapshot must reuse cached PrOrderReport for matching base_sha & head_oids"
+        );
+        let local_order: Vec<u64> = local_report.order.iter().map(|e| e.number).collect();
+        assert_eq!(local_order, vec![20, 10]);
+        assert_eq!(local_report.dependencies, live_report.dependencies);
+    }
+
+    #[test]
+    fn coordinator_snapshot_respects_configurable_max_prs_and_warns_on_truncation() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "base.txt", "0\n", "base");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let base_sha = git_text(root, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        let mut entries = Vec::new();
+        for n in 1..=4u64 {
+            git_in(root, &["checkout", "-b", &format!("cap-{n}"), &base_branch]);
+            let oid = make_commit(root, &format!("cap_{n}.txt"), "x\n", &format!("cap {n}"));
+            entries.push(PrSnapshotEntry {
+                number: n,
+                title: format!("PR {n}"),
+                head_ref: format!("cap-{n}"),
+                base_ref: base_branch.clone(),
+                head_oid: oid,
+                base_oid: Some(base_sha.clone()),
+                url: String::new(),
+                is_draft: false,
+            });
+        }
+
+        let cache_dir = tempfile::tempdir().unwrap();
+        let coord = PrCoordinator::with_cache_dir(
+            root.to_path_buf(),
+            cache_dir.path().to_path_buf(),
+            10 * 1024 * 1024,
+        );
+
+        let opts = PrSnapshotOptions {
+            max_prs: 2,
+            max_pairs: MAX_MERGE_PAIRS,
+            budget: ORDER_TOTAL_BUDGET,
+        };
+        let report = coord.order_snapshot_from_entries(root, entries, opts);
+        assert!(report.truncated);
+        assert_eq!(report.prs_total, 4);
+        assert_eq!(report.prs_analyzed, 2);
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("exceeded cap (2)") && w.contains("truncated")),
+            "expected explicit truncation warning naming cap (2), got: {:?}",
+            report.warnings
         );
     }
 }
