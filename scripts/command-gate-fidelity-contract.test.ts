@@ -89,8 +89,9 @@ const DERIVED_ARGV = Object.freeze({
   cmd_create_file: "creates through the sandbox, gated by path not command",
   cmd_discard_changes: "gated by path not command; covered by file-gate-fidelity-contract",
   cmd_restore_file_from_commit: "GitWriter::restore_file_from_commit_argv builds the exact git restore argv that guard judges and restore_file_from_commit executes, alongside guard_file(..., \"modify\"); commands/parity_tests.rs asserts judged == spawned",
+  cmd_commit: "commit_amend_argv builds the git commit argv (including --amend/--no-edit/--fixup/--squash/--no-verify) that guard judges, mirroring GitWriter::commit_inner",
+  cmd_launch_mergetool: "GitWriter::launch_mergetool_argv builds the git mergetool argv that guard judges and GitWriter::launch_mergetool executes",
   cmd_save_conflict: "conflict_session::mutation builds argv once for judging and execution; native conflict gate regressions cover hash-object, update-index and denial",
-  cmd_bulk_resolve_conflicts: "judges git checkout --ours/--theirs for the batch paths before GitWriter::bulk_resolve_conflicts inspects unmerged stages and runs checkout+add or rm -f per path under worktree_mutation_lock",
   cmd_move_path: "GitWriter::move_path hands the gate its MovePlan (the git mv argv, or the untracked delete and write) before executing it, so the judged lines are the lines that run",
   cmd_docs_rename: "docs::rename_doc hands the gate the same MovePlan GitWriter::move_path does, through guard_move, plus every path it will rewrite, each judged with guard_file, before it touches the filesystem",
   cmd_delete_path: "GitWriter::delete_path hands the gate every planned git rm / git clean argv before the first runs",
@@ -180,7 +181,7 @@ describe("the command gate judges the command that actually runs", () => {
     // whose judged == spawned equality commands/parity_tests.rs asserts, and
     // 7 since cmd_stash_pop (the last hand-copied literal) was removed.
     expect(compared.length, "no guarded commands were parsed for comparison").toBeGreaterThanOrEqual(7);
-    for (const anchor of ["cmd_push", "cmd_commit", "cmd_fetch"]) {
+    for (const anchor of ["cmd_push", "cmd_quick_commit", "cmd_fetch"]) {
       expect(compared.map((c) => c.name), `${anchor} must be compared`).toContain(anchor);
     }
   });
