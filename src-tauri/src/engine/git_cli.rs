@@ -1564,18 +1564,22 @@ pub(crate) fn git_spawn_quarantined_streaming(
 }
 
 /// Runs `git` in `repo` with a temporary `GIT_ALTERNATE_OBJECT_DIRECTORIES`
-/// entry (e.g. a quarantine object directory) so scratch worktrees can check
-/// out speculative commits without migrating objects into `<common>/objects`.
+/// entry (e.g. a quarantine object directory or platform-delimited list of
+/// chained quarantine directories) so scratch worktrees can check out
+/// speculative commits without migrating objects into `<common>/objects`.
 pub(crate) fn git_text_with_alternates(
     repo: &Path,
     args: &[&str],
-    alternate_objects: &Path,
+    alternate_objects: impl AsRef<std::ffi::OsStr>,
 ) -> Result<String, CommandError> {
     crate::repository_trust::require_git_safe(repo)?;
     let sub = subcommand(args);
     let label = format!("git {sub}");
     let mut command = git_command(Some(repo), args);
-    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects);
+    command.env(
+        "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        alternate_objects.as_ref(),
+    );
     let run = run_bounded_capped(command, &label, DEFAULT_TIMEOUT, None, MAX_OUTPUT_BYTES)?;
     if let Some(reason) = run.incomplete {
         return Err(incomplete_is_failure(sub, reason).into());

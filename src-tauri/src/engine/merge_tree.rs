@@ -596,14 +596,15 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
         verify,
         gate,
         free_space,
-        alternate_objects,
+        alternate_objects.map(Path::as_os_str),
     )
 }
 
 /// Checks `candidate` out in a numbered pooled scratch slot (`slot_index`) and
 /// runs `verify` against it, optionally exposing a temporary quarantine object
-/// directory via `GIT_ALTERNATE_OBJECT_DIRECTORIES` so speculative train
-/// candidates can be verified before `pack_and_migrate()`.
+/// directory (or platform-delimited list of chained quarantine directories)
+/// via `GIT_ALTERNATE_OBJECT_DIRECTORIES` so speculative train candidates can
+/// be verified before `pack_and_migrate()`.
 ///
 /// Slot `0` uses the default `pool.lock` / `worktree` path; speculative train
 /// slots (`slot_index >= 1`) use isolated `pool-slot-<n>.lock` /
@@ -618,7 +619,7 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_slot_mode(
         repo,
@@ -634,7 +635,7 @@ pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
 fn git_text_opt_alternates(
     repo: &Path,
     args: &[&str],
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<String, CommandError> {
     match alternate_objects {
         Some(alt) => git_text_with_alternates(repo, args, alt),
@@ -654,7 +655,7 @@ fn verify_in_scratch_with_slot_mode(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     let Ok(common) = resolve_git_common_dir(repo) else {
         log::warn!("Cold scratch fallback (pool unavailable): the git common dir of {} could not be resolved", repo.display());
@@ -891,7 +892,7 @@ fn prepare_pooled_worktree(
     candidate: &str,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<bool, IntegrateFailure> {
     let mut ready = false;
     if is_pooled_worktree_valid(common, checkout_dir) {
@@ -943,7 +944,7 @@ fn reset_pooled_worktree(
     checkout_dir: &Path,
     candidate: &str,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<bool, IntegrateFailure> {
     let clean = ["clean", "-fdx", "-e", "target", "-e", "node_modules"];
     gate(&clean).map_err(refused)?;
@@ -984,7 +985,7 @@ fn verify_in_detached_temp_dir(
     verify: Option<&mut CandidateVerifier<'_>>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     fallback: ScratchFallback,
-    alternate_objects: Option<&Path>,
+    alternate_objects: Option<&std::ffi::OsStr>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     let scratch = std::env::temp_dir().join(format!(
         "gitpulse-candidate-{}-{}",
