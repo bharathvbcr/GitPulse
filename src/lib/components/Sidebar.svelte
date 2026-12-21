@@ -55,14 +55,12 @@
   import { LAYERS } from "../ui/layers";
   import { displayName } from "../repos/paths";
   import { repoScope } from "../repos/repoScope.svelte";
-  import CommitComposer from "./CommitComposer.svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
   import TrustExtensionBanner from "./TrustExtensionBanner.svelte";
   import LanguageLogo from "./LanguageLogo.svelte";
   import VirtualList from "./VirtualList.svelte";
   import LazyMount from "./LazyMount.svelte";
   import LazyView from "./LazyView.svelte";
-  import { loadBranchList, loadWorktreesPanel } from "./lazyLoaders";
+  import { loadAgentCommitMenu, loadBranchList, loadCommitComposer, loadWorktreesPanel } from "./lazyLoaders";
   import SidebarViewSwitch from "./SidebarViewSwitch.svelte";
   import { panelId, tabId } from "../dom/tablist";
   import { formatPathParts } from "../files/formatPath";
@@ -679,7 +677,7 @@
                     </span>
                   {/if}
                 </button>
-                <AgentCommitMenu compact={true} align="right" />
+                <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ compact: true, align: "right" }} />
               </div>
             {/if}
           {:else if dirtyCount === 0}
@@ -710,7 +708,7 @@
                   </span>
                 {/if}
               </button>
-              <AgentCommitMenu compact={true} align="right" />
+              <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ compact: true, align: "right" }} />
             </div>
           {/if}
           <div
@@ -1003,7 +1001,7 @@
     <ScrollCue target={bodyScroller} axis="y" endLabel={sectionBelow?.label} onEnd={sectionBelow ? revealSectionBelow : undefined} />
     </div>
 
-    <CommitComposer />
+    <LazyMount load={loadCommitComposer} name="Commit composer" />
     </div>
 
     {#if $repoStore.currentPath}
@@ -1144,7 +1142,7 @@
           {dirtyCount}
         </button>
         {#if dirtyCount > 0}
-          <AgentCommitMenu compact={true} iconOnly={true} align="left" />
+          <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ compact: true, iconOnly: true, align: "left" }} />
         {/if}
         <button
           type="button"

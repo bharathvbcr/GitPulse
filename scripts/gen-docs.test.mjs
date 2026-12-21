@@ -14,7 +14,7 @@ const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..
 
 test("committed GitPulse docs match vendored stack manifest and preserve DevCouncil replace note", () => {
   const manifest = loadStackManifest(REPO_ROOT);
-  assert.equal(manifest.schemas.workbench_schema, 19);
+  assert.equal(manifest.schemas.workbench_schema, 20);
   assert.equal(manifest.schemas.min_reader_schema_version, 30);
   assert.equal(manifest.schemas.host_contract_version, 4);
 

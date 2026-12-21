@@ -524,6 +524,28 @@
     <button
       role="menuitem"
       class="gp-menu-item"
+      onclick={() => {
+        closeMenu();
+        repoStore.setCommitTarget({ kind: "fixup", commitId: row.id, summary: row.summary });
+      }}
+    >
+      <GitCommit size={12} class="text-textMuted" />
+      <span>Create fixup! commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => {
+        closeMenu();
+        repoStore.setCommitTarget({ kind: "squash", commitId: row.id, summary: row.summary });
+      }}
+    >
+      <GitMerge size={12} class="text-textMuted" />
+      <span>Create squash! commit</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
       onclick={() => { closeMenu(); void repoStore.cherryPick([row.id]); }}
     >
       <GitCommit size={12} class="text-textMuted" />

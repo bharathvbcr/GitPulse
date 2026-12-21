@@ -164,6 +164,28 @@ let loaded = false;
 let inFlight: Promise<SessionAlertsView> | null = null;
 
 /**
+ * Seeds session alert settings from a pre-fetched `cmd_boot_snapshot` payload
+ * so cold start avoids a redundant `cmd_session_alerts` IPC.
+ */
+export function seedSessionAlertSettings(settings: SessionAlertSettings): void {
+  store.update((view) => ({ ...view, settings }));
+  loadErrorStore.set(null);
+  loaded = true;
+}
+
+/** Test seam: resets cached load state between isolated test runs. */
+export function resetSessionAlertsForTests(): void {
+  loaded = false;
+  inFlight = null;
+  loadErrorStore.set(null);
+  store.set({
+    settings: DEFAULT_SESSION_ALERT_SETTINGS,
+    status: EMPTY_STATUS,
+    bridge_supported: false,
+  });
+}
+
+/**
  * Loads once and caches. Every terminal session reads `configure_agents`
  * before it spawns, so this is on the hot path of opening a tab; a per-session
  * round trip would delay every launch behind an answer that cannot change

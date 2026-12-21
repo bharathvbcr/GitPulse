@@ -534,19 +534,19 @@ fn conflict_save_surfaces_the_file_verdict_not_only_the_last_command() {
 #[test]
 fn commit_amend_argv_mirrors_commit_inner() {
     assert_eq!(
-        commit_amend_argv("feat: thing", false, false),
+        commit_amend_argv("feat: thing", false, false, None, None).unwrap(),
         vec!["git", "commit", "-m", "feat: thing"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", false, true),
+        commit_amend_argv("feat: thing", false, true, None, None).unwrap(),
         vec!["git", "commit", "-m", "feat: thing", "--no-verify"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", true, false),
+        commit_amend_argv("feat: thing", true, false, None, None).unwrap(),
         vec!["git", "commit", "-m", "feat: thing", "--amend"]
     );
     assert_eq!(
-        commit_amend_argv("feat: thing", true, true),
+        commit_amend_argv("feat: thing", true, true, None, None).unwrap(),
         vec![
             "git",
             "commit",
@@ -558,13 +558,49 @@ fn commit_amend_argv_mirrors_commit_inner() {
     );
     // The Squash/Fixup and amend no-edit paths amend with no message at all.
     assert_eq!(
-        commit_amend_argv("", true, false),
+        commit_amend_argv("", true, false, None, None).unwrap(),
         vec!["git", "commit", "--amend", "--no-edit"]
     );
     assert_eq!(
-        commit_amend_argv("", true, true),
+        commit_amend_argv("", true, true, None, None).unwrap(),
         vec!["git", "commit", "--amend", "--no-edit", "--no-verify"]
     );
+    // Fixup and squash commit targeting
+    assert_eq!(
+        commit_amend_argv("", false, false, Some("deadbeef"), None).unwrap(),
+        vec!["git", "commit", "--fixup=deadbeef"]
+    );
+    assert_eq!(
+        commit_amend_argv("extra", false, true, Some("deadbeef"), None).unwrap(),
+        vec![
+            "git",
+            "commit",
+            "--fixup=deadbeef",
+            "-m",
+            "extra",
+            "--no-verify"
+        ]
+    );
+    assert_eq!(
+        commit_amend_argv("", false, false, None, Some("cafebabe")).unwrap(),
+        vec!["git", "commit", "--squash=cafebabe", "--no-edit"]
+    );
+    assert_eq!(
+        commit_amend_argv("squash note", false, true, None, Some("cafebabe")).unwrap(),
+        vec![
+            "git",
+            "commit",
+            "--squash=cafebabe",
+            "-m",
+            "squash note",
+            "--no-verify"
+        ]
+    );
+    // Invalid combinations and invalid revisions are refused
+    assert!(commit_amend_argv("", false, false, Some("deadbeef"), Some("cafebabe")).is_err());
+    assert!(commit_amend_argv("", true, false, Some("deadbeef"), None).is_err());
+    assert!(commit_amend_argv("", true, false, None, Some("cafebabe")).is_err());
+    assert!(commit_amend_argv("", false, false, Some("; rm -rf /"), None).is_err());
 }
 
 #[test]
@@ -575,11 +611,11 @@ fn quick_commit_gates_add_all_then_commit_minus_m() {
         .collect();
     assert_eq!(add_argv, vec!["git", "add", "--all"]);
     assert_eq!(
-        commit_amend_argv("feat: all", false, false),
+        commit_amend_argv("feat: all", false, false, None, None).unwrap(),
         vec!["git", "commit", "-m", "feat: all"]
     );
     assert_eq!(
-        commit_amend_argv("feat: all", false, true),
+        commit_amend_argv("feat: all", false, true, None, None).unwrap(),
         vec!["git", "commit", "-m", "feat: all", "--no-verify"]
     );
 }
@@ -675,7 +711,7 @@ fn rebase_planned_commands_mirror_the_writer_sequence_on_a_branch() {
             action: crate::engine::git_writer::RebaseActionKind::Squash,
         },
     ];
-    let planned = rebase_planned_commands(path, &base, &steps).unwrap();
+    let planned = rebase_planned_commands(path, &base, &steps, false).unwrap();
     assert_eq!(
         planned,
         vec![
@@ -728,6 +764,7 @@ fn rebase_planned_commands_detached_session_restores_to_head_oid() {
                 action: crate::engine::git_writer::RebaseActionKind::Fixup,
             },
         ],
+        false,
     )
     .unwrap();
     assert_eq!(
@@ -771,6 +808,7 @@ fn rebase_planned_commands_reword_composes_the_real_message() {
             commit_id: c_a.clone(),
             action: crate::engine::git_writer::RebaseActionKind::Reword("renamed subject".into()),
         }],
+        false,
     )
     .unwrap();
     assert_eq!(planned[2][0], "git");
@@ -788,7 +826,7 @@ fn rebase_planned_commands_reword_composes_the_real_message() {
 fn rebase_planned_commands_refuses_empty_steps_and_invalid_oids() {
     let (dir, base, _c_a, _c_b) = init_repo_with_branch_commits();
     let path = dir.path().to_str().unwrap();
-    let err = rebase_planned_commands(path, &base, &[]).unwrap_err();
+    let err = rebase_planned_commands(path, &base, &[], false).unwrap_err();
     assert!(err.contains("empty"));
     let err = rebase_planned_commands(
         path,
@@ -797,12 +835,52 @@ fn rebase_planned_commands_refuses_empty_steps_and_invalid_oids() {
             commit_id: "; rm -rf /".into(),
             action: crate::engine::git_writer::RebaseActionKind::Pick,
         }],
+        false,
     )
     .unwrap_err();
     assert!(
         err.contains("Invalid revision"),
         "{err}",
         err = err.message()
+    );
+}
+
+#[test]
+fn rebase_planned_commands_with_update_refs_gates_stacked_branch_moves() {
+    let (dir, base, c_a, c_b) = init_repo_with_branch_commits();
+    let path = dir.path().to_str().unwrap();
+    // Create an intermediate stacked branch pointing at c_a (inside base..HEAD)
+    let out = std::process::Command::new("git")
+        .args(["branch", "stack/part1", &c_a])
+        .current_dir(dir.path())
+        .output_locked()
+        .unwrap();
+    assert!(out.status.success());
+
+    let steps = vec![
+        RebaseStep {
+            commit_id: c_a.clone(),
+            action: crate::engine::git_writer::RebaseActionKind::Pick,
+        },
+        RebaseStep {
+            commit_id: c_b.clone(),
+            action: crate::engine::git_writer::RebaseActionKind::Pick,
+        },
+    ];
+    let planned_off = rebase_planned_commands(path, &base, &steps, false).unwrap();
+    assert!(
+        !planned_off
+            .iter()
+            .any(|cmd| cmd == &["git", "branch", "-f", "stack/part1", "HEAD"]),
+        "update_refs=false must not plan stacked branch moves: {planned_off:?}"
+    );
+
+    let planned_on = rebase_planned_commands(path, &base, &steps, true).unwrap();
+    assert!(
+        planned_on
+            .iter()
+            .any(|cmd| cmd == &["git", "branch", "-f", "stack/part1", "HEAD"]),
+        "update_refs=true must plan git branch -f for stacked branches: {planned_on:?}"
     );
 }
 

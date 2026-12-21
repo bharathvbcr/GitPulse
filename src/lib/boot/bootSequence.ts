@@ -64,37 +64,37 @@ export async function runBootSequence(
     }
   };
 
+  // Run native-shell listener registration concurrently with the coalesced boot
+  // snapshot so five native shell IPCs never block `cmd_boot_snapshot`.
   // A failed native-shell subscription unwinds its own listeners before
   // rethrowing; skipping the rest of boot would lose the persisted session.
-  await guarded("native-shell", async () => {
+  let snapshot: BootSnapshot | null = null;
+  const nativeShellTask = guarded("native-shell", async () => {
     deps.track(await deps.subscribeNativeShell(handlers));
   });
-
-  // When a coalesced boot snapshot provider is supplied, fetch it once and
-  // report any per-section errors independently without aborting boot.
-  let snapshot: BootSnapshot | null = null;
-  if (deps.bootSnapshot) {
-    await guarded("boot-snapshot", async () => {
-      snapshot = await deps.bootSnapshot!();
-      const sections: ReadonlyArray<[string, { ok: boolean; error: string | null }]> = [
-        ["safeMode", snapshot.safeMode],
-        ["pendingOpen", snapshot.pendingOpen],
-        ["toolConfig", snapshot.toolConfig],
-        ["features", snapshot.features],
-        ["windowState", snapshot.windowState],
-        ["userConfig", snapshot.userConfig],
-      ];
-      for (const [name, section] of sections) {
-        if (!section.ok) {
-          deps.onError(
-            "boot-snapshot",
-            new Error(`boot snapshot section "${name}" failed: ${section.error ?? "unknown error"}`),
-          );
+  const bootSnapshotTask = deps.bootSnapshot
+    ? guarded("boot-snapshot", async () => {
+        snapshot = await deps.bootSnapshot!();
+        const sections: ReadonlyArray<[string, { ok: boolean; error: string | null }]> = [
+          ["safeMode", snapshot.safeMode],
+          ["pendingOpen", snapshot.pendingOpen],
+          ["toolConfig", snapshot.toolConfig],
+          ["features", snapshot.features],
+          ["windowState", snapshot.windowState],
+          ["userConfig", snapshot.userConfig],
+        ];
+        for (const [name, section] of sections) {
+          if (!section.ok) {
+            deps.onError(
+              "boot-snapshot",
+              new Error(`boot snapshot section "${name}" failed: ${section.error ?? "unknown error"}`),
+            );
+          }
         }
-      }
-      deps.applyBootSnapshot?.(snapshot);
-    });
-  }
+        deps.applyBootSnapshot?.(snapshot);
+      })
+    : Promise.resolve();
+  await Promise.all([nativeShellTask, bootSnapshotTask]);
 
   // Pending open is captured BEFORE restore so an external open intent is
   // not clobbered by hydration, and applied AFTER restore so hydration wins

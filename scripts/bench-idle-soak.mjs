@@ -20,7 +20,7 @@
  *     [--json <path>]
  */
 
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -82,6 +82,7 @@ export function attachFootprintMetrics(rustReport, beforeText, afterText) {
 export function parseArgs(argv) {
   const opts = {
     smoke: false,
+    liveFootprint: false,
     soakMs: /** @type {number | null} */ (null),
     footprintBefore: /** @type {string | null} */ (null),
     footprintAfter: /** @type {string | null} */ (null),
@@ -96,6 +97,7 @@ export function parseArgs(argv) {
       return v;
     };
     if (arg === "--smoke") opts.smoke = true;
+    else if (arg === "--live-footprint") opts.liveFootprint = true;
     else if (arg === "--soak-ms") opts.soakMs = Number(next());
     else if (arg === "--footprint-before") opts.footprintBefore = path.resolve(next());
     else if (arg === "--footprint-after") opts.footprintAfter = path.resolve(next());
@@ -106,8 +108,80 @@ export function parseArgs(argv) {
   return opts;
 }
 
+/**
+ * Captures `footprint -v <pid>` output on macOS; returns null on failure or
+ * non-macOS hosts.
+ * @param {number} pid
+ * @returns {string | null}
+ */
+function captureFootprint(pid) {
+  if (process.platform !== "darwin") return null;
+  const res = spawnSync("footprint", ["-v", String(pid)], {
+    encoding: "utf8",
+    timeout: 15_000,
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  if (res.error || res.status !== 0) return null;
+  return res.stdout || null;
+}
+
+/**
+ * Runs `idle_trim_soak` while listening for `WAYLODE_SOAK_PHASE=<phase> pid=<pid>`
+ * lines and capturing live macOS `footprint -v <pid>` snapshots at pre- and
+ * post-hibernation boundaries.
+ * @param {string} cmd
+ * @param {string[]} args
+ * @param {Record<string, string | undefined>} env
+ * @returns {Promise<{ status: number, stdout: string, stderr: string, beforeText: string | null, afterText: string | null }>}
+ */
+function runWithLiveFootprint(cmd, args, env) {
+  return new Promise((resolve) => {
+    const child = spawn(cmd, args, {
+      cwd: REPO_ROOT,
+      env: { ...env, WAYLODE_SOAK_EMIT_MARKERS: "1" },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    let partial = "";
+    /** @type {string | null} */
+    let beforeText = null;
+    /** @type {string | null} */
+    let afterText = null;
+
+    child.stdout.setEncoding("utf8");
+    child.stdout.on("data", (chunk) => {
+      stdout += chunk;
+      partial += chunk;
+      const lines = partial.split("\n");
+      partial = lines.pop() ?? "";
+      for (const line of lines) {
+        const m = /^WAYLODE_SOAK_PHASE=(pre_hibernation|post_hibernation)\s+pid=(\d+)/.exec(line.trim());
+        if (!m) continue;
+        const phase = m[1];
+        const pid = Number(m[2]);
+        const captured = captureFootprint(pid);
+        if (captured) {
+          if (phase === "pre_hibernation") beforeText = captured;
+          else if (phase === "post_hibernation") afterText = captured;
+        }
+      }
+    });
+    child.stderr.setEncoding("utf8");
+    child.stderr.on("data", (chunk) => {
+      stderr += chunk;
+    });
+    child.on("close", (code) => {
+      resolve({ status: code ?? 1, stdout, stderr, beforeText, afterText });
+    });
+    child.on("error", (err) => {
+      resolve({ status: 1, stdout, stderr: `${stderr}\n${err.message}`, beforeText, afterText });
+    });
+  });
+}
+
 /** @param {string[]} argv */
-export function main(argv) {
+export async function main(argv) {
   const opts = parseArgs(argv);
   const tmpDir = mkdtempSync(path.join(os.tmpdir(), "waylode-idle-soak-"));
   const rawJson = path.join(tmpDir, "idle_trim_soak.json");
@@ -120,45 +194,65 @@ export function main(argv) {
       env.WAYLODE_SOAK_WINDOW_MS = String(opts.soakMs);
     }
 
-    const res = opts.rustBinary
-      ? spawnSync(opts.rustBinary, benchArgs, {
-          cwd: REPO_ROOT,
-          env,
-          stdio: ["ignore", "pipe", "pipe"],
-          encoding: "utf8",
-        })
-      : spawnSync(
-          "cargo",
-          [
-            "bench",
-            "--manifest-path",
-            "src-tauri/Cargo.toml",
-            "--locked",
-            "--no-default-features",
-            "--bench",
-            "idle_trim_soak",
-            "--",
-            ...benchArgs,
-          ],
-          {
-            cwd: REPO_ROOT,
-            env,
-            stdio: ["ignore", "pipe", "pipe"],
-            encoding: "utf8",
-          },
-        );
-    if (res.status !== 0) {
-      console.error(res.stderr || res.stdout);
-      return res.status ?? 1;
+    const cmd = opts.rustBinary ? opts.rustBinary : "cargo";
+    const cmdArgs = opts.rustBinary
+      ? benchArgs
+      : [
+          "bench",
+          "--manifest-path",
+          "src-tauri/Cargo.toml",
+          "--locked",
+          "--no-default-features",
+          "--bench",
+          "idle_trim_soak",
+          "--",
+          ...benchArgs,
+        ];
+
+    const useLiveFootprint =
+      opts.liveFootprint &&
+      process.platform === "darwin" &&
+      !opts.footprintBefore &&
+      !opts.footprintAfter;
+
+    /** @type {string | null} */
+    let liveBefore = null;
+    /** @type {string | null} */
+    let liveAfter = null;
+
+    if (useLiveFootprint) {
+      const res = await runWithLiveFootprint(cmd, cmdArgs, env);
+      if (res.status !== 0) {
+        console.error(res.stderr || res.stdout);
+        return res.status;
+      }
+      liveBefore = res.beforeText;
+      liveAfter = res.afterText;
+    } else {
+      const res = spawnSync(cmd, cmdArgs, {
+        cwd: REPO_ROOT,
+        env,
+        stdio: ["ignore", "pipe", "pipe"],
+        encoding: "utf8",
+      });
+      if (res.status !== 0) {
+        console.error(res.stderr || res.stdout);
+        return res.status ?? 1;
+      }
     }
+
     if (!existsSync(rawJson)) {
       console.error(`bench-idle-soak: expected ${rawJson} to be written by idle_trim_soak`);
       return 1;
     }
 
     const rustReport = JSON.parse(readFileSync(rawJson, "utf8"));
-    const beforeText = opts.footprintBefore ? readFileSync(opts.footprintBefore, "utf8") : null;
-    const afterText = opts.footprintAfter ? readFileSync(opts.footprintAfter, "utf8") : null;
+    const beforeText = opts.footprintBefore
+      ? readFileSync(opts.footprintBefore, "utf8")
+      : liveBefore;
+    const afterText = opts.footprintAfter
+      ? readFileSync(opts.footprintAfter, "utf8")
+      : liveAfter;
     const merged = attachFootprintMetrics(rustReport, beforeText, afterText);
 
     if (opts.json) {
@@ -174,5 +268,7 @@ export function main(argv) {
 
 const invokedPath = process.argv[1] ? path.resolve(process.argv[1]) : "";
 if (invokedPath === fileURLToPath(import.meta.url)) {
-  process.exitCode = main(process.argv.slice(2));
+  Promise.resolve(main(process.argv.slice(2))).then((code) => {
+    process.exitCode = code;
+  });
 }

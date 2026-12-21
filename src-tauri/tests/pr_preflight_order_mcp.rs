@@ -639,3 +639,104 @@ fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_overr
         Some("drafting conflict resolution")
     );
 }
+
+/// A repository nobody approved: a hostile `core.fsmonitor` makes it neither
+/// trusted nor inert, so every surface that can mutate pull requests must
+/// refuse it before it plans, judges or runs anything.
+fn untrusted_repo_with_plan_inputs() -> (tempfile::TempDir, PathBuf, String) {
+    let (dir, repo) = init_temp_repo();
+    git(&repo, &["config", "core.fsmonitor", "/bin/true"]);
+    // A plan hash and a receipt that names it, so a refusal can only be the
+    // repository's, never a missing or mismatched approval.
+    (dir, repo, "a".repeat(64))
+}
+
+#[test]
+fn pr_execute_plan_refuses_an_untrusted_repo_on_every_surface() {
+    let (_dir, repo, plan_hash) = untrusted_repo_with_plan_inputs();
+    let repo_str = repo.to_str().unwrap().to_string();
+    let receipt = format!("approve plan {}", &plan_hash[..12]);
+    let pins = std::collections::BTreeMap::from([(1u64, "b".repeat(40))]);
+
+    // IPC: the desktop command.
+    let ipc = tauri::async_runtime::block_on(waylode_lib::commands::cmd_github_pr_execute_plan(
+        repo_str.clone(),
+        plan_hash.clone(),
+        receipt.clone(),
+        None,
+        Some("main".into()),
+        None,
+        None,
+        None,
+        Some(pins.clone()),
+        Some(0),
+        None,
+    ));
+    let err = ipc.expect_err("the IPC command executed a plan in an untrusted repository");
+    assert_eq!(
+        err.kind,
+        waylode_lib::ipc_error::IpcErrorKind::RepositoryTrustRequired,
+        "{}",
+        err.message
+    );
+
+    // CLI: `wl pr execute`.
+    let code = waylode_lib::cli::pr::run(waylode_lib::cli::pr::PrCommand::Execute {
+        repo: Some(repo_str.clone()),
+        plan_hash: plan_hash.clone(),
+        approval_receipt: receipt.clone(),
+        approved_by: None,
+        base_ref: Some("main".into()),
+        merge_method: Default::default(),
+        delete_branch: false,
+        locked_branches: Vec::new(),
+        expected_head_shas: pins.clone(),
+        rate_limit_delay_ms: Some(0),
+        admin: false,
+        json: true,
+    });
+    // The CLI hands the same request to the same canonical function the IPC
+    // command does, so the exit code is that function's trust refusal.
+    assert_eq!(code, 1, "wl pr execute must refuse an untrusted repository");
+
+    // MCP: `waylode_pr_execute_plan`.
+    let responses = call_mcp_stdio(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "waylode_pr_execute_plan",
+                "arguments": {
+                    "repo_path": repo_str,
+                    "plan_hash": plan_hash,
+                    "approval_receipt": receipt,
+                    "base_ref": "main",
+                    "expected_head_shas": [{ "pr_number": 1, "head_sha": "b".repeat(40) }],
+                    "rate_limit_delay_ms": 0
+                }
+            }
+        }),
+    ]);
+    let resp = responses
+        .iter()
+        .find(|r| r.get("id") == Some(&json!(2)))
+        .expect("waylode_pr_execute_plan response");
+    let is_error =
+        resp["result"]["isError"].as_bool().unwrap_or(false) || resp.get("error").is_some();
+    assert!(
+        is_error,
+        "waylode_pr_execute_plan must refuse an untrusted repo; got {resp}"
+    );
+}

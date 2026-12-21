@@ -26,6 +26,7 @@ use crate::tool_config::{
     self, DesktopChromeSettings, FeaturesView, NotificationPreferences, SessionAlertSettings,
     ToolConfigView,
 };
+use crate::workbench::WorkbenchState;
 use serde::Serialize;
 use tauri::{AppHandle, State};
 
@@ -47,6 +48,7 @@ pub struct BootUserConfigSnapshot {
     pub session_alerts: SessionAlertSettings,
     pub desktop_chrome: DesktopChromeSettings,
     pub notifications: NotificationPreferences,
+    pub muted_repository_ids: Vec<String>,
 }
 
 /// Independent result envelope for safe-mode status.
@@ -115,15 +117,27 @@ pub struct BootSnapshot {
     pub user_config: BootUserConfigSection,
 }
 
-/// Shared builder for [`BootUserConfigSnapshot`], matching `cmd_config_export`.
-pub fn build_user_config_snapshot() -> Result<BootUserConfigSnapshot, String> {
+/// Shared builder for [`BootUserConfigSnapshot`] reading workbench mute
+/// settings from the supplied [`WorkbenchState`].
+pub fn build_user_config_snapshot_with_workbench(
+    workbench: &WorkbenchState,
+) -> Result<BootUserConfigSnapshot, String> {
     let cfg = tool_config::load()?;
+    let muted_repository_ids = workbench.read_muted_repository_ids()?;
     Ok(BootUserConfigSnapshot {
         schema: CONFIG_EXPORT_SCHEMA.to_string(),
         session_alerts: cfg.session_alerts,
         desktop_chrome: cfg.desktop_chrome,
         notifications: cfg.notifications,
+        muted_repository_ids,
     })
+}
+
+/// Shared builder for [`BootUserConfigSnapshot`], matching `cmd_config_export`
+/// plus workbench notification mute settings from the default profile.
+pub fn build_user_config_snapshot() -> Result<BootUserConfigSnapshot, String> {
+    let workbench = WorkbenchState::default();
+    build_user_config_snapshot_with_workbench(&workbench)
 }
 
 /// Builds [`BootSnapshot`] from injectable per-section closures so unit and
@@ -252,10 +266,12 @@ pub fn build_boot_snapshot_standalone(desktop: &DesktopState) -> BootSnapshot {
 pub async fn cmd_boot_snapshot(
     app: AppHandle,
     desktop: State<'_, DesktopState>,
+    workbench: State<'_, WorkbenchState>,
 ) -> Result<BootSnapshot, IpcError> {
     let pending_open = take_pending_open_from_state(&desktop);
     let idle_memory = desktop.hibernation.status();
     let accessibility_display = crate::desktop::accessibility::current(&app);
+    let workbench = workbench.inner().clone();
     off_thread(move || {
         Ok(build_boot_snapshot_with(
             || Ok(safe_mode_status()),
@@ -269,7 +285,7 @@ pub async fn cmd_boot_snapshot(
                     idle_memory,
                 })
             },
-            build_user_config_snapshot,
+            || build_user_config_snapshot_with_workbench(&workbench),
         ))
     })
     .await

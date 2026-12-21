@@ -134,12 +134,12 @@ impl OutputSink {
 
     /// Delivers `data`, one message. `Err` is the transport's: the page is gone
     /// or its event loop refused, which the reader answers by shedding.
-    pub(super) fn bytes(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
+    pub(crate) fn bytes(&self, session_id: &str, data: &[u8]) -> Result<(), String> {
         (self.send)(session_id, Frame::Bytes(data))
     }
 
     /// Says the session will send nothing more.
-    pub(super) fn end(&self, session_id: &str) -> Result<(), String> {
+    pub(crate) fn end(&self, session_id: &str) -> Result<(), String> {
         (self.send)(session_id, Frame::End)
     }
 }

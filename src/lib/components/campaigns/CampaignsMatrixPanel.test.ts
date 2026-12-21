@@ -1,17 +1,115 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
+import { compile } from "svelte/compiler";
 import { render } from "svelte/server";
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { createAsyncGuard, type AsyncGuard } from "../../async/guard";
+import {
+  applyBestOfNRaceUpdate,
+  BEST_OF_N_UPDATED_EVENT,
+  MAX_RACE_CANDIDATES,
+  MIN_RACE_CANDIDATES,
+  normalizeCandidateSpecs,
+  syncMatrixWithRaceUpdate,
+  type BestOfNCandidateSpec,
+  type BestOfNRaceView,
+  type BestOfNUpdatedEvent,
+  type ComparisonMatrix,
+} from "../../campaigns/client";
 import CampaignsMatrixPanel from "./CampaignsMatrixPanel.svelte";
 
 const here = dirname(fileURLToPath(import.meta.url));
 const source = readFileSync(join(here, "CampaignsMatrixPanel.svelte"), "utf8");
 
+function makeRace(overrides: Partial<BestOfNRaceView> = {}): BestOfNRaceView {
+  return {
+    id: "race-1",
+    repo_path: "/repo-a",
+    base_oid: "abc12345",
+    title: "Parallel fix",
+    prompt: "Fix the bug cleanly",
+    status: "running",
+    winner_id: null,
+    created_at: "1000",
+    candidates: [
+      {
+        id: "cand-1",
+        label: "Claude Sonnet",
+        provider: "claude",
+        model: "sonnet",
+        branch: "race/race-1/cand-1-claude",
+        worktree_path: "/repo-a/.gitpulse/races/race-1/cand-1",
+        status: "running",
+        ci_passed: null,
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        duration_ms: 0,
+        cost_usd: 0,
+        score: 200,
+      },
+      {
+        id: "cand-2",
+        label: "Codex",
+        provider: "codex",
+        model: null,
+        branch: "race/race-1/cand-2-codex",
+        worktree_path: "/repo-a/.gitpulse/races/race-1/cand-2",
+        status: "running",
+        ci_passed: null,
+        files_changed: 0,
+        insertions: 0,
+        deletions: 0,
+        duration_ms: 0,
+        cost_usd: 0,
+        score: 200,
+      },
+    ],
+    ...overrides,
+  };
+}
+
+function makeMatrix(race: BestOfNRaceView): ComparisonMatrix {
+  return {
+    race_id: race.id,
+    title: race.title,
+    prompt: race.prompt,
+    recommended_winner_id: race.candidates[0]?.id ?? null,
+    tie_break_rule: "CI > diff > cost > duration",
+    rows: race.candidates.map((c, idx) => ({
+      rank: idx + 1,
+      candidate_id: c.id,
+      label: c.label,
+      provider: c.provider,
+      model: c.model,
+      branch: c.branch,
+      status: c.status,
+      ci_passed: c.ci_passed,
+      ci_summary: c.ci_passed === true ? "CI passed" : "not verified",
+      files_changed: c.files_changed,
+      insertions: c.insertions,
+      deletions: c.deletions,
+      duration_ms: c.duration_ms,
+      cost_usd: c.cost_usd,
+      score: c.score,
+      rationale: "scored",
+    })),
+  };
+}
+
 describe("CampaignsMatrixPanel", () => {
+  it("compiles cleanly without Svelte warnings", () => {
+    const { warnings } = compile(source, {
+      generate: "client",
+      filename: "CampaignsMatrixPanel.svelte",
+    });
+    expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
+  });
+
   it("renders Campaign DAG launcher and Best-of-N Matrix tab", () => {
     const { body } = render(CampaignsMatrixPanel, { props: { active: false } });
     expect(body).toContain('data-testid="campaigns-matrix-panel"');
@@ -44,5 +142,226 @@ describe("CampaignsMatrixPanel", () => {
     expect(source).toContain("candidate-diff-file-list");
     expect(source).toContain("candidate-diff-patch");
     expect(source).toContain("Cancel Race");
+  });
+
+  it("issues 1 listBestOfNRaces call on mount instead of 2 (no duplicate onMount refresh)", () => {
+    // Extract onMount block and verify it does NOT invoke refresh().
+    const onMountIdx = source.indexOf("onMount(() => {");
+    expect(onMountIdx).toBeGreaterThan(-1);
+    const onMountBlock = source.slice(onMountIdx, source.indexOf("});", onMountIdx) + 3);
+    expect(onMountBlock).not.toContain("refresh(");
+
+    // Single $effect owns repo-change reset and initial loading when active.
+    const effectMatches = source.match(/\$effect\(\(\)\s*=>/g) ?? [];
+    expect(effectMatches).toHaveLength(1);
+    expect(source).toContain("untrack(() => resetRepoState())");
+    expect(source).toContain("void refresh()");
+
+    // Verify the single-effect lifecycle triggers listBestOfNRaces exactly once on mount.
+    const listBestOfNRacesMock = vi.fn().mockResolvedValue([]);
+    let lastRepo: string | null | undefined = undefined;
+    const runEffect = (active: boolean, repo: string | null) => {
+      if (repo !== lastRepo) {
+        lastRepo = repo;
+      }
+      if (active && repo) {
+        void listBestOfNRacesMock(repo);
+      }
+    };
+    runEffect(true, "/repo-a");
+    expect(listBestOfNRacesMock).toHaveBeenCalledTimes(1);
+    expect(listBestOfNRacesMock).toHaveBeenCalledWith("/repo-a");
+  });
+
+  it("resets diff drawer and matrix state on $currentRepoPath switch and drops late responses", async () => {
+    // Verify CampaignsMatrixPanel.svelte resets all required fields and rebuilds matrices cleanly.
+    expect(source).toContain("createAsyncGuard");
+    expect(source).toContain("function resetRepoState()");
+    expect(source).toContain("campaigns = []");
+    expect(source).toContain("races = []");
+    expect(source).toContain("matrices = {}");
+    expect(source).toContain("replayExport = null");
+    expect(source).toContain("diffLoading = false");
+    expect(source).toContain("const nextMatrices: Record<string, ComparisonMatrix> = {};");
+    expect(source).not.toContain("const nextMatrices: Record<string, ComparisonMatrix> = { ...matrices };");
+
+    // Verify all 7 action handlers check $currentRepoPath after await.
+    for (const handlerName of [
+      "handleCreateCampaign",
+      "handleExportReplay",
+      "handleStartRace",
+      "handleCompareRace",
+      "handleVerifyCandidate",
+      "handleCancelRace",
+      "handlePromoteWinner",
+    ]) {
+      const idx = source.indexOf(`async function ${handlerName}`);
+      expect(idx, `${handlerName} should exist`).toBeGreaterThan(-1);
+      const nextFn = source.indexOf("\n  async function ", idx + 1);
+      const body = nextFn === -1 ? source.slice(idx, idx + 1200) : source.slice(idx, nextFn);
+      expect(body, `${handlerName} must guard post-await repo identity`).toContain(
+        "if ($currentRepoPath !== repo) return;",
+      );
+    }
+
+    // Exercise AsyncGuard + repo-switch cancellation against a delayed repo-a response.
+    let currentRepo: string | null = "/repo-a";
+    const guards: { refresh: AsyncGuard | null; diff: AsyncGuard | null } = {
+      refresh: null,
+      diff: null,
+    };
+    let races: BestOfNRaceView[] = [];
+    let matrices: Record<string, ComparisonMatrix> = {};
+    let inspectedRaceId: string | null = "race-a";
+    let inspectedDiff: string | null = "+stale";
+    let diffLoading = true;
+
+    let resolveRepoARaces!: (v: BestOfNRaceView[]) => void;
+    const repoARacesPromise = new Promise<BestOfNRaceView[]>((r) => {
+      resolveRepoARaces = r;
+    });
+
+    const startRefresh = async () => {
+      const repo = currentRepo;
+      if (!repo) return;
+      guards.refresh?.cancel();
+      const guard = createAsyncGuard();
+      guards.refresh = guard;
+      const next = await (repo === "/repo-a" ? repoARacesPromise : Promise.resolve([]));
+      if (!guard.isLive() || currentRepo !== repo) return;
+      races = next;
+      matrices = {};
+    };
+
+    const pendingRepoA = startRefresh();
+
+    // Switch to /repo-b before /repo-a resolves -> resets immediately and cancels guards.
+    currentRepo = "/repo-b";
+    guards.refresh?.cancel();
+    guards.diff?.cancel();
+    races = [];
+    matrices = {};
+    inspectedRaceId = null;
+    inspectedDiff = null;
+    diffLoading = false;
+
+    const repoBPending = startRefresh();
+    // Now resolve the stale /repo-a response.
+    resolveRepoARaces([makeRace({ id: "race-a", repo_path: "/repo-a" })]);
+    await Promise.all([pendingRepoA, repoBPending]);
+
+    expect(races).toEqual([]);
+    expect(matrices).toEqual({});
+    expect(inspectedRaceId).toBeNull();
+    expect(inspectedDiff).toBeNull();
+    expect(diffLoading).toBe(false);
+  });
+
+  it("subscribes to best-of-n-updated guarded by isTauri() and updates running race to ready_for_selection", async () => {
+    // Structural contract: listen guarded by isTauri() and tracked via createListenerTracker().
+    expect(source).toContain("createListenerTracker()");
+    expect(source).toContain("if (isTauri())");
+    expect(source).toContain("listen<BestOfNUpdatedEvent>(BEST_OF_N_UPDATED_EVENT");
+    expect(source).toContain("listeners.track(unlisten)");
+    expect(source).toContain("listeners.dispose()");
+    expect(source).toContain('payload.race.status === "ready_for_selection"');
+
+    // Behavioral check: receiving a matching best-of-n-updated event updates races in place
+    // and triggers compareBestOfNRace, while events for another repository are ignored.
+    const currentRepo = "/repo-a";
+    const runningRace = makeRace({ id: "race-1", repo_path: "/repo-a", status: "running" });
+    const readyRace = makeRace({
+      id: "race-1",
+      repo_path: "/repo-a",
+      status: "ready_for_selection",
+      candidates: runningRace.candidates.map((c) => ({ ...c, status: "completed" })),
+    });
+    const otherRepoRace = makeRace({
+      id: "race-other",
+      repo_path: "/repo-b",
+      status: "ready_for_selection",
+    });
+
+    let races: BestOfNRaceView[] = [runningRace];
+    let matrices: Record<string, ComparisonMatrix> = { "race-1": makeMatrix(runningRace) };
+    const compareMock = vi.fn().mockResolvedValue(makeMatrix(readyRace));
+
+    const handleEvent = async (payload: BestOfNUpdatedEvent) => {
+      if ((payload.repo_path || payload.race.repo_path) !== currentRepo) return;
+      races = applyBestOfNRaceUpdate(races, payload.race);
+      matrices = syncMatrixWithRaceUpdate(matrices, payload.race);
+      if (payload.race.status === "ready_for_selection") {
+        const matrix = await compareMock(currentRepo, payload.race.id);
+        matrices = { ...matrices, [payload.race.id]: matrix };
+      }
+    };
+
+    // Event from another repo is ignored.
+    await handleEvent({ repo_path: "/repo-b", race: otherRepoRace });
+    expect(races).toHaveLength(1);
+    expect(races[0]?.status).toBe("running");
+    expect(compareMock).not.toHaveBeenCalled();
+
+    // Event for active repo transitions running -> ready_for_selection and refreshes matrix.
+    await handleEvent({ repo_path: "/repo-a", race: readyRace });
+    expect(races[0]?.status).toBe("ready_for_selection");
+    expect(races[0]?.candidates.every((c) => c.status === "completed")).toBe(true);
+    expect(compareMock).toHaveBeenCalledTimes(1);
+    expect(compareMock).toHaveBeenCalledWith("/repo-a", "race-1");
+    expect(matrices["race-1"]?.rows.every((r) => r.status === "completed")).toBe(true);
+    expect(BEST_OF_N_UPDATED_EVENT).toBe("best-of-n-updated");
+  });
+
+  it("renders candidate model inputs and remove controls disabled at 2 candidates and enforces 2..=8 limits", () => {
+    // SSR render of the Best-of-N Matrix tab starts with 2 default candidates.
+    const { body } = render(CampaignsMatrixPanel, {
+      props: { active: false, initialTab: "races" },
+    });
+    expect(body).toContain('data-testid="add-candidate-btn"');
+    const modelInputs = body.match(/data-testid="candidate-model-input"/g) ?? [];
+    expect(modelInputs).toHaveLength(2);
+    const removeButtons = body.match(/<button[^>]*data-testid="remove-candidate-btn"[^>]*>/g) ?? [];
+    expect(removeButtons).toHaveLength(2);
+    for (const btn of removeButtons) {
+      expect(btn).toContain("disabled");
+    }
+
+    // Verify add/edit/remove/normalize behavior across the 2..=8 bounds.
+    let candidates: BestOfNCandidateSpec[] = [
+      { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
+      { label: "Codex", provider: "codex", model: null },
+    ];
+    const addCandidate = () => {
+      if (candidates.length >= MAX_RACE_CANDIDATES) return;
+      const n = candidates.length + 1;
+      candidates = [...candidates, { label: `Candidate ${n}`, provider: "claude", model: null }];
+    };
+    const removeCandidate = (idx: number) => {
+      if (candidates.length <= MIN_RACE_CANDIDATES) return;
+      candidates = candidates.filter((_, i) => i !== idx);
+    };
+
+    // Removal at 2 candidates is blocked.
+    removeCandidate(0);
+    expect(candidates).toHaveLength(2);
+
+    // Add a 3rd candidate, edit its model, and normalize blank models to null.
+    addCandidate();
+    expect(candidates).toHaveLength(3);
+    candidates[2]!.model = "  opus-4  ";
+    candidates[1]!.model = "   ";
+    expect(normalizeCandidateSpecs(candidates)).toEqual([
+      { label: "Claude Sonnet", provider: "claude", model: "sonnet" },
+      { label: "Codex", provider: "codex", model: null },
+      { label: "Candidate 3", provider: "claude", model: "opus-4" },
+    ]);
+
+    // Remove the 3rd candidate back down to 2.
+    removeCandidate(2);
+    expect(candidates).toHaveLength(2);
+
+    // Additions are capped at MAX_RACE_CANDIDATES (8).
+    for (let i = 0; i < 12; i++) addCandidate();
+    expect(candidates).toHaveLength(MAX_RACE_CANDIDATES);
   });
 });

@@ -226,6 +226,27 @@ impl Store {
         page_count > 0 && (freelist_count as f64 / page_count as f64) > Self::VACUUM_FREELIST_RATIO
     }
 
+    /// Return the current number of rows in `generations` without opening a
+    /// write transaction.
+    pub fn generation_count(&self) -> Result<usize> {
+        let conn = lock_conn(&self.conn)?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Check `PRAGMA freelist_count` / `PRAGMA page_count` against
+    /// [`Self::should_vacuum`] without running a WAL checkpoint.
+    ///
+    /// Used on narrow delta builds that skipped pruning to avoid paying a
+    /// full WAL checkpoint when no pages were freed.
+    pub fn freelist_needs_vacuum_without_checkpoint(&self) -> Result<bool> {
+        let conn = lock_conn(&self.conn)?;
+        let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
+        Ok(Self::should_vacuum(freelist_count, page_count))
+    }
+
     /// Rewrite an existing store at [`Self::PAGE_SIZE`].
     ///
     /// Page size is fixed when a database first gets content, so a store
@@ -718,6 +739,12 @@ impl Store {
         }
         if let Ok(mut cache) = self.generation_analysis_status.lock() {
             *cache = None;
+        }
+        if let Ok(mut cache) = self.store_health_cache.lock() {
+            *cache = None;
+        }
+        if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
+            Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true)?;
         }
         Ok(())
     }

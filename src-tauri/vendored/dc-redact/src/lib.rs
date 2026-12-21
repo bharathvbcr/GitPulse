@@ -81,6 +81,10 @@ enum Body {
     /// header or a JSON export keeps its percent-encoding and its escapes, and
     /// a run that ended at the first `%` left the rest of the cookie visible.
     Cookie,
+    /// Exact-length hexadecimal body (`n` ASCII hex digits). Stops at `/`, `.`,
+    /// `+`, `=`, `@`, etc., while continuing through `-` and `_` so longer
+    /// identifiers like `key-<hex>-suffix` are rejected by the length check.
+    HexExact(usize),
     /// A structure the vendor's key has, checked by the function: numeric
     /// parts, a fixed encoded host, a digit a short key always carries.
     Shape(fn(&str) -> bool),
@@ -91,7 +95,9 @@ impl Body {
     fn continues(self, c: char) -> bool {
         match self {
             Body::Alphanumeric | Body::UpperAlphanumeric => c.is_ascii_alphanumeric(),
-            Body::UrlSafe => c.is_ascii_alphanumeric() || matches!(c, '-' | '_'),
+            Body::UrlSafe | Body::HexExact(_) => {
+                c.is_ascii_alphanumeric() || matches!(c, '-' | '_')
+            }
             Body::Cookie => is_key_char(c) || matches!(c, '%' | '\\'),
             Body::Any | Body::Shape(_) => is_key_char(c),
         }
@@ -108,6 +114,7 @@ impl Body {
             Body::UrlSafe => body
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_'),
+            Body::HexExact(len) => body.len() == len && body.bytes().all(|b| b.is_ascii_hexdigit()),
         }
     }
 }
@@ -1200,6 +1207,55 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
         min_len: 36,
         body: Body::Shape(databricks_body),
     },
+    // HashiCorp Vault tokens: service (`hvs.`), batch (`hvb.`), and recovery
+    // (`hvr.`) prefixes followed by at least 20 URL-safe characters.
+    SecretPattern {
+        name: "hashicorp vault service token",
+        prefix: "hvs.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    SecretPattern {
+        name: "hashicorp vault batch token",
+        prefix: "hvb.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    SecretPattern {
+        name: "hashicorp vault recovery token",
+        prefix: "hvr.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    // PlanetScale service tokens: `pscale_tkn_` followed by 20+ token chars.
+    SecretPattern {
+        name: "planetscale token",
+        prefix: "pscale_tkn_",
+        min_len: 31,
+        body: Body::Any,
+    },
+    // Doppler service tokens: `dp.st.` followed by an optional environment slug
+    // and token body (dots allowed in the body, e.g. `dp.st.prd.<body...>`).
+    SecretPattern {
+        name: "doppler token",
+        prefix: "dp.st.",
+        min_len: 30,
+        body: Body::Any,
+    },
+    // Mailgun API key: `key-` followed by exactly 32 hex digits.
+    SecretPattern {
+        name: "mailgun api key",
+        prefix: "key-",
+        min_len: 36,
+        body: Body::HexExact(32),
+    },
+    // Twilio API key SID: `SK` followed by exactly 32 hex digits.
+    SecretPattern {
+        name: "twilio api key",
+        prefix: "SK",
+        min_len: 34,
+        body: Body::HexExact(32),
+    },
     SecretPattern {
         name: "private key block",
         prefix: "-----BEGIN",
@@ -1310,6 +1366,16 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         name: "json web token",
         keep: 3,
         spans: jwt_spans,
+    },
+    ContextPattern {
+        name: "discord bot token",
+        keep: 0,
+        spans: discord_bot_token_spans,
+    },
+    ContextPattern {
+        name: "telegram bot token",
+        keep: 0,
+        spans: telegram_bot_token_spans,
     },
     ContextPattern {
         name: "http authorization credential",
@@ -1680,91 +1746,124 @@ fn has_quoted_join(line: &str, dead: &Dead) -> bool {
     false
 }
 
-/// The set bit that marks a [`Cut`] as the start of a joined piece.
-const PIECE: usize = 1 << (usize::BITS - 1);
+/// Maximum iterative decoding passes applied by [`build_shadow_view`].
+/// Capping at two passes handles single-layer encodings (`%XX`, `\uXXXX`) and
+/// composed encodings (`\u00252D` -> `%2D` -> `-`, `%252D` -> `%2D` -> `-`)
+/// while preventing quadratic or exponential work on adversarial `%25` chains.
+const MAX_DECODE_PASSES: usize = 2;
 
-/// A point where the joined copy stops being a byte-for-byte copy of the line.
+/// One contiguous slice of a [`ShadowStep`]'s output and where it came from
+/// in the step's input.
 ///
-/// From shadow position `at()` on, shadow position `p` is line position
-/// `orig + (p - at())`, until the next cut. There is one cut per joined piece
-/// (flagged) and one after each run of pieces, so the map is sixteen bytes per
-/// literal rather than eight per byte of the line.
-struct Cut {
-    at_and_flag: usize,
-    orig: usize,
+/// - When `identity` is true, `dst[dst_start..dst_end]` is a byte-for-byte
+///   copy of `src[src_start..src_end]` (`dst_end - dst_start == src_end - src_start`).
+/// - When `identity` is false, `dst[dst_start..dst_end]` is an atomic decoded
+///   unit (such as `%2D` -> `-` or `\u005f` -> `_`) whose bytes all map back to
+///   the full original span `src_start..src_end`.
+/// - When `is_piece` is true, this segment opens a joined quoted-literal piece.
+struct ShadowSegment {
+    dst_start: usize,
+    src_start: usize,
+    src_end: usize,
+    identity: bool,
+    is_piece: bool,
 }
 
-impl Cut {
-    fn piece(at: usize, orig: usize) -> Cut {
-        Cut {
-            at_and_flag: at | PIECE,
-            orig,
-        }
-    }
-
-    fn after(at: usize, orig: usize) -> Cut {
-        Cut {
-            at_and_flag: at,
-            orig,
-        }
-    }
-
-    fn at(&self) -> usize {
-        self.at_and_flag & !PIECE
-    }
-
-    fn is_piece(&self) -> bool {
-        self.at_and_flag & PIECE != 0
-    }
+/// A single linear transformation step from `src` to `dst` with exact `O(log S)`
+/// backward and forward offset mapping.
+struct ShadowStep {
+    segments: Vec<ShadowSegment>,
+    src_len: usize,
+    dst_len: usize,
 }
 
-/// The joined copy of a line: every run of two or more joinable literals is
-/// one literal (one opening quote, the concatenated interiors, one closing
-/// quote), everything else is as written. `cuts` maps it back to the line.
-struct Joined {
-    shadow: String,
-    cuts: Vec<Cut>,
-}
-
-impl Joined {
-    /// Line position of shadow position `p`.
-    fn orig_of(&self, p: usize) -> usize {
-        match self.cuts.partition_point(|c| c.at() <= p) {
-            0 => p,
-            n => self.cuts[n - 1].orig + (p - self.cuts[n - 1].at()),
-        }
+impl ShadowStep {
+    fn seg_dst_end(&self, idx: usize) -> usize {
+        self.segments
+            .get(idx + 1)
+            .map_or(self.dst_len, |s| s.dst_start)
     }
 
-    /// The line bytes a shadow span was joined from; `None` for an empty span
-    /// or one off the end of the shadow.
-    fn orig_range(&self, span: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
-        if span.start >= span.end || span.end > self.shadow.len() {
+    /// Maps a single byte offset `p` in `dst` to its source range in `src`.
+    fn map_byte(&self, p: usize) -> Option<std::ops::Range<usize>> {
+        if p >= self.dst_len {
             return None;
         }
-        Some(self.orig_of(span.start)..self.orig_of(span.end - 1) + 1)
-    }
-
-    /// The cut that starts the piece holding shadow byte `p`, if one does. A
-    /// piece ends where the next cut begins, less the closing quote the copy
-    /// keeps after the last piece of a run.
-    fn piece_at(&self, p: usize) -> Option<usize> {
-        let idx = self.cuts.partition_point(|c| c.at() <= p).checked_sub(1)?;
-        if !self.cuts[idx].is_piece() {
-            return None;
-        }
-        let next = self.cuts.get(idx + 1)?;
-        let end = if next.is_piece() {
-            next.at()
+        let idx = self
+            .segments
+            .partition_point(|s| s.dst_start <= p)
+            .checked_sub(1)?;
+        let seg = &self.segments[idx];
+        if seg.identity {
+            let orig = seg.src_start + (p - seg.dst_start);
+            if orig < self.src_len {
+                Some(orig..orig + 1)
+            } else {
+                None
+            }
         } else {
-            next.at() - 1
+            Some(seg.src_start..seg.src_end)
+        }
+    }
+
+    /// Maps a non-empty range `span` in `dst` back to the enclosing range in `src`.
+    fn map_range(&self, span: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if span.start >= span.end || span.end > self.dst_len {
+            return None;
+        }
+        let lo = self.map_byte(span.start)?.start;
+        let hi = self.map_byte(span.end - 1)?.end;
+        (lo <= hi && hi <= self.src_len).then_some(lo..hi)
+    }
+
+    /// Maps a source range `a..b` forward to the corresponding range in `dst`.
+    fn forward_range(&self, range: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if range.start > range.end || range.end > self.src_len {
+            return None;
+        }
+        let first_idx = self.segments.partition_point(|s| s.src_end <= range.start);
+        if first_idx >= self.segments.len() {
+            return Some(self.dst_len..self.dst_len);
+        }
+        let first = &self.segments[first_idx];
+        let dst_lo = if range.start <= first.src_start {
+            first.dst_start
+        } else if first.identity {
+            first.dst_start + (range.start - first.src_start)
+        } else {
+            first.dst_start
         };
+        let last_idx = self
+            .segments
+            .partition_point(|s| s.src_start < range.end)
+            .checked_sub(1)?;
+        let last = &self.segments[last_idx];
+        let last_dst_end = self.seg_dst_end(last_idx);
+        let dst_hi = if range.end >= last.src_end {
+            last_dst_end
+        } else if last.identity {
+            last.dst_start + (range.end - last.src_start)
+        } else {
+            last_dst_end
+        };
+        Some(dst_lo.min(self.dst_len)..dst_hi.min(self.dst_len))
+    }
+
+    /// The piece segment index holding `dst` byte `p` in a join step, if any.
+    fn piece_at(&self, p: usize) -> Option<usize> {
+        let idx = self
+            .segments
+            .partition_point(|s| s.dst_start <= p)
+            .checked_sub(1)?;
+        if !self.segments[idx].is_piece {
+            return None;
+        }
+        let end = self.seg_dst_end(idx);
         (p < end).then_some(idx)
     }
 
-    /// Whether `span` starts in one joined piece and ends in a later one. A
-    /// match wholly inside one piece is visible on the line as written, and
-    /// taking it from the copy too would hide the quote that bounds it.
-    fn crosses(&self, span: &std::ops::Range<usize>) -> bool {
+    /// Whether `span` starts in one joined piece and ends in a later one.
+    fn crosses_pieces(&self, span: &std::ops::Range<usize>) -> bool {
         if span.start >= span.end {
             return false;
         }
@@ -1774,15 +1873,24 @@ impl Joined {
         }
     }
 
-    /// Whether a piece begins at shadow position `p`. A piece begins at a
-    /// quote, so a key that starts there starts a token whatever the piece
-    /// before it ended in.
+    /// Whether `span` lies wholly inside a single joined piece.
+    fn in_single_piece(&self, span: &std::ops::Range<usize>) -> bool {
+        if span.start >= span.end {
+            return false;
+        }
+        match (self.piece_at(span.start), self.piece_at(span.end - 1)) {
+            (Some(first), Some(last)) => first == last,
+            _ => false,
+        }
+    }
+
+    /// Whether a joined piece opens at `dst` position `p`.
     fn is_piece_start(&self, p: usize) -> bool {
-        let mut k = self.cuts.partition_point(|c| c.at() < p);
-        while let Some(cut) = self.cuts.get(k)
-            && cut.at() == p
+        let mut k = self.segments.partition_point(|s| s.dst_start < p);
+        while let Some(seg) = self.segments.get(k)
+            && seg.dst_start == p
         {
-            if cut.is_piece() {
+            if seg.is_piece {
                 return true;
             }
             k += 1;
@@ -1790,50 +1898,189 @@ impl Joined {
         false
     }
 
-    /// The joined text of line bytes `a..b`: those bytes, less the quotes and
-    /// separators the copy took out between pieces. It is the secret as a
-    /// reader of the line sees it, and what a marker's length counts.
-    fn joined_text(&self, a: usize, b: usize) -> String {
-        let mut out = String::new();
-        // Segment i is the shadow bytes from cut i to cut i+1, which are the
-        // line bytes from cut i's `orig` on; segment -1 runs from 0 to cut 0.
-        let first = self.cuts.partition_point(|c| c.orig <= a);
-        let mut seg = first.checked_sub(1);
-        loop {
-            let (at, orig) = seg.map_or((0, 0), |k| (self.cuts[k].at(), self.cuts[k].orig));
-            if orig >= b {
-                break;
-            }
-            let next = seg.map_or(0, |k| k + 1);
-            let end = self.cuts.get(next).map_or(self.shadow.len(), |c| c.at());
-            let len = end - at;
-            let (lo, hi) = (a.max(orig), b.min(orig + len));
-            if lo < hi {
-                out.push_str(&self.shadow[at + (lo - orig)..at + (hi - orig)]);
-            }
-            if next >= self.cuts.len() {
-                break;
-            }
-            seg = Some(next);
+    /// Whether any non-identity (decoded) segment in this step overlaps `range`.
+    fn overlaps_decoded(&self, range: &std::ops::Range<usize>) -> bool {
+        if range.start >= range.end || self.segments.is_empty() {
+            return false;
         }
-        out
+        let start_idx = self
+            .segments
+            .partition_point(|s| s.dst_start <= range.start)
+            .saturating_sub(1);
+        for idx in start_idx..self.segments.len() {
+            let seg = &self.segments[idx];
+            if seg.dst_start >= range.end {
+                break;
+            }
+            let seg_end = self.seg_dst_end(idx);
+            if !seg.identity && seg_end > range.start {
+                return true;
+            }
+        }
+        false
     }
 }
 
-/// A line in which every same-line run of two or more quoted literals is one
-/// literal, with the map back to `line`.
+/// A transformed shadow copy of a line — composing same-line quoted literal
+/// joining and up to [`MAX_DECODE_PASSES`] bounded passes of URL percent
+/// decoding (`%XX`) and JSON Unicode unescaping (`\uXXXX`) — together with
+/// exact byte-offset maps back to the original line.
+struct ShadowView {
+    shadow: String,
+    steps: Vec<ShadowStep>,
+    has_join: bool,
+    has_decoding: bool,
+}
+
+impl ShadowView {
+    /// Maps a span in `self.shadow` back through every transform step to the
+    /// enclosing byte range in the original line.
+    fn orig_range(&self, span: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        let mut cur = span.clone();
+        for step in self.steps.iter().rev() {
+            cur = step.map_range(&cur)?;
+        }
+        Some(cur)
+    }
+
+    /// Maps `span` in `self.shadow` backward through any decode steps to the
+    /// coordinate space of step 0 (the join step).
+    fn range_at_join_step(&self, span: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if !self.has_join {
+            return None;
+        }
+        let mut cur = span.clone();
+        for step in self.steps[1..].iter().rev() {
+            cur = step.map_range(&cur)?;
+        }
+        Some(cur)
+    }
+
+    /// Whether `span` crosses joined quoted-literal pieces.
+    fn crosses(&self, span: &std::ops::Range<usize>) -> bool {
+        self.range_at_join_step(span)
+            .is_some_and(|mapped| self.steps[0].crosses_pieces(&mapped))
+    }
+
+    /// Whether `span` is wholly contained within a single joined piece.
+    fn in_single_piece(&self, span: &std::ops::Range<usize>) -> bool {
+        self.range_at_join_step(span)
+            .is_some_and(|mapped| self.steps[0].in_single_piece(&mapped))
+    }
+
+    /// Whether a joined piece opens at shadow position `p`.
+    fn is_piece_start(&self, p: usize) -> bool {
+        if !self.has_join {
+            return false;
+        }
+        let mut pos = p;
+        for step in self.steps[1..].iter().rev() {
+            let Some(mapped) = step.map_byte(pos) else {
+                return false;
+            };
+            pos = mapped.start;
+        }
+        self.steps[0].is_piece_start(pos)
+    }
+
+    /// Whether `span` (or the 2 bytes immediately preceding it, which may have
+    /// decoded a boundary/operator like `%20`, `%3D`, or `\u0022`) was touched
+    /// by a decode step.
+    fn touched_by_decode(&self, span: &std::ops::Range<usize>) -> bool {
+        if !self.has_decoding {
+            return false;
+        }
+        let decode_start = usize::from(self.has_join);
+        let mut cur = span.start.saturating_sub(2)..span.end;
+        for step in self.steps[decode_start..].iter().rev() {
+            if step.overlaps_decoded(&cur) {
+                return true;
+            }
+            let Some(mapped) = step.map_range(&cur) else {
+                return true;
+            };
+            cur = mapped;
+        }
+        false
+    }
+
+    /// Whether a detection at `span` in `self.shadow` should be accepted.
+    ///
+    /// When only quoted-literal joining ran (`!has_decoding`), a match counts
+    /// only when it crosses pieces, preserving byte-identical behaviour with
+    /// the raw scan. When decoding also ran, any match outside a single
+    /// unmodified joined piece (or touched by decoding) is accepted.
+    fn accepts(&self, span: &std::ops::Range<usize>) -> bool {
+        if !self.has_decoding {
+            return self.crosses(span);
+        }
+        self.crosses(span) || !self.in_single_piece(span) || self.touched_by_decode(span)
+    }
+
+    /// The shadow text corresponding to original line bytes `a..b`, used to
+    /// render a clean prefix-preserving redaction marker.
+    fn shadow_text(&self, a: usize, b: usize) -> &str {
+        let mut cur = a..b;
+        for step in &self.steps {
+            let Some(next) = step.forward_range(&cur) else {
+                return "";
+            };
+            cur = next;
+        }
+        let mut lo = cur.start.min(self.shadow.len());
+        while lo > 0 && !self.shadow.is_char_boundary(lo) {
+            lo -= 1;
+        }
+        let mut hi = cur.end.min(self.shadow.len());
+        while hi < self.shadow.len() && !self.shadow.is_char_boundary(hi) {
+            hi += 1;
+        }
+        if lo <= hi { &self.shadow[lo..hi] } else { "" }
+    }
+}
+
+fn push_identity_segment(
+    segments: &mut Vec<ShadowSegment>,
+    dst_start: usize,
+    src_start: usize,
+    src_end: usize,
+    is_piece: bool,
+) {
+    if src_start >= src_end {
+        if is_piece {
+            segments.push(ShadowSegment {
+                dst_start,
+                src_start,
+                src_end,
+                identity: true,
+                is_piece: true,
+            });
+        }
+        return;
+    }
+    if !is_piece
+        && let Some(last) = segments.last_mut()
+        && last.identity
+        && !last.is_piece
+        && last.src_end == src_start
+        && last.dst_start + (last.src_end - last.src_start) == dst_start
+    {
+        last.src_end = src_end;
+        return;
+    }
+    segments.push(ShadowSegment {
+        dst_start,
+        src_start,
+        src_end,
+        identity: true,
+        is_piece,
+    });
+}
+
+/// Same-line quoted literal joining as a [`ShadowStep`].
 ///
-/// `None` when there is no such run, so the caller scans `line` itself and
-/// redaction of every other line stays byte-identical. The join is lexical,
-/// not a parse: `'` and `"` (including a Python `r`/`u`/`b` prefix and a
-/// triple quote), separated by whitespace or one `+`. Not joined: a format
-/// string, a quoted reference (`"$URL"`, `"${TOKEN}"`, `'KEY=%s'`), a backtick
-/// template, a C# verbatim string, a hashed Rust raw string, a call or macro
-/// (`concat!("A", "B")` is an accepted miss), or anything on the next line. A
-/// quote that never closes is an ordinary character, and the scan goes on at
-/// the next one. Interiors are copied raw, escapes and all; they are not
-/// decoded.
-fn join_quoted_literals(line: &str) -> Option<Joined> {
+/// `None` when there is no joinable run, so plain lines allocate nothing.
+fn join_quoted_literals_step(line: &str) -> Option<(String, ShadowStep)> {
     let b = line.as_bytes();
     if !b.contains(&b'"') && !b.contains(&b'\'') {
         return None;
@@ -1843,7 +2090,7 @@ fn join_quoted_literals(line: &str) -> Option<Joined> {
         return None;
     }
     let mut shadow = String::with_capacity(line.len());
-    let mut cuts = Vec::new();
+    let mut segments = Vec::new();
     let mut i = 0;
     while i < line.len() {
         match at_literal(line, i, &dead) {
@@ -1854,35 +2101,262 @@ fn join_quoted_literals(line: &str) -> Option<Joined> {
                     None
                 };
                 let Some(second) = second else {
+                    let dst_start = shadow.len();
                     push_slice(&mut shadow, line, first.start..first.end);
+                    push_identity_segment(&mut segments, dst_start, first.start, first.end, false);
                     i = first.end;
                     continue;
                 };
-                // One opening quote, so the scanners that already understand a
-                // quoted literal see the concatenated interior. Extra quotes of
-                // a triple-quoted piece are left out of the copy.
+                let dst_open = shadow.len();
                 push_slice(&mut shadow, line, first.start..first.quote_at + 1);
+                push_identity_segment(
+                    &mut segments,
+                    dst_open,
+                    first.start,
+                    first.quote_at + 1,
+                    false,
+                );
                 let mut lit = first;
                 let mut next = Some(second);
                 loop {
-                    cuts.push(Cut::piece(shadow.len(), lit.content));
+                    let dst_piece = shadow.len();
                     push_slice(&mut shadow, line, lit.content..lit.content_end);
+                    push_identity_segment(
+                        &mut segments,
+                        dst_piece,
+                        lit.content,
+                        lit.content_end,
+                        true,
+                    );
                     let Some(n) = next.take() else { break };
                     lit = n;
                     next = join_sep(line, lit.end, &dead);
                 }
+                let dst_close = shadow.len();
                 push_slice(&mut shadow, line, lit.content_end..lit.content_end + 1);
+                push_identity_segment(
+                    &mut segments,
+                    dst_close,
+                    lit.content_end,
+                    lit.content_end + 1,
+                    false,
+                );
                 i = lit.end;
-                cuts.push(Cut::after(shadow.len(), i));
             }
             _ => {
                 let n = line[i..].chars().next().map_or(1, char::len_utf8);
+                let dst_start = shadow.len();
                 push_slice(&mut shadow, line, i..i + n);
+                push_identity_segment(&mut segments, dst_start, i, i + n, false);
                 i += n;
             }
         }
     }
-    Some(Joined { shadow, cuts })
+    let dst_len = shadow.len();
+    Some((
+        shadow,
+        ShadowStep {
+            segments,
+            src_len: line.len(),
+            dst_len,
+        },
+    ))
+}
+
+#[inline]
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+#[inline]
+fn parse_hex_u8(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_val(hi)? << 4) | hex_val(lo)?)
+}
+
+#[inline]
+fn parse_hex_u16(b: &[u8]) -> Option<u16> {
+    if b.len() < 4 {
+        return None;
+    }
+    Some(
+        ((hex_val(b[0])? as u16) << 12)
+            | ((hex_val(b[1])? as u16) << 8)
+            | ((hex_val(b[2])? as u16) << 4)
+            | (hex_val(b[3])? as u16),
+    )
+}
+
+/// Attempts to decode a `%XX` (or valid multi-byte UTF-8 `%XX...`) sequence at
+/// `bytes[i]`, returning `(decoded_char, consumed_src_bytes)`.
+fn decode_percent_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    if i + 2 >= bytes.len() || bytes[i] != b'%' {
+        return None;
+    }
+    let b0 = parse_hex_u8(bytes[i + 1], bytes[i + 2])?;
+    if b0 < 0x80 {
+        return Some((b0 as char, 3));
+    }
+    let expected = if b0 & 0xE0 == 0xC0 {
+        2
+    } else if b0 & 0xF0 == 0xE0 {
+        3
+    } else if b0 & 0xF8 == 0xF0 {
+        4
+    } else {
+        return None;
+    };
+    if i + expected * 3 > bytes.len() {
+        return None;
+    }
+    let mut buf = [0u8; 4];
+    buf[0] = b0;
+    for (k, slot) in buf.iter_mut().enumerate().take(expected).skip(1) {
+        let off = i + k * 3;
+        if bytes[off] != b'%' {
+            return None;
+        }
+        *slot = parse_hex_u8(bytes[off + 1], bytes[off + 2])?;
+    }
+    let s = std::str::from_utf8(&buf[..expected]).ok()?;
+    let ch = s.chars().next()?;
+    (ch.len_utf8() == expected).then_some((ch, expected * 3))
+}
+
+/// Attempts to decode a JSON `\uXXXX` escape (including UTF-16 surrogate pairs)
+/// at `bytes[i]`, returning `(decoded_char, consumed_src_bytes)`.
+fn decode_json_unicode_at(bytes: &[u8], i: usize) -> Option<(char, usize)> {
+    if i + 5 >= bytes.len() || bytes[i] != b'\\' || bytes[i + 1] != b'u' {
+        return None;
+    }
+    let code = parse_hex_u16(&bytes[i + 2..i + 6])?;
+    if (0xD800..=0xDBFF).contains(&code) {
+        if i + 11 < bytes.len() && bytes[i + 6] == b'\\' && bytes[i + 7] == b'u' {
+            let low = parse_hex_u16(&bytes[i + 8..i + 12])?;
+            if (0xDC00..=0xDFFF).contains(&low) {
+                let scalar = 0x10000 + (((code as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                return char::from_u32(scalar).map(|ch| (ch, 12));
+            }
+        }
+        return None;
+    }
+    char::from_u32(code as u32).map(|ch| (ch, 6))
+}
+
+/// Fast check before allocating: does `src` contain at least one decodable
+/// `%XX` or `\uXXXX` sequence?
+fn has_decodable_escape(src: &str) -> bool {
+    let bytes = src.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.contains(&b'\\') {
+        return false;
+    }
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && decode_percent_at(bytes, i).is_some() {
+            return true;
+        }
+        if bytes[i] == b'\\' && decode_json_unicode_at(bytes, i).is_some() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Single linear pass decoding `%XX` and `\uXXXX` escapes with exact offset
+/// mapping. Returns `None` when `src` contains no decodable escape.
+fn decode_escapes_step(src: &str) -> Option<(String, ShadowStep)> {
+    if !has_decodable_escape(src) {
+        return None;
+    }
+    let bytes = src.as_bytes();
+    let mut dst = String::with_capacity(src.len());
+    let mut segments = Vec::new();
+    let mut i = 0;
+    let mut plain_start = 0;
+    while i < bytes.len() {
+        let decoded = if bytes[i] == b'%' {
+            decode_percent_at(bytes, i)
+        } else if bytes[i] == b'\\' {
+            decode_json_unicode_at(bytes, i)
+        } else {
+            None
+        };
+        if let Some((ch, consumed)) = decoded {
+            if plain_start < i {
+                let dst_start = dst.len();
+                dst.push_str(&src[plain_start..i]);
+                push_identity_segment(&mut segments, dst_start, plain_start, i, false);
+            }
+            let dst_start = dst.len();
+            dst.push(ch);
+            segments.push(ShadowSegment {
+                dst_start,
+                src_start: i,
+                src_end: i + consumed,
+                identity: false,
+                is_piece: false,
+            });
+            i += consumed;
+            plain_start = i;
+        } else {
+            i += src[i..].chars().next().map_or(1, char::len_utf8);
+        }
+    }
+    if plain_start < src.len() {
+        let dst_start = dst.len();
+        dst.push_str(&src[plain_start..]);
+        push_identity_segment(&mut segments, dst_start, plain_start, src.len(), false);
+    }
+    let dst_len = dst.len();
+    Some((
+        dst,
+        ShadowStep {
+            segments,
+            src_len: src.len(),
+            dst_len,
+        },
+    ))
+}
+
+/// Builds the unified [`ShadowView`] for `line` by composing optional same-line
+/// quoted literal joining and up to [`MAX_DECODE_PASSES`] bounded passes of
+/// URL percent-decoding and JSON Unicode unescaping.
+///
+/// Returns `None` when no transform applies, so plain lines allocate nothing
+/// and incur only fast byte checks.
+fn build_shadow_view(line: &str) -> Option<ShadowView> {
+    let mut steps = Vec::new();
+    let mut current: Option<String> = None;
+    let mut has_join = false;
+    let mut has_decoding = false;
+
+    if let Some((joined, step)) = join_quoted_literals_step(line) {
+        steps.push(step);
+        current = Some(joined);
+        has_join = true;
+    }
+
+    for _ in 0..MAX_DECODE_PASSES {
+        let src = current.as_deref().unwrap_or(line);
+        let Some((decoded, step)) = decode_escapes_step(src) else {
+            break;
+        };
+        steps.push(step);
+        current = Some(decoded);
+        has_decoding = true;
+    }
+
+    current.map(|shadow| ShadowView {
+        shadow,
+        steps,
+        has_join,
+        has_decoding,
+    })
 }
 
 /// Every credential on `line`, from both tables, as (name, span, bytes kept).
@@ -1951,6 +2425,102 @@ fn jwt_spans(
         let end = jwt_run_end(bytes, at);
         jwt_in_run(line, at, end, boundary, &mut spans);
         at = end;
+    }
+    spans
+}
+
+/// Structural detector for Discord bot tokens (`<p1>.<p2>.<p3>`):
+/// - `p1`: 24..=28 URL-safe base64 chars starting with `M`, `N`, or `O`
+///   (base64 of a Discord snowflake ID)
+/// - `p2`: 6 URL-safe base64 chars (timestamp)
+/// - `p3`: 27..=38 URL-safe base64 chars (HMAC)
+/// - At least one ASCII digit across the token to reject dotted CamelCase
+///   identifiers.
+fn discord_bot_token_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !(is_jwt_b64url_byte(bytes[at]) || bytes[at] == b'.') {
+            at += 1;
+            continue;
+        }
+        let mut end = at;
+        while end < bytes.len() && (is_jwt_b64url_byte(bytes[end]) || bytes[end] == b'.') {
+            end += 1;
+        }
+        let trimmed_end = at + line[at..end].trim_end_matches('.').len();
+        if trimmed_end > at && (starts_a_token(line, at) || boundary(at)) {
+            let run = &line[at..trimmed_end];
+            let mut parts = run.split('.');
+            if let (Some(p1), Some(p2), Some(p3), None) =
+                (parts.next(), parts.next(), parts.next(), parts.next())
+                && (24..=28).contains(&p1.len())
+                && matches!(p1.as_bytes().first(), Some(b'M' | b'N' | b'O'))
+                && p2.len() == 6
+                && (27..=38).contains(&p3.len())
+                && run.bytes().any(|b| b.is_ascii_digit())
+            {
+                spans.push(at..trimmed_end);
+            }
+        }
+        at = end;
+    }
+    spans
+}
+
+/// Structural detector for Telegram bot tokens (`<8..10 digits>:<35 URL-safe chars>`).
+///
+/// Accepts both a standard token boundary before the numeric bot ID and the
+/// `bot` URL path prefix (`https://api.telegram.org/bot<id>:<token>/...`).
+/// Requires mixed upper and lower ASCII letters in the 35-character secret so
+/// Unix timestamps followed by lowercase identifiers or hex hashes are ignored.
+fn telegram_bot_token_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut pos = 0;
+    while let Some(rel) = line[pos..].find(':') {
+        let colon = pos + rel;
+        pos = colon + 1;
+
+        let mut id_start = colon;
+        while id_start > 0 && bytes[id_start - 1].is_ascii_digit() {
+            id_start -= 1;
+        }
+        let id_len = colon - id_start;
+        if !(8..=10).contains(&id_len) {
+            continue;
+        }
+        let has_bot_prefix = id_start >= 3
+            && bytes[id_start - 3..id_start].eq_ignore_ascii_case(b"bot")
+            && (starts_a_token(line, id_start - 3) || boundary(id_start - 3));
+        if !(starts_a_token(line, id_start) || boundary(id_start) || has_bot_prefix) {
+            continue;
+        }
+
+        let sec_start = colon + 1;
+        let mut sec_end = sec_start;
+        while sec_end < bytes.len() && is_jwt_b64url_byte(bytes[sec_end]) {
+            sec_end += 1;
+        }
+        if sec_end - sec_start != 35 {
+            continue;
+        }
+        let sec = &bytes[sec_start..sec_end];
+        let has_upper = sec.iter().any(u8::is_ascii_uppercase);
+        let has_lower = sec.iter().any(u8::is_ascii_lowercase);
+        if has_upper && has_lower {
+            spans.push(id_start..sec_end);
+            pos = sec_end;
+        }
     }
     spans
 }
@@ -3939,15 +4509,15 @@ pub fn find_secret_with_options(line: &str, options: ScanOptions) -> Option<Secr
             redacted: redact(&line[span], keep),
         });
     }
-    // Nothing on the original line. A secret split across literals exists
-    // only in the joined copy, and only when the match itself crosses.
-    let joined = join_quoted_literals(line)?;
-    let boundary = |p: usize| joined.is_piece_start(p);
-    detections_at(&joined.shadow, &boundary, options)
-        .find(|(_, span, _)| joined.crosses(span))
+    // Nothing on the original line. Scan the unified shadow view (same-line
+    // quoted joins and bounded URL/JSON decoding).
+    let shadow = build_shadow_view(line)?;
+    let boundary = |p: usize| shadow.is_piece_start(p);
+    detections_at(&shadow.shadow, &boundary, options)
+        .find(|(_, span, _)| shadow.accepts(span))
         .map(|(name, span, keep)| SecretMatch {
             name,
-            redacted: redact(&joined.shadow[span], keep),
+            redacted: redact(&shadow.shadow[span], keep),
         })
 }
 
@@ -4096,17 +4666,17 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
         }
         hits.push((span, keep, false));
     }
-    let joined = join_quoted_literals(text);
-    if let Some(joined) = &joined {
-        let boundary = |p: usize| joined.is_piece_start(p);
-        for (name, span, keep) in detections_at(&joined.shadow, &boundary, options) {
-            if !joined.crosses(&span) {
+    let shadow = build_shadow_view(text);
+    if let Some(shadow) = &shadow {
+        let boundary = |p: usize| shadow.is_piece_start(p);
+        for (name, span, keep) in detections_at(&shadow.shadow, &boundary, options) {
+            if !shadow.accepts(&span) {
                 continue;
             }
             if let Some(tally) = tally.as_deref_mut() {
                 tally.kinds.insert(name);
             }
-            match joined.orig_range(&span) {
+            match shadow.orig_range(&span) {
                 Some(orig) if orig.end <= text.len() => hits.push((orig, keep, true)),
                 // A span that cannot be placed on the line is still a
                 // credential: redact the line whole rather than leave it.
@@ -4161,8 +4731,10 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
         }
         let start = start.max(copied);
         out.push_str(&text[copied..start]);
-        match &joined {
-            Some(joined) if on_copy => out.push_str(&redact(&joined.joined_text(start, end), keep)),
+        match &shadow {
+            Some(shadow) if on_copy => {
+                out.push_str(&redact(shadow.shadow_text(start, end), keep));
+            }
             _ => out.push_str(&redact(&text[start..end], keep)),
         }
         copied = end;
@@ -4183,17 +4755,20 @@ pub fn contains_secret(text: &str) -> bool {
 pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
     text.lines().any(|line| {
         detections(line, options).next().is_some()
-            || join_quoted_literals(line).is_some_and(|joined| {
-                let boundary = |p: usize| joined.is_piece_start(p);
-                detections_at(&joined.shadow, &boundary, options)
-                    .any(|(_, span, _)| joined.crosses(&span))
+            || build_shadow_view(line).is_some_and(|shadow| {
+                let boundary = |p: usize| shadow.is_piece_start(p);
+                detections_at(&shadow.shadow, &boundary, options)
+                    .any(|(_, span, _)| shadow.accepts(&span))
             })
     })
 }
 
 /// redact keeps the identifying prefix and hides the rest.
 fn redact(token: &str, keep: usize) -> String {
-    let keep = keep.min(token.len());
+    let mut keep = keep.min(token.len());
+    while keep > 0 && !token.is_char_boundary(keep) {
+        keep -= 1;
+    }
     format!("{}… ({} chars)", &token[..keep], token.len())
 }
 

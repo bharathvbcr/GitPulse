@@ -78,7 +78,8 @@ describe("AgentsView", () => {
     expect(source).toContain("createBoardAgents");
     expect(source).toContain("board.start()");
     expect(source).toContain("board.stop()");
-    expect(source).toContain('globalSurface === "agents"');
+    expect(source).toMatch(/let\s*\{\s*active\s*=\s*true\s*\}/);
+    expect(source).toContain("if (!active) return;");
   });
 
   it("uses the workspace plate so native text keeps its color", () => {
@@ -113,7 +114,7 @@ describe("AgentsView", () => {
     // ft-0ff882a6: a raw one-second setInterval kept waking the renderer
     // while the window was hidden.
     expect(source).not.toMatch(/\bsetInterval\(/);
-    expect(source).toContain("const stopClock = createAdaptiveTimer(() => {");
+    expect(source).toMatch(/const stopClock = surface\.createAdaptiveTimer\(/);
   });
 
   it("wires onopenTask on the embedded AgentInbox to requestTaskOpen", () => {

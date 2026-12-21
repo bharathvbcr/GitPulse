@@ -8,16 +8,16 @@
     "public_key_base64": "11qYAYKxCrfVS/7TyWQHOg7hcvPapiMlrwIaaPcHURo="
   },
   "devmap": {
-    "canonical_payload": "waylode-sidecar-manifest-v1\ntool=devmap\nversion=v0.3.0\ndevmap_store_schema=42\ndc_store_schema=11\nworkbench_schema=19\nasset=aarch64-apple-darwin|devmap-cli-aarch64-apple-darwin.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-apple-darwin.tar.xz|79791c29bd19c43c3cf592467b2f8f7b5dfa29c6660036b6b457838d56547d25\nasset=aarch64-unknown-linux-gnu|devmap-cli-aarch64-unknown-linux-gnu.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-unknown-linux-gnu.tar.xz|355f455d1676d8550de9378da4c05115a88a85636f891d88e2bd45d65ea30daa\nasset=x86_64-apple-darwin|devmap-cli-x86_64-apple-darwin.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-apple-darwin.tar.xz|0d8c6164faf1a5c01e9d9659622f0c7787bd77bc2cef9fca462909ca6ad18b7e\nasset=x86_64-pc-windows-msvc|devmap-cli-x86_64-pc-windows-msvc.zip|zip|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-pc-windows-msvc.zip|3a67400e5995188d739367d7050b1235da245d7639f9822b05812dea00473409\nasset=x86_64-unknown-linux-gnu|devmap-cli-x86_64-unknown-linux-gnu.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.xz|309970aa3434e6ca451fbd656695d8029ef3c25c7f5e8f6d50ad2adacfca26a2\n",
-    "canonical_payload_sha256": "4f0abde9ec21903c80bf47d877d8ec67e3773ec0743c00f9b70fbc480224c2ba",
+    "canonical_payload": "waylode-sidecar-manifest-v1\ntool=devmap\nversion=v0.3.0\ndevmap_store_schema=42\ndc_store_schema=12\nworkbench_schema=20\nasset=aarch64-apple-darwin|devmap-cli-aarch64-apple-darwin.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-apple-darwin.tar.xz|79791c29bd19c43c3cf592467b2f8f7b5dfa29c6660036b6b457838d56547d25\nasset=aarch64-unknown-linux-gnu|devmap-cli-aarch64-unknown-linux-gnu.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-aarch64-unknown-linux-gnu.tar.xz|355f455d1676d8550de9378da4c05115a88a85636f891d88e2bd45d65ea30daa\nasset=x86_64-apple-darwin|devmap-cli-x86_64-apple-darwin.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-apple-darwin.tar.xz|0d8c6164faf1a5c01e9d9659622f0c7787bd77bc2cef9fca462909ca6ad18b7e\nasset=x86_64-pc-windows-msvc|devmap-cli-x86_64-pc-windows-msvc.zip|zip|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-pc-windows-msvc.zip|3a67400e5995188d739367d7050b1235da245d7639f9822b05812dea00473409\nasset=x86_64-unknown-linux-gnu|devmap-cli-x86_64-unknown-linux-gnu.tar.xz|tar.xz|https://github.com/bharathvbcr/DevCouncil/releases/download/v0.3.0/devmap-cli-x86_64-unknown-linux-gnu.tar.xz|309970aa3434e6ca451fbd656695d8029ef3c25c7f5e8f6d50ad2adacfca26a2\n",
+    "canonical_payload_sha256": "e1b0dd5056b5164885fce822685c82b07fe6d7353dbe6041e00cb27b611bb538",
     "manifest": {
       "schema_version": 1,
       "tool": "devmap",
       "version": "v0.3.0",
       "devmap_store_schema": 42,
-      "dc_store_schema": 11,
-      "workbench_schema": 19,
-      "signature": "qJqTcSLbUdAVrcxIhN+FdXTSxuy8mzZHgOReE6MaLnhx4eYsLIV6WQ4BBZMvwkmEbn07o4e97Giki3BnJwb7DQ==",
+      "dc_store_schema": 12,
+      "workbench_schema": 20,
+      "signature": "Q8ne3/wWucalhe2FEMfF6DaJv7FJOrKgqSkGx3q/jGdvrhfRGYr+OzwespBuR8LgXClaaHPXH+PrGK8aenGWCw==",
       "assets": [
         {
           "target": "aarch64-apple-darwin",
@@ -58,16 +58,16 @@
     }
   },
   "manvi": {
-    "canonical_payload": "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.3\ndevmap_store_schema=42\ndc_store_schema=11\nworkbench_schema=19\nasset=aarch64-apple-darwin|manvi-v0.1.3-darwin-arm64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-darwin-arm64|02e574ced48a73870e5f83f0928152b263ed3fb13f14a6b9b23c9e6652b26b30\nasset=aarch64-unknown-linux-musl|manvi-v0.1.3-linux-arm64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-linux-arm64|1b2c34e7be14e1260549803fa1dc9711c52c1bedabd9dfc4113a48aad7cd3282\nasset=x86_64-apple-darwin|manvi-v0.1.3-darwin-amd64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-darwin-amd64|ec525e5856177afdd6e6842abae7eeb2cde4a1d041a5c6ce56d2ee6c7f6363b6\nasset=x86_64-unknown-linux-musl|manvi-v0.1.3-linux-amd64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-linux-amd64|26c6fa4f85ed7797cfa181b4f556c005e81c24ea69d6f4eb2d46b367272c3c42\n",
-    "canonical_payload_sha256": "c7bbbc478925311e0516ed9d1acffa48ca0188b39dd7bc845bc1e7500a5b9c8e",
+    "canonical_payload": "waylode-sidecar-manifest-v1\ntool=manvi\nversion=v0.1.3\ndevmap_store_schema=42\ndc_store_schema=12\nworkbench_schema=20\nasset=aarch64-apple-darwin|manvi-v0.1.3-darwin-arm64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-darwin-arm64|02e574ced48a73870e5f83f0928152b263ed3fb13f14a6b9b23c9e6652b26b30\nasset=aarch64-unknown-linux-musl|manvi-v0.1.3-linux-arm64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-linux-arm64|1b2c34e7be14e1260549803fa1dc9711c52c1bedabd9dfc4113a48aad7cd3282\nasset=x86_64-apple-darwin|manvi-v0.1.3-darwin-amd64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-darwin-amd64|ec525e5856177afdd6e6842abae7eeb2cde4a1d041a5c6ce56d2ee6c7f6363b6\nasset=x86_64-unknown-linux-musl|manvi-v0.1.3-linux-amd64|raw|https://github.com/bharathvbcr/Manvi/releases/download/v0.1.3/manvi-v0.1.3-linux-amd64|26c6fa4f85ed7797cfa181b4f556c005e81c24ea69d6f4eb2d46b367272c3c42\n",
+    "canonical_payload_sha256": "50907f64491a800a27534a5135612c26cebb34c5e070cb0eb5611be95e5c1849",
     "manifest": {
       "schema_version": 1,
       "tool": "manvi",
       "version": "v0.1.3",
       "devmap_store_schema": 42,
-      "dc_store_schema": 11,
-      "workbench_schema": 19,
-      "signature": "rCb8HC/Wr6yOCoIdvrWSgRMFSPZV70Nmu1fyOSzq5OBU3mkQk5qU3ayw+k2imSrDR91GrnXUIlsa++wxaVWgBg==",
+      "dc_store_schema": 12,
+      "workbench_schema": 20,
+      "signature": "kkw36P/g53WEPdMYhuJisX/Q4unV4upLWyrALnR3AsDLBZQGRaFztDB4SS4NcMsZGUhkdtLcYJMP+GpYi3bQDg==",
       "assets": [
         {
           "target": "aarch64-apple-darwin",

@@ -3,12 +3,14 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  autosquashRebasePlan,
   moveRebaseItem,
   rebasePlanProblem,
   seedRebasePlan,
   shouldReseed,
   shouldSeed,
   type PlannerAction,
+  type PlannerItem,
   type RebaseRangeCommit,
 } from "./planner";
 import planCases from "./planCases.json";
@@ -149,5 +151,95 @@ describe("moveRebaseItem", () => {
     expect(moveRebaseItem(items, 2, 1)).toBe(items);
     expect(moveRebaseItem(items, -1, 1)).toBe(items);
     expect(moveRebaseItem(items, 99, -1)).toBe(items);
+  });
+});
+
+describe("autosquashRebasePlan", () => {
+  const item = (id: string, summary: string, action: PlannerAction = "Pick"): PlannerItem => ({
+    id,
+    summary,
+    action,
+  });
+
+  it("reorders fixup! and squash! commits after their target and preserves relative order of earlier folds", () => {
+    const input = [
+      item("11111111aaaa", "feat: auth"),
+      item("22222222bbbb", "docs: readme"),
+      item("33333333cccc", "fixup! feat: auth"),
+      item("44444444dddd", "squash! feat: auth"),
+      item("55555555eeee", " fixup!  docs: readme"),
+    ];
+    const out = autosquashRebasePlan(input);
+    expect(out.map((c) => [c.id, c.action])).toEqual([
+      ["11111111aaaa", "Pick"],
+      ["33333333cccc", "Fixup"],
+      ["44444444dddd", "Squash"],
+      ["22222222bbbb", "Pick"],
+      ["55555555eeee", "Fixup"],
+    ]);
+    expect(rebasePlanProblem(out)).toBeNull();
+    // Does not mutate input
+    expect(input.map((c) => [c.id, c.action])).toEqual([
+      ["11111111aaaa", "Pick"],
+      ["22222222bbbb", "Pick"],
+      ["33333333cccc", "Pick"],
+      ["44444444dddd", "Pick"],
+      ["55555555eeee", "Pick"],
+    ]);
+  });
+
+  it("handles chained fixup!/squash! prefixes and matches earliest prior commit", () => {
+    const input = [
+      item("aaaa0001", "feat: login"),
+      item("aaaa0002", "feat: login v2"),
+      item("aaaa0003", "fixup! feat: login"),
+      item("aaaa0004", "chore: lint"),
+      item("aaaa0005", "squash! fixup! feat: login"),
+      item("aaaa0006", "fixup! fixup! feat: login"),
+    ];
+    const out = autosquashRebasePlan(input);
+    expect(out.map((c) => [c.id, c.action])).toEqual([
+      ["aaaa0001", "Pick"],
+      ["aaaa0003", "Fixup"],
+      ["aaaa0005", "Squash"],
+      ["aaaa0006", "Fixup"],
+      ["aaaa0002", "Pick"],
+      ["aaaa0004", "Pick"],
+    ]);
+    expect(rebasePlanProblem(out)).toBeNull();
+  });
+
+  it("matches OID prefix targets as well as subject prefix targets", () => {
+    const input = [
+      item("deadbeef1234567890", "refactor: parser"),
+      item("cafebabe0987654321", "test: parser"),
+      item("000011112222333344", "fixup! deadbeef"),
+      item("999988887777666655", "squash! test: par"),
+    ];
+    const out = autosquashRebasePlan(input);
+    expect(out.map((c) => [c.id, c.action])).toEqual([
+      ["deadbeef1234567890", "Pick"],
+      ["000011112222333344", "Fixup"],
+      ["cafebabe0987654321", "Pick"],
+      ["999988887777666655", "Squash"],
+    ]);
+    expect(rebasePlanProblem(out)).toBeNull();
+  });
+
+  it("leaves unmatched fixup!/squash! commits in place as Pick so the plan remains valid", () => {
+    const input = [
+      item("c1000000", "fixup! nonexistent target"),
+      item("c2000000", "feat: real commit"),
+      item("c3000000", "squash! future commit"),
+      item("c4000000", "future commit"),
+    ];
+    const out = autosquashRebasePlan(input);
+    expect(out.map((c) => [c.id, c.action])).toEqual([
+      ["c1000000", "Pick"],
+      ["c2000000", "Pick"],
+      ["c3000000", "Pick"],
+      ["c4000000", "Pick"],
+    ]);
+    expect(rebasePlanProblem(out)).toBeNull();
   });
 });

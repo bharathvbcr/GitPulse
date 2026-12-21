@@ -8,6 +8,7 @@ export type InstallKind =
   | "windows_nsis"
   | "windows_msi"
   | "linux_app_image"
+  | "linux_headless_suite"
   | "package_managed_deb"
   | "package_managed_rpm"
   | "mac_os_translocated"
