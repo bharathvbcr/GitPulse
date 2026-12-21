@@ -4507,9 +4507,9 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             .set("HOME", &empty_home)
             .set("PATH", &empty_path)
             .set("WAYLODE_DEVCOUNCIL_ROOT", &missing_checkout)
-            .unset("GITPULSE_DEVCOUNCIL_ROOT")
-            .unset("WAYLODE_DEVMAP_BIN")
-            .unset("GITPULSE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVCOUNCIL_ROOT")
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
             .invalidating(crate::tool_config::invalidate_cache);
 
         let status = resolve_status(ExternalTool::Devmap);
@@ -4585,9 +4585,9 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
             .set("HOME", &fake_home)
             .set("PATH", &fake_bin)
             .set("WAYLODE_DEVCOUNCIL_ROOT", &checkout)
-            .unset("GITPULSE_DEVCOUNCIL_ROOT")
-            .unset("WAYLODE_DEVMAP_BIN")
-            .unset("GITPULSE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVCOUNCIL_ROOT")
+            .remove("WAYLODE_DEVMAP_BIN")
+            .remove("GITPULSE_DEVMAP_BIN")
             .invalidating(crate::tool_config::invalidate_cache);
 
         let status = resolve_status(ExternalTool::Devmap);

@@ -595,6 +595,15 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             if let Err(error) = storage::hygiene::global::start_scheduler() {
                 log::error!("Cleaner scheduler failed to start: {error}", error = error.message());
             }
+            match idle_trim::start_runtime_resource_reaper() {
+                Ok(reaper) => {
+                    use tauri::Manager as _;
+                    app.manage(reaper);
+                }
+                Err(error) => {
+                    log::warn!(target: "desktop", "runtime resource reaper did not start: {error}");
+                }
+            }
             if let Err(e) = desktop::install_menu(app.handle()) {
                 log::error!(target: "setup", "menu installation failed: {e}");
                 return Err(e.into());
@@ -1246,6 +1255,10 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
                 if let Some(primary) = UNIX_INSTANCE_PRIMARY.get() {
                     primary.shutdown();
                 }
+                if let Some(reaper) = app.try_state::<idle_trim::RuntimeResourceReaper>() {
+                    reaper.stop();
+                }
+                let _ = devmap::serve::clear_mcp_client_pool();
                 teardown::run(&app.state::<terminal::TerminalSessions>());
                 // No Mavi agent outlives the app that shows it.
                 mavi::stop_all(&app.state::<mavi::MaviState>());

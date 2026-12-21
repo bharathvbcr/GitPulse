@@ -47,6 +47,16 @@ pub const HIBERNATED_CADENCE_MS: u64 = 20_000;
 /// steady-state wakeups by ~67% compared to [`CADENCE_MS`].
 pub const CALM_ACTIVE_CADENCE_MS: u64 = 6_000;
 
+/// Duration a launch burst or lease-directory activity keeps the sampler at
+/// normal ([`CADENCE_MS`]) cadence so newly spawned agents or builds are
+/// observed promptly before `procscan` sees their child PIDs.
+pub const LAUNCH_BURST_WAKE_WINDOW: Duration = Duration::from_secs(10);
+
+/// Maximum interval between lightweight `stat(2)` mtime checks on the build
+/// lease directory while sleeping in a relaxed cadence, so out-of-process
+/// `waylode-hook` lease acquisitions wake the sampler promptly.
+const LEASE_MTIME_POLL_INTERVAL: Duration = Duration::from_secs(1);
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SleepMode {
     Normal,
@@ -75,8 +85,9 @@ fn sleep_mode(
     active_work: bool,
     awake_active: bool,
     governor_clear: bool,
+    launch_burst: bool,
 ) -> SleepMode {
-    if awake_active || !governor_clear {
+    if awake_active || !governor_clear || launch_burst {
         SleepMode::Normal
     } else if !hibernated_requested {
         if active_work {
@@ -92,6 +103,15 @@ fn sleep_mode(
 }
 
 static APP_HIBERNATED: AtomicBool = AtomicBool::new(false);
+static LAUNCH_BURST_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+fn launch_burst_now_ms() -> u64 {
+    static EPOCH: OnceLock<Instant> = OnceLock::new();
+    let elapsed = EPOCH.get_or_init(Instant::now).elapsed().as_millis();
+    u64::try_from(elapsed)
+        .unwrap_or(u64::MAX - 1)
+        .saturating_add(1)
+}
 
 fn wake_signal() -> &'static (Mutex<u64>, Condvar) {
     static SIGNAL: OnceLock<(Mutex<u64>, Condvar)> = OnceLock::new();
@@ -103,6 +123,45 @@ pub(crate) fn notify_wake() {
     let mut gen = lock.lock().unwrap_or_else(PoisonError::into_inner);
     *gen = gen.wrapping_add(1);
     cvar.notify_all();
+}
+
+/// Wakes the host-load sampler immediately and holds it at normal
+/// ([`CADENCE_MS`]) cadence for [`LAUNCH_BURST_WAKE_WINDOW`] (10 s).
+///
+/// Called on launch admission and PTY launch setup so burst launches do not
+/// wait for an idle sleep interval before the sampler observes the new child
+/// processes. Expires automatically so the sampler returns to `VisibleIdle`
+/// or `HibernatedIdle` when no active work materializes.
+pub fn notify_launch_burst() {
+    notify_launch_burst_for(LAUNCH_BURST_WAKE_WINDOW);
+}
+
+fn notify_launch_burst_for(window: Duration) {
+    let window_ms = u64::try_from(window.as_millis()).unwrap_or(u64::MAX);
+    let deadline = launch_burst_now_ms().saturating_add(window_ms);
+    LAUNCH_BURST_UNTIL_MS.fetch_max(deadline, Ordering::SeqCst);
+    notify_wake();
+}
+
+fn launch_burst_active() -> bool {
+    LAUNCH_BURST_UNTIL_MS.load(Ordering::Acquire) > launch_burst_now_ms()
+}
+
+#[cfg(unix)]
+fn lease_dir_mtime(dir: &Path) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+    let lease_root = super::lease::lease_dir(dir);
+    let root_mtime = std::fs::metadata(&lease_root)
+        .ok()
+        .and_then(|m| m.modified().ok());
+    let queue_mtime = std::fs::metadata(lease_root.join(super::lease::QUEUE_DIR))
+        .ok()
+        .and_then(|m| m.modified().ok());
+    (root_mtime, queue_mtime)
+}
+
+#[cfg(not(unix))]
+fn lease_dir_mtime(_dir: &Path) -> (Option<std::time::SystemTime>, Option<std::time::SystemTime>) {
+    (None, None)
 }
 
 /// Updates whether the main WebView is hibernated. When hibernated and idle,
@@ -693,6 +752,15 @@ pub struct SamplerOptions {
     pub awake_active: Box<dyn Fn() -> bool + Send>,
     /// Whether active managed runs, builds, or launched agents are running.
     pub active_work: ActiveWorkCheck,
+    /// Whether a launch-burst wake window is currently active, holding the
+    /// sampler at normal cadence during startup. Defaults to `false` in
+    /// [`SamplerOptions::new`] so isolated test samplers are not affected by
+    /// parallel `governor::admit` calls; [`start_app`] wires it to the global
+    /// atomic deadline updated by [`notify_launch_burst`].
+    pub launch_burst: Box<dyn Fn() -> bool + Send>,
+    /// How long lease-directory mtime changes hold the sampler in normal
+    /// cadence. Defaults to [`LAUNCH_BURST_WAKE_WINDOW`].
+    pub(crate) launch_burst_window: Duration,
     /// Test seam to supply a deterministic [`Sensor`] (e.g. [`super::sensor::ReplaySensor`])
     /// so hibernation/App Nap tests do not depend on the live host's current VM pressure.
     #[cfg(test)]
@@ -735,6 +803,8 @@ impl SamplerOptions {
             hibernated: Box::new(|| APP_HIBERNATED.load(Ordering::Acquire)),
             awake_active: Box::new(crate::desktop::awake::is_session_active),
             active_work: Box::new(move |procs| active_work_present(&lease_dir, procs)),
+            launch_burst: Box::new(|| false),
+            launch_burst_window: LAUNCH_BURST_WAKE_WINDOW,
             #[cfg(test)]
             sensor_factory: None,
             #[cfg(test)]
@@ -834,6 +904,7 @@ pub fn start_app(mut options: SamplerOptions) -> Result<StopHandle, String> {
     // 15 s, which a sampler started by a test or a second process must not.
     let probe = super::exec_probe::start();
     options.watch_webcontent = true;
+    options.launch_burst = Box::new(launch_burst_active);
     let relief_dir = options.dir.clone();
     options.relief = Some(Box::new(move || {
         super::relief::Relief::os(relief_dir.clone())
@@ -1175,6 +1246,8 @@ fn run(shared: &Shared, options: &SamplerOptions) {
     let mut drops_seen: u64 = 0;
     let mut last_drop: Option<Instant> = None;
     let mut last_webcontent: Option<Instant> = None;
+    let mut last_lease_mtime = lease_dir_mtime(&shared.dir);
+    let mut lease_burst_until: Option<Instant> = None;
     *shared
         .previous_boot
         .lock()
@@ -1186,6 +1259,13 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             .0
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let current_lease_mtime = lease_dir_mtime(&shared.dir);
+        if current_lease_mtime != last_lease_mtime {
+            last_lease_mtime = current_lease_mtime;
+            lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+        }
+        let tick_launch_burst = (options.launch_burst)()
+            || lease_burst_until.is_some_and(|until| Instant::now() < until);
         let mut tick_problems = problems.clone();
         let enabled = (options.enabled)();
         let awake_active = (options.awake_active)();
@@ -1289,6 +1369,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     active_work,
                     awake_active,
                     last_governor_clear,
+                    tick_launch_burst,
                 );
                 let nap_allowed = mode != SleepMode::Normal;
                 if !activity_checked {
@@ -1335,6 +1416,7 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                     active_work,
                     awake_active,
                     last_governor_clear,
+                    tick_launch_burst,
                 );
                 let nap_allowed = mode != SleepMode::Normal;
                 if !activity_checked {
@@ -1465,11 +1547,14 @@ fn run(shared: &Shared, options: &SamplerOptions) {
         // supervisor clears its record only when the body returns.
         crate::supervisor::note_recovered(SUBSYSTEM);
 
+        let post_launch_burst = (options.launch_burst)()
+            || lease_burst_until.is_some_and(|until| Instant::now() < until);
         let post_mode = sleep_mode(
             hibernated_requested,
             tick_active_work,
             awake_active,
             governor_clear,
+            post_launch_burst,
         );
         let nap_sleep = post_mode != SleepMode::Normal;
         if !nap_sleep && (enabled || awake_active) && !activity.engaged {
@@ -1480,10 +1565,12 @@ fn run(shared: &Shared, options: &SamplerOptions) {
             was_hibernated_idle = true;
             let sleep_cadence = post_mode.cadence(cadence, calm_active_cadence, hibernated_cadence);
             let deadline = Instant::now() + sleep_cadence;
+            let lease_poll = cadence.min(LEASE_MTIME_POLL_INTERVAL);
             let (lock, cvar) = wake_signal();
             let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
             while !shared.stop.load(Ordering::Acquire)
                 && *guard == wake_gen
+                && !(options.launch_burst)()
                 && (post_mode == SleepMode::VisibleIdle || (options.hibernated)())
                 && !(options.awake_active)()
             {
@@ -1491,8 +1578,15 @@ fn run(shared: &Shared, options: &SamplerOptions) {
                 if now >= deadline {
                     break;
                 }
+                let current_lease_mtime = lease_dir_mtime(&shared.dir);
+                if current_lease_mtime != last_lease_mtime {
+                    last_lease_mtime = current_lease_mtime;
+                    lease_burst_until = Some(Instant::now() + options.launch_burst_window);
+                    break;
+                }
+                let wait_for = (deadline - now).min(lease_poll);
                 let (next_guard, _) = cvar
-                    .wait_timeout(guard, deadline - now)
+                    .wait_timeout(guard, wait_for)
                     .unwrap_or_else(PoisonError::into_inner);
                 guard = next_guard;
             }
@@ -3366,7 +3460,7 @@ mod tests {
     #[test]
     fn visible_idle_uses_calm_cadence_fresh_and_wakes_immediately_on_active_work() {
         assert_eq!(
-            sleep_mode(false, false, false, true),
+            sleep_mode(false, false, false, true, false),
             SleepMode::VisibleIdle
         );
         assert_eq!(
@@ -3451,5 +3545,194 @@ mod tests {
         );
 
         sampler.stop();
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
+    #[test]
+    fn notify_launch_burst_holds_normal_mode_before_procscan_and_expires_to_idle() {
+        assert_eq!(
+            sleep_mode(true, false, false, true, true),
+            SleepMode::Normal
+        );
+        assert_eq!(
+            sleep_mode(false, false, false, true, true),
+            SleepMode::Normal
+        );
+        assert_eq!(
+            sleep_mode(true, false, false, true, false),
+            SleepMode::HibernatedIdle
+        );
+
+        let dir = tempfile::tempdir().unwrap();
+        let burst_until_ms = Arc::new(AtomicU64::new(0));
+        let burst_read = burst_until_ms.clone();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.awake_active = Box::new(|| false);
+        options.active_work = Box::new(|_| false);
+        options.launch_burst =
+            Box::new(move || burst_read.load(Ordering::Acquire) > launch_burst_now_ms());
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached_hibernated_idle =
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+            });
+        assert!(
+            reached_hibernated_idle,
+            "hibernated 0-work sampler must relax to HIBERNATED_CADENCE_MS: {:?}",
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .map(|sn| sn.cadence_ms)
+        );
+
+        // Trigger a 400 ms launch burst while active_work remains false (no child PID observed yet).
+        let wake_start = Instant::now();
+        burst_until_ms.store(launch_burst_now_ms().saturating_add(400), Ordering::SeqCst);
+        notify_wake();
+
+        let woke_to_normal = crate::test_support::wait_until(Duration::from_secs(3), || {
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .is_some_and(|sn| sn.cadence_ms == 80)
+        });
+        assert!(
+            woke_to_normal,
+            "launch burst must wake hibernated sampler to SleepMode::Normal even with active_work=false"
+        );
+        assert!(
+            wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
+            "burst wake took {:?}, expected immediate wake",
+            wake_start.elapsed()
+        );
+
+        // Once the burst window expires with no active work, the sampler must
+        // automatically return to HibernatedIdle.
+        let returned_to_idle = crate::test_support::wait_until(Duration::from_secs(5), || {
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+        });
+        assert!(
+            returned_to_idle,
+            "sampler must return to HibernatedIdle after launch burst expires: {:?}",
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .map(|sn| sn.cadence_ms)
+        );
+
+        sampler.stop();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn lease_directory_activity_wakes_hibernated_sampler_from_idle_cadence() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut options = SamplerOptions::new(dir.path().to_path_buf());
+        options.cadence = Duration::from_millis(80);
+        options.calm_active_cadence = Duration::from_millis(4_000);
+        options.hibernated_cadence = Duration::from_millis(HIBERNATED_CADENCE_MS);
+        options.hibernated = Box::new(|| true);
+        options.awake_active = Box::new(|| false);
+        options.active_work = Box::new(|_| false);
+        options.launch_burst = Box::new(|| false);
+        options.launch_burst_window = Duration::from_millis(400);
+        options.thresholds = Box::new(|| {
+            use super::super::thresholds::{InputMode, Thresholds};
+            let mut t = Thresholds::default();
+            t.swap.mode = InputMode::Off;
+            t.compressor_segments.mode = InputMode::Off;
+            t.load.mode = InputMode::Off;
+            t.thermal.mode = InputMode::Off;
+            t.battery.mode = InputMode::Off;
+            t.disk.mode = InputMode::Off;
+            t.disk_guard.fill.mode = InputMode::Off;
+            t.disk_guard.coverage.mode = InputMode::Off;
+            t
+        });
+        options.sensor_factory = Some(Box::new(|_| {
+            Box::new(super::super::sensor::ReplaySensor::new(vec![HostSample {
+                pressure: Reading::Value(Level::Normal),
+                ..HostSample::default()
+            }]))
+        }));
+
+        let sampler = start(options).unwrap();
+        let reached_hibernated_idle =
+            crate::test_support::wait_until(Duration::from_secs(10), || {
+                sampler
+                    .status()
+                    .and_then(|s| s.snapshot)
+                    .is_some_and(|sn| sn.cadence_ms == HIBERNATED_CADENCE_MS as u32)
+            });
+        assert!(
+            reached_hibernated_idle,
+            "hibernated sampler must reach HIBERNATED_CADENCE_MS before lease activity"
+        );
+
+        // Simulate an out-of-process `waylode-hook` creating a lease ticket in `<dir>/leases/queue/`.
+        let wake_start = Instant::now();
+        let lease_queue =
+            super::super::lease::lease_dir(dir.path()).join(super::super::lease::QUEUE_DIR);
+        std::fs::create_dir_all(&lease_queue).unwrap();
+        std::fs::write(lease_queue.join("1-99999.json"), "{}").unwrap();
+
+        let woke_on_lease = crate::test_support::wait_until(Duration::from_secs(3), || {
+            sampler
+                .status()
+                .and_then(|s| s.snapshot)
+                .is_some_and(|sn| sn.cadence_ms == 80)
+        });
+        assert!(
+            woke_on_lease,
+            "out-of-process lease directory activity must wake hibernated sampler to normal cadence"
+        );
+        assert!(
+            wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
+            "lease wake took {:?}, expected prompt wake well below 20s HibernatedIdle",
+            wake_start.elapsed()
+        );
+
+        sampler.stop();
+    }
+
+    #[test]
+    fn notify_launch_burst_updates_global_atomic_deadline() {
+        let before = LAUNCH_BURST_UNTIL_MS.load(Ordering::Acquire);
+        notify_launch_burst_for(Duration::from_millis(50));
+        let after = LAUNCH_BURST_UNTIL_MS.load(Ordering::Acquire);
+        assert!(
+            after >= before && after > launch_burst_now_ms().saturating_sub(50),
+            "notify_launch_burst must advance the atomic wake deadline"
+        );
     }
 }

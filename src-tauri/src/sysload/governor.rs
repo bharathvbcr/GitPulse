@@ -1889,6 +1889,7 @@ pub fn admit_anyway(confirm: &dyn Fn(&str, &str) -> bool) -> Result<String, Stri
 /// pressure binds and a person has not said otherwise. Every decision that
 /// is not "ungoverned" is recorded in the ledger.
 pub fn admit(site: Site, repo_path: &str) -> Result<Admitted, Refused> {
+    super::sampler::notify_launch_burst();
     let report = report();
     // A process the governor does not govern, or a switched-off governor, does
     // not count sessions either.
