@@ -5337,10 +5337,12 @@ fn plan_remaining_lanes(
     plan_batches_from_report(remaining, oid_to_indices, report)
 }
 
-/// Lightweight post-plan invariant validator ensuring every directed dependency edge
-/// (`"a_calls_b"` / `"b_calls_a"`) places the callee in a strictly earlier compatible
-/// batch than the caller. Fails closed if an older `devmap-serve` binary or a regressed
-/// vendor sync ever returns an inverted batch order.
+/// Lightweight post-plan invariant validator ensuring every unmarked directed dependency
+/// edge (`"a_calls_b"` / `"b_calls_a"`) places the callee in a strictly earlier compatible
+/// batch than the caller, and every intentionally broken cycle back-edge (`cycle_break_edge`)
+/// still keeps callee and caller in distinct batches. Fails closed if an older `devmap-serve`
+/// binary or a regressed vendor sync ever returns an inverted unmarked batch order or a
+/// same-batch cycle collision.
 fn validate_dependency_batch_order(
     report: &devmap_query::MergeQueuePlanReport,
 ) -> Result<(), String> {
@@ -5358,6 +5360,13 @@ fn validate_dependency_batch_order(
             _ => continue,
         };
         match (target_batch.get(callee), target_batch.get(caller)) {
+            (Some(&callee_batch), Some(&caller_batch)) if edge.cycle_break_edge => {
+                if callee_batch == caller_batch {
+                    return Err(format!(
+                        "merge-queue plan violated dependency order: cycle-break edge between callee `{callee}` and caller `{caller}` placed both in batch {callee_batch}; falling back to FIFO order"
+                    ));
+                }
+            }
             (Some(&callee_batch), Some(&caller_batch)) if callee_batch < caller_batch => {}
             (Some(&callee_batch), Some(&caller_batch)) => {
                 return Err(format!(
@@ -11427,6 +11436,7 @@ qa = "require_full_suite"
                     caller_callee_edges: vec![],
                     merge_tree_paths: vec![],
                     dependency_direction: Some(direction.to_string()),
+                    cycle_break_edge: false,
                 }],
                 advisory_links: vec![],
                 compatible_batches: vec![
@@ -11464,6 +11474,312 @@ qa = "require_full_suite"
                 planned.degraded_reason
             );
         }
+    }
+
+    #[test]
+    fn plan_batches_from_report_accepts_marked_cycle_break_edge_and_preserves_parallel_lanes() {
+        let cyc_a = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string();
+        let cyc_c = "cccccccccccccccccccccccccccccccccccccccc".to_string();
+        let cyc_b = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".to_string();
+        let ind_1 = "1111111111111111111111111111111111111111".to_string();
+        let ind_2 = "2222222222222222222222222222222222222222".to_string();
+
+        let make_edge =
+            |target_a: &str, target_b: &str, direction: &str, cycle_break_edge: bool| {
+                devmap_query::MergeQueueConflictEdge {
+                    target_a: target_a.to_string(),
+                    target_b: target_b.to_string(),
+                    relation: "caller_callee_1hop".to_string(),
+                    direct_symbol_overlap: 0,
+                    path_add_add_collisions: 0,
+                    caller_callee_links: 1,
+                    git_merge_tree_conflict: false,
+                    direct_symbols: vec![],
+                    added_path_collisions: vec![],
+                    caller_callee_edges: vec![],
+                    merge_tree_paths: vec![],
+                    dependency_direction: Some(direction.to_string()),
+                    cycle_break_edge,
+                }
+            };
+
+        // 3-node cycle: cyc_c calls cyc_a (unmarked, batch 0 < batch 1),
+        //               cyc_b calls cyc_c (unmarked, batch 1 < batch 2),
+        //               cyc_a calls cyc_b (marked cycle_break_edge, batch 2 != batch 0).
+        // Plus two unrelated lanes (ind_1, ind_2) that batch in parallel in batch 0.
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 5,
+            targets_analyzed: 5,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![
+                ind_1.clone(),
+                ind_2.clone(),
+                cyc_a.clone(),
+                cyc_c.clone(),
+                cyc_b.clone(),
+            ],
+            conflict_matrix: vec![
+                make_edge(&cyc_c, &cyc_a, "a_calls_b", false),
+                make_edge(&cyc_b, &cyc_c, "a_calls_b", false),
+                make_edge(&cyc_a, &cyc_b, "a_calls_b", true),
+            ],
+            advisory_links: vec![],
+            compatible_batches: vec![
+                devmap_query::CompatibleBatch {
+                    batch_index: 0,
+                    targets: vec![ind_1.clone(), ind_2.clone(), cyc_a.clone()],
+                    max_risk_score: 50,
+                    total_risk_score: 60,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 1,
+                    targets: vec![cyc_c.clone()],
+                    max_risk_score: 40,
+                    total_risk_score: 40,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 2,
+                    targets: vec![cyc_b.clone()],
+                    max_risk_score: 40,
+                    total_risk_score: 40,
+                },
+            ],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(ind_1, vec![0]);
+        oid_to_indices.insert(ind_2, vec![1]);
+        oid_to_indices.insert(cyc_a, vec![2]);
+        oid_to_indices.insert(cyc_c, vec![3]);
+        oid_to_indices.insert(cyc_b, vec![4]);
+
+        let planned = plan_batches_from_report(&[0, 1, 2, 3, 4], oid_to_indices, report);
+        assert!(
+            planned.plan_applied,
+            "verified 3-node cycle with marked cycle_break_edge must be accepted, got degraded_reason: {:?}",
+            planned.degraded_reason
+        );
+        assert!(planned.degraded_reason.is_none());
+        assert_eq!(planned.groups, vec![vec![0, 1, 2], vec![3], vec![4]]);
+    }
+
+    #[test]
+    fn plan_batches_from_report_rejects_same_batch_cycle_break_edge() {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone(), callee_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: true,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec![caller_oid.clone(), callee_oid.clone()],
+                max_risk_score: 50,
+                total_risk_score: 100,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "same-batch cycle-break edge must fail closed to FIFO"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("cycle-break edge") && r.contains("batch 0")),
+            "expected same-batch cycle-break diagnostic, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
+    fn plan_batches_from_report_rejects_missing_callee_on_marked_cycle_break_edge() {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: true,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![devmap_query::CompatibleBatch {
+                batch_index: 0,
+                targets: vec![caller_oid.clone()],
+                max_risk_score: 50,
+                total_risk_score: 50,
+            }],
+        };
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, report);
+        assert!(
+            !planned.plan_applied,
+            "missing callee on marked cycle-break edge must fail closed to FIFO"
+        );
+        assert!(
+            planned
+                .degraded_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("missing from compatible_batches")),
+            "expected missing-callee diagnostic, got: {:?}",
+            planned.degraded_reason
+        );
+    }
+
+    #[test]
+    fn plan_batches_from_report_legacy_json_without_cycle_break_edge_defaults_false_and_fails_closed(
+    ) {
+        let caller_oid = "1111111111111111111111111111111111111111".to_string();
+        let callee_oid = "2222222222222222222222222222222222222222".to_string();
+
+        let report = devmap_query::MergeQueuePlanReport {
+            index_state: devmap_query::IndexState::Ready,
+            recovery_action: None,
+            source_freshness: devmap_query::SourceFreshness::default(),
+            status: "conflicts".to_string(),
+            verified: true,
+            csr_graph_available: true,
+            csr_generation: Some(1),
+            base_head_sha: None,
+            degraded_reason: None,
+            diagnostic_note: None,
+            has_conflicts: Some(true),
+            targets_requested: 2,
+            targets_analyzed: 2,
+            truncated: false,
+            targets: vec![],
+            recommended_order: vec![caller_oid.clone(), callee_oid.clone()],
+            conflict_matrix: vec![devmap_query::MergeQueueConflictEdge {
+                target_a: caller_oid.clone(),
+                target_b: callee_oid.clone(),
+                relation: "caller_callee_1hop".to_string(),
+                direct_symbol_overlap: 0,
+                path_add_add_collisions: 0,
+                caller_callee_links: 1,
+                git_merge_tree_conflict: false,
+                direct_symbols: vec![],
+                added_path_collisions: vec![],
+                caller_callee_edges: vec![],
+                merge_tree_paths: vec![],
+                dependency_direction: Some("a_calls_b".to_string()),
+                cycle_break_edge: false,
+            }],
+            advisory_links: vec![],
+            compatible_batches: vec![
+                devmap_query::CompatibleBatch {
+                    batch_index: 0,
+                    targets: vec![caller_oid.clone()],
+                    max_risk_score: 28,
+                    total_risk_score: 28,
+                },
+                devmap_query::CompatibleBatch {
+                    batch_index: 1,
+                    targets: vec![callee_oid.clone()],
+                    max_risk_score: 73,
+                    total_risk_score: 73,
+                },
+            ],
+        };
+
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        value["conflict_matrix"][0]
+            .as_object_mut()
+            .expect("edge object")
+            .remove("cycle_break_edge");
+        let decoded: devmap_query::MergeQueuePlanReport = serde_json::from_value(value)
+            .expect("deserialize legacy report without cycle_break_edge");
+        assert!(!decoded.conflict_matrix[0].cycle_break_edge);
+
+        let mut oid_to_indices = HashMap::new();
+        oid_to_indices.insert(caller_oid, vec![0]);
+        oid_to_indices.insert(callee_oid, vec![1]);
+
+        let planned = plan_batches_from_report(&[0, 1], oid_to_indices, decoded);
+        assert!(
+            !planned.plan_applied,
+            "legacy report without cycle_break_edge must still fail closed on inverted edge"
+        );
+        assert_eq!(planned.groups, vec![vec![0, 1]]);
     }
 
     #[test]
