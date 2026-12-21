@@ -4613,6 +4613,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &'a str,
         commits: &'a [String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Vec<&'a str> {
         let mut argv = vec!["git", subcommand];
         if no_commit {
@@ -4622,6 +4623,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
             // is pinned to `true` process-wide, but saying `--no-edit` here
             // makes the intent explicit in the line the gate judges.
             argv.push("--no-edit");
+            // `-x` appends `(cherry picked from commit <sha>)` to the commit
+            // message; only valid when cherry-picking and recording a commit.
+            if subcommand == "cherry-pick" && record_origin {
+                argv.push("-x");
+            }
         }
         for commit in commits {
             argv.push(commit.as_str());
@@ -4652,6 +4658,11 @@ Unset the local override with `git config --local --unset-all user.name` and \
 
     /// Replays `commits` onto the current branch.
     ///
+    /// When `record_origin` is true, passes `-x` so git appends
+    /// `(cherry picked from commit <sha>)` to each resulting commit message.
+    /// Combining `record_origin` with `no_commit` is rejected rather than
+    /// silently dropping provenance.
+    ///
     /// A conflict leaves the repository parked mid-cherry-pick, which is a
     /// legitimate outcome rather than a corruption: `repo_op` detects it and
     /// the banner offers continue/skip/abort. The error therefore reports the
@@ -4661,8 +4672,12 @@ Unset the local override with `git config --local --unset-all user.name` and \
         repo_path: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "cherry-pick", commits, no_commit)
+        if record_origin && no_commit {
+            return Err("Cannot record cherry-pick origin (-x) together with --no-commit".into());
+        }
+        Self::replay(repo_path, "cherry-pick", commits, no_commit, record_origin)
     }
 
     /// Records the inverse of `commits` as new commits. Same parked-on-conflict
@@ -4672,7 +4687,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         commits: &[String],
         no_commit: bool,
     ) -> Result<String, CommandError> {
-        Self::replay(repo_path, "revert", commits, no_commit)
+        Self::replay(repo_path, "revert", commits, no_commit, false)
     }
 
     fn replay(
@@ -4680,6 +4695,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         subcommand: &str,
         commits: &[String],
         no_commit: bool,
+        record_origin: bool,
     ) -> Result<String, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::validate_replay_commits(commits)?;
@@ -4693,7 +4709,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         if !no_commit {
             Self::refuse_fixture_identity(&repo, false)?;
         }
-        let argv = Self::replay_argv(subcommand, commits, no_commit);
+        let argv = Self::replay_argv(subcommand, commits, no_commit, record_origin);
         git_text(&repo, &argv[1..])
     }
 
@@ -8119,7 +8135,7 @@ mod tests {
         assert_refused(
             dir.path(),
             "cherry-pick",
-            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false),
+            GitWriter::cherry_pick(repo, std::slice::from_ref(&side), false, false),
         );
         assert_refused(
             dir.path(),
@@ -8181,7 +8197,7 @@ mod tests {
         let repo = dir.path().to_str().unwrap();
         GitWriter::create_tag(repo, "light", None, None, false, None)
             .expect("a lightweight tag has no tagger");
-        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true)
+        GitWriter::cherry_pick(repo, std::slice::from_ref(&side), true, false)
             .expect("--no-commit records nothing");
         git_ok(dir.path(), &["reset", "-q", "--hard"]);
         git_ok(dir.path(), &["switch", "-q", "-c", "behind", "main~1"]);
@@ -10032,6 +10048,83 @@ mod tests {
         .trim()
         .parse()
         .unwrap()
+    }
+
+    #[test]
+    fn replay_argv_emits_origin_flag_only_for_cherry_pick_commits() {
+        let commits = vec!["1111111".to_string(), "2222222".to_string()];
+
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, true),
+            vec![
+                "git",
+                "cherry-pick",
+                "--no-edit",
+                "-x",
+                "1111111",
+                "2222222"
+            ]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, false, false),
+            vec!["git", "cherry-pick", "--no-edit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("cherry-pick", &commits, true, true),
+            vec!["git", "cherry-pick", "--no-commit", "1111111", "2222222"]
+        );
+        assert_eq!(
+            GitWriter::replay_argv("revert", &commits, false, true),
+            vec!["git", "revert", "--no-edit", "1111111", "2222222"]
+        );
+    }
+
+    #[test]
+    fn cherry_pick_rejects_record_origin_combined_with_no_commit() {
+        let (dir, _base, commits) = feature_ahead_of_main(1);
+        let repo = dir.path().to_str().unwrap();
+        let err = GitWriter::cherry_pick(repo, &commits, true, true)
+            .expect_err("record_origin with no_commit must be rejected");
+        assert!(
+            err.message().contains("-x") && err.message().contains("--no-commit"),
+            "unexpected error message: {}",
+            err.message()
+        );
+    }
+
+    #[test]
+    fn cherry_pick_with_record_origin_writes_trailer_and_replays_batch_oldest_first() {
+        let (dir, base, commits) = feature_ahead_of_main(3);
+        let repo = dir.path().to_str().unwrap();
+        // Switch back to main at `base` so all 3 feature commits can be replayed cleanly.
+        crate::test_support::git_in(dir.path(), &["checkout", "-q", "main"]);
+        assert_eq!(head_oid(&dir), base);
+
+        GitWriter::cherry_pick(repo, &commits, false, true)
+            .expect("oldest-first batch cherry-pick with -x should land cleanly");
+
+        let replayed: Vec<String> = git_text(
+            dir.path(),
+            &["rev-list", "--reverse", &format!("{base}..HEAD")],
+        )
+        .unwrap()
+        .lines()
+        .map(str::to_string)
+        .collect();
+        assert_eq!(replayed.len(), 3);
+
+        for (index, (replayed_oid, source_oid)) in replayed.iter().zip(commits.iter()).enumerate() {
+            let body = git_text(dir.path(), &["log", "-1", "--format=%B", replayed_oid]).unwrap();
+            let expected_trailer = format!("(cherry picked from commit {source_oid})");
+            assert!(
+                body.contains(&expected_trailer),
+                "commit {index} missing origin trailer {expected_trailer:?}: {body:?}"
+            );
+            assert!(
+                dir.path().join(format!("f{index:02}.txt")).exists(),
+                "expected file f{index:02}.txt from commit {index}"
+            );
+        }
     }
 
     /// The modal plans from the newest 12 graph rows. On a branch 20 commits

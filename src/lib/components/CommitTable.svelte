@@ -52,6 +52,12 @@
     scrollTopForNewFilter,
     scrollTopForSteppedCommit,
   } from "../graph/currentCommit";
+  import {
+    applyCommitSelection,
+    orderedReplayCommitIds,
+    pruneCommitSelection,
+    type SelectionModifiers,
+  } from "../graph/commitSelection";
   import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
   import {
     clampGraphScrollLeft,
@@ -484,6 +490,20 @@
   let currentId = $derived(
     resolveCurrentCommitId(repoSelectedId, graphSelectedId, $graphStore.rows),
   );
+  let selectedCommitIds = $state<ReadonlySet<string>>(new Set());
+  let selectionAnchorId = $state<string | null>(null);
+  let orderedSelectedCommitIds = $derived(
+    selectedCommitIds.size > 1
+      ? orderedReplayCommitIds(filteredRows, selectedCommitIds)
+      : [],
+  );
+
+  function clearMultiSelection() {
+    if (selectedCommitIds.size > 0 || selectionAnchorId !== null) {
+      selectedCommitIds = new Set();
+      selectionAnchorId = null;
+    }
+  }
 
   function selectedId(): string | null {
     return currentId;
@@ -624,7 +644,7 @@
     graphPanning = false;
   }
 
-  function activateRow(row: VisualCommitRow) {
+  function activateRow(row: VisualCommitRow, modifiers?: SelectionModifiers) {
     if (row.supernode) {
       const path = $repoStore.currentPath;
       if (!path) return;
@@ -636,6 +656,15 @@
       );
       return;
     }
+    const next = applyCommitSelection(
+      { selectedIds: selectedCommitIds, anchorId: selectionAnchorId },
+      filteredRows,
+      row.id,
+      modifiers,
+      currentId,
+    );
+    selectedCommitIds = next.selectedIds;
+    selectionAnchorId = next.anchorId;
     repoStore.selectHistoryCommit(row.id);
   }
 
@@ -648,7 +677,13 @@
     // clicking anywhere along a branch's closing line selects that commit.
     // Supernode pill hits expand the collapsed span in-place.
     const hit = hitAt(e.clientX, e.clientY);
-    if (hit) activateRow(hit.row);
+    if (hit) {
+      activateRow(hit.row, {
+        shiftKey: e.shiftKey,
+        metaKey: e.metaKey,
+        ctrlKey: e.ctrlKey,
+      });
+    }
   }
 
   /**
@@ -841,6 +876,7 @@
         : Math.max(0, Math.min(filteredRows.length - 1, currentIndex + delta));
     const nextRow = filteredRows[nextIndex];
     if (!nextRow) return false;
+    clearMultiSelection();
     repoStore.selectHistoryCommit(nextRow.id);
     if (scrollEl) {
       const nextScrollTop = scrollTopForSteppedCommit({
@@ -875,6 +911,11 @@
       const target = event.target as HTMLElement | null;
       const tag = target?.tagName;
       if (target?.isContentEditable || tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (event.key === "Escape" && selectedCommitIds.size > 1) {
+        clearMultiSelection();
+        event.preventDefault();
+        return;
+      }
       const hit = keymapStore.resolve(event, "view:history", macos);
       if (hit?.kind === "action") {
         if (hit.action === "git.graph_next" && stepCommitSelection(1)) {
@@ -978,6 +1019,39 @@
     showGithubAvatars;
     graphCache.invalidate();
     schedulePaint();
+  });
+
+  // Clear stale multi-selection when the repository or filter changes, and
+  // prune IDs that disappear after a graph reload (e.g. post-replay refresh).
+  let selectionRepoPath: string | null | undefined;
+  let selectionFilterSignature = "";
+  $effect(() => {
+    const path = $currentRepoPath;
+    const signature = listFilterSignature;
+    const rows = filteredRows;
+    untrack(() => {
+      if (
+        selectionRepoPath !== undefined &&
+        (path !== selectionRepoPath || signature !== selectionFilterSignature)
+      ) {
+        clearMultiSelection();
+      }
+      selectionRepoPath = path;
+      selectionFilterSignature = signature;
+      if (selectedCommitIds.size > 0 || selectionAnchorId !== null) {
+        const pruned = pruneCommitSelection(
+          { selectedIds: selectedCommitIds, anchorId: selectionAnchorId },
+          rows,
+        );
+        if (
+          pruned.selectedIds !== selectedCommitIds ||
+          pruned.anchorId !== selectionAnchorId
+        ) {
+          selectedCommitIds = pruned.selectedIds;
+          selectionAnchorId = pruned.anchorId;
+        }
+      }
+    });
   });
 
   // Ask GitHub who the loaded authors are: debounced, and only when the rows,
@@ -1149,11 +1223,13 @@
             timestampStyle={$interfaceStore.timestampStyle}
             refs={refsByCommit.get(row.id) ?? []}
             isSelected={currentId === row.id}
+            isMultiSelected={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id)}
+            batchReplayCommitIds={selectedCommitIds.size > 1 && selectedCommitIds.has(row.id) ? orderedSelectedCommitIds : []}
             mergeTarget={closeTargetById.get(row.id) ?? null}
             onFocusRow={(element, keyboardVisible) =>
               handleRowFocus(row, element, keyboardVisible)}
             onBlurRow={handleRowBlur}
-            onSelect={() => activateRow(row)}
+            onSelect={(modifiers) => activateRow(row, modifiers)}
             suspect={suspectByCommit.get(row.id) ?? null}
             onExpandRun={(runId) => {
               const path = $repoStore.currentPath;

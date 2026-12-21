@@ -6098,3 +6098,36 @@ describe("a push the secret scan refused", () => {
     expect(offer).toContain('{ label: "Push anyway", onClick: async () => (await again()).ok }');
   });
 });
+
+describe("repoStore.cherryPick recordOrigin and batch replay forwarding", () => {
+  it("forwards recordOrigin=false by default and recordOrigin=true with multi-commit arrays to cmd_cherry_pick", async () => {
+    const calls: Array<Record<string, unknown> | undefined> = [];
+    const { store } = makeStore(
+      makeInvoke({
+        cmd_cherry_pick: async (_cmd, args) => {
+          calls.push(args);
+          return { policy: null, output: "" } as never;
+        },
+      }),
+    );
+    await store.openRepo("/r/a");
+
+    await store.cherryPick(["aaa1111"]);
+    await store.cherryPick(["aaa1111", "bbb2222", "ccc3333"], false, true);
+
+    expect(calls).toEqual([
+      {
+        repoPath: "/r/a",
+        commits: ["aaa1111"],
+        noCommit: false,
+        recordOrigin: false,
+      },
+      {
+        repoPath: "/r/a",
+        commits: ["aaa1111", "bbb2222", "ccc3333"],
+        noCommit: false,
+        recordOrigin: true,
+      },
+    ]);
+  });
+});
