@@ -176,7 +176,7 @@ export function dirSizeBytes(dir) {
  */
 export function summarizeNs(samples) {
   const sorted = [...samples].sort((a, b) => a - b);
-  const pct = (q) => {
+  const pct = (/** @type {number} */ q) => {
     const idx = Math.min(sorted.length - 1, Math.round((sorted.length - 1) * q));
     return sorted[idx];
   };
@@ -697,7 +697,7 @@ export function renderFleetMarkdown(report) {
     `- **Paid accounts required**: \`0\` (local free/OSS tools only)`,
     `- **Selected competitor tool**: \`${selectedTool}\`${fallbackNote}`,
     `- **Detected local OSS tools**: ${report.methodology.tools_detected
-      .map((t) => {
+      .map((/** @type {ReturnType<typeof discoverFleetOssTools>[number]} */ t) => {
         const status = t.version ? t.version : "not installed / not measured";
         const compat = t.plain_git_compatible === false ? "; excluded non-Git VCS" : "";
         return `\`${t.id}\` (${status}${compat})`;
@@ -709,8 +709,8 @@ export function renderFleetMarkdown(report) {
   ];
   for (const [name, row] of Object.entries(report.rows)) {
     const r = /** @type {any} */ (row);
-    const ms = (v) => (typeof v === "number" ? (v / 1e6).toFixed(2) : "—");
-    const num = (v, d = 1) => (typeof v === "number" ? v.toFixed(d) : "—");
+    const ms = (/** @type {unknown} */ v) => (typeof v === "number" ? (v / 1e6).toFixed(2) : "—");
+    const num = (/** @type {unknown} */ v, d = 1) => (typeof v === "number" ? v.toFixed(d) : "—");
     lines.push(
       `| \`${name}\` | ${r.n} | ${ms(r.min_ns)} | ${ms(r.p95_ns)} | ${ms(r.metrics?.noise_floor_ns)} | ${r.counters?.setup_steps ?? "—"} | ${r.counters?.landed_branches ?? "—"} | ${r.counters?.lost_or_conflicting_work ?? "—"} | ${r.counters?.collisions_caught_before_landing ?? "—"} | ${num(r.metrics?.cpu_ms, 2)} | ${num(r.metrics?.rss_kib, 0)} | ${num(r.metrics?.disk_bytes, 0)} |`,
     );
@@ -850,9 +850,10 @@ export function main(argv) {
         diskSamples.push(res.disk_bytes);
         lastResult = res;
       }
+      if (!lastResult) throw new Error(`--rounds must be at least 1, got ${opts.rounds}`);
 
       const sum = summarizeNs(samplesNs);
-      const medianOf = (arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
+      const medianOf = (/** @type {number[]} */ arr) => [...arr].sort((a, b) => a - b)[Math.floor(arr.length / 2)];
       rows[`competitor_${toolSlug}_${scale}_branches`] = {
         ...sum,
         time_gated: false,

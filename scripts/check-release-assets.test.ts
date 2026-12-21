@@ -29,7 +29,6 @@ import {
   expectedHeadlessBundleNames,
   expectedHeadlessCliNames,
   expectedInstallerNames,
-  expectedPublishedArtifactNames,
   expectedSignatureNames,
   expectedStagedNames,
   expectedSuiteArchiveNames,
