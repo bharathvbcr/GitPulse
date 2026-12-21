@@ -121,6 +121,116 @@ fn cli_binary_radar_runs_on_inert_unapproved_repo_and_exits_10_on_peer_ref_confl
 }
 
 #[test]
+fn stale_peer_pr_conflicts_with_synthetic_merge_but_passes_on_detached_pr_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path().join("ci-synthetic-merge");
+    std::fs::create_dir_all(&repo).unwrap();
+
+    run_git(&repo, &["init", "-q", "-b", "main"]);
+    run_git(&repo, &["config", "user.name", "Waylode CI"]);
+    run_git(&repo, &["config", "user.email", "ci@waylode.local"]);
+    let old_main = commit_file(&repo, "shared.txt", "base\n", "initial main");
+    commit_file(&repo, "unrelated.txt", "orig\n", "add unrelated file");
+    let base_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+    assert_ne!(old_main, base_sha);
+
+    // Stale open peer PR #301 branched from base_sha and editing shared.txt.
+    run_git(&repo, &["checkout", "-q", "-b", "pr-301", &base_sha]);
+    commit_file(&repo, "shared.txt", "peer pr 301 edit\n", "pr 301");
+    run_git(&repo, &["update-ref", "refs/waylode/pr/301/head", "HEAD"]);
+
+    // Advance main with a conflicting edit to shared.txt (so PR #301 is now stale).
+    run_git(&repo, &["checkout", "-q", "main"]);
+    commit_file(&repo, "shared.txt", "advanced main edit\n", "advance main");
+
+    // Active PR #302 branched from base_sha and only editing unrelated.txt.
+    run_git(&repo, &["checkout", "-q", "-b", "feat/pr-302", &base_sha]);
+    let pr_302_head = commit_file(&repo, "unrelated.txt", "pr 302 unrelated edit\n", "pr 302");
+
+    // Build a synthetic merge commit (analogous to GitHub's refs/pull/302/merge)
+    // combining advanced main with PR #302.
+    run_git(&repo, &["checkout", "-q", "-b", "synthetic-merge", "main"]);
+    run_git(
+        &repo,
+        &[
+            "merge",
+            "-q",
+            "--no-ff",
+            "feat/pr-302",
+            "-m",
+            "synthetic refs/pull/302/merge",
+        ],
+    );
+    let synthetic_merge_sha = run_git(&repo, &["rev-parse", "HEAD"]);
+
+    let bin = env!("CARGO_BIN_EXE_waylode-worktree");
+
+    // 1. Checking out the synthetic merge commit in detached HEAD triggers a
+    //    false-positive ODB collision on shared.txt against stale peer PR #301.
+    run_git(&repo, &["checkout", "-q", "--detach", &synthetic_merge_sha]);
+    let merge_scan = Command::new(bin)
+        .args([
+            "--json",
+            "radar",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--branch",
+            "feat/pr-302",
+            "--peer-ref",
+            "refs/waylode/pr/301/head",
+            "--fail-on",
+            "odb",
+        ])
+        .output()
+        .expect("run radar on synthetic merge commit");
+    assert_eq!(
+        merge_scan.status.code(),
+        Some(10),
+        "expected false-positive exit 10 on synthetic merge commit, stdout={}, stderr={}",
+        String::from_utf8_lossy(&merge_scan.stdout),
+        String::from_utf8_lossy(&merge_scan.stderr)
+    );
+    let merge_parsed: serde_json::Value =
+        serde_json::from_slice(&merge_scan.stdout).expect("valid radar JSON");
+    assert_eq!(merge_parsed["ok"], serde_json::json!(false));
+    assert_eq!(merge_parsed["collision"], serde_json::json!(true));
+    assert_eq!(merge_parsed["failed_layers"], serde_json::json!(["odb"]));
+
+    // 2. Checking out PR #302's actual head commit in detached HEAD compares PR
+    //    head trees directly and passes cleanly with exit 0.
+    run_git(&repo, &["checkout", "-q", "--detach", &pr_302_head]);
+    let head_scan = Command::new(bin)
+        .args([
+            "--json",
+            "radar",
+            "--repo",
+            repo.to_str().unwrap(),
+            "--branch",
+            "feat/pr-302",
+            "--peer-ref",
+            "refs/waylode/pr/301/head",
+            "--fail-on",
+            "odb",
+        ])
+        .output()
+        .expect("run radar on detached PR head");
+    assert_eq!(
+        head_scan.status.code(),
+        Some(0),
+        "expected exit 0 on detached PR head, stdout={}, stderr={}",
+        String::from_utf8_lossy(&head_scan.stdout),
+        String::from_utf8_lossy(&head_scan.stderr)
+    );
+    let head_parsed: serde_json::Value =
+        serde_json::from_slice(&head_scan.stdout).expect("valid radar JSON");
+    assert_eq!(head_parsed["ok"], serde_json::json!(true));
+    assert_eq!(
+        head_parsed["radar"]["odb_merge_conflicts"],
+        serde_json::json!([])
+    );
+}
+
+#[test]
 fn publisher_builds_check_run_and_falls_back_to_commit_status() {
     let remote = GitHubRepoRef {
         host: "github.com".to_string(),

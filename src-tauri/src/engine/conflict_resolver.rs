@@ -14,13 +14,14 @@
 //!   - Key-disjoint structured manifests (`.json`, `.toml`).
 //!   - Additive non-overlapping lockfiles (`Cargo.lock`, `package-lock.json`, `yarn.lock`).
 //! - **Tier 2 (DevMap symbol-disjoint source files)**:
-//!   - Queries top-level DevMap [`devmap_extract::model::Span`] ranges for the
+//!   - Queries DevMap [`devmap_extract::model::Span`] ranges (including nested
+//!     members inside containers such as `impl`, `class`, and `mod`) for the
 //!     base file and verifies exact `content_hash` parity via
 //!     [`devmap_extract::source_identity`].
-//!   - Confirms `ours` and `theirs` edit strictly disjoint top-level symbols
-//!     (optionally combined with an additive import block or distinct appended
-//!     top-level symbol declarations) with no preamble edits or shared signature
-//!     changes.
+//!   - Confirms `ours` and `theirs` edit strictly disjoint symbols with no
+//!     ancestor-descendant relationship (optionally combined with an additive
+//!     import block or distinct appended top-level symbol declarations) with no
+//!     container header, shared signature, or inter-member preamble edits.
 //!   - Synthesizes the merged text and verifies it is marker-free via
 //!     [`crate::diff::conflict::ConflictResolver::validate_marker_free`].
 
@@ -141,13 +142,24 @@ pub fn resolve_conflict_file_with_reason(
         return unresolved("Non-UTF-8 file cannot be deterministically auto-resolved");
     };
 
-    let resolved = try_tier1(key, base, ours, theirs)
-        .or_else(|| try_tier2_devmap(repo, &key.path, base, ours, theirs));
+    let resolved = match try_tier1(key, base, ours, theirs) {
+        Some(res) => Ok(res),
+        None => try_tier2_devmap(repo, &key.path, base, ours, theirs),
+    };
 
-    let Some((merged, tier)) = resolved else {
-        return unresolved(
-            "Overlapping or ambiguous edits (not eligible for Tier 1 mechanical or Tier 2 symbol-disjoint merge)",
-        );
+    let (merged, tier) = match resolved {
+        Ok(res) => res,
+        Err(Tier2Failure::DevMapCliFailed(detail)) => {
+            return unresolved(&format!("Tier 2 DevMap CLI fallback failed: {detail}"));
+        }
+        Err(Tier2Failure::InvalidOrStaleSpans(detail)) => {
+            return unresolved(&format!("Tier 2 DevMap symbol spans unavailable: {detail}"));
+        }
+        Err(Tier2Failure::NotIndexable | Tier2Failure::OverlappingOrAmbiguous) => {
+            return unresolved(
+                "Overlapping or ambiguous edits (not eligible for Tier 1 mechanical or Tier 2 symbol-disjoint merge)",
+            );
+        }
     };
 
     if merged.len() > MAX_PROPOSAL_FILE_BYTES {
@@ -640,155 +652,341 @@ fn merge_json_value(
     Some(serde_json::Value::Object(merged))
 }
 
-#[derive(Debug, Clone)]
-struct ParsedTomlDoc {
-    section_order: Vec<String>,
-    sections: BTreeMap<String, ParsedTomlSection>,
+fn toml_value_eq(a: &toml_edit::Value, b: &toml_edit::Value) -> bool {
+    use toml_edit::Value;
+    match (a, b) {
+        (Value::String(sa), Value::String(sb)) => sa.value() == sb.value(),
+        (Value::Integer(ia), Value::Integer(ib)) => ia.value() == ib.value(),
+        (Value::Float(fa), Value::Float(fb)) => fa.value().to_bits() == fb.value().to_bits(),
+        (Value::Boolean(ba), Value::Boolean(bb)) => ba.value() == bb.value(),
+        (Value::Datetime(da), Value::Datetime(db)) => da.value() == db.value(),
+        (Value::Array(aa), Value::Array(ab)) => {
+            aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(va, vb)| toml_value_eq(va, vb))
+        }
+        (Value::InlineTable(ta), Value::InlineTable(tb)) => toml_inline_table_eq(ta, tb),
+        _ => false,
+    }
 }
 
-#[derive(Debug, Clone, Default)]
-struct ParsedTomlSection {
-    key_order: Vec<String>,
-    entries: BTreeMap<String, String>,
+fn toml_inline_table_eq(a: &toml_edit::InlineTable, b: &toml_edit::InlineTable) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, va)| b.get(k).is_some_and(|vb| toml_value_eq(va, vb)))
 }
 
-fn parse_simple_toml(text: &str) -> Option<ParsedTomlDoc> {
-    let mut section_order = vec![String::new()];
-    let mut sections: BTreeMap<String, ParsedTomlSection> = BTreeMap::new();
-    sections.insert(String::new(), ParsedTomlSection::default());
-    let mut current_section = String::new();
+fn toml_table_eq(a: &toml_edit::Table, b: &toml_edit::Table) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .all(|(k, va)| b.get(k).is_some_and(|vb| toml_item_eq(va, vb)))
+}
 
-    for raw_line in text.lines() {
-        let trimmed = raw_line.trim();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        // Fail closed on multi-line strings or array-of-tables headers.
-        if trimmed.contains("\"\"\"") || trimmed.contains("'''") || trimmed.starts_with("[[") {
-            return None;
-        }
-        if trimmed.starts_with('[') {
-            if !trimmed.ends_with(']') || trimmed.len() <= 2 {
-                return None;
-            }
-            let header = trimmed[1..trimmed.len() - 1].trim();
-            if header.is_empty() || header.contains('[') || header.contains(']') {
-                return None;
-            }
-            current_section = header.to_string();
-            if !sections.contains_key(&current_section) {
-                section_order.push(current_section.clone());
-                sections.insert(current_section.clone(), ParsedTomlSection::default());
-            }
-            continue;
-        }
+fn toml_aot_eq(a: &toml_edit::ArrayOfTables, b: &toml_edit::ArrayOfTables) -> bool {
+    a.len() == b.len() && a.iter().zip(b.iter()).all(|(ta, tb)| toml_table_eq(ta, tb))
+}
 
-        let eq = trimmed.find('=')?;
-        let key = trimmed[..eq].trim();
-        let val = trimmed[eq + 1..].trim();
-        if key.is_empty() || val.is_empty() || !balanced_delimiters(val) {
-            return None;
+fn toml_item_eq(a: &toml_edit::Item, b: &toml_edit::Item) -> bool {
+    use toml_edit::Item;
+    match (a, b) {
+        (Item::None, Item::None) => true,
+        (Item::Value(va), Item::Value(vb)) => toml_value_eq(va, vb),
+        (Item::Table(ta), Item::Table(tb)) => toml_table_eq(ta, tb),
+        (Item::ArrayOfTables(aa), Item::ArrayOfTables(ab)) => toml_aot_eq(aa, ab),
+        _ => false,
+    }
+}
+
+fn toml_opt_item_eq(a: Option<&toml_edit::Item>, b: Option<&toml_edit::Item>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(ia), Some(ib)) => toml_item_eq(ia, ib),
+        _ => false,
+    }
+}
+
+fn toml_opt_value_eq(a: Option<&toml_edit::Value>, b: Option<&toml_edit::Value>) -> bool {
+    match (a, b) {
+        (None, None) => true,
+        (Some(va), Some(vb)) => toml_value_eq(va, vb),
+        _ => false,
+    }
+}
+
+fn copy_table_entry(key: &str, src: &toml_edit::Table, dst: &mut toml_edit::Table) {
+    let Some(item) = src.get(key) else {
+        dst.remove(key);
+        return;
+    };
+    if let Some(slot) = dst.get_mut(key) {
+        *slot = item.clone();
+    } else {
+        dst.insert(key, item.clone());
+        if let (Some(src_key), Some(mut dst_key)) = (src.key(key), dst.key_mut(key)) {
+            *dst_key.leaf_decor_mut() = src_key.leaf_decor().clone();
+            *dst_key.dotted_decor_mut() = src_key.dotted_decor().clone();
         }
-        let sec = sections.get_mut(&current_section)?;
-        if sec.entries.contains_key(key) {
-            // Duplicate key in the same section -> fail closed.
-            return None;
+    }
+}
+
+fn copy_inline_table_entry(
+    key: &str,
+    src: &toml_edit::InlineTable,
+    dst: &mut toml_edit::InlineTable,
+) {
+    let Some(val) = src.get(key) else {
+        dst.remove(key);
+        return;
+    };
+    if let Some(slot) = dst.get_mut(key) {
+        *slot = val.clone();
+    } else {
+        dst.insert(key, val.clone());
+        if let (Some(src_key), Some(mut dst_key)) = (src.key(key), dst.key_mut(key)) {
+            *dst_key.leaf_decor_mut() = src_key.leaf_decor().clone();
+            *dst_key.dotted_decor_mut() = src_key.dotted_decor().clone();
         }
-        sec.key_order.push(key.to_string());
-        sec.entries.insert(key.to_string(), val.to_string());
+    }
+}
+
+fn merge_toml_inline_table(
+    base: &toml_edit::InlineTable,
+    ours: &toml_edit::InlineTable,
+    theirs: &toml_edit::InlineTable,
+    merged: &mut toml_edit::InlineTable,
+) -> Option<()> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (k, _) in base.iter().chain(ours.iter()).chain(theirs.iter()) {
+        if seen.insert(k.to_string()) {
+            keys.push(k.to_string());
+        }
     }
 
-    Some(ParsedTomlDoc {
-        section_order,
-        sections,
-    })
+    for key in keys {
+        let bv = base.get(&key);
+        let ov = ours.get(&key);
+        let tv = theirs.get(&key);
+        match (bv, ov, tv) {
+            (Some(b), Some(o), Some(t)) if toml_value_eq(o, b) && toml_value_eq(t, b) => {}
+            (_, Some(o), Some(t)) if toml_value_eq(o, t) => {
+                if !bv.is_some_and(|b| toml_value_eq(o, b)) {
+                    copy_inline_table_entry(&key, ours, merged);
+                }
+            }
+            (_, None, None) => {
+                merged.remove(&key);
+            }
+            (b, o, t) if toml_opt_value_eq(t, b) => {
+                if o.is_some() {
+                    copy_inline_table_entry(&key, ours, merged);
+                } else {
+                    merged.remove(&key);
+                }
+            }
+            (b, o, t) if toml_opt_value_eq(o, b) => {
+                if t.is_some() {
+                    copy_inline_table_entry(&key, theirs, merged);
+                } else {
+                    merged.remove(&key);
+                }
+            }
+            (
+                Some(toml_edit::Value::InlineTable(bt)),
+                Some(toml_edit::Value::InlineTable(ot)),
+                Some(toml_edit::Value::InlineTable(tt)),
+            ) => {
+                let mt = merged.get_mut(&key)?.as_inline_table_mut()?;
+                merge_toml_inline_table(bt, ot, tt, mt)?;
+            }
+            _ => return None,
+        }
+    }
+
+    Some(())
+}
+
+fn merge_toml_array_of_tables(
+    base: &toml_edit::ArrayOfTables,
+    ours: &toml_edit::ArrayOfTables,
+    theirs: &toml_edit::ArrayOfTables,
+    merged: &mut toml_edit::ArrayOfTables,
+) -> Option<()> {
+    // Deletions or truncations while the other side also changed the array fail closed.
+    if ours.len() < base.len() || theirs.len() < base.len() {
+        return None;
+    }
+
+    for i in 0..base.len() {
+        let bt = base.get(i)?;
+        let ot = ours.get(i)?;
+        let tt = theirs.get(i)?;
+        if toml_table_eq(ot, bt) && toml_table_eq(tt, bt) {
+            continue;
+        }
+        if toml_table_eq(ot, tt) || toml_table_eq(tt, bt) {
+            *merged.get_mut(i)? = ot.clone();
+        } else if toml_table_eq(ot, bt) {
+            *merged.get_mut(i)? = tt.clone();
+        } else {
+            // Both branches mutated the same [[table]] entry differently -> fail closed.
+            return None;
+        }
+    }
+
+    let ours_extra: Vec<&toml_edit::Table> = ours.iter().skip(base.len()).collect();
+    let theirs_extra: Vec<&toml_edit::Table> = theirs.iter().skip(base.len()).collect();
+
+    if ours_extra.is_empty() {
+        for t in theirs_extra {
+            merged.push(t.clone());
+        }
+        return Some(());
+    }
+    if theirs_extra.is_empty() {
+        for t in ours_extra {
+            merged.push(t.clone());
+        }
+        return Some(());
+    }
+
+    // Both sides appended identical sequences -> deduplicate.
+    if ours_extra.len() == theirs_extra.len()
+        && ours_extra
+            .iter()
+            .zip(theirs_extra.iter())
+            .all(|(o, t)| toml_table_eq(o, t))
+    {
+        for t in ours_extra {
+            merged.push(t.clone());
+        }
+        return Some(());
+    }
+
+    // Both sides appended different entries: allow only if every appended entry
+    // carries a unique string `name` key distinct from base and the other side.
+    let mut seen_names: HashSet<String> = base
+        .iter()
+        .filter_map(|t| t.get("name").and_then(toml_edit::Item::as_str))
+        .map(str::to_string)
+        .collect();
+    for t in ours_extra.iter().chain(theirs_extra.iter()) {
+        let name = t.get("name").and_then(toml_edit::Item::as_str)?;
+        if !seen_names.insert(name.to_string()) {
+            return None;
+        }
+    }
+    for t in ours_extra.into_iter().chain(theirs_extra) {
+        merged.push(t.clone());
+    }
+    Some(())
+}
+
+fn merge_toml_table(
+    base: &toml_edit::Table,
+    ours: &toml_edit::Table,
+    theirs: &toml_edit::Table,
+    merged: &mut toml_edit::Table,
+) -> Option<()> {
+    let mut keys: Vec<String> = Vec::new();
+    let mut seen: HashSet<String> = HashSet::new();
+    for (k, _) in base.iter().chain(ours.iter()).chain(theirs.iter()) {
+        if seen.insert(k.to_string()) {
+            keys.push(k.to_string());
+        }
+    }
+
+    for key in keys {
+        let bv = base.get(&key);
+        let ov = ours.get(&key);
+        let tv = theirs.get(&key);
+        match (bv, ov, tv) {
+            (Some(b), Some(o), Some(t)) if toml_item_eq(o, b) && toml_item_eq(t, b) => {}
+            (_, Some(o), Some(t)) if toml_item_eq(o, t) => {
+                if !bv.is_some_and(|b| toml_item_eq(o, b)) {
+                    copy_table_entry(&key, ours, merged);
+                }
+            }
+            (_, None, None) => {
+                merged.remove(&key);
+            }
+            (b, o, t) if toml_opt_item_eq(t, b) => {
+                if o.is_some() {
+                    copy_table_entry(&key, ours, merged);
+                } else {
+                    merged.remove(&key);
+                }
+            }
+            (b, o, t) if toml_opt_item_eq(o, b) => {
+                if t.is_some() {
+                    copy_table_entry(&key, theirs, merged);
+                } else {
+                    merged.remove(&key);
+                }
+            }
+            (
+                Some(toml_edit::Item::Table(bt)),
+                Some(toml_edit::Item::Table(ot)),
+                Some(toml_edit::Item::Table(tt)),
+            ) => {
+                let mt = merged.get_mut(&key)?.as_table_mut()?;
+                merge_toml_table(bt, ot, tt, mt)?;
+            }
+            (None, Some(toml_edit::Item::Table(ot)), Some(toml_edit::Item::Table(tt))) => {
+                let empty = toml_edit::Table::new();
+                let mut mt = ot.clone();
+                merge_toml_table(&empty, ot, tt, &mut mt)?;
+                merged.insert(&key, toml_edit::Item::Table(mt));
+                if let (Some(src_key), Some(mut dst_key)) = (ours.key(&key), merged.key_mut(&key)) {
+                    *dst_key.leaf_decor_mut() = src_key.leaf_decor().clone();
+                    *dst_key.dotted_decor_mut() = src_key.dotted_decor().clone();
+                }
+            }
+            (
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(bt))),
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(ot))),
+                Some(toml_edit::Item::Value(toml_edit::Value::InlineTable(tt))),
+            ) => {
+                let mt = merged
+                    .get_mut(&key)?
+                    .as_value_mut()?
+                    .as_inline_table_mut()?;
+                merge_toml_inline_table(bt, ot, tt, mt)?;
+            }
+            (
+                Some(toml_edit::Item::ArrayOfTables(ba)),
+                Some(toml_edit::Item::ArrayOfTables(oa)),
+                Some(toml_edit::Item::ArrayOfTables(ta)),
+            ) => {
+                let ma = merged.get_mut(&key)?.as_array_of_tables_mut()?;
+                merge_toml_array_of_tables(ba, oa, ta, ma)?;
+            }
+            // Conflicting edits on the same key -> fail closed.
+            _ => return None,
+        }
+    }
+
+    Some(())
 }
 
 fn try_resolve_toml_manifest(base: &str, ours: &str, theirs: &str) -> Option<String> {
-    let b_doc = parse_simple_toml(base)?;
-    let o_doc = parse_simple_toml(ours)?;
-    let t_doc = parse_simple_toml(theirs)?;
+    let base_doc = base.parse::<toml_edit::DocumentMut>().ok()?;
+    let ours_doc = ours.parse::<toml_edit::DocumentMut>().ok()?;
+    let theirs_doc = theirs.parse::<toml_edit::DocumentMut>().ok()?;
 
-    let mut all_sections: Vec<String> = Vec::new();
-    let mut seen_sec: HashSet<String> = HashSet::new();
-    for sec in b_doc
-        .section_order
-        .iter()
-        .chain(o_doc.section_order.iter())
-        .chain(t_doc.section_order.iter())
-    {
-        if seen_sec.insert(sec.clone()) {
-            all_sections.push(sec.clone());
-        }
-    }
+    let mut merged = base_doc.clone();
+    merge_toml_table(
+        base_doc.as_table(),
+        ours_doc.as_table(),
+        theirs_doc.as_table(),
+        merged.as_table_mut(),
+    )?;
 
-    let empty_sec = ParsedTomlSection::default();
-    let mut merged_sections: Vec<(String, Vec<(String, String)>)> = Vec::new();
-
-    for sec_name in all_sections {
-        let b_sec = b_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
-        let o_sec = o_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
-        let t_sec = t_doc.sections.get(&sec_name).unwrap_or(&empty_sec);
-
-        let mut key_order: Vec<String> = Vec::new();
-        let mut seen_keys: HashSet<String> = HashSet::new();
-        for k in b_sec
-            .key_order
-            .iter()
-            .chain(o_sec.key_order.iter())
-            .chain(t_sec.key_order.iter())
-        {
-            if seen_keys.insert(k.clone()) {
-                key_order.push(k.clone());
-            }
-        }
-
-        let mut merged_entries: Vec<(String, String)> = Vec::new();
-        for k in key_order {
-            let bv = b_sec.entries.get(&k);
-            let ov = o_sec.entries.get(&k);
-            let tv = t_sec.entries.get(&k);
-            match (bv, ov, tv) {
-                (_, Some(o), Some(t)) if o == t => merged_entries.push((k, o.clone())),
-                (_, None, None) => {}
-                (b, o, t) if t == b => {
-                    if let Some(v) = o {
-                        merged_entries.push((k, v.clone()));
-                    }
-                }
-                (b, o, t) if o == b => {
-                    if let Some(v) = t {
-                        merged_entries.push((k, v.clone()));
-                    }
-                }
-                // Both modified or added the same key with different values -> fail closed.
-                _ => return None,
-            }
-        }
-
-        if !merged_entries.is_empty() {
-            merged_sections.push((sec_name, merged_entries));
-        }
-    }
-
-    let eol = detect_eol(base);
-    let mut blocks: Vec<String> = Vec::new();
-    for (sec_name, entries) in merged_sections {
-        let mut lines = Vec::new();
-        if !sec_name.is_empty() {
-            lines.push(format!("[{sec_name}]"));
-        }
-        for (k, v) in entries {
-            lines.push(format!("{k} = {v}"));
-        }
-        blocks.push(lines.join(eol));
-    }
-    let mut rendered = blocks.join(&format!("{eol}{eol}"));
-    if base.ends_with('\n') && !rendered.is_empty() {
-        rendered.push_str(eol);
-    }
+    let rendered = merged.to_string();
     // Verify the rendered output re-parses cleanly.
-    parse_simple_toml(&rendered)?;
+    rendered.parse::<toml_edit::DocumentMut>().ok()?;
     Some(rendered)
 }
 
@@ -984,11 +1182,31 @@ fn try_resolve_stanza_lockfile(base: &str, ours: &str, theirs: &str) -> Option<S
 
 // ── Tier 2: DevMap Symbol-Disjoint Resolution ────────────────────────────────
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Tier2Failure {
+    /// File path is not an indexable source file for DevMap Tier 2.
+    NotIndexable,
+    /// On-demand `devmap` CLI fallback failed (missing binary, timeout, non-zero exit, I/O error).
+    DevMapCliFailed(String),
+    /// DevMap returned no usable symbols or stale/invalid/overlapping spans.
+    InvalidOrStaleSpans(String),
+    /// Edits overlap, touch container headers/preambles, or cannot be safely merged.
+    OverlappingOrAmbiguous,
+}
+
 #[derive(Debug, Clone)]
-struct TopLevelSymbol {
+struct SymbolNode {
     span: Span,
     start_line: usize, // 0-based inclusive
     end_line: usize,   // 0-based inclusive
+    parent: Option<usize>,
+    children: Vec<usize>,
+}
+
+#[derive(Debug, Clone)]
+struct SymbolTree {
+    nodes: Vec<SymbolNode>,
+    roots: Vec<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1001,18 +1219,22 @@ struct LineHunk {
     replacement: Vec<String>,
 }
 
-fn build_top_level_symbols(
+fn build_symbol_tree(
     rows: &[devmap_store::StoredSymbol],
     base_text: &str,
     base_hash: u64,
-) -> Option<Vec<TopLevelSymbol>> {
+) -> Result<SymbolTree, Tier2Failure> {
     if rows.is_empty() {
-        return None;
+        return Err(Tier2Failure::InvalidOrStaleSpans(
+            "DevMap returned no symbol spans for base file".into(),
+        ));
     }
 
     // Fail closed if DevMap spans are stale relative to the base blob bytes.
     if rows.iter().any(|r| r.content_hash != base_hash) {
-        return None;
+        return Err(Tier2Failure::InvalidOrStaleSpans(
+            "DevMap symbol spans do not match base content hash".into(),
+        ));
     }
 
     let mut raw_spans: Vec<Span> = Vec::new();
@@ -1025,7 +1247,9 @@ fn build_top_level_symbols(
             || !base_text.is_char_boundary(row.span_start)
             || !base_text.is_char_boundary(row.span_end)
         {
-            return None;
+            return Err(Tier2Failure::InvalidOrStaleSpans(
+                "DevMap returned out-of-bounds or non-UTF-8-boundary symbol span".into(),
+            ));
         }
         raw_spans.push(Span {
             start_byte: row.span_start,
@@ -1033,44 +1257,74 @@ fn build_top_level_symbols(
         });
     }
     if raw_spans.is_empty() {
-        return None;
+        return Err(Tier2Failure::InvalidOrStaleSpans(
+            "DevMap returned no non-file symbol spans for base file".into(),
+        ));
     }
 
-    // Sort by start ascending, then end descending so outer symbols come first.
+    // Sort by start ascending, then end descending so enclosing containers come first.
     raw_spans.sort_by(|a, b| {
         a.start_byte
             .cmp(&b.start_byte)
             .then_with(|| b.end_byte.cmp(&a.end_byte))
     });
 
-    // Keep only outermost (top-level) non-overlapping spans.
-    let mut top_level: Vec<TopLevelSymbol> = Vec::new();
+    let mut nodes: Vec<SymbolNode> = Vec::new();
+    let mut roots: Vec<usize> = Vec::new();
+    let mut stack: Vec<usize> = Vec::new();
+
     for span in raw_spans {
-        if let Some(prev) = top_level.last() {
-            if span.start_byte >= prev.span.start_byte && span.end_byte <= prev.span.end_byte {
-                // Nested symbol inside `prev` (e.g. method in impl/class) -> skip.
+        while let Some(&top_idx) = stack.last() {
+            if nodes[top_idx].span.end_byte <= span.start_byte {
+                stack.pop();
+            } else {
+                break;
+            }
+        }
+
+        if let Some(&parent_idx) = stack.last() {
+            let parent_span = &nodes[parent_idx].span;
+            if span.end_byte > parent_span.end_byte {
+                // Partially overlapping spans -> fail closed.
+                return Err(Tier2Failure::InvalidOrStaleSpans(
+                    "DevMap returned partially overlapping symbol spans".into(),
+                ));
+            }
+            if span.start_byte == parent_span.start_byte && span.end_byte == parent_span.end_byte {
+                // Exact duplicate span -> keep the single existing node.
                 continue;
             }
-            if span.start_byte < prev.span.end_byte {
-                // Partially overlapping top-level spans -> fail closed.
-                return None;
-            }
         }
+
         let (start_1, end_1) = span.line_range(base_text);
         if start_1 == 0 || end_1 < start_1 {
-            return None;
+            return Err(Tier2Failure::InvalidOrStaleSpans(
+                "DevMap symbol span mapped to an invalid line range".into(),
+            ));
         }
-        top_level.push(TopLevelSymbol {
+        let parent = stack.last().copied();
+        let idx = nodes.len();
+        nodes.push(SymbolNode {
             span,
             start_line: (start_1 - 1) as usize,
             end_line: (end_1 - 1) as usize,
+            parent,
+            children: Vec::new(),
         });
+        if let Some(p) = parent {
+            nodes[p].children.push(idx);
+        } else {
+            roots.push(idx);
+        }
+        stack.push(idx);
     }
 
-    if top_level.is_empty() {
-        None
+    if nodes.is_empty() {
+        Err(Tier2Failure::InvalidOrStaleSpans(
+            "DevMap returned no usable symbol spans".into(),
+        ))
     } else {
-        Some(top_level)
+        Ok(SymbolTree { nodes, roots })
     }
 }
 
@@ -1156,18 +1410,26 @@ impl Drop for IsolatedBaseExtractDir {
 ///
 /// Never modifies `.git`, the working tree, or the repository's `.devmap`
 /// store. The temporary directory is removed on every exit path via RAII.
-fn extract_base_top_level_spans_via_devmap_cli(
+fn extract_base_symbol_tree_via_devmap_cli(
     rel_path: &str,
     base_text: &str,
     base_hash: u64,
-) -> Option<Vec<TopLevelSymbol>> {
-    let norm_path = validate_isolated_rel_path(rel_path)?;
-    let tmp_dir = IsolatedBaseExtractDir::create()?;
+) -> Result<SymbolTree, Tier2Failure> {
+    let norm_path = validate_isolated_rel_path(rel_path).ok_or(Tier2Failure::NotIndexable)?;
+    let tmp_dir = IsolatedBaseExtractDir::create().ok_or_else(|| {
+        Tier2Failure::DevMapCliFailed(
+            "failed to create isolated temporary directory for base symbol extraction".into(),
+        )
+    })?;
     let target_file = tmp_dir.path().join(&norm_path);
     if let Some(parent) = target_file.parent() {
-        std::fs::create_dir_all(parent).ok()?;
+        std::fs::create_dir_all(parent).map_err(|e| {
+            Tier2Failure::DevMapCliFailed(format!("failed to prepare isolated base directory: {e}"))
+        })?;
     }
-    std::fs::write(&target_file, base_text.as_bytes()).ok()?;
+    std::fs::write(&target_file, base_text.as_bytes()).map_err(|e| {
+        Tier2Failure::DevMapCliFailed(format!("failed to write isolated base file: {e}"))
+    })?;
 
     let rows = crate::devmap::cli::extract_file_symbols_in_dir(
         tmp_dir.path(),
@@ -1175,17 +1437,17 @@ fn extract_base_top_level_spans_via_devmap_cli(
         base_hash,
         base_extract_fallback_deadline(),
     )
-    .ok()?;
+    .map_err(Tier2Failure::DevMapCliFailed)?;
     drop(tmp_dir);
 
-    build_top_level_symbols(&rows, base_text, base_hash)
+    build_symbol_tree(&rows, base_text, base_hash)
 }
 
-fn load_fresh_devmap_top_level_spans(
+fn load_fresh_devmap_symbol_tree(
     repo: &Path,
     rel_path: &str,
     base_text: &str,
-) -> Option<Vec<TopLevelSymbol>> {
+) -> Result<SymbolTree, Tier2Failure> {
     let base_hash = devmap_extract::source_identity(base_text);
 
     if let Some(store) = repo
@@ -1194,23 +1456,23 @@ fn load_fresh_devmap_top_level_spans(
     {
         // Fast path: latest DevMap generation matches `base_text` exactly.
         if let Ok(Some(page)) = store.latest_symbols_for_file(rel_path) {
-            if let Some(symbols) = build_top_level_symbols(&page.rows, base_text, base_hash) {
-                return Some(symbols);
+            if let Ok(tree) = build_symbol_tree(&page.rows, base_text, base_hash) {
+                return Ok(tree);
             }
         }
 
         // Historical cache path: `HEAD` moved on and DevMap re-indexed, but the
         // merge-base payload is still retained in `file_payloads`.
         if let Ok(Some(rows)) = store.symbols_for_file_by_content_hash(rel_path, base_hash) {
-            if let Some(symbols) = build_top_level_symbols(&rows, base_text, base_hash) {
-                return Some(symbols);
+            if let Ok(tree) = build_symbol_tree(&rows, base_text, base_hash) {
+                return Ok(tree);
             }
         }
     }
 
     // Cache miss or pruned generation: bounded on-demand extraction via local
     // `devmap` CLI in an isolated temporary directory.
-    extract_base_top_level_spans_via_devmap_cli(rel_path, base_text, base_hash)
+    extract_base_symbol_tree_via_devmap_cli(rel_path, base_text, base_hash)
 }
 
 fn try_tier2_devmap(
@@ -1219,8 +1481,8 @@ fn try_tier2_devmap(
     base: &str,
     ours: &str,
     theirs: &str,
-) -> Option<(String, ResolutionTier)> {
-    let symbols = load_fresh_devmap_top_level_spans(repo, rel_path, base)?;
+) -> Result<(String, ResolutionTier), Tier2Failure> {
+    let tree = load_fresh_devmap_symbol_tree(repo, rel_path, base)?;
     let ext = Path::new(rel_path)
         .extension()
         .and_then(|e| e.to_str())
@@ -1235,7 +1497,7 @@ fn try_tier2_devmap(
     let theirs_lines = split_lines_lossless(theirs);
 
     // Optional additive import block resolution at the top of the file so
-    // parallel agents can add imports AND edit disjoint functions in one pass.
+    // parallel agents can add imports AND edit disjoint symbols in one pass.
     let (prefix_lines, base_body_start, ours_body_start, theirs_body_start) =
         if let Some(lang) = import_lang {
             if let Some((hdr, b_end, o_end, t_end)) =
@@ -1249,19 +1511,30 @@ fn try_tier2_devmap(
             (Vec::new(), 0, 0, 0)
         };
 
-    // Ensure no top-level symbol overlaps the import prefix we already merged.
-    if symbols.iter().any(|s| s.start_line < base_body_start) {
-        return None;
+    // Ensure no symbol overlaps the import prefix we already merged.
+    if tree
+        .roots
+        .iter()
+        .any(|&idx| tree.nodes[idx].start_line < base_body_start)
+    {
+        return Err(Tier2Failure::OverlappingOrAmbiguous);
     }
 
     let base_body = &base_lines[base_body_start..];
     let ours_body = &ours_lines[ours_body_start..];
     let theirs_body = &theirs_lines[theirs_body_start..];
 
-    let ours_hunks = compute_line_hunks(base_body, ours_body, base_body_start)?;
-    let theirs_hunks = compute_line_hunks(base_body, theirs_body, base_body_start)?;
+    let ours_hunks = compute_line_hunks(base_body, ours_body, base_body_start)
+        .ok_or(Tier2Failure::OverlappingOrAmbiguous)?;
+    let theirs_hunks = compute_line_hunks(base_body, theirs_body, base_body_start)
+        .ok_or(Tier2Failure::OverlappingOrAmbiguous)?;
 
-    let last_symbol_end = symbols.iter().map(|s| s.end_line).max()?;
+    let last_symbol_end = tree
+        .roots
+        .iter()
+        .map(|&idx| tree.nodes[idx].end_line)
+        .max()
+        .ok_or(Tier2Failure::OverlappingOrAmbiguous)?;
 
     // Classify every hunk from `ours` and `theirs`.
     let mut ours_touched_symbols: HashSet<usize> = HashSet::new();
@@ -1271,41 +1544,48 @@ fn try_tier2_devmap(
     let mut regular_hunks: Vec<LineHunk> = Vec::new();
 
     for hunk in &ours_hunks {
-        if let Some(sym_idx) = classify_hunk_against_symbols(hunk, &symbols, base_lines.len()) {
+        if let Some(sym_idx) = classify_hunk_against_tree(hunk, &tree, base_lines.len()) {
             ours_touched_symbols.insert(sym_idx);
             regular_hunks.push(hunk.clone());
         } else if is_eof_new_symbol_insertion(hunk, last_symbol_end, base_lines.len()) {
             ours_eof_insertions.push(hunk);
         } else {
-            // Hunk touches file-level preamble, inter-symbol code, or crosses a symbol boundary.
-            return None;
+            // Hunk touches file-level preamble, container header/signature,
+            // inter-member preamble, or crosses a symbol boundary.
+            return Err(Tier2Failure::OverlappingOrAmbiguous);
         }
     }
 
     for hunk in &theirs_hunks {
-        if let Some(sym_idx) = classify_hunk_against_symbols(hunk, &symbols, base_lines.len()) {
-            // Fail closed if both sides touch the same top-level symbol.
-            if ours_touched_symbols.contains(&sym_idx) {
-                return None;
+        if let Some(sym_idx) = classify_hunk_against_tree(hunk, &tree, base_lines.len()) {
+            // Fail closed if both sides touch the same symbol or have an
+            // ancestor-descendant relationship.
+            if ours_touched_symbols
+                .iter()
+                .any(|&o_idx| symbols_conflict(&tree, o_idx, sym_idx))
+            {
+                return Err(Tier2Failure::OverlappingOrAmbiguous);
             }
             theirs_touched_symbols.insert(sym_idx);
             regular_hunks.push(hunk.clone());
         } else if is_eof_new_symbol_insertion(hunk, last_symbol_end, base_lines.len()) {
             theirs_eof_insertions.push(hunk);
         } else {
-            return None;
+            return Err(Tier2Failure::OverlappingOrAmbiguous);
         }
     }
 
     // Also verify EOF new-symbol insertions define distinct top-level symbol names.
     if !ours_eof_insertions.is_empty() && !theirs_eof_insertions.is_empty() {
-        let ours_names = extract_declared_symbol_names(&ours_eof_insertions)?;
-        let theirs_names = extract_declared_symbol_names(&theirs_eof_insertions)?;
+        let ours_names = extract_declared_symbol_names(&ours_eof_insertions)
+            .ok_or(Tier2Failure::OverlappingOrAmbiguous)?;
+        let theirs_names = extract_declared_symbol_names(&theirs_eof_insertions)
+            .ok_or(Tier2Failure::OverlappingOrAmbiguous)?;
         if ours_names.is_empty()
             || theirs_names.is_empty()
             || !ours_names.is_disjoint(&theirs_names)
         {
-            return None;
+            return Err(Tier2Failure::OverlappingOrAmbiguous);
         }
     }
 
@@ -1315,7 +1595,7 @@ fn try_tier2_devmap(
         if pair[0].base_end > pair[1].base_start
             || (pair[0].base_start == pair[1].base_start && pair[0].base_end == pair[1].base_end)
         {
-            return None;
+            return Err(Tier2Failure::OverlappingOrAmbiguous);
         }
     }
 
@@ -1324,7 +1604,7 @@ fn try_tier2_devmap(
     let mut cursor = base_body_start;
     for hunk in &regular_hunks {
         if hunk.base_start < cursor || hunk.base_end > base_lines.len() {
-            return None;
+            return Err(Tier2Failure::OverlappingOrAmbiguous);
         }
         out_lines.extend(
             base_lines[cursor..hunk.base_start]
@@ -1358,13 +1638,42 @@ fn try_tier2_devmap(
         merged.push_str(eol);
     }
 
-    Some((merged, ResolutionTier::Tier2DevMapSymbolDisjoint))
+    Ok((merged, ResolutionTier::Tier2DevMapSymbolDisjoint))
 }
 
-/// Returns `Some(sym_idx)` iff `hunk` lies strictly within one top-level symbol span.
-fn classify_hunk_against_symbols(
+fn is_ancestor_or_same(tree: &SymbolTree, ancestor: usize, node: usize) -> bool {
+    let mut cur = Some(node);
+    while let Some(idx) = cur {
+        if idx == ancestor {
+            return true;
+        }
+        cur = tree.nodes[idx].parent;
+    }
+    false
+}
+
+fn symbols_conflict(tree: &SymbolTree, a: usize, b: usize) -> bool {
+    is_ancestor_or_same(tree, a, b) || is_ancestor_or_same(tree, b, a)
+}
+
+/// Maps `hunk` to its innermost enclosing leaf symbol node in `tree`.
+///
+/// Fails closed (`None`) if `hunk` overlaps multiple siblings, crosses a symbol
+/// boundary, or lands inside a container node outside its child symbols (such
+/// as a container header, shared signature, inter-member preamble, or closing
+/// brace).
+fn classify_hunk_against_tree(
     hunk: &LineHunk,
-    symbols: &[TopLevelSymbol],
+    tree: &SymbolTree,
+    total_base_lines: usize,
+) -> Option<usize> {
+    classify_hunk_in_candidates(hunk, &tree.roots, &tree.nodes, total_base_lines)
+}
+
+fn classify_hunk_in_candidates(
+    hunk: &LineHunk,
+    candidates: &[usize],
+    nodes: &[SymbolNode],
     total_base_lines: usize,
 ) -> Option<usize> {
     if hunk.base_start == hunk.base_end {
@@ -1372,14 +1681,49 @@ fn classify_hunk_against_symbols(
         if hunk.base_start >= total_base_lines {
             return None;
         }
-        return symbols
-            .iter()
-            .position(|s| hunk.base_start > s.start_line && hunk.base_start <= s.end_line);
+        let mut matched: Option<usize> = None;
+        for &idx in candidates {
+            let node = &nodes[idx];
+            if hunk.base_start > node.start_line && hunk.base_start <= node.end_line {
+                if matched.is_some() {
+                    return None;
+                }
+                matched = Some(idx);
+            }
+        }
+        let idx = matched?;
+        let node = &nodes[idx];
+        if node.children.is_empty() {
+            return Some(idx);
+        }
+        return classify_hunk_in_candidates(hunk, &node.children, nodes, total_base_lines);
     }
+
     let last_touched = hunk.base_end.checked_sub(1)?;
-    symbols
-        .iter()
-        .position(|s| hunk.base_start >= s.start_line && last_touched <= s.end_line)
+    let mut overlapping: Option<usize> = None;
+    for &idx in candidates {
+        let node = &nodes[idx];
+        if hunk.base_start <= node.end_line && last_touched >= node.start_line {
+            if overlapping.is_some() {
+                // Hunk overlaps multiple sibling symbols -> fail closed.
+                return None;
+            }
+            overlapping = Some(idx);
+        }
+    }
+
+    let idx = overlapping?;
+    let node = &nodes[idx];
+    if hunk.base_start < node.start_line || last_touched > node.end_line {
+        // Hunk crosses the symbol's boundary -> fail closed.
+        return None;
+    }
+    if node.children.is_empty() {
+        return Some(idx);
+    }
+    // Container symbol: hunk must descend strictly into one child symbol rather
+    // than touching the container header, signature, or inter-member preamble.
+    classify_hunk_in_candidates(hunk, &node.children, nodes, total_base_lines)
 }
 
 fn is_eof_new_symbol_insertion(
@@ -1902,7 +2246,7 @@ mod tests {
 
         let _binding = crate::devmap::cli::bind_test_binary(stub_script.to_string_lossy());
         let before = count_base_extract_temp_dirs();
-        let spans = load_fresh_devmap_top_level_spans(
+        let tree = load_fresh_devmap_symbol_tree(
             Path::new("/nonexistent-repo-for-fallback"),
             "src/lib.rs",
             base_src,
@@ -1912,22 +2256,23 @@ mod tests {
             after, before,
             "isolated temp directory must be removed on exit"
         );
-        let spans = spans.expect("fallback devmap CLI must extract base spans");
-        assert_eq!(spans.len(), 2);
+        let tree = tree.expect("fallback devmap CLI must extract base spans");
+        assert_eq!(tree.roots.len(), 2);
+        assert_eq!(tree.nodes.len(), 2);
     }
 
     #[test]
-    fn fallback_returns_none_cleanly_when_devmap_cli_is_missing() {
+    fn fallback_returns_cli_error_when_devmap_cli_is_missing() {
         let _binding = crate::devmap::cli::bind_test_binary("/nonexistent/devmap-binary-missing");
         let base_src = "fn alpha() -> i32 {\n    1\n}\n";
         let before = count_base_extract_temp_dirs();
-        let spans = load_fresh_devmap_top_level_spans(
+        let tree = load_fresh_devmap_symbol_tree(
             Path::new("/nonexistent-repo-for-missing-cli"),
             "src/lib.rs",
             base_src,
         );
         let after = count_base_extract_temp_dirs();
-        assert!(spans.is_none());
+        assert!(matches!(tree, Err(Tier2Failure::DevMapCliFailed(_))));
         assert_eq!(
             after, before,
             "no temp directories may remain on missing CLI"
@@ -1936,7 +2281,7 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn fallback_returns_none_cleanly_on_timeout_and_removes_temp_dir() {
+    fn fallback_returns_timeout_error_and_removes_temp_dir() {
         use std::os::unix::fs::PermissionsExt;
 
         let dir = tempfile::tempdir().unwrap();
@@ -1950,7 +2295,7 @@ mod tests {
         TEST_FALLBACK_DEADLINE.with(|slot| slot.set(Some(Duration::from_millis(120))));
         let before = count_base_extract_temp_dirs();
         let start = std::time::Instant::now();
-        let spans = load_fresh_devmap_top_level_spans(
+        let tree = load_fresh_devmap_symbol_tree(
             Path::new("/nonexistent-repo-for-timeout"),
             "src/lib.rs",
             "fn alpha() -> i32 {\n    1\n}\n",
@@ -1959,7 +2304,10 @@ mod tests {
         TEST_FALLBACK_DEADLINE.with(|slot| slot.set(None));
         let after = count_base_extract_temp_dirs();
 
-        assert!(spans.is_none(), "timed-out CLI fallback must fail closed");
+        assert!(
+            matches!(tree, Err(Tier2Failure::DevMapCliFailed(_))),
+            "timed-out CLI fallback must fail closed with DevMapCliFailed, got {tree:?}"
+        );
         assert!(
             elapsed < Duration::from_secs(3),
             "fallback must enforce strict timeout, elapsed={elapsed:?}"
@@ -2008,14 +2356,474 @@ mod tests {
         std::fs::set_permissions(&stub_script, perms).unwrap();
 
         let _binding = crate::devmap::cli::bind_test_binary(stub_script.to_string_lossy());
-        let spans = load_fresh_devmap_top_level_spans(
+        let tree = load_fresh_devmap_symbol_tree(
             Path::new("/nonexistent-repo-for-overlap"),
             "src/lib.rs",
             base_src,
         );
         assert!(
-            spans.is_none(),
-            "partially overlapping spans from fallback CLI must fail closed"
+            matches!(tree, Err(Tier2Failure::InvalidOrStaleSpans(_))),
+            "partially overlapping spans from fallback CLI must fail closed, got {tree:?}"
+        );
+    }
+
+    #[test]
+    fn tier1_toml_preserves_comments_spdx_multiline_arrays_and_bin_tables() {
+        let base = "\
+# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+# SPDX-License-Identifier: MIT OR Apache-2.0
+
+[package]
+name = \"demo\" # package name comment
+notes = \"\"\"
+multi-line
+description
+\"\"\"
+
+# Feature flags stay multi-line.
+[features]
+default = [
+    \"alpha\",
+    \"beta\",
+]
+
+[[bin]]
+name = \"waylode\"
+path = \"src/main.rs\"
+
+[[bin]]
+name = \"wl\"
+path = \"src/bin/wl.rs\"
+
+[dependencies]
+# Core serialization
+serde = { version = \"1.0\", features = [\"derive\"] }
+";
+
+        let ours = base.replace(
+            "serde = { version = \"1.0\", features = [\"derive\"] }\n",
+            "serde = { version = \"1.0\", features = [\"derive\"] }\nlog = \"0.4\" # logging\n",
+        );
+        let theirs = base.replace(
+            "serde = { version = \"1.0\", features = [\"derive\"] }\n",
+            "serde = { version = \"1.0\", features = [\"derive\"] }\nurl = \"2.0\"\n",
+        );
+
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("Cargo.toml"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier1ManifestToml));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+
+        assert!(merged.contains("# SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram"));
+        assert!(merged.contains("# SPDX-License-Identifier: MIT OR Apache-2.0"));
+        assert!(merged.contains("name = \"demo\" # package name comment"));
+        assert!(merged.contains("notes = \"\"\"\nmulti-line\ndescription\n\"\"\""));
+        assert!(merged.contains("# Feature flags stay multi-line."));
+        assert!(merged.contains("default = [\n    \"alpha\",\n    \"beta\",\n]"));
+        assert!(merged.contains("[[bin]]\nname = \"waylode\"\npath = \"src/main.rs\""));
+        assert!(merged.contains("[[bin]]\nname = \"wl\"\npath = \"src/bin/wl.rs\""));
+        assert!(merged.contains("# Core serialization"));
+        assert!(merged.contains("serde = { version = \"1.0\", features = [\"derive\"] }"));
+        assert!(merged.contains("log = \"0.4\" # logging"));
+        assert!(merged.contains("url = \"2.0\""));
+    }
+
+    #[test]
+    fn tier1_toml_fails_closed_on_same_key_conflict() {
+        let base = "# header\n[dependencies]\nserde = \"1.0\"\n";
+        let ours = "# header\n[dependencies]\nserde = \"1.1\"\n";
+        let theirs = "# header\n[dependencies]\nserde = \"2.0\"\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("Cargo.toml"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, None);
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+    }
+
+    #[test]
+    fn tier1_toml_fails_closed_on_conflicting_bin_table_mutation() {
+        let base = "[[bin]]\nname = \"waylode\"\npath = \"src/main.rs\"\n";
+        let ours = "[[bin]]\nname = \"waylode\"\npath = \"src/app.rs\"\n";
+        let theirs = "[[bin]]\nname = \"waylode\"\npath = \"src/gui.rs\"\n";
+        let res = resolve_conflict_file(
+            Path::new("/nonexistent"),
+            &dummy_key("Cargo.toml"),
+            Some(base.as_bytes()),
+            Some(ours.as_bytes()),
+            Some(theirs.as_bytes()),
+        );
+        assert_eq!(res.tier, None);
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+    }
+
+    #[test]
+    fn tier2_resolves_disjoint_methods_inside_rust_impl_block() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+
+        let base_src = "\
+struct Service;
+
+impl Service {
+    fn alpha(&self) -> i32 {
+        1
+    }
+
+    fn beta(&self) -> i32 {
+        2
+    }
+}
+";
+        let impl_s = base_src.find("impl Service").unwrap();
+        let impl_e = base_src.rfind('}').unwrap() + 1;
+        let a_s = base_src.find("fn alpha").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("fn beta").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            1,
+            1,
+            &"1".repeat(40),
+            "src/service.rs",
+            base_src,
+            &[
+                ("Service", impl_s, impl_e),
+                ("Service::alpha", a_s, a_e),
+                ("Service::beta", b_s, b_e),
+            ],
+        );
+
+        let ours_src = base_src.replace("        1\n", "        10\n");
+        let theirs_src = base_src.replace("        2\n", "        20\n");
+
+        let res = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/service.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_src.as_bytes()),
+            Some(theirs_src.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier2DevMapSymbolDisjoint));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("        10\n"));
+        assert!(merged.contains("        20\n"));
+    }
+
+    #[test]
+    fn tier2_resolves_disjoint_methods_inside_ts_class() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+
+        let base_src = "\
+export class Calculator {
+  add(x: number): number {
+    return x + 1;
+  }
+
+  sub(x: number): number {
+    return x - 1;
+  }
+}
+";
+        let cls_s = base_src.find("export class Calculator").unwrap();
+        let cls_e = base_src.rfind('}').unwrap() + 1;
+        let a_s = base_src.find("add(x: number)").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("sub(x: number)").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            1,
+            1,
+            &"2".repeat(40),
+            "src/calc.ts",
+            base_src,
+            &[
+                ("Calculator", cls_s, cls_e),
+                ("Calculator::add", a_s, a_e),
+                ("Calculator::sub", b_s, b_e),
+            ],
+        );
+
+        let ours_src = base_src.replace("return x + 1;", "return x + 10;");
+        let theirs_src = base_src.replace("return x - 1;", "return x - 20;");
+
+        let res = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/calc.ts"),
+            Some(base_src.as_bytes()),
+            Some(ours_src.as_bytes()),
+            Some(theirs_src.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier2DevMapSymbolDisjoint));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("return x + 10;"));
+        assert!(merged.contains("return x - 20;"));
+    }
+
+    #[test]
+    fn tier2_resolves_disjoint_tests_inside_mod_tests() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+
+        let base_src = "\
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn test_alpha() {
+        assert_eq!(1, 1);
+    }
+
+    #[test]
+    fn test_beta() {
+        assert_eq!(2, 2);
+    }
+}
+";
+        let mod_s = base_src.find("mod tests").unwrap();
+        let mod_e = base_src.rfind('}').unwrap() + 1;
+        let a_s = base_src.find("fn test_alpha").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("fn test_beta").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            1,
+            1,
+            &"3".repeat(40),
+            "src/tests.rs",
+            base_src,
+            &[
+                ("tests", mod_s, mod_e),
+                ("tests::test_alpha", a_s, a_e),
+                ("tests::test_beta", b_s, b_e),
+            ],
+        );
+
+        let ours_src = base_src.replace("assert_eq!(1, 1);", "assert_eq!(1 + 1, 2);");
+        let theirs_src = base_src.replace("assert_eq!(2, 2);", "assert_eq!(2 + 2, 4);");
+
+        let res = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/tests.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_src.as_bytes()),
+            Some(theirs_src.as_bytes()),
+        );
+        assert_eq!(res.tier, Some(ResolutionTier::Tier2DevMapSymbolDisjoint));
+        assert_eq!(res.verdict.outcome, FileResolutionOutcome::Resolved);
+        let merged = String::from_utf8(res.verdict.resolved_bytes.unwrap()).unwrap();
+        assert!(merged.contains("assert_eq!(1 + 1, 2);"));
+        assert!(merged.contains("assert_eq!(2 + 2, 4);"));
+    }
+
+    #[test]
+    fn tier2_fails_closed_on_container_signature_preamble_or_same_method() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+        let canon = repo.canonicalize().unwrap();
+        let db_path = devmap_extract::paths::store_path(&canon);
+
+        let base_src = "\
+impl Service {
+    // shared preamble
+    fn alpha(&self) -> i32 {
+        1
+    }
+
+    fn beta(&self) -> i32 {
+        2
+    }
+}
+";
+        let impl_s = base_src.find("impl Service").unwrap();
+        let impl_e = base_src.rfind('}').unwrap() + 1;
+        let a_s = base_src.find("fn alpha").unwrap();
+        let a_e = base_src[a_s..].find('}').unwrap() + a_s + 1;
+        let b_s = base_src.find("fn beta").unwrap();
+        let b_e = base_src[b_s..].find('}').unwrap() + b_s + 1;
+
+        seed_devmap_generation(
+            &db_path,
+            &canon,
+            1,
+            1,
+            &"4".repeat(40),
+            "src/service.rs",
+            base_src,
+            &[
+                ("Service", impl_s, impl_e),
+                ("Service::alpha", a_s, a_e),
+                ("Service::beta", b_s, b_e),
+            ],
+        );
+
+        let theirs_beta = base_src.replace("        2\n", "        20\n");
+
+        // 1) Container signature edited -> must fail closed.
+        let ours_header = base_src.replace("impl Service {", "impl RenamedService {");
+        let res_header = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/service.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_header.as_bytes()),
+            Some(theirs_beta.as_bytes()),
+        );
+        assert_eq!(
+            res_header.verdict.outcome,
+            FileResolutionOutcome::Unresolved
+        );
+
+        // 2) Inter-member preamble edited -> must fail closed.
+        let ours_preamble = base_src.replace("// shared preamble", "// updated preamble");
+        let res_preamble = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/service.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_preamble.as_bytes()),
+            Some(theirs_beta.as_bytes()),
+        );
+        assert_eq!(
+            res_preamble.verdict.outcome,
+            FileResolutionOutcome::Unresolved
+        );
+
+        // 3) Same method edited by both sides -> must fail closed.
+        let ours_alpha = base_src.replace("        1\n", "        10\n");
+        let theirs_alpha = base_src.replace("        1\n", "        99\n");
+        let res_same = resolve_conflict_file(
+            &canon,
+            &dummy_key("src/service.rs"),
+            Some(base_src.as_bytes()),
+            Some(ours_alpha.as_bytes()),
+            Some(theirs_alpha.as_bytes()),
+        );
+        assert_eq!(res_same.verdict.outcome, FileResolutionOutcome::Unresolved);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_conflict_file_with_reason_surfaces_distinct_cli_failure_messages() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let generic_overlap = "Overlapping or ambiguous edits (not eligible for Tier 1 mechanical or Tier 2 symbol-disjoint merge)";
+        let base_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let ours_src = "fn alpha() -> i32 {\n    10\n}\nfn beta() -> i32 {\n    2\n}\n";
+        let theirs_src = "fn alpha() -> i32 {\n    1\n}\nfn beta() -> i32 {\n    20\n}\n";
+        let key = dummy_key("src/lib.rs");
+
+        // 1) Missing devmap CLI binary.
+        let missing_reason = {
+            let _binding =
+                crate::devmap::cli::bind_test_binary("/nonexistent/devmap-binary-missing");
+            let (res, reason) = resolve_conflict_file_with_reason(
+                Path::new("/nonexistent-repo-missing"),
+                &key,
+                Some(base_src.as_bytes()),
+                Some(ours_src.as_bytes()),
+                Some(theirs_src.as_bytes()),
+            );
+            assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+            reason.expect("missing CLI must return a diagnostic reason")
+        };
+
+        // 2) Timeout exceeding fallback deadline.
+        let dir = tempfile::tempdir().unwrap();
+        let slow_script = dir.path().join("slow-devmap.sh");
+        std::fs::write(&slow_script, "#!/bin/sh\nsleep 5\n").unwrap();
+        let mut perms = std::fs::metadata(&slow_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&slow_script, perms).unwrap();
+
+        let timeout_reason = {
+            let _binding = crate::devmap::cli::bind_test_binary(slow_script.to_string_lossy());
+            TEST_FALLBACK_DEADLINE.with(|slot| slot.set(Some(Duration::from_millis(120))));
+            let (res, reason) = resolve_conflict_file_with_reason(
+                Path::new("/nonexistent-repo-timeout"),
+                &key,
+                Some(base_src.as_bytes()),
+                Some(ours_src.as_bytes()),
+                Some(theirs_src.as_bytes()),
+            );
+            TEST_FALLBACK_DEADLINE.with(|slot| slot.set(None));
+            assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+            reason.expect("timeout must return a diagnostic reason")
+        };
+
+        // 3) Non-zero CLI exit with stderr diagnostic.
+        let fail_script = dir.path().join("fail-devmap.sh");
+        std::fs::write(
+            &fail_script,
+            "#!/bin/sh\necho 'parse panic: unexpected token' >&2\nexit 2\n",
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&fail_script).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&fail_script, perms).unwrap();
+
+        let nonzero_reason = {
+            let _binding = crate::devmap::cli::bind_test_binary(fail_script.to_string_lossy());
+            let (res, reason) = resolve_conflict_file_with_reason(
+                Path::new("/nonexistent-repo-nonzero"),
+                &key,
+                Some(base_src.as_bytes()),
+                Some(ours_src.as_bytes()),
+                Some(theirs_src.as_bytes()),
+            );
+            assert_eq!(res.verdict.outcome, FileResolutionOutcome::Unresolved);
+            reason.expect("non-zero CLI exit must return a diagnostic reason")
+        };
+
+        for (label, reason) in [
+            ("missing", &missing_reason),
+            ("timeout", &timeout_reason),
+            ("nonzero", &nonzero_reason),
+        ] {
+            assert_ne!(
+                reason, generic_overlap,
+                "{label} CLI failure must not collapse into generic overlap error"
+            );
+            assert!(
+                reason.contains("Tier 2 DevMap CLI fallback failed:"),
+                "{label} reason should identify CLI fallback failure, got: {reason}"
+            );
+        }
+
+        assert_ne!(missing_reason, timeout_reason);
+        assert_ne!(missing_reason, nonzero_reason);
+        assert_ne!(timeout_reason, nonzero_reason);
+        assert!(
+            nonzero_reason.contains("parse panic: unexpected token"),
+            "non-zero exit reason should preserve CLI stderr detail, got: {nonzero_reason}"
         );
     }
 }

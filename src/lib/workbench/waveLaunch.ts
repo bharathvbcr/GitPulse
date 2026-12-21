@@ -240,6 +240,17 @@ function overlappingPath(mine: readonly string[], theirs: readonly string[], opt
   return null;
 }
 
+/** One symbol the two lists share, in the spelling of `theirs`, or null when they do not meet. */
+function overlappingSymbol(mine: readonly string[], theirs: readonly string[]): string | null {
+  if (mine.length === 0 || theirs.length === 0) return null;
+  const left = new Set(mine.map((s) => s.trim()).filter(Boolean));
+  for (const raw of theirs) {
+    const trimmed = raw.trim();
+    if (trimmed && left.has(trimmed)) return trimmed;
+  }
+  return null;
+}
+
 export interface Held { path: string; holder: string }
 /**
  * Claims read for a batch. `unreadable` is why no claim could be used, so none
@@ -279,13 +290,20 @@ export function planBatch(
   preflight?: ReadonlyMap<string, CandidatePreflight>,
   graphPlan?: WaveBatchPlanResult,
   overridePreflight = false,
+  symbolScopes?: ReadonlyMap<string, readonly string[]>,
 ): BatchPlan {
   const chosen: Candidate[] = [], skipped: BatchPlan["skipped"] = [], notices: BatchPlan["notices"] = [];
-  // A scope with any entry that cannot be read is an unknown scope, which runs alone.
+  // A scope with any unreadable file entry is an unknown scope, which runs alone.
+  const hasInvalidFile = (id: string) =>
+    (scopes.get(id) ?? []).some((p) => scopeKey(p, options) === null);
   const known = (id: string) => {
     const keys = (scopes.get(id) ?? []).map((p) => scopeKey(p, options));
     return keys.includes(null) ? [] : (keys as string[]);
   };
+  const knownSymbols = (id: string) =>
+    (symbolScopes?.get(id) ?? []).map((s) => s.trim()).filter(Boolean);
+  const hasKnownScope = (id: string) =>
+    !hasInvalidFile(id) && (known(id).length > 0 || knownSymbols(id).length > 0);
   const eligible: Candidate[] = [];
   const seen = new Set<string>();
   for (const candidate of candidates) {
@@ -328,14 +346,16 @@ export function planBatch(
       if (chosen.length >= n) break;
       const candidate = byId.get(id);
       if (!candidate) continue;
-      // Preserve fail-closed unknown-scope guard even when consuming a Rust schedule.
-      const mine = known(candidate.id);
-      const unknownClash = chosen.find((other) => mine.length === 0 || known(other.id).length === 0);
+      // Preserve fail-closed unknown-scope guard (neither files nor symbols declared)
+      // while honoring Rust-scheduled symbol-only tasks.
+      const unknownClash = chosen.find(
+        (other) => !hasKnownScope(candidate.id) || !hasKnownScope(other.id),
+      );
       if (unknownClash) {
         skipped.push({
           id: candidate.id,
           title: candidate.title,
-          reason: `its file scope is unknown next to "${unknownClash.title}"`,
+          reason: `its scope is unknown next to "${unknownClash.title}"`,
         });
         continue;
       }
@@ -359,16 +379,36 @@ export function planBatch(
 
   for (const candidate of eligible) {
     if (chosen.length >= n) break;
-    const mine = known(candidate.id);
+    const mineFiles = known(candidate.id);
+    const mineSymbols = knownSymbols(candidate.id);
+    const mineKnown = hasKnownScope(candidate.id);
     const verdict = preflight?.get(candidate.id);
     const clash = chosen.find((other) => {
-      const theirs = known(other.id);
-      return mine.length === 0 || theirs.length === 0 || scopesOverlap(mine, theirs, options);
+      const theirFiles = known(other.id);
+      const theirSymbols = knownSymbols(other.id);
+      const theirKnown = hasKnownScope(other.id);
+      return (
+        !mineKnown ||
+        !theirKnown ||
+        scopesOverlap(mineFiles, theirFiles, options) ||
+        overlappingSymbol(mineSymbols, theirSymbols) !== null
+      );
     });
     if (clash) {
-      const unknown = mine.length === 0 || known(clash.id).length === 0;
+      const unknown = !mineKnown || !hasKnownScope(clash.id);
       const path = unknown ? null : overlappingPath(scopes.get(candidate.id) ?? [], scopes.get(clash.id) ?? [], options);
-      skipped.push({ id: candidate.id, title: candidate.title, reason: unknown ? `its file scope is unknown next to "${clash.title}"` : path ? `its files overlap "${clash.title}" on ${path}` : `its files overlap "${clash.title}"` });
+      const sym = unknown || path ? null : overlappingSymbol(mineSymbols, knownSymbols(clash.id));
+      skipped.push({
+        id: candidate.id,
+        title: candidate.title,
+        reason: unknown
+          ? `its file scope is unknown next to "${clash.title}"`
+          : path
+            ? `its files overlap "${clash.title}" on ${path}`
+            : sym
+              ? `its symbols overlap "${clash.title}" on ${sym}`
+              : `its files overlap "${clash.title}"`,
+      });
       continue;
     }
     if (verdict?.blocked && overridePreflight) {
@@ -554,7 +594,7 @@ async function drive(start: WaveRecord, deps: WaveDeps, fresh: boolean): Promise
         }
       }
     }
-    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, graphPlan, record.overridePreflight === true);
+    const plan = planBatch(open, scopes, record.n, excluded, hostOptions(), claimed.held, readiness, preflight, graphPlan, record.overridePreflight === true, symbolScopes);
     if (graphFallbackNotice) {
       plan.notices.push({ id: "conflict-graph", title: "Conflict graph", reason: graphFallbackNotice });
     }

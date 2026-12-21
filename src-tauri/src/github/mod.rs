@@ -469,6 +469,28 @@ pub fn parse_github_remote_url(url: &str) -> Option<GitHubRepoRef> {
     None
 }
 
+/// Parses an explicit `owner/repo` slug (for example `github.repository` from
+/// GitHub Actions) into a [`GitHubRepoRef`] targeting `github.com`, without
+/// inspecting any local Git repository or `.git/config`.
+///
+/// Reuses [`is_valid_repo_component`] so crafted slugs cannot inject CLI flags,
+/// path-traversal segments (`..`), or malformed REST endpoints into `gh api`.
+pub fn parse_github_repo_slug(slug: &str) -> Result<GitHubRepoRef, CommandError> {
+    let trimmed = slug.trim();
+    let mut parts = trimmed.split('/');
+    let (Some(owner), Some(name), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(format!("invalid --repo-slug {slug:?} (expected owner/repo)").into());
+    };
+    if !is_valid_repo_component(owner) || !is_valid_repo_component(name) {
+        return Err(format!("invalid --repo-slug {slug:?} (expected owner/repo)").into());
+    }
+    Ok(GitHubRepoRef {
+        host: "github.com".to_string(),
+        owner: owner.to_string(),
+        name: name.to_string(),
+    })
+}
+
 /// Hard upper bound for each parsed remote component (host, owner, name).
 ///
 /// Real hosts and GitHub names are far shorter; this only stops a crafted
@@ -3083,6 +3105,64 @@ pub(crate) fn parse_check_run_annotations(
     })
 }
 
+/// Collects check-run annotations via an injected page fetcher `(per_page, page)`.
+///
+/// GitHub's check-run annotations REST endpoint caps `per_page` at 50, so a
+/// single request cannot detect overflow via `per_page=51`. This requests page 1
+/// with `per_page = MAX_CHECK_RUN_ANNOTATIONS` and probes page 2 with the same
+/// `per_page` only when page 1 is full. If the page-2 probe fails transiently,
+/// the 50 page-1 annotations are preserved instead of discarded.
+fn collect_check_run_annotations<F>(
+    check_run_id: u64,
+    mut fetch_page: F,
+) -> CheckRunAnnotationsReport
+where
+    F: FnMut(usize, usize) -> Result<Vec<u8>, String>,
+{
+    let unavailable = |error: String| CheckRunAnnotationsReport {
+        available: false,
+        check_run_id,
+        annotations: Vec::new(),
+        truncated: false,
+        error: Some(bounded_error(error)),
+    };
+    let page1 = match fetch_page(MAX_CHECK_RUN_ANNOTATIONS, 1) {
+        Ok(bytes) => bytes,
+        Err(err) => return unavailable(err),
+    };
+    let mut report = match parse_check_run_annotations(check_run_id, &page1) {
+        Ok(report) => report,
+        Err(err) => return unavailable(err),
+    };
+    if !report.truncated && report.annotations.len() == MAX_CHECK_RUN_ANNOTATIONS {
+        // Keep `per_page = MAX_CHECK_RUN_ANNOTATIONS` on page 2 because GitHub
+        // computes offsets from `per_page` (`per_page=1&page=2` would return
+        // item 2 instead of item 51).
+        match fetch_page(MAX_CHECK_RUN_ANNOTATIONS, 2) {
+            Ok(page2) => match serde_json::from_slice::<Vec<GhCheckRunAnnotation>>(&page2) {
+                Ok(entries) => {
+                    if !entries.is_empty() {
+                        report.truncated = true;
+                    }
+                }
+                Err(err) => {
+                    log::warn!(
+                        target: "github",
+                        "check-run {check_run_id} page-2 truncation probe could not be parsed: {err}"
+                    );
+                }
+            },
+            Err(err) => {
+                log::warn!(
+                    target: "github",
+                    "check-run {check_run_id} page-2 truncation probe failed: {err}"
+                );
+            }
+        }
+    }
+    report
+}
+
 /// Fetches diagnostic annotations for a GitHub Check Run via `gh api`.
 ///
 /// Always returns an explicit `available: false` report with a bounded error
@@ -3113,22 +3193,18 @@ pub fn fetch_check_run_annotations(
         Ok(None) => return unavailable("No GitHub remote configured".to_string()),
         Err(err) => return unavailable(err.into_message()),
     };
-    let per_page = MAX_CHECK_RUN_ANNOTATIONS + 1;
-    let endpoint = format!(
-        "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}",
-        remote.owner, remote.name
-    );
-    let output = match capture_gh_api(&remote, &endpoint, Duration::from_secs(30)) {
-        Ok(out) => out,
-        Err(err) => return unavailable(err.into_message()),
-    };
-    if !output.success {
-        return unavailable(gh_api_error_message(&output));
-    }
-    match parse_check_run_annotations(check_run_id, &output.stdout) {
-        Ok(report) => report,
-        Err(err) => unavailable(err),
-    }
+    collect_check_run_annotations(check_run_id, |per_page, page| {
+        let endpoint = format!(
+            "repos/{}/{}/check-runs/{check_run_id}/annotations?per_page={per_page}&page={page}",
+            remote.owner, remote.name
+        );
+        let output = capture_gh_api(&remote, &endpoint, Duration::from_secs(30))
+            .map_err(CommandError::into_message)?;
+        if !output.success {
+            return Err(gh_api_error_message(&output));
+        }
+        Ok(output.stdout)
+    })
 }
 
 /// One pull request in detail, from `gh pr view`: what a reader needs before
@@ -3554,7 +3630,10 @@ pub struct RadarPublishOutcome {
     pub response: Value,
 }
 
-fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, CommandError> {
+/// Executes a pre-built [`RadarCheckRequest`] via `gh api` from a neutral
+/// working directory (`cwd = None`) so it never reads local repository config
+/// or requires repository execution trust.
+pub fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, CommandError> {
     let stdin_bytes = serde_json::to_vec(&request.payload)
         .map_err(|e| format!("could not serialize radar PR check payload: {e}"))?;
     let refs: Vec<&str> = request.argv.iter().map(String::as_str).collect();
@@ -3583,6 +3662,45 @@ fn execute_radar_check_request(request: &RadarCheckRequest) -> Result<Value, Com
         .map_err(|e| format!("could not parse gh api {} response: {e}", request.endpoint).into())
 }
 
+/// Publishes a collision radar result to an explicit [`GitHubRepoRef`] via
+/// `gh api` (Check Runs or Commit Statuses) without opening any local
+/// repository or reading `.git/config`.
+pub fn publish_radar_pr_check_for_remote(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    target: RadarCheckTarget,
+    options: &RadarCheckOptions,
+) -> Result<Value, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    let request = build_radar_check_request(remote, head_sha, report, target, options)?;
+    execute_radar_check_request(&request)
+}
+
+/// Publishes a collision radar result to an explicit [`GitHubRepoRef`] using
+/// Check Runs and automatically falling back to Commit Statuses on restricted
+/// tokens (e.g., fork PR tokens without `checks: write`), without opening any
+/// local repository or reading `.git/config`.
+pub fn publish_radar_pr_check_for_remote_with_fallback(
+    remote: &GitHubRepoRef,
+    head_sha: &str,
+    report: &crate::engine::agent_bus::ParallelAgentRadarReport,
+    options: &RadarCheckOptions,
+) -> Result<RadarPublishOutcome, CommandError> {
+    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
+        return Err(reason.into());
+    }
+    publish_radar_pr_check_with_transport(
+        remote,
+        head_sha,
+        report,
+        options,
+        execute_radar_check_request,
+    )
+}
+
 /// Publishes a local-first collision radar result to a GitHub pull request
 /// commit via `gh api` (Check Runs or Commit Statuses) without any hosted
 /// Waylode server.
@@ -3594,13 +3712,9 @@ pub fn publish_radar_pr_check(
     options: &RadarCheckOptions,
 ) -> Result<Value, CommandError> {
     let _repo = validate_repo_git_safe(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
     let remote = discover_github_remote_git_safe(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    let request = build_radar_check_request(&remote, head_sha, report, target, options)?;
-    execute_radar_check_request(&request)
+    publish_radar_pr_check_for_remote(&remote, head_sha, report, target, options)
 }
 
 /// Pure transport-injected helper that publishes a radar check via Check Runs
@@ -3666,18 +3780,9 @@ pub fn publish_radar_pr_check_with_fallback(
     options: &RadarCheckOptions,
 ) -> Result<RadarPublishOutcome, CommandError> {
     let _repo = validate_repo_git_safe(repo_path)?;
-    if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
-        return Err(reason.into());
-    }
     let remote = discover_github_remote_git_safe(repo_path)?
         .ok_or_else(|| "No GitHub remote configured".to_string())?;
-    publish_radar_pr_check_with_transport(
-        &remote,
-        head_sha,
-        report,
-        options,
-        execute_radar_check_request,
-    )
+    publish_radar_pr_check_for_remote_with_fallback(&remote, head_sha, report, options)
 }
 
 /// Cap on inline pull request unified-diff payloads returned to the WebView.
@@ -7320,6 +7425,113 @@ mod non_ascii_tail_tests {
         // A null title is carried as empty text, not dropped with its entry.
         assert_eq!(anns[1].title, "");
         assert_eq!(anns[1].message, "unused import");
+    }
+
+    fn synthetic_annotation_page(count: usize, start_index: usize) -> Vec<u8> {
+        let items: Vec<Value> = (0..count)
+            .map(|i| {
+                let idx = start_index + i;
+                serde_json::json!({
+                    "path": format!("src/file_{idx}.rs"),
+                    "start_line": idx + 1,
+                    "end_line": idx + 1,
+                    "annotation_level": "failure",
+                    "title": format!("err-{idx}"),
+                    "message": format!("diagnostic {idx}")
+                })
+            })
+            .collect();
+        serde_json::to_vec(&items).unwrap()
+    }
+
+    #[test]
+    fn collect_check_run_annotations_skips_page_two_when_under_limit() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(77, |per_page, page| {
+            calls.push((per_page, page));
+            Ok(synthetic_annotation_page(2, 0))
+        });
+        assert_eq!(calls, vec![(MAX_CHECK_RUN_ANNOTATIONS, 1)]);
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 77);
+        assert_eq!(report.annotations.len(), 2);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_exact_page_with_empty_page_two_is_not_truncated() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(88, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Ok(b"[]".to_vec()),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 88);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_probes_page_two_and_marks_truncated() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(99, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Ok(synthetic_annotation_page(1, MAX_CHECK_RUN_ANNOTATIONS)),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 99);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(report.truncated);
+        assert_eq!(report.error, None);
+    }
+
+    #[test]
+    fn collect_check_run_annotations_keeps_page_one_when_page_two_probe_fails() {
+        let mut calls = Vec::new();
+        let report = collect_check_run_annotations(101, |per_page, page| {
+            calls.push((per_page, page));
+            match page {
+                1 => Ok(synthetic_annotation_page(MAX_CHECK_RUN_ANNOTATIONS, 0)),
+                2 => Err("transient GitHub API 502".to_string()),
+                other => panic!("unexpected page {other}"),
+            }
+        });
+        assert_eq!(
+            calls,
+            vec![
+                (MAX_CHECK_RUN_ANNOTATIONS, 1),
+                (MAX_CHECK_RUN_ANNOTATIONS, 2)
+            ]
+        );
+        assert!(report.available);
+        assert_eq!(report.check_run_id, 101);
+        assert_eq!(report.annotations.len(), MAX_CHECK_RUN_ANNOTATIONS);
+        assert!(!report.truncated);
+        assert_eq!(report.error, None);
     }
 
     /// Moved from `tests/pr_preflight_order_mcp.rs`, which could not reach these

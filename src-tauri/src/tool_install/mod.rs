@@ -1729,9 +1729,22 @@ fn finish_ok(
         .as_deref()
         .and_then(|path| tool_config::set_binary(tool, path).err());
     // Whatever rung produced it, a devmap whose store this build cannot read
-    // is not an install: it would be reported as done and then refused.
-    let incompatible = if tool == ExternalTool::Devmap && status.installed {
-        devmap_too_old(verify_devmap().store_schema)
+    // or a manvi that fails handshake/contract verification is not an install:
+    // it would be reported as done and then refused.
+    let incompatible = if status.installed {
+        match tool {
+            ExternalTool::Devmap => devmap_too_old(verify_devmap().store_schema)
+                .map(|reason| format!("devmap installed but is {reason}")),
+            ExternalTool::Manvi => {
+                crate::harness::sidecar::reset();
+                let report = verify_manvi();
+                if report.ok {
+                    None
+                } else {
+                    Some(report.detail)
+                }
+            }
+        }
     } else {
         None
     };
@@ -1754,7 +1767,7 @@ fn finish_ok(
                 tool.as_str()
             ))
         } else if let Some(reason) = incompatible {
-            Some(format!("devmap installed but is {reason}"))
+            Some(reason)
         } else if status.installed {
             None
         } else {
@@ -4106,6 +4119,72 @@ exit 0
             report.detail.contains("too old for this Waylode"),
             "{}",
             report.detail
+        );
+    }
+
+    /// Installing a manvi binary that fails `verify_manvi()` (for example,
+    /// advertising a stale serve contract digest) must report `ok: false` and
+    /// surface the digest mismatch detail instead of claiming success.
+    #[cfg(unix)]
+    #[test]
+    fn installing_a_manvi_that_fails_verify_manvi_is_reported_incompatible() {
+        let _lock = crate::harness::sidecar::test_serial();
+        crate::harness::sidecar::reset();
+        let dir = TempDir::new().unwrap();
+        let bad_digest = "0".repeat(64);
+        let binary = audit_binary(
+            dir.path(),
+            &format!(
+                r#"case "$1" in
+  --version|-v|version) echo 'manvi 0.1.0-stub'; exit 0 ;;
+esac
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/^{{"id":"\([0-9]*\)".*/\1/p')
+  case "$line" in
+    *'"op":"hello"'*) printf '{{"id":"%s","ok":true,"result":{{"protocol":1,"ops":["hello"],"posture":"host","contract_digest":"{bad_digest}"}}}}\n' "$id" ;;
+    *) printf '{{"id":"%s","ok":true,"result":{{}}}}\n' "$id" ;;
+  esac
+done
+"#
+            ),
+        );
+        let cfg = dir.path().join("tools.json");
+        let serial = crate::test_support::env::env_serial();
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg)
+            .set("WAYLODE_MANVI_BIN", &binary)
+            .invalidating(crate::tool_config::invalidate_cache)
+            .invalidating(|| {
+                tool_capability::invalidate(ExternalTool::Manvi);
+                crate::harness::sidecar::reset();
+            });
+        let outcome = finish_ok(
+            ExternalTool::Manvi,
+            InstallRung::LocalCheckout,
+            "fixture".into(),
+            None,
+            String::new(),
+            String::new(),
+            Some(0),
+        );
+        assert!(
+            !outcome.ok,
+            "a manvi failing verify_manvi() must not be reported installed: {outcome:?}"
+        );
+        let reason = outcome
+            .reason
+            .expect("incompatible manvi must include reason");
+        assert!(
+            reason.contains("contract digest mismatch"),
+            "reason must surface verify_manvi() digest error: {reason}"
+        );
+        assert!(
+            reason.contains(&bad_digest),
+            "reason must include advertised digest: {reason}"
+        );
+        assert!(
+            reason.contains(crate::harness::protocol::COMPILED_CONTRACT_DIGEST),
+            "reason must include expected compiled digest: {reason}"
         );
     }
 

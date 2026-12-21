@@ -94,7 +94,7 @@ jobs:
           fi
           node scripts/sync-release-train-contracts.mjs "${sync_args[@]}"
           node scripts/check-contracts.mjs
-          node --input-type=module -e '
+          node --input-type=module <<'NODE'
             import fs from "node:fs";
             import { spawnSync } from "node:child_process";
             const train = JSON.parse(fs.readFileSync("protocols/release-train/v1.json", "utf8"));
@@ -114,7 +114,7 @@ jobs:
             if (missing.length > 0) {
               throw new Error(`Fail-closed: ${entry.repo}@${tag} missing required assets: ${missing.join(", ")}`);
             }
-          '
+          NODE
           node scripts/gen-docs.mjs
           node scripts/gen-docs.mjs --check
 

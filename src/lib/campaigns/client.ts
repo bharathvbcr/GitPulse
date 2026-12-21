@@ -102,6 +102,72 @@ export interface BestOfNRaceView {
   candidates: BestOfNCandidateResult[];
 }
 
+/** Mirrors Rust engine::worktree::MergeTeardownResult. */
+export interface PromotionMergeResult {
+  merged: boolean;
+  merged_branch: string;
+  target_branch: string;
+  commits_merged: number;
+  before_oid: string;
+  after_oid: string | null;
+  base_oid: string | null;
+  worktree_removed: boolean;
+  removal_error: string | null;
+  branch_deleted: boolean;
+  branch_error: string | null;
+  hook_error?: string | null;
+  hook_notice?: string | null;
+  cleanup_error?: string | null;
+  sweep_problems?: string[];
+  candidate_oid?: string | null;
+  checkout_advanced?: boolean;
+  checkout_fallback?: boolean;
+  checkout_note?: string | null;
+}
+
+/** Mirrors Rust engine::best_of_n::RetiredCandidateOutcome. */
+export interface RetiredCandidateOutcome {
+  candidate_id: string;
+  branch: string;
+  worktree_path: string;
+  worktree_removed: boolean;
+  branch_deleted: boolean;
+  error: string | null;
+}
+
+/** Mirrors Rust engine::best_of_n::PromotionReport. */
+export interface PromotionReport {
+  race_id: string;
+  winner_id: string;
+  winner_branch: string;
+  target_branch: string;
+  merge: PromotionMergeResult;
+  retired: RetiredCandidateOutcome[];
+}
+
+/** Mirrors Rust engine::best_of_n::BestOfNPromoteResponse. */
+export interface BestOfNPromoteResponse {
+  race: BestOfNRaceView;
+  report: PromotionReport;
+}
+
+/**
+ * Formats a [`PromotionReport`] into a user-facing status notice (with
+ * `commits_merged` and target branch) plus an optional warning when
+ * `removal_error` indicates the winner worktree could not be removed.
+ */
+export function formatPromotionOutcome(
+  raceTitle: string,
+  report: PromotionReport,
+): { notice: string; warning: string | null } {
+  const count = report.merge.commits_merged;
+  const commitLabel = count === 1 ? "1 commit" : `${count} commits`;
+  const notice = `Promoted winner ${report.winner_id} for race "${raceTitle}" (${commitLabel} merged into ${report.target_branch}).`;
+  const removalError = report.merge.removal_error?.trim() || null;
+  const warning = removalError ? `Winner worktree kept: ${removalError}` : null;
+  return { notice, warning };
+}
+
 /** Mirrors Rust engine::best_of_n::MIN_RACE_CANDIDATES. */
 export const MIN_RACE_CANDIDATES = 2;
 /** Mirrors Rust engine::best_of_n::MAX_RACE_CANDIDATES. */
@@ -195,8 +261,8 @@ export function promoteBestOfNWinner(
   repoPath: string,
   raceId: string,
   candidateId: string,
-): Promise<BestOfNRaceView> {
-  return invoke<BestOfNRaceView>("cmd_best_of_n_promote", {
+): Promise<BestOfNPromoteResponse> {
+  return invoke<BestOfNPromoteResponse>("cmd_best_of_n_promote", {
     repoPath,
     raceId,
     candidateId,
