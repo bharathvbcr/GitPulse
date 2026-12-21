@@ -8826,26 +8826,70 @@ fn command_is_one_of(args: &[String], allowed: &[&str]) -> bool {
         .unwrap_or(false)
 }
 
-/// Whether `arg` makes an allowed `go` or `cargo` command run a program the
-/// allowlist never saw. For go (one or two dashes): `-exec`, `-toolexec`,
-/// `-overlay`, and the tool flag lists, where `-ldflags=-extld=<program>` names a
-/// linker. For cargo: `--config`, which can set a runner or a compiler wrapper, and
-/// `-Z`, alone or bundled behind other short flags (`-qZ`).
-fn toolchain_arg_names_a_program(program: &str, arg: &str) -> bool {
-    let name = arg.split_once('=').map_or(arg, |(name, _)| name);
-    if program == "cargo" {
-        return name == "--config"
-            || name.strip_prefix('-').is_some_and(|short| {
+/// Whether an allowed `go` or `cargo` command carries a flag that makes it run a
+/// program the allowlist never saw. For go (one or two dashes): `-exec`, `-toolexec`,
+/// `-overlay`, and the tool flag lists, except `-ldflags` holding only flags known to
+/// name nothing ([`go_ldflags_are_plain`]). For cargo: `--config`, which can set a
+/// runner or a compiler wrapper, and `-Z`, alone or bundled behind other short flags
+/// (`-qZ`). `cargo tarpaulin --config` names tarpaulin's own settings file, and what
+/// follows `--` in `cargo test` goes to the test binary.
+fn toolchain_args_name_a_program(program: &str, args: &[String]) -> bool {
+    let subcommand = args.get(1).map(String::as_str);
+    let mut rest = args.iter().skip(1).map(String::as_str);
+    while let Some(arg) = rest.next() {
+        let (name, value) = match arg.split_once('=') {
+            Some((name, value)) => (name, Some(value)),
+            None => (arg, None),
+        };
+        if program == "cargo" {
+            if arg == "--" && subcommand == Some("test") {
+                return false;
+            }
+            let unstable = name.strip_prefix('-').is_some_and(|short| {
                 short
                     .split_once('Z')
                     .is_some_and(|(before, _)| before.chars().all(|c| matches!(c, 'q' | 'v')))
             });
+            if unstable || (name == "--config" && subcommand != Some("tarpaulin")) {
+                return true;
+            }
+            continue;
+        }
+        match name.strip_prefix("--").or_else(|| name.strip_prefix('-')) {
+            Some("exec" | "toolexec" | "overlay" | "gcflags" | "asmflags" | "gccgoflags") => {
+                return true
+            }
+            Some("ldflags") => {
+                let flags = value.or_else(|| rest.next()).unwrap_or_default();
+                if !go_ldflags_are_plain(flags) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
     }
-    let name = name.strip_prefix("--").or_else(|| name.strip_prefix('-'));
-    matches!(
-        name,
-        Some("exec" | "toolexec" | "overlay" | "ldflags" | "gcflags" | "asmflags" | "gccgoflags")
-    )
+    false
+}
+
+/// Whether every linker flag is one that names no program or file: `-s`, `-w`, and
+/// `-X importpath.name=value`. Anything else, quoting included, is not.
+fn go_ldflags_are_plain(flags: &str) -> bool {
+    let mut words = flags.split_whitespace();
+    let mut any = false;
+    while let Some(word) = words.next() {
+        any = true;
+        let assignment = match word {
+            "-s" | "-w" => continue,
+            "-X" => words.next(),
+            _ => word.strip_prefix("-X="),
+        };
+        if !assignment.is_some_and(|a| {
+            !a.starts_with('-') && a.contains('=') && !a.contains(['"', '\'', '\\'])
+        }) {
+            return false;
+        }
+    }
+    any
 }
 
 /// `go test ...` or `go -C <dir> test ...`. `-C` must be first (see `go help`).
@@ -9474,12 +9518,7 @@ pub(crate) fn validate_manvi_action(args: &[String], kind: ManviActionKind) -> R
     // spelling has been pinned to a known-safe exact path.
     let repo_local = repo_local_program(&spelled);
     let program = repo_local.unwrap_or(spelled.as_str()).to_string();
-    if matches!(program.as_str(), "go" | "cargo")
-        && args
-            .iter()
-            .skip(1)
-            .any(|arg| toolchain_arg_names_a_program(&program, arg))
-    {
+    if matches!(program.as_str(), "go" | "cargo") && toolchain_args_name_a_program(&program, args) {
         return Err(format!(
             "MANVI {} action refused: a flag that makes {program} run another program is not allowed",
             kind.label()
@@ -12378,10 +12417,50 @@ mod tests {
                 assert!(validate_manvi_action(&argv(line), kind).is_err(), "{line}");
             }
         }
-        for line in ["go test -run TestExec ./...", "cargo test --workspace"] {
+        for line in [
+            "go test -run TestExec ./...",
+            "go test -ldflags=-w ./...",
+            "go test -ldflags -w ./...",
+            "cargo test --workspace",
+            "cargo test -- --config x -Z unstable-options",
+        ] {
             for kind in [ManviActionKind::Health, ManviActionKind::Coverage] {
                 validate_manvi_action(&argv(line), kind).expect(line);
             }
+        }
+        validate_manvi_action(
+            &argv("cargo tarpaulin --config tarpaulin.toml"),
+            ManviActionKind::Coverage,
+        )
+        .expect("tarpaulin's own settings file");
+        let ldflags = |flags: &str| {
+            let args = ["go", "test", "-ldflags", flags, "./..."].map(str::to_owned);
+            validate_manvi_action(&args, ManviActionKind::Health)
+        };
+        for flags in ["-s -w", "-X main.version=1.2", "-w -X=main.v=1"] {
+            ldflags(flags).expect(flags);
+        }
+        for flags in [
+            "",
+            "-w -extld=./evil.sh",
+            "-extld ./evil.sh",
+            "-X main.v=1 -extldflags=-fuse-ld=./evil",
+            "-X -extld=./evil.sh",
+            "-X 'main.v=1 -extld=./evil.sh'",
+            "all=-w",
+            "-linkmode=external",
+        ] {
+            assert!(ldflags(flags).is_err(), "{flags:?}");
+        }
+        for line in [
+            "cargo --config x.toml tarpaulin",
+            "cargo clippy -- -Zunstable-options",
+            "cargo tarpaulin -Z x",
+        ] {
+            assert!(
+                validate_manvi_action(&argv(line), ManviActionKind::Coverage).is_err(),
+                "{line}"
+            );
         }
     }
 
