@@ -2651,6 +2651,124 @@ pub fn compute_score(items: &[i64], factor: i64) -> i64 {
     }
 
     #[test]
+    fn stage2_ast_type1_does_not_merge_when_top_level_rust_declarations_or_modifiers_differ() {
+        let dir = init_repo();
+        let base_rs = "pub fn compute(x: i64) -> i64 {\n    x + 1\n}\n";
+        std::fs::write(dir.path().join("lib.rs"), base_rs).expect("write base");
+        run_git(dir.path(), &["add", "lib.rs"]);
+        run_git(dir.path(), &["commit", "-m", "add lib.rs"]);
+
+        let pr40 = "const SCALE: i64 = 1;\npub fn compute(x: i64) -> i64 {\n    x + 2\n}\n";
+        let pr41 = "const SCALE: i64 = 2;\npub fn compute(x: i64) -> i64 {\n    x + 2\n}\n";
+        let pr42 = "const SCALE: i64 = 1;\nfn compute(x: i64) -> i64 {\n    x + 2\n}\n";
+
+        let _ = create_pr_ref(dir.path(), "main", 40, "lib.rs", pr40, "PR 40");
+        let _ = create_pr_ref(dir.path(), "main", 41, "lib.rs", pr41, "PR 41");
+        let _ = create_pr_ref(dir.path(), "main", 42, "lib.rs", pr42, "PR 42");
+
+        let res = cluster_prs(&PrClusterRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: Vec::new(),
+        })
+        .expect("cluster_prs");
+
+        assert_eq!(res.duplicate_count, 0);
+        assert_eq!(res.clusters.len(), 3);
+
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: Vec::new(),
+        })
+        .expect("plan_dry_run");
+        assert_eq!(plan.duplicate_closures, 0);
+    }
+
+    #[test]
+    fn stage2_ast_type1_js_top_level_diff_and_parse_error_never_auto_close() {
+        let dir = init_repo();
+        let base_js = "function compute(x) {\n  return x + 1;\n}\n";
+        std::fs::write(dir.path().join("app.js"), base_js).expect("write base");
+        run_git(dir.path(), &["add", "app.js"]);
+        run_git(dir.path(), &["commit", "-m", "add app.js"]);
+
+        let pr50 = "export const factor = () => 2;\nfunction compute(x) {\n  return x + 2;\n}\n";
+        let pr51 = "export const factor = () => 3;\nfunction compute(x) {\n  return x + 2;\n}\n";
+        let pr52 = "function compute(x { return x + 2; }\n";
+        let pr53 = "// comment only on broken js\nfunction compute(x { return x + 2; }\n";
+
+        let _ = create_pr_ref(dir.path(), "main", 50, "app.js", pr50, "PR 50");
+        let _ = create_pr_ref(dir.path(), "main", 51, "app.js", pr51, "PR 51");
+        let _ = create_pr_ref(dir.path(), "main", 52, "app.js", pr52, "PR 52");
+        let _ = create_pr_ref(dir.path(), "main", 53, "app.js", pr53, "PR 53");
+
+        let res = cluster_prs(&PrClusterRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: Vec::new(),
+        })
+        .expect("cluster_prs");
+
+        assert_eq!(res.duplicate_count, 0);
+        assert_eq!(res.clusters.len(), 4);
+    }
+
+    #[test]
+    fn stage2_ast_type1_python_separates_scoping_changes_and_merges_comment_duplicates() {
+        let dir = init_repo();
+        let base_py = "def calc(x):\n    return x\n";
+        std::fs::write(dir.path().join("calc.py"), base_py).expect("write base");
+        run_git(dir.path(), &["add", "calc.py"]);
+        run_git(dir.path(), &["commit", "-m", "add calc.py"]);
+
+        let pr60 = "def calc(x):\n    if x > 0:\n        x += 1\n        return x\n    return 0\n";
+        let pr61 = "# duplicate with comment\ndef calc(x):\n    if x > 0:\n        x += 1  # bump\n        return x\n\n    return 0\n";
+        let pr62 = "def calc(x):\n    if x > 0:\n        x += 1\n    return x\n    return 0\n";
+
+        let _ = create_pr_ref(dir.path(), "main", 60, "calc.py", pr60, "PR 60");
+        let _ = create_pr_ref(dir.path(), "main", 61, "calc.py", pr61, "PR 61");
+        let _ = create_pr_ref(dir.path(), "main", 62, "calc.py", pr62, "PR 62");
+
+        let res = cluster_prs(&PrClusterRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            locked_branches: Vec::new(),
+        })
+        .expect("cluster_prs");
+
+        let c60 = res
+            .clusters
+            .iter()
+            .find(|c| c.canonical_pr == 60)
+            .expect("cluster 60");
+        assert_eq!(c60.duplicate_prs, vec![61]);
+        assert_eq!(c60.match_kind, PrClusterMatchKind::AstType1Exact);
+        assert!(res
+            .clusters
+            .iter()
+            .any(|c| c.canonical_pr == 62 && c.duplicate_prs.is_empty()));
+
+        let plan = plan_dry_run(&PrPlanRequest {
+            repo_path: dir.path().to_string_lossy().to_string(),
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: Vec::new(),
+        })
+        .expect("plan_dry_run");
+        let closed: Vec<u64> = plan
+            .actions
+            .iter()
+            .filter(|a| a.action == PrPlanActionKind::CloseDuplicate)
+            .map(|a| a.pr_number)
+            .collect();
+        assert_eq!(closed, vec![61]);
+    }
+
+    #[test]
     fn cumulative_dry_run_detects_inter_pr_conflict_and_writes_zero_odb_objects() {
         let dir = init_repo();
         let _sha1 = create_pr_ref(
