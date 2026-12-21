@@ -34,6 +34,7 @@
   } from "../../github/prActions";
   import type {
     CheckRunAnnotationsReport,
+    CheckRunLogsReport,
     PrMergeMethod,
     PrOrderReport,
     PrPreflightReport,
@@ -70,6 +71,10 @@
     number,
     slug,
     locked = false,
+    sharedPrOrder = undefined,
+    sharedPrOrderLoading = false,
+    sharedPrOrderError = null,
+    onRefreshPrOrder = undefined,
     onChanged,
     onCheckedOut,
     onWorktreeOpened,
@@ -80,6 +85,11 @@
     slug: string;
     /** A list-row checkout or worktree open is already in flight. */
     locked?: boolean;
+    /** Shared backend-cached PR ordering report provided by GitHubPanel. */
+    sharedPrOrder?: PrOrderReport | null;
+    sharedPrOrderLoading?: boolean;
+    sharedPrOrderError?: string | null;
+    onRefreshPrOrder?: () => Promise<PrOrderReport | null>;
     /**
      * Called after an action succeeded, so the list can reload, with what the
      * action reported. The confirmation is the caller's to show: a merged pull
@@ -106,12 +116,15 @@
   let mergeMethod = $state<PrMergeMethod>("squash");
   let deleteBranch = $state(false);
   let overridePreflight = $state(false);
+  let overrideReason = $state("");
   let inflight: AsyncGuard | null = null;
 
-  // Per-check annotations (loaded on demand when a failing check is expanded)
+  // Per-check annotations & cached Actions job logs (loaded on demand when a failing check is expanded)
   let expandedCheckKey = $state<string | null>(null);
   let annotationsByCheck = $state<Record<string, CheckRunAnnotationsReport>>({});
   let annotationsLoadingKey = $state<string | null>(null);
+  let logsByCheck = $state<Record<string, CheckRunLogsReport>>({});
+  let logsLoadingKey = $state<string | null>(null);
 
   // Local preflight state
   let preflight = $state<PrPreflightReport | null>(null);
@@ -234,41 +247,97 @@
       return;
     }
     expandedCheckKey = key;
-    if (annotationsByCheck[key]) return;
+    const headOid = detail?.head_oid ?? "";
     if (!check.check_run_id) {
-      annotationsByCheck = {
-        ...annotationsByCheck,
-        [key]: {
-          available: false,
-          check_run_id: 0,
-          annotations: [],
-          truncated: false,
-          error: "This check is a legacy status context without a GitHub Check Run ID for annotations.",
-        },
-      };
+      if (!annotationsByCheck[key]) {
+        annotationsByCheck = {
+          ...annotationsByCheck,
+          [key]: {
+            available: false,
+            check_run_id: 0,
+            annotations: [],
+            truncated: false,
+            error: "This check is a legacy status context without a GitHub Check Run ID for annotations.",
+          },
+        };
+      }
+      if (!logsByCheck[key]) {
+        logsByCheck = {
+          ...logsByCheck,
+          [key]: {
+            available: false,
+            check_run_id: 0,
+            head_oid: headOid,
+            cached: false,
+            failed_steps: [],
+            log_tail: "",
+            truncated: false,
+            total_bytes: 0,
+            error: "This check lacks a GitHub Actions job ID for log retrieval.",
+          },
+        };
+      }
       return;
     }
-    annotationsLoadingKey = key;
-    try {
-      const report = await invoke<CheckRunAnnotationsReport>("cmd_github_pr_check_annotations", {
-        repoPath,
-        checkRunId: check.check_run_id,
-      });
-      annotationsByCheck = { ...annotationsByCheck, [key]: report };
-    } catch (error) {
-      annotationsByCheck = {
-        ...annotationsByCheck,
-        [key]: {
-          available: false,
-          check_run_id: check.check_run_id,
-          annotations: [],
-          truncated: false,
-          error: failure("load annotations for", check.name, error),
-        },
-      };
-    } finally {
-      if (annotationsLoadingKey === key) annotationsLoadingKey = null;
-    }
+
+    const fetchAnnotations = !annotationsByCheck[key]
+      ? (async () => {
+          annotationsLoadingKey = key;
+          try {
+            const report = await invoke<CheckRunAnnotationsReport>("cmd_github_pr_check_annotations", {
+              repoPath,
+              checkRunId: check.check_run_id,
+            });
+            annotationsByCheck = { ...annotationsByCheck, [key]: report };
+          } catch (error) {
+            annotationsByCheck = {
+              ...annotationsByCheck,
+              [key]: {
+                available: false,
+                check_run_id: check.check_run_id!,
+                annotations: [],
+                truncated: false,
+                error: failure("load annotations for", check.name, error),
+              },
+            };
+          } finally {
+            if (annotationsLoadingKey === key) annotationsLoadingKey = null;
+          }
+        })()
+      : Promise.resolve();
+
+    const fetchLogs = !logsByCheck[key]
+      ? (async () => {
+          logsLoadingKey = key;
+          try {
+            const report = await invoke<CheckRunLogsReport>("cmd_github_pr_check_logs", {
+              repoPath,
+              checkRunId: check.check_run_id,
+              headOid,
+            });
+            logsByCheck = { ...logsByCheck, [key]: report };
+          } catch (error) {
+            logsByCheck = {
+              ...logsByCheck,
+              [key]: {
+                available: false,
+                check_run_id: check.check_run_id!,
+                head_oid: headOid,
+                cached: false,
+                failed_steps: [],
+                log_tail: "",
+                truncated: false,
+                total_bytes: 0,
+                error: failure("load job logs for", check.name, error),
+              },
+            };
+          } finally {
+            if (logsLoadingKey === key) logsLoadingKey = null;
+          }
+        })()
+      : Promise.resolve();
+
+    await Promise.all([fetchAnnotations, fetchLogs]);
   }
 
   async function load() {
@@ -283,7 +352,9 @@
         void refreshTriage();
         if (next.state === "OPEN") {
           void loadPreflight();
-          void loadPrOrder();
+          if (sharedPrOrder === undefined) {
+            void loadPrOrder();
+          }
         }
       }
     } catch (error) {
@@ -294,8 +365,10 @@
   $effect(() => {
     void number;
     overridePreflight = false;
+    overrideReason = "";
     expandedCheckKey = null;
     annotationsByCheck = {};
+    logsByCheck = {};
     preflight = null;
     preflightError = null;
     prOrder = null;
@@ -310,13 +383,25 @@
 
   const open = $derived(detail?.state === "OPEN");
   const checks = $derived(detail?.checks ?? []);
-  const currentOrderEntry = $derived(prOrder?.order.find((e) => e.number === number) ?? null);
-  const currentConflicts = $derived(
-    (prOrder?.conflicts ?? []).filter((c) => c.state === "conflict" && (c.pr_a === number || c.pr_b === number)),
+  const effectivePrOrder = $derived(sharedPrOrder !== undefined ? sharedPrOrder : prOrder);
+  const effectivePrOrderLoading = $derived(
+    sharedPrOrder !== undefined ? sharedPrOrderLoading : prOrderLoading,
   );
-  const preflightConflictOrStale = $derived(
+  const effectivePrOrderError = $derived(
+    sharedPrOrder !== undefined ? sharedPrOrderError : prOrderError,
+  );
+  const currentOrderEntry = $derived(effectivePrOrder?.order.find((e) => e.number === number) ?? null);
+  const currentConflicts = $derived(
+    (effectivePrOrder?.conflicts ?? []).filter(
+      (c) => c.state === "conflict" && (c.pr_a === number || c.pr_b === number),
+    ),
+  );
+  const preflightBlocked = $derived(
     preflight !== null &&
-      (preflight.mergeability.state === "conflict" ||
+      (preflight.verdict === "blocked" ||
+        preflight.mergeability.state === "conflict" ||
+        preflight.failing_checks.length > 0 ||
+        preflight.ci_note.status === "failed" ||
         (preflight.head_oid !== "" && detail !== null && preflight.head_oid !== detail.head_oid)),
   );
 
@@ -386,12 +471,23 @@
     const hasConflict = latestPreflight?.mergeability.state === "conflict";
     const hasStaleHead =
       Boolean(latestPreflight?.head_oid) && latestPreflight?.head_oid !== detail.head_oid;
-    if ((hasConflict || hasStaleHead) && !overridePreflight) {
-      actionError = hasStaleHead
-        ? `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the PR or check "Override preflight".`
-        : `Preflight blocked merge: local merge-tree detected ${latestPreflight?.mergeability.conflict_paths_total ?? 0} conflicting path(s). Resolve conflicts or check "Override preflight".`;
+    const isBlocked =
+      latestPreflight?.verdict === "blocked" ||
+      hasConflict ||
+      hasStaleHead ||
+      (latestPreflight?.failing_checks.length ?? 0) > 0 ||
+      latestPreflight?.ci_note.status === "failed";
+    if (isBlocked && !overridePreflight) {
+      if (hasStaleHead) {
+        actionError = `Preflight blocked merge: remote head (${shortHash(latestPreflight?.head_oid ?? "")}) differs from reviewed head (${shortHash(detail.head_oid)}). Refresh the PR or check "Override preflight".`;
+      } else if (latestPreflight?.blockers.length) {
+        actionError = `Preflight blocked merge: ${latestPreflight.blockers.join("; ")}. Resolve blockers or check "Override preflight".`;
+      } else {
+        actionError = `Preflight blocked merge: policy gate refused this pull request. Resolve blockers or check "Override preflight".`;
+      }
       return;
     }
+    const trimmedReason = overrideReason.trim();
     void run(
       {
         kind: "merge",
@@ -400,6 +496,7 @@
         delete_branch: deleteBranch,
         head_oid: detail.head_oid,
         override_preflight: overridePreflight,
+        ...(overridePreflight && trimmedReason ? { override_reason: trimmedReason } : {}),
       },
       `Merged #${number}.`,
     );
@@ -673,8 +770,9 @@
             {@const rowKey = checkRowKey(check, idx)}
             {@const isExpanded = expandedCheckKey === rowKey}
             {@const annReport = annotationsByCheck[rowKey]}
+            {@const logReport = logsByCheck[rowKey]}
             {@const extUrl = safeExternalUrl(check.details_url)}
-            <div class="rounded border border-edge/70 bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
+            <div class="rounded border border-edge bg-background/60 px-2 py-1 space-y-1" data-testid="pr-check-row">
               <div class="flex flex-wrap items-center gap-2">
                 <span class="gp-chip" data-tone={checkTone(check.bucket)}>
                   {check.conclusion || check.status}
@@ -690,7 +788,7 @@
                     data-testid="pr-check-annotations-toggle"
                     onclick={() => void toggleCheckAnnotations(check, idx)}
                   >
-                    {isExpanded ? "Hide annotations" : "Annotations"}
+                    {isExpanded ? "Hide diagnostics" : "Logs & annotations"}
                   </button>
                 {/if}
                 {#if extUrl}
@@ -703,7 +801,7 @@
                 {/if}
               </div>
               {#if isExpanded}
-                <div class="border-t border-edge/50 pt-1.5 space-y-1 text-micro" data-testid="pr-check-annotations">
+                <div class="pt-1.5 space-y-2 text-micro" data-testid="pr-check-annotations">
                   {#if annotationsLoadingKey === rowKey}
                     <div class="text-textMuted">Loading annotations…</div>
                   {:else if annReport && !annReport.available}
@@ -725,6 +823,41 @@
                       <div class="text-meta text-warn">Showing first {annReport.annotations.length} annotations; open Details on GitHub for more.</div>
                     {/if}
                   {/if}
+
+                  <div class="pt-1.5 space-y-1.5" data-testid="pr-check-logs">
+                    <div class="flex items-center justify-between gap-2 text-meta font-medium text-textPrimary">
+                      <span>Job Logs</span>
+                      {#if logReport?.cached}
+                        <span class="gp-chip" data-tone="neutral">cached</span>
+                      {/if}
+                    </div>
+                    {#if logsLoadingKey === rowKey}
+                      <div class="text-textMuted">Loading Actions job logs…</div>
+                    {:else if logReport && !logReport.available}
+                      <div class="text-warn">{logReport.error || "Job logs unavailable."}</div>
+                    {:else if logReport}
+                      {#if logReport.failed_steps.length > 0}
+                        <div class="space-y-1" data-testid="pr-check-failed-steps">
+                          {#each logReport.failed_steps as step, sIdx (sIdx)}
+                            <div class="rounded bg-surface/70 px-2 py-1 font-mono space-y-0.5">
+                              <div class="text-danger font-medium">Step failed: {step.name}</div>
+                              {#each step.error_lines as errLine, eIdx (eIdx)}
+                                <div class="whitespace-pre-wrap text-textPrimary/90">{errLine}</div>
+                              {/each}
+                            </div>
+                          {/each}
+                        </div>
+                      {/if}
+                      {#if logReport.log_tail}
+                        <pre class="max-h-56 overflow-auto rounded bg-background/90 border border-edge p-2 font-mono text-micro whitespace-pre-wrap text-textPrimary/90" data-testid="pr-check-log-tail">{logReport.log_tail}</pre>
+                      {:else}
+                        <div class="text-textMuted">Job log output was empty.</div>
+                      {/if}
+                      {#if logReport.truncated}
+                        <div class="text-meta text-warn">Showing trailing 128 KiB of {Math.round(logReport.total_bytes / 1024)} KiB log output.</div>
+                      {/if}
+                    {/if}
+                  </div>
                 </div>
               {/if}
             </div>
@@ -755,7 +888,7 @@
         {:else if preflight}
           <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
             <span>tree: {preflight.working_tree_clean ? "clean" : `${preflight.dirty_files_count} dirty`}</span>
-            <span>ci_local note: {preflight.ci_note.status}</span>
+            <span>local CI note: {preflight.ci_note.status}</span>
             <span>merge-tree: {preflight.mergeability.state}</span>
           </div>
           {#if preflight.mergeability.conflict_paths.length > 0}
@@ -778,25 +911,28 @@
         <div class="flex items-center justify-between gap-2">
           <div class="flex items-center gap-2">
             <span class="text-meta font-medium text-textPrimary">Cross-PR Merge Order</span>
-            {#if currentOrderEntry && prOrder}
+            {#if currentOrderEntry && effectivePrOrder}
               <span class="gp-chip" data-tone={currentOrderEntry.conflicts_with.length > 0 || currentOrderEntry.in_cycle ? "warn" : "neutral"}>
-                #{currentOrderEntry.rank} of {prOrder.order.length}
+                #{currentOrderEntry.rank} of {effectivePrOrder.order.length}
               </span>
+              {#if effectivePrOrder.from_cache}
+                <span class="gp-chip" data-tone="neutral">cached</span>
+              {/if}
             {/if}
           </div>
           <button
             type="button"
             class="gp-btn"
             data-size="sm"
-            disabled={prOrderLoading}
-            onclick={() => void loadPrOrder()}
-          >{prOrderLoading ? "Analyzing…" : "Refresh"}</button>
+            disabled={effectivePrOrderLoading}
+            onclick={() => void (onRefreshPrOrder ? onRefreshPrOrder() : loadPrOrder())}
+          >{effectivePrOrderLoading ? "Analyzing…" : "Refresh"}</button>
         </div>
-        {#if prOrderError}
-          <div class="text-danger text-meta">{prOrderError}</div>
-        {:else if prOrder && !prOrder.available}
-          <div class="text-warn text-meta">{prOrder.error || "Cross-PR ordering unavailable."}</div>
-        {:else if prOrder}
+        {#if effectivePrOrderError}
+          <div class="text-danger text-meta">{effectivePrOrderError}</div>
+        {:else if effectivePrOrder && !effectivePrOrder.available}
+          <div class="text-warn text-meta">{effectivePrOrder.error || "Cross-PR ordering unavailable."}</div>
+        {:else if effectivePrOrder}
           {#if currentOrderEntry}
             <div class="flex flex-wrap gap-x-3 gap-y-1 text-meta font-mono text-textMuted">
               {#if currentOrderEntry.depends_on.length > 0}
@@ -807,7 +943,7 @@
               {#if currentOrderEntry.in_cycle}
                 <span class="text-danger">in dependency cycle</span>
               {/if}
-              <span>devmap: {prOrder.devmap_available ? "active" : "unavailable"}</span>
+              <span>code map: {effectivePrOrder.devmap_available ? "active" : "unavailable"}</span>
             </div>
           {/if}
           {#each currentConflicts as pair, cIdx (cIdx)}
@@ -816,10 +952,10 @@
               Conflicts with PR #{peer} ({pair.paths_total} file{pair.paths_total === 1 ? "" : "s"}): {pair.paths.slice(0, 5).join(", ")}
             </div>
           {/each}
-          {#if prOrder.truncated}
-            <div class="text-warn text-meta">Analysis truncated ({prOrder.pairs_checked}/{prOrder.pairs_total} pairs checked).</div>
+          {#if effectivePrOrder.truncated}
+            <div class="text-warn text-meta">Analysis truncated ({effectivePrOrder.pairs_checked}/{effectivePrOrder.pairs_total} pairs checked).</div>
           {/if}
-        {:else if prOrderLoading}
+        {:else if effectivePrOrderLoading}
           <div class="text-meta text-textMuted">Analyzing open pull requests…</div>
         {/if}
       </div>
@@ -958,11 +1094,21 @@
           <Checkbox ariaLabel="Delete branch" checked={deleteBranch} disabled={busy || locked} onchange={(next) => (deleteBranch = next)} />
           delete branch
         </label>
-        {#if preflightConflictOrStale}
+        {#if preflightBlocked}
           <label class="flex items-center gap-1.5 text-meta text-warn">
             <Checkbox ariaLabel="Override preflight" checked={overridePreflight} disabled={busy || locked} onchange={(next) => (overridePreflight = next)} />
             override preflight
           </label>
+          {#if overridePreflight}
+            <input
+              class="gp-field w-56 text-meta!"
+              data-size="sm"
+              placeholder="Override reason (optional)"
+              aria-label="Preflight override reason"
+              bind:value={overrideReason}
+              disabled={busy || locked}
+            />
+          {/if}
         {/if}
         <button
           type="button"

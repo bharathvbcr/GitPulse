@@ -57,6 +57,27 @@ export function scrollTopForNewFilter(input: {
   return Math.min(max, Math.max(0, top - Math.max(0, viewport - rowHeight) / 2));
 }
 
+/**
+ * Computes the next `scrollTop` when stepping commit selection with `j`/`k`
+ * inside a (possibly scrolled) viewport slice. Uses `(sliceStart + nextIndex) * rowHeight`
+ * so keyboard navigation stays anchored to the absolute row offset instead of
+ * jumping near row 0. Returns `null` when the target row is already fully visible.
+ */
+export function scrollTopForSteppedCommit(input: {
+  sliceStart: number;
+  nextIndex: number;
+  rowHeight: number;
+  scrollTop: number;
+  containerHeight: number;
+}): number | null {
+  const { sliceStart, nextIndex, rowHeight, scrollTop, containerHeight } = input;
+  const targetTop = (sliceStart + nextIndex) * rowHeight;
+  if (targetTop < scrollTop || targetTop + rowHeight > scrollTop + containerHeight) {
+    return Math.max(0, targetTop - Math.floor(containerHeight / 3));
+  }
+  return null;
+}
+
 /** What the reconciler saw last time; `null` before its first run. */
 export interface ReconcileSeen {
   repoId: string | null;

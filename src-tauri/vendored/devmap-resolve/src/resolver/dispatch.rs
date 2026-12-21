@@ -226,6 +226,11 @@ impl Resolver {
                 self.lookup_in_package(file, declared)
             })
             .or_else(|| {
+                (family == super::LangFamily::JsTs)
+                    .then(|| self.ts_export_graph_resolve_member(module_file, name))
+                    .flatten()
+            })
+            .or_else(|| {
                 if family != super::LangFamily::Rust {
                     return None;
                 }

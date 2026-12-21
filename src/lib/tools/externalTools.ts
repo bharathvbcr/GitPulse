@@ -102,6 +102,11 @@ export interface ToolConfigView {
     shared_checkout_guard?: SharedCheckoutGuardMode;
     cross_worktree_claim_guard?: SharedCheckoutGuardMode;
     turn_checkpoints?: { enabled: boolean };
+    land_queue?: {
+      speculative_train_enabled: boolean;
+      speculative_train_depth: number;
+      speculative_lookahead: boolean;
+    };
   };
   path: string;
   stale: Array<{ field: string; path: string; reason: string; detail: string }>;

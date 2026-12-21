@@ -59,6 +59,7 @@ pub const CANONICAL_CODEINTEL_ENVELOPE_REQUIRED_FIELDS: &[&str] = &[
 /// `waylode-mcp`, `devmap_status` on standalone `devmap mcp`, and
 /// `devmap status --json`.
 pub const CANONICAL_STATUS_REQUIRED_FIELDS: &[&str] = &[
+    "index_state",
     "query_ready",
     "is_fresh",
     "rebuild_required",
@@ -461,6 +462,14 @@ pub fn with_dead_symbol_envelope_fields(mut schema: Value) -> Value {
 /// `devmap mcp` and `waylode-mcp`.
 pub fn canonical_status_properties() -> Map<String, Value> {
     let Value::Object(map) = json!({
+        "index_state": {
+            "type": "string",
+            "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."
+        },
+        "recovery_action": {
+            "type": ["object", "null"],
+            "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."
+        },
         "query_ready": {
             "type": "boolean",
             "description": "True when the store schema is current, a generation is indexed, and the search index is healthy."
@@ -522,10 +531,29 @@ pub fn status_output_schema(extra_properties: Value, extra_required: &[&str]) ->
             properties.insert(k, v);
         }
     }
+    properties
+        .entry("index_state".to_string())
+        .or_insert_with(|| {
+            json!({
+                "type": "string",
+                "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."
+            })
+        });
+    properties
+        .entry("recovery_action".to_string())
+        .or_insert_with(|| {
+            json!({
+                "type": "object",
+                "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."
+            })
+        });
     let mut required: Vec<Value> = CANONICAL_STATUS_REQUIRED_FIELDS
         .iter()
         .map(|s| json!(s))
         .collect();
+    if !required.iter().any(|v| v.as_str() == Some("index_state")) {
+        required.push(json!("index_state"));
+    }
     for &field in extra_required {
         if !required.iter().any(|v| v.as_str() == Some(field)) {
             required.push(json!(field));
@@ -539,10 +567,64 @@ pub fn status_output_schema(extra_properties: Value, extra_required: &[&str]) ->
     }))
 }
 
+/// Derive canonical `(IndexState, Option<RecoveryAction>)` for status responses.
+#[allow(clippy::too_many_arguments)]
+pub fn status_index_health(
+    has_store: bool,
+    schema_outdated: bool,
+    generation_id: Option<u32>,
+    is_fresh: bool,
+    search_index_damaged: bool,
+    rebuild_required: bool,
+    degraded_reason: Option<&str>,
+    repo_root: Option<&std::path::Path>,
+) -> (
+    devmap_store::IndexState,
+    Option<devmap_store::RecoveryAction>,
+) {
+    let default_recovery = || {
+        repo_root
+            .map(devmap_store::RecoveryAction::for_repo_root)
+            .unwrap_or_else(devmap_store::RecoveryAction::build_index)
+    };
+    if !has_store {
+        return (
+            devmap_store::IndexState::MissingStore,
+            Some(default_recovery()),
+        );
+    }
+    if schema_outdated {
+        return (
+            devmap_store::IndexState::SchemaMismatch,
+            Some(devmap_store::RecoveryAction::build_index()),
+        );
+    }
+    if generation_id.is_none() {
+        return (devmap_store::IndexState::Unbuilt, Some(default_recovery()));
+    }
+    if search_index_damaged || rebuild_required {
+        return (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::build_index()),
+        );
+    }
+    if !is_fresh {
+        return (devmap_store::IndexState::Stale, Some(default_recovery()));
+    }
+    if degraded_reason.is_some() {
+        return (devmap_store::IndexState::Degraded, Some(default_recovery()));
+    }
+    (devmap_store::IndexState::Ready, None)
+}
+
 /// Canonical preview delta properties returned by `devmap preview` and proxied
 /// by `waylode-mcp`.
 pub fn preview_delta_properties() -> Map<String, Value> {
     let Value::Object(map) = json!({
+        "index_state": {"type": "string",
+            "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."},
+        "recovery_action": {"type": ["object", "null"],
+            "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."},
         "file_path": {"type": "string"},
         "parse_status": {"type": "string",
             "description": "Clean, Partial, Fallback or Failed, from the proposed buffer's parse."},
@@ -590,6 +672,7 @@ pub fn preview_output_schema(waylode_wrapper: bool) -> Value {
             "type": "object",
             "properties": Value::Object(properties),
             "required": [
+                "index_state",
                 "file_path",
                 "parse_status",
                 "delta_available",
@@ -843,6 +926,22 @@ mod tests {
                 "status schema missing required field {field}"
             );
         }
+        assert!(
+            req.iter().any(|v| v.as_str() == Some("index_state")),
+            "status schema must require index_state"
+        );
+        assert!(
+            schema["properties"]["index_state"].is_object(),
+            "status schema must declare index_state property"
+        );
+        assert!(
+            schema["properties"]["recovery_action"].is_object(),
+            "status schema must declare recovery_action property"
+        );
+        assert!(
+            !req.iter().any(|v| v.as_str() == Some("recovery_action")),
+            "status schema must keep recovery_action optional"
+        );
         assert_eq!(schema["properties"]["source_freshness"]["type"], "object");
     }
 

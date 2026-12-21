@@ -66,11 +66,73 @@ pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
 /// the `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
 pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK";
 
-/// Optional next/bridge rotation minisign public key matching
-/// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`) while the bridge
-/// transition from legacy Labs key `6B37F0E13B68AD97` to unified key
-/// `134CAE792A6B5409` is in progress.
+/// Peer edition / bridge rotation minisign public key matching
+/// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`).
+/// Key ID: `6B37F0E13B68AD97` (legacy Waylode Labs release key), enabling
+/// zero-downtime bridge rotation to unified key `134CAE792A6B5409` and in-place
+/// OSS-to-Labs upgrades without weakening signature verification.
 pub const EMBEDDED_UPDATER_NEXT_PUBKEY: Option<&str> = Some("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK");
+
+/// Environment variable specifying the Waylode entitlement broker HTTPS origin
+/// used for authenticated Labs channel entitlement checks, manifests, and
+/// short-lived pre-signed downloads.
+pub const ENV_UPDATER_BROKER_URL: &str = "WAYLODE_UPDATER_BROKER_URL";
+
+/// Environment variable carrying the Waylode account session Bearer token when
+/// querying the entitlement broker from open-source Waylode.
+pub const ENV_ACCOUNT_SESSION_TOKEN: &str = "WAYLODE_ACCOUNT_SESSION_TOKEN";
+
+/// Configuration for querying the Waylode entitlement broker over HTTPS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdaterBrokerConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
+impl UpdaterBrokerConfig {
+    /// Constructs a validated broker config, requiring an HTTPS origin and
+    /// non-empty Bearer token.
+    pub fn new(
+        base_url: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, UpdaterError> {
+        let validated = validate_https_url(base_url.into().trim())?;
+        let trimmed_origin = validated.trim_end_matches('/').to_string();
+        let token = bearer_token.into().trim().to_string();
+        if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(UpdaterError::EntitlementRequired {
+                channel: ReleaseChannel::LabsStable,
+                reason: "invalid entitlement broker session token".to_string(),
+            });
+        }
+        Ok(Self {
+            base_url: trimmed_origin,
+            bearer_token: token,
+        })
+    }
+}
+
+/// Returns the validated HTTPS entitlement broker origin from
+/// [`ENV_UPDATER_BROKER_URL`], if configured.
+pub fn configured_broker_origin() -> Option<String> {
+    let raw = std::env::var(ENV_UPDATER_BROKER_URL).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    validate_https_url(trimmed)
+        .ok()
+        .map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// Returns the configured [`UpdaterBrokerConfig`] from environment variables
+/// when both [`ENV_UPDATER_BROKER_URL`] and [`ENV_ACCOUNT_SESSION_TOKEN`] are
+/// present and valid.
+pub fn configured_broker_config() -> Option<UpdaterBrokerConfig> {
+    let base = configured_broker_origin()?;
+    let token = std::env::var(ENV_ACCOUNT_SESSION_TOKEN).ok()?;
+    UpdaterBrokerConfig::new(base, token).ok()
+}
 
 /// Production minisign keyring supporting zero-downtime key rotation with an
 /// `active` key and an optional `next` rotation key.
@@ -1799,10 +1861,10 @@ pub fn updater_http_client(timeout: Duration) -> Result<reqwest::Client, Updater
 
 /// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
 /// against a production [`UpdaterKeyring`] (`active` + optional `next` rotation
-/// key), with explicit current channel, Labs entitlement gating, and
-/// track-aware downgrade policy.
+/// key), with explicit current channel, Labs entitlement gating, track-aware
+/// downgrade policy, and optional entitlement broker origin allowlist.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_channel_manifest_with_keyring(
+pub fn evaluate_channel_manifest_with_keyring_and_broker(
     manifest_json: &str,
     current_version: &str,
     current_channel: ReleaseChannel,
@@ -1814,6 +1876,7 @@ pub fn evaluate_channel_manifest_with_keyring(
     outcome: &PolicyLoadOutcome,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
+    broker_origin: Option<&str>,
 ) -> Result<ChannelUpdateDecision, UpdaterError> {
     let mut effective_channel = subscribed_channel;
     let mut required_base_url: Option<&str> = None;
@@ -1936,8 +1999,14 @@ pub fn evaluate_channel_manifest_with_keyring(
     if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(UpdaterError::InvalidSha256(meta_platform.sha256.clone()));
     }
-    let url = validate_https_url(&platform_entry.url)?;
-    enforce_custom_base_url(&url, required_base_url)?;
+    let env_broker = configured_broker_origin();
+    let effective_broker = broker_origin.or(env_broker.as_deref());
+    let url = validate_updater_url(
+        &platform_entry.url,
+        effective_channel,
+        required_base_url,
+        effective_broker,
+    )?;
 
     verify_minisign_signature_box_with_keyring(
         keyring,
@@ -1979,6 +2048,40 @@ pub fn evaluate_channel_manifest_with_keyring(
             signature_verified: true,
         },
     })
+}
+
+/// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
+/// against a production [`UpdaterKeyring`] (`active` + optional `next` rotation
+/// key), with explicit current channel, Labs entitlement gating, and
+/// track-aware downgrade policy.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_channel_manifest_with_keyring(
+    manifest_json: &str,
+    current_version: &str,
+    current_channel: ReleaseChannel,
+    subscribed_channel: ReleaseChannel,
+    target_platform: &str,
+    keyring: &UpdaterKeyring,
+    install_id: &str,
+    mode: ChannelCheckMode,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> Result<ChannelUpdateDecision, UpdaterError> {
+    evaluate_channel_manifest_with_keyring_and_broker(
+        manifest_json,
+        current_version,
+        current_channel,
+        subscribed_channel,
+        target_platform,
+        keyring,
+        install_id,
+        mode,
+        outcome,
+        entitlement,
+        downgrade_policy,
+        None,
+    )
 }
 
 /// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
@@ -2165,15 +2268,95 @@ fn decision_to_update_check(
     }
 }
 
-/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS
-/// without sending user tokens, repository paths, or hardware telemetry.
-/// Enforces Labs entitlement gating BEFORE making any network request.
-pub async fn check_channel_manifest_with_options_async(
+/// Queries the Waylode entitlement broker (`GET /v1/entitlement`) with the
+/// configured Bearer session token and maps the server-verified response to
+/// [`LabsEntitlementState`]. Fails closed to `NotEntitled` on transport or
+/// authentication errors and preserves explicit `Revoked` directives.
+pub async fn query_broker_entitlement(broker: &UpdaterBrokerConfig) -> LabsEntitlementState {
+    let endpoint = format!("{}/v1/entitlement", broker.base_url.trim_end_matches('/'));
+    if let Err(err) = validate_https_url(&endpoint) {
+        return LabsEntitlementState::NotEntitled {
+            reason: format!("invalid entitlement broker URL: {err}"),
+        };
+    }
+    let client = match updater_http_client(MANIFEST_FETCH_TIMEOUT) {
+        Ok(c) => c,
+        Err(err) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: format!("entitlement broker HTTP client unavailable: {err}"),
+            };
+        }
+    };
+    let response = match client
+        .get(&endpoint)
+        .bearer_auth(&broker.bearer_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: format!("entitlement broker request failed: {err}"),
+            };
+        }
+    };
+    let status = response.status();
+    let header_revoked = response
+        .headers()
+        .get("X-Waylode-Entitlement")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("revoked"));
+    let body = response.text().await.unwrap_or_default();
+    parse_broker_entitlement_response(status.as_u16(), header_revoked, &body)
+}
+
+/// Parses an entitlement broker HTTP response into [`LabsEntitlementState`].
+pub fn parse_broker_entitlement_response(
+    status_code: u16,
+    header_revoked: bool,
+    body: &str,
+) -> LabsEntitlementState {
+    if let Ok(parsed) = serde_json::from_str::<LabsEntitlementState>(body) {
+        match (&parsed, status_code) {
+            (LabsEntitlementState::Entitled { .. }, 200..=299) => return parsed,
+            (LabsEntitlementState::Revoked { .. }, _) => return parsed,
+            (LabsEntitlementState::NotEntitled { .. }, _) => {
+                if !header_revoked {
+                    return parsed;
+                }
+            }
+            _ => {}
+        }
+    }
+    if header_revoked {
+        return LabsEntitlementState::Revoked {
+            reason: "Waylode Labs entitlement has been revoked".to_string(),
+        };
+    }
+    if status_code == 401 {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Account session is invalid or expired".to_string(),
+        };
+    }
+    LabsEntitlementState::NotEntitled {
+        reason: format!("entitlement broker refused request with HTTP {status_code}"),
+    }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
+/// OSS channels (`oss-stable`, `oss-beta`) always query public
+/// `bharathvbcr/GitPulse` without auth headers. Labs channels (`labs-stable`,
+/// `labs-beta`) query the authenticated entitlement broker when configured,
+/// while still verifying the original CI-produced Ed25519 minisign signature
+/// and SHA-256 hash against the compiled dual-key keyring.
+pub async fn check_channel_manifest_with_broker_async(
     current_channel: ReleaseChannel,
     requested_channel: ReleaseChannel,
     manual: bool,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
+    broker: Option<&UpdaterBrokerConfig>,
 ) -> UpdateCheck {
     let policy_outcome = load_enterprise_policy();
     let custom_base = match &policy_outcome {
@@ -2217,8 +2400,25 @@ pub async fn check_channel_manifest_with_options_async(
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
-    let manifest_url = effective_channel.manifest_url(custom_base);
-    if let Err(err) = validate_https_url(&manifest_url) {
+    let use_broker = effective_channel.requires_labs_entitlement() && custom_base.is_none();
+    let broker_origin = broker.map(|b| b.base_url.as_str());
+    let manifest_url = if use_broker {
+        if let Some(cfg) = broker {
+            format!(
+                "{}/v1/updates/channels/{}.json",
+                cfg.base_url.trim_end_matches('/'),
+                effective_channel.as_str()
+            )
+        } else {
+            effective_channel.manifest_url(custom_base)
+        }
+    } else {
+        effective_channel.manifest_url(custom_base)
+    };
+
+    if let Err(err) =
+        validate_updater_url(&manifest_url, effective_channel, custom_base, broker_origin)
+    {
         return UpdateCheck::failed_on(effective_channel, err.to_string());
     }
 
@@ -2227,13 +2427,43 @@ pub async fn check_channel_manifest_with_options_async(
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
-    let response = match client.get(&manifest_url).send().await {
+    let mut request = client.get(&manifest_url);
+    if use_broker {
+        if let Some(cfg) = broker {
+            request = request.bearer_auth(&cfg.bearer_token);
+        }
+    }
+
+    let response = match request.send().await {
         Ok(resp) => resp,
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
     if response.status().as_u16() == 404 {
         return map_manifest_http_404(effective_channel);
+    }
+    if response.status().as_u16() == 403 && use_broker {
+        let header_revoked = response
+            .headers()
+            .get("X-Waylode-Entitlement")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("revoked"));
+        let err_body = response.text().await.unwrap_or_default();
+        let state = parse_broker_entitlement_response(403, header_revoked, &err_body);
+        return UpdateCheck::failed_on(
+            effective_channel,
+            UpdaterError::EntitlementRequired {
+                channel: effective_channel,
+                reason: match state {
+                    LabsEntitlementState::Revoked { reason } => format!("revoked: {reason}"),
+                    LabsEntitlementState::NotEntitled { reason } => reason,
+                    LabsEntitlementState::Entitled { .. } => {
+                        "entitlement denied by broker".to_string()
+                    }
+                },
+            }
+            .to_string(),
+        );
     }
     if !response.status().is_success() {
         return UpdateCheck::failed_on(
@@ -2256,7 +2486,7 @@ pub async fn check_channel_manifest_with_options_async(
         ChannelCheckMode::Automatic
     };
     let install_id = local_install_id();
-    match evaluate_channel_manifest_with_keyring(
+    match evaluate_channel_manifest_with_keyring_and_broker(
         &body,
         CURRENT_VERSION,
         current_channel,
@@ -2268,10 +2498,32 @@ pub async fn check_channel_manifest_with_options_async(
         &policy_outcome,
         entitlement,
         downgrade_policy,
+        broker_origin,
     ) {
         Ok(decision) => decision_to_update_check(effective_channel, decision),
         Err(err) => UpdateCheck::failed_on(effective_channel, err.to_string()),
     }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS
+/// without sending user tokens, repository paths, or hardware telemetry.
+/// Enforces Labs entitlement gating BEFORE making any network request.
+pub async fn check_channel_manifest_with_options_async(
+    current_channel: ReleaseChannel,
+    requested_channel: ReleaseChannel,
+    manual: bool,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> UpdateCheck {
+    check_channel_manifest_with_broker_async(
+        current_channel,
+        requested_channel,
+        manual,
+        entitlement,
+        downgrade_policy,
+        None,
+    )
+    .await
 }
 
 /// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
@@ -2376,15 +2628,15 @@ pub fn check_disk_space(
     Ok(())
 }
 
-/// Verifies and privately stages an update payload (`0700` dir, `0600` files,
-/// `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign Ed25519 signature).
-/// Never writes a staged artifact if verification fails.
+/// Verifies and privately stages an update payload against `keyring` (`0700`
+/// dir, `0600` files, `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign
+/// Ed25519 signature). Never writes a staged artifact if verification fails.
 #[allow(clippy::too_many_arguments)]
-pub fn stage_verified_payload_with_space_check(
+pub fn stage_verified_payload_with_keyring_and_space_check(
     staging_dir: &Path,
     target: &VerifiedUpdaterTarget,
     payload_bytes: &[u8],
-    encoded_pubkey: &str,
+    keyring: &UpdaterKeyring,
     entitlement: &LabsEntitlementState,
     is_downgrade: bool,
     available_space_override: Option<u64>,
@@ -2415,9 +2667,9 @@ pub fn stage_verified_payload_with_space_check(
         });
     }
 
-    // 2. Verify minisign Ed25519 signature over the exact payload bytes.
-    verify_minisign_signature(
-        encoded_pubkey,
+    // 2. Verify minisign Ed25519 signature over the exact payload bytes against the keyring.
+    verify_minisign_signature_with_keyring(
+        keyring,
         &target.signature,
         payload_bytes,
         &target.file_name,
@@ -2456,6 +2708,31 @@ pub fn stage_verified_payload_with_space_check(
     write_private_atomic(&meta_path, format!("{meta_json}\n").as_bytes())?;
 
     Ok(staged)
+}
+
+/// Verifies and privately stages an update payload (`0700` dir, `0600` files,
+/// `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign Ed25519 signature).
+/// Never writes a staged artifact if verification fails.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_verified_payload_with_space_check(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    payload_bytes: &[u8],
+    encoded_pubkey: &str,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+    available_space_override: Option<u64>,
+) -> Result<StagedUpdate, UpdaterError> {
+    let keyring = UpdaterKeyring::from_verification_key(encoded_pubkey);
+    stage_verified_payload_with_keyring_and_space_check(
+        staging_dir,
+        target,
+        payload_bytes,
+        &keyring,
+        entitlement,
+        is_downgrade,
+        available_space_override,
+    )
 }
 
 /// Verifies and privately stages an update payload using live OS disk-space check.
@@ -2519,8 +2796,12 @@ pub async fn download_and_stage_update_with_keyring(
     };
 
     enforce_channel_entitlement(target.channel, entitlement, now_unix_secs())?;
-    let url = validate_https_url(&target.url)?;
-    enforce_custom_base_url(&url, required_base)?;
+    let url = validate_updater_url(
+        &target.url,
+        target.channel,
+        required_base,
+        configured_broker_origin().as_deref(),
+    )?;
 
     let client = updater_http_client(PAYLOAD_DOWNLOAD_TIMEOUT)?;
     let mut resp = client
@@ -3123,6 +3404,60 @@ pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
         return Err(UpdaterError::InsecureUrl("empty host".to_string()));
     }
     Ok(parsed.to_string())
+}
+
+/// Validates an updater manifest or download URL against the strict host and
+/// path allowlist:
+/// - Enterprise `custom_base_url` pins URLs to the policy-specified HTTPS base.
+/// - Public OSS channels (`oss-stable`, `oss-beta`) permit downloads from
+///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`
+///   and legacy bridge downloads from
+///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`.
+/// - Labs channels (`labs-stable`, `labs-beta`) permit the configured HTTPS
+///   entitlement broker origin (`/v1/updates/channels/labs-...` and
+///   `/v1/updates/download/...`) as well as public `bharathvbcr/waylode-releases`
+///   and legacy `bharathvbcr/GitPulse` release downloads, while refusing
+///   arbitrary third-party hosts.
+pub fn validate_updater_url(
+    raw: &str,
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
+    broker_origin: Option<&str>,
+) -> Result<String, UpdaterError> {
+    let url = validate_https_url(raw)?;
+    if custom_base_url.is_some() {
+        enforce_custom_base_url(&url, custom_base_url)?;
+        return Ok(url);
+    }
+
+    let public_releases_prefix = format!(
+        "{}/releases/download/",
+        REPOSITORY_URL
+            .trim_end_matches(".git")
+            .trim_end_matches('/')
+    );
+    const LEGACY_PUBLIC_RELEASES_PREFIX: &str =
+        "https://github.com/bharathvbcr/GitPulse/releases/download/";
+    if url.starts_with(&public_releases_prefix) || url.starts_with(LEGACY_PUBLIC_RELEASES_PREFIX) {
+        return Ok(url);
+    }
+
+    if channel.requires_labs_entitlement() {
+        if let Some(origin) = broker_origin {
+            let valid_origin = validate_https_url(origin)?;
+            let normalized = valid_origin.trim_end_matches('/');
+            let manifests_prefix = format!("{normalized}/v1/updates/channels/labs-");
+            let downloads_prefix = format!("{normalized}/v1/updates/download/");
+            if url.starts_with(&manifests_prefix) || url.starts_with(&downloads_prefix) {
+                return Ok(url);
+            }
+        }
+    }
+
+    Err(UpdaterError::InsecureUrl(format!(
+        "URL is not on an allowlisted updater origin for channel '{}': {url}",
+        channel.as_str()
+    )))
 }
 
 /// Canonical byte payload signed by the Waylode release signing key (legacy format).
@@ -4355,7 +4690,13 @@ mod tests {
             EMBEDDED_UPDATER_NEXT_PUBKEY,
             "bridge keyring must expose EMBEDDED_UPDATER_NEXT_PUBKEY"
         );
-        let endpoints = compiled_updater_endpoints().expect("compiled endpoints must load");
+        let next_key = keyring
+            .next
+            .as_deref()
+            .expect("peer Labs public key must be configured in nextPubkey");
+        let (labs_key_id, _) = parse_minisign_pubkey(next_key).expect("peer Labs pubkey parses");
+        assert_eq!(u64::from_le_bytes(labs_key_id), 0x6B37_F0E1_3B68_AD97);
+        let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
         assert_eq!(endpoints.len(), 4);
         for url in &endpoints {
             assert!(
@@ -4454,6 +4795,98 @@ mod tests {
                 LabsEntitlementState::NotEntitled { .. }
             ));
         }
+    }
+
+    #[test]
+    fn updater_url_allowlist_permits_broker_for_labs_and_refuses_third_party_hosts() {
+        let broker = Some("https://broker.example.test");
+        assert!(validate_updater_url(
+            "https://github.com/bharathvbcr/waylode-releases/releases/download/v0.3.0/Waylode.AppImage",
+            ReleaseChannel::OssStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.AppImage",
+            ReleaseChannel::OssStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://broker.example.test/v1/updates/channels/labs-stable.json",
+            ReleaseChannel::LabsStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://broker.example.test/v1/updates/download/labs-0.3.0-labs.1/Waylode.AppImage?exp=9999999999&sub=u1&sig=abcd",
+            ReleaseChannel::LabsStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        // OSS channel must not accept broker URLs or arbitrary third-party hosts.
+        assert!(matches!(
+            validate_updater_url(
+                "https://broker.example.test/v1/updates/download/v0.3.0/Waylode.AppImage",
+                ReleaseChannel::OssStable,
+                None,
+                broker,
+            ),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+        assert!(matches!(
+            validate_updater_url(
+                "https://evil.example/Waylode.AppImage",
+                ReleaseChannel::LabsStable,
+                None,
+                broker,
+            ),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+    }
+
+    #[test]
+    fn broker_entitlement_response_maps_entitled_revoked_and_not_entitled() {
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                200,
+                false,
+                r#"{"state":"entitled","subject":"acct-1"}"#
+            ),
+            LabsEntitlementState::Entitled {
+                subject: Some(ref s),
+                ..
+            } if s == "acct-1"
+        ));
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                403,
+                true,
+                r#"{"state":"revoked","reason":"revoked by policy"}"#
+            ),
+            LabsEntitlementState::Revoked { .. }
+        ));
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                403,
+                false,
+                r#"{"state":"not_entitled","reason":"no labs"}"#
+            ),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+        // 401 always fails closed to NotEntitled even if body were forged.
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                401,
+                false,
+                r#"{"state":"entitled","subject":"forged"}"#
+            ),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
     }
 
     #[test]

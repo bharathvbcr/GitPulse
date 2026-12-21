@@ -1700,6 +1700,27 @@ pub fn extract_file(path: &str, source: &str) -> Extraction {
     extract_file_with_budget(path, source, treesitter::DEFAULT_PARSE_BUDGET)
 }
 
+/// Computes a comment-immune, whitespace-immune Type-1 exact AST hash over the
+/// entire parsed file when a tree-sitter grammar exists for `path` and the file
+/// parses cleanly with zero syntax errors. Returns `None` for unsupported
+/// languages, oversized files, or files with parse errors.
+#[cfg(feature = "parse")]
+pub fn file_exact_hash(path: &str, source: &str) -> Option<u64> {
+    if source.len() as u64 > MAX_SOURCE_BYTES {
+        return None;
+    }
+    let lang = detect_language(Path::new(path));
+    let (_, ts_lang) = treesitter::grammar_for(lang)?;
+    let mut parser = tree_sitter::Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let tree = parser.parse(source, None)?;
+    let root = tree.root_node();
+    if root.has_error() {
+        return None;
+    }
+    Some(clonesig::exact_hash_of_node(root, source))
+}
+
 /// [`extract_file`] under an explicit per-file parse budget.
 ///
 /// The one place the budget enters the whole-file path, so the parallel pass
