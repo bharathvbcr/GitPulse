@@ -2189,3 +2189,160 @@ fn pr_triage_records_paired_decision_and_review_or_merge_outcomes_and_respects_g
     assert_eq!(o2["observed"]["merge_method"], "squash");
     assert_eq!(o2["observed"]["delete_branch"], true);
 }
+
+#[test]
+fn triage_pr_batch_populates_exact_duplicate_and_advisory_clusters_within_budget() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let repo = dir.path().join("repo");
+    std::fs::create_dir_all(&repo).expect("create repo dir");
+
+    use crate::procguard::LockedSpawn as _;
+    let run = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&repo)
+            .args(args)
+            .output_locked()
+            .expect("spawn git");
+        assert!(out.status.success(), "git {args:?} failed");
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    };
+
+    run(&["init", "-b", "main"]);
+    run(&["config", "user.email", "test@example.com"]);
+    run(&["config", "user.name", "Test"]);
+    run(&["config", "commit.gpgsign", "false"]);
+    std::fs::write(repo.join("calc.rs"), "pub fn base() -> i32 { 0 }\n").expect("write");
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "init"]);
+
+    let body_exact = r#"pub fn base() -> i32 { 0 }
+pub fn compute_score(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 1;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor + 2;
+        } else {
+            total -= *value;
+        }
+    }
+    if total > 2000 {
+        return 2000;
+    }
+    total
+}
+"#;
+    let body_renamed = r#"pub fn base() -> i32 { 0 }
+pub fn compute_score(entries: &[i64], weight: i64) -> i64 {
+    let mut acc: i64 = 1;
+    for elem in entries {
+        if *elem > 0 {
+            acc += (*elem) * weight + 2;
+        } else {
+            acc -= *elem;
+        }
+    }
+    if acc > 2000 {
+        return 2000;
+    }
+    acc
+}
+"#;
+
+    // PR 10: canonical implementation.
+    run(&["checkout", "-b", "pr-10", "main"]);
+    std::fs::write(repo.join("calc.rs"), body_exact).expect("write");
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "pr 10"]);
+    let oid_10 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/10/head", &oid_10]);
+
+    // PR 11: exact patch-id duplicate of PR 10.
+    run(&["checkout", "-b", "pr-11", "main"]);
+    std::fs::write(repo.join("calc.rs"), body_exact).expect("write");
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "pr 11 duplicate"]);
+    let oid_11 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/11/head", &oid_11]);
+
+    // PR 12: Type-2 structural rename (advisory only; must NEVER mark duplicate_of).
+    run(&["checkout", "-b", "pr-12", "main"]);
+    std::fs::write(repo.join("calc.rs"), body_renamed).expect("write");
+    run(&["add", "calc.rs"]);
+    run(&["commit", "-m", "pr 12 renamed"]);
+    let oid_12 = run(&["rev-parse", "HEAD"]);
+    run(&["update-ref", "refs/waylode/pr/12/head", &oid_12]);
+
+    run(&["checkout", "main"]);
+    crate::test_support::trust_repo(&repo);
+
+    let inputs = vec![
+        super::pr_triage::PrTriageBatchItemInput {
+            number: 10,
+            base_ref: Some("main".into()),
+            head_ref: None,
+            head_oid: Some(oid_10.clone()),
+        },
+        super::pr_triage::PrTriageBatchItemInput {
+            number: 11,
+            base_ref: Some("main".into()),
+            head_ref: None,
+            head_oid: Some(oid_11.clone()),
+        },
+        super::pr_triage::PrTriageBatchItemInput {
+            number: 12,
+            base_ref: Some("main".into()),
+            head_ref: None,
+            head_oid: Some(oid_12.clone()),
+        },
+    ];
+
+    let report = super::pr_triage::triage_pr_batch_with_budget(
+        repo.to_str().expect("utf8"),
+        &inputs,
+        Duration::from_secs(10),
+        4,
+    )
+    .expect("batch triage succeeds");
+
+    assert!(!report.budget_exhausted);
+    assert_eq!(report.items.len(), 3);
+
+    let item_10 = report.items.iter().find(|i| i.number == 10).unwrap();
+    let item_11 = report.items.iter().find(|i| i.number == 11).unwrap();
+    let item_12 = report.items.iter().find(|i| i.number == 12).unwrap();
+
+    assert_eq!(item_10.duplicate_of, None);
+    assert_eq!(item_10.cluster_match_kind, None);
+    assert_eq!(item_11.duplicate_of, Some(10));
+    assert_eq!(
+        item_11.cluster_match_kind,
+        Some(crate::github::orchestrate::PrClusterMatchKind::PatchId)
+    );
+    assert_eq!(
+        item_12.duplicate_of, None,
+        "Type-2 structural match must never be marked as an exact duplicate"
+    );
+    assert!(
+        report.advisory_clusters.iter().any(|c| {
+            c.canonical_pr == 10
+                && c.related_prs.contains(&12)
+                && c.match_kind
+                    == crate::github::orchestrate::PrAdvisoryMatchKind::AstType2Structural
+        }),
+        "expected advisory Type-2 cluster linking #10 and #12, got: {:?}",
+        report.advisory_clusters
+    );
+
+    // Budget expiry degrades cleanly without failing or running clustering.
+    let expired = super::pr_triage::triage_pr_batch_with_budget(
+        repo.to_str().expect("utf8"),
+        &inputs,
+        Duration::ZERO,
+        0,
+    )
+    .expect("expired budget degrades cleanly");
+    assert!(expired.budget_exhausted);
+    assert!(expired.advisory_clusters.is_empty());
+    assert!(expired.items.iter().all(|i| i.duplicate_of.is_none()));
+    assert!(expired.items.iter().all(|i| i.cluster_match_kind.is_none()));
+}

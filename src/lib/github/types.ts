@@ -371,6 +371,106 @@ export interface PrOrderReport {
   unindexed_files: string[];
   warnings: string[];
   from_cache: boolean;
+  dry_run_plan?: PrDryRunPlan;
+  plan_hash?: string;
+}
+
+export type PrPlanActionKind =
+  | "merge"
+  | "close_duplicate"
+  | "skip_conflict"
+  | "skip_empty"
+  | "skip_unknown";
+
+export type PrRefusalCode =
+  | "missing_approval_receipt"
+  | "invalid_approval_receipt"
+  | "missing_plan_hash"
+  | "plan_hash_mismatch"
+  | "stale_head_sha"
+  | "admin_bypass_forbidden"
+  | "locked_branch_deletion_forbidden"
+  | "empty_plan"
+  | "forge_unavailable"
+  | "rate_limited"
+  | "execution_failed";
+
+/** Mirrors `PrPlanAction` in src-tauri/src/github/orchestrate.rs. */
+export interface PrPlanAction {
+  order: number;
+  pr_number: number;
+  action: PrPlanActionKind;
+  head_sha: string;
+  base_ref: string;
+  merge_method: PrMergeMethod;
+  stacked_on: number | null;
+  duplicate_of: number | null;
+  patch_id: string;
+  has_conflicts: boolean;
+  conflict_files: string[];
+  is_locked_in: boolean;
+  delete_branch: boolean;
+  reason: string;
+}
+
+/** Mirrors `PrDryRunPlan` in src-tauri/src/github/orchestrate.rs. */
+export interface PrDryRunPlan {
+  ok: boolean;
+  repo_path: string;
+  base_ref: string;
+  base_sha: string;
+  merge_method: PrMergeMethod;
+  plan_hash: string;
+  total_prs: number;
+  ready_to_merge: number;
+  duplicate_closures: number;
+  skipped: number;
+  actions: PrPlanAction[];
+}
+
+/** Mirrors `PrExecuteRequest` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecuteRequest {
+  repo_path: string;
+  plan_hash: string;
+  approval_receipt: string;
+  approved_by?: string | null;
+  base_ref?: string | null;
+  merge_method?: PrMergeMethod;
+  delete_branch?: boolean;
+  locked_branches?: string[];
+  expected_head_shas?: Record<number, string>;
+  rate_limit_delay_ms?: number | null;
+  admin?: boolean;
+}
+
+/** Mirrors `PrExecutionRefusal` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecutionRefusal {
+  code: PrRefusalCode;
+  message: string;
+  pr_number?: number;
+  expected_plan_hash?: string;
+  actual_plan_hash?: string;
+}
+
+/** Mirrors `PrExecutedAction` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecutedAction {
+  pr_number: number;
+  action: PrPlanActionKind;
+  head_sha: string;
+  status: string;
+  detail: string;
+}
+
+/** Mirrors `PrExecuteResult` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecuteResult {
+  ok: boolean;
+  repo_path: string;
+  plan_hash: string;
+  approval_receipt: string;
+  executed_count: number;
+  skipped_count: number;
+  actions: PrExecutedAction[];
+  refusal?: PrExecutionRefusal;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */

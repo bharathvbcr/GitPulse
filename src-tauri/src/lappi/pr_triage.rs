@@ -27,7 +27,10 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::git_cli::{git_text, validate_repo_git_safe};
 use crate::engine::git_reader::GitReader;
-use crate::github::orchestrate::{LEGACY_PR_REF_PREFIX, PR_REF_PREFIX};
+use crate::github::orchestrate::{
+    cluster_prs_within, PrAdvisoryCluster, PrClusterMatchKind, PrClusterRequest,
+    LEGACY_PR_REF_PREFIX, PR_REF_PREFIX,
+};
 use crate::github::PrAction;
 use crate::ipc_error::CommandError;
 
@@ -205,10 +208,17 @@ pub struct PrTriageBatchEntry {
     pub budget_exhausted: bool,
     pub advisor_status: String,
     pub advisory_label: Option<String>,
+    /// Canonical PR number when this PR is a deterministic duplicate
+    /// (Stage-1 `git patch-id` or Stage-2 Type-1 exact AST match).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub duplicate_of: Option<u64>,
+    /// How the deterministic duplicate cluster was matched (`patch_id` or `ast_type1_exact`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cluster_match_kind: Option<PrClusterMatchKind>,
 }
 
 /// Result of a budgeted local batch PR triage pass (zero network calls).
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct PrTriageBatchReport {
     pub items: Vec<PrTriageBatchEntry>,
     pub triaged_count: u32,
@@ -216,6 +226,10 @@ pub struct PrTriageBatchReport {
     pub truncated: bool,
     pub elapsed_ms: u64,
     pub generated_at: String,
+    /// Advisory Type-2 structural and Type-3 near-clone AST overlap clusters
+    /// discovered across local PR refs (never eligible for automated closure).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub advisory_clusters: Vec<PrAdvisoryCluster>,
 }
 
 /// Runs deterministic local PR triage and, if `ask_on_pr_triage` is enabled in
@@ -437,6 +451,7 @@ pub fn triage_pr_batch_with_budget(
             truncated: false,
             elapsed_ms: 0,
             generated_at,
+            advisory_clusters: Vec::new(),
         });
     }
 
@@ -478,6 +493,8 @@ pub fn triage_pr_batch_with_budget(
                 budget_exhausted: true,
                 advisor_status: "not_asked".to_string(),
                 advisory_label: None,
+                duplicate_of: None,
+                cluster_match_kind: None,
             });
             continue;
         }
@@ -539,7 +556,62 @@ pub fn triage_pr_batch_with_budget(
             budget_exhausted: false,
             advisor_status: "not_asked".to_string(),
             advisory_label: None,
+            duplicate_of: None,
+            cluster_match_kind: None,
         });
+    }
+
+    let mut advisory_clusters = Vec::new();
+    if !local_pr_refs.is_empty() && !budget_exhausted && started.elapsed() < wall_budget {
+        let cluster_base_ref = slice
+            .iter()
+            .find_map(|pr| {
+                pr.base_ref
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+            })
+            .map(str::to_string);
+        let deadline = started.checked_add(wall_budget).unwrap_or(started);
+        if let Ok((clustered, cluster_budget_exhausted)) = cluster_prs_within(
+            &PrClusterRequest {
+                repo_path: repo_path.to_string(),
+                base_ref: cluster_base_ref,
+                locked_branches: Vec::new(),
+            },
+            Some(deadline),
+        ) {
+            if cluster_budget_exhausted {
+                budget_exhausted = true;
+            }
+            let mut duplicate_map: BTreeMap<u64, (u64, PrClusterMatchKind)> = BTreeMap::new();
+            for cluster in &clustered.clusters {
+                if cluster.is_empty_diff {
+                    continue;
+                }
+                for &dup_num in &cluster.duplicate_prs {
+                    duplicate_map.insert(dup_num, (cluster.canonical_pr, cluster.match_kind));
+                }
+            }
+            let batch_numbers: BTreeSet<u64> = items.iter().map(|entry| entry.number).collect();
+            for entry in &mut items {
+                if let Some(&(canonical_pr, match_kind)) = duplicate_map.get(&entry.number) {
+                    entry.duplicate_of = Some(canonical_pr);
+                    entry.cluster_match_kind = Some(match_kind);
+                }
+            }
+            advisory_clusters = clustered
+                .advisory_clusters
+                .into_iter()
+                .filter(|cluster| {
+                    batch_numbers.contains(&cluster.canonical_pr)
+                        || cluster
+                            .related_prs
+                            .iter()
+                            .any(|n| batch_numbers.contains(n))
+                })
+                .collect();
+        }
     }
 
     Ok(PrTriageBatchReport {
@@ -549,6 +621,7 @@ pub fn triage_pr_batch_with_budget(
         truncated,
         elapsed_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
         generated_at,
+        advisory_clusters,
     })
 }
 

@@ -268,15 +268,42 @@ pub async fn cmd_github_pr_preflight(
 
 /// Cross-PR conflict detection and DevMap topological merge ordering across
 /// open pull requests. Uses per-call staging refs and quarantined `merge-tree`.
+/// When `include_dry_run_plan` is true, also syncs local PR refs and attaches
+/// a hash-pinned [`crate::github::orchestrate::PrDryRunPlan`].
 #[tauri::command(async)]
 pub async fn cmd_github_pr_order(
     repo_path: String,
     pr_numbers: Option<Vec<u64>>,
+    include_dry_run_plan: Option<bool>,
 ) -> Result<crate::github::pr_order::PrOrderReport, IpcError> {
     off_thread(move || {
-        crate::github::pr_order::order_pull_requests(&repo_path, pr_numbers.as_deref())
+        crate::github::pr_order::order_pull_requests_with_options(
+            &repo_path,
+            pr_numbers.as_deref(),
+            include_dry_run_plan.unwrap_or(false),
+        )
     })
     .await
+}
+
+/// Applies an approved, hash-pinned PR dry-run plan across remote pull requests.
+///
+/// Enforces [`crate::repository_trust::require`] before delegating to
+/// [`crate::github::orchestrate::execute_plan`], which fails closed with typed
+/// [`crate::github::orchestrate::PrExecutionRefusal`] codes on missing receipts,
+/// mismatched plan hashes, stale pinned head SHAs, or `--admin` bypass attempts.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_apply_plan(
+    request: crate::github::orchestrate::PrExecuteRequest,
+) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
+    off_thread(move || apply_pr_plan_trusted(&request)).await
+}
+
+pub(crate) fn apply_pr_plan_trusted(
+    request: &crate::github::orchestrate::PrExecuteRequest,
+) -> Result<crate::github::orchestrate::PrExecuteResult, CommandError> {
+    crate::repository_trust::require(std::path::Path::new(&request.repo_path))?;
+    crate::github::orchestrate::execute_plan(request)
 }
 
 /// Deterministic local-first PR and worktree triage (zero network calls).
@@ -648,4 +675,71 @@ pub async fn cmd_ci_local(
         Ok::<_, CommandError>(report)
     })
     .await
+}
+
+#[cfg(test)]
+mod pr_apply_plan_tests {
+    use super::apply_pr_plan_trusted;
+    use crate::github::orchestrate::{PrExecuteRequest, PrMergeMethod, PrRefusalCode};
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn cmd_github_pr_apply_plan_enforces_trust_and_fails_closed() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let repo = dir.path();
+        crate::test_support::git_in(repo, &["init", "-q", "-b", "main"]);
+        crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+        crate::test_support::git_in(repo, &["config", "user.name", "Test"]);
+        crate::test_support::git_in(repo, &["config", "commit.gpgsign", "false"]);
+        std::fs::write(repo.join("a.txt"), "base\n").unwrap();
+        crate::test_support::git_in(repo, &["add", "a.txt"]);
+        crate::test_support::git_in(repo, &["commit", "-m", "init"]);
+        let repo_str = repo.to_string_lossy().into_owned();
+
+        let base_req = PrExecuteRequest {
+            repo_path: repo_str.clone(),
+            plan_hash: "stale-hash".to_string(),
+            approval_receipt: "approved-1234".to_string(),
+            approved_by: None,
+            base_ref: Some("main".to_string()),
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: Vec::new(),
+            expected_head_shas: BTreeMap::new(),
+            rate_limit_delay_ms: Some(0),
+            admin: false,
+        };
+
+        // Untrusted repo fails with REPOSITORY_TRUST_REQUIRED.
+        let untrusted = apply_pr_plan_trusted(&base_req)
+            .expect_err("untrusted repo refused")
+            .into_message();
+        assert!(
+            untrusted.contains("REPOSITORY_TRUST_REQUIRED"),
+            "{untrusted}"
+        );
+
+        crate::test_support::trust_repo(repo);
+
+        // Missing approval receipt fails closed with MissingApprovalReceipt.
+        let missing_receipt = apply_pr_plan_trusted(&PrExecuteRequest {
+            approval_receipt: String::new(),
+            ..base_req.clone()
+        })
+        .expect("returns structured refusal");
+        assert!(!missing_receipt.ok);
+        assert_eq!(
+            missing_receipt.refusal.as_ref().map(|r| r.code),
+            Some(PrRefusalCode::MissingApprovalReceipt)
+        );
+
+        // Stale plan hash fails closed with PlanHashMismatch.
+        let stale_hash =
+            apply_pr_plan_trusted(&base_req).expect("returns structured refusal for stale hash");
+        assert!(!stale_hash.ok);
+        assert_eq!(
+            stale_hash.refusal.as_ref().map(|r| r.code),
+            Some(PrRefusalCode::PlanHashMismatch)
+        );
+    }
 }

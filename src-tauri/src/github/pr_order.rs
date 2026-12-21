@@ -16,6 +16,9 @@
 //!    produce a deterministic topological merge order, reporting dependency
 //!    cycles and unindexed files honestly as warnings.
 
+use super::orchestrate::{
+    plan_dry_run_within, sync_pr_refs, PrDryRunPlan, PrMergeMethod, PrPlanRequest, PrSyncRequest,
+};
 use super::pr_coordinator::PrCoordinator;
 use super::{
     discover_github_remote, gh_unavailable_reason, pick_named_github_remote, probe_gh_cli, run_gh,
@@ -119,6 +122,13 @@ pub struct PrOrderReport {
     /// True when this report was served directly from the PrCoordinator cache.
     #[serde(default)]
     pub from_cache: bool,
+    /// Optional hash-pinned dry-run merge and duplicate-closure plan, populated
+    /// only when the caller opts in via `include_dry_run_plan: true`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dry_run_plan: Option<PrDryRunPlan>,
+    /// Convenience copy of `dry_run_plan.plan_hash` when `dry_run_plan` is present.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub plan_hash: Option<String>,
 }
 
 impl PrOrderReport {
@@ -141,6 +151,8 @@ impl PrOrderReport {
             unindexed_files: Vec::new(),
             warnings: vec![msg],
             from_cache: false,
+            dry_run_plan: None,
+            plan_hash: None,
         }
     }
 }
@@ -1031,6 +1043,8 @@ pub(crate) fn compute_pr_order_report_with_coordinator(
         unindexed_files,
         warnings,
         from_cache: false,
+        dry_run_plan: None,
+        plan_hash: None,
     }
 }
 
@@ -1133,12 +1147,105 @@ where
     report
 }
 
+/// Syncs local PR refs via [`sync_pr_refs`] and attaches a hash-pinned
+/// [`PrDryRunPlan`] to `report` within `budget`.
+///
+/// Degrades gracefully by appending a warning if `budget` is already exhausted
+/// or if local dry-run planning returns an error.
+pub fn attach_dry_run_plan(
+    repo: &Path,
+    report: &mut PrOrderReport,
+    remote_name: Option<&str>,
+    pr_numbers: &[u64],
+    offline_sync: bool,
+    budget: Duration,
+) {
+    if budget.is_zero() {
+        report
+            .warnings
+            .push("Dry-run plan skipped: ORDER_TOTAL_BUDGET exceeded".to_string());
+        return;
+    }
+
+    let started = Instant::now();
+    let repo_str = repo.to_string_lossy().to_string();
+    match sync_pr_refs(&PrSyncRequest {
+        repo_path: repo_str.clone(),
+        remote: remote_name.map(str::to_string),
+        pr_numbers: pr_numbers.to_vec(),
+        offline: offline_sync,
+    }) {
+        Ok(sync_res) => {
+            report.warnings.extend(sync_res.warnings);
+        }
+        Err(err) => {
+            report
+                .warnings
+                .push(format!("Local PR ref sync failed: {}", err.into_message()));
+            return;
+        }
+    }
+
+    let remaining = budget.saturating_sub(started.elapsed());
+    if remaining.is_zero() {
+        report.warnings.push(
+            "Dry-run plan skipped: ORDER_TOTAL_BUDGET exceeded after PR ref sync".to_string(),
+        );
+        return;
+    }
+
+    let base_refs: BTreeSet<&str> = report
+        .order
+        .iter()
+        .map(|entry| entry.base_ref.trim())
+        .filter(|s| !s.is_empty())
+        .collect();
+    let base_ref = if base_refs.len() == 1 {
+        base_refs.into_iter().next().map(str::to_string)
+    } else {
+        None
+    };
+
+    match plan_dry_run_within(
+        &PrPlanRequest {
+            repo_path: repo_str,
+            base_ref,
+            merge_method: PrMergeMethod::Squash,
+            delete_branch: false,
+            locked_branches: Vec::new(),
+        },
+        remaining,
+    ) {
+        Ok(plan) => {
+            report.plan_hash = Some(plan.plan_hash.clone());
+            report.dry_run_plan = Some(plan);
+        }
+        Err(err) => {
+            report
+                .warnings
+                .push(format!("Dry-run plan unavailable: {}", err.into_message()));
+        }
+    }
+}
+
 /// Computes cross-PR conflicts and DevMap-grounded topological merge order for
 /// open pull requests in `repo_path`, backed by the shared [`PrCoordinator`] cache.
 pub fn order_pull_requests(
     repo_path: &str,
     pr_numbers: Option<&[u64]>,
 ) -> Result<PrOrderReport, CommandError> {
+    order_pull_requests_with_options(repo_path, pr_numbers, false)
+}
+
+/// [`order_pull_requests`] with an opt-in `include_dry_run_plan` flag that syncs
+/// local PR refs via [`sync_pr_refs`] and attaches a hash-pinned [`PrDryRunPlan`]
+/// bounded by the remaining [`ORDER_TOTAL_BUDGET`].
+pub fn order_pull_requests_with_options(
+    repo_path: &str,
+    pr_numbers: Option<&[u64]>,
+    include_dry_run_plan: bool,
+) -> Result<PrOrderReport, CommandError> {
+    let started = Instant::now();
     let repo = validate_repo_git_safe(repo_path)?;
     if let Some(reason) = gh_unavailable_reason(&probe_gh_cli()) {
         return Ok(PrOrderReport::unavailable(reason));
@@ -1193,7 +1300,7 @@ pub fn order_pull_requests(
     prs.truncate(MAX_ORDER_PRS);
 
     let coordinator = PrCoordinator::for_repo(repo_path);
-    let report = order_prs_with_coordinator(
+    let mut report = order_prs_with_coordinator(
         &repo,
         &remote_name,
         prs,
@@ -1202,6 +1309,18 @@ pub fn order_pull_requests(
         &coordinator,
         |staging, rname, num| staging.fetch_pr_head(rname, num),
     );
+    if include_dry_run_plan && report.available {
+        let analyzed_numbers: Vec<u64> = report.order.iter().map(|entry| entry.number).collect();
+        let remaining = ORDER_TOTAL_BUDGET.saturating_sub(started.elapsed());
+        attach_dry_run_plan(
+            &repo,
+            &mut report,
+            Some(&remote_name),
+            &analyzed_numbers,
+            false,
+            remaining,
+        );
+    }
     Ok(report)
 }
 
@@ -1544,5 +1663,90 @@ mod tests {
             !r4.from_cache,
             "advancing base_oid must invalidate order snapshot cache"
         );
+    }
+
+    #[test]
+    fn pr_order_default_omits_dry_run_plan_and_opt_in_attaches_deterministic_plan_hash() {
+        let dir = git_repo();
+        let root = dir.path();
+        make_commit(root, "base.txt", "0\n", "base");
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        git_in(root, &["checkout", "-b", "pr-10", &base_branch]);
+        let oid_10 = make_commit(root, "a.txt", "from pr 10\n", "pr 10");
+        git_in(root, &["update-ref", "refs/waylode/pr/10/head", &oid_10]);
+
+        git_in(root, &["checkout", "-b", "pr-11", &base_branch]);
+        let oid_11 = make_commit(root, "b.txt", "from pr 11\n", "pr 11");
+        git_in(root, &["update-ref", "refs/waylode/pr/11/head", &oid_11]);
+
+        git_in(root, &["checkout", &base_branch]);
+
+        let candidates = vec![
+            OrderCandidate {
+                number: 10,
+                title: "PR 10".into(),
+                head_ref: "pr-10".into(),
+                base_ref: base_branch.clone(),
+                head_oid: oid_10,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["a.txt".into()],
+                fetch_error: None,
+            },
+            OrderCandidate {
+                number: 11,
+                title: "PR 11".into(),
+                head_ref: "pr-11".into(),
+                base_ref: base_branch.clone(),
+                head_oid: oid_11,
+                url: String::new(),
+                is_draft: false,
+                changed_files: vec!["b.txt".into()],
+                fetch_error: None,
+            },
+        ];
+
+        // Default output omits dry_run_plan and plan_hash.
+        let mut report =
+            compute_pr_order_report(root, candidates.clone(), 2, false, 8, ORDER_TOTAL_BUDGET);
+        assert!(report.dry_run_plan.is_none());
+        assert!(report.plan_hash.is_none());
+
+        // Opt-in attaches a deterministic PrDryRunPlan with matching plan_hash.
+        attach_dry_run_plan(root, &mut report, None, &[10, 11], true, ORDER_TOTAL_BUDGET);
+        let plan_a = report
+            .dry_run_plan
+            .clone()
+            .expect("dry_run_plan attached when enabled");
+        assert_eq!(report.plan_hash.as_deref(), Some(plan_a.plan_hash.as_str()));
+        assert_eq!(plan_a.plan_hash.len(), 64);
+        assert_eq!(plan_a.ready_to_merge, 2);
+
+        let mut report2 =
+            compute_pr_order_report(root, candidates.clone(), 2, false, 8, ORDER_TOTAL_BUDGET);
+        attach_dry_run_plan(
+            root,
+            &mut report2,
+            None,
+            &[10, 11],
+            true,
+            ORDER_TOTAL_BUDGET,
+        );
+        assert_eq!(report2.plan_hash, report.plan_hash);
+
+        // Zero remaining budget degrades cleanly with a warning and no plan.
+        let mut exhausted =
+            compute_pr_order_report(root, candidates, 2, false, 8, ORDER_TOTAL_BUDGET);
+        attach_dry_run_plan(root, &mut exhausted, None, &[10, 11], true, Duration::ZERO);
+        assert!(exhausted.dry_run_plan.is_none());
+        assert!(exhausted.plan_hash.is_none());
+        assert!(exhausted
+            .warnings
+            .iter()
+            .any(|w| w.contains("ORDER_TOTAL_BUDGET")));
     }
 }

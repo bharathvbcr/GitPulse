@@ -429,8 +429,10 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 514 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
     // 516 with the land-queue plan preview: cmd_list_conflict_proposals and cmd_worktree_merge_queue_plan.
     // 518 with cmd_auto_resolve_conflict and cmd_auto_resolve_all_conflicts.
+    // 519 on main; 520 with cmd_github_pr_apply_plan.
     // This is the annotated-command count `bun run check:ipc` reports.
-    expect(found.size).toBe(518);
+    expect(found.size).toBe(520);
+    expect(found.has("cmd_github_pr_apply_plan")).toBe(true);
     expect(found.has("cmd_list_conflict_proposals")).toBe(true);
     expect(found.has("cmd_worktree_merge_queue_plan")).toBe(true);
     expect(found.has("cmd_auto_resolve_conflict")).toBe(true);

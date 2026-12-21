@@ -22,6 +22,8 @@ SUBCOMMANDS:\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
     daemon --serve-stdio [--repo <path>]     Run Waylode as a headless workspace daemon over stdio\n\
+    pr apply --plan-hash <h> --approval-receipt <r> [--repo <path>] [--json]\n\
+                                             Execute an approved, hash-pinned PR dry-run plan\n\
 \n\
 OPTIONS:\n\
     -h, --help                               Print this help message\n\

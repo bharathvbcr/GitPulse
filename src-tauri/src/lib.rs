@@ -876,6 +876,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_github_pr_check_logs,
             cmd_github_pr_preflight,
             cmd_github_pr_order,
+            cmd_github_pr_apply_plan,
             cmd_github_pr_action,
             cmd_github_workflows,
             cmd_firebase_status,

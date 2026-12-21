@@ -148,6 +148,17 @@ export interface PrTriageBatchEntry {
   budget_exhausted: boolean;
   advisor_status: string;
   advisory_label: string | null;
+  duplicate_of?: number | null;
+  cluster_match_kind?: "patch_id" | "ast_type1_exact" | null;
+}
+
+export interface PrAdvisoryCluster {
+  match_kind: "ast_type2_structural" | "ast_type3_near_clone";
+  similarity: number;
+  canonical_pr: number;
+  related_prs: number[];
+  fingerprint_hash: string;
+  reason: string;
 }
 
 export interface PrTriageBatchReport {
@@ -157,6 +168,7 @@ export interface PrTriageBatchReport {
   truncated: boolean;
   elapsed_ms: number;
   generated_at: string;
+  advisory_clusters?: PrAdvisoryCluster[];
 }
 
 /** Mirrors `LappiSettings::default` in Rust: all off. */

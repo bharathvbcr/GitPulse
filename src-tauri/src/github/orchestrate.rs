@@ -598,16 +598,35 @@ pub fn list_prs(req: &PrListRequest) -> Result<PrListResult, CommandError> {
 /// Clusters locally fetched PRs deterministically by canonical `git patch-id --stable`.
 /// Strictly local against fetched Git objects; performs zero forge API calls.
 pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandError> {
+    cluster_prs_within(req, None).map(|(result, _)| result)
+}
+
+/// [`cluster_prs`] with an optional wall-clock deadline so callers such as
+/// budgeted batch PR triage can bound patch-id and AST diff-fingerprinting
+/// passes and degrade gracefully when the deadline expires.
+///
+/// Returns `(cluster_result, budget_exhausted)`.
+pub fn cluster_prs_within(
+    req: &PrClusterRequest,
+    deadline: Option<Instant>,
+) -> Result<(PrClusterResult, bool), CommandError> {
+    let deadline_expired = || deadline.is_some_and(|d| Instant::now() >= d);
+
     let list = list_prs(&PrListRequest {
         repo_path: req.repo_path.clone(),
         base_ref: req.base_ref.clone(),
         locked_branches: req.locked_branches.clone(),
     })?;
     let repo = PathBuf::from(&list.repo_path);
+    let mut budget_exhausted = false;
 
     // Stage 1: canonical `git patch-id --stable` grouping.
     let mut groups: BTreeMap<String, (bool, Vec<(PrRefEntry, String)>)> = BTreeMap::new();
     for pr in list.prs {
+        if deadline_expired() {
+            budget_exhausted = true;
+            break;
+        }
         let effective_base = pr
             .stacked_on
             .and_then(|parent_num| {
@@ -636,7 +655,10 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
     let mut stage1: Vec<StageCluster> = Vec::with_capacity(groups.len());
     for (patch_id, (is_empty_diff, mut entries)) in groups {
         entries.sort_by_key(|(m, _)| m.number);
-        let ast_fp = if is_empty_diff {
+        let ast_fp = if is_empty_diff || deadline_expired() {
+            if !is_empty_diff && deadline_expired() {
+                budget_exhausted = true;
+            }
             None
         } else {
             let (rep, effective_base) = &entries[0];
@@ -681,12 +703,20 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
     // Advisory clusters NEVER trigger automated `CloseDuplicate`.
     let mut advisory_clusters: Vec<PrAdvisoryCluster> = Vec::new();
     let mut seen_pairs: BTreeSet<(u64, u64)> = BTreeSet::new();
-    for i in 0..merged.len() {
+    'advisory: for i in 0..merged.len() {
+        if deadline_expired() {
+            budget_exhausted = true;
+            break 'advisory;
+        }
         let Some(ref fp_a) = merged[i].ast_fp else {
             continue;
         };
         let canon_a = merged[i].members[0].number;
         for other in &merged[(i + 1)..] {
+            if deadline_expired() {
+                budget_exhausted = true;
+                break 'advisory;
+            }
             let Some(ref fp_b) = other.ast_fp else {
                 continue;
             };
@@ -765,16 +795,19 @@ pub fn cluster_prs(req: &PrClusterRequest) -> Result<PrClusterResult, CommandErr
     // Sort clusters deterministically by canonical PR number.
     clusters.sort_by_key(|c| c.canonical_pr);
 
-    Ok(PrClusterResult {
-        ok: true,
-        repo_path: list.repo_path,
-        base_ref: list.base_ref,
-        total_prs,
-        unique_clusters: clusters.len(),
-        duplicate_count,
-        clusters,
-        advisory_clusters,
-    })
+    Ok((
+        PrClusterResult {
+            ok: true,
+            repo_path: list.repo_path,
+            base_ref: list.base_ref,
+            total_prs,
+            unique_clusters: clusters.len(),
+            duplicate_count,
+            clusters,
+            advisory_clusters,
+        },
+        budget_exhausted,
+    ))
 }
 
 /// Builds a deterministic, hash-pinned dry-run merge and duplicate-closure plan locally.
@@ -782,9 +815,9 @@ pub fn plan_dry_run(req: &PrPlanRequest) -> Result<PrDryRunPlan, CommandError> {
     plan_dry_run_within(req, DRY_RUN_BUDGET)
 }
 
-/// [`plan_dry_run`] with an explicit wall-clock budget so tests can exercise
-/// deadline expiry deterministically without waiting.
-fn plan_dry_run_within(
+/// [`plan_dry_run`] with an explicit wall-clock budget so callers and tests
+/// can bound dry-run planning deterministically without stalling.
+pub(crate) fn plan_dry_run_within(
     req: &PrPlanRequest,
     budget: Duration,
 ) -> Result<PrDryRunPlan, CommandError> {
