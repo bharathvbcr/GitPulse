@@ -869,8 +869,8 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     );
 
     // 4. oci_local runs podman, returns an OciExec transport pinned to the
-    //    container ID, and maps a missing container to AlreadyGone; oci_remote
-    //    refuses to provision (it has no transport into a remote container).
+    //    container ID, removes that ID, and maps a missing container to
+    //    AlreadyGone; an oci_remote record without a container ID is refused.
     let bin_dir = fx.dir.path().join("mock-bin");
     let containers_dir = fx.dir.path().join("mock-containers");
     std::fs::create_dir_all(&bin_dir).unwrap();
@@ -889,6 +889,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
              shift\n\
            done\n\
            touch '{}/'\"$name\"\n\
+           touch '{}/'\"$(printf 'c0ffee%058d' 0)\"\n\
            printf 'c0ffee%058d\\n' 0\n\
            exit 0\n\
          elif [ \"$sub\" = \"rm\" ]; then\n\
@@ -903,6 +904,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
          fi\n\
          exit 0\n",
         podman_log.display(),
+        containers_dir.display(),
         containers_dir.display(),
         containers_dir.display(),
         containers_dir.display(),
@@ -941,7 +943,7 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
             runtime: "podman".into(),
             container: format!("c0ffee{}", "0".repeat(58)),
             user: Some("waylode".into()),
-            workdir: Some("/home/waylode/workspace".into()),
+            workdir: Some("/home/waylode".into()),
         }
     );
     let podman_calls = std::fs::read_to_string(&podman_log).unwrap();
@@ -967,23 +969,18 @@ fn registry_dispatches_all_supported_drivers_and_enforces_pinned_host_keys() {
     save_config(&config_path(&fx.state), &oci_remote_cfg).unwrap();
     let oci_remote = configured(Some(&fx.state), None).unwrap();
     assert_eq!(oci_remote.kind(), PROVIDER_OCI_REMOTE);
-    // Registering the host would run agents outside any container, so
-    // provisioning is refused before anything runs on that host.
-    let err = oci_remote.provision(&req()).unwrap_err();
-    assert!(err.contains("oci_remote cannot provision docker"), "{err}");
+    // Provisioning over the pinned ssh, then exec, is covered with a fake ssh
+    // in `oci_remote_*` below (this driver would run the real /usr/bin/ssh). A
+    // record that does not name the container's ID is never removed by name,
+    // and nothing is run on the host to find out.
+    match oci_remote.teardown("oci-remote/local/gp-cloud-1") {
+        Teardown::Failed(why) => assert!(why.contains("will not remove one by name"), "{why}"),
+        other => panic!("an unpinned oci_remote record must not be torn down: {other:?}"),
+    }
     assert!(
         !ssh_log.exists(),
-        "no ssh command may run for a refused oci_remote"
+        "no ssh command may run for an unpinned oci_remote record"
     );
-    // A container left by an earlier oci_remote is still removed over pinned ssh.
-    assert_eq!(
-        oci_remote.teardown("oci-remote/local/gp-cloud-1"),
-        Teardown::Destroyed
-    );
-    let ssh_calls = std::fs::read_to_string(&ssh_log).unwrap();
-    assert!(ssh_calls.contains("StrictHostKeyChecking=yes"));
-    assert!(ssh_calls.contains("waylode@oci-host.internal"));
-    assert!(ssh_calls.contains("docker"));
 
     drop(env_bind);
     drop(serial);
@@ -1113,7 +1110,7 @@ fn oci_local_runner_probes_over_exec_pipe_without_ssh_config_or_known_hosts() {
     // The exec targets the pinned container ID, not the container name.
     assert!(
         log.contains(&format!(
-            "exec -i -u waylode -w /home/waylode/workspace feed{}",
+            "exec -i -u waylode -w /home/waylode feed{}",
             "0".repeat(60)
         )),
         "{log}"
@@ -1129,7 +1126,8 @@ fn oci_local_runner_probes_over_exec_pipe_without_ssh_config_or_known_hosts() {
 /// A fake `podman`/`docker` for the exec-transport tests. `run -d --name N`
 /// records N and prints a 64-hex ID derived from N; an existing N is a name
 /// collision (exit 125); a `BAD_ID` marker makes `run` print a short ID.
-/// `rm -f N` removes N or reports it missing; `exec` answers only for a
+/// `rm -f X` removes the container X names (by ID or name) or reports it
+/// missing; `exec` answers only for a
 /// recorded ID. Every call is appended to `<state>/calls.log`.
 #[cfg(unix)]
 fn write_fake_oci_runtime(bin_dir: &Path, runtime: &str) -> PathBuf {
@@ -1159,6 +1157,13 @@ fn write_fake_oci_runtime(bin_dir: &Path, runtime: &str) -> PathBuf {
              ;;\n\
            rm)\n\
              for arg in \"$@\"; do name=\"$arg\"; done\n\
+             if [ -f \"$state/id-$name\" ]; then\n\
+               for entry in \"$state\"/name-*; do\n\
+                 [ \"$(cat \"$entry\")\" = \"$name\" ] && rm -f \"$entry\"\n\
+               done\n\
+               rm -f \"$state/id-$name\"\n\
+               exit 0\n\
+             fi\n\
              if [ ! -f \"$state/name-$name\" ]; then\n\
                printf 'Error: No such container: %s\\n' \"$name\" >&2\n\
                exit 1\n\
@@ -1261,7 +1266,7 @@ fn oci_provisioner_runs_podman_and_docker_over_exec_pins_the_container_id_and_te
         let out = oci.provision(&request).unwrap();
         assert_eq!(
             out.resource_id,
-            format!("oci-local/local/{}", request.alias)
+            format!("oci-local/local/{}/{runtime}/{id}", request.alias)
         );
         assert_eq!(out.registration.host, "127.0.0.1");
         assert_eq!(out.registration.port, None);
@@ -1273,14 +1278,14 @@ fn oci_provisioner_runs_podman_and_docker_over_exec_pins_the_container_id_and_te
                 runtime: runtime.into(),
                 container: id.clone(),
                 user: Some("waylode".into()),
-                workdir: Some("/home/waylode/workspace".into()),
+                workdir: Some("/home/waylode".into()),
             }
         );
         // Every exec goes to the pinned ID, never to the reusable name.
         let spec = out
             .registration
             .transport
-            .to_via_transport()
+            .container_via()
             .unwrap()
             .unwrap()
             .build_pipe_command(&["true".to_string()])
@@ -1310,12 +1315,10 @@ fn oci_provisioner_runs_podman_and_docker_over_exec_pins_the_container_id_and_te
 
         assert_eq!(oci.teardown(&out.resource_id), Teardown::Destroyed);
         assert_eq!(oci.teardown(&out.resource_id), Teardown::AlreadyGone);
+        // Teardown removes the pinned ID, never the reusable name.
         let calls = std::fs::read_to_string(state.join("calls.log")).unwrap();
-        assert_eq!(
-            calls.matches(&format!("rm -f {name}")).count(),
-            2,
-            "{calls}"
-        );
+        assert_eq!(calls.matches(&format!("rm -f {id}")).count(), 2, "{calls}");
+        assert!(!calls.contains(&format!("rm -f {name}")), "{calls}");
     }
 
     // The argv for both providers publishes nothing.
@@ -1392,20 +1395,6 @@ fn oci_provisioner_runs_podman_and_docker_over_exec_pins_the_container_id_and_te
     assert!(!podman_state.join("name-waylode-gp-bad-id").exists());
     std::fs::remove_file(podman_state.join("BAD_ID")).unwrap();
 
-    // oci_remote refuses before any runtime or ssh command runs.
-    let before = std::fs::read_to_string(podman_state.join("calls.log")).unwrap();
-    let mut remote_cfg = oci_cfg(PROVIDER_OCI_REMOTE, "podman");
-    remote_cfg.endpoint = Some("oci-host.internal".into());
-    remote_cfg.identity_file = Some(fx.dir.path().join("ssh/id_ed25519").display().to_string());
-    remote_cfg.host_public_key = Some(GOOD_KEY.into());
-    save_config(&config_path(&fx.state), &remote_cfg).unwrap();
-    let err = remote.provision(&req()).unwrap_err();
-    assert!(err.contains("oci_remote cannot provision podman"), "{err}");
-    assert_eq!(
-        std::fs::read_to_string(podman_state.join("calls.log")).unwrap(),
-        before
-    );
-
     drop(env_bind);
     drop(serial);
 }
@@ -1439,4 +1428,855 @@ fn oci_teardown_with_a_missing_runtime_fails_instead_of_reporting_already_gone()
     }
     drop(env_bind);
     drop(serial);
+}
+
+/// A local record that pins its container is removed by that ID, and a missing
+/// runtime is still a failure there, never "already gone".
+#[cfg(unix)]
+#[test]
+fn oci_teardown_of_a_pinned_id_with_a_missing_runtime_fails() {
+    let fx = Fx::new();
+    let bin_dir = fx.dir.path().join("no-runtime");
+    crate::test_support::write_path_stub(
+        &bin_dir,
+        "podman",
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$(dirname \"$0\")/calls.log\"\nprintf 'sh: podman: not found\\n' >&2\nexit 127\n",
+        "",
+    );
+    let serial = crate::test_support::env::env_serial();
+    let orig_path = std::env::var("PATH").unwrap_or_default();
+    let env_bind = crate::test_support::env::bind_env(&serial)
+        .set("PATH", format!("{}:{orig_path}", bin_dir.display()));
+    save_config(
+        &config_path(&fx.state),
+        &oci_cfg(PROVIDER_OCI_LOCAL, "docker"),
+    )
+    .unwrap();
+    let oci = OciProvisioner::new(fx.state.clone(), false);
+    let id = "e".repeat(64);
+    // The runtime recorded in the id is used, not the one configured now.
+    match oci.teardown(&format!("oci-local/local/gp-cloud-1/podman/{id}")) {
+        Teardown::Failed(why) => assert!(why.contains("exit 127"), "{why}"),
+        other => panic!("a missing runtime must fail teardown, got {other:?}"),
+    }
+    let calls = std::fs::read_to_string(bin_dir.join("calls.log")).unwrap();
+    assert_eq!(calls.trim(), format!("rm -f {id}"));
+    drop(env_bind);
+    drop(serial);
+}
+
+// ------------------------------------------------ oci_remote: ssh, then exec
+
+#[cfg(unix)]
+const FAKE_SSH: &str = include_str!("testdata/fake-ssh");
+#[cfg(unix)]
+const FAKE_OCI_RUNTIME: &str = include_str!("testdata/fake-oci-runtime");
+#[cfg(unix)]
+const OTHER_KEY: &str = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIchanged";
+#[cfg(unix)]
+const IMAGE: &str = "ghcr.io/bharathvbcr/waylode-headless:v0.2.0";
+
+#[cfg(unix)]
+fn write_exec(path: &Path, body: &str) {
+    use std::os::unix::fs::PermissionsExt as _;
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, body).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+/// A fake host reached by `testdata/fake-ssh`, which is strict about its host
+/// key (`GOOD_KEY`) and runs each remote command under `sh -c` with the fake
+/// `podman` and `docker` (`testdata/fake-oci-runtime`) first on its PATH.
+#[cfg(unix)]
+struct FakeHost {
+    ssh: PathBuf,
+    runners: PathBuf,
+    machine: PathBuf,
+}
+
+#[cfg(unix)]
+impl FakeHost {
+    fn new(fx: &Fx, alias: &str) -> Self {
+        let root = fx.dir.path().join("hosts");
+        let ssh = root.join("fake-ssh");
+        write_exec(&ssh, FAKE_SSH);
+        let runners = root.join("runners");
+        let machine = runners.join(alias);
+        for runtime in ["podman", "docker"] {
+            write_exec(&machine.join("bin").join(runtime), FAKE_OCI_RUNTIME);
+        }
+        std::fs::create_dir_all(machine.join("home")).unwrap();
+        std::fs::write(machine.join("hostkey"), GOOD_KEY).unwrap();
+        Self {
+            ssh,
+            runners,
+            machine,
+        }
+    }
+
+    /// `(alias, remote command)` of every ssh call to any fake host.
+    fn ssh_log(&self) -> Vec<(String, String)> {
+        std::fs::read_to_string(self.runners.join("ssh.log"))
+            .unwrap_or_default()
+            .lines()
+            .filter_map(|l| l.split_once('\t'))
+            .map(|(a, c)| (a.to_string(), c.to_string()))
+            .collect()
+    }
+
+    /// The remote commands that ran something (`ssh -G` runs nothing).
+    fn commands(&self) -> Vec<String> {
+        self.ssh_log()
+            .into_iter()
+            .map(|(_, c)| c)
+            .filter(|c| !c.is_empty())
+            .collect()
+    }
+
+    fn runtime_log(&self) -> String {
+        std::fs::read_to_string(self.machine.join("runtime.log")).unwrap_or_default()
+    }
+
+    fn container_home(&self, id: &str) -> PathBuf {
+        self.machine.join("containers").join(id).join("home")
+    }
+
+    /// The argv of the latest `exec`, as the container received it.
+    fn last_exec_argv(&self) -> Vec<String> {
+        let dir = self.machine.join("exec");
+        let n = std::fs::read_dir(&dir).unwrap().count();
+        let raw = std::fs::read(dir.join(format!("{}.argv", n - 1))).unwrap();
+        raw.split(|b| *b == 0)
+            .map(|w| String::from_utf8(w.to_vec()).unwrap())
+            .collect::<Vec<_>>()
+            .split_last()
+            .map(|(last, rest)| {
+                assert!(last.is_empty(), "every word ends in NUL");
+                rest.to_vec()
+            })
+            .unwrap()
+    }
+
+    fn set_host_key(&self, key: &str) {
+        std::fs::write(self.machine.join("hostkey"), key).unwrap();
+    }
+}
+
+#[cfg(unix)]
+fn oci_remote_cfg(fx: &Fx, runtime: &str) -> CloudConfig {
+    let mut cfg = oci_cfg(PROVIDER_OCI_REMOTE, runtime);
+    cfg.endpoint = Some("oci-host.internal".into());
+    cfg.identity_file = Some(fx.dir.path().join("ssh/id_ed25519").display().to_string());
+    cfg.host_public_key = Some(GOOD_KEY.into());
+    cfg
+}
+
+#[cfg(unix)]
+fn provisioner_pins(fx: &Fx, alias: &str) -> (PathBuf, PathBuf) {
+    (
+        fx.dir
+            .path()
+            .join("runner-known-hosts")
+            .join(format!("oci-remote-{alias}.known_hosts")),
+        fx.dir
+            .path()
+            .join("runner-ssh-configs")
+            .join(format!("oci-remote-{alias}.ssh_config")),
+    )
+}
+
+/// The remote command an `exec` into `id` starts with, as sent over ssh.
+#[cfg(unix)]
+fn exec_prefix(runtime: &str, id: &str) -> String {
+    format!("exec '{runtime}' 'exec' '-i' '-u' 'waylode' '-w' '/home/waylode' '{id}'")
+}
+
+/// oci_remote, end to end against a fake host, for podman and docker: the
+/// container is started over the pinned ssh with nothing published, pinned by
+/// the ID the host's runtime printed, and torn down by that ID over the host
+/// key pinned at provision. A container that later took the same name is never
+/// touched.
+#[cfg(unix)]
+#[test]
+fn oci_remote_provisions_over_pinned_ssh_and_tears_down_the_pinned_id() {
+    let fx = Fx::new();
+    for runtime in ["podman", "docker"] {
+        let alias = format!("gp-{runtime}");
+        let host = FakeHost::new(&fx, &alias);
+        save_config(&config_path(&fx.state), &oci_remote_cfg(&fx, runtime)).unwrap();
+        let oci = OciProvisioner::new(fx.state.clone(), true).with_ssh(host.ssh.clone());
+        let mut request = req();
+        request.alias = alias.clone();
+        let name = format!("waylode-{alias}");
+        let id = fake_container_id(&name);
+
+        let calls_before = host.commands().len();
+        let out = oci.provision(&request).unwrap();
+        assert_eq!(
+            out.resource_id,
+            format!("oci-remote/local/{alias}/{runtime}/{id}")
+        );
+        assert_eq!(out.registration.alias, alias);
+        assert_eq!(out.registration.host, "oci-host.internal");
+        assert_eq!(out.registration.user, "waylode");
+        assert_eq!(out.registration.host_public_key, GOOD_KEY);
+        assert_eq!(
+            out.registration.transport,
+            RunnerTransport::OciRemoteExec {
+                runtime: runtime.into(),
+                container: id.clone(),
+                user: Some("waylode".into()),
+                workdir: Some("/home/waylode".into()),
+            }
+        );
+        out.registration.validate().unwrap();
+
+        // One ssh call: the runtime's `run`, as single-quoted words, nothing
+        // mounted and nothing published.
+        let commands = host.commands();
+        assert_eq!(
+            &commands[calls_before..],
+            [format!(
+                "exec '{runtime}' 'run' '-d' '--name' '{name}' '{IMAGE}' 'sleep' 'infinity'"
+            )]
+        );
+        assert_eq!(
+            host.runtime_log(),
+            format!("{runtime} [run] [-d] [--name] [{name}] [{IMAGE}] [sleep] [infinity]\n")
+        );
+        assert!(host.container_home(&id).is_dir());
+        let (known_hosts, config) = provisioner_pins(&fx, &alias);
+        let pinned = std::fs::read_to_string(&known_hosts).unwrap();
+        assert!(pinned.contains(GOOD_KEY), "{pinned}");
+        assert!(std::fs::read_to_string(&config)
+            .unwrap()
+            .contains("HostName oci-host.internal"));
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            for pin in [&known_hosts, &config] {
+                let mode = std::fs::metadata(pin).unwrap().permissions().mode() & 0o777;
+                assert_eq!(mode, 0o600, "{}", pin.display());
+            }
+        }
+
+        // Teardown removes exactly the pinned ID, and forgets the pins.
+        assert_eq!(oci.teardown(&out.resource_id), Teardown::Destroyed);
+        assert_eq!(
+            host.commands().last().unwrap(),
+            &format!("exec '{runtime}' 'rm' '-f' '{id}'")
+        );
+        assert!(!host.container_home(&id).exists());
+        assert!(!known_hosts.exists() && !config.exists());
+
+        // Provisioned again, then replaced behind Waylode's back by another
+        // container under the same name: teardown finds its own ID gone, says
+        // so, and leaves the newcomer alone.
+        let again = oci.provision(&request).unwrap();
+        let containers = host.machine.join("containers");
+        std::fs::remove_dir_all(containers.join(&id)).unwrap();
+        let newcomer = "f".repeat(64);
+        std::fs::create_dir_all(containers.join(&newcomer).join("home")).unwrap();
+        std::fs::write(containers.join(format!("name-{name}")), &newcomer).unwrap();
+        assert_eq!(oci.teardown(&again.resource_id), Teardown::AlreadyGone);
+        assert!(
+            containers.join(&newcomer).is_dir(),
+            "the newcomer was removed"
+        );
+        assert!(!host.runtime_log().contains(&format!("[rm] [-f] [{name}]")));
+    }
+}
+
+/// Every way oci_remote can be wrong fails closed: a changed host key, a
+/// missing runtime, an ID that cannot be pinned, no pinned key, a record that
+/// does not name its container, and pins that are gone.
+#[cfg(unix)]
+#[test]
+fn oci_remote_refuses_a_changed_host_key_a_missing_runtime_and_an_unpinned_container() {
+    let fx = Fx::new();
+    let alias = req().alias;
+    let host = FakeHost::new(&fx, &alias);
+    let oci = OciProvisioner::new(fx.state.clone(), true).with_ssh(host.ssh.clone());
+    let (known_hosts, config) = provisioner_pins(&fx, &alias);
+    save_config(&config_path(&fx.state), &oci_remote_cfg(&fx, "podman")).unwrap();
+    let name = format!("waylode-{alias}");
+    let id = fake_container_id(&name);
+
+    // The host answers with another key: refused in OpenSSH's words, before
+    // the runtime ran, and the pins written for this attempt are removed.
+    host.set_host_key(OTHER_KEY);
+    let err = oci.provision(&req()).unwrap_err();
+    assert!(err.contains("not the one on record"), "{err}");
+    assert_eq!(host.runtime_log(), "");
+    assert!(!known_hosts.exists() && !config.exists());
+    host.set_host_key(GOOD_KEY);
+
+    // Provisioned, then the host's key changes: teardown refuses, the
+    // container is kept, and so are the pins it will need.
+    let out = oci.provision(&req()).unwrap();
+    host.set_host_key(OTHER_KEY);
+    match oci.teardown(&out.resource_id) {
+        Teardown::Failed(why) => assert!(why.contains("not the one on record"), "{why}"),
+        other => panic!("a changed host key must fail teardown, got {other:?}"),
+    }
+    assert!(host.container_home(&id).is_dir());
+    assert!(known_hosts.exists() && config.exists());
+    host.set_host_key(GOOD_KEY);
+
+    // The runtime is missing on the host: `exec` says "not found" (exit 127),
+    // which is never "already gone".
+    let real_runtime = std::fs::read(host.machine.join("bin/podman")).unwrap();
+    write_exec(
+        &host.machine.join("bin/podman"),
+        "#!/bin/sh\necho 'sh: 1: podman: not found' >&2\nexit 127\n",
+    );
+    match oci.teardown(&out.resource_id) {
+        Teardown::Failed(why) => assert!(why.contains("not installed"), "{why}"),
+        other => panic!("a missing runtime must fail teardown, got {other:?}"),
+    }
+    assert!(host.container_home(&id).is_dir());
+    let mut other_alias = req();
+    other_alias.alias = "gp-no-runtime".into();
+    let other = FakeHost::new(&fx, "gp-no-runtime");
+    write_exec(
+        &other.machine.join("bin/podman"),
+        "#!/bin/sh\necho 'sh: 1: podman: not found' >&2\nexit 127\n",
+    );
+    let err = oci.provision(&other_alias).unwrap_err();
+    assert!(
+        err.contains("not installed") && err.contains("exit 127"),
+        "{err}"
+    );
+    let (other_kh, other_cfg) = provisioner_pins(&fx, "gp-no-runtime");
+    assert!(!other_kh.exists() && !other_cfg.exists());
+    std::fs::write(host.machine.join("bin/podman"), real_runtime).unwrap();
+    assert_eq!(oci.teardown(&out.resource_id), Teardown::Destroyed);
+
+    // The runtime does not print a full ID: refused, and the container this
+    // call started is removed by the name it gave it, over the same pin.
+    std::fs::write(host.machine.join("BAD_ID"), "").unwrap();
+    let err = oci.provision(&req()).unwrap_err();
+    assert!(err.contains("cannot be pinned"), "{err}");
+    assert!(host
+        .commands()
+        .last()
+        .unwrap()
+        .ends_with(&format!("'podman' 'rm' '-f' '{name}'")));
+    assert!(!host.container_home(&id).exists());
+    assert!(!known_hosts.exists() && !config.exists());
+    std::fs::remove_file(host.machine.join("BAD_ID")).unwrap();
+
+    // No pinned host key: refused before any ssh.
+    let calls = host.ssh_log().len();
+    let mut unpinned = oci_remote_cfg(&fx, "podman");
+    unpinned.host_public_key = None;
+    save_config(&config_path(&fx.state), &unpinned).unwrap();
+    let err = oci.provision(&req()).unwrap_err();
+    assert!(err.contains("never trusts"), "{err}");
+    // A region that would split the resource id is refused too.
+    let mut bad_region = oci_remote_cfg(&fx, "podman");
+    bad_region.region = "us/east".into();
+    if save_config(&config_path(&fx.state), &bad_region).is_ok() {
+        assert!(oci.provision(&req()).is_err());
+    }
+    save_config(&config_path(&fx.state), &oci_remote_cfg(&fx, "podman")).unwrap();
+
+    // Records that do not pin a container, or whose pins are gone, are never
+    // acted on, and nothing is run on the host to find out.
+    for (resource_id, says) in [
+        (
+            "oci-remote/local/gp-cloud-1".to_string(),
+            "will not remove one by name",
+        ),
+        (
+            "oci-remote/local/gp-cloud-1/podman/waylode-gp-cloud-1".to_string(),
+            "not a valid",
+        ),
+        (format!("oci-remote/local/gp-cloud-1/runc/{id}"), "podman"),
+        (
+            format!("oci-local/local/gp-cloud-1/podman/{id}"),
+            "not a valid",
+        ),
+        (
+            format!("oci-remote/local/gp-cloud-1/podman/{id}"),
+            "missing",
+        ),
+    ] {
+        match oci.teardown(&resource_id) {
+            Teardown::Failed(why) => assert!(why.contains(says), "{resource_id}: {why}"),
+            other => panic!("{resource_id} must not be torn down: {other:?}"),
+        }
+    }
+    assert_eq!(host.ssh_log().len(), calls, "a refusal ran ssh");
+}
+
+/// Every argument reaches the container as the same bytes, through the host's
+/// shell and the runtime: spaces, `;`, `$()`, backticks, quotes, newlines and
+/// globs are words, never commands. The names that do reach the host's shell
+/// as names (runtime, container, user, alias) are refused when they are not
+/// plain; a workdir is quoted like any argument.
+#[cfg(unix)]
+#[test]
+fn oci_remote_exec_carries_hostile_arguments_as_data_and_refuses_hostile_names() {
+    use crate::runner::ssh::ExecRoute;
+    use crate::runner::transport::via::ViaTransport;
+    let fx = Fx::new();
+    let alias = "gp-inject";
+    let host = FakeHost::new(&fx, alias);
+    let id = "d".repeat(64);
+    let canary = fx.dir.path().join("canary");
+    std::fs::create_dir_all(&canary).unwrap();
+    let hostile: Vec<String> = [
+        "two words",
+        "semi;touch PWNED_SEMI",
+        "$(touch PWNED_SUB)",
+        "`touch PWNED_TICK`",
+        "it's",
+        "\"double\" 'single'",
+        "line one\nline two; touch PWNED_NL",
+        "back\\slash",
+        "$HOME",
+        "*",
+        "",
+        "-rf",
+        "&& touch PWNED_AND",
+        "| touch PWNED_PIPE",
+        "> PWNED_REDIR",
+        "'; touch PWNED_QUOTE; '",
+    ]
+    .iter()
+    .map(|s| s.to_string())
+    .collect();
+    let known_hosts = fx.dir.path().join("inject.known_hosts");
+    std::fs::write(&known_hosts, format!("{alias} {GOOD_KEY}\n")).unwrap();
+    let env = SshEnv {
+        ssh: host.ssh.clone(),
+        config_file: None,
+        known_hosts_file: Some(known_hosts.clone()),
+        control_dir: None,
+    };
+    for runtime in ["podman", "docker"] {
+        std::fs::create_dir_all(host.container_home(&id)).unwrap();
+        let via = ViaTransport::oci_exec(
+            runtime,
+            id.clone(),
+            Some("waylode".into()),
+            Some("/home/waylode".into()),
+        )
+        .unwrap();
+        let route = ExecRoute::over_ssh(via, env.clone(), alias).unwrap();
+        assert!(route.is_remote());
+        let mut argv = vec!["true".to_string()];
+        argv.extend(hostile.iter().cloned());
+        let spec = route.build_pipe_command(&argv).unwrap();
+        assert_eq!(spec.program, host.ssh.to_string_lossy());
+        assert!(spec.args.iter().any(|a| a == "StrictHostKeyChecking=yes"));
+        assert!(spec.args.iter().any(|a| a == "BatchMode=yes"));
+        let run = crate::runner::ssh::run_transport_spec(
+            &spec,
+            None,
+            std::time::Duration::from_secs(30),
+            crate::runner::ssh::MAX_OUTPUT,
+        )
+        .unwrap()
+        .check("the hostile exec")
+        .unwrap();
+        assert!(run.stdout.is_empty());
+        assert_eq!(host.last_exec_argv(), argv, "{runtime}");
+        assert!(host
+            .commands()
+            .last()
+            .unwrap()
+            .starts_with(&exec_prefix(runtime, &id)));
+
+        // stdin passes through untouched as well.
+        let data = "quote ' dq \" $(x) `y`\nnext line\n".as_bytes();
+        let spec = route.build_pipe_command(&["cat".to_string()]).unwrap();
+        let run = crate::runner::ssh::run_transport_spec(
+            &spec,
+            Some(data),
+            std::time::Duration::from_secs(30),
+            crate::runner::ssh::MAX_OUTPUT,
+        )
+        .unwrap()
+        .check("cat")
+        .unwrap();
+        assert_eq!(run.stdout, data);
+
+        // A workdir is a path, not a command: it reaches the runtime whole.
+        let hostile_dir = "/home/waylode/a b;$(touch PWNED_WD)`touch PWNED_WD2`";
+        let via = ViaTransport::oci_exec(
+            runtime,
+            id.clone(),
+            Some("waylode".into()),
+            Some(hostile_dir.into()),
+        )
+        .unwrap();
+        let route = ExecRoute::over_ssh(via, env.clone(), alias).unwrap();
+        let spec = route.build_pipe_command(&["pwd".to_string()]).unwrap();
+        let run = crate::runner::ssh::run_transport_spec(
+            &spec,
+            None,
+            std::time::Duration::from_secs(30),
+            crate::runner::ssh::MAX_OUTPUT,
+        )
+        .unwrap()
+        .check("pwd")
+        .unwrap();
+        assert!(
+            String::from_utf8(run.stdout)
+                .unwrap()
+                .trim_end()
+                .ends_with("/a b;$(touch PWNED_WD)`touch PWNED_WD2`"),
+            "the workdir was not carried whole"
+        );
+        assert!(host
+            .runtime_log()
+            .contains(&format!("[-w] [{hostile_dir}]")));
+    }
+    let mut stack = vec![fx.dir.path().to_path_buf()];
+    while let Some(dir) = stack.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name().to_string_lossy().into_owned();
+            assert!(
+                !name.starts_with("PWNED"),
+                "{} was created",
+                entry.path().display()
+            );
+            if entry.file_type().unwrap().is_dir() {
+                stack.push(entry.path());
+            }
+        }
+    }
+
+    // A changed host key refuses the exec in OpenSSH's words.
+    host.set_host_key(OTHER_KEY);
+    let via = ViaTransport::oci_exec("podman", id.clone(), Some("waylode".into()), None).unwrap();
+    let route = ExecRoute::over_ssh(via.clone(), env.clone(), alias).unwrap();
+    let spec = route.build_pipe_command(&["true".to_string()]).unwrap();
+    let refused = crate::runner::ssh::run_transport_spec(
+        &spec,
+        None,
+        std::time::Duration::from_secs(30),
+        crate::runner::ssh::MAX_OUTPUT,
+    )
+    .unwrap()
+    .check("true")
+    .unwrap_err();
+    assert_eq!(refused.code, Code::HostKeyChanged);
+    host.set_host_key(GOOD_KEY);
+
+    // A hop with no pinned known_hosts, or a hostile alias, is refused.
+    let mut unpinned = env.clone();
+    unpinned.known_hosts_file = None;
+    assert_eq!(
+        ExecRoute::over_ssh(via.clone(), unpinned, alias)
+            .unwrap_err()
+            .code,
+        Code::HostKeyUnknown
+    );
+    for bad_alias in ["a;b", "a b", "-oProxyCommand=x", "$(x)", "a\nb"] {
+        assert!(
+            ExecRoute::over_ssh(via.clone(), env.clone(), bad_alias).is_err(),
+            "{bad_alias:?}"
+        );
+    }
+    // Hostile runtimes, containers, users and workdirs never become a route.
+    for (runtime, container, user, workdir) in [
+        ("podman;rm", id.as_str(), "waylode", "/home/waylode"),
+        ("podman", "x;rm -rf ~", "waylode", "/home/waylode"),
+        ("podman", "has space", "waylode", "/home/waylode"),
+        ("podman", "$(x)", "waylode", "/home/waylode"),
+        ("podman", "-it", "waylode", "/home/waylode"),
+        ("docker", id.as_str(), "a b", "/home/waylode"),
+        ("docker", id.as_str(), "x;y", "/home/waylode"),
+        ("docker", id.as_str(), "waylode", "/tmp/a\nb"),
+    ] {
+        let transport = RunnerTransport::OciRemoteExec {
+            runtime: runtime.into(),
+            container: container.into(),
+            user: Some(user.into()),
+            workdir: Some(workdir.into()),
+        };
+        assert!(
+            transport.container_via().is_err(),
+            "{runtime:?} {container:?} {user:?} {workdir:?}"
+        );
+    }
+    // A remote registration must pin the container by its full ID.
+    let mut registration = Registration {
+        alias: alias.into(),
+        user: "waylode".into(),
+        host: "oci-host.internal".into(),
+        port: None,
+        identity_file: "/k/id".into(),
+        host_public_key: GOOD_KEY.into(),
+        transport: RunnerTransport::OciRemoteExec {
+            runtime: "podman".into(),
+            container: id.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        },
+    };
+    registration.validate().unwrap();
+    registration.transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: "waylode-gp-inject".into(),
+        user: Some("waylode".into()),
+        workdir: Some("/home/waylode".into()),
+    };
+    assert!(registration
+        .validate()
+        .unwrap_err()
+        .contains("64-character ID"));
+    registration.transport = RunnerTransport::OciRemoteExec {
+        runtime: "podman".into(),
+        container: id.clone(),
+        user: Some("waylode".into()),
+        workdir: None,
+    };
+    registration.host_public_key = String::new();
+    assert!(
+        registration.validate().is_err(),
+        "a remote container needs a pinned host key"
+    );
+}
+
+/// Through `RunnerService`: an oci_remote runner keeps its own pinned ssh pair,
+/// every command it sends is an `exec` into the pinned container (none runs on
+/// the host itself), commands start in the image's home so the session files
+/// and git mirror land where the runner scripts read them, git pushes and
+/// fetches through the same route, and teardown removes the container and
+/// every pin.
+#[cfg(unix)]
+#[test]
+fn oci_remote_runner_probes_runs_git_and_tears_down_through_ssh_then_exec() {
+    const FAKE_TMUX: &str = include_str!("testdata/fake-tmux");
+    const FAKE_CLAUDE: &str = include_str!("testdata/fake-claude");
+    const FAKE_DF: &str = include_str!("testdata/fake-df");
+    const FAKE_LOGIN_SHELL: &str = include_str!("testdata/fake-login-shell");
+    use crate::procguard::LockedSpawn as _;
+    use crate::runner::ssh::ExecRoute;
+    let fx = Fx::new();
+    let alias = req().alias;
+    let host = FakeHost::new(&fx, &alias);
+    for (tool, body) in [
+        ("tmux", FAKE_TMUX),
+        ("claude", FAKE_CLAUDE),
+        ("df", FAKE_DF),
+        ("login-shell", FAKE_LOGIN_SHELL),
+    ] {
+        write_exec(&host.machine.join("bin").join(tool), body);
+    }
+    save_config(&config_path(&fx.state), &oci_remote_cfg(&fx, "podman")).unwrap();
+    let svc = RunnerService::new(Deps {
+        state_path: Some(fx.state.clone()),
+        ssh: SshEnv {
+            ssh: host.ssh.clone(),
+            config_file: None,
+            known_hosts_file: None,
+            control_dir: None,
+        },
+        multiplexing_note: None,
+        confirm: Arc::new(|_, _| true),
+        clock: Arc::new(|| 1_700_000_000_000),
+        max_bundle_bytes: 1024 * 1024,
+        provisioner: Some(Arc::new(
+            OciProvisioner::new(fx.state.clone(), true).with_ssh(host.ssh.clone()),
+        )),
+        tokens: Arc::new(crate::runner::mac_signin::NoTokens),
+    });
+    let view = svc.provision_vm(req()).unwrap();
+    let id = fake_container_id(&format!("waylode-{alias}"));
+    let stored = registry::load(Some(&fx.state))
+        .unwrap()
+        .runners
+        .into_iter()
+        .find(|r| r.id == view.id)
+        .unwrap();
+    assert_eq!(
+        stored.transport,
+        RunnerTransport::OciRemoteExec {
+            runtime: "podman".into(),
+            container: id.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        }
+    );
+    assert_eq!(
+        stored.target,
+        format!("waylode@oci-host.internal:22 podman://{id}")
+    );
+    // The runner's own pinned pair, beside runners.json, never the person's.
+    let runner_kh = PathBuf::from(stored.ssh.known_hosts_file.clone().unwrap());
+    let runner_cfg = PathBuf::from(stored.ssh.config_file.clone().unwrap());
+    assert_eq!(
+        runner_kh,
+        fx.dir
+            .path()
+            .join("runner-known-hosts")
+            .join(format!("{}.known_hosts", view.id))
+    );
+    assert!(std::fs::read_to_string(&runner_kh)
+        .unwrap()
+        .contains(GOOD_KEY));
+    assert!(runner_cfg.is_file());
+
+    let after_provision = host.commands().len();
+    let probe = svc.probe(&view.id).unwrap();
+    assert!(probe.ready, "the probe ran inside the container: {probe:?}");
+    let commands = host.commands();
+    assert!(commands.len() > after_provision);
+    for command in &commands[after_provision..] {
+        assert!(
+            command.starts_with(&format!("{} ", exec_prefix("podman", &id))),
+            "a command ran outside the container: {command}"
+        );
+    }
+    let home = host.container_home(&id);
+    assert!(
+        home.join(".waylode-runner").is_dir(),
+        "the probe's state is in the container"
+    );
+    assert!(
+        !host.machine.join("home/.waylode-runner").exists(),
+        "nothing of the runner's is on the host itself"
+    );
+
+    // Commands start in the container's home, which is $HOME there: the
+    // relative session and mirror paths Waylode writes are where the scripts
+    // read them.
+    let runner = registry::load(Some(&fx.state))
+        .unwrap()
+        .runners
+        .into_iter()
+        .find(|r| r.id == view.id)
+        .unwrap();
+    let route = ExecRoute::over_ssh(
+        runner.transport.container_via().unwrap().unwrap(),
+        SshEnv {
+            ssh: host.ssh.clone(),
+            config_file: Some(runner_cfg.clone()),
+            known_hosts_file: Some(runner_kh.clone()),
+            control_dir: None,
+        },
+        &alias,
+    )
+    .unwrap();
+    let spec = route
+        .build_pipe_command(&[
+            "/bin/sh".into(),
+            "-c".into(),
+            "pwd -P; cd \"$HOME\" && pwd -P".into(),
+        ])
+        .unwrap();
+    let run = crate::runner::ssh::run_transport_spec(
+        &spec,
+        None,
+        std::time::Duration::from_secs(30),
+        crate::runner::ssh::MAX_OUTPUT,
+    )
+    .unwrap()
+    .check("where")
+    .unwrap();
+    let text = String::from_utf8(run.stdout).unwrap();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(lines.len(), 2, "{text}");
+    assert_eq!(lines[0], lines[1], "the exec starts outside $HOME");
+    assert_eq!(Path::new(lines[0]), home.canonicalize().unwrap());
+
+    // Git through the same route: core.sshCommand is the runner's pinned ssh,
+    // and the pack programs run behind the runtime's exec in the container.
+    let tools = runner.tools.clone().expect("the probe recorded tools");
+    let mirror = home.join(".waylode-runner/mirrors/k.git");
+    let git = |dir: &Path, args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .args(args)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .output_locked()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap()
+    };
+    std::fs::create_dir_all(&mirror).unwrap();
+    git(&mirror, &["init", "-q", "--bare"]);
+    let local = fx.dir.path().join("laptop-repo");
+    std::fs::create_dir_all(&local).unwrap();
+    git(&local, &["init", "-q"]);
+    std::fs::write(local.join("f.txt"), "work\n").unwrap();
+    git(&local, &["add", "f.txt"]);
+    git(
+        &local,
+        &[
+            "-c",
+            "user.name=t",
+            "-c",
+            "user.email=t@e",
+            "commit",
+            "-qm",
+            "c",
+        ],
+    );
+    let head = git(&local, &["rev-parse", "HEAD"]).trim().to_string();
+    let (command, variant) = route.git_transport().unwrap();
+    assert_eq!(variant, "ssh.variant=ssh");
+    let receive = route.git_program(&tools.git_receive_pack).unwrap();
+    assert!(receive.starts_with(&format!(
+        "'podman' 'exec' '-i' '-u' 'waylode' '-w' '/home/waylode' '{id}' "
+    )));
+    let url = format!("{alias}:.waylode-runner/mirrors/k.git");
+    git(
+        &local,
+        &[
+            "-c",
+            &format!("core.sshCommand={command}"),
+            "-c",
+            variant,
+            "-c",
+            "protocol.ssh.allow=always",
+            "push",
+            "-q",
+            &format!("--receive-pack={receive}"),
+            &url,
+            "HEAD:refs/heads/main",
+        ],
+    );
+    assert_eq!(
+        git(&mirror, &["rev-parse", "refs/heads/main"]).trim(),
+        head,
+        "the push landed in the container's mirror"
+    );
+    let upload = route.git_program(&tools.git_upload_pack).unwrap();
+    let fetched = git(
+        &local,
+        &[
+            "-c",
+            &format!("core.sshCommand={command}"),
+            "-c",
+            variant,
+            "-c",
+            "protocol.ssh.allow=always",
+            "ls-remote",
+            &format!("--upload-pack={upload}"),
+            &url,
+        ],
+    );
+    assert!(
+        fetched.contains(&format!("{head}\trefs/heads/main")),
+        "{fetched}"
+    );
+    assert!(!host.machine.join("home/.waylode-runner").exists());
+
+    // Teardown: the container and both pairs of pins are gone.
+    assert_eq!(svc.teardown_vm(&view.id, true).unwrap().result, "destroyed");
+    assert!(!host.container_home(&id).exists());
+    assert!(!runner_kh.exists() && !runner_cfg.exists());
+    let (prov_kh, prov_cfg) = provisioner_pins(&fx, &alias);
+    assert!(!prov_kh.exists() && !prov_cfg.exists());
 }

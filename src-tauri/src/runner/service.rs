@@ -38,7 +38,6 @@ use crate::ipc_error::CommandError;
 use crate::terminal::session_identity::{Placement, Workspace};
 use crate::terminal::TerminalSpawned;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::Duration;
@@ -801,6 +800,58 @@ impl RunnerService {
         env
     }
 
+    /// How commands reach a container runner, `None` for a plain SSH runner
+    /// (whose commands run in the host's login shell). Every branch is named,
+    /// so a transport added later cannot fall through to running on a host:
+    /// a container on another host is reached only by its pinned ssh hop and
+    /// then the runtime's `exec`.
+    fn exec_route(&self, runner: &Runner) -> Result<Option<ssh::ExecRoute>, RunnerRefusal> {
+        let via = || {
+            runner
+                .transport
+                .container_via()
+                .map_err(|msg| refuse(Code::InvalidConfig, msg))?
+                .ok_or_else(|| {
+                    refuse(
+                        Code::InvalidConfig,
+                        "A container runner has no container exec transport.",
+                    )
+                })
+        };
+        match &runner.transport {
+            RunnerTransport::Ssh => Ok(None),
+            RunnerTransport::OciExec { .. } => Ok(Some(ssh::ExecRoute::local(via()?))),
+            RunnerTransport::OciRemoteExec { .. } => {
+                self.gate_ssh()?;
+                Ok(Some(ssh::ExecRoute::over_ssh(
+                    via()?,
+                    self.env_for(runner),
+                    &runner.alias,
+                )?))
+            }
+        }
+    }
+
+    /// Git's `core.sshCommand`, `ssh.variant` and the program word for
+    /// `tool` (`--receive-pack` / `--upload-pack`) for this runner.
+    fn git_route(
+        &self,
+        runner: &Runner,
+        tool: &str,
+    ) -> Result<(String, &'static str, String), RunnerRefusal> {
+        match self.exec_route(runner)? {
+            None => Ok((
+                ssh::git_ssh_command(&self.env_for(runner))?,
+                "ssh.variant=ssh",
+                sh_quote(tool)?,
+            )),
+            Some(route) => {
+                let (command, variant) = route.git_transport()?;
+                Ok((command, variant, route.git_program(tool)?))
+            }
+        }
+    }
+
     // ------------------------------------------------------------ ssh helpers
 
     /// Runs a fixed script on the runner: the script on stdin to `sh -s -- <args>`.
@@ -812,11 +863,7 @@ impl RunnerService {
         args: &[&str],
         timeout: Duration,
     ) -> Result<Run, RunnerRefusal> {
-        if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        if let Some(via) = self.exec_route(runner)? {
             let mut remote_argv = vec!["sh".to_string(), "-s".to_string()];
             if !args.is_empty() {
                 remote_argv.push("--".to_string());
@@ -867,11 +914,7 @@ impl RunnerService {
             "umask 077 && mkdir -p {dir} && cat > {dir}/{name}",
             dir = wire::session_dir(sid)
         );
-        if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        if let Some(via) = self.exec_route(runner)? {
             let spec =
                 via.build_pipe_command(&["/bin/sh".to_string(), "-c".to_string(), shell_body])?;
             ssh::run_transport_spec(&spec, Some(data), TRANSFER_TIMEOUT, ssh::MAX_OUTPUT)?
@@ -927,11 +970,7 @@ impl RunnerService {
         if let Some(old) = stale {
             old.close();
         }
-        let client = if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        let client = if let Some(via) = self.exec_route(runner)? {
             let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
             let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
             Arc::new(RemotePtydClient::connect_transport(
@@ -983,11 +1022,7 @@ impl RunnerService {
         {
             return Ok(cached);
         }
-        let run = if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        let run = if let Some(via) = self.exec_route(runner)? {
             let spec = via.build_pipe_command(&[
                 "/bin/sh".into(),
                 "-c".into(),
@@ -1066,11 +1101,7 @@ impl RunnerService {
 
     /// The tmux session names (`wl-<sid>` without the prefix) the runner holds.
     fn list_tmux(&self, runner: &Runner, tools: &Tools) -> Result<BTreeSet<String>, RunnerRefusal> {
-        let run = if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        let run = if let Some(via) = self.exec_route(runner)? {
             let spec = via.build_pipe_command(&[
                 tools.tmux.clone(),
                 "-L".to_string(),
@@ -1115,11 +1146,7 @@ impl RunnerService {
         }
         match ptyd::select_transport(tools)? {
             SessionTransport::Tmux(_) => {
-                let run = if let Some(via) = runner
-                    .transport
-                    .to_via_transport()
-                    .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-                {
+                let run = if let Some(via) = self.exec_route(runner)? {
                     let spec = via.build_pipe_command(&[
                         tools.tmux.clone(),
                         "-L".to_string(),
@@ -1497,11 +1524,7 @@ impl RunnerService {
     }
 
     fn probe_runner(&self, runner: &Runner) -> Result<probe::Evaluated, RunnerRefusal> {
-        if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        if let Some(via) = self.exec_route(runner)? {
             let spec = via.build_pipe_command(&["sh".to_string(), "-s".to_string()])?;
             let run = ssh::run_transport_spec(
                 &spec,
@@ -1523,68 +1546,31 @@ impl RunnerService {
         runner_id: &str,
         line: &str,
     ) -> Result<PathBuf, RunnerRefusal> {
-        let base_dir = self
-            .deps()
+        ssh::write_pinned_known_hosts(self.config_dir("a pinned host key")?, runner_id, line)
+    }
+
+    /// The folder `runners.json` lives in, where GitPulse keeps the files it
+    /// owns for runners.
+    fn config_dir(&self, what: &str) -> Result<&Path, RunnerRefusal> {
+        self.deps()
             .state_path
             .as_deref()
             .and_then(Path::parent)
             .ok_or_else(|| {
                 refuse(
                     Code::InvalidConfig,
-                    "The Waylode configuration folder could not be resolved to store a pinned host key.",
+                    format!(
+                        "The Waylode configuration folder could not be resolved to store {what}."
+                    ),
                 )
-            })?;
-        let kh_dir = base_dir.join("runner-known-hosts");
-        std::fs::create_dir_all(&kh_dir).map_err(|_| {
-            refuse(
-                Code::InvalidConfig,
-                "Could not create runner-known-hosts folder.",
-            )
-        })?;
-        let path = kh_dir.join(format!("{runner_id}.known_hosts"));
-        let path_str = path.to_str().ok_or_else(|| {
-            refuse(
-                Code::InvalidConfig,
-                "Pinned known_hosts path is not valid UTF-8.",
-            )
-        })?;
-        if !ssh::is_recorded_path(path_str) {
-            return Err(refuse(
-                Code::InvalidConfig,
-                "Pinned known_hosts path contains characters Waylode will not pass to ssh.",
-            ));
-        }
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut handle = options.open(&path).map_err(|_| {
-            refuse(
-                Code::InvalidConfig,
-                "Could not write the pinned known_hosts file.",
-            )
-        })?;
-        handle
-            .write_all(line.as_bytes())
-            .and_then(|()| handle.sync_all())
-            .map_err(|_| {
-                let _ = std::fs::remove_file(&path);
-                refuse(
-                    Code::InvalidConfig,
-                    "Could not write the pinned known_hosts file.",
-                )
-            })?;
-        Ok(path)
+            })
     }
 
     fn remove_owned_known_hosts(&self, path_str: &str) {
         let Some(base_dir) = self.deps().state_path.as_deref().and_then(Path::parent) else {
             return;
         };
-        let owned_dir = base_dir.join("runner-known-hosts");
+        let owned_dir = base_dir.join(ssh::KNOWN_HOSTS_DIR);
         let path = Path::new(path_str);
         if path.parent() == Some(owned_dir.as_path()) {
             let _ = std::fs::remove_file(path);
@@ -1596,76 +1582,14 @@ impl RunnerService {
         runner_id: &str,
         reg: &provision::Registration,
     ) -> Result<PathBuf, RunnerRefusal> {
-        let base_dir = self
-            .deps()
-            .state_path
-            .as_deref()
-            .and_then(Path::parent)
-            .ok_or_else(|| {
-                refuse(
-                    Code::InvalidConfig,
-                    "The Waylode configuration folder could not be resolved to store ssh_config.",
-                )
-            })?;
-        let cfg_dir = base_dir.join("runner-ssh-configs");
-        std::fs::create_dir_all(&cfg_dir).map_err(|_| {
-            refuse(
-                Code::InvalidConfig,
-                "Could not create runner-ssh-configs folder.",
-            )
-        })?;
-        let path = cfg_dir.join(format!("{runner_id}.ssh_config"));
-        let path_str = path.to_str().ok_or_else(|| {
-            refuse(
-                Code::InvalidConfig,
-                "Provisioned ssh_config path is not valid UTF-8.",
-            )
-        })?;
-        if !ssh::is_recorded_path(path_str) {
-            return Err(refuse(
-                Code::InvalidConfig,
-                "Provisioned ssh_config path contains characters Waylode will not pass to ssh.",
-            ));
-        }
-        let body = format!(
-            "Host {alias}\n  HostName {host}\n  Port {port}\n  User {user}\n  IdentityFile {identity}\n  IdentitiesOnly yes\n",
-            alias = reg.alias,
-            host = reg.host,
-            port = reg.effective_port(),
-            user = reg.user,
-            identity = reg.identity_file,
-        );
-        let mut options = std::fs::OpenOptions::new();
-        options.write(true).create(true).truncate(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut handle = options.open(&path).map_err(|_| {
-            refuse(
-                Code::InvalidConfig,
-                "Could not write the provisioned ssh_config file.",
-            )
-        })?;
-        handle
-            .write_all(body.as_bytes())
-            .and_then(|()| handle.sync_all())
-            .map_err(|_| {
-                let _ = std::fs::remove_file(&path);
-                refuse(
-                    Code::InvalidConfig,
-                    "Could not write the provisioned ssh_config file.",
-                )
-            })?;
-        Ok(path)
+        ssh::write_provisioned_ssh_config(self.config_dir("ssh_config")?, runner_id, reg)
     }
 
     fn remove_owned_ssh_config(&self, path_str: &str) {
         let Some(base_dir) = self.deps().state_path.as_deref().and_then(Path::parent) else {
             return;
         };
-        let owned_dir = base_dir.join("runner-ssh-configs");
+        let owned_dir = base_dir.join(ssh::SSH_CONFIGS_DIR);
         let path = Path::new(path_str);
         if path.parent() == Some(owned_dir.as_path()) {
             let _ = std::fs::remove_file(path);
@@ -1868,7 +1792,7 @@ impl RunnerService {
         let abandon =
             |refusal: RunnerRefusal| Self::abandon_provisioned(&*provisioner, &created, refusal);
         if let Err(msg) = outcome.registration.validate() {
-            let code = if outcome.registration.transport.is_ssh() {
+            let code = if outcome.registration.transport.uses_ssh() {
                 Code::HostKeyUnknown
             } else {
                 Code::InvalidConfig
@@ -1882,7 +1806,10 @@ impl RunnerService {
         };
         let (ssh_ref, known_hosts_path, ssh_config_path, target) =
             match &outcome.registration.transport {
-                RunnerTransport::Ssh => {
+                // A container on another host is reached through that host
+                // exactly as an SSH runner is: its own pinned known_hosts and
+                // ssh_config, written here, never the person's own files.
+                RunnerTransport::Ssh | RunnerTransport::OciRemoteExec { .. } => {
                     let (key_type, key_b64) = match provision::validate_host_public_key(
                         &outcome.registration.host_public_key,
                     ) {
@@ -1916,10 +1843,16 @@ impl RunnerService {
                         config_file: ssh_config_path.to_str().map(str::to_string),
                         known_hosts_file: known_hosts_path.to_str().map(str::to_string),
                     };
-                    let target = format!(
+                    let mut target = format!(
                         "{}@{}:{port}",
                         outcome.registration.user, outcome.registration.host
                     );
+                    if let RunnerTransport::OciRemoteExec {
+                        runtime, container, ..
+                    } = &outcome.registration.transport
+                    {
+                        target.push_str(&format!(" {runtime}://{container}"));
+                    }
                     (
                         ssh_ref,
                         Some(known_hosts_path),
@@ -2374,7 +2307,7 @@ impl RunnerService {
         self.gate_features(false)?;
         let file = self.load()?;
         let runner = Self::runner_in(&file, runner_id)?.clone();
-        if runner.transport.is_ssh() {
+        if runner.transport.uses_ssh() {
             self.gate_ssh()?;
         }
         let evaluated = self.probe_runner(&runner)?;
@@ -2570,8 +2503,33 @@ impl RunnerService {
         if tools.agent(launcher).is_none() {
             return Err(not_ready(&format!("it has no {launcher}.")));
         }
-        ptyd::select_transport(tools)?;
+        Self::session_transport(runner, tools)?;
         Ok(tools.clone())
+    }
+
+    /// How sessions on `runner` are held: `waylode-ptyd` when it is recorded,
+    /// otherwise tmux, but never tmux in a container. A container's `exec -i`
+    /// allocates no terminal, so a tmux tab attached through it has no TTY;
+    /// container runners use `waylode-ptyd connect`, which needs none.
+    fn session_transport<'t>(
+        runner: &Runner,
+        tools: &'t Tools,
+    ) -> Result<SessionTransport<'t>, RunnerRefusal> {
+        let transport = ptyd::select_transport(tools)?;
+        match (&runner.transport, &transport) {
+            (RunnerTransport::Ssh, _) | (_, SessionTransport::WaylodePtyd(_)) => Ok(transport),
+            (RunnerTransport::OciExec { .. } | RunnerTransport::OciRemoteExec { .. }, _) => {
+                Err(refuse(
+                    Code::RunnerNotReady,
+                    format!(
+                        "Runner '{}' is a container with no waylode-ptyd recorded. Waylode does \
+                         not open tmux tabs in a container: its exec gives tmux no terminal. \
+                         Use an image that ships waylode-ptyd and probe the runner again.",
+                        plain(&runner.label, 80)
+                    ),
+                ))
+            }
+        }
     }
 
     /// The command or stream binding of a terminal tab for the session. The
@@ -2617,7 +2575,7 @@ impl RunnerService {
             tmux_session: wire::tmux_session(&session.id),
             runner_session_id: Some(session.id.clone()),
         };
-        match ptyd::select_transport(tools)? {
+        match Self::session_transport(runner, tools)? {
             SessionTransport::Tmux(_) => {
                 let remote = match tab {
                     TabKind::First => ssh::attach_command(&tools.tmux, &session.id)?,
@@ -2630,19 +2588,10 @@ impl RunnerService {
                     args.push("-u".into());
                     args.push(name);
                 }
-                if let Some(via) = runner
-                    .transport
-                    .to_via_transport()
-                    .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-                {
-                    let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
-                    args.push(spec.program);
-                    args.extend(spec.args);
-                } else {
-                    let env = self.env_for(runner);
-                    args.push(env.ssh.to_string_lossy().into_owned());
-                    args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
-                }
+                // `session_transport` gives tmux only to an SSH runner.
+                let env = self.env_for(runner);
+                args.push(env.ssh.to_string_lossy().into_owned());
+                args.extend(ssh::tab_argv(&env, &runner.alias, &remote)?);
                 Ok(TabSpec {
                     repo_path: session.repo_path.clone(),
                     program: "/usr/bin/env".into(),
@@ -2715,23 +2664,34 @@ impl RunnerService {
         // list, the approvals list and the sign-in checks. Off platform the
         // host is never asked, so its approvals stay unverified.
         self.gate_platform()?;
-        if let RunnerTransport::OciExec {
-            runtime, container, ..
-        } = &runner.transport
-        {
+        fn sha256_hex(text: &str) -> String {
             use sha2::Digest as _;
-            let digest = sha2::Sha256::digest(format!("{runtime}://{container}").as_bytes());
             let mut hex = String::with_capacity(64);
-            for b in digest {
+            for b in sha2::Sha256::digest(text.as_bytes()) {
                 use std::fmt::Write as _;
                 let _ = write!(&mut hex, "{b:02x}");
             }
-            return Ok(approval::Current {
-                host_key_set: Vec::new(),
-                resolved_target_hash: hex,
-                remote: None,
-            });
+            hex
         }
+        // A container is part of who the runner is: an approval for a
+        // container on a host is bound to the host's pinned keys and where its
+        // alias resolves, and to the container ID, so neither a different host
+        // nor a different container on the same host matches it.
+        let container = match &runner.transport {
+            RunnerTransport::Ssh => None,
+            RunnerTransport::OciExec {
+                runtime, container, ..
+            } => {
+                return Ok(approval::Current {
+                    host_key_set: Vec::new(),
+                    resolved_target_hash: sha256_hex(&format!("{runtime}://{container}")),
+                    remote: None,
+                });
+            }
+            RunnerTransport::OciRemoteExec {
+                runtime, container, ..
+            } => Some(format!("{runtime}://{container}")),
+        };
         let env = self.env_for(runner);
         let config = ssh::run(
             &env,
@@ -2741,7 +2701,10 @@ impl RunnerService {
             ssh::MAX_OUTPUT,
         )?
         .check("Reading the ssh configuration")?;
-        let resolved_target_hash = ssh::resolved_target_hash(&config.stdout)?;
+        let mut resolved_target_hash = ssh::resolved_target_hash(&config.stdout)?;
+        if let Some(container) = container {
+            resolved_target_hash = sha256_hex(&format!("{resolved_target_hash}|{container}"));
+        }
         let host_key_set = match &runner.ssh.known_hosts_file {
             Some(path) => super::hostkey::pinned_fingerprints(Path::new(path))?,
             None => Vec::new(),
@@ -3292,11 +3255,7 @@ impl RunnerService {
             "umask 077 && mkdir -p {dir} && mkfifo {dir}/{}",
             wire::TOKEN_PIPE
         );
-        if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        if let Some(via) = self.exec_route(runner)? {
             let spec =
                 via.build_pipe_command(&["/bin/sh".to_string(), "-c".to_string(), shell_body])?;
             ssh::run_transport_spec(&spec, None, KILL_TIMEOUT, ssh::MAX_OUTPUT)?
@@ -3326,11 +3285,7 @@ impl RunnerService {
         let mut line = zeroize::Zeroizing::new(Vec::with_capacity(token.expose().len() + 1));
         line.extend_from_slice(token.expose().as_bytes());
         line.push(b'\n');
-        if let Some(via) = runner
-            .transport
-            .to_via_transport()
-            .map_err(|msg| refuse(Code::InvalidConfig, msg))?
-        {
+        if let Some(via) = self.exec_route(runner)? {
             let remote = Self::token_pipe_command(sid, "cat")?;
             let spec = via.build_pipe_command(&["/bin/sh".into(), "-c".into(), remote])?;
             let sent = ssh::run_transport_spec(
@@ -3960,24 +3915,12 @@ impl RunnerService {
         repo_key: &str,
     ) -> Result<(), RunnerRefusal> {
         let url = wire::mirror_url(&runner.alias, repo_key);
-        let (sshc, variant) = if runner.transport.is_ssh() {
-            let env = self.env_for(runner);
-            (
-                format!("core.sshCommand={}", ssh::git_ssh_command(&env)?),
-                "ssh.variant=ssh",
-            )
-        } else {
-            (
-                format!(
-                    "core.sshCommand={}",
-                    ssh::git_exec_command(&runner.transport)?
-                ),
-                "ssh.variant=simple",
-            )
-        };
-        // Git hands this string to the remote's shell as the program to run,
-        // so a path with a space must arrive as one word.
-        let receive = format!("--receive-pack={}", sh_quote(&tools.git_receive_pack)?);
+        // Git hands the program to the remote's shell as the command to run,
+        // so a path with a space must arrive as one word (and, for a container
+        // on another host, behind the runtime's `exec`).
+        let (command, variant, program) = self.git_route(runner, &tools.git_receive_pack)?;
+        let sshc = format!("core.sshCommand={command}");
+        let receive = format!("--receive-pack={program}");
         git_with_timeout(
             repo,
             &hardened(&[
@@ -4323,7 +4266,7 @@ impl RunnerService {
             }
             for session in &runner.sessions {
                 let wanted = matches!(session.state, SessionState::StopPending);
-                if !wanted || (runner.transport.is_ssh() && !self.ssh_usable()) {
+                if !wanted || (runner.transport.uses_ssh() && !self.ssh_usable()) {
                     continue;
                 }
                 let outcome = match self.stop_one(runner, tools, &session.id) {
@@ -4432,17 +4375,15 @@ impl RunnerService {
         }
 
         let url = wire::mirror_url(&runner.alias, &session.repo_key);
-        let git_cmd = if runner.transport.is_ssh() {
-            ssh::git_ssh_command(&self.env_for(&runner))?
-        } else {
-            ssh::git_exec_command(&runner.transport)?
-        };
+        // `fetch_into_scratch` always names `ssh.variant=ssh`; the local exec
+        // wrapper takes git's last argument under either variant.
+        let (git_cmd, _variant, upload_pack) = self.git_route(&runner, &tools.git_upload_pack)?;
         let fetched = local_bundle::fetch_into_scratch(
             &repo,
             &url,
             &git_cmd,
-            // One shell word: git hands it to the remote's shell as the program.
-            &sh_quote(&tools.git_upload_pack)?,
+            // Git hands it to the remote's shell as the program.
+            &upload_pack,
             &wire::out_ref(&session.id),
             "fetched",
             std::slice::from_ref(&session.head),

@@ -6194,3 +6194,65 @@ fn tmuxless_waylode_ptyd_runner_delivers_mac_token_via_pipe() {
 
     w.service.stop(&sid).unwrap();
 }
+
+// ------------------------------------------------- container runners and tmux
+
+/// A container's `exec -i` allocates no terminal, so a tmux tab attached
+/// through it has no TTY. A container runner whose probe recorded tmux and no
+/// `waylode-ptyd` is refused at start, by name, before anything is sent to it;
+/// the same tools on an SSH runner still start.
+#[cfg(unix)]
+#[test]
+fn a_container_runner_with_only_tmux_is_refused_before_anything_is_sent() {
+    use super::provision::RunnerTransport;
+    let w = World::new();
+    let repo = laptop();
+    let runner = w.add();
+    let tools = w.registry().runners[0].tools.clone().expect("probed tools");
+    assert!(tools.waylode_ptyd.is_none(), "the fake runner has no ptyd");
+    let container = "c".repeat(64);
+    let owned = w.root().join("pins");
+    std::fs::create_dir_all(&owned).unwrap();
+    let (config, known_hosts) = (owned.join("r.ssh_config"), owned.join("r.known_hosts"));
+    std::fs::write(&config, "Host mini\n").unwrap();
+    std::fs::write(&known_hosts, "mini ssh-ed25519 AAAA\n").unwrap();
+    for transport in [
+        RunnerTransport::OciExec {
+            runtime: "podman".into(),
+            container: container.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        },
+        RunnerTransport::OciRemoteExec {
+            runtime: "docker".into(),
+            container: container.clone(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode".into()),
+        },
+    ] {
+        let path = w.root().join(registry::FILE_NAME);
+        let mut file = registry::load(Some(&path)).unwrap();
+        let record = &mut file.runners[0];
+        record.transport = transport.clone();
+        record.ssh = SshRef {
+            config: None,
+            config_file: Some(config.to_str().unwrap().into()),
+            known_hosts_file: Some(known_hosts.to_str().unwrap().into()),
+        };
+        registry::save(Some(&path), &file).unwrap();
+
+        let before = w.connections();
+        let spawner = Recorder::new();
+        let refused = w.start(repo.path(), &runner, &spawner);
+        let error = refused.expect_err("a tmux-only container runner must not start");
+        assert_eq!(error.code(), Some(Code::RunnerNotReady), "{transport:?}");
+        assert!(
+            error.message().contains("tmux") && error.message().contains("waylode-ptyd"),
+            "{}",
+            error.message()
+        );
+        assert_eq!(w.connections(), before, "{transport:?} reached the runner");
+        assert_eq!(spawner.count(), 0, "a tab was opened for {transport:?}");
+        assert!(w.registry().runners[0].sessions.is_empty());
+    }
+}

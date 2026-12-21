@@ -437,7 +437,33 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
             RunnerTransport::OciExec { .. } => {
                 runner
                     .transport
-                    .to_via_transport()
+                    .container_via()
+                    .map_err(|_| unusable("a runner has an invalid OCI exec transport"))?;
+            }
+            RunnerTransport::OciRemoteExec { container, .. } => {
+                // Only a complete GitPulse-owned pin: the host must never be
+                // reached through the person's own config or known_hosts.
+                match (
+                    &runner.ssh.config,
+                    &runner.ssh.config_file,
+                    &runner.ssh.known_hosts_file,
+                ) {
+                    (None, Some(config), Some(known))
+                        if is_recorded_path(config) && is_recorded_path(known) => {}
+                    _ => {
+                        return Err(unusable(
+                            "a remote container runner has no GitPulse-owned ssh pin",
+                        ))
+                    }
+                }
+                if !super::ssh::is_container_id(container) {
+                    return Err(unusable(
+                        "a remote container runner is not pinned by its full container ID",
+                    ));
+                }
+                runner
+                    .transport
+                    .container_via()
                     .map_err(|_| unusable("a runner has an invalid OCI exec transport"))?;
             }
         }

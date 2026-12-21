@@ -42,7 +42,7 @@ use super::provision::{
 };
 use super::registry;
 use super::service::plain;
-use super::ssh::{is_recorded_path, stderr_tail, validate_alias};
+use super::ssh::{self, is_recorded_path, stderr_tail, validate_alias};
 use crate::engine::process::run_bounded_capped;
 use serde_json::{json, Value};
 use std::ffi::OsString;
@@ -1248,16 +1248,70 @@ pub const DEFAULT_OCI_IMAGE: &str = "ghcr.io/bharathvbcr/waylode-headless:latest
 /// Default workspace mount point inside local headless OCI containers.
 pub const DEFAULT_OCI_WORKSPACE: &str = "/home/waylode/workspace";
 
+/// The unprivileged user the headless image creates (`Containerfile.headless`),
+/// which every `exec` into the container runs as.
+pub const DEFAULT_OCI_USER: &str = "waylode";
+
+/// That user's home in the headless image, and the directory every `exec`
+/// starts in. The runner scripts keep their state under `$HOME/.waylode-runner`
+/// and Waylode writes session files and git mirrors relative to the starting
+/// directory, so the two must be the same folder.
+pub const DEFAULT_OCI_HOME: &str = "/home/waylode";
+
 /// Local or remote OCI container provisioner (`oci_local`, `oci_remote`) using
 /// `podman` or `docker` with the minimal headless OCI image.
+///
+/// `oci_remote` reaches its host the way an SSH runner is reached: the host key
+/// pinned in `cloud-vms.json` is written to a GitPulse-owned `known_hosts`
+/// beside the configuration, and every call goes through [`ssh::batch_argv`]
+/// and [`ssh::run`] with `StrictHostKeyChecking=yes` and batch mode. On the host
+/// only the runtime runs (`podman run -d`, `podman rm -f <id>`); the container
+/// publishes no port and runs no SSH daemon, and the runner it registers
+/// reaches it with the same pinned ssh followed by `podman exec -i`.
+///
+/// Security impact: the identity in `cloud-vms.json` logs in to the host as
+/// `user`, and that login must be able to drive the runtime (rootless podman,
+/// or docker's socket, which is root-equivalent on that host). So the laptop's
+/// key grants a shell on the host with runtime access, which is wider than
+/// main's login into the container's own sshd on port 2222; in exchange the
+/// container has no listener at all, and nothing on the network can reach it
+/// except through SSH to the host and the runtime socket there. The container
+/// is pinned by the full ID `run -d` printed, and teardown removes exactly that
+/// ID over the host key pinned at provision, never a container found by name.
 pub struct OciProvisioner {
     state_path: PathBuf,
     remote: bool,
+    ssh: PathBuf,
+}
+
+/// A parsed `oci-local/…` or `oci-remote/…` resource id.
+#[derive(Debug, PartialEq, Eq)]
+enum OciResource<'a> {
+    /// `<prefix>/<region>/<alias>/<runtime>/<container id>`: the container is
+    /// pinned by its ID and the runtime that started it.
+    Pinned {
+        alias: &'a str,
+        runtime: &'a str,
+        container_id: &'a str,
+    },
+    /// `<prefix>/<region>/<alias>`, written before containers were pinned by
+    /// ID: only the name `waylode-<alias>` is known.
+    Named { alias: &'a str },
 }
 
 impl OciProvisioner {
     pub fn new(state_path: PathBuf, remote: bool) -> Self {
-        Self { state_path, remote }
+        Self {
+            state_path,
+            remote,
+            ssh: super::transport::default_ssh_path(),
+        }
+    }
+
+    /// The same provisioner with `ssh` as the ssh program (a test's fake).
+    pub fn with_ssh(mut self, ssh: PathBuf) -> Self {
+        self.ssh = ssh;
+        self
     }
 
     fn config(&self) -> Result<CloudConfig, String> {
@@ -1272,10 +1326,16 @@ impl OciProvisioner {
 
     fn oci_runtime(cfg: &CloudConfig) -> Result<&str, String> {
         let runtime = cfg.oci_runtime.as_deref().unwrap_or("podman");
-        if !matches!(runtime, "podman" | "docker") {
-            return Err("oci_runtime must be 'podman' or 'docker'.".to_string());
-        }
+        Self::check_runtime(runtime)?;
         Ok(runtime)
+    }
+
+    fn check_runtime(runtime: &str) -> Result<(), String> {
+        if matches!(runtime, "podman" | "docker") {
+            Ok(())
+        } else {
+            Err("oci_runtime must be 'podman' or 'docker'.".to_string())
+        }
     }
 
     /// Builds a validated argv for launching the headless OCI container
@@ -1313,19 +1373,20 @@ impl OciProvisioner {
         Ok(argv)
     }
 
-    /// Builds a validated argv for stopping and removing an OCI container.
-    pub fn rm_argv(cfg: &CloudConfig, container_name: &str) -> Result<Vec<String>, String> {
-        let runtime = Self::oci_runtime(cfg)?;
+    /// Builds a validated argv for stopping and removing one OCI container,
+    /// named by its full ID (or, for a record written before IDs were pinned,
+    /// by its name).
+    pub fn rm_argv(runtime: &str, container: &str) -> Result<Vec<String>, String> {
+        Self::check_runtime(runtime)?;
+        if container.is_empty() || container.starts_with('-') {
+            return Err("That is not a container to remove.".to_string());
+        }
         Ok(vec![
             runtime.to_string(),
             "rm".to_string(),
             "-f".to_string(),
-            container_name.to_string(),
+            container.to_string(),
         ])
-    }
-
-    fn run_local_command(argv: &[String], timeout: Duration) -> Result<(i32, String), String> {
-        Self::run_local_capture(argv, timeout).map(|(status, _, stderr)| (status, stderr))
     }
 
     /// Runs `argv` locally and returns its exit status, its stdout and the
@@ -1375,7 +1436,7 @@ impl OciProvisioner {
             .map(str::trim)
             .rfind(|line| !line.is_empty())
             .unwrap_or_default();
-        if id.len() == 64 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        if ssh::is_container_id(id) {
             Ok(id.to_string())
         } else {
             Err(format!(
@@ -1383,51 +1444,6 @@ impl OciProvisioner {
                 plain(id, 80)
             ))
         }
-    }
-
-    fn run_remote_command(
-        cfg: &CloudConfig,
-        endpoint: &str,
-        identity_file: &str,
-        host_public_key: &str,
-        remote_argv: &[String],
-        timeout: Duration,
-    ) -> Result<(i32, String), String> {
-        struct TempFileGuard(PathBuf);
-        impl Drop for TempFileGuard {
-            fn drop(&mut self) {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-
-        let (key_type, key_b64) = validate_host_public_key(host_public_key)?;
-        let nonce = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let kh_path =
-            std::env::temp_dir().join(format!("waylode-oci-kh-{}-{nonce:x}", std::process::id()));
-        let _guard = TempFileGuard(kh_path.clone());
-        let line = super::hostkey::host_key_line(endpoint, "22", &key_type, &key_b64);
-        write_private_file(&kh_path, format!("{line}\n").as_bytes())?;
-
-        let mut ssh_args = super::transport::build_common_options(None, Some(&kh_path), None, 0)
-            .map_err(|e| e.message)?;
-        ssh_args.push("-i".to_string());
-        ssh_args.push(identity_file.to_string());
-        ssh_args.push("-o".to_string());
-        ssh_args.push("BatchMode=yes".to_string());
-        ssh_args.push("-o".to_string());
-        ssh_args.push("IdentitiesOnly=yes".to_string());
-        ssh_args.push("-T".to_string());
-        ssh_args.push("--".to_string());
-        ssh_args.push(format!("{}@{endpoint}", cfg.user()));
-        ssh_args.push(super::transport::via::posix_exec_string(remote_argv));
-
-        let mut full = Vec::with_capacity(ssh_args.len() + 1);
-        full.push("ssh".to_string());
-        full.extend(ssh_args);
-        Self::run_local_command(&full, timeout)
     }
 
     /// Whether `rm -f` failed only because the container is already gone.
@@ -1440,28 +1456,350 @@ impl OciProvisioner {
             || lower.contains("unable to find container")
     }
 
-    fn parse_alias_from_resource_id<'a>(&self, resource_id: &'a str) -> Result<&'a str, String> {
+    fn parse_resource_id<'a>(&self, resource_id: &'a str) -> Result<OciResource<'a>, String> {
         let expected_prefix = if self.remote {
             "oci-remote/"
         } else {
             "oci-local/"
         };
-        let Some(rest) = resource_id.strip_prefix(expected_prefix) else {
-            return Err(format!(
-                "'{}' is not a {} resource id.",
-                plain(resource_id, 80),
-                self.kind()
-            ));
-        };
-        let Some((_, alias)) = rest.split_once('/') else {
-            return Err(format!(
+        let invalid = || {
+            format!(
                 "'{}' is not a valid {} resource id.",
                 plain(resource_id, 80),
                 self.kind()
-            ));
+            )
         };
+        let rest = resource_id
+            .strip_prefix(expected_prefix)
+            .ok_or_else(invalid)?;
+        let parts: Vec<&str> = rest.split('/').collect();
+        let resource = match parts.as_slice() {
+            [_region, alias] => OciResource::Named { alias },
+            [_region, alias, runtime, container_id] => {
+                Self::check_runtime(runtime)?;
+                if !ssh::is_container_id(container_id) {
+                    return Err(invalid());
+                }
+                OciResource::Pinned {
+                    alias,
+                    runtime,
+                    container_id,
+                }
+            }
+            _ => return Err(invalid()),
+        };
+        let (OciResource::Named { alias } | OciResource::Pinned { alias, .. }) = &resource;
         validate_alias(alias).map_err(|e| e.message)?;
-        Ok(alias)
+        Ok(resource)
+    }
+
+    /// The stem of the pinned `known_hosts` and `ssh_config` this provisioner
+    /// writes for the host of the container `alias` names. Runner ids are
+    /// `r-<hex>`, so this never names a runner's own files.
+    fn pin_stem(alias: &str) -> String {
+        format!("oci-remote-{alias}")
+    }
+
+    fn config_dir(&self) -> Result<&Path, String> {
+        self.state_path
+            .parent()
+            .ok_or_else(|| "The Waylode configuration folder could not be resolved.".to_string())
+    }
+
+    /// The host of an `oci_remote` container, from `cloud-vms.json`: what the
+    /// runner registration names, with the host key pinned (never trusted on
+    /// first use).
+    fn remote_host(cfg: &CloudConfig, alias: &str) -> Result<Registration, String> {
+        let field = |value: &Option<String>| {
+            value
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        };
+        let host = field(&cfg.endpoint).ok_or_else(|| {
+            "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote.".to_string()
+        })?;
+        let identity_file = field(&cfg.identity_file).ok_or_else(|| {
+            "Configure an SSH identity_file in cloud-vms.json for oci_remote.".to_string()
+        })?;
+        let host_public_key = field(&cfg.host_public_key).ok_or_else(|| {
+            "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
+                .to_string()
+        })?;
+        let host = Registration {
+            alias: alias.to_string(),
+            user: cfg.user().to_string(),
+            host,
+            port: None,
+            identity_file,
+            host_public_key,
+            transport: RunnerTransport::Ssh,
+        };
+        host.validate()?;
+        Ok(host)
+    }
+
+    /// Writes this provisioner's pinned `known_hosts` and `ssh_config` for
+    /// `host` and returns the ssh environment that uses only them.
+    fn pin_remote_host(&self, host: &Registration) -> Result<ssh::SshEnv, String> {
+        let (key_type, key_b64) = validate_host_public_key(&host.host_public_key)?;
+        let base = self.config_dir()?;
+        let stem = Self::pin_stem(&host.alias);
+        let line = super::hostkey::host_key_line(
+            &host.host,
+            &host.effective_port().to_string(),
+            &key_type,
+            &key_b64,
+        );
+        let known_hosts =
+            ssh::write_pinned_known_hosts(base, &stem, &line).map_err(|e| e.message)?;
+        let config = match ssh::write_provisioned_ssh_config(base, &stem, host) {
+            Ok(path) => path,
+            Err(error) => {
+                let _ = std::fs::remove_file(&known_hosts);
+                return Err(error.message);
+            }
+        };
+        Ok(self.pinned_env(config, known_hosts))
+    }
+
+    fn pinned_env(&self, config: PathBuf, known_hosts: PathBuf) -> ssh::SshEnv {
+        ssh::SshEnv {
+            ssh: self.ssh.clone(),
+            config_file: Some(config),
+            known_hosts_file: Some(known_hosts),
+            control_dir: None,
+        }
+    }
+
+    /// The ssh environment pinned when the container on `alias`'s host was
+    /// provisioned, or a refusal when its files are gone: teardown never falls
+    /// back to the host as `cloud-vms.json` names it now.
+    fn pinned_remote_env(&self, alias: &str) -> Result<ssh::SshEnv, String> {
+        let base = self.config_dir()?;
+        let stem = Self::pin_stem(alias);
+        let known_hosts = base
+            .join(ssh::KNOWN_HOSTS_DIR)
+            .join(format!("{stem}.known_hosts"));
+        let config = base
+            .join(ssh::SSH_CONFIGS_DIR)
+            .join(format!("{stem}.ssh_config"));
+        if !known_hosts.is_file() || !config.is_file() {
+            return Err(format!(
+                "The host key pinned when the container for '{alias}' was provisioned is missing, so Waylode will not connect to its host to remove it."
+            ));
+        }
+        Ok(self.pinned_env(config, known_hosts))
+    }
+
+    fn remove_remote_pins(&self, alias: &str) {
+        let Ok(base) = self.config_dir() else {
+            return;
+        };
+        let stem = Self::pin_stem(alias);
+        let _ = std::fs::remove_file(
+            base.join(ssh::KNOWN_HOSTS_DIR)
+                .join(format!("{stem}.known_hosts")),
+        );
+        let _ = std::fs::remove_file(
+            base.join(ssh::SSH_CONFIGS_DIR)
+                .join(format!("{stem}.ssh_config")),
+        );
+    }
+
+    /// Runs `argv` (a runtime command) on the pinned host as one remote command
+    /// of single-quoted words. An ssh-level failure (exit 255: a changed or
+    /// unknown host key, a refused login) is a refusal in OpenSSH's own words;
+    /// any other exit is the runtime's, returned with its stderr.
+    fn run_on_host(
+        env: &ssh::SshEnv,
+        alias: &str,
+        argv: &[String],
+        timeout: Duration,
+    ) -> Result<(i32, String, String), String> {
+        let remote = super::transport::via::posix_exec_string(argv);
+        let ssh_argv = ssh::batch_argv(env, alias, &remote).map_err(|e| e.message)?;
+        let run =
+            ssh::run(env, &ssh_argv, None, timeout, MAX_RESPONSE_BYTES).map_err(|e| e.message)?;
+        if run.status == 255 {
+            return Err(ssh::classify_failure(&run.stderr).message);
+        }
+        Ok((
+            run.status,
+            String::from_utf8_lossy(&run.stdout).into_owned(),
+            run.stderr,
+        ))
+    }
+
+    /// What a runtime command's exit says, when it is not success: exit 127 is
+    /// the shell saying the runtime itself is not installed.
+    fn runtime_failure(runtime: &str, place: &str, what: &str, code: i32, stderr: &str) -> String {
+        if code == 127 {
+            format!(
+                "{runtime} is not installed {place} (exit 127), so the container could not be {what}: {}",
+                plain(stderr, 160)
+            )
+        } else {
+            format!(
+                "{runtime} failed {place} (exit {code}), so the container could not be {what}: {}",
+                plain(stderr, 240)
+            )
+        }
+    }
+
+    fn provision_local(
+        &self,
+        cfg: &CloudConfig,
+        req: &ProvisionRequest,
+        runtime: &str,
+        container_name: &str,
+        argv: &[String],
+    ) -> Result<ProvisionOutcome, String> {
+        let ws = self.workspace_dir(container_name);
+        std::fs::create_dir_all(&ws)
+            .map_err(|e| format!("Could not create OCI workspace {}: {e}", ws.display()))?;
+        let (status, stdout, stderr) =
+            Self::run_local_capture(argv, Duration::from_secs(QUICK_TIMEOUT_S))?;
+        if status != 0 {
+            // Nothing is removed here: a failed `run` (a name already in use,
+            // for one) may name a container this call did not start.
+            return Err(Self::runtime_failure(
+                runtime, "here", "started", status, &stderr,
+            ));
+        }
+        // The runner is pinned to the container this call started, by its ID,
+        // the way an SSH runner is pinned to its host key: a container later
+        // started under the same name is never adopted.
+        let pinned = Self::parse_container_id(&stdout).and_then(|container_id| {
+            let registration = Registration {
+                alias: req.alias.clone(),
+                user: cfg.user().to_string(),
+                host: "127.0.0.1".to_string(),
+                port: None,
+                identity_file: String::new(),
+                host_public_key: String::new(),
+                transport: RunnerTransport::OciExec {
+                    runtime: runtime.to_string(),
+                    container: container_id,
+                    user: Some(DEFAULT_OCI_USER.to_string()),
+                    workdir: Some(DEFAULT_OCI_HOME.to_string()),
+                },
+            };
+            registration.validate()?;
+            Ok(registration)
+        });
+        let registration = match pinned {
+            Ok(registration) => registration,
+            Err(why) => {
+                // This call started the container, so it removes it.
+                let cleanup = Self::rm_argv(runtime, container_name).and_then(|rm| {
+                    Self::run_local_capture(&rm, Duration::from_secs(QUICK_TIMEOUT_S))
+                });
+                return Err(Self::with_cleanup(why, container_name, cleanup));
+            }
+        };
+        let RunnerTransport::OciExec { container, .. } = &registration.transport else {
+            return Err("The local container registration lost its transport.".to_string());
+        };
+        Ok(ProvisionOutcome {
+            resource_id: format!(
+                "oci-local/{}/{}/{runtime}/{container}",
+                cfg.region, req.alias
+            ),
+            registration,
+            hourly_cost_cents: req.estimated_hourly_cents,
+        })
+    }
+
+    /// `why`, and what removing the container this call started said.
+    fn with_cleanup(
+        why: String,
+        container_name: &str,
+        cleanup: Result<(i32, String, String), String>,
+    ) -> String {
+        match cleanup {
+            Ok((0, _, _)) => why,
+            Ok((code, _, stderr)) => format!(
+                "{why} Removing container {container_name} also failed (exit {code}): {}",
+                plain(&stderr, 160)
+            ),
+            Err(rm_err) => {
+                format!("{why} Removing container {container_name} also failed: {rm_err}")
+            }
+        }
+    }
+
+    fn provision_remote(
+        &self,
+        cfg: &CloudConfig,
+        req: &ProvisionRequest,
+        runtime: &str,
+        container_name: &str,
+        argv: &[String],
+    ) -> Result<ProvisionOutcome, String> {
+        let host = Self::remote_host(cfg, &req.alias)?;
+        let env = self.pin_remote_host(&host)?;
+        let fail = |why: String| {
+            self.remove_remote_pins(&req.alias);
+            Err(why)
+        };
+        let (status, stdout, stderr) =
+            match Self::run_on_host(&env, &req.alias, argv, Duration::from_secs(QUICK_TIMEOUT_S)) {
+                Ok(result) => result,
+                Err(why) => return fail(why),
+            };
+        if status != 0 {
+            // As locally: a failed `run` may name a container this call did
+            // not start, so nothing is removed.
+            return fail(Self::runtime_failure(
+                runtime,
+                &format!("on {}", plain(&host.host, 80)),
+                "started",
+                status,
+                &stderr,
+            ));
+        }
+        let pinned = Self::parse_container_id(&stdout).and_then(|container_id| {
+            let registration = Registration {
+                transport: RunnerTransport::OciRemoteExec {
+                    runtime: runtime.to_string(),
+                    container: container_id,
+                    user: Some(DEFAULT_OCI_USER.to_string()),
+                    workdir: Some(DEFAULT_OCI_HOME.to_string()),
+                },
+                ..host.clone()
+            };
+            registration.validate()?;
+            Ok(registration)
+        });
+        match pinned {
+            Ok(registration) => {
+                let RunnerTransport::OciRemoteExec { container, .. } = &registration.transport
+                else {
+                    return fail(
+                        "The remote container registration lost its transport.".to_string(),
+                    );
+                };
+                // The pins stay: teardown reaches the host through them.
+                Ok(ProvisionOutcome {
+                    resource_id: format!(
+                        "oci-remote/{}/{}/{runtime}/{container}",
+                        cfg.region, req.alias
+                    ),
+                    registration,
+                    hourly_cost_cents: req.estimated_hourly_cents,
+                })
+            }
+            Err(why) => {
+                // This call started the container, so it removes it, by the
+                // name it gave it, through the same pinned host.
+                let cleanup = Self::rm_argv(runtime, container_name).and_then(|rm| {
+                    Self::run_on_host(&env, &req.alias, &rm, Duration::from_secs(QUICK_TIMEOUT_S))
+                });
+                fail(Self::with_cleanup(why, container_name, cleanup))
+            }
+        }
     }
 }
 
@@ -1481,150 +1819,85 @@ impl Provisioner for OciProvisioner {
     fn provision(&self, req: &ProvisionRequest) -> Result<ProvisionOutcome, String> {
         let cfg = self.config()?;
         validate_alias(&req.alias).map_err(|e| e.message)?;
+        if cfg.region.is_empty()
+            || cfg
+                .region
+                .chars()
+                .any(|c| c == '/' || c.is_control() || c.is_whitespace())
+        {
+            return Err(
+                "The region in cloud-vms.json cannot be part of a resource id.".to_string(),
+            );
+        }
         let runtime = Self::oci_runtime(&cfg)?;
         let container_name = format!("waylode-{}", req.alias);
         let argv = self.run_argv(&cfg, &container_name)?;
-
-        if !self.remote {
-            let ws = self.workspace_dir(&container_name);
-            std::fs::create_dir_all(&ws)
-                .map_err(|e| format!("Could not create OCI workspace {}: {e}", ws.display()))?;
-            let (status, stdout, stderr) =
-                Self::run_local_capture(&argv, Duration::from_secs(QUICK_TIMEOUT_S))?;
-            if status != 0 {
-                // Nothing is removed here: a failed `run` (a name already in
-                // use, for one) may name a container this call did not start.
-                return Err(format!(
-                    "Local {runtime} container launch failed (exit {status}): {}",
-                    plain(&stderr, 240)
-                ));
-            }
-            // The runner is pinned to the container this call started, by its
-            // ID, the way an SSH runner is pinned to its host key: a container
-            // later started under the same name is never adopted.
-            let pinned = Self::parse_container_id(&stdout).and_then(|container_id| {
-                let registration = Registration {
-                    alias: req.alias.clone(),
-                    user: cfg.user().to_string(),
-                    host: "127.0.0.1".to_string(),
-                    port: None,
-                    identity_file: String::new(),
-                    host_public_key: String::new(),
-                    transport: RunnerTransport::OciExec {
-                        runtime: runtime.to_string(),
-                        container: container_id,
-                        user: Some(cfg.user().to_string()),
-                        workdir: Some(DEFAULT_OCI_WORKSPACE.to_string()),
-                    },
-                };
-                registration.validate()?;
-                Ok(registration)
-            });
-            let registration = match pinned {
-                Ok(registration) => registration,
-                Err(why) => {
-                    // This call started the container, so it removes it.
-                    let cleanup = Self::rm_argv(&cfg, &container_name).and_then(|rm| {
-                        Self::run_local_command(&rm, Duration::from_secs(QUICK_TIMEOUT_S))
-                    });
-                    return Err(match cleanup {
-                        Ok((0, _)) => why,
-                        Ok((code, stderr)) => format!(
-                            "{why} Removing container {container_name} also failed (exit {code}): {}",
-                            plain(&stderr, 160)
-                        ),
-                        Err(rm_err) => format!(
-                            "{why} Removing container {container_name} also failed: {rm_err}"
-                        ),
-                    });
-                }
-            };
-            return Ok(ProvisionOutcome {
-                resource_id: format!("oci-local/{}/{}", cfg.region, req.alias),
-                registration,
-                hourly_cost_cents: req.estimated_hourly_cents,
-            });
+        if self.remote {
+            self.provision_remote(&cfg, req, runtime, &container_name, &argv)
+        } else {
+            self.provision_local(&cfg, req, runtime, &container_name, &argv)
         }
-
-        // The headless image runs no SSH daemon, and there is no transport yet
-        // that reaches a container on another host (SSH to the host, then
-        // `exec` into the container). Registering the host itself would run
-        // agents on that host outside any container, so this refuses before
-        // anything is started there.
-        Err(format!(
-            "oci_remote cannot provision {runtime} containers yet: the headless image has no SSH daemon, and Waylode has no transport into a container on another host. Use oci_local on that host, or ssh_generic to run on the host itself."
-        ))
     }
 
     fn teardown(&self, resource_id: &str) -> Teardown {
-        let alias = match self.parse_alias_from_resource_id(resource_id) {
-            Ok(alias) => alias,
+        let resource = match self.parse_resource_id(resource_id) {
+            Ok(resource) => resource,
             Err(msg) => return Teardown::Failed(msg),
         };
-        let cfg = match self.config() {
-            Ok(cfg) => cfg,
-            Err(why) => return Teardown::Failed(why),
+        let timeout = Duration::from_secs(QUICK_TIMEOUT_S);
+        let (alias, runtime, container) = match resource {
+            OciResource::Pinned {
+                alias,
+                runtime,
+                container_id,
+            } => (alias, runtime.to_string(), container_id.to_string()),
+            OciResource::Named { alias } if !self.remote => {
+                // A local record from before IDs were pinned: removed by name,
+                // as it was then, with the runtime configured now.
+                let runtime = match self
+                    .config()
+                    .and_then(|cfg| Self::oci_runtime(&cfg).map(str::to_string))
+                {
+                    Ok(runtime) => runtime,
+                    Err(why) => return Teardown::Failed(why),
+                };
+                (alias, runtime, format!("waylode-{alias}"))
+            }
+            OciResource::Named { alias } => {
+                return Teardown::Failed(format!(
+                    "'{}' does not record which container on the host to remove, so Waylode will not remove one by name. Remove container waylode-{alias} on its host yourself.",
+                    plain(resource_id, 80)
+                ));
+            }
         };
-        let container_name = format!("waylode-{alias}");
-        let argv = match Self::rm_argv(&cfg, &container_name) {
+        let argv = match Self::rm_argv(&runtime, &container) {
             Ok(argv) => argv,
             Err(why) => return Teardown::Failed(why),
         };
-
-        let result = if !self.remote {
-            Self::run_local_command(&argv, Duration::from_secs(QUICK_TIMEOUT_S))
-        } else {
-            let Some(endpoint) = cfg
-                .endpoint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Teardown::Failed(
-                    "Configure an endpoint hostname or IP in cloud-vms.json for oci_remote."
-                        .to_string(),
-                );
+        let (result, place) = if self.remote {
+            let env = match self.pinned_remote_env(alias) {
+                Ok(env) => env,
+                Err(why) => return Teardown::Failed(why),
             };
-            let Some(identity_file) = cfg
-                .identity_file
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Teardown::Failed(
-                    "Configure an SSH identity_file in cloud-vms.json for oci_remote.".to_string(),
-                );
-            };
-            let Some(host_public_key) = cfg
-                .host_public_key
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            else {
-                return Teardown::Failed(
-                    "The registration has no pinned host key, so it was refused: Waylode never trusts a server on its first connection."
-                        .to_string(),
-                );
-            };
-            Self::run_remote_command(
-                &cfg,
-                endpoint,
-                identity_file,
-                host_public_key,
-                &argv,
-                Duration::from_secs(QUICK_TIMEOUT_S),
+            (
+                Self::run_on_host(&env, alias, &argv, timeout),
+                "on its host",
             )
+        } else {
+            (Self::run_local_capture(&argv, timeout), "here")
         };
-
-        match result {
-            Ok((0, _)) => Teardown::Destroyed,
-            Ok((_, stderr)) if Self::is_missing_container(&stderr) => Teardown::AlreadyGone,
-            Ok((code, stderr)) => Teardown::Failed(format!(
-                "Container teardown failed (exit {code}): {}",
-                plain(&stderr, 240)
+        let outcome = match result {
+            Ok((0, _, _)) => Teardown::Destroyed,
+            Ok((_, _, stderr)) if Self::is_missing_container(&stderr) => Teardown::AlreadyGone,
+            Ok((code, _, stderr)) => Teardown::Failed(Self::runtime_failure(
+                &runtime, place, "removed", code, &stderr,
             )),
             Err(why) => Teardown::Failed(why),
+        };
+        if self.remote && !matches!(outcome, Teardown::Failed(_)) {
+            self.remove_remote_pins(alias);
         }
+        outcome
     }
 }
 
