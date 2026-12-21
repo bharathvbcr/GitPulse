@@ -751,6 +751,7 @@ pub enum InstallKind {
     WindowsNsis,
     WindowsMsi,
     LinuxAppImage,
+    LinuxHeadlessSuite,
     PackageManagedDeb,
     PackageManagedRpm,
     MacOsTranslocated,
@@ -764,6 +765,7 @@ impl InstallKind {
             Self::WindowsNsis => "windows_nsis",
             Self::WindowsMsi => "windows_msi",
             Self::LinuxAppImage => "linux_appimage",
+            Self::LinuxHeadlessSuite => "linux_headless_suite",
             Self::PackageManagedDeb => "linux_deb",
             Self::PackageManagedRpm => "linux_rpm",
             Self::MacOsTranslocated => "macos_translocated",
@@ -777,7 +779,11 @@ impl InstallKind {
     pub fn supports_self_swap(self) -> bool {
         matches!(
             self,
-            Self::MacOsAppBundle | Self::WindowsNsis | Self::WindowsMsi | Self::LinuxAppImage
+            Self::MacOsAppBundle
+                | Self::WindowsNsis
+                | Self::WindowsMsi
+                | Self::LinuxAppImage
+                | Self::LinuxHeadlessSuite
         )
     }
 
@@ -786,6 +792,7 @@ impl InstallKind {
             "macos_app" => Self::MacOsAppBundle,
             "macos_translocated" => Self::MacOsTranslocated,
             "linux_appimage" => Self::LinuxAppImage,
+            "linux_headless_suite" => Self::LinuxHeadlessSuite,
             "linux_deb" => Self::PackageManagedDeb,
             "linux_rpm" => Self::PackageManagedRpm,
             "windows_installer" | "windows_nsis" => Self::WindowsNsis,
@@ -1041,6 +1048,14 @@ pub struct WindowsInstallerMetadata {
     pub silent_args: Vec<String>,
 }
 
+/// Per-binary swap record for multi-binary `LinuxHeadlessSuite` updates so
+/// automatic and manual rollback can restore every prior binary cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteSwappedBinary {
+    pub name: String,
+    pub had_previous: bool,
+}
+
 /// Journal entry persisted in `swap-state.json` to coordinate atomic swap and
 /// deterministic rollback on launch failure.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -1057,6 +1072,8 @@ pub struct SwapJournal {
     pub gatekeeper_preserved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_metadata: Option<WindowsInstallerMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suite_binaries: Vec<SuiteSwappedBinary>,
     pub updated_at_unix: u64,
 }
 
@@ -2148,43 +2165,247 @@ pub fn evaluate_channel_manifest(
     )
 }
 
+/// Cross-repo schema numbers committed inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockSchemas {
+    pub devmap_store_schema: u64,
+    pub dc_store_schema: u64,
+    pub workbench_schema: u64,
+}
+
+/// Per-component metadata inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockComponent {
+    pub repo: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub rev: Option<String>,
+    pub schemas: SuiteLockSchemas,
+}
+
+/// Single downloadable suite asset entry inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub format: String,
+    pub binaries: Vec<String>,
+}
+
+/// Target-specific asset list inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockTarget {
+    pub assets: Vec<SuiteLockAsset>,
+}
+
+/// Signed `suite-lock.json` pinning cross-repo schemas and verified suite
+/// archive digests for headless Linux suite updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockfile {
+    pub schema_version: u32,
+    pub suite_version: String,
+    pub repo: String,
+    pub schemas: SuiteLockSchemas,
+    pub components: BTreeMap<String, SuiteLockComponent>,
+    pub targets: BTreeMap<String, SuiteLockTarget>,
+}
+
+/// Parses and validates a `suite-lock.json` document: enforces `schema_version == 1`,
+/// cross-repo schema compatibility across `waylode`, `devcouncil`, and `manvi`,
+/// HTTPS-only asset URLs, safe asset names, and non-zero 64-hex SHA-256 digests.
+pub fn parse_and_validate_suite_lockfile(raw_json: &str) -> Result<SuiteLockfile, UpdaterError> {
+    let lock: SuiteLockfile = serde_json::from_str(raw_json)
+        .map_err(|e| UpdaterError::InvalidManifestJson(format!("invalid suite-lock.json: {e}")))?;
+    if lock.schema_version != 1 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported suite-lock.json schema_version {}",
+            lock.schema_version
+        )));
+    }
+    for required in ["waylode", "devcouncil", "manvi"] {
+        let comp = lock.components.get(required).ok_or_else(|| {
+            UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json missing required component '{required}'"
+            ))
+        })?;
+        if comp.schemas != lock.schemas {
+            return Err(UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json schema mismatch for component '{required}'"
+            )));
+        }
+    }
+    for (target, entry) in &lock.targets {
+        if entry.assets.is_empty() {
+            return Err(UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json target '{target}' has no assets"
+            )));
+        }
+        for asset in &entry.assets {
+            validate_https_url(&asset.url)?;
+            if asset.name.is_empty()
+                || asset.name.contains('/')
+                || asset.name.contains('\\')
+                || asset.name.contains("..")
+                || asset.name.contains('\0')
+            {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "unsafe asset name '{}' in suite-lock.json",
+                    asset.name
+                )));
+            }
+            let sha = asset.sha256.trim().to_ascii_lowercase();
+            if sha.len() != 64
+                || !sha.chars().all(|c| c.is_ascii_hexdigit())
+                || sha.chars().all(|c| c == '0')
+            {
+                return Err(UpdaterError::InvalidSha256(asset.sha256.clone()));
+            }
+            if asset.format != "tar.gz" && asset.format != "zip" && asset.format != "binary" {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "unsupported suite-lock.json asset format '{}'",
+                    asset.format
+                )));
+            }
+            if asset.binaries.is_empty() {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "suite-lock.json asset '{}' lists no binaries",
+                    asset.name
+                )));
+            }
+            for bin in &asset.binaries {
+                if bin.is_empty()
+                    || bin.contains('/')
+                    || bin.contains('\\')
+                    || bin.contains("..")
+                    || bin.contains('\0')
+                {
+                    return Err(UpdaterError::InvalidManifestJson(format!(
+                        "unsafe binary name '{bin}' in suite-lock.json"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(lock)
+}
+
+/// Candidate platform keys in a signed channel manifest for a headless Linux
+/// suite on `arch`, ordered from most specific to fallback target triples.
+pub fn headless_suite_platform_candidates(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "x86_64" => &[
+            "linux-x86_64-headless-suite",
+            "linux-x86_64-suite",
+            "x86_64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+        ],
+        "aarch64" => &[
+            "linux-aarch64-headless-suite",
+            "linux-aarch64-suite",
+            "aarch64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+        ],
+        _ => &[],
+    }
+}
+
+/// Resolves the best headless Linux suite platform key present in `manifest`.
+pub fn resolve_headless_suite_target_key<'a>(
+    manifest: &'a ChannelManifest,
+    arch: &str,
+) -> Option<&'a str> {
+    headless_suite_platform_candidates(arch)
+        .iter()
+        .copied()
+        .find(|candidate| manifest.platforms.contains_key(*candidate))
+}
+
+/// Returns the installer-suffixed platform target key for `(os, arch, install_kind)`.
+pub fn updater_target_for(os: &str, arch: &str, install_kind: InstallKind) -> &'static str {
+    match (os, arch, install_kind) {
+        ("macos", "aarch64", _) => "darwin-aarch64-app",
+        ("macos", "x86_64", _) => "darwin-x86_64-app",
+        ("windows", "x86_64", _) => "windows-x86_64-nsis",
+        ("windows", "aarch64", _) => "windows-aarch64-nsis",
+        ("linux", "x86_64", InstallKind::LinuxHeadlessSuite) => "linux-x86_64-headless-suite",
+        ("linux", "aarch64", InstallKind::LinuxHeadlessSuite) => "linux-aarch64-headless-suite",
+        ("linux", "x86_64", _) => "linux-x86_64-appimage",
+        ("linux", "aarch64", _) => "linux-aarch64-appimage",
+        _ => "unknown",
+    }
+}
+
 /// Returns the installer-suffixed platform target key for this host.
 pub fn current_updater_target() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "darwin-aarch64-app"
+    updater_target_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        InstallKind::from_install_method(detect_install_method()),
+    )
+}
+
+/// Pure, testable Linux install-method classifier.
+///
+/// Precedence:
+/// 1. `APPIMAGE` environment variable -> `"linux_appimage"`.
+/// 2. Debian package metadata (`/var/lib/dpkg/info/waylode.list`) -> `"linux_deb"`.
+/// 3. Verified Waylode RPM package ownership (`rpm_db_exists && rpm_owns_waylode`) -> `"linux_rpm"`.
+/// 4. Non-AppImage, non-package-managed binaries installed under `/usr/local/bin`,
+///    `$HOME/.local/bin`, or `/opt` -> `"linux_headless_suite"`.
+/// 5. Otherwise -> `"unknown"`.
+pub fn detect_linux_install_method_with(
+    appimage_env: Option<&str>,
+    deb_list_exists: bool,
+    rpm_db_exists: bool,
+    rpm_owns_waylode: bool,
+    exe_path: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> &'static str {
+    if appimage_env.is_some_and(|v| !v.is_empty()) {
+        return "linux_appimage";
     }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        "darwin-x86_64-app"
+    if deb_list_exists {
+        return "linux_deb";
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "windows-x86_64-nsis"
+    if rpm_db_exists && rpm_owns_waylode {
+        return "linux_rpm";
     }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        "windows-aarch64-nsis"
+    if let Some(exe) = exe_path {
+        let in_usr_local_bin = exe.starts_with(Path::new("/usr/local/bin"));
+        let in_opt = exe.starts_with(Path::new("/opt"));
+        let in_home_local_bin = home_dir
+            .filter(|h| !h.as_os_str().is_empty())
+            .is_some_and(|h| exe.starts_with(h.join(".local").join("bin")));
+        if in_usr_local_bin || in_opt || in_home_local_bin {
+            return "linux_headless_suite";
+        }
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        "linux-x86_64-appimage"
+    "unknown"
+}
+
+#[cfg(target_os = "linux")]
+fn rpm_owns_waylode_binary(exe_path: Option<&Path>) -> bool {
+    let Some(exe) = exe_path.and_then(|p| p.to_str()) else {
+        return false;
+    };
+    let Ok(out) = crate::engine::process::capture_command(
+        "rpm",
+        &["-qf", "--qf", "%{NAME}\n", exe],
+        None,
+        Duration::from_secs(2),
+        &[("LC_ALL", "C")],
+    ) else {
+        return false;
+    };
+    if !out.success {
+        return false;
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        "linux-aarch64-appimage"
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-    )))]
-    {
-        "unknown"
-    }
+    out.stdout_text().lines().any(|line| {
+        let pkg = line.trim().to_ascii_lowercase();
+        pkg == "waylode" || pkg.starts_with("waylode-")
+    })
 }
 
 /// Detects the current host installation method for UI guidance and swap gating.
@@ -2206,21 +2427,30 @@ pub fn detect_install_method() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
-            return "linux_appimage";
-        }
-        if Path::new("/var/lib/dpkg/info/waylode.list").exists() {
-            return "linux_deb";
-        }
-        if Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists() {
-            let system_path = std::env::current_exe()
-                .ok()
-                .is_some_and(|p| p.starts_with("/usr") || p.starts_with("/opt"));
-            if system_path {
-                return "linux_rpm";
-            }
-        }
-        "unknown"
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let deb_list_exists = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+        let rpm_db_exists =
+            Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
+        let exe_path = std::env::current_exe().ok();
+        let rpm_owns_waylode = if rpm_db_exists
+            && !deb_list_exists
+            && appimage_env.as_deref().is_none_or(str::is_empty)
+        {
+            rpm_owns_waylode_binary(exe_path.as_deref())
+        } else {
+            false
+        };
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        detect_linux_install_method_with(
+            appimage_env.as_deref(),
+            deb_list_exists,
+            rpm_db_exists,
+            rpm_owns_waylode,
+            exe_path.as_deref(),
+            home_dir.as_deref(),
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -2482,12 +2712,24 @@ pub async fn check_channel_manifest_with_broker_async(
         ChannelCheckMode::Automatic
     };
     let install_id = local_install_id();
+    let target_platform = if InstallKind::from_install_method(detect_install_method())
+        == InstallKind::LinuxHeadlessSuite
+    {
+        serde_json::from_str::<ChannelManifest>(&body)
+            .ok()
+            .and_then(|m| {
+                resolve_headless_suite_target_key(&m, std::env::consts::ARCH).map(str::to_string)
+            })
+            .unwrap_or_else(|| current_updater_target().to_string())
+    } else {
+        current_updater_target().to_string()
+    };
     match evaluate_channel_manifest_with_keyring_and_broker(
         &body,
         CURRENT_VERSION,
         current_channel,
         effective_channel,
-        current_updater_target(),
+        &target_platform,
         &keyring,
         &install_id,
         mode,
@@ -3048,6 +3290,522 @@ fn rollback_filesystem_swap(install_target: &Path, backup_path: &Path) -> Result
     Ok(())
 }
 
+fn parse_tar_octal(field: &[u8]) -> Result<u64, UpdaterError> {
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<u8>>();
+    let s = std::str::from_utf8(&trimmed)
+        .map_err(|_| UpdaterError::StagingIo("non-UTF-8 octal field in tar header".to_string()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|e| UpdaterError::StagingIo(format!("invalid octal field '{s}' in tar: {e}")))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> Result<String, UpdaterError> {
+    let bytes: Vec<u8> = field.iter().copied().take_while(|&b| b != 0).collect();
+    String::from_utf8(bytes)
+        .map_err(|_| UpdaterError::StagingIo("non-UTF-8 path in tar header".to_string()))
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space_idx = rest.find(' ')?;
+        let len: usize = rest[..space_idx].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let record = &rest[space_idx + 1..len];
+        let record = record.strip_suffix('\n').unwrap_or(record);
+        if let Some(path) = record.strip_prefix("path=") {
+            return Some(path.to_string());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn validate_suite_archive_entry_name(raw_path: &str) -> Result<String, UpdaterError> {
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || raw_path.contains('\\')
+        || raw_path.contains('\0')
+    {
+        return Err(UpdaterError::StagingIo(format!(
+            "refusing unsafe archive entry path '{raw_path}'"
+        )));
+    }
+    let mut clean_parts: Vec<&str> = Vec::new();
+    for part in raw_path.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                return Err(UpdaterError::StagingIo(format!(
+                    "refusing path traversal entry '{raw_path}' in suite archive"
+                )));
+            }
+            seg => clean_parts.push(seg),
+        }
+    }
+    let file_name = *clean_parts
+        .last()
+        .ok_or_else(|| UpdaterError::StagingIo(format!("empty archive entry path '{raw_path}'")))?;
+    if file_name.starts_with('.') {
+        return Err(UpdaterError::StagingIo(format!(
+            "refusing hidden archive entry '{raw_path}'"
+        )));
+    }
+    Ok(file_name.to_string())
+}
+
+/// Safely extracts a `.tar.gz` suite archive in pure Rust (zero external shell
+/// dependencies), rejecting path traversal (`..`), absolute paths, symlinks,
+/// hardlinks, device nodes, and duplicate binary names. Extracted binaries are
+/// written into `dest_dir` with `0755` permissions on Unix.
+pub fn extract_suite_tar_gz_safe(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<Vec<String>, UpdaterError> {
+    refuse_if_symlink(dest_dir)?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| {
+        UpdaterError::SwapIo(format!(
+            "failed to create suite staging dir '{}': {e}",
+            dest_dir.display()
+        ))
+    })?;
+
+    let mut decoder = flate2::read::GzDecoder::new(archive_bytes);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_PAYLOAD_BYTES.saturating_add(1))
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| UpdaterError::StagingIo(format!("failed to decompress suite .tar.gz: {e}")))?;
+    if tar_bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err(UpdaterError::PayloadTooLarge {
+            size: tar_bytes.len() as u64,
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+
+    let mut offset = 0usize;
+    let mut pending_pax_path: Option<String> = None;
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut extracted = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    while offset + 512 <= tar_bytes.len() {
+        let header = &tar_bytes[offset..offset + 512];
+        offset += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let size = parse_tar_octal(&header[124..136])? as usize;
+        let typeflag = header[156];
+        let padded_size = size.div_ceil(512).saturating_mul(512);
+        if offset.saturating_add(padded_size) > tar_bytes.len() {
+            return Err(UpdaterError::StagingIo(
+                "truncated tar entry in suite archive".to_string(),
+            ));
+        }
+        let data = &tar_bytes[offset..offset + size];
+        offset += padded_size;
+
+        match typeflag {
+            b'x' => {
+                pending_pax_path = parse_pax_path(data);
+                continue;
+            }
+            b'g' => {
+                continue;
+            }
+            b'L' => {
+                let name = parse_tar_cstr(data)?;
+                pending_gnu_longname = Some(name);
+                continue;
+            }
+            b'1' | b'2' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| parse_tar_cstr(&header[0..100]).unwrap_or_default());
+                return Err(UpdaterError::SymlinkRefused(format!(
+                    "suite archive contains link entry '{raw_name}'"
+                )));
+            }
+            b'5' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                if raw_name.starts_with('/') || raw_name.split('/').any(|p| p == "..") {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "refusing unsafe directory entry '{raw_name}' in suite archive"
+                    )));
+                }
+                continue;
+            }
+            b'0' | 0 => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                let bin_name = validate_suite_archive_entry_name(&raw_name)?;
+                if !seen.insert(bin_name.clone()) {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "duplicate binary '{bin_name}' in suite archive"
+                    )));
+                }
+                let out_path = dest_dir.join(&bin_name);
+                refuse_if_symlink(&out_path)?;
+                std::fs::write(&out_path, data).map_err(|e| {
+                    UpdaterError::SwapIo(format!(
+                        "failed to stage suite binary '{}': {e}",
+                        out_path.display()
+                    ))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| {
+                            UpdaterError::SwapIo(format!(
+                                "failed to chmod 0755 suite binary '{}': {e}",
+                                out_path.display()
+                            ))
+                        })?;
+                }
+                extracted.push(bin_name);
+            }
+            other => {
+                return Err(UpdaterError::StagingIo(format!(
+                    "refusing unsupported tar entry type '{}' in suite archive",
+                    other as char
+                )));
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err(UpdaterError::StagingIo(
+            "suite archive contained no binaries".to_string(),
+        ));
+    }
+    Ok(extracted)
+}
+
+fn rollback_suite_binaries(
+    install_target: &Path,
+    backup_dir: &Path,
+    swapped: &[SuiteSwappedBinary],
+) -> Result<(), UpdaterError> {
+    refuse_if_symlink(install_target)?;
+    refuse_if_symlink(backup_dir)?;
+    for entry in swapped.iter().rev() {
+        let target_bin = install_target.join(&entry.name);
+        refuse_if_symlink(&target_bin)?;
+        if entry.had_previous {
+            let backup_bin = backup_dir.join(&entry.name);
+            refuse_if_symlink(&backup_bin)?;
+            if !backup_bin.exists() {
+                return Err(UpdaterError::SwapIo(format!(
+                    "rollback backup binary '{}' is missing",
+                    backup_bin.display()
+                )));
+            }
+            std::fs::rename(&backup_bin, &target_bin).map_err(|e| {
+                UpdaterError::SwapIo(format!(
+                    "failed to restore '{}' -> '{}': {e}",
+                    backup_bin.display(),
+                    target_bin.display()
+                ))
+            })?;
+        } else {
+            remove_path_if_exists(&target_bin)?;
+        }
+    }
+    let _ = std::fs::remove_dir(backup_dir);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_linux_headless_suite_swap<F>(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    staged_is_dir: bool,
+    install_target: &Path,
+    previous_version: &str,
+    launch_health_check: F,
+) -> Result<ApplySwapOutcome, UpdaterError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    if install_target.exists() {
+        let meta = std::fs::symlink_metadata(install_target).map_err(|e| {
+            UpdaterError::SwapIo(format!(
+                "cannot stat suite bin directory '{}': {e}",
+                install_target.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(UpdaterError::SymlinkRefused(
+                install_target.display().to_string(),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(UpdaterError::SwapIo(format!(
+                "suite install target '{}' must be a directory",
+                install_target.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(install_target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                UpdaterError::SwapIo(format!(
+                    "permission denied creating '{}': current user cannot write to install directory (Waylode does not invoke sudo)",
+                    install_target.display()
+                ))
+            } else {
+                UpdaterError::SwapIo(format!(
+                    "failed to create suite bin directory '{}': {e}",
+                    install_target.display()
+                ))
+            }
+        })?;
+    }
+
+    let incoming_dir =
+        install_target.join(format!(".waylode-suite-incoming.{}", std::process::id()));
+    let backup_dir = install_target.join(".waylode-suite-rollback");
+    refuse_if_symlink(&incoming_dir)?;
+    refuse_if_symlink(&backup_dir)?;
+    remove_path_if_exists(&incoming_dir)?;
+
+    if let Err(e) = std::fs::create_dir_all(&incoming_dir) {
+        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+            UpdaterError::SwapIo(format!(
+                "permission denied writing to '{}': current user cannot update this directory (Waylode does not invoke sudo)",
+                install_target.display()
+            ))
+        } else {
+            UpdaterError::SwapIo(format!(
+                "failed to create temporary suite staging dir '{}': {e}",
+                incoming_dir.display()
+            ))
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&incoming_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let incoming_binaries: Vec<String> = if staged_is_dir {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&staged.staged_path).map_err(|e| {
+            let _ = remove_path_if_exists(&incoming_dir);
+            UpdaterError::SwapIo(format!(
+                "failed to read staged suite dir '{}': {e}",
+                staged.staged_path.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(e.to_string())
+            })?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(e.to_string())
+            })?;
+            if meta.file_type().is_symlink() {
+                let _ = remove_path_if_exists(&incoming_dir);
+                return Err(UpdaterError::SymlinkRefused(path.display().to_string()));
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            let bin_name = validate_suite_archive_entry_name(&raw_name).inspect_err(|_| {
+                let _ = remove_path_if_exists(&incoming_dir);
+            })?;
+            let dst = incoming_dir.join(&bin_name);
+            std::fs::copy(&path, &dst).map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(format!(
+                    "failed to copy staged suite binary '{}' -> '{}': {e}",
+                    path.display(),
+                    dst.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).map_err(
+                    |e| {
+                        let _ = remove_path_if_exists(&incoming_dir);
+                        UpdaterError::SwapIo(format!(
+                            "failed to chmod 0755 '{}': {e}",
+                            dst.display()
+                        ))
+                    },
+                )?;
+            }
+            names.push(bin_name);
+        }
+        names.sort();
+        if names.is_empty() {
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(UpdaterError::StagingIo(
+                "staged suite directory contained no binaries".to_string(),
+            ));
+        }
+        names
+    } else {
+        let archive_bytes = read_regular_file_bytes(&staged.staged_path).inspect_err(|_| {
+            let _ = remove_path_if_exists(&incoming_dir);
+        })?;
+        extract_suite_tar_gz_safe(&archive_bytes, &incoming_dir).inspect_err(|_| {
+            let _ = remove_path_if_exists(&incoming_dir);
+        })?
+    };
+
+    for bin_name in &incoming_binaries {
+        if let Err(err) = refuse_if_symlink(&install_target.join(bin_name)) {
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(err);
+        }
+    }
+
+    remove_path_if_exists(&backup_dir)?;
+    std::fs::create_dir_all(&backup_dir).map_err(|e| {
+        let _ = remove_path_if_exists(&incoming_dir);
+        UpdaterError::SwapIo(format!(
+            "failed to create suite backup dir '{}': {e}",
+            backup_dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut swapped: Vec<SuiteSwappedBinary> = Vec::with_capacity(incoming_binaries.len());
+    for bin_name in &incoming_binaries {
+        let target_bin = install_target.join(bin_name);
+        let backup_bin = backup_dir.join(bin_name);
+        let incoming_bin = incoming_dir.join(bin_name);
+        let had_previous = target_bin.exists();
+
+        if had_previous {
+            if let Err(err) = std::fs::rename(&target_bin, &backup_bin) {
+                let _ = rollback_suite_binaries(install_target, &backup_dir, &swapped);
+                let _ = remove_path_if_exists(&incoming_dir);
+                return Err(UpdaterError::SwapIo(format!(
+                    "failed to back up '{}' -> '{}': {err}",
+                    target_bin.display(),
+                    backup_bin.display()
+                )));
+            }
+        }
+
+        if let Err(err) = std::fs::rename(&incoming_bin, &target_bin) {
+            if had_previous {
+                let _ = std::fs::rename(&backup_bin, &target_bin);
+            }
+            let _ = rollback_suite_binaries(install_target, &backup_dir, &swapped);
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(UpdaterError::SwapIo(format!(
+                "atomic swap rename '{}' -> '{}' failed: {err}",
+                incoming_bin.display(),
+                target_bin.display()
+            )));
+        }
+
+        swapped.push(SuiteSwappedBinary {
+            name: bin_name.clone(),
+            had_previous,
+        });
+    }
+    let _ = remove_path_if_exists(&incoming_dir);
+
+    let mut journal = SwapJournal {
+        schema_version: 1,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind: InstallKind::LinuxHeadlessSuite,
+        install_target: install_target.to_path_buf(),
+        backup_path: backup_dir.clone(),
+        staged_path: staged.staged_path.clone(),
+        state: "swapped".to_string(),
+        gatekeeper_preserved: false,
+        windows_metadata: None,
+        suite_binaries: swapped.clone(),
+        updated_at_unix: now_unix_secs(),
+    };
+    write_swap_journal(staging_dir, &journal)?;
+
+    if let Err(reason) = launch_health_check(install_target) {
+        let rollback_succeeded =
+            rollback_suite_binaries(install_target, &backup_dir, &swapped).is_ok();
+        journal.state = if rollback_succeeded {
+            "rolled_back".to_string()
+        } else {
+            "rollback_failed".to_string()
+        };
+        journal.updated_at_unix = now_unix_secs();
+        let _ = write_swap_journal(staging_dir, &journal);
+        return Err(UpdaterError::SwapRolledBack {
+            reason,
+            rollback_succeeded,
+        });
+    }
+
+    journal.state = "verified".to_string();
+    journal.updated_at_unix = now_unix_secs();
+    write_swap_journal(staging_dir, &journal)?;
+
+    Ok(ApplySwapOutcome {
+        applied: true,
+        rolled_back: false,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind: InstallKind::LinuxHeadlessSuite,
+        install_target: install_target.to_string_lossy().into_owned(),
+        backup_path: backup_dir.to_string_lossy().into_owned(),
+        gatekeeper_preserved: false,
+        windows_metadata: None,
+        ptyd_preserves_terminals: true,
+    })
+}
+
 /// Applies a verified staged update using platform-specific atomic swap semantics
 /// and automatically rolls back to the previous version if `launch_health_check`
 /// fails.
@@ -3135,6 +3893,17 @@ where
             &staged.file_name,
             &staged.version,
         )?;
+    }
+
+    if install_kind == InstallKind::LinuxHeadlessSuite {
+        return apply_linux_headless_suite_swap(
+            staging_dir,
+            staged,
+            staged_is_dir,
+            install_target,
+            previous_version,
+            launch_health_check,
+        );
     }
 
     let parent = install_target.parent().ok_or_else(|| {
@@ -3264,6 +4033,7 @@ where
         state: "swapped".to_string(),
         gatekeeper_preserved,
         windows_metadata: windows_metadata.clone(),
+        suite_binaries: Vec::new(),
         updated_at_unix: now_unix_secs(),
     };
     write_swap_journal(staging_dir, &journal)?;
@@ -3311,7 +4081,15 @@ where
 pub fn rollback_last_swap(staging_dir: &Path) -> Result<RollbackOutcome, UpdaterError> {
     let mut journal = load_swap_journal(staging_dir)?
         .ok_or_else(|| UpdaterError::SwapIo("no swap journal found to roll back".to_string()))?;
-    rollback_filesystem_swap(&journal.install_target, &journal.backup_path)?;
+    if journal.install_kind == InstallKind::LinuxHeadlessSuite {
+        rollback_suite_binaries(
+            &journal.install_target,
+            &journal.backup_path,
+            &journal.suite_binaries,
+        )?;
+    } else {
+        rollback_filesystem_swap(&journal.install_target, &journal.backup_path)?;
+    }
     journal.state = "rolled_back".to_string();
     journal.updated_at_unix = now_unix_secs();
     write_swap_journal(staging_dir, &journal)?;
@@ -4985,5 +5763,247 @@ mod tests {
         .expect("explicit manual Labs-to-OSS downgrade must succeed");
         assert!(decision.is_downgrade);
         assert!(decision.offer_update);
+    }
+
+    #[test]
+    fn install_kind_linux_headless_suite_supports_self_swap() {
+        assert_eq!(
+            InstallKind::LinuxHeadlessSuite.as_str(),
+            "linux_headless_suite"
+        );
+        assert!(InstallKind::LinuxHeadlessSuite.supports_self_swap());
+        assert_eq!(
+            InstallKind::from_install_method("linux_headless_suite"),
+            InstallKind::LinuxHeadlessSuite
+        );
+        assert!(!InstallKind::PackageManagedRpm.supports_self_swap());
+        assert!(!InstallKind::PackageManagedDeb.supports_self_swap());
+    }
+
+    #[test]
+    fn detect_linux_install_method_classifies_headless_prefixes_and_verified_rpm_only() {
+        let home = Path::new("/home/operator");
+        // RPM-based host with no Waylode RPM package: /usr/local/bin, /opt, $HOME/.local/bin -> linux_headless_suite
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/usr/local/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/opt/waylode/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/home/operator/.local/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        // RPM-based host WITH verified Waylode RPM ownership -> linux_rpm
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                true,
+                Some(Path::new("/usr/bin/waylode")),
+                Some(home),
+            ),
+            "linux_rpm"
+        );
+        // AppImage and deb precedence preserved
+        assert_eq!(
+            detect_linux_install_method_with(
+                Some("/tmp/Waylode.AppImage"),
+                false,
+                true,
+                true,
+                Some(Path::new("/usr/local/bin/wl")),
+                Some(home),
+            ),
+            "linux_appimage"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                true,
+                false,
+                false,
+                Some(Path::new("/usr/bin/waylode")),
+                Some(home),
+            ),
+            "linux_deb"
+        );
+        // Arbitrary dev build path -> unknown
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/workspace/target/debug/wl")),
+                Some(home),
+            ),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn updater_target_for_selects_headless_linux_suite_targets() {
+        assert_eq!(
+            updater_target_for("linux", "x86_64", InstallKind::LinuxHeadlessSuite),
+            "linux-x86_64-headless-suite"
+        );
+        assert_eq!(
+            updater_target_for("linux", "aarch64", InstallKind::LinuxHeadlessSuite),
+            "linux-aarch64-headless-suite"
+        );
+        assert_eq!(
+            updater_target_for("linux", "x86_64", InstallKind::LinuxAppImage),
+            "linux-x86_64-appimage"
+        );
+        assert_eq!(
+            updater_target_for("linux", "aarch64", InstallKind::LinuxAppImage),
+            "linux-aarch64-appimage"
+        );
+    }
+
+    fn build_test_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, typeflag, data) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            header[100..107].copy_from_slice(b"0000755");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            let size_oct = format!("{:011o}", data.len());
+            header[124..135].copy_from_slice(size_oct.as_bytes());
+            header[136..147].copy_from_slice(b"00000000000");
+            header[148..156].fill(b' ');
+            header[156] = *typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn extract_suite_tar_gz_safe_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let traversal = build_test_tar_gz(&[("../evil", b'0', b"nope")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&traversal, dir.path()),
+            Err(UpdaterError::StagingIo(_))
+        ));
+
+        let abs = build_test_tar_gz(&[("/etc/passwd", b'0', b"nope")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&abs, dir.path()),
+            Err(UpdaterError::StagingIo(_))
+        ));
+
+        let symlink = build_test_tar_gz(&[("bin/wl", b'2', b"")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&symlink, dir.path()),
+            Err(UpdaterError::SymlinkRefused(_))
+        ));
+
+        let valid = build_test_tar_gz(&[
+            (
+                "waylode-headless-v0.3.0/wl",
+                b'0',
+                b"#!/bin/sh\necho v0.3.0\n",
+            ),
+            (
+                "waylode-headless-v0.3.0/wayloded",
+                b'0',
+                b"#!/bin/sh\necho d\n",
+            ),
+        ]);
+        let names = extract_suite_tar_gz_safe(&valid, dir.path()).expect("valid tar.gz extracts");
+        assert_eq!(names, vec!["wl".to_string(), "wayloded".to_string()]);
+        assert!(dir.path().join("wl").is_file());
+        assert!(dir.path().join("wayloded").is_file());
+    }
+
+    #[test]
+    fn parse_and_validate_suite_lockfile_enforces_https_and_schema_parity() {
+        let good_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+        let valid_json = serde_json::json!({
+            "schema_version": 1,
+            "suite_version": "v0.3.0",
+            "repo": "bharathvbcr/GitPulse",
+            "schemas": {
+                "devmap_store_schema": 45,
+                "dc_store_schema": 1,
+                "workbench_schema": 1
+            },
+            "components": {
+                "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
+            },
+            "targets": {
+                "x86_64-unknown-linux-musl": {
+                    "assets": [{
+                        "name": "waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "sha256": good_sha,
+                        "format": "tar.gz",
+                        "binaries": ["wl", "wayloded"]
+                    }]
+                }
+            }
+        });
+        let parsed = parse_and_validate_suite_lockfile(&valid_json.to_string())
+            .expect("valid suite-lock.json must parse");
+        assert_eq!(parsed.suite_version, "v0.3.0");
+
+        let mut http_bad = valid_json.clone();
+        http_bad["targets"]["x86_64-unknown-linux-musl"]["assets"][0]["url"] =
+            serde_json::json!("http://example.com/archive.tar.gz");
+        assert!(matches!(
+            parse_and_validate_suite_lockfile(&http_bad.to_string()),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+
+        let mut schema_bad = valid_json;
+        schema_bad["components"]["manvi"]["schemas"]["workbench_schema"] = serde_json::json!(99);
+        assert!(matches!(
+            parse_and_validate_suite_lockfile(&schema_bad.to_string()),
+            Err(UpdaterError::InvalidManifestJson(_))
+        ));
     }
 }
