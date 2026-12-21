@@ -57,6 +57,9 @@ pub struct Registration {
     pub user: String,
     /// The server's address.
     pub host: String,
+    /// SSH port on `host` (defaults to `22` when omitted).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
     /// A private key under `~/.ssh` that the server accepts.
     pub identity_file: String,
     /// The server's public host key, in `known_hosts` form, pinned out of band.
@@ -64,12 +67,20 @@ pub struct Registration {
 }
 
 impl Registration {
+    /// Effective SSH port (`22` when [`Self::port`] is `None`).
+    pub fn effective_port(&self) -> u16 {
+        self.port.unwrap_or(22)
+    }
+
     /// Whether the registration can be accepted: a valid alias and a host key
     /// that was pinned. Never a registration that would rely on trusting the
     /// first connection.
     pub fn validate(&self) -> Result<(), String> {
         super::ssh::validate_alias(&self.alias).map_err(|error| error.message)?;
         validate_host_public_key(&self.host_public_key)?;
+        if self.port == Some(0) {
+            return Err("The registration port must be between 1 and 65535.".to_string());
+        }
         if self.user.is_empty() || self.host.is_empty() || self.identity_file.is_empty() {
             return Err("The registration is missing its user, host or identity file.".to_string());
         }
@@ -891,6 +902,7 @@ mod tests {
             alias: "gp-cloud-1".into(),
             user: "gitpulse".into(),
             host: "203.0.113.7".into(),
+            port: None,
             identity_file: "/Users/a/.ssh/id_ed25519".into(),
             host_public_key: key.into(),
         }
@@ -914,6 +926,14 @@ mod tests {
         let mut bad_alias = registration("ssh-ed25519 AAAA");
         bad_alias.alias = "-oProxyCommand=x".into();
         assert!(bad_alias.validate().is_err());
+
+        let mut reg = registration("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample");
+        assert_eq!(reg.effective_port(), 22);
+        reg.port = Some(2222);
+        assert_eq!(reg.effective_port(), 2222);
+        assert!(reg.validate().is_ok());
+        reg.port = Some(0);
+        assert!(reg.validate().is_err());
     }
 
     #[test]
@@ -975,6 +995,7 @@ mod tests {
                     alias: req.alias.clone(),
                     user: "gitpulse".into(),
                     host: "203.0.113.42".into(),
+                    port: None,
                     identity_file: "/Users/a/.ssh/id_ed25519".into(),
                     host_public_key: self.pinned_key.clone(),
                 },

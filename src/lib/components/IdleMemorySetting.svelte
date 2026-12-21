@@ -109,7 +109,7 @@
     </p>
   {/if}
   {#if error}
-    <p class="text-warn text-micro" data-testid="idle-memory-error">{error}</p>
+    <p role="alert" class="text-warn text-micro" data-testid="idle-memory-error">{error}</p>
     <button
       type="button"
       class="gp-btn text-meta px-2 py-0.5"

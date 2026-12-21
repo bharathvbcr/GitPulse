@@ -260,11 +260,14 @@ fn emit_sidecar_pins() {
 
     let sidecar_pins_json = std::fs::read_to_string("../sidecar-pins.json")
         .unwrap_or_else(|error| panic!("cannot read ../sidecar-pins.json: {error}"));
+    let dc_compat_rev = sidecar_pins::extract_dc_compat_rev(&sidecar_pins_json)
+        .unwrap_or_else(|error| panic!("invalid dc-compat pin in ../sidecar-pins.json: {error}"));
     let manvi_rev = sidecar_pins::extract_manvi_rev(&sidecar_pins_json)
         .unwrap_or_else(|error| panic!("invalid MANVI pin in ../sidecar-pins.json: {error}"));
     let manvi_go_install = sidecar_pins::manvi_go_install_spec(&manvi_rev);
 
     println!("cargo:rustc-env=WAYLODE_DEVMAP_REV={devmap_rev}");
+    println!("cargo:rustc-env=WAYLODE_DC_COMPAT_REV={dc_compat_rev}");
     println!("cargo:rustc-env=WAYLODE_MANVI_REV={manvi_rev}");
     println!("cargo:rustc-env=WAYLODE_MANVI_GO_INSTALL={manvi_go_install}");
 }

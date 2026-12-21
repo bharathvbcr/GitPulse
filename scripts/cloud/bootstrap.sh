@@ -39,6 +39,12 @@ MANVI_VERSION="${MANVI_VERSION:-v0.2.0}"
 WAYLODE_RELEASE_BASE="${WAYLODE_RELEASE_BASE:-https://github.com/bharathvbcr/GitPulse/releases/download}"
 DEVMAP_RELEASE_BASE="${DEVMAP_RELEASE_BASE:-https://github.com/bharathvbcr/DevCouncil/releases/download}"
 MANVI_RELEASE_BASE="${MANVI_RELEASE_BASE:-https://github.com/bharathvbcr/Manvi/releases/download}"
+WAYLODE_REPO_URL="${WAYLODE_REPO_URL:-https://github.com/bharathvbcr/GitPulse.git}"
+DEVMAP_REPO_URL="${DEVMAP_REPO_URL:-https://github.com/bharathvbcr/DevCouncil.git}"
+MANVI_REPO_URL="${MANVI_REPO_URL:-https://github.com/bharathvbcr/Manvi.git}"
+WAYLODE_SRC_DIR="${WAYLODE_SRC_DIR:-}"
+DEVMAP_SRC_DIR="${DEVMAP_SRC_DIR:-}"
+MANVI_SRC_DIR="${MANVI_SRC_DIR:-}"
 DOWNLOAD_TIMEOUT="${WAYLODE_DOWNLOAD_TIMEOUT:-120}"
 TRUST_FOLDER=""
 SKIP_WAYLODE=0
@@ -111,10 +117,12 @@ arch="$(uname -m)"
 case "$arch" in
   x86_64|amd64)
     RUST_TRIPLE="x86_64-unknown-linux-gnu"
+    RELEASE_ARCH="amd64"
     MANVI_ARCH="amd64"
     ;;
   aarch64|arm64)
     RUST_TRIPLE="aarch64-unknown-linux-gnu"
+    RELEASE_ARCH="arm64"
     MANVI_ARCH="arm64"
     ;;
   *)
@@ -148,6 +156,22 @@ fetch_file() {
   fi
 }
 
+prepare_source_tree() {
+  override_dir="$1"
+  repo_url="$2"
+  clone_dest="$3"
+  if [ -n "$override_dir" ]; then
+    printf '%s\n' "$override_dir"
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    printf 'bootstrap.sh: --from-source requested but git is not installed\n' >&2
+    return 1
+  fi
+  git clone --depth 1 "$repo_url" "$clone_dest" >/dev/null
+  printf '%s\n' "$clone_dest"
+}
+
 mkdir -p "$BIN_DIR"
 TMP_DIR="$(mktemp -d)"
 cleanup() {
@@ -156,13 +180,51 @@ cleanup() {
 trap cleanup EXIT HUP INT TERM
 
 if [ "$FROM_SOURCE" = "1" ]; then
-  if ! command -v cargo >/dev/null 2>&1; then
-    printf 'bootstrap.sh: --from-source requested but cargo is not installed\n' >&2
-    exit 1
+  if [ "$SKIP_WAYLODE" = "0" ] || [ "$SKIP_DEVMAP" = "0" ]; then
+    if ! command -v cargo >/dev/null 2>&1; then
+      printf 'bootstrap.sh: --from-source requested but cargo is not installed\n' >&2
+      exit 1
+    fi
+  fi
+  if [ "$SKIP_WAYLODE" = "0" ]; then
+    waylode_src="$(prepare_source_tree "$WAYLODE_SRC_DIR" "$WAYLODE_REPO_URL" "$TMP_DIR/src-waylode")"
+    cargo build \
+      --manifest-path "$waylode_src/src-tauri/Cargo.toml" \
+      --locked \
+      --release \
+      --no-default-features \
+      --target-dir "$TMP_DIR/waylode-target" \
+      --bin wayloded \
+      --bin waylode-mcp \
+      --bin waylode-hook \
+      --bin waylode-ptyd
+    for bin in wayloded waylode-mcp waylode-hook waylode-ptyd; do
+      install -m 0755 "$TMP_DIR/waylode-target/release/${bin}" "$BIN_DIR/${bin}"
+    done
   fi
   if [ "$SKIP_DEVMAP" = "0" ]; then
-    cargo install --git "https://github.com/bharathvbcr/DevCouncil" --locked --root "$TMP_DIR/cargo" devmap-cli
-    install -m 0755 "$TMP_DIR/cargo/bin/devmap" "$BIN_DIR/devmap"
+    devmap_src="$(prepare_source_tree "$DEVMAP_SRC_DIR" "$DEVMAP_REPO_URL" "$TMP_DIR/src-devcouncil")"
+    cargo build \
+      --manifest-path "$devmap_src/rust/Cargo.toml" \
+      --locked \
+      --release \
+      --target-dir "$TMP_DIR/devmap-target" \
+      -p devmap-cli --bin devmap \
+      -p dc-store --bin dcstore \
+      -p dc-verify --bin dcverify \
+      -p dc-grep --bin dcgrep
+    for bin in devmap dcstore dcverify dcgrep; do
+      install -m 0755 "$TMP_DIR/devmap-target/release/${bin}" "$BIN_DIR/${bin}"
+    done
+  fi
+  if [ "$SKIP_MANVI" = "0" ]; then
+    if ! command -v go >/dev/null 2>&1; then
+      printf 'bootstrap.sh: --from-source requested for manvi but go is not installed\n' >&2
+      exit 1
+    fi
+    manvi_src="$(prepare_source_tree "$MANVI_SRC_DIR" "$MANVI_REPO_URL" "$TMP_DIR/src-manvi")"
+    (cd "$manvi_src/manvi" && CGO_ENABLED=0 go build -trimpath -o "$TMP_DIR/manvi" ./cmd/manvi)
+    install -m 0755 "$TMP_DIR/manvi" "$BIN_DIR/manvi"
   fi
   printf 'bootstrap.sh: source build completed into %s\n' "$BIN_DIR"
 else
@@ -179,22 +241,22 @@ else
   fi
 
   if [ "$SKIP_DEVMAP" = "0" ]; then
-    archive="devmap-${RUST_TRIPLE}.tar.xz"
+    archive="devcouncil_${DEVMAP_VERSION}_linux_${RELEASE_ARCH}.tar.gz"
     fetch_file "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}" "$TMP_DIR/${archive}"
     fetch_file "${DEVMAP_RELEASE_BASE}/${DEVMAP_VERSION}/${archive}.sha256" "$TMP_DIR/${archive}.sha256"
     (cd "$TMP_DIR" && verify_sha256 "${archive}.sha256")
     mkdir -p "$TMP_DIR/devmap"
-    tar -xJf "$TMP_DIR/${archive}" -C "$TMP_DIR/devmap" --strip-components=1
+    tar -xzf "$TMP_DIR/${archive}" -C "$TMP_DIR/devmap"
     for bin in devmap dcstore dcverify dcgrep; do
       install -m 0755 "$TMP_DIR/devmap/${bin}" "$BIN_DIR/${bin}"
     done
   fi
 
   if [ "$SKIP_MANVI" = "0" ]; then
-    asset="manvi-linux-${MANVI_ARCH}"
+    asset="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"
     fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${asset}" "$TMP_DIR/${asset}"
-    fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS.txt" "$TMP_DIR/MANVI_SHA256SUMS.txt"
-    grep " ${asset}\$" "$TMP_DIR/MANVI_SHA256SUMS.txt" > "$TMP_DIR/manvi.sha256"
+    fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" "$TMP_DIR/MANVI_SHA256SUMS"
+    grep -E "[[:space:]](\*)?${asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi.sha256" || true
     if [ ! -s "$TMP_DIR/manvi.sha256" ]; then
       printf 'bootstrap.sh: checksum entry missing for %s\n' "$asset" >&2
       exit 1

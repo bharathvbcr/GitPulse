@@ -718,6 +718,11 @@ name = "divergence_50_worktrees"
 harness = false
 test = false
 
+[[bench]]
+name = "sqlite_contention_ab"
+harness = false
+test = false
+
 # Linked against the Tauri shell (`gui`): skipped by `--no-default-features`.
 [[test]]
 name = "adv_m3_pty_stress"
@@ -818,6 +823,10 @@ required-features = ["gui"]
 
 [[test]]
 name = "custom_updater_e2e"
+required-features = ["gui"]
+
+[[test]]
+name = "incremental_graph_session_parity"
 required-features = ["gui"]
 
 

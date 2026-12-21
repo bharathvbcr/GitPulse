@@ -113,6 +113,12 @@ case "$REPO" in
     die "WAYLODE_REPO must be in owner/repo format (got '$REPO')"
     ;;
 esac
+if [ -z "${WAYLODE_REPO:-}" ]; then
+  case "$REPO" in
+    bharathvbcr/GitPulse|bharathvbcr/GitPulse-labs) ;;
+    *) die "refusing unallowlisted default repository '$REPO'" ;;
+  esac
+fi
 
 # Termux / Android notice.
 if [ -n "${TERMUX_VERSION:-}" ] || [ -d "/data/data/com.termux/files/usr" ]; then
@@ -167,133 +173,125 @@ resolve_version_for_channel() {
   _repo="$1"
   _channel="$2"
   if [ "$_channel" = "stable" ]; then
-    _api_url="https://api.github.com/repos/${_repo}/releases/latest"
-    _api_json="$(curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
-      -H 'Accept: application/vnd.github+json' \
-      -H 'User-Agent: waylode-suite-installer' \
-      "$_api_url" 2>/dev/null || true)"
-    if [ -z "$_api_json" ]; then
-      die "no published stable release found for ${_repo} (only prereleases may exist); retry with --channel preview or pass --version vX.Y.Z"
-    fi
-    _tag="$(printf '%s\n' "$_api_json" | awk '
-      BEGIN { raw = "" }
-      { raw = raw $0 "\n" }
-      END {
-        n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
-        tag = ""; draft = ""; prerelease = ""
-        while (i <= n) {
-          ch = substr(raw, i, 1)
-          if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
-          if (ch == "{") { depth++; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "}") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "[") { depth++; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "]") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == ":") { expect_val = 1; i++; continue }
-          if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "\"") {
-            i++; s = ""
-            while (i <= n) {
-              c = substr(raw, i, 1)
-              if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
-              if (c == "\"") { i++; break }
-              s = s c; i++
-            }
-            if (depth == 1 && !expect_val) {
-              pending_key = s
-            } else {
-              if (depth == 1 && expect_val && pending_key == "tag_name") tag = s
-              pending_key = ""; expect_val = 0
-            }
-            continue
-          }
-          tok = ""
-          while (i <= n) {
-            c = substr(raw, i, 1)
-            if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
-            tok = tok c; i++
-          }
-          if (depth == 1 && expect_val) {
-            if (pending_key == "draft") draft = tok
-            else if (pending_key == "prerelease") prerelease = tok
-          }
-          pending_key = ""; expect_val = 0
-        }
-        if (tag != "" && draft != "true" && prerelease != "true") print tag
-      }
-    ')"
-    if [ -z "$_tag" ]; then
-      die "no published stable release found for ${_repo} (only prereleases may exist); retry with --channel preview or pass --version vX.Y.Z"
-    fi
-    printf '%s\n' "$_tag"
+    _manifest_asset="stable.json"
   else
-    _api_url="https://api.github.com/repos/${_repo}/releases?per_page=20"
-    _api_json="$(curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
-      -H 'Accept: application/vnd.github+json' \
-      -H 'User-Agent: waylode-suite-installer' \
-      "$_api_url" 2>/dev/null || true)"
-    if [ -z "$_api_json" ]; then
-      die "failed to query GitHub releases for ${_repo} on channel '${_channel}'; pass --version vX.Y.Z explicitly"
+    _manifest_asset="beta.json"
+  fi
+  _manifest_url="https://github.com/${_repo}/releases/download/update-channels/${_manifest_asset}"
+  _manifest_json="$(curl -fsSL --proto '=https' --tlsv1.2 --proto-redir '=https' \
+    -H 'Accept: application/json' \
+    -H 'User-Agent: waylode-suite-installer' \
+    "$_manifest_url" 2>/dev/null || true)"
+  if [ -z "$_manifest_json" ]; then
+    if [ "$_channel" = "stable" ]; then
+      die "failed to fetch channel manifest ${_manifest_url}; retry with --channel preview or pass --version vX.Y.Z"
+    else
+      die "failed to fetch channel manifest ${_manifest_url}; pass --version vX.Y.Z explicitly"
     fi
-    _tag="$(printf '%s\n' "$_api_json" | awk '
-      BEGIN { raw = "" }
-      { raw = raw $0 "\n" }
-      END {
-        n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
-        cur_tag = ""; cur_draft = ""
-        while (i <= n) {
-          ch = substr(raw, i, 1)
-          if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
-          if (ch == "{") {
-            if (depth == 1) { cur_tag = ""; cur_draft = "" }
-            depth++; pending_key = ""; expect_val = 0; i++; continue
-          }
-          if (ch == "}") {
-            if (depth == 2) {
-              if (cur_tag != "" && cur_draft != "true") {
-                print cur_tag
-                exit 0
-              }
-              cur_tag = ""; cur_draft = ""
-            }
-            if (depth > 0) depth--
-            pending_key = ""; expect_val = 0; i++; continue
-          }
-          if (ch == "[") { depth++; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "]") { if (depth > 0) depth--; pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == ":") { expect_val = 1; i++; continue }
-          if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
-          if (ch == "\"") {
-            i++; s = ""
-            while (i <= n) {
-              c = substr(raw, i, 1)
-              if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
-              if (c == "\"") { i++; break }
-              s = s c; i++
-            }
-            if (depth == 2 && !expect_val) {
-              pending_key = s
-            } else {
-              if (depth == 2 && expect_val && pending_key == "tag_name") cur_tag = s
-              pending_key = ""; expect_val = 0
-            }
-            continue
-          }
-          tok = ""
-          while (i <= n) {
-            c = substr(raw, i, 1)
-            if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
-            tok = tok c; i++
-          }
-          if (depth == 2 && expect_val && pending_key == "draft") cur_draft = tok
-          pending_key = ""; expect_val = 0
+  fi
+  _rc=0
+  _out="$(printf '%s\n' "$_manifest_json" | awk '
+    function push_ctx(type, key) {
+      depth++
+      ctx_type[depth] = type
+      ctx_key[depth] = key
+    }
+    function pop_ctx() {
+      if (depth > 0) depth--
+    }
+    function cur_path(    j, p) {
+      p = ""
+      for (j = 1; j <= depth; j++) {
+        if (ctx_key[j] != "") {
+          p = (p == "" ? ctx_key[j] : p "." ctx_key[j])
         }
       }
-    ')"
-    if [ -z "$_tag" ]; then
-      die "no published preview release found for ${_repo}; pass --version vX.Y.Z explicitly"
+      return p
+    }
+    BEGIN { raw = "" }
+    { raw = raw $0 "\n" }
+    END {
+      n = length(raw); i = 1; depth = 0; pending_key = ""; expect_val = 0
+      version = ""; halted = ""; halt_reason = ""
+      while (i <= n) {
+        ch = substr(raw, i, 1)
+        if (ch == " " || ch == "\t" || ch == "\r" || ch == "\n") { i++; continue }
+        if (ch == "{") {
+          k = pending_key; pending_key = ""; expect_val = 0
+          push_ctx("{", k); i++; continue
+        }
+        if (ch == "}") {
+          pop_ctx(); pending_key = ""; expect_val = 0; i++; continue
+        }
+        if (ch == "[") {
+          k = pending_key; pending_key = ""; expect_val = 0
+          push_ctx("[", k); i++; continue
+        }
+        if (ch == "]") {
+          pop_ctx(); pending_key = ""; expect_val = 0; i++; continue
+        }
+        if (ch == ":") { expect_val = 1; i++; continue }
+        if (ch == ",") { pending_key = ""; expect_val = 0; i++; continue }
+        if (ch == "\"") {
+          i++; s = ""
+          while (i <= n) {
+            c = substr(raw, i, 1)
+            if (c == "\\") { i++; if (i <= n) { s = s substr(raw, i, 1); i++ }; continue }
+            if (c == "\"") { i++; break }
+            s = s c; i++
+          }
+          if (ctx_type[depth] == "{" && !expect_val) {
+            pending_key = s
+          } else {
+            p = cur_path()
+            if (p == "" && pending_key == "version") {
+              version = s
+            } else if (p == "waylode" && pending_key == "halt_reason") {
+              halt_reason = s
+            }
+            pending_key = ""; expect_val = 0
+          }
+          continue
+        }
+        tok = ""
+        while (i <= n) {
+          c = substr(raw, i, 1)
+          if (c == "," || c == "}" || c == "]" || c == " " || c == "\t" || c == "\r" || c == "\n") break
+          tok = tok c; i++
+        }
+        p = cur_path()
+        if (p == "waylode" && expect_val && pending_key == "halted") {
+          halted = tok
+        }
+        pending_key = ""; expect_val = 0
+      }
+      if (halted == "true") {
+        gsub(/[\r\n\t]+/, " ", halt_reason)
+        print halt_reason
+        exit 3
+      }
+      if (version == "") exit 2
+      print version
+    }
+  ')" || _rc=$?
+  if [ "$_rc" -eq 3 ]; then
+    if [ -n "$_out" ]; then
+      die "channel '${_channel}' is currently halted (${_out}); wait for the channel to resume or pass --version vX.Y.Z explicitly"
+    else
+      die "channel '${_channel}' is currently halted; wait for the channel to resume or pass --version vX.Y.Z explicitly"
     fi
-    printf '%s\n' "$_tag"
+  elif [ "$_rc" -ne 0 ] || [ -z "$_out" ]; then
+    if [ "$_channel" = "stable" ]; then
+      die "channel manifest ${_manifest_url} did not contain a valid version; retry with --channel preview or pass --version vX.Y.Z"
+    else
+      die "channel manifest ${_manifest_url} did not contain a valid version; pass --version vX.Y.Z explicitly"
+    fi
   fi
+  case "$_out" in
+    [0-9]*) _tag="v${_out}" ;;
+    *)      _tag="${_out}" ;;
+  esac
+  printf '%s\n' "$_tag"
 }
 
 read_local_lockfile_version() {
