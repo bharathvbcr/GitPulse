@@ -25,13 +25,14 @@ Waylode ships release signing in two deliberate phases so cryptographic updater 
    - Verifies the Ed25519 / minisign signature against the embedded `plugins.updater.pubkey`, rejecting synthetic placeholder keys, unsigned or tampered manifests, and SemVer downgrades (`UpdaterError::DowngradeRefused`).
    - In `GitPulse-labs`, enterprise `policy.json` (`updates_disabled`, `pinned_channel`, `custom_update_base_url`, and fail-closed `PolicyLoadOutcome::Rejected`) is enforced before any outbound network activity.
 
-## Phase 2 — OS Code Signing & Notarization (Deferred)
+## Phase 2: OS code signing and notarization
 
-Platform binary code signing is intentionally deferred until Apple Developer ID and Windows Authenticode certificates are provisioned:
+`.github/workflows/sign-installers.yml` signs the installers with the secrets of the `release-signing` environment. A missing or partial set stops the release.
 
-- **macOS (`src-tauri/tauri.conf.json:L62-L64` -> `bundle.macOS.signingIdentity: null`)**
-  - Provision `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY`, `APPLE_ID`, `APPLE_PASSWORD`, and `APPLE_TEAM_ID` in the `release-signing` environment.
-  - Enable `codesign` + `notarytool` stapling in the macOS bundle/signing stage.
-- **Windows (`src-tauri/tauri.conf.json:L62-L64` -> `bundle.windows.certificateThumbprint: null`)**
-  - Provision EV Authenticode or Azure Trusted Signing credentials (`WINDOWS_SIGNING_THUMBPRINT` / `AZURE_SIGNING_*`) in the `release-signing` environment.
-  - Configure `bundle.windows.signCommand` or `certificateThumbprint` + `timestampUrl`.
+- **macOS:** signs the app and DMG with a Developer ID, has Apple notarize them and the `.pkg`, and staples the tickets.
+  - Signing: `APPLE_CERTIFICATE`, `APPLE_CERTIFICATE_PASSWORD`, `APPLE_SIGNING_IDENTITY` and, for the `.pkg`, `APPLE_INSTALLER_IDENTITY`. If the installer identity is in its own `.p12`, also `APPLE_INSTALLER_CERTIFICATE` and `APPLE_INSTALLER_CERTIFICATE_PASSWORD`.
+  - Notarization: `APPLE_API_KEY` (the `.p8` text), `APPLE_API_KEY_ID` and `APPLE_API_ISSUER`; or, when none of those is set, `APPLE_ID`, `APPLE_PASSWORD` and `APPLE_TEAM_ID`. A partial API key set fails and never falls back.
+- **Windows:** the variable `WINDOWS_AUTHENTICODE` picks the mode, for releases and nightlies alike.
+  - Unset: signs with `WINDOWS_SIGNING_CERT_BASE64` and `WINDOWS_SIGNING_CERT_PASSWORD`, and requires a signature on every installer.
+  - `unsigned`: ships without a signature, checks that no installer carries even a partial one, and adds a SmartScreen notice to the release notes.
+  - Any other value fails.
