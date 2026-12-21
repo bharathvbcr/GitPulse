@@ -49,6 +49,19 @@ describe("ProductTour scroll edge", () => {
     expect(source).toContain("Install DevCouncil &amp; Manvi");
   });
 
+  it("decouples Quick Install preset from analysis_install_ready and gates analysis-only actions with prerequisite guidance", () => {
+    expect(source).toContain("analysis_install_ready");
+    expect(source).toContain('analysisInstallReady ? "analysis" : "devmap"');
+    expect(source).toContain("runInstallStack({ devcouncilPreset: quickInstallPreset })");
+    expect(source).not.toContain('runInstallStack({ devcouncilPreset: "analysis" })');
+    expect(source).toContain('runInstall("devmap", null, "devmap")');
+    expect(source).toContain("disabled={$stackState.active || $installingTool !== null || !analysisInstallReady}");
+    expect(source).toContain('data-testid="tour-analysis-prereq-note"');
+    expect(source).toContain("enables Manvi workbench runs and requires Cargo plus a local checkout");
+    expect(source).toContain("$stackState.failures");
+    expect(source).not.toContain("$stackState.failed");
+  });
+
   it("guards Quick Install and single-tool install buttons while a stack install is active", () => {
     expect(source).toContain("{#if $stackState.active || $installingTool !== null}");
     expect(source).toContain("disabled={$stackState.active || $installingTool !== null || !anyInstallable}");

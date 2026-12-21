@@ -38,11 +38,16 @@ import { describeError } from "../ui/copy/describeFailure";
 
 export type WizardStep = "explain" | "source" | "preflight" | "install" | "verify" | "connect" | "done";
 
+export interface StackInstallFailure {
+  tool: ExternalTool;
+  reason: string;
+}
+
 export interface StackInstallState {
   active: boolean;
   currentLabel: string | null;
   completed: ExternalTool[];
-  failed: { tool: ExternalTool; reason: string } | null;
+  failures: StackInstallFailure[];
 }
 
 export interface SetupWizardState {
@@ -81,7 +86,7 @@ const stackInstall = writable<StackInstallState>({
   active: false,
   currentLabel: null,
   completed: [],
-  failed: null,
+  failures: [],
 });
 /** True while a verify run is out, so the button can say so and not stack runs. */
 const verifying = writable<boolean>(false);
@@ -323,24 +328,31 @@ function needsDevcouncilComponents(
 }
 
 /**
- * Installs any missing DevCouncil components (Analysis suite by default) and Manvi
- * sequentially from Waylode setup, updating progress and running verification.
+ * Installs any missing DevCouncil components (`devmap` by default, or the
+ * optional `analysis` suite when explicitly requested and `analysis_install_ready`
+ * is true) and Manvi sequentially from Waylode setup.
+ *
+ * Non-cancellation failures are isolated per tool so a DevCouncil install
+ * failure never prevents Manvi from installing; user cancellation still stops
+ * the remaining stack immediately.
  */
 export async function runInstallStack(
   options?: { devcouncilPreset?: DevcouncilInAppPreset },
 ): Promise<boolean> {
   if (get(stackInstall).active || get(installing)) return false;
-  const preset = options?.devcouncilPreset ?? "analysis";
   stackInstall.set({
     active: true,
     currentLabel: "Checking installed tools…",
     completed: [],
-    failed: null,
+    failures: [],
   });
 
   try {
     const currentStatus = get(status) ?? (await refreshToolsStatus());
     const currentSuite = get(suite) ?? (await refreshSuiteStatus());
+    const analysisReady = Boolean(currentStatus?.devmap?.analysis_install_ready);
+    const preset: DevcouncilInAppPreset =
+      options?.devcouncilPreset === "analysis" && analysisReady ? "analysis" : "devmap";
     const needDevcouncil = needsDevcouncilComponents(currentStatus, currentSuite, preset);
     const needManvi = !currentStatus?.manvi?.installed;
 
@@ -351,17 +363,18 @@ export async function runInstallStack(
         active: false,
         currentLabel: null,
         completed: ["devmap", "manvi"],
-        failed: null,
+        failures: [],
       });
       return true;
     }
 
     const completed: ExternalTool[] = [];
+    const failures: StackInstallFailure[] = [];
     const installOne = async (
       tool: ExternalTool,
       label: string,
       toolPreset?: DevcouncilInAppPreset,
-    ): Promise<boolean> => {
+    ): Promise<"ok" | "failed" | "cancelled"> => {
       stackInstall.update((s) => ({ ...s, currentLabel: label }));
       let rung: InstallRung | null = null;
       try {
@@ -374,21 +387,24 @@ export async function runInstallStack(
         const reason = outcome?.cancelled
           ? "Cancelled."
           : (outcome?.reason ?? (outcome?.stderr || `Couldn't install ${tool}.`));
-        stackInstall.update((s) => ({ ...s, failed: { tool, reason } }));
-        return false;
+        failures.push({ tool, reason });
+        stackInstall.update((s) => ({ ...s, failures: [...failures] }));
+        return outcome?.cancelled ? "cancelled" : "failed";
       }
       completed.push(tool);
       stackInstall.update((s) => ({ ...s, completed: [...completed] }));
-      return true;
+      return "ok";
     };
 
+    let cancelled = false;
     if (needDevcouncil) {
       const label =
         preset === "analysis"
-          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep)…"
+          ? "Installing DevCouncil Analysis suite (DevMap, dcstore, dcverify, dcgrep, dcredact)…"
           : "Installing DevMap…";
-      if (!(await installOne("devmap", label, preset))) {
-        return false;
+      const result = await installOne("devmap", label, preset);
+      if (result === "cancelled") {
+        cancelled = true;
       }
     } else {
       stackInstall.update((s) => ({ ...s, currentLabel: "Verifying DevMap…" }));
@@ -397,11 +413,9 @@ export async function runInstallStack(
       stackInstall.update((s) => ({ ...s, completed: [...completed] }));
     }
 
-    if (needManvi) {
-      if (!(await installOne("manvi", "Installing Manvi (manvi)…"))) {
-        return false;
-      }
-    } else {
+    if (needManvi && !cancelled) {
+      await installOne("manvi", "Installing Manvi (manvi)…");
+    } else if (!needManvi && !cancelled) {
       stackInstall.update((s) => ({ ...s, currentLabel: "Verifying Manvi (manvi)…" }));
       await runVerify("manvi");
       completed.push("manvi");
@@ -410,7 +424,7 @@ export async function runInstallStack(
 
     await refreshToolsStatus();
     await refreshSuiteStatus();
-    return true;
+    return failures.length === 0;
   } finally {
     stackInstall.update((s) => ({ ...s, active: false, currentLabel: null }));
   }
