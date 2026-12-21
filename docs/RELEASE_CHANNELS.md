@@ -143,6 +143,16 @@ this payload.
 workflow. The job declares the environment itself, which is the documented
 pattern, but it has not been exercised here; check the first real run.
 
+### Homebrew cask
+
+This repository is the tap. When a `v*` release is published, `publish-homebrew.yml`
+refuses a DMG that is not notarized, then `scripts/homebrew-cask.mjs` writes
+`Casks/waylode.rb` and the workflow opens a pull request. Homebrew users get the version
+when you merge it. GitHub starts no checks for a pull request opened by a workflow, so
+close and reopen it to run them. It needs no secret.
+
+To run it again for a release: `gh workflow run publish-homebrew.yml -f tag=vX.Y.Z`.
+
 ## Signing key custody and rotation
 
 The public key is compiled into every install (`plugins.updater.pubkey` in
