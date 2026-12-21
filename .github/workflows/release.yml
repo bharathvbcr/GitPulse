@@ -32,7 +32,7 @@ env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
   # Keep in lockstep with ci.yml / coverage.yml / test-parallel.yml so preflight
   # tests the exact devmap and manvi commits CI verifies.
-  DEVMAP_REV: 16e0926224bb537b1d18ffaee1f6bcc63293dc6a
+  DEVMAP_REV: 9c3632cb5dec9a95a5314811867d1a1c00b60288
   MANVI_REV: 5260fa88a6c67c52204b2b6436bb780f1164a9aa
 
 jobs:
@@ -590,8 +590,14 @@ jobs:
         run: |
           set -euo pipefail
           DEVMAP_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).devmap_rev')"
+          DC_COMPAT_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).dc_compat_rev')"
           MANVI_REV="$(node -p 'JSON.parse(require("node:fs").readFileSync("sidecar-pins.json","utf8")).manvi_rev')"
+          if [ "$DC_COMPAT_REV" != "$DEVMAP_REV" ]; then
+            echo "::error::sidecar-pins.json dc_compat_rev ($DC_COMPAT_REV) differs from devmap_rev ($DEVMAP_REV)"
+            exit 1
+          fi
           echo "devmap_rev=$DEVMAP_REV" >> "$GITHUB_OUTPUT"
+          echo "dc_compat_rev=$DC_COMPAT_REV" >> "$GITHUB_OUTPUT"
           echo "manvi_rev=$MANVI_REV" >> "$GITHUB_OUTPUT"
 
       - name: Checkout DevCouncil Sidecar Sources
@@ -655,7 +661,8 @@ jobs:
             -p dc-store --bin dcstore \
             -p dc-verify --bin dcverify \
             -p dc-grep --bin dcgrep \
-            -p dc-redact-cli --bin dcredact
+            -p dc-redact-cli --bin dcredact \
+            -p dc-compat --bin dc-compat
           EXT=""
           if [ "$GOOS" = "windows" ]; then EXT=".exe"; fi
           (cd _suite_deps/DevCouncil/backend/go_orchestrator && CGO_ENABLED=0 go build -o "${RUNNER_TEMP}/devcouncil${EXT}" ./cmd/devcouncil)
@@ -701,7 +708,7 @@ jobs:
           for bin in wl wayloded waylode-mcp waylode-hook waylode-ptyd; do
             cp "src-tauri/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
-          for bin in devmap dcstore dcverify dcgrep dcredact; do
+          for bin in devmap dcstore dcverify dcgrep dcredact dc-compat; do
             cp "_suite_deps/DevCouncil/rust/target/${TARGET}/release/${bin}${EXT}" "${STAGE_DIR}/${bin}${EXT}"
           done
           cp "${RUNNER_TEMP}/devcouncil${EXT}" "${STAGE_DIR}/devcouncil${EXT}"
@@ -709,7 +716,7 @@ jobs:
           cp "${RUNNER_TEMP}/anthropic-account${EXT}" "${STAGE_DIR}/anthropic-account${EXT}"
           cp "_suite_deps/Manvi/native/target/${TARGET}/release/manvi-desktop${EXT}" "${STAGE_DIR}/manvi-desktop${EXT}"
 
-          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact manvi manvi-desktop anthropic-account)
+          expected=(wl wayloded waylode-mcp waylode-hook waylode-ptyd devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat manvi manvi-desktop anthropic-account)
           for bin in "${expected[@]}"; do
             test -f "${STAGE_DIR}/${bin}${EXT}" || { echo "::error::Missing suite binary ${bin}${EXT}"; exit 1; }
           done

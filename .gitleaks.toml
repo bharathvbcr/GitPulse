@@ -1,0 +1,10 @@
+title = "GitPulse Gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allow SHA-256 file integrity digests in the vendored crate manifest"
+paths = [
+  '''^src-tauri/vendored/VENDOR\.json$''',
+]

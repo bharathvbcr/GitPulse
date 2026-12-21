@@ -1517,6 +1517,16 @@
           "type": "string",
           "required": true
         },
+        "reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "retry_after_ms": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
         "retryable": {
           "type": "boolean",
           "required": false,
@@ -2283,9 +2293,34 @@
                 "type": "string",
                 "required": true
               },
+              "forge_offload_status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "message": {
                 "type": "string",
                 "required": true
+              },
+              "reasons": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "recommended_flags": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "recommended_max_parallel": {
                 "type": "integer",
@@ -2304,6 +2339,11 @@
             }
           }
         },
+        "forge_offload_status": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "hint": {
           "type": "string",
           "required": false,
@@ -2312,6 +2352,26 @@
         "pause_new_launches": {
           "type": "boolean",
           "required": true
+        },
+        "reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "tier": {
           "type": "string",
@@ -2348,9 +2408,34 @@
                 "type": "string",
                 "required": true
               },
+              "forge_offload_status": {
+                "type": "string",
+                "required": false,
+                "omitempty": true
+              },
               "message": {
                 "type": "string",
                 "required": true
+              },
+              "reasons": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
+              },
+              "recommended_flags": {
+                "type": "array",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "items": {
+                  "type": "string",
+                  "required": false
+                }
               },
               "recommended_max_parallel": {
                 "type": "integer",
@@ -2669,6 +2754,11 @@
           "required": false,
           "omitempty": true
         },
+        "forge_offload_status": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "idle_deadline": {
           "type": "integer",
           "required": false,
@@ -2752,6 +2842,26 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "resource_tier": {
           "type": "string",
@@ -3615,6 +3725,63 @@
                 "required": false,
                 "omitempty": true
               },
+              "resource_advisory": {
+                "type": "object",
+                "required": false,
+                "omitempty": true,
+                "nullable": true,
+                "fields": {
+                  "codes": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "forge_offload_status": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "message": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "reasons": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "recommended_flags": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "recommended_max_parallel": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "tier": {
+                    "type": "string",
+                    "required": true
+                  }
+                }
+              },
               "status": {
                 "type": "string",
                 "required": false,
@@ -3680,6 +3847,11 @@
           }
         },
         "exit_error": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
+        "forge_offload_status": {
           "type": "string",
           "required": false,
           "omitempty": true
@@ -3757,6 +3929,26 @@
           "type": "string",
           "required": false,
           "omitempty": true
+        },
+        "resource_reasons": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
+        },
+        "resource_recommended_flags": {
+          "type": "array",
+          "required": false,
+          "omitempty": true,
+          "nullable": true,
+          "items": {
+            "type": "string",
+            "required": false
+          }
         },
         "resource_tier": {
           "type": "string",
@@ -4425,6 +4617,17 @@
         "head_sha": {
           "type": "string",
           "required": true
+        },
+        "lappi_mode": {
+          "type": "string",
+          "required": false,
+          "omitempty": true,
+          "enum": [
+            "off",
+            "shadow",
+            "enforce",
+            "local-only"
+          ]
         },
         "lappi_shadow": {
           "type": "boolean",
@@ -5560,8 +5763,9 @@
                   }
                 },
                 "walk_incomplete": {
-                  "type": "boolean",
-                  "required": true
+                  "type": "string",
+                  "required": true,
+                  "nullable": true
                 }
               }
             },
@@ -6020,8 +6224,9 @@
                       }
                     },
                     "walk_incomplete": {
-                      "type": "boolean",
-                      "required": true
+                      "type": "string",
+                      "required": true,
+                      "nullable": true
                     }
                   }
                 },
@@ -6395,6 +6600,421 @@
               "type": "string",
               "required": false,
               "omitempty": true
+            },
+            "merge_queue_external_scope": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "merge_queue_labels": {
+              "type": "map",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "merge_queue_plan": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "base_head_sha": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "compatible_batches": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "batch_index": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "max_risk_score": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "targets": {
+                        "type": "array",
+                        "required": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "total_risk_score": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "conflict_matrix": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "added_path_collisions": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "caller_callee_edges": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "callee_file": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "callee_symbol": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "caller_file": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "caller_symbol": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "caller_callee_links": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "dependency_direction": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "direct_symbol_overlap": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "direct_symbols": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "object",
+                          "required": false,
+                          "fields": {
+                            "file_path": {
+                              "type": "string",
+                              "required": true
+                            },
+                            "qualified_name": {
+                              "type": "string",
+                              "required": true
+                            }
+                          }
+                        }
+                      },
+                      "git_merge_tree_conflict": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "merge_tree_paths": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "path_add_add_collisions": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "relation": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "target_a": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "target_b": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "csr_generation": {
+                  "type": "integer",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true
+                },
+                "csr_graph_available": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "degraded_reason": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "diagnostic_note": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "has_conflicts": {
+                  "type": "boolean",
+                  "required": true,
+                  "nullable": true
+                },
+                "index_state": {
+                  "type": "string",
+                  "required": false,
+                  "omitempty": true
+                },
+                "recommended_order": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "string",
+                    "required": false
+                  }
+                },
+                "recovery_action": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "command": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "summary": {
+                      "type": "string",
+                      "required": true
+                    }
+                  }
+                },
+                "repository": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "resolved_from": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "root": {
+                      "type": "string",
+                      "required": true
+                    },
+                    "store": {
+                      "type": "string",
+                      "required": true,
+                      "nullable": true
+                    }
+                  }
+                },
+                "source_freshness": {
+                  "type": "object",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "fields": {
+                    "fresh": {
+                      "type": "boolean",
+                      "required": true,
+                      "nullable": true
+                    },
+                    "generation_id": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true
+                    },
+                    "reason": {
+                      "type": "string",
+                      "required": false,
+                      "omitempty": true
+                    },
+                    "verified_age_ms": {
+                      "type": "integer",
+                      "required": false,
+                      "omitempty": true,
+                      "nullable": true
+                    }
+                  }
+                },
+                "status": {
+                  "type": "string",
+                  "required": true
+                },
+                "targets": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "batch_index": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "blast_radius": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "conflict_degree": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "hot_file_overlap": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "merge_base": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "rank": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "risk_score": {
+                        "type": "integer",
+                        "required": true
+                      },
+                      "risk_tier": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "target": {
+                        "type": "string",
+                        "required": true
+                      },
+                      "touched_symbols": {
+                        "type": "integer",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "targets_analyzed": {
+                  "type": "integer",
+                  "required": true
+                },
+                "targets_requested": {
+                  "type": "integer",
+                  "required": true
+                },
+                "truncated": {
+                  "type": "boolean",
+                  "required": true
+                },
+                "verified": {
+                  "type": "boolean",
+                  "required": true
+                }
+              }
+            },
+            "merge_tree": {
+              "type": "object",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "fields": {
+                "conflict_count": {
+                  "type": "integer",
+                  "required": true
+                },
+                "results": {
+                  "type": "array",
+                  "required": false,
+                  "omitempty": true,
+                  "nullable": true,
+                  "items": {
+                    "type": "object",
+                    "required": false,
+                    "fields": {
+                      "conflict_paths": {
+                        "type": "array",
+                        "required": false,
+                        "omitempty": true,
+                        "nullable": true,
+                        "items": {
+                          "type": "string",
+                          "required": false
+                        }
+                      },
+                      "error": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "has_conflict": {
+                        "type": "boolean",
+                        "required": true
+                      },
+                      "head_sha": {
+                        "type": "string",
+                        "required": false,
+                        "omitempty": true
+                      },
+                      "ref": {
+                        "type": "string",
+                        "required": true
+                      }
+                    }
+                  }
+                },
+                "scope": {
+                  "type": "string",
+                  "required": true
+                },
+                "siblings_checked": {
+                  "type": "integer",
+                  "required": true
+                }
+              }
             },
             "mode": {
               "type": "string",
@@ -7796,6 +8416,16 @@
               "type": "string",
               "required": true
             },
+            "reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
+            "retry_after_ms": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
             "retryable": {
               "type": "boolean",
               "required": false,
@@ -8250,6 +8880,11 @@
               "required": false,
               "omitempty": true
             },
+            "forge_offload_status": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "idle_deadline": {
               "type": "integer",
               "required": false,
@@ -8333,6 +8968,26 @@
               "type": "string",
               "required": false,
               "omitempty": true
+            },
+            "resource_reasons": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
+            },
+            "resource_recommended_flags": {
+              "type": "array",
+              "required": false,
+              "omitempty": true,
+              "nullable": true,
+              "items": {
+                "type": "string",
+                "required": false
+              }
             },
             "resource_tier": {
               "type": "string",
@@ -8542,6 +9197,11 @@
                     "required": false,
                     "omitempty": true
                   },
+                  "forge_offload_status": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "idle_deadline": {
                     "type": "integer",
                     "required": false,
@@ -8625,6 +9285,26 @@
                     "type": "string",
                     "required": false,
                     "omitempty": true
+                  },
+                  "resource_reasons": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
+                  },
+                  "resource_recommended_flags": {
+                    "type": "array",
+                    "required": false,
+                    "omitempty": true,
+                    "nullable": true,
+                    "items": {
+                      "type": "string",
+                      "required": false
+                    }
                   },
                   "resource_tier": {
                     "type": "string",

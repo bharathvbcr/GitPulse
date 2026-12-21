@@ -175,7 +175,7 @@
   </div>
 
   {#if view.error}
-    <div class="flex items-center gap-1.5 text-micro text-danger">
+    <div role="alert" class="flex items-center gap-1.5 text-micro text-danger">
       <AlertTriangle size={12} class="shrink-0" />
       <span>{view.error}</span>
     </div>

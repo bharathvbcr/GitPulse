@@ -7,6 +7,41 @@
     ConflictDocument,
     ConflictResolutionChoice,
   } from "../diff/conflict";
+  import type {
+    AutoResolveAllOutcome,
+    AutoResolveAllRequest,
+    ResolutionTier,
+  } from "../diff/conflictSession";
+
+  export function resolutionTierLabel(tier: ResolutionTier | null): string {
+    switch (tier) {
+      case "Tier1Imports": return "Tier 1 · Imports";
+      case "Tier1ManifestJson": return "Tier 1 · JSON manifest";
+      case "Tier1ManifestToml": return "Tier 1 · TOML manifest";
+      case "Tier1Lockfile": return "Tier 1 · Lockfile";
+      case "Tier2DevMapSymbolDisjoint": return "Tier 2 · DevMap symbols";
+      default: return "Manual review";
+    }
+  }
+
+  /** Builds a guarded batch apply request carrying every resolved file's preview revision token. */
+  export function buildAutoResolveApplyRequest(
+    preview: AutoResolveAllOutcome,
+  ): AutoResolveAllRequest {
+    return {
+      apply: true,
+      expected_revisions: preview.files
+        .filter((file) => file.resolved)
+        .map((file) => ({ file_path: file.file_path, revision: file.revision })),
+    };
+  }
+
+  export function summarizeAutoResolveOutcome(outcome: AutoResolveAllOutcome): string {
+    if (outcome.apply) {
+      return `${outcome.applied_count} of ${outcome.resolved_count} resolved file${outcome.resolved_count === 1 ? "" : "s"} staged · ${outcome.unresolved_count} remaining for manual review`;
+    }
+    return `${outcome.resolved_count} of ${outcome.total_conflicted} conflicted file${outcome.total_conflicted === 1 ? "" : "s"} deterministically resolvable · ${outcome.unresolved_count} require manual review`;
+  }
 
   export interface ConflictCustomDraft {
     value: string;
@@ -127,6 +162,7 @@
   import { LAYERS } from "../ui/layers";
   import OperationBanner from "./OperationBanner.svelte";
   import { createAsyncGuard, type AsyncGuard } from "../async/guard";
+  import { repoScope } from "../repos/repoScope.svelte";
   import { formatError } from "../ui/formatError";
   import { reportPanelError } from "../diagnostics/report";
   import {
@@ -136,6 +172,9 @@
     loadConflictProposal,
     buildResolvedProposalTree,
     landResolvedProposal,
+    autoResolveConflict,
+    autoResolveAllConflicts,
+    type AutoResolveFilePreview,
     getMergetoolConfig,
     launchMergetool,
     bulkResolveConflicts,
@@ -217,6 +256,106 @@
   let reviewError = $state<string | null>(null);
   let reviewLoading = $state(false);
   let reviewGuard: AsyncGuard | null = null;
+  let autoResolveLoading = $state(false);
+  let autoResolveApplying = $state(false);
+  let autoResolveError = $state<string | null>(null);
+  let autoResolveReport = $state.raw<AutoResolveAllOutcome | null>(null);
+  let singleAutoPreview = $state.raw<AutoResolveFilePreview | null>(null);
+  let singleAutoLoading = $state(false);
+
+  async function previewAutoResolveAll() {
+    const repo = $repoStore.currentPath;
+    if (!repo || isSaving || autoResolveLoading || autoResolveApplying) return;
+    autoResolveLoading = true;
+    autoResolveError = null;
+    try {
+      autoResolveReport = await autoResolveAllConflicts(repo, {
+        apply: false,
+        expected_revisions: [],
+      });
+    } catch (error) {
+      autoResolveError = formatError(error);
+    } finally {
+      autoResolveLoading = false;
+    }
+  }
+
+  async function confirmAutoResolveAll() {
+    const repo = $repoStore.currentPath;
+    const preview = autoResolveReport;
+    if (!repo || !preview || preview.apply || preview.resolved_count === 0) return;
+    if (isSaving || autoResolveApplying) return;
+    autoResolveApplying = true;
+    autoResolveError = null;
+    try {
+      const request = buildAutoResolveApplyRequest(preview);
+      const outcome = await autoResolveAllConflicts(repo, request);
+      if (outcome.policy) harnessStore.recordVerdict(outcome.policy, repo);
+      harnessStore.recordAction({
+        repoPath: repo,
+        kind: "resolve",
+        label: `Auto-resolve ${outcome.applied_count}/${outcome.resolved_count} files`,
+        ok: outcome.stopped_on_error === null,
+      });
+      autoResolveReport = outcome;
+      if (outcome.stopped_on_error) {
+        autoResolveError = outcome.stopped_on_error;
+      }
+      await repoStore.refresh(repo);
+    } catch (error) {
+      harnessStore.recordAction({ repoPath: repo, kind: "resolve", label: "Auto-resolve all", ok: false });
+      autoResolveError = formatError(error);
+    } finally {
+      autoResolveApplying = false;
+    }
+  }
+
+  async function previewAutoResolveCurrentFile() {
+    const repo = $repoStore.currentPath;
+    const file = selectedFile;
+    if (!repo || !file || isSaving || singleAutoLoading) return;
+    singleAutoLoading = true;
+    saveError = null;
+    try {
+      singleAutoPreview = await autoResolveConflict(repo, file);
+    } catch (error) {
+      saveError = formatError(error);
+    } finally {
+      singleAutoLoading = false;
+    }
+  }
+
+  async function applySingleAutoResolve() {
+    const repo = $repoStore.currentPath;
+    const preview = singleAutoPreview;
+    if (!repo || !preview || !preview.resolved || preview.resolved_text === null || isSaving) return;
+    isSaving = true;
+    saveError = null;
+    try {
+      const request: ConflictSaveRequest = {
+        file_path: preview.file_path,
+        revision: preview.revision,
+        choice: { Content: preview.resolved_text },
+      };
+      const result = await editorFileSaveQueue.run(fileSaveKey(repo, preview.file_path), async () => {
+        const guarded = await invoke<Guarded<ConflictSaveOutcome>>("cmd_save_conflict", { repoPath: repo, request });
+        harnessStore.recordVerdict(guarded.policy, repo);
+        harnessStore.recordAction({ repoPath: repo, kind: "resolve", label: preview.file_path, ok: guarded.output.staged });
+        return guarded.output;
+      });
+      if (result.staged) {
+        singleAutoPreview = null;
+      } else {
+        saveError = result.message;
+      }
+      await repoStore.refresh(repo);
+    } catch (error) {
+      saveError = formatError(error);
+    } finally {
+      isSaving = false;
+    }
+  }
+
   let mergetoolConfig = $state<MergetoolConfig>({ configured: false, tool: null });
   let isLaunchingMergetool = $state(false);
   let mergetoolNotice = $state<string | null>(null);
@@ -311,6 +450,7 @@
   });
   $effect(() => () => {
     loadGuard?.cancel(); previewGuard?.cancel(); saveGuard?.cancel(); reviewGuard?.cancel(); mergetoolGuard?.cancel();
+    proposalLoadGuard?.cancel(); proposalListGuard?.cancel();
     for (const timer of customTimers.values()) clearTimeout(timer);
     conflictSessions.flush();
   });
@@ -626,22 +766,26 @@
   let resolvedProposalTree = $state<ResolvedProposalTree | null>(null);
   let landedProposal = $state<ResolvedProposalLandOutcome | null>(null);
   let proposalLoadGuard: AsyncGuard | null = null;
+  let proposalListGuard: AsyncGuard | null = null;
 
   async function refreshProposalRefs(surfaceError = false) {
     const repo = $currentRepoPath;
+    proposalListGuard?.cancel();
     if (!repo) {
       proposalItems = [];
       return;
     }
+    const guard = createAsyncGuard();
+    proposalListGuard = guard;
     try {
       const report = await listConflictProposals(repo);
-      if ($currentRepoPath !== repo) return;
+      if (!guard.isLive() || $currentRepoPath !== repo) return;
       proposalItems = report.proposals ?? [];
       if (!selectedProposalRef && proposalItems.length > 0) {
         selectedProposalRef = proposalItems[0].ref_name;
       }
     } catch (e) {
-      if (surfaceError && $currentRepoPath === repo) {
+      if (surfaceError && guard.isLive() && $currentRepoPath === repo) {
         proposalError = formatError(e);
       }
     }
@@ -758,14 +902,25 @@
     }
   }
 
+  repoScope(() => $currentRepoPath, () => {
+    proposalLoadGuard?.cancel();
+    proposalListGuard?.cancel();
+    proposalLoading = false;
+    proposalItems = [];
+    selectedProposalRef = "";
+    proposalSnapshot = null;
+    proposalTargetBranch = "";
+    proposalChoices = {};
+    proposalError = null;
+    resolvedProposalTree = null;
+    landedProposal = null;
+  });
+
   $effect(() => {
     void reviewedRepository;
     untrack(() => {
       reviewGuard?.cancel(); reviewPath = null; reviewDiff = null; reviewError = null; reviewLoading = false;
       recoveryFile = null; recoveryVersion = 0;
-      proposalLoadGuard?.cancel(); proposalLoading = false;
-      proposalItems = []; selectedProposalRef = ""; proposalSnapshot = null; proposalTargetBranch = "";
-      proposalChoices = {}; proposalError = null; resolvedProposalTree = null; landedProposal = null;
       void refreshProposalRefs(false);
     });
   });
@@ -1027,6 +1182,10 @@
             <ExternalLink size={13} />Open in external merge tool
           </button>
           <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || isLoading} onclick={() => retryRevision += 1} title="Re-read and compare the source; retains previous drafts">Refresh source</button>
+          <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || autoResolveLoading || autoResolveApplying || conflictedFiles.length === 0} onclick={previewAutoResolveAll} title="Preview deterministic Tier 1 and Tier 2 auto-resolution across all conflicted files">
+            {#if autoResolveLoading}<Loader2 size={13} class="animate-spin" />{/if}
+            {autoResolveLoading ? "Scanning conflicts…" : "Auto-resolve all"}
+          </button>
           <button onclick={saveResolved} disabled={!canSave}
             class="gp-btn shrink-0" data-variant="success" data-size="md" title={hasUnresolved ? "Resolve every block in this file before saving" : "Write the resolved file and stage it"}>
             {#if isSaving}<Loader2 size={14} class="animate-spin" />{:else}<Check size={14} />{/if}
@@ -1039,6 +1198,69 @@
         {#if bulkNotice}<div class="source-notice" role="status" data-testid="bulk-notice"><span>{bulkNotice}</span></div>{/if}
         {#if mergetoolNotice}<div class="source-notice" role="status" data-testid="mergetool-notice"><span>{mergetoolNotice}</span></div>{/if}
         {#if sourceNotice}<div class="source-notice" role="status"><AlertTriangle size={14} /><span>{sourceNotice}</span></div>{/if}
+        {#if autoResolveError}<div class="error-notice" role="alert"><AlertTriangle size={14} /><span>{autoResolveError}</span></div>{/if}
+        {#if singleAutoPreview}
+          <section class="auto-resolve-review" aria-label="Single-file auto-resolve preview">
+            <div class="auto-resolve-header">
+              <div>
+                <strong>{singleAutoPreview.file_path}</strong>
+                {#if singleAutoPreview.resolved}
+                  <span class="tier-badge">{resolutionTierLabel(singleAutoPreview.tier)}</span>
+                {:else}
+                  <span class="tier-badge unresolved">Fail-closed</span>
+                {/if}
+              </div>
+              <div class="auto-resolve-actions">
+                {#if singleAutoPreview.resolved && singleAutoPreview.resolved_text !== null}
+                  <button class="gp-btn" data-variant="success" data-size="sm" disabled={isSaving} onclick={applySingleAutoResolve}>Apply & stage file</button>
+                {/if}
+                <button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => singleAutoPreview = null}>Dismiss</button>
+              </div>
+            </div>
+            {#if singleAutoPreview.resolved && singleAutoPreview.resolved_text !== null}
+              <pre class="source-code auto-resolve-preview-code">{singleAutoPreview.resolved_text}</pre>
+            {:else if singleAutoPreview.reason}
+              <p class="auto-resolve-reason">{singleAutoPreview.reason}</p>
+            {/if}
+          </section>
+        {/if}
+        {#if autoResolveReport}
+          <section class="auto-resolve-review" aria-label="Batch auto-resolve review">
+            <div class="auto-resolve-header">
+              <div>
+                <strong>Auto-resolve summary</strong>
+                <span class="auto-resolve-summary">{summarizeAutoResolveOutcome(autoResolveReport)}</span>
+              </div>
+              <div class="auto-resolve-actions">
+                {#if !autoResolveReport.apply && autoResolveReport.resolved_count > 0}
+                  <button class="gp-btn" data-variant="success" data-size="sm" disabled={autoResolveApplying || isSaving} onclick={confirmAutoResolveAll}>
+                    {#if autoResolveApplying}<Loader2 size={13} class="animate-spin" />{/if}
+                    {autoResolveApplying ? "Applying & staging…" : `Confirm & stage ${autoResolveReport.resolved_count} resolved file${autoResolveReport.resolved_count === 1 ? "" : "s"}`}
+                  </button>
+                {/if}
+                <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={autoResolveApplying} onclick={() => { autoResolveReport = null; autoResolveError = null; }}>Dismiss</button>
+              </div>
+            </div>
+            <ul class="auto-resolve-list">
+              {#each autoResolveReport.files as entry (entry.file_path)}
+                <li class="auto-resolve-row" class:is-unresolved={!entry.resolved}>
+                  <span class="auto-resolve-path">{entry.file_path}</span>
+                  {#if entry.resolved}
+                    <span class="tier-badge">{resolutionTierLabel(entry.tier)}</span>
+                    {#if entry.staged}
+                      <span class="auto-resolve-state staged">Staged</span>
+                    {:else if entry.reason}
+                      <span class="auto-resolve-reason">{entry.reason}</span>
+                    {/if}
+                  {:else}
+                    <span class="tier-badge unresolved">Unresolved</span>
+                    <span class="auto-resolve-reason">{entry.reason ?? "Requires manual resolution"}</span>
+                  {/if}
+                </li>
+              {/each}
+            </ul>
+          </section>
+        {/if}
         {#if draft && !isLoading && !loadError}
           <div class="whole-file-actions">
             {#if hasResolution(draft)}<button class="gp-btn" data-variant="ghost" data-size="sm" onclick={() => draft && copyRecovery({ snapshot: draft.snapshot, state: draft.state })}>Copy current draft</button>{/if}
@@ -1087,6 +1309,8 @@
             <button class="gp-btn" data-variant="ghost" data-size="sm" disabled={isSaving || !draft?.redo.length} onclick={() => travel("redo")}>Redo</button>
             <details class="bulk-actions"><summary>Resolve all…</summary><div class="bulk-menu gp-menu" style="z-index: {LAYERS.STICKY}">
               <p>Applies to unresolved blocks. Existing choices are preserved.</p>
+              <button class="gp-menu-item" disabled={isSaving || singleAutoLoading} onclick={previewAutoResolveCurrentFile}>Auto-resolve this file (preview)</button>
+              <button class="gp-menu-item" disabled={isSaving || autoResolveLoading || autoResolveApplying} onclick={previewAutoResolveAll}>Auto-resolve all conflicted files…</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptOurs")}>Accept all current (ours)</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("AcceptTheirs")}>Accept all incoming (theirs)</button>
               <button class="gp-menu-item" disabled={isSaving} onclick={() => resolveAll("Unresolved")}>Reset all choices</button>
@@ -1245,6 +1469,19 @@
   .source-notice { color: rgb(var(--c-text-muted)); }
   .preview-state { display: flex; align-items: center; gap: 8px; padding: 22px 16px; font-size: var(--text-meta); color: rgb(var(--c-text-muted)); }
   .rebase-note { font-size: var(--text-micro); padding: 9px 18px; background: rgb(var(--c-accent) / .06); color: rgb(var(--c-text-muted)); line-height: 1.6; }
+  .auto-resolve-review { margin: 10px 14px; padding: 12px 14px; border: 1px solid var(--gp-edge); border-radius: var(--gp-r-md); background: rgb(var(--c-surface) / .65); font-size: var(--text-meta); }
+  .auto-resolve-header { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 10px; margin-bottom: 10px; }
+  .auto-resolve-header > div { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
+  .auto-resolve-summary { color: rgb(var(--c-text-muted)); font-size: var(--text-micro); }
+  .auto-resolve-actions { display: flex; align-items: center; gap: 8px; }
+  .auto-resolve-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; max-height: 220px; overflow: auto; }
+  .auto-resolve-row { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; padding: 6px 8px; border-radius: var(--gp-r-sm); background: rgb(var(--c-surface-hover) / .35); }
+  .auto-resolve-path { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; font-size: var(--text-micro); }
+  .tier-badge { display: inline-flex; align-items: center; padding: 2px 7px; border-radius: var(--gp-r-full); font-size: var(--text-micro); font-weight: 500; color: rgb(var(--c-accent)); background: rgb(var(--c-accent) / .12); }
+  .tier-badge.unresolved { color: rgb(var(--c-warn)); background: rgb(var(--c-warn) / .14); }
+  .auto-resolve-state.staged { font-size: var(--text-micro); color: rgb(var(--c-accent)); font-weight: 500; }
+  .auto-resolve-reason { font-size: var(--text-micro); color: rgb(var(--c-text-muted)); }
+  .auto-resolve-preview-code { max-height: 180px; border-radius: var(--gp-r-sm); background: rgb(var(--c-bg) / .55); }
   @container (max-width: 1150px) {
     .file-rail { width: 178px; }
     .editor-panes { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(150px, 1fr) minmax(150px, 32%); }

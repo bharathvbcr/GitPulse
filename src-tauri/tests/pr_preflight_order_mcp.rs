@@ -257,3 +257,385 @@ fn mcp_pr_preflight_executes_locally_and_pr_merge_refuses_untrusted_repo() {
         "waylode_pr_merge must refuse untrusted repo; got {merge_resp}"
     );
 }
+
+#[test]
+fn mcp_advertises_pr_orchestration_tools_and_runs_local_pipeline() {
+    let (_dir, repo) = init_temp_repo();
+
+    // Create PR #10 and identical-patch duplicate PR #11, plus independent PR #12.
+    git(&repo, &["checkout", "-b", "pr-10"]);
+    std::fs::write(repo.join("dup.txt"), "same change\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "PR 10 change"]);
+    let sha10 = git(&repo, &["rev-parse", "HEAD"]);
+
+    git(&repo, &["checkout", "main"]);
+    git(&repo, &["checkout", "-b", "pr-11"]);
+    std::fs::write(repo.join("dup.txt"), "same change\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "PR 11 duplicate change"]);
+    let sha11 = git(&repo, &["rev-parse", "HEAD"]);
+
+    git(&repo, &["checkout", "main"]);
+    git(&repo, &["checkout", "-b", "pr-12"]);
+    std::fs::write(repo.join("other.txt"), "independent change\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "PR 12 independent change"]);
+    let sha12 = git(&repo, &["rev-parse", "HEAD"]);
+
+    git(&repo, &["checkout", "main"]);
+    git(&repo, &["update-ref", "refs/waylode/pr/10/head", &sha10]);
+    git(&repo, &["update-ref", "refs/waylode/pr/11/head", &sha11]);
+    git(&repo, &["update-ref", "refs/waylode/pr/12/head", &sha12]);
+
+    let responses = call_mcp_stdio(&[
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": "2024-11-05",
+                "capabilities": {},
+                "clientInfo": { "name": "test", "version": "1.0" }
+            }
+        }),
+        json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }),
+        json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/list", "params": {} }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "tools/call",
+            "params": {
+                "name": "waylode_pr_list_refs",
+                "arguments": { "repo_path": repo.to_str().unwrap() }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "tools/call",
+            "params": {
+                "name": "waylode_pr_cluster",
+                "arguments": { "repo_path": repo.to_str().unwrap() }
+            }
+        }),
+        json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "tools/call",
+            "params": {
+                "name": "waylode_pr_plan_dry_run",
+                "arguments": { "repo_path": repo.to_str().unwrap() }
+            }
+        }),
+    ]);
+
+    let tools = responses
+        .iter()
+        .find(|r| r.get("id") == Some(&json!(2)))
+        .expect("tools/list response")["result"]["tools"]
+        .as_array()
+        .expect("tools array");
+
+    for name in [
+        "waylode_pr_list_refs",
+        "waylode_pr_cluster",
+        "waylode_pr_plan_dry_run",
+    ] {
+        let tool = tools
+            .iter()
+            .find(|t| t["name"] == name)
+            .unwrap_or_else(|| panic!("missing tool {name}"));
+        assert_eq!(tool["annotations"]["readOnlyHint"], json!(true), "{name}");
+    }
+    let sync_tool = tools
+        .iter()
+        .find(|t| t["name"] == "waylode_pr_sync")
+        .expect("waylode_pr_sync");
+    assert_eq!(sync_tool["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(sync_tool["annotations"]["destructiveHint"], json!(false));
+
+    let exec_tool = tools
+        .iter()
+        .find(|t| t["name"] == "waylode_pr_execute_plan")
+        .expect("waylode_pr_execute_plan");
+    assert_eq!(exec_tool["annotations"]["readOnlyHint"], json!(false));
+    assert_eq!(exec_tool["annotations"]["destructiveHint"], json!(true));
+
+    let snapshot: Value =
+        serde_json::from_str(include_str!("../src/mcp/tool_input_schemas.snapshot.json")).unwrap();
+    for name in [
+        "waylode_pr_sync",
+        "waylode_pr_list_refs",
+        "waylode_pr_cluster",
+        "waylode_pr_plan_dry_run",
+        "waylode_pr_execute_plan",
+    ] {
+        let live = tools.iter().find(|t| t["name"] == name).unwrap();
+        assert_eq!(
+            live["inputSchema"], snapshot[name],
+            "schema snapshot mismatch for {name}"
+        );
+    }
+
+    let list_payload: Value = serde_json::from_str(
+        responses
+            .iter()
+            .find(|r| r.get("id") == Some(&json!(3)))
+            .unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(list_payload["total"], json!(3));
+
+    let cluster_payload: Value = serde_json::from_str(
+        responses
+            .iter()
+            .find(|r| r.get("id") == Some(&json!(4)))
+            .unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(cluster_payload["duplicate_count"], json!(1));
+    assert_eq!(cluster_payload["unique_clusters"], json!(2));
+
+    let plan_payload: Value = serde_json::from_str(
+        responses
+            .iter()
+            .find(|r| r.get("id") == Some(&json!(5)))
+            .unwrap()["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(plan_payload["ready_to_merge"], json!(2));
+    assert_eq!(plan_payload["duplicate_closures"], json!(1));
+    assert_eq!(
+        plan_payload["plan_hash"].as_str().unwrap_or_default().len(),
+        64
+    );
+}
+
+#[test]
+fn pr_coordinator_gate_policy_blocks_and_allows_with_override_and_policy_file() {
+    use waylode_lib::github::pr_coordinator::{
+        evaluate_preflight_gate, load_repo_gate_policy, PrGateAction, PrGatePolicy,
+    };
+    use waylode_lib::github::pr_preflight::{
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability, PrPreflightReport,
+    };
+    use waylode_lib::github::PullRequestCheckRun;
+
+    let report = PrPreflightReport {
+        verdict: "blocked".into(),
+        number: Some(42),
+        head_ref: "feat/x".into(),
+        base_ref: "main".into(),
+        head_oid: "head222".into(),
+        base_oid: "base111".into(),
+        working_tree_clean: true,
+        dirty_files_count: 0,
+        ci_note: PrPreflightCiNote {
+            status: "failed".into(),
+            verdict: Some("fail".into()),
+            checked_by: Some("ci_local".into()),
+            verified_at: Some(1_776_643_200),
+            reason: Some("unit tests failed".into()),
+        },
+        mergeability: PrPreflightMergeability {
+            state: "conflict".into(),
+            conflict_paths: vec!["src/lib.rs".into()],
+            conflict_paths_total: 1,
+            reason: None,
+        },
+        collision_radar: PrPreflightCollisionRadar {
+            state: "clean".into(),
+            odb_conflicts: 0,
+            claim_conflicts: 0,
+            semantic_conflicts: 0,
+            conflict_paths: vec![],
+            truncated: false,
+            reason: None,
+        },
+        devmap_blast: PrPreflightDevmapBlast {
+            available: false,
+            changed_files_count: 0,
+            total_impacted: 0,
+            affected_tests_count: 0,
+            truncated: false,
+            reason: None,
+        },
+        ci_status: "failure".into(),
+        failing_checks: vec![PullRequestCheckRun {
+            name: "cargo test".into(),
+            workflow_name: "CI".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            bucket: "fail".into(),
+            details_url: "https://github.com/org/repo/actions/runs/1/job/777".into(),
+            check_run_id: Some(777),
+        }],
+        pending_checks: vec![],
+        warnings: vec![],
+        blockers: vec!["Local merge-tree detected 1 conflicting path(s) against main".into()],
+    };
+
+    let policy = PrGatePolicy::default();
+    let merge_action = PrGateAction::Merge {
+        number: 42,
+        expected_head_oid: "head111".into(),
+    };
+
+    // Fail-closed default policy must reject without override.
+    let err = evaluate_preflight_gate(&report, &policy, &merge_action, false, None).unwrap_err();
+    let msg = err.into_message();
+    assert!(msg.contains("stale"), "expected stale blocker: {msg}");
+    assert!(msg.contains("conflict"), "expected conflict blocker: {msg}");
+    assert!(
+        msg.contains("cargo test"),
+        "expected failing CI blocker: {msg}"
+    );
+    assert!(
+        msg.contains("ci_local"),
+        "expected failed ci_local blocker: {msg}"
+    );
+
+    // Explicit override succeeds and records reason.
+    let eval = evaluate_preflight_gate(
+        &report,
+        &policy,
+        &merge_action,
+        true,
+        Some("emergency hotfix"),
+    )
+    .unwrap();
+    assert!(eval.allowed);
+    assert!(eval.overridden);
+    assert_eq!(eval.override_reason.as_deref(), Some("emergency hotfix"));
+
+    // Per-repo policy file with allow_draft_pr_bypass & advisory_ci_local.
+    let dir = tempfile::tempdir().unwrap();
+    let cfg_dir = dir.path().join(".gitpulse");
+    std::fs::create_dir_all(&cfg_dir).unwrap();
+    std::fs::write(
+        cfg_dir.join("pr-gate-policy.json"),
+        r#"{ "allow_draft_pr_bypass": true, "advisory_ci_local": true }"#,
+    )
+    .unwrap();
+    let loaded = load_repo_gate_policy(dir.path());
+    assert!(loaded.allow_draft_pr_bypass);
+    assert!(loaded.advisory_ci_local);
+
+    let draft_create = PrGateAction::Create {
+        base_ref: "main".into(),
+        is_draft: true,
+    };
+    let draft_eval = evaluate_preflight_gate(&report, &loaded, &draft_create, false, None).unwrap();
+    assert!(draft_eval.allowed);
+    assert!(!draft_eval.overridden);
+}
+
+#[test]
+fn pr_coordinator_log_parser_and_lru_cache_and_unavailable_job_id() {
+    use waylode_lib::github::pr_coordinator::{
+        fetch_check_run_logs_cached, parse_actions_job_log, PrCoordinator, MAX_JOB_LOG_BYTES,
+    };
+
+    let raw = concat!(
+        "2026-04-20T12:00:00.0000000Z ##[group]Run cargo test\n",
+        "2026-04-20T12:00:01.0000000Z \x1b[31m##[error]Process completed with exit code 101.\x1b[0m\n",
+        "2026-04-20T12:00:01.1000000Z ##[endgroup]\n",
+    );
+    let parsed = parse_actions_job_log(9001, "sha_abc", raw.as_bytes());
+    assert!(parsed.available);
+    assert!(!parsed.cached);
+    assert_eq!(parsed.failed_steps.len(), 1);
+    assert_eq!(parsed.failed_steps[0].name, "Run cargo test");
+    assert!(parsed.failed_steps[0].error_lines[0].contains("exit code 101"));
+    assert!(!parsed.log_tail.contains("\x1b["));
+
+    // Oversized payload is bounded to 128 KiB.
+    let huge = vec![b'z'; MAX_JOB_LOG_BYTES + 16_384];
+    let capped = parse_actions_job_log(9002, "sha_abc", &huge);
+    assert!(capped.truncated);
+    assert!(capped.log_tail.len() <= MAX_JOB_LOG_BYTES);
+
+    // LRU eviction under a tight 4 KiB budget.
+    let dir = tempfile::tempdir().unwrap();
+    let coord =
+        PrCoordinator::with_cache_dir(dir.path().to_path_buf(), dir.path().join("cache"), 4096);
+    coord.put_cached_check_run_logs(&parsed);
+    let hit = coord.get_cached_check_run_logs(9001, "sha_abc").unwrap();
+    assert!(hit.cached);
+
+    for id in 9100..9112 {
+        let payload = format!("##[group]Step {id}\n{}\n##[error]boom\n", "a".repeat(800));
+        let rep = parse_actions_job_log(id, "sha_abc", payload.as_bytes());
+        coord.put_cached_check_run_logs(&rep);
+    }
+    assert!(
+        coord.get_cached_check_run_logs(9001, "sha_abc").is_none(),
+        "oldest entry should have been evicted by LRU"
+    );
+    assert!(
+        coord.get_cached_check_run_logs(9111, "sha_abc").is_some(),
+        "newest entry should remain cached"
+    );
+
+    // job_id == 0 returns explicit available: false without shelling out.
+    let unavailable = fetch_check_run_logs_cached(dir.path().to_str().unwrap(), 0, "sha_abc");
+    assert!(!unavailable.available);
+    assert!(unavailable.error.is_some());
+}
+
+#[test]
+fn pr_coordinator_enforce_create_gate_blocks_conflicting_branch_and_allows_override() {
+    use waylode_lib::github::pr_coordinator::PrCoordinator;
+
+    let (_dir, repo) = init_temp_repo();
+    git(&repo, &["checkout", "-b", "feat/conflict-create"]);
+    std::fs::write(repo.join("README.md"), "branch version\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "branch edit"]);
+
+    git(&repo, &["checkout", "main"]);
+    std::fs::write(repo.join("README.md"), "main version\n").unwrap();
+    git(&repo, &["add", "."]);
+    git(&repo, &["commit", "-m", "main edit"]);
+
+    git(&repo, &["checkout", "feat/conflict-create"]);
+
+    let cache_dir = tempfile::tempdir().unwrap();
+    let coord = PrCoordinator::with_cache_dir(
+        repo.clone(),
+        cache_dir.path().to_path_buf(),
+        10 * 1024 * 1024,
+    );
+    let repo_str = repo.to_str().unwrap();
+
+    // Blocked by default fail-closed policy due to merge conflict against main.
+    let blocked = coord.enforce_create_gate(repo_str, "main", false, false, None);
+    assert!(
+        blocked.is_err(),
+        "expected conflicting branch to be blocked on PR create"
+    );
+
+    // Override succeeds and records override reason.
+    let (_report, eval) = coord
+        .enforce_create_gate(
+            repo_str,
+            "main",
+            false,
+            true,
+            Some("drafting conflict resolution"),
+        )
+        .expect("override should allow PR create");
+    assert!(eval.overridden);
+    assert_eq!(
+        eval.override_reason.as_deref(),
+        Some("drafting conflict resolution")
+    );
+}

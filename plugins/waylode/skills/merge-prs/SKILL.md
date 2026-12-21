@@ -1,9 +1,9 @@
 ---
 name: merge-prs
-description: Merge open GitHub pull requests safely and in order via gh. Classifies drafts, conflicts, failing/missing checks, and stacks, reviews unapproved diffs, confirms the plan with the owner, and merges pinned head SHAs while preserving locked-in branches. Never uses --admin or force-pushes.
+description: Merge open GitHub pull requests safely and in order via Waylode's PR MCP tools or gh. Classifies drafts, conflicts, failing/missing checks, and stacks, reviews unapproved diffs, confirms the plan with the owner, and merges pinned head SHAs while preserving locked-in branches. Never uses --admin or force-pushes.
 argument-hint: "[--pr <number> | --dry-run]"
 license: MIT
-compatibility: The gh CLI, authenticated for the repository (gh auth status), git, and waylode-mcp on PATH for the board steps.
+compatibility: waylode-mcp on PATH (for the PR, merge-queue, and board tools), the gh CLI authenticated for the repository (gh auth status), and git.
 metadata:
   mcp-protocol: "2026-07-28"
   agent-plugins: "1.0.0"
@@ -40,13 +40,17 @@ For local unpushed branches, use `waylode:commit-and-merge` instead; if you need
 
 ## 1. List
 
-Run `gh pr list --state open --limit 200 --json number,title,author,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels,updatedAt`.
+Prefer Waylode's PR MCP tools when `waylode-mcp` is connected (they return structured JSON directly and share the repository's local lock and safety rules), or fall back to the `gh` CLI commands below:
+- **List / inspect:** `waylode_pr_list` lists open pull requests; `waylode_pr_view` fetches a single pull request's metadata, head SHA, and merge state. (When opening a new pull request from a branch, use `waylode_pr_create`.)
+- **CLI fallback:** Run `gh pr list --state open --limit 200 --json number,title,author,headRefName,headRefOid,baseRefName,isDraft,isCrossRepository,mergeable,mergeStateStatus,reviewDecision,labels,updatedAt`.
 - If 200 come back, there may be more. Say so, rather than presenting the list as complete.
 - `mergeable` can read `UNKNOWN` while GitHub computes it. Re-read that pull request after a few seconds, at most three times, and then report it as unknown.
 
 ## 2. Sort
 
-**Read the checks.** Run `gh pr checks <n> --required --json name,state,bucket` and read the `bucket` of each row. With `--json` the command exits 0 even while checks are pending, so never judge by its exit status.
+**Read the checks and triage.**
+- With MCP: call `waylode_pr_checks` for each PR's required and non-required check statuses, `waylode_pr_triage` to classify open PRs into readiness buckets, and `waylode_pr_preflight` to run pre-merge readiness checks before planning.
+- CLI fallback: Run `gh pr checks <n> --required --json name,state,bucket` and read the `bucket` of each row. With `--json` the command exits 0 even while checks are pending, so never judge by its exit status.
 - An empty list, or an error saying there are no required checks, means **no required checks**.
 - In that case, read `gh pr checks <n> --json name,state,bucket` too, and report what ran.
 
@@ -86,9 +90,11 @@ Then check each pull request in order, and put it in the first bucket that fits.
 
 **What a review can do:**
 - A model review informs the owner. It never satisfies the repository's own review requirement.
-- A critical finding moves that pull request to skip. Offer to post the finding as a pull request comment, but only post it with the owner's yes.
+- A critical finding moves that pull request to skip. Offer to post the finding as a pull request review or comment (via `waylode_pr_review` or `gh`), but only post it with the owner's yes.
 
 ## 4. Plan, then get a yes
+
+Use `waylode_pr_order` to compute a conflict-aware dependency order across ready PRs, and `waylode_merge_queue_plan` to build a batched merge-queue plan when multiple PRs are landing together.
 
 Show one row per pull request:
 - number and title;
@@ -103,14 +109,14 @@ Show one row per pull request:
 ## 5. Merge, one at a time
 
 For each pull request in the approved order:
-1. **Re-read it** (`gh pr view <n> --json headRefOid,mergeable,mergeStateStatus,reviewDecision`).
+1. **Re-read it** (`waylode_pr_view` or `gh pr view <n> --json headRefOid,mergeable,mergeStateStatus,reviewDecision`).
    - Stop on that pull request if its head is no longer the pinned sha, or if it is no longer mergeable.
    - The earlier merges moved the base, so `BEHIND` and new conflicts show up here.
-2. **Merge:** `gh pr merge <n> --<method> --match-head-commit <pinned sha>`.
+2. **Merge:** `waylode_pr_merge` (passing the pinned head SHA) or `gh pr merge <n> --<method> --match-head-commit <pinned sha>`.
    - Add `--delete-branch` only if the owner asked for it and the head branch is not locked-in. That flag deletes the local branch as well as the remote one.
    - When `deleteBranchOnMerge` is on, the remote head is deleted anyway. Only merge a locked-in head after the owner's explicit yes from "Before you start".
    - In a merge queue, gh adds the pull request to the queue instead of merging it. Report it as queued, not merged.
-3. **Read the result** with `gh pr view <n> --json state,mergeCommit`. Only `MERGED` with a merge commit counts.
+3. **Read the result** with `waylode_pr_view` or `gh pr view <n> --json state,mergeCommit`. Only `MERGED` with a merge commit counts.
 4. **Next one.** If the next pull request is now behind, ask before `gh pr update-branch <n>`: it pushes a commit to that branch.
 5. **Stacks.** After a lower pull request merges with its head branch deleted, GitHub may close or retarget the pull request stacked on it. Re-read the upper one before going on.
 

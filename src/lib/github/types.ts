@@ -239,6 +239,25 @@ export interface CheckRunAnnotationsReport {
   error: string | null;
 }
 
+/** Mirrors `FailedCheckStep` in src-tauri/src/github/pr_coordinator.rs. */
+export interface FailedCheckStep {
+  name: string;
+  error_lines: string[];
+}
+
+/** Mirrors `CheckRunLogsReport` in src-tauri/src/github/pr_coordinator.rs. */
+export interface CheckRunLogsReport {
+  available: boolean;
+  check_run_id: number;
+  head_oid: string;
+  cached: boolean;
+  failed_steps: FailedCheckStep[];
+  log_tail: string;
+  truncated: boolean;
+  total_bytes: number;
+  error: string | null;
+}
+
 /** Mirrors `PrPreflightCiNote` in src-tauri/src/github/pr_preflight.rs. */
 export interface PrPreflightCiNote {
   status: string;
@@ -351,6 +370,7 @@ export interface PrOrderReport {
   cycles: number[][];
   unindexed_files: string[];
   warnings: string[];
+  from_cache: boolean;
 }
 
 /** Mirrors `PullRequestDetail` in src-tauri/src/github/mod.rs (`gh pr view`). */
@@ -389,9 +409,189 @@ export interface PullRequestDiff {
 export type PrReviewVerdict = "approve" | "request_changes" | "comment";
 export type PrMergeMethod = "merge" | "squash" | "rebase";
 
+/** Mirrors `ForgeKind` in src-tauri/src/github/forge/mod.rs. */
+export type ForgeKind = "github" | "gitlab" | "bitbucket";
+
+/** Mirrors `ForgeRepoRef` in src-tauri/src/github/forge/mod.rs. */
+export interface ForgeRepoRef {
+  kind: ForgeKind;
+  host: string;
+  owner: string;
+  name: string;
+  full_path: string;
+}
+
+/** Mirrors `PrPlanActionKind` in src-tauri/src/github/orchestrate.rs. */
+export type PrPlanActionKind =
+  | "merge"
+  | "close_duplicate"
+  | "skip_conflict"
+  | "skip_empty"
+  | "skip_unknown";
+
+/** Mirrors `PrRefusalCode` in src-tauri/src/github/orchestrate.rs. */
+export type PrRefusalCode =
+  | "missing_approval_receipt"
+  | "invalid_approval_receipt"
+  | "missing_plan_hash"
+  | "plan_hash_mismatch"
+  | "stale_head_sha"
+  | "admin_bypass_forbidden"
+  | "locked_branch_deletion_forbidden"
+  | "empty_plan"
+  | "forge_unavailable"
+  | "rate_limited"
+  | "execution_failed";
+
+/** Mirrors `PrExecutionRefusal` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecutionRefusal {
+  code: PrRefusalCode;
+  message: string;
+  pr_number?: number;
+  expected_plan_hash?: string;
+  actual_plan_hash?: string;
+}
+
+/** Mirrors `PrSyncResult` in src-tauri/src/github/orchestrate.rs. */
+export interface PrSyncResult {
+  ok: boolean;
+  repo_path: string;
+  remote: string;
+  offline: boolean;
+  forge: ForgeRepoRef | null;
+  synced_prs: number[];
+  total_local_refs: number;
+  warnings: string[];
+}
+
+/** Mirrors `PrRefEntry` in src-tauri/src/github/orchestrate.rs. */
+export interface PrRefEntry {
+  number: number;
+  ref_name: string;
+  head_sha: string;
+  base_ref: string;
+  merge_base: string;
+  title: string;
+  author: string;
+  committed_at: string;
+  changed_files: number;
+  stacked_on: number | null;
+  is_locked_in: boolean;
+}
+
+/** Mirrors `PrListResult` in src-tauri/src/github/orchestrate.rs. */
+export interface PrListResult {
+  ok: boolean;
+  repo_path: string;
+  base_ref: string;
+  total: number;
+  prs: PrRefEntry[];
+}
+
+/** Mirrors `PrClusterMatchKind` in src-tauri/src/github/orchestrate.rs. */
+export type PrClusterMatchKind = "patch_id" | "ast_type1_exact";
+
+/** Mirrors `PrAdvisoryMatchKind` in src-tauri/src/github/orchestrate.rs. */
+export type PrAdvisoryMatchKind = "ast_type2_structural" | "ast_type3_near_clone";
+
+/** Mirrors `PrAdvisoryCluster` in src-tauri/src/github/orchestrate.rs. */
+export interface PrAdvisoryCluster {
+  match_kind: PrAdvisoryMatchKind;
+  similarity: number;
+  canonical_pr: number;
+  related_prs: number[];
+  fingerprint_hash: string;
+  reason: string;
+}
+
+/** Mirrors `PrPatchCluster` in src-tauri/src/github/orchestrate.rs. */
+export interface PrPatchCluster {
+  patch_id: string;
+  is_empty_diff: boolean;
+  canonical_pr: number;
+  duplicate_prs: number[];
+  members: PrRefEntry[];
+  match_kind: PrClusterMatchKind;
+  ast_type1_hash?: string;
+}
+
+/** Mirrors `PrClusterResult` in src-tauri/src/github/orchestrate.rs. */
+export interface PrClusterResult {
+  ok: boolean;
+  repo_path: string;
+  base_ref: string;
+  total_prs: number;
+  unique_clusters: number;
+  duplicate_count: number;
+  clusters: PrPatchCluster[];
+  advisory_clusters: PrAdvisoryCluster[];
+}
+
+/** Mirrors `PrPlanAction` in src-tauri/src/github/orchestrate.rs. */
+export interface PrPlanAction {
+  order: number;
+  pr_number: number;
+  action: PrPlanActionKind;
+  head_sha: string;
+  base_ref: string;
+  merge_method: PrMergeMethod;
+  stacked_on: number | null;
+  duplicate_of: number | null;
+  patch_id: string;
+  has_conflicts: boolean;
+  conflict_files: string[];
+  is_locked_in: boolean;
+  delete_branch: boolean;
+  reason: string;
+}
+
+/** Mirrors `PrDryRunPlan` in src-tauri/src/github/orchestrate.rs. */
+export interface PrDryRunPlan {
+  ok: boolean;
+  repo_path: string;
+  base_ref: string;
+  base_sha: string;
+  merge_method: PrMergeMethod;
+  plan_hash: string;
+  total_prs: number;
+  ready_to_merge: number;
+  duplicate_closures: number;
+  skipped: number;
+  actions: PrPlanAction[];
+}
+
+/** Mirrors `PrExecutedAction` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecutedAction {
+  pr_number: number;
+  action: PrPlanActionKind;
+  head_sha: string;
+  status: string;
+  detail: string;
+}
+
+/** Mirrors `PrExecuteResult` in src-tauri/src/github/orchestrate.rs. */
+export interface PrExecuteResult {
+  ok: boolean;
+  repo_path: string;
+  plan_hash: string;
+  approval_receipt: string;
+  executed_count: number;
+  skipped_count: number;
+  actions: PrExecutedAction[];
+  refusal?: PrExecutionRefusal;
+}
+
 /** Mirrors the `PrAction` enum `cmd_github_pr_action` takes. */
 export type PrAction =
-  | { kind: "create"; title: string; body: string; base: string; draft: boolean }
+  | {
+      kind: "create";
+      title: string;
+      body: string;
+      base: string;
+      draft: boolean;
+      override_preflight?: boolean;
+      override_reason?: string;
+    }
   | { kind: "review"; number: number; verdict: PrReviewVerdict; body: string }
   | {
       kind: "merge";
@@ -400,6 +600,7 @@ export type PrAction =
       delete_branch: boolean;
       head_oid: string;
       override_preflight?: boolean;
+      override_reason?: string;
     };
 
 /**

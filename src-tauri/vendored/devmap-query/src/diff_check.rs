@@ -25,10 +25,14 @@ use serde::{Deserialize, Serialize};
 
 use crate::api_routes::{route_map, shape_check_over, ScanBudget};
 use crate::cancel::Cancel;
-use crate::engine::{graph_core_for_store_cancellable, PREVIEW_CALLER_MIN_CONFIDENCE};
+use crate::engine::{
+    graph_core_for_stacked_cancellable, graph_core_for_store_cancellable,
+    PREVIEW_CALLER_MIN_CONFIDENCE,
+};
 use crate::model::PreviewCaller;
 #[cfg(feature = "parse")]
 use crate::model::PreviewChange;
+use crate::stacked::StackedStore;
 
 /// Kind of breaking change reported by [`diff_check_store`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
@@ -111,6 +115,10 @@ impl Default for DiffCheckOptions {
 /// Canonical JSON report for `devmap diff-check --since <base> --json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffCheckReport {
+    #[serde(default)]
+    pub index_state: crate::model::IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<crate::model::RecoveryAction>,
     pub change: String,
     pub base_sha: String,
     pub head_sha: String,
@@ -121,6 +129,31 @@ pub struct DiffCheckReport {
     pub files_skipped_non_source: usize,
     pub findings: Vec<DiffCheckFinding>,
     pub degraded: Vec<DiffCheckDegraded>,
+}
+
+impl DiffCheckReport {
+    /// Construct an unbuilt report when no persisted generation exists in the store.
+    pub fn unbuilt(since: &str, recovery: crate::model::RecoveryAction) -> Self {
+        Self {
+            index_state: crate::model::IndexState::Unbuilt,
+            recovery_action: Some(recovery),
+            change: format!("{since}..HEAD"),
+            base_sha: String::new(),
+            head_sha: String::new(),
+            complete: false,
+            cancelled: false,
+            files_total: 0,
+            files_checked: 0,
+            files_skipped_non_source: 0,
+            findings: Vec::new(),
+            degraded: vec![DiffCheckDegraded {
+                code: "unbuilt".to_string(),
+                path: None,
+                reason: "no persisted generation is available; run `devmap build --manifest` first"
+                    .to_string(),
+            }],
+        }
+    }
 }
 
 /// Eligibility rule for diff-check source files (matches Waylode's
@@ -353,6 +386,219 @@ fn git_read_blob(root: &Path, rev: &str, rel_path: &str) -> BlobRead {
     }
 }
 
+#[derive(Clone, Copy)]
+enum DiffCheckSource<'a> {
+    Plain(&'a Store),
+    Stacked(&'a StackedStore),
+}
+
+impl<'a> DiffCheckSource<'a> {
+    fn indexed_head(self, root: &Path) -> Result<Option<String>> {
+        match self {
+            Self::Plain(store) => Ok(store.latest_generation_head_sha()?),
+            Self::Stacked(_) => Ok(git_rev_parse(root, "HEAD").ok()),
+        }
+    }
+
+    fn has_extraction_for_path(self, rel_path: &str) -> Result<bool> {
+        match self {
+            Self::Plain(store) => Ok(store.latest_extraction_for_path(rel_path)?.is_some()),
+            Self::Stacked(stacked) => Ok(stacked.latest_extraction_for_path(rel_path)?.is_some()),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    fn callers_page(
+        self,
+        targets: &[String],
+        exclude_file: &str,
+        min_confidence: f32,
+        cancel: &Cancel,
+    ) -> Result<Option<devmap_store::CallersPage>> {
+        match self {
+            Self::Plain(store) => Ok(store.callers_page(targets, exclude_file, min_confidence)?),
+            Self::Stacked(stacked) => {
+                stacked.callers_page(targets, exclude_file, min_confidence, cancel)
+            }
+        }
+    }
+
+    fn graph_core(self, cancel: &Cancel) -> Result<serde_json::Value> {
+        match self {
+            Self::Plain(store) => graph_core_for_store_cancellable(store, cancel),
+            Self::Stacked(stacked) => graph_core_for_stacked_cancellable(stacked, cancel),
+        }
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
+    fn collect_removed_symbol_callers(
+        self,
+        generation: Option<u32>,
+        removed_without_edges: &[(&ExtractedSymbol, String)],
+        path: &str,
+        old_path: &str,
+        exclude_file: &str,
+        min_confidence: f32,
+        callers_by_target: &mut BTreeMap<String, Vec<PreviewCaller>>,
+    ) -> Result<()> {
+        if removed_without_edges.is_empty() {
+            return Ok(());
+        }
+        match self {
+            Self::Plain(store) => {
+                if let Some(gen_id) = generation {
+                    let bare_names: Vec<String> = removed_without_edges
+                        .iter()
+                        .map(|(_, name)| name.clone())
+                        .collect();
+                    if let Some(unresolved_map) =
+                        store.unresolved_sites_naming(gen_id, &bare_names, 32)?
+                    {
+                        for (sym, bare_name) in removed_without_edges {
+                            if let Some((sites, _truncated)) = unresolved_map.get(bare_name) {
+                                for site in sites {
+                                    if site.source_file == path || site.source_file == old_path {
+                                        continue;
+                                    }
+                                    if site.classification == "builtin"
+                                        || site.classification == "external"
+                                    {
+                                        continue;
+                                    }
+                                    callers_by_target
+                                        .entry(sym.qualified_name.clone())
+                                        .or_default()
+                                        .push(PreviewCaller {
+                                            target_symbol: sym.qualified_name.clone(),
+                                            caller_file: site.source_file.clone(),
+                                            caller_symbol: site.source_symbol.clone(),
+                                            confidence: min_confidence,
+                                        });
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            Self::Stacked(stacked) => {
+                let overlay = stacked.overlay();
+                let is_unmodified_base = |file: &str| -> bool {
+                    let p = Path::new(file);
+                    !overlay.is_file_tombstoned(p)
+                        && !overlay.modified_files.contains_key(p)
+                        && !overlay.added_extractions.contains_key(file)
+                };
+                let mut seen: BTreeSet<(String, String, String)> = BTreeSet::new();
+                let mut push_unique = |caller: PreviewCaller| {
+                    let key = (
+                        caller.target_symbol.clone(),
+                        caller.caller_file.clone(),
+                        caller.caller_symbol.clone(),
+                    );
+                    if seen.insert(key) {
+                        callers_by_target
+                            .entry(caller.target_symbol.clone())
+                            .or_default()
+                            .push(caller);
+                    }
+                };
+
+                // 1. Unmodified base files that had resolved edges to the removed
+                //    symbol in the base snapshot still call it at HEAD.
+                let removed_qnames: Vec<String> = removed_without_edges
+                    .iter()
+                    .map(|(sym, _)| sym.qualified_name.clone())
+                    .collect();
+                if let Some(base_page) = stacked.base_store().callers_page(
+                    &removed_qnames,
+                    exclude_file,
+                    min_confidence,
+                )? {
+                    for edge in base_page.callers {
+                        if edge.source_file == path || edge.source_file == old_path {
+                            continue;
+                        }
+                        if !is_unmodified_base(&edge.source_file) {
+                            continue;
+                        }
+                        push_unique(PreviewCaller {
+                            target_symbol: edge.target_symbol,
+                            caller_file: edge.source_file,
+                            caller_symbol: edge.source_symbol,
+                            confidence: min_confidence,
+                        });
+                    }
+                }
+
+                // 2. Unmodified base files with unresolved calls matching the bare name.
+                let bare_names: Vec<String> = removed_without_edges
+                    .iter()
+                    .map(|(_, name)| name.clone())
+                    .collect();
+                if let Some(gen_id) = generation {
+                    if let Some(unresolved_map) =
+                        stacked
+                            .base_store()
+                            .unresolved_sites_naming(gen_id, &bare_names, 32)?
+                    {
+                        for (sym, bare_name) in removed_without_edges {
+                            if let Some((sites, _truncated)) = unresolved_map.get(bare_name) {
+                                for site in sites {
+                                    if site.source_file == path || site.source_file == old_path {
+                                        continue;
+                                    }
+                                    if !is_unmodified_base(&site.source_file) {
+                                        continue;
+                                    }
+                                    if site.classification == "builtin"
+                                        || site.classification == "external"
+                                    {
+                                        continue;
+                                    }
+                                    push_unique(PreviewCaller {
+                                        target_symbol: sym.qualified_name.clone(),
+                                        caller_file: site.source_file.clone(),
+                                        caller_symbol: site.source_symbol.clone(),
+                                        confidence: min_confidence,
+                                    });
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // 3. Modified/added files in the delta overlay that still call the
+                //    removed symbol by bare name.
+                for (delta_path, ext) in &overlay.added_extractions {
+                    if delta_path == path || delta_path == old_path {
+                        continue;
+                    }
+                    if overlay.is_file_tombstoned(Path::new(delta_path)) {
+                        continue;
+                    }
+                    for call in &ext.calls {
+                        for (sym, bare_name) in removed_without_edges {
+                            if call.callee_name == *bare_name {
+                                push_unique(PreviewCaller {
+                                    target_symbol: sym.qualified_name.clone(),
+                                    caller_file: delta_path.clone(),
+                                    caller_symbol: call
+                                        .caller_symbol
+                                        .clone()
+                                        .unwrap_or_else(|| delta_path.clone()),
+                                    confidence: min_confidence,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 /// Evaluate all changed eligible source files in `<since>..<head>` inside a single
 /// [`Store`] session and report breaking symbol removals, signature changes with
 /// confident callers, and API route shape mismatches.
@@ -362,8 +608,53 @@ pub fn diff_check_store(
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
+    diff_check_source(DiffCheckSource::Plain(store), root, since, options)
+}
+
+/// Evaluate all changed eligible source files in `<since>..<head>` over a
+/// [`StackedStore`] worktree (immutable base snapshot + per-worktree delta store),
+/// matching [`diff_check_store`] semantics on standalone stores.
+pub fn diff_check_stacked(
+    stacked: &StackedStore,
+    root: &Path,
+    since: &str,
+    options: &DiffCheckOptions,
+) -> Result<DiffCheckReport> {
+    diff_check_source(DiffCheckSource::Stacked(stacked), root, since, options)
+}
+
+fn diff_check_source(
+    source: DiffCheckSource<'_>,
+    root: &Path,
+    since: &str,
+    options: &DiffCheckOptions,
+) -> Result<DiffCheckReport> {
+    let (has_generation, freshness) = match source {
+        DiffCheckSource::Plain(store) => (
+            store.latest_generation_id()?.is_some(),
+            crate::model::SourceFreshness::from_store(store.query_source_freshness()),
+        ),
+        DiffCheckSource::Stacked(stacked) => (
+            stacked.base_store().latest_generation_id()?.is_some(),
+            stacked.delta_source_freshness(),
+        ),
+    };
+    if !has_generation {
+        return Ok(DiffCheckReport::unbuilt(
+            since,
+            crate::model::RecoveryAction::for_repo_root(root),
+        ));
+    }
+    let (index_state, recovery_action) = if freshness.fresh == Some(false) {
+        (
+            crate::model::IndexState::Stale,
+            Some(crate::model::RecoveryAction::for_repo_root(root)),
+        )
+    } else {
+        (crate::model::IndexState::Ready, None)
+    };
     let base_sha = git_rev_parse(root, since)?;
-    let indexed_head = store.latest_generation_head_sha()?;
+    let indexed_head = source.indexed_head(root)?;
     let head_rev = match options.head.as_deref() {
         Some(h) => h.to_string(),
         None => indexed_head
@@ -386,6 +677,8 @@ pub fn diff_check_store(
                 reason: err.to_string(),
             });
             return Ok(DiffCheckReport {
+                index_state,
+                recovery_action,
                 change,
                 base_sha,
                 head_sha,
@@ -447,7 +740,7 @@ pub fn diff_check_store(
             _ => Some(entry.path.as_str()),
         };
         if let Some(check_path) = index_check_path {
-            if store.latest_extraction_for_path(check_path)?.is_none() {
+            if !source.has_extraction_for_path(check_path)? {
                 degraded.push(DiffCheckDegraded {
                     code: "file_not_indexed".to_string(),
                     path: Some(check_path.to_string()),
@@ -520,7 +813,7 @@ pub fn diff_check_store(
         #[cfg(feature = "parse")]
         {
             analyze_file_with_parser(
-                store,
+                source,
                 &entry.path,
                 old_path,
                 &entry.kind,
@@ -528,6 +821,7 @@ pub fn diff_check_store(
                 &head_source,
                 store_at_base,
                 options.min_confidence,
+                &options.cancel,
                 &mut findings,
                 &mut degraded,
             )?;
@@ -549,7 +843,7 @@ pub fn diff_check_store(
     // mismatch, so it reports none rather than every pre-existing one.
     if !cancelled && !changed_eligible_paths.is_empty() {
         run_route_shape_checks(
-            store,
+            source,
             root,
             &changed_eligible_paths,
             options,
@@ -570,6 +864,8 @@ pub fn diff_check_store(
 
     let complete = degraded.is_empty() && !cancelled;
     Ok(DiffCheckReport {
+        index_state,
+        recovery_action,
         change,
         base_sha,
         head_sha,
@@ -586,7 +882,7 @@ pub fn diff_check_store(
 #[cfg(feature = "parse")]
 #[allow(clippy::too_many_arguments)]
 fn analyze_file_with_parser(
-    store: &Store,
+    source: DiffCheckSource<'_>,
     path: &str,
     old_path: &str,
     kind: &FileChangeKind,
@@ -594,6 +890,7 @@ fn analyze_file_with_parser(
     head_source: &str,
     store_at_base: bool,
     min_confidence: f32,
+    cancel: &Cancel,
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
@@ -703,7 +1000,7 @@ fn analyze_file_with_parser(
         .map(|(sym, _)| sym.qualified_name.clone())
         .collect();
     let exclude_file = if store_at_base { old_path } else { path };
-    let page = store.callers_page(&at_risk_names, exclude_file, min_confidence)?;
+    let page = source.callers_page(&at_risk_names, exclude_file, min_confidence, cancel)?;
     let (generation, caller_edges) = match page {
         Some(page) => (Some(page.generation), page.callers),
         None => (None, Vec::new()),
@@ -724,7 +1021,8 @@ fn analyze_file_with_parser(
 
     // When the store was indexed at HEAD (after removal), resolved edges to a
     // removed symbol no longer exist in `generation_edges`; dangling calls from
-    // other files land in `generation_unresolved`. Query them in one batch.
+    // other files land in `generation_unresolved` (or in the base snapshot /
+    // delta extractions for stacked stores). Query them in one batch.
     let removed_without_edges: Vec<(&ExtractedSymbol, String)> = if !store_at_base {
         at_risk
             .iter()
@@ -740,36 +1038,15 @@ fn analyze_file_with_parser(
     };
 
     if !removed_without_edges.is_empty() {
-        if let Some(gen_id) = generation {
-            let bare_names: Vec<String> = removed_without_edges
-                .iter()
-                .map(|(_, name)| name.clone())
-                .collect();
-            if let Some(unresolved_map) = store.unresolved_sites_naming(gen_id, &bare_names, 32)? {
-                for (sym, bare_name) in &removed_without_edges {
-                    if let Some((sites, _truncated)) = unresolved_map.get(bare_name) {
-                        for site in sites {
-                            if site.source_file == path || site.source_file == old_path {
-                                continue;
-                            }
-                            if site.classification == "builtin" || site.classification == "external"
-                            {
-                                continue;
-                            }
-                            callers_by_target
-                                .entry(sym.qualified_name.clone())
-                                .or_default()
-                                .push(PreviewCaller {
-                                    target_symbol: sym.qualified_name.clone(),
-                                    caller_file: site.source_file.clone(),
-                                    caller_symbol: site.source_symbol.clone(),
-                                    confidence: min_confidence,
-                                });
-                        }
-                    }
-                }
-            }
-        }
+        source.collect_removed_symbol_callers(
+            generation,
+            &removed_without_edges,
+            path,
+            old_path,
+            exclude_file,
+            min_confidence,
+            &mut callers_by_target,
+        )?;
     }
 
     for (sym, change) in at_risk {
@@ -809,14 +1086,14 @@ fn analyze_file_with_parser(
 }
 
 fn run_route_shape_checks(
-    store: &Store,
+    source: DiffCheckSource<'_>,
     root: &Path,
     changed_paths: &BTreeSet<String>,
     options: &DiffCheckOptions,
     findings: &mut Vec<DiffCheckFinding>,
     degraded: &mut Vec<DiffCheckDegraded>,
 ) -> Result<()> {
-    let graph = match graph_core_for_store_cancellable(store, &options.cancel) {
+    let graph = match source.graph_core(&options.cancel) {
         Ok(graph) => graph,
         Err(err) => {
             if options.cancel.is_cancelled() {

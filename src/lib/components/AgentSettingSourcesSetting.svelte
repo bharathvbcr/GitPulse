@@ -100,7 +100,7 @@
     Instructions in CLAUDE.md are read either way. Managed sessions always load your user settings only.
   </p>
   {#if error}
-    <div class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
+    <div role="alert" class="flex items-start gap-1.5 text-warn text-micro mt-1.5">
       <AlertTriangle size={12} class="shrink-0 mt-px" />
       <span data-testid="agent-setting-sources-error">{error}</span>
     </div>

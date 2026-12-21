@@ -3521,6 +3521,87 @@ mod tests {
         });
     }
 
+    #[test]
+    fn for_new_worktree_enforces_50_gib_private_byte_cap_and_lru_eviction() {
+        let default_sel = CacheSelection::default();
+        assert_eq!(default_sel.max_private_bytes, 0);
+        assert!(!default_sel.evict_lru);
+
+        let new_wt_sel = CacheSelection::for_new_worktree();
+        assert_eq!(
+            new_wt_sel.max_private_bytes,
+            crate::storage::hygiene::global::DEFAULT_MAX_WORKTREE_PRIVATE_BYTES
+        );
+        assert_eq!(new_wt_sel.max_private_bytes, 50 * 1024 * 1024 * 1024);
+        assert!(new_wt_sel.evict_lru);
+    }
+
+    /// Regression test: creating worktrees past a configured `max_private_bytes`
+    /// budget evicts idle sibling `target/` directories when using
+    /// `CacheSelection::for_new_worktree()` policy (`evict_lru = true`), whereas
+    /// the pre-fix `CacheSelection::default()` leaves disk growth unbounded.
+    #[test]
+    fn exceeding_private_byte_budget_triggers_lru_eviction_on_for_new_worktree_not_default() {
+        with_emulated_clone(|| {
+            let (main, _parent, linked) = crate::test_support::repo_with_worktrees(3);
+            fs::create_dir_all(main.path().join(".git/info")).unwrap();
+            fs::write(main.path().join(".git/info/exclude"), "target/\n").unwrap();
+            let anchor = main.path().canonicalize().unwrap();
+            fs::create_dir_all(anchor.join("target/debug/deps")).unwrap();
+            fs::write(anchor.join("target/debug/deps/liba.rlib"), "anchor").unwrap();
+
+            let wt_old = linked[0].canonicalize().unwrap();
+            let wt_mid = linked[1].canonicalize().unwrap();
+            let wt_new = linked[2].canonicalize().unwrap();
+            let payload = vec![b'x'; 8192];
+            for wt in [&wt_old, &wt_mid] {
+                fs::create_dir_all(wt.join("target/debug")).unwrap();
+                fs::write(wt.join("target/debug/blob.bin"), &payload).unwrap();
+            }
+
+            let mut store = WorktreeCacheMetaStore {
+                version: WORKTREE_CACHE_META_VERSION,
+                entries: BTreeMap::new(),
+            };
+            let future_measured = unix_now_secs().saturating_add(3600);
+            for (wt, ts) in [(&wt_old, 100u64), (&wt_mid, 200u64)] {
+                store.entries.insert(
+                    worktree_meta_key(wt, CARGO_TARGET_DIR),
+                    WorktreeCacheEntry {
+                        worktree_path: wt.to_string_lossy().into_owned(),
+                        target_rel: CARGO_TARGET_DIR.to_owned(),
+                        private_bytes: 8192,
+                        last_activity_at: ts,
+                        measured_at: future_measured,
+                    },
+                );
+            }
+            save_worktree_meta_store(&anchor, &store);
+
+            // Pre-fix `CacheSelection::default()` leaves both siblings untouched (0 evictions).
+            let pre_fix = clone_ignored_caches(&anchor, &wt_new, &CacheSelection::default())
+                .expect("default clone");
+            assert_eq!(pre_fix.lru_evictions, 0);
+            assert!(wt_old.join("target").exists());
+
+            // Post-fix `CacheSelection::for_new_worktree()` with a 10 KiB cap evicts `wt_old`.
+            let _ = fs::remove_dir_all(wt_new.join("target"));
+            let mut bounded = CacheSelection::for_new_worktree();
+            bounded.max_private_bytes = 10_240;
+            let post_fix = clone_ignored_caches(&anchor, &wt_new, &bounded).expect("bounded clone");
+            assert_eq!(post_fix.lru_evictions, 1, "{post_fix:?}");
+            assert!(
+                !wt_old.join("target").exists(),
+                "oldest idle target must be evicted"
+            );
+            assert!(
+                wt_mid.join("target").exists(),
+                "newer sibling stays within budget"
+            );
+            assert!(wt_new.join("target/debug/deps/liba.rlib").is_file());
+        });
+    }
+
     /// A cloned `target/` reuses the anchor's compiled dependencies, but
     /// cargo never reruns a registry build script, so the paths it recorded
     /// must name the clone's own out directories — not the anchor's, which

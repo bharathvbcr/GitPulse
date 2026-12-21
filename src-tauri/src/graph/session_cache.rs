@@ -9,7 +9,9 @@
 //! active-lane state and exact crossing edges entering `start_row`, keeping
 //! IPC wire payloads and JSON decode costs O(viewport) instead of O(history).
 
-use crate::graph::{RefDecoration, VisualCommitRow};
+use crate::graph::{
+    PrefixSolveResult, RawCommitNode, RefDecoration, SolverFrontier, VisualCommitRow,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -87,13 +89,77 @@ pub struct SessionKey {
     pub graph_token: Option<String>,
 }
 
-/// One solved commit graph retained in Rust memory, indexed for O(slice) queries.
+/// Unified persistent session metadata retained alongside solved rows.
+///
+/// Replaces the separate `GraphWindowCache` so tip IDs, rewrite stamps,
+/// mainline anchors, coarsened ref-boundary digests, and compact solver
+/// frontier metadata share one bounded store with [`SolvedGraphSession`].
+#[derive(Debug, Clone, Default)]
+pub struct SessionMetadata {
+    pub tip_ids: Vec<String>,
+    pub history_rewrite_stamp: Option<u64>,
+    pub mainline_id: Option<String>,
+    pub mainline_name: Option<String>,
+    pub mainline_signature: u64,
+    pub has_more: bool,
+    /// Optional extra `max_commits + 1` probe commit when `has_more` is true,
+    /// allowing fallback solves to reconstruct the exact window without a
+    /// duplicate `Vec<RawCommitNode>` clone.
+    pub probe_tail: Option<RawCommitNode>,
+    /// Digest of pinned ref/HEAD/mainline commit boundaries for coarsened or
+    /// collapsed sessions, enabling `window_unchanged: true` on ref-only moves.
+    pub pinned_ref_digest: Option<u64>,
+    pub is_coarsened_or_collapsed: bool,
+    pub assembly_notices: Vec<String>,
+    pub window_hash: u64,
+    pub frontier: Option<SolverFrontier>,
+}
+
+impl SessionMetadata {
+    fn approx_heap_bytes(&self) -> usize {
+        let tip_bytes: usize = self.tip_ids.capacity() * std::mem::size_of::<String>()
+            + self.tip_ids.iter().map(String::capacity).sum::<usize>();
+        let mainline_bytes = self.mainline_id.as_ref().map_or(0, String::capacity)
+            + self.mainline_name.as_ref().map_or(0, String::capacity);
+        let notice_bytes: usize = self.assembly_notices.capacity() * std::mem::size_of::<String>()
+            + self
+                .assembly_notices
+                .iter()
+                .map(String::capacity)
+                .sum::<usize>();
+        let probe_bytes = self.probe_tail.as_ref().map_or(0, |c| {
+            c.id.capacity()
+                + c.summary.capacity()
+                + c.author_name.capacity()
+                + c.author_email.capacity()
+                + c.parent_ids.capacity() * std::mem::size_of::<String>()
+                + c.parent_ids.iter().map(String::capacity).sum::<usize>()
+        });
+        tip_bytes + mainline_bytes + notice_bytes + probe_bytes
+    }
+}
+
+fn row_heap_bytes(row: &VisualCommitRow) -> usize {
+    row.id.capacity()
+        + row.summary.capacity()
+        + row.author_name.capacity()
+        + row.author_email.capacity()
+        + row.parent_ids.capacity() * std::mem::size_of::<String>()
+        + row.parent_ids.iter().map(String::capacity).sum::<usize>()
+        + row.active_lanes.capacity() * std::mem::size_of::<u32>()
+        + row.active_lane_colors.capacity() * std::mem::size_of::<u32>()
+        + row.connections.capacity() * std::mem::size_of::<crate::graph::LaneConnection>()
+}
+
+/// One solved commit graph retained in Rust memory, indexed for O(slice) queries
+/// and incremental prefix re-solving.
 pub struct SolvedGraphSession {
     pub handle: String,
     pub key: SessionKey,
     pub rows: Vec<VisualCommitRow>,
     pub max_lane: u32,
     pub approx_bytes: usize,
+    pub metadata: SessionMetadata,
     /// All non-dangling edges with `to_row_offset > 1`, sorted by `child_row` ascending.
     span_edges: Vec<CrossingEdge>,
     /// Prefix maximum of `target_row` over `span_edges`, enabling early termination
@@ -104,10 +170,21 @@ pub struct SolvedGraphSession {
 impl SolvedGraphSession {
     /// Builds an indexed solved session from the output of [`crate::graph::LaneSolver`].
     pub fn new(handle: String, key: SessionKey, rows: Vec<VisualCommitRow>) -> Self {
+        Self::with_metadata(handle, key, rows, SessionMetadata::default())
+    }
+
+    /// Builds an indexed solved session with unified [`SessionMetadata`].
+    pub fn with_metadata(
+        handle: String,
+        key: SessionKey,
+        rows: Vec<VisualCommitRow>,
+        metadata: SessionMetadata,
+    ) -> Self {
         let mut max_lane: u32 = 0;
         let mut span_edges: Vec<CrossingEdge> = Vec::new();
-        let mut approx_bytes: usize =
-            std::mem::size_of::<Self>() + rows.capacity() * std::mem::size_of::<VisualCommitRow>();
+        let mut approx_bytes: usize = std::mem::size_of::<Self>()
+            + rows.capacity() * std::mem::size_of::<VisualCommitRow>()
+            + metadata.approx_heap_bytes();
         let total = rows.len();
 
         for (i, row) in rows.iter().enumerate() {
@@ -115,15 +192,7 @@ impl SolvedGraphSession {
             for &l in &row.active_lanes {
                 max_lane = max_lane.max(l);
             }
-            approx_bytes += row.id.capacity()
-                + row.summary.capacity()
-                + row.author_name.capacity()
-                + row.author_email.capacity()
-                + row.parent_ids.capacity() * std::mem::size_of::<String>()
-                + row.parent_ids.iter().map(String::capacity).sum::<usize>()
-                + row.active_lanes.capacity() * std::mem::size_of::<u32>()
-                + row.active_lane_colors.capacity() * std::mem::size_of::<u32>()
-                + row.connections.capacity() * std::mem::size_of::<crate::graph::LaneConnection>();
+            approx_bytes += row_heap_bytes(row);
 
             for conn in &row.connections {
                 if conn.is_dangling {
@@ -160,9 +229,195 @@ impl SolvedGraphSession {
             rows,
             max_lane,
             approx_bytes,
+            metadata,
             span_edges,
             max_target_prefix,
         }
+    }
+
+    /// Incrementally applies a converged [`PrefixSolveResult`] onto `prior`,
+    /// moving the untouched suffix rows without cloning when `prior` is unshared
+    /// (`Arc::try_unwrap`) and shifting `span_edges` / `max_target_prefix` in
+    /// O(prefix + span_edges) time.
+    ///
+    /// Returns `Err(prior)` if tail truncation creates a dangling-tail stub
+    /// conflict with an immediately following segment on the same lane,
+    /// returning `prior` untouched so the caller can fall back to a full solve.
+    pub fn apply_incremental_prefix(
+        prior: Arc<Self>,
+        new_handle: String,
+        new_key: SessionKey,
+        solved: PrefixSolveResult,
+        mut new_metadata: SessionMetadata,
+    ) -> Result<Self, Arc<Self>> {
+        let k = solved.added_count;
+        let c = solved.converged_at_old_row;
+        let m_kept = solved.kept_suffix_end;
+        let m = prior.rows.len();
+        if c > m_kept || m_kept > m || solved.prefix_rows.len() != k + c {
+            return Err(prior);
+        }
+        let new_total = k + m_kept;
+
+        // Check tail truncation (`m_kept < m`): find every edge in `prior`
+        // crossing `m_kept` so edges whose target was dropped become dangling.
+        let truncated_edges = if m_kept < m {
+            prior.crossing_edges_at(m_kept)
+        } else {
+            Vec::new()
+        };
+        for edge in &truncated_edges {
+            if edge.child_row >= c && edge.child_row + 1 < m_kept {
+                let row = &prior.rows[edge.child_row];
+                let continues_same_lane_in_window = row.connections.iter().any(|conn| {
+                    !conn.is_dangling
+                        && conn.to_lane == row.lane
+                        && edge.child_row + (conn.to_row_offset as usize) < m_kept
+                });
+                if !continues_same_lane_in_window
+                    && prior.rows[edge.child_row + 1]
+                        .active_lanes
+                        .contains(&row.lane)
+                {
+                    // Turning `edge.child_row` into a dangling tail would pad
+                    // its column into `edge.child_row + 1`, colliding with the
+                    // next segment on that column. Fall back to full solve.
+                    return Err(prior);
+                }
+            }
+        }
+
+        // Build shifted `span_edges` incrementally:
+        // 1. New edges from `solved.prefix_rows[0..(k + c)]`
+        // 2. Existing suffix edges from `prior.span_edges` with `child_row >= c`,
+        //    shifted by `+k` and filtered to `new_target < new_total`.
+        let suffix_span_start = prior.span_edges.partition_point(|e| e.child_row < c);
+        let mut new_span_edges = Vec::with_capacity(
+            prior
+                .span_edges
+                .len()
+                .saturating_sub(suffix_span_start)
+                .saturating_add(k + c),
+        );
+        let mut max_lane = prior.max_lane.max(solved.frontier.max_lane);
+        let mut prefix_heap_bytes = 0usize;
+
+        for (i, row) in solved.prefix_rows.iter().enumerate() {
+            max_lane = max_lane.max(row.lane);
+            for &l in &row.active_lanes {
+                max_lane = max_lane.max(l);
+            }
+            prefix_heap_bytes += row_heap_bytes(row);
+            for conn in &row.connections {
+                if conn.is_dangling {
+                    continue;
+                }
+                max_lane = max_lane.max(conn.to_lane);
+                let offset = conn.to_row_offset as usize;
+                let target = i.saturating_add(offset);
+                if offset > 1 && target < new_total {
+                    new_span_edges.push(CrossingEdge {
+                        child_row: i,
+                        target_row: target,
+                        from_lane: conn.from_lane,
+                        to_lane: conn.to_lane,
+                        color_index: conn.color_index,
+                        is_merge: conn.is_merge,
+                    });
+                }
+            }
+        }
+
+        for edge in &prior.span_edges[suffix_span_start..] {
+            let new_child = edge.child_row + k;
+            let new_target = edge.target_row + k;
+            if new_target < new_total {
+                new_span_edges.push(CrossingEdge {
+                    child_row: new_child,
+                    target_row: new_target,
+                    from_lane: edge.from_lane,
+                    to_lane: edge.to_lane,
+                    color_index: edge.color_index,
+                    is_merge: edge.is_merge,
+                });
+            }
+        }
+
+        let mut new_max_target_prefix = Vec::with_capacity(new_span_edges.len());
+        let mut running_max = 0usize;
+        for edge in &new_span_edges {
+            running_max = running_max.max(edge.target_row);
+            new_max_target_prefix.push(running_max);
+        }
+
+        // Compute delta heap bytes without scanning all 100k suffix rows.
+        let old_overhead = std::mem::size_of::<Self>()
+            + prior.rows.capacity() * std::mem::size_of::<VisualCommitRow>()
+            + prior.metadata.approx_heap_bytes()
+            + prior.span_edges.capacity() * std::mem::size_of::<CrossingEdge>()
+            + prior.max_target_prefix.capacity() * std::mem::size_of::<usize>();
+        let old_all_rows_heap = prior.approx_bytes.saturating_sub(old_overhead);
+        let dropped_prefix_heap: usize = prior.rows[..c].iter().map(row_heap_bytes).sum();
+        let dropped_tail_heap: usize = prior.rows[m_kept..m].iter().map(row_heap_bytes).sum();
+        let kept_suffix_heap = old_all_rows_heap
+            .saturating_sub(dropped_prefix_heap)
+            .saturating_sub(dropped_tail_heap);
+
+        new_metadata.frontier = Some(solved.frontier);
+
+        // Assemble `new_rows`: reuse `owned.rows` allocation in place when
+        // `prior` is unshared (`Arc::try_unwrap`) to avoid allocating and
+        // page-faulting a fresh 24+ MiB `Vec<VisualCommitRow>` on 100k sessions.
+        let mut new_rows = match Arc::try_unwrap(prior) {
+            Ok(mut owned) => {
+                owned.rows.truncate(m_kept);
+                owned.rows.splice(0..c, solved.prefix_rows);
+                owned.rows
+            }
+            Err(shared) => {
+                let mut rows = Vec::with_capacity(new_total);
+                rows.extend(solved.prefix_rows);
+                rows.extend_from_slice(&shared.rows[c..m_kept]);
+                rows
+            }
+        };
+
+        // Patch any suffix edges whose target was truncated off the bottom.
+        for edge in &truncated_edges {
+            if edge.child_row >= c {
+                let new_idx = edge.child_row + k;
+                let row = &mut new_rows[new_idx];
+                let lane = row.lane;
+                let color = row.color_index;
+                for conn in &mut row.connections {
+                    if !conn.is_dangling && new_idx + conn.to_row_offset as usize >= new_total {
+                        conn.is_dangling = true;
+                        conn.to_lane = lane;
+                        conn.to_row_offset = 1;
+                        conn.color_index = color;
+                    }
+                }
+            }
+        }
+
+        let approx_bytes = std::mem::size_of::<Self>()
+            + new_rows.capacity() * std::mem::size_of::<VisualCommitRow>()
+            + prefix_heap_bytes
+            + kept_suffix_heap
+            + new_metadata.approx_heap_bytes()
+            + new_span_edges.capacity() * std::mem::size_of::<CrossingEdge>()
+            + new_max_target_prefix.capacity() * std::mem::size_of::<usize>();
+
+        Ok(Self {
+            handle: new_handle,
+            key: new_key,
+            rows: new_rows,
+            max_lane,
+            approx_bytes,
+            metadata: new_metadata,
+            span_edges: new_span_edges,
+            max_target_prefix: new_max_target_prefix,
+        })
     }
 
     /// Returns every non-dangling edge with `child_row < start_row && target_row >= start_row`,
@@ -257,7 +512,8 @@ pub struct GraphSessionCache {
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
 
-fn next_handle() -> String {
+/// Allocates the next unique session handle identifier.
+pub fn next_session_handle() -> String {
     let id = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
     format!("gh-{id}")
 }
@@ -279,11 +535,33 @@ impl GraphSessionCache {
         key: SessionKey,
         rows: Vec<VisualCommitRow>,
     ) -> Arc<SolvedGraphSession> {
+        self.insert_with_metadata(key, rows, SessionMetadata::default())
+    }
+
+    /// Stores a solved graph with unified [`SessionMetadata`].
+    pub fn insert_with_metadata(
+        &mut self,
+        key: SessionKey,
+        rows: Vec<VisualCommitRow>,
+        metadata: SessionMetadata,
+    ) -> Arc<SolvedGraphSession> {
+        let session = SolvedGraphSession::with_metadata(next_session_handle(), key, rows, metadata);
+        self.insert_session(session)
+    }
+
+    /// Stores a pre-built [`SolvedGraphSession`], strictly enforcing
+    /// `max_sessions` and `max_bytes`. If a single session exceeds `max_bytes`,
+    /// it is returned for immediate slicing without being retained in the cache.
+    pub fn insert_session(&mut self, session: SolvedGraphSession) -> Arc<SolvedGraphSession> {
+        let key = session.key.clone();
         // Replace stale sessions for the same repo + view so reloads never leak handles.
         self.remove_where(|e| e.key.repo_path == key.repo_path && e.key.view_key == key.view_key);
 
-        let session = Arc::new(SolvedGraphSession::new(next_handle(), key.clone(), rows));
+        let session = Arc::new(session);
         let incoming_bytes = session.approx_bytes;
+        if incoming_bytes > self.max_bytes {
+            return session;
+        }
 
         while self.entries.len() >= self.max_sessions
             || (!self.entries.is_empty()
@@ -304,6 +582,20 @@ impl GraphSessionCache {
             session: Arc::clone(&session),
         });
         session
+    }
+
+    /// Removes a session by handle (e.g. before an in-place incremental update
+    /// so `Arc::try_unwrap` can move suffix rows without cloning).
+    pub fn remove_by_handle(&mut self, handle: &str) -> Option<Arc<SolvedGraphSession>> {
+        let pos = self
+            .entries
+            .iter()
+            .position(|e| e.session.handle == handle)?;
+        let evicted = self.entries.remove(pos)?;
+        self.total_bytes = self
+            .total_bytes
+            .saturating_sub(evicted.session.approx_bytes);
+        Some(evicted.session)
     }
 
     /// Looks up a session by handle and marks it most recently used.
@@ -338,14 +630,28 @@ impl GraphSessionCache {
         Some(session)
     }
 
-    /// Updates the stored `graph_token` for a session after a `window_unchanged` reload
-    /// (same rows, moved refs) in O(1) without re-solving or cloning the row buffer.
+    /// Updates the stored `graph_token` (and optional `tip_ids`) for a session
+    /// after a `window_unchanged` reload (same rows, moved refs) in O(1) without
+    /// re-solving or cloning the row buffer.
     pub fn update_token_for_view(
         &mut self,
         repo_path: &str,
         view_key: u64,
         old_token: &str,
         new_token: Option<String>,
+    ) -> Option<String> {
+        self.update_token_and_tips_for_view(repo_path, view_key, old_token, new_token, None)
+    }
+
+    /// Updates `graph_token` and optionally refreshes `tip_ids` on an unshared
+    /// session after a `window_unchanged` reload.
+    pub fn update_token_and_tips_for_view(
+        &mut self,
+        repo_path: &str,
+        view_key: u64,
+        old_token: &str,
+        new_token: Option<String>,
+        new_tips: Option<Vec<String>>,
     ) -> Option<String> {
         let pos = self.entries.iter().position(|e| {
             e.key.repo_path == repo_path
@@ -354,7 +660,22 @@ impl GraphSessionCache {
         })?;
         let mut entry = self.entries.remove(pos)?;
         let handle = entry.session.handle.clone();
-        entry.key.graph_token = new_token;
+        entry.key.graph_token = new_token.clone();
+        if let Some(session_mut) = Arc::get_mut(&mut entry.session) {
+            session_mut.key.graph_token = new_token;
+            if let Some(tips) = new_tips {
+                let old_meta = session_mut.metadata.approx_heap_bytes();
+                session_mut.metadata.tip_ids = tips;
+                let new_meta = session_mut.metadata.approx_heap_bytes();
+                let old_bytes = session_mut.approx_bytes;
+                session_mut.approx_bytes =
+                    old_bytes.saturating_sub(old_meta).saturating_add(new_meta);
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(old_bytes)
+                    .saturating_add(session_mut.approx_bytes);
+            }
+        }
         self.entries.push_back(entry);
         Some(handle)
     }
@@ -376,6 +697,11 @@ impl GraphSessionCache {
     /// Approximate total heap bytes retained across all cached sessions.
     pub fn total_bytes(&self) -> usize {
         self.total_bytes
+    }
+
+    /// Total solved commit rows retained across all cached sessions.
+    pub fn total_rows(&self) -> usize {
+        self.entries.iter().map(|e| e.session.rows.len()).sum()
     }
 
     fn remove_where(&mut self, mut predicate: impl FnMut(&CacheEntry) -> bool) -> usize {

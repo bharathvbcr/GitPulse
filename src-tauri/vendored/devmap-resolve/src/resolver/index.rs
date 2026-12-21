@@ -30,6 +30,7 @@ impl Resolver {
         self.rust_local_bindings.clear();
         self.unexported_symbols.clear();
         self.reexport_chains.clear();
+        self.ts_export_graph.clear();
         self.reexport_glob_cutoff.set(None);
         self.rust_restricted_reexports.clear();
         self.rust_restricted_module_globs.clear();
@@ -234,6 +235,13 @@ impl Resolver {
             files.sort();
         }
         self.files_by_dir.replace(files_by_dir);
+        self.synthetic_go_module_prefix = None;
+        if self.go_modules.is_empty() {
+            if let Some(inferred) = self.infer_synthetic_go_module(extractions) {
+                self.synthetic_go_module_prefix = Some(inferred.prefix.clone());
+                self.go_modules.replace(vec![inferred]);
+            }
+        }
         let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self
             .file_symbols
@@ -437,6 +445,7 @@ impl Resolver {
             .replace(Self::collect_rust_restricted_claims(extractions));
         let (chains, public_cutoff, glob_collisions) = self.compute_reexport_chains(extractions);
         self.reexport_chains.replace(chains);
+        self.build_ts_export_graph(extractions);
         self.rust_glob_collisions.replace(glob_collisions);
         self.demote_restricted_rust_chains();
         let restricted = self.compute_rust_restricted_reexports(extractions);
@@ -1408,6 +1417,16 @@ impl Resolver {
                                         terminal.rsplit_once("::").map(|(f, declared)| {
                                             (f.to_string(), declared.to_string())
                                         })
+                                    })
+                                    .or_else(|| {
+                                        (LangFamily::from_lang(&ext.language) == LangFamily::JsTs)
+                                            .then(|| {
+                                                self.ts_export_graph_resolve_namespace_segment(
+                                                    file, name,
+                                                )
+                                                .map(|target| (target, "*".to_string()))
+                                            })
+                                            .flatten()
                                     })
                                     .or_else(|| {
                                         (ext.language == "rust")
