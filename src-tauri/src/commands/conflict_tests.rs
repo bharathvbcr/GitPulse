@@ -188,6 +188,300 @@ fn cmd_land_resolved_proposal_verifies_and_lands_end_to_end() {
     );
 }
 
+fn seed_conflict_test_devmap(
+    repo: &std::path::Path,
+    head_sha: &str,
+    rel_path: &str,
+    source: &str,
+    symbols: &[(&str, usize, usize)],
+) {
+    let canon = repo.canonicalize().unwrap();
+    let db_path = devmap_extract::paths::store_path(&canon);
+    if let Some(parent) = db_path.parent() {
+        std::fs::create_dir_all(parent).unwrap();
+    }
+    let store = devmap_store::Store::open(&db_path).unwrap();
+    store.bind_repo_root(&canon).unwrap();
+    drop(store);
+
+    let conn = rusqlite::Connection::open(&db_path).unwrap();
+    conn.execute("INSERT INTO paths (id, path) VALUES (1, ?1)", [rel_path])
+        .unwrap();
+    let analysis = format!(
+        r#"{{"total_files":1,"total_symbols":{},"total_edges":0,"dead_symbols":[],"communities":[],"status":"Ok","unresolved_calls":0}}"#,
+        symbols.len()
+    );
+    conn.execute(
+        "INSERT INTO generations (id, created_at, head_sha, analysis_json, repo_root)
+         VALUES (1, 0.0, ?1, ?2, ?3)",
+        (head_sha, &analysis, canon.to_string_lossy().as_ref()),
+    )
+    .unwrap();
+    let (grammar_ver, analyzer_ver) = devmap_extract::cache::current_payload_identity("rust");
+    crate::test_support::stamp_current_resolver_epoch(&conn);
+    let content_hash = devmap_extract::source_identity(source) as i64;
+    let engine_json = serde_json::to_string(&devmap_extract::ExtractionEngine::TreeSitter {
+        grammar: "rust".to_string(),
+        grammar_version: grammar_ver.parse::<u32>().unwrap_or(1),
+    })
+    .unwrap();
+    let sym_json: Vec<serde_json::Value> = symbols
+        .iter()
+        .map(|(name, start, end)| {
+            serde_json::json!({
+                "name": name,
+                "qualified_name": format!("{rel_path}::{name}"),
+                "kind": "Function",
+                "span": { "start_byte": start, "end_byte": end },
+                "is_exported": true
+            })
+        })
+        .collect();
+    let extraction_json = serde_json::json!({
+        "file_path": rel_path,
+        "language": "rust",
+        "content_hash": content_hash as u64,
+        "parse_outcome": "Clean",
+        "symbols": sym_json,
+        "imports": [],
+        "calls": []
+    })
+    .to_string();
+    conn.execute(
+        "INSERT INTO file_payloads
+           (payload_id, file_id, content_hash, language,
+            parse_outcome_json, engine_json, extraction_json,
+            entry_wiring_json, grammar_version, analyzer_version)
+         VALUES (1, 1, ?1, 'rust', '\"Clean\"', ?2, ?3, '[]', ?4, ?5)",
+        (
+            content_hash,
+            &engine_json,
+            &extraction_json,
+            &grammar_ver,
+            &analyzer_ver,
+        ),
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO file_rows (file_id, payload_id, valid_from, valid_to)
+         VALUES (1, 1, 1, NULL)",
+        [],
+    )
+    .unwrap();
+    for (ord, (name, start, end)) in symbols.iter().enumerate() {
+        let qname = format!("{rel_path}::{name}");
+        conn.execute(
+            "INSERT INTO payload_nodes
+               (payload_id, ord_in_file, name, qualified_name, kind,
+                span_start, span_end, is_exported)
+             VALUES (1, ?1, ?2, ?3, 'Function', ?4, ?5, 1)",
+            (ord as i64, *name, &qname, *start as i64, *end as i64),
+        )
+        .unwrap();
+    }
+}
+
+#[test]
+fn cmd_auto_resolve_all_conflicts_resolves_tier1_and_tier2_leaves_ambiguous_untouched() {
+    use crate::engine::conflict_resolver::ResolutionTier;
+
+    let _serial = crate::test_support::env::env_serial();
+    let dir = tempfile::tempdir().expect("tempdir");
+    let repo = dir.path();
+    crate::test_support::git_in(repo, &["init", "-b", "main", "."]);
+    crate::test_support::git_in(repo, &["config", "user.name", "Tester"]);
+    crate::test_support::git_in(repo, &["config", "user.email", "test@example.com"]);
+
+    let base_imports = "use std::collections::HashMap;\n\nfn main() {}\n";
+    let base_symbols = "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 2 }\n";
+    let base_ambiguous = "line1\nshared\nline3\n";
+
+    std::fs::create_dir_all(repo.join("src")).unwrap();
+    std::fs::write(repo.join("src/imports.rs"), base_imports).unwrap();
+    std::fs::write(repo.join("src/symbols.rs"), base_symbols).unwrap();
+    std::fs::write(repo.join("src/ambiguous.txt"), base_ambiguous).unwrap();
+    crate::test_support::git_in(repo, &["add", "."]);
+    crate::test_support::git_in(repo, &["commit", "-m", "base"]);
+    let base_oid = crate::engine::git_cli::git_text(repo, &["rev-parse", "HEAD"])
+        .unwrap()
+        .trim()
+        .to_string();
+
+    let a_s = base_symbols.find("fn alpha").unwrap();
+    let a_e = base_symbols[a_s..].find('}').unwrap() + a_s + 1;
+    let b_s = base_symbols.find("fn beta").unwrap();
+    let b_e = base_symbols[b_s..].find('}').unwrap() + b_s + 1;
+    seed_conflict_test_devmap(
+        repo,
+        &base_oid,
+        "src/symbols.rs",
+        base_symbols,
+        &[("alpha", a_s, a_e), ("beta", b_s, b_e)],
+    );
+
+    crate::test_support::git_in(repo, &["checkout", "-b", "feat/batch"]);
+    std::fs::write(
+        repo.join("src/imports.rs"),
+        "use std::collections::HashMap;\nuse std::io;\n\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/symbols.rs"),
+        "fn alpha() -> i32 { 1 }\nfn beta() -> i32 { 20 }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/ambiguous.txt"), "line1\ntheirs\nline3\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "."]);
+    crate::test_support::git_in(repo, &["commit", "-m", "feat"]);
+
+    crate::test_support::git_in(repo, &["checkout", "main"]);
+    std::fs::write(
+        repo.join("src/imports.rs"),
+        "use std::collections::HashMap;\nuse std::fs;\n\nfn main() {}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        repo.join("src/symbols.rs"),
+        "fn alpha() -> i32 { 10 }\nfn beta() -> i32 { 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(repo.join("src/ambiguous.txt"), "line1\nours\nline3\n").unwrap();
+    crate::test_support::git_in(repo, &["add", "."]);
+    crate::test_support::git_in(repo, &["commit", "-m", "main"]);
+
+    // Trigger a merge conflict across all three files.
+    let merge_out = std::process::Command::new("git")
+        .current_dir(repo)
+        .args(["merge", "feat/batch"])
+        .output()
+        .expect("git merge");
+    assert!(!merge_out.status.success(), "merge must conflict");
+
+    crate::test_support::trust_repo(repo);
+    let repo_str = repo.to_str().unwrap().to_string();
+
+    // Single-file preview check.
+    let single = tauri::async_runtime::block_on(cmd_auto_resolve_conflict(
+        repo_str.clone(),
+        "src/imports.rs".to_string(),
+    ))
+    .expect("cmd_auto_resolve_conflict");
+    assert!(single.resolved);
+    assert_eq!(single.tier, Some(ResolutionTier::Tier1Imports));
+    assert!(single
+        .resolved_text
+        .as_deref()
+        .unwrap()
+        .contains("use std::io;"));
+
+    // Batch preview check (no writes or staging).
+    let preview = tauri::async_runtime::block_on(cmd_auto_resolve_all_conflicts(
+        repo_str.clone(),
+        AutoResolveAllRequest {
+            apply: false,
+            expected_revisions: Vec::new(),
+        },
+    ))
+    .expect("batch preview");
+    assert!(!preview.apply);
+    assert_eq!(preview.total_conflicted, 3);
+    assert_eq!(preview.resolved_count, 2);
+    assert_eq!(preview.applied_count, 0);
+    assert_eq!(preview.unresolved_count, 1);
+    assert!(preview.stopped_on_error.is_none());
+
+    let imp = preview
+        .files
+        .iter()
+        .find(|f| f.file_path == "src/imports.rs")
+        .unwrap();
+    assert!(imp.resolved);
+    assert_eq!(imp.tier, Some(ResolutionTier::Tier1Imports));
+
+    let sym = preview
+        .files
+        .iter()
+        .find(|f| f.file_path == "src/symbols.rs")
+        .unwrap();
+    assert!(sym.resolved);
+    assert_eq!(sym.tier, Some(ResolutionTier::Tier2DevMapSymbolDisjoint));
+
+    let amb = preview
+        .files
+        .iter()
+        .find(|f| f.file_path == "src/ambiguous.txt")
+        .unwrap();
+    assert!(!amb.resolved);
+    assert!(amb.reason.is_some());
+
+    let allow_verdict = |target: &str| crate::harness::PolicyVerdict {
+        status: crate::harness::PolicyStatus::Allowed,
+        checked: true,
+        target: target.to_string(),
+        rule: String::new(),
+        severity: String::new(),
+        reason: String::new(),
+        demoted: String::new(),
+        task_id: String::new(),
+        grant_id: String::new(),
+        granted_by: String::new(),
+        widened: String::new(),
+        degraded: Vec::new(),
+        detail: String::new(),
+        detail_code: String::new(),
+    };
+
+    // Batch apply with stale revision must fail closed without writing any file.
+    let stale_apply = auto_resolve_all_conflicts_with_gate(
+        &repo_str,
+        &AutoResolveAllRequest {
+            apply: true,
+            expected_revisions: vec![AutoResolveBatchFileInput {
+                file_path: "src/imports.rs".to_string(),
+                revision: "stale-revision".to_string(),
+            }],
+        },
+        |_, _| Ok(allow_verdict("file")),
+        |_| Ok(allow_verdict("cmd")),
+    )
+    .expect("stale apply returns status report");
+    assert_eq!(stale_apply.applied_count, 0);
+    assert!(stale_apply.stopped_on_error.is_some());
+
+    // Batch apply with matching revisions stages Tier 1 + Tier 2 and leaves ambiguous untouched.
+    let expected_revisions: Vec<AutoResolveBatchFileInput> = preview
+        .files
+        .iter()
+        .filter(|f| f.resolved)
+        .map(|f| AutoResolveBatchFileInput {
+            file_path: f.file_path.clone(),
+            revision: f.revision.clone(),
+        })
+        .collect();
+    let applied = auto_resolve_all_conflicts_with_gate(
+        &repo_str,
+        &AutoResolveAllRequest {
+            apply: true,
+            expected_revisions,
+        },
+        |_, _| Ok(allow_verdict("file")),
+        |_| Ok(allow_verdict("cmd")),
+    )
+    .expect("batch apply");
+    assert!(applied.apply);
+    assert_eq!(applied.applied_count, 2);
+    assert_eq!(applied.unresolved_count, 1);
+    assert!(applied.stopped_on_error.is_none());
+    assert!(applied.policy.is_some());
+
+    let remaining = conflict_session::list_conflicted_paths(&repo_str).unwrap();
+    assert_eq!(remaining, vec!["src/ambiguous.txt".to_string()]);
+    let merged_symbols = std::fs::read_to_string(repo.join("src/symbols.rs")).unwrap();
+    assert!(merged_symbols.contains("10"));
+    assert!(merged_symbols.contains("20"));
+    assert!(!merged_symbols.contains("<<<<<<<"));
+}
+
 fn init_conflicted_repo(file_count: usize) -> tempfile::TempDir {
     let dir = tempfile::tempdir().expect("tempdir");
     let repo = dir.path();
@@ -271,7 +565,8 @@ fn cmd_launch_mergetool_rejects_path_traversal_and_spawns_non_blocking() {
             .expect("configured mergetool launch should succeed");
     assert_eq!(res.output, "noop");
     assert!(
-        started.elapsed() < std::time::Duration::from_secs(5),
+        started.elapsed()
+            < crate::test_support::coverage_relaxed(std::time::Duration::from_secs(5)),
         "launch should return non-blocking"
     );
 }

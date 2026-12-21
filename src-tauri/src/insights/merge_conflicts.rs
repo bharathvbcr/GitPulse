@@ -912,37 +912,91 @@ pub(crate) fn committed_divergence_for_path_with_worktrees(
     let siblings = &all_siblings[..all_siblings.len().min(MAX_COMMITTED_PATH_SIBLINGS)];
 
     let mut touched_siblings: Vec<&WorktreeInfo> = Vec::new();
+    let mut unique_heads: Vec<&str> = Vec::new();
+    let mut seen_heads: HashSet<&str> = HashSet::new();
     for sibling in siblings {
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if remaining.is_zero() {
-            incomplete_reasons.push("committed divergence check reached its time budget".into());
-            break;
+        if seen_heads.insert(sibling.head.as_str()) {
+            unique_heads.push(sibling.head.as_str());
         }
-        let range = format!("{}..{}", here_wt.head, sibling.head);
-        let args = ["rev-list", "-n", "1", &range, "--", target];
-        match git_captured_with_stdin_timeout(&repo, &args, b"", remaining) {
-            Ok(out) if out.success => {
-                if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
-                    touched_siblings.push(*sibling);
+    }
+
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        incomplete_reasons.push("committed divergence check reached its time budget".into());
+    } else {
+        let mut stdin = String::new();
+        for &head in &unique_heads {
+            stdin.push_str(head);
+            stdin.push('\n');
+        }
+        stdin.push('^');
+        stdin.push_str(&here_wt.head);
+        stdin.push('\n');
+
+        let args = ["rev-list", "--stdin", "--", target];
+        match git_captured_with_stdin_timeout(&repo, &args, stdin.as_bytes(), remaining) {
+            Ok(out) if out.success && out.incomplete.is_none() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let touched_commits: Vec<&str> = stdout
+                    .lines()
+                    .map(str::trim)
+                    .filter(|line| !line.is_empty())
+                    .collect();
+                if !touched_commits.is_empty() {
+                    if unique_heads.len() == 1 {
+                        touched_siblings.extend(siblings.iter().copied());
+                    } else {
+                        match crate::engine::gix_pool::reachable_targets_from_tips(
+                            &repo,
+                            &unique_heads,
+                            &here_wt.head,
+                            &touched_commits,
+                        ) {
+                            Ok(Some(touched_heads)) => {
+                                for sibling in siblings {
+                                    if touched_heads.contains(sibling.head.as_str()) {
+                                        touched_siblings.push(*sibling);
+                                    }
+                                }
+                            }
+                            Ok(None) => {
+                                // Fallback when gix cannot open the repository (e.g. reftables,
+                                // shallow/graft/replace, or commit graph exceeds walk cap).
+                                collect_touched_siblings_sequential(
+                                    &repo,
+                                    &here_wt.head,
+                                    siblings,
+                                    target,
+                                    deadline,
+                                    &mut touched_siblings,
+                                    &mut incomplete_reasons,
+                                );
+                            }
+                            Err(err) => {
+                                incomplete_reasons.push(format!(
+                                    "could not compare committed history: {}",
+                                    err.into_message()
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Ok(out) => {
                 let stderr = String::from_utf8_lossy(&out.stderr);
                 let detail = stderr.trim();
-                incomplete_reasons.push(format!(
-                    "could not compare committed history for {}: {}",
-                    sibling.path,
-                    if detail.is_empty() {
-                        "git rev-list failed"
-                    } else {
-                        detail
-                    }
-                ));
+                let reason = if !detail.is_empty() {
+                    detail.to_string()
+                } else if let Some(inc) = out.incomplete {
+                    format!("{inc:?}")
+                } else {
+                    "git rev-list failed".to_string()
+                };
+                incomplete_reasons.push(format!("could not compare committed history: {reason}"));
             }
             Err(err) => {
                 incomplete_reasons.push(format!(
-                    "could not compare committed history for {}: {}",
-                    sibling.path,
+                    "could not compare committed history: {}",
                     err.into_message()
                 ));
             }
@@ -1099,6 +1153,107 @@ pub fn committed_divergence_for_repo(
     }
     let siblings = &all_siblings[..all_siblings.len().min(MAX_MERGE_PAIRS)];
 
+    let mut unique_sibling_heads: Vec<&str> = Vec::new();
+    let mut seen_sibling_heads: HashSet<&str> = HashSet::new();
+    for sibling in siblings {
+        if seen_sibling_heads.insert(sibling.head.as_str()) {
+            unique_sibling_heads.push(sibling.head.as_str());
+        }
+    }
+
+    let mut base_by_sibling: HashMap<String, Option<String>> =
+        match crate::engine::gix_pool::merge_bases_against(
+            &repo,
+            &here_wt.head,
+            &unique_sibling_heads,
+        ) {
+            Ok(Some(map)) => map,
+            Ok(None) => HashMap::new(),
+            Err(err) => {
+                incomplete_reasons.push(format!(
+                    "could not compute merge-base in process: {}",
+                    err.into_message()
+                ));
+                HashMap::new()
+            }
+        };
+
+    // Fallback to `git merge-base` only for sibling heads not resolved in process
+    // (e.g., reftable repositories, criss-cross merges, or walks exceeding the cap).
+    for &sib_head in &unique_sibling_heads {
+        if base_by_sibling.contains_key(sib_head) {
+            continue;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            incomplete_reasons.push("committed divergence check reached its time budget".into());
+            break;
+        }
+        match git_captured_with_stdin_timeout(
+            &repo,
+            &["merge-base", &here_wt.head, sib_head],
+            b"",
+            remaining,
+        ) {
+            Ok(out) if out.success && out.incomplete.is_none() => {
+                let stdout = String::from_utf8_lossy(&out.stdout);
+                let base = stdout.trim();
+                if crate::engine::git_writer::is_full_oid(base) {
+                    base_by_sibling.insert(sib_head.to_string(), Some(base.to_string()));
+                } else {
+                    base_by_sibling.insert(sib_head.to_string(), None);
+                }
+            }
+            Ok(out) if out.incomplete.is_some() => {
+                incomplete_reasons.push(format!(
+                    "merge-base lookup for {sib_head} was incomplete: {:?}",
+                    out.incomplete
+                ));
+            }
+            Ok(_) => {
+                base_by_sibling.insert(sib_head.to_string(), None);
+            }
+            Err(err) => {
+                incomplete_reasons.push(format!(
+                    "merge-base lookup for {sib_head} failed: {}",
+                    err.into_message()
+                ));
+            }
+        }
+    }
+
+    // Deduplicate `(head, base)` diff pairs across all siblings so repeated
+    // `(here_wt.head, base)` comparisons execute once in a single batched pass.
+    let mut diff_pairs: Vec<(String, String)> = Vec::new();
+    let mut diff_pair_seen: HashSet<(String, String)> = HashSet::new();
+    for &sib_head in &unique_sibling_heads {
+        if let Some(Some(base)) = base_by_sibling.get(sib_head) {
+            if base != &here_wt.head && base != sib_head {
+                let here_pair = (here_wt.head.clone(), base.clone());
+                if diff_pair_seen.insert(here_pair.clone()) {
+                    diff_pairs.push(here_pair);
+                }
+                let sib_pair = (sib_head.to_string(), base.clone());
+                if diff_pair_seen.insert(sib_pair.clone()) {
+                    diff_pairs.push(sib_pair);
+                }
+            }
+        }
+    }
+
+    let diff_paths_by_pair: Option<HashMap<(String, String), HashSet<String>>> =
+        if diff_pairs.is_empty() {
+            Some(HashMap::new())
+        } else {
+            match diff_tree_paths_batch(&repo, &diff_pairs, deadline) {
+                Ok(map) => Some(map),
+                Err(err) => {
+                    incomplete_reasons.push(format!("diff-tree comparison failed: {err}"));
+                    None
+                }
+            }
+        };
+
     let mut stream = match ObjectQuarantine::open_stream(&repo, deadline) {
         Ok(stream) => Some(stream),
         Err(err) => {
@@ -1142,37 +1297,16 @@ pub fn committed_divergence_for_repo(
             }
         }
 
-        // Also check committed path overlap since merge-base using local diff-tree.
-        let remaining = deadline.saturating_duration_since(Instant::now());
-        if !remaining.is_zero() {
-            let base_out = git_captured_with_stdin_timeout(
-                &repo,
-                &["merge-base", &here_wt.head, &sibling.head],
-                b"",
-                remaining,
-            );
-            if let Ok(out) = base_out {
-                if out.success {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let base = stdout.trim();
-                    if crate::engine::git_writer::is_full_oid(base) {
-                        let here_paths =
-                            diff_tree_paths_between(&repo, base, &here_wt.head, deadline);
-                        let sibling_paths =
-                            diff_tree_paths_between(&repo, base, &sibling.head, deadline);
-                        match (here_paths, sibling_paths) {
-                            (Ok(a), Ok(b)) => {
-                                for path in a.intersection(&b) {
-                                    if paths_filter.is_none_or(|filter| filter.contains(path)) {
-                                        overlap_paths.insert(path.clone());
-                                    }
-                                }
-                            }
-                            (Err(e), _) | (_, Err(e)) => {
-                                incomplete_reasons.push(format!(
-                                    "diff-tree comparison for {} failed: {e}",
-                                    sibling.path
-                                ));
+        // Also check committed path overlap since merge-base using the batched diff-tree map.
+        if let Some(ref diff_map) = diff_paths_by_pair {
+            if let Some(Some(base)) = base_by_sibling.get(&sibling.head) {
+                if base != &here_wt.head && base != &sibling.head {
+                    let here_key = (here_wt.head.clone(), base.clone());
+                    let sib_key = (sibling.head.clone(), base.clone());
+                    if let (Some(a), Some(b)) = (diff_map.get(&here_key), diff_map.get(&sib_key)) {
+                        for path in a.intersection(b) {
+                            if paths_filter.is_none_or(|filter| filter.contains(path)) {
+                                overlap_paths.insert(path.clone());
                             }
                         }
                     }
@@ -1198,6 +1332,138 @@ pub fn committed_divergence_for_repo(
     }
 }
 
+fn collect_touched_siblings_sequential<'a>(
+    repo: &Path,
+    here_head: &str,
+    siblings: &[&'a WorktreeInfo],
+    target: &str,
+    deadline: Instant,
+    touched_siblings: &mut Vec<&'a WorktreeInfo>,
+    incomplete_reasons: &mut Vec<String>,
+) {
+    for sibling in siblings {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            incomplete_reasons.push("committed divergence check reached its time budget".into());
+            break;
+        }
+        let range = format!("{here_head}..{}", sibling.head);
+        let args = ["rev-list", "-n", "1", &range, "--", target];
+        match git_captured_with_stdin_timeout(repo, &args, b"", remaining) {
+            Ok(out) if out.success && out.incomplete.is_none() => {
+                if !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                    touched_siblings.push(*sibling);
+                }
+            }
+            Ok(out) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let detail = stderr.trim();
+                incomplete_reasons.push(format!(
+                    "could not compare committed history for {}: {}",
+                    sibling.path,
+                    if detail.is_empty() {
+                        "git rev-list failed"
+                    } else {
+                        detail
+                    }
+                ));
+            }
+            Err(err) => {
+                incomplete_reasons.push(format!(
+                    "could not compare committed history for {}: {}",
+                    sibling.path,
+                    err.into_message()
+                ));
+            }
+        }
+    }
+}
+
+/// Runs a single `git diff-tree --stdin -r --name-only -z --always` across all
+/// deduplicated `(head, base)` commit pairs.
+///
+/// With `--always`, Git emits `<head>\0` for every input pair (even when the
+/// trees are identical), allowing exact 1-to-1 positional matching of pairs
+/// even when the same `head` appears against multiple distinct `base` commits.
+fn diff_tree_paths_batch(
+    repo: &Path,
+    pairs: &[(String, String)],
+    deadline: Instant,
+) -> Result<HashMap<(String, String), HashSet<String>>, String> {
+    if pairs.is_empty() {
+        return Ok(HashMap::new());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("time budget expired".into());
+    }
+    let mut stdin = String::new();
+    for (head, base) in pairs {
+        stdin.push_str(head);
+        stdin.push(' ');
+        stdin.push_str(base);
+        stdin.push('\n');
+    }
+    let out = git_captured_with_stdin_timeout(
+        repo,
+        &[
+            "diff-tree",
+            "--stdin",
+            "-r",
+            "--name-only",
+            "-z",
+            "--always",
+        ],
+        stdin.as_bytes(),
+        remaining,
+    )
+    .map_err(|e| e.into_message())?;
+    if !out.success {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "git diff-tree failed".into()
+        } else {
+            stderr
+        });
+    }
+    if let Some(inc) = out.incomplete {
+        return Err(format!("git diff-tree output incomplete: {inc:?}"));
+    }
+
+    let mut per_pair: Vec<HashSet<String>> = vec![HashSet::new(); pairs.len()];
+    let mut next_idx = 0usize;
+    let mut current_idx: Option<usize> = None;
+    for token in out.stdout.split(|&b| b == 0) {
+        if token.is_empty() {
+            continue;
+        }
+        if next_idx < pairs.len() && token == pairs[next_idx].0.as_bytes() {
+            current_idx = Some(next_idx);
+            next_idx += 1;
+            continue;
+        }
+        if let Some(idx) = current_idx {
+            let paths = &mut per_pair[idx];
+            if paths.len() < MAX_DIFF_PATHS_PER_LANE {
+                paths.insert(String::from_utf8_lossy(token).into_owned());
+            }
+        }
+    }
+    if next_idx != pairs.len() {
+        return Err(format!(
+            "git diff-tree returned {next_idx} headers for {} requested pairs",
+            pairs.len()
+        ));
+    }
+
+    let mut map = HashMap::with_capacity(pairs.len());
+    for (pair, paths) in pairs.iter().cloned().zip(per_pair) {
+        map.insert(pair, paths);
+    }
+    Ok(map)
+}
+
+#[cfg(test)]
 fn diff_tree_paths_between(
     repo: &Path,
     base: &str,
@@ -1951,6 +2217,332 @@ mod stream_tests {
         assert!(
             cached_verdict(&unknown_key).is_none(),
             "MergeCandidate::Unknown must never be cached"
+        );
+    }
+
+    fn sequential_path_divergence_reference(
+        repo: &Path,
+        here_wt: &WorktreeInfo,
+        siblings: &[&WorktreeInfo],
+        target: &str,
+        budget: Duration,
+    ) -> CommittedPathScan {
+        let deadline = Instant::now() + budget;
+        let mut touched_siblings: Vec<&WorktreeInfo> = Vec::new();
+        let mut incomplete_reasons: Vec<String> = Vec::new();
+        collect_touched_siblings_sequential(
+            repo,
+            &here_wt.head,
+            siblings,
+            target,
+            deadline,
+            &mut touched_siblings,
+            &mut incomplete_reasons,
+        );
+        let mut diverged = Vec::new();
+        if !touched_siblings.is_empty() {
+            let mut stream = ObjectQuarantine::open_stream(repo, deadline).expect("stream");
+            for sibling in touched_siblings {
+                let merge_conflict =
+                    match stream.merge_candidate_until(&here_wt.head, &sibling.head, deadline) {
+                        MergeCandidate::Conflict { paths, .. } => paths.iter().any(|p| p == target),
+                        MergeCandidate::Clean { .. } => false,
+                        MergeCandidate::Unknown { reason } => {
+                            incomplete_reasons.push(reason);
+                            false
+                        }
+                    };
+                diverged.push(CommittedPathDivergence {
+                    worktree: sibling.path.clone(),
+                    branch: sibling.branch.clone().unwrap_or_default(),
+                    head: sibling.head.clone(),
+                    paths: vec![target.to_string()],
+                    merge_conflict,
+                });
+            }
+        }
+        CommittedPathScan {
+            ok: incomplete_reasons.is_empty(),
+            incomplete_reason: incomplete_reasons.join("; "),
+            diverged,
+        }
+    }
+
+    fn sequential_repo_divergence_reference(
+        repo: &Path,
+        here_wt: &WorktreeInfo,
+        siblings: &[&WorktreeInfo],
+        paths_filter: Option<&HashSet<String>>,
+        budget: Duration,
+    ) -> CommittedPathScan {
+        let deadline = Instant::now() + budget;
+        let mut incomplete_reasons: Vec<String> = Vec::new();
+        let mut stream = ObjectQuarantine::open_stream(repo, deadline).expect("stream");
+        let mut diverged = Vec::new();
+        for sibling in siblings {
+            let mut overlap_paths = std::collections::BTreeSet::new();
+            let mut merge_conflict = false;
+            match stream.merge_candidate_until(&here_wt.head, &sibling.head, deadline) {
+                MergeCandidate::Conflict { paths, .. } => {
+                    merge_conflict = true;
+                    for p in paths {
+                        if paths_filter.is_none_or(|filter| filter.contains(&p)) {
+                            overlap_paths.insert(p);
+                        }
+                    }
+                }
+                MergeCandidate::Clean { .. } => {}
+                MergeCandidate::Unknown { reason } => incomplete_reasons.push(reason),
+            }
+            let base_out = git_captured_with_stdin_timeout(
+                repo,
+                &["merge-base", &here_wt.head, &sibling.head],
+                b"",
+                budget,
+            )
+            .expect("merge-base");
+            if base_out.success {
+                let base = String::from_utf8_lossy(&base_out.stdout).trim().to_string();
+                if crate::engine::git_writer::is_full_oid(&base) {
+                    let a = diff_tree_paths_between(repo, &base, &here_wt.head, deadline)
+                        .expect("here diff");
+                    let b = diff_tree_paths_between(repo, &base, &sibling.head, deadline)
+                        .expect("sib diff");
+                    for path in a.intersection(&b) {
+                        if paths_filter.is_none_or(|filter| filter.contains(path)) {
+                            overlap_paths.insert(path.clone());
+                        }
+                    }
+                }
+            }
+            if merge_conflict || !overlap_paths.is_empty() {
+                diverged.push(CommittedPathDivergence {
+                    worktree: sibling.path.clone(),
+                    branch: sibling.branch.clone().unwrap_or_default(),
+                    head: sibling.head.clone(),
+                    paths: overlap_paths.into_iter().collect(),
+                    merge_conflict,
+                });
+            }
+        }
+        CommittedPathScan {
+            ok: incomplete_reasons.is_empty(),
+            incomplete_reason: incomplete_reasons.join("; "),
+            diverged,
+        }
+    }
+
+    #[test]
+    fn batched_committed_divergence_matches_sequential_with_o1_spawns() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let main = root.join("main");
+        std::fs::create_dir(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        write(&main, "shared.txt", "line1\nline2\nline3\nline4\nline5\n");
+        write(&main, "early.txt", "v0\n");
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-q", "-m", "base0"]);
+        let base0 = crate::engine::git_cli::git_text(&main, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Advance main to base1 so we exercise multiple distinct merge-bases.
+        write(&main, "early.txt", "v1\n");
+        git_in(&main, &["add", "early.txt"]);
+        git_in(&main, &["commit", "-q", "-m", "base1"]);
+        let base1 = crate::engine::git_cli::git_text(&main, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        // Advance main to `here` editing shared.txt line1 and early.txt.
+        write(&main, "shared.txt", "MAIN1\nline2\nline3\nline4\nline5\n");
+        write(&main, "early.txt", "v2\n");
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-q", "-m", "main edit"]);
+
+        // Create 8 linked worktrees covering disjoint, non-conflicting overlap,
+        // conflicting overlap, ancestor, and earlier-base siblings.
+        let wt_conflict = root.join("wt-conflict");
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "conflict",
+                wt_conflict.to_str().unwrap(),
+                &base1,
+            ],
+        );
+        write(
+            &wt_conflict,
+            "shared.txt",
+            "CONFLICT1\nline2\nline3\nline4\nline5\n",
+        );
+        git_in(&wt_conflict, &["add", "."]);
+        git_in(&wt_conflict, &["commit", "-q", "-m", "conflict"]);
+
+        let wt_clean_overlap = root.join("wt-overlap");
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "overlap",
+                wt_clean_overlap.to_str().unwrap(),
+                &base1,
+            ],
+        );
+        write(
+            &wt_clean_overlap,
+            "shared.txt",
+            "line1\nline2\nline3\nline4\nSIB5\n",
+        );
+        git_in(&wt_clean_overlap, &["add", "."]);
+        git_in(&wt_clean_overlap, &["commit", "-q", "-m", "overlap"]);
+
+        let wt_ancestor = root.join("wt-ancestor");
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "ancestor",
+                wt_ancestor.to_str().unwrap(),
+                &base0,
+            ],
+        );
+
+        let wt_early_base = root.join("wt-early");
+        git_in(
+            &main,
+            &[
+                "worktree",
+                "add",
+                "-q",
+                "-b",
+                "early",
+                wt_early_base.to_str().unwrap(),
+                &base0,
+            ],
+        );
+        write(&wt_early_base, "early.txt", "early-branch\n");
+        git_in(&wt_early_base, &["add", "."]);
+        git_in(&wt_early_base, &["commit", "-q", "-m", "early edit"]);
+
+        for i in 0..4 {
+            let wt = root.join(format!("wt-disjoint-{i}"));
+            let branch = format!("disjoint-{i}");
+            let base = if i % 2 == 0 { &base1 } else { &base0 };
+            git_in(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &branch,
+                    wt.to_str().unwrap(),
+                    base,
+                ],
+            );
+            write(&wt, &format!("only_{i}.txt"), &format!("content {i}\n"));
+            git_in(&wt, &["add", "."]);
+            git_in(&wt, &["commit", "-q", "-m", &format!("disjoint {i}")]);
+        }
+
+        let main_str = main.to_str().unwrap();
+        let listing = worktree::list_worktrees_lite(main_str).expect("listing");
+        let here_wt = listing
+            .iter()
+            .find(|wt| crate::insights::same_path(&wt.path, &main))
+            .expect("here_wt");
+        let siblings: Vec<&WorktreeInfo> = listing
+            .iter()
+            .filter(|wt| !crate::insights::same_path(&wt.path, &main) && wt.head != here_wt.head)
+            .collect();
+        assert_eq!(siblings.len(), 8);
+
+        let budget = Duration::from_secs(10);
+
+        // 1. Single-path scan parity + O(1) spawns on touched path ("shared.txt").
+        let expected_path =
+            sequential_path_divergence_reference(&main, here_wt, &siblings, "shared.txt", budget);
+        let (actual_path, path_labels) = crate::engine::process::spawn_labels_during(|| {
+            committed_divergence_for_path_with_worktrees(
+                main_str,
+                &main,
+                "shared.txt",
+                budget,
+                Some(&listing),
+            )
+        });
+        assert_eq!(actual_path, expected_path, "batched path scan parity");
+        let rev_list_spawns = path_labels
+            .iter()
+            .filter(|label| label.contains("rev-list"))
+            .count();
+        assert_eq!(
+            rev_list_spawns, 1,
+            "expected 1 batched rev-list spawn across 8 siblings, got {rev_list_spawns}: {path_labels:?}"
+        );
+
+        // 2. Single-path scan on untouched path: 1 rev-list spawn, 0 merge-tree spawns.
+        let (clean_path, clean_labels) = crate::engine::process::spawn_labels_during(|| {
+            committed_divergence_for_path_with_worktrees(
+                main_str,
+                &main,
+                "untouched.txt",
+                budget,
+                Some(&listing),
+            )
+        });
+        assert!(clean_path.ok && clean_path.diverged.is_empty());
+        assert_eq!(
+            clean_labels.len(),
+            1,
+            "clean path scan should spawn only 1 rev-list process, got {clean_labels:?}"
+        );
+
+        // 3. Repo-wide scan parity + O(1) spawns (unfiltered and filtered).
+        let expected_repo =
+            sequential_repo_divergence_reference(&main, here_wt, &siblings, None, budget);
+        let (actual_repo, repo_labels) = crate::engine::process::spawn_labels_during(|| {
+            committed_divergence_for_repo(main_str, &main, None, budget)
+        });
+        assert_eq!(actual_repo, expected_repo, "batched repo scan parity");
+        let merge_base_spawns = repo_labels
+            .iter()
+            .filter(|label| label.contains("merge-base"))
+            .count();
+        let diff_tree_spawns = repo_labels
+            .iter()
+            .filter(|label| label.contains("diff-tree"))
+            .count();
+        assert_eq!(
+            merge_base_spawns, 0,
+            "expected 0 git merge-base spawns (in-process via gix_pool), got {repo_labels:?}"
+        );
+        assert_eq!(
+            diff_tree_spawns, 1,
+            "expected 1 batched git diff-tree --stdin spawn across 8 siblings, got {repo_labels:?}"
+        );
+
+        let filter: HashSet<String> = ["early.txt".to_string()].into_iter().collect();
+        let expected_filtered =
+            sequential_repo_divergence_reference(&main, here_wt, &siblings, Some(&filter), budget);
+        let actual_filtered = committed_divergence_for_repo(main_str, &main, Some(&filter), budget);
+        assert_eq!(
+            actual_filtered, expected_filtered,
+            "batched filtered repo scan parity"
         );
     }
 }

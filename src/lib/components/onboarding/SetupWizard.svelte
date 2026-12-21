@@ -122,17 +122,16 @@
     if (!$status.manvi.installed && !$status.manvi.install_ready) blocked.push($status.manvi);
     return blocked;
   });
+  // Read from the typed field, never from `install_block`'s wording: the
+  // backend writes its "no local checkout" block exactly when it resolved no
+  // source root, which is `source_checkout === null`. With a checkout present,
+  // what still blocks the local-checkout rung is the toolchain (or an
+  // incomplete checkout), so that is the guidance to give.
   const missingCheckoutBlock = $derived(
-    missingBlockedTools.some(
-      (tool) => !tool.source_checkout || /no local checkout/i.test(tool.install_block ?? ""),
-    ),
+    missingBlockedTools.some((tool) => !tool.source_checkout),
   );
   const missingToolchainBlock = $derived(
-    missingBlockedTools.some(
-      (tool) =>
-        /\b(?:cargo|go)\b.*not installed/i.test(tool.install_block ?? "") ||
-        (Boolean(tool.source_checkout) && !/no local checkout/i.test(tool.install_block ?? "")),
-    ),
+    missingBlockedTools.some((tool) => Boolean(tool.source_checkout)),
   );
   const stepIndex = $derived(steps.findIndex((s) => s.id === $wizard.step));
   const otherTool = $derived<ExternalTool>($wizard.tool === "devmap" ? "manvi" : "devmap");

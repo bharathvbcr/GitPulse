@@ -13,12 +13,16 @@ import type {
 import { render } from "svelte/server";
 import ConflictEditor, {
   adoptResolutions,
+  buildAutoResolveApplyRequest,
   canFinalizeConflictSave,
   clearCustomDraftsForDocument,
   conflictDraftKey,
   flushCustomDrafts,
+  resolutionTierLabel,
+  summarizeAutoResolveOutcome,
   type ConflictCustomDrafts,
 } from "./ConflictEditor.svelte";
+import type { AutoResolveAllOutcome } from "../diff/conflictSession";
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "ConflictEditor.svelte"),
@@ -371,6 +375,98 @@ describe("ConflictEditor rendering", () => {
   });
 });
 
+describe("ConflictEditor batch auto-resolve workflow", () => {
+  const samplePreview: AutoResolveAllOutcome = {
+    apply: false,
+    total_conflicted: 3,
+    resolved_count: 2,
+    applied_count: 0,
+    unresolved_count: 1,
+    stopped_on_error: null,
+    policy: null,
+    files: [
+      {
+        file_path: "src/imports.rs",
+        revision: "rev-imports",
+        resolved: true,
+        applied: false,
+        staged: false,
+        tier: "Tier1Imports",
+        reason: null,
+      },
+      {
+        file_path: "src/lib.rs",
+        revision: "rev-lib",
+        resolved: true,
+        applied: false,
+        staged: false,
+        tier: "Tier2DevMapSymbolDisjoint",
+        reason: null,
+      },
+      {
+        file_path: "src/shared.txt",
+        revision: "rev-shared",
+        resolved: false,
+        applied: false,
+        staged: false,
+        tier: null,
+        reason: "Overlapping or ambiguous edits",
+      },
+    ],
+  };
+
+  it("formats ResolutionTier labels for all tiers and manual fallback", () => {
+    expect(resolutionTierLabel("Tier1Imports")).toBe("Tier 1 · Imports");
+    expect(resolutionTierLabel("Tier1ManifestJson")).toBe("Tier 1 · JSON manifest");
+    expect(resolutionTierLabel("Tier1ManifestToml")).toBe("Tier 1 · TOML manifest");
+    expect(resolutionTierLabel("Tier1Lockfile")).toBe("Tier 1 · Lockfile");
+    expect(resolutionTierLabel("Tier2DevMapSymbolDisjoint")).toBe("Tier 2 · DevMap symbols");
+    expect(resolutionTierLabel(null)).toBe("Manual review");
+  });
+
+  it("builds a guarded batch apply request carrying revision tokens only for resolved files", () => {
+    const req = buildAutoResolveApplyRequest(samplePreview);
+    expect(req).toEqual({
+      apply: true,
+      expected_revisions: [
+        { file_path: "src/imports.rs", revision: "rev-imports" },
+        { file_path: "src/lib.rs", revision: "rev-lib" },
+      ],
+    });
+  });
+
+  it("summarizes both preview and applied batch outcomes clearly", () => {
+    expect(summarizeAutoResolveOutcome(samplePreview)).toBe(
+      "2 of 3 conflicted files deterministically resolvable · 1 require manual review",
+    );
+    expect(
+      summarizeAutoResolveOutcome({ ...samplePreview, apply: true, applied_count: 2 }),
+    ).toBe("2 of 2 resolved files staged · 1 remaining for manual review");
+  });
+
+  it("exposes an Auto-resolve all preview button, review panel with fail-closed reasons, and explicit confirm step before staging", () => {
+    expect(source).toContain("Auto-resolve all");
+    expect(source).toContain('aria-label="Batch auto-resolve review"');
+    expect(source).toContain("resolutionTierLabel(entry.tier)");
+    expect(source).toContain('entry.reason ?? "Requires manual resolution"');
+    // Preview must call autoResolveAllConflicts with apply: false (never silently stage).
+    const previewFn = source.slice(
+      source.indexOf("async function previewAutoResolveAll"),
+      source.indexOf("async function confirmAutoResolveAll"),
+    );
+    expect(previewFn).toContain("apply: false");
+    expect(previewFn).not.toContain("apply: true");
+    // Confirm step must build expected_revisions, invoke autoResolveAllConflicts, and record the harness policy verdict.
+    const confirmFn = source.slice(
+      source.indexOf("async function confirmAutoResolveAll"),
+      source.indexOf("async function previewAutoResolveCurrentFile"),
+    );
+    expect(confirmFn).toContain("buildAutoResolveApplyRequest(preview)");
+    expect(confirmFn).toContain("autoResolveAllConflicts(repo, request)");
+    expect(confirmFn).toContain("harnessStore.recordVerdict(outcome.policy, repo)");
+  });
+});
+
 describe("ConflictEditor external mergetool and multi-file bulk resolve", () => {
   it("exposes Open in external merge tool button in both the file toolbar and fallback banner", () => {
     const toolbarStart = source.indexOf('<div class="file-toolbar">');
@@ -429,4 +525,3 @@ describe("ConflictEditor ODB proposal discovery and handoff", () => {
     expect(source).toContain('bind:open={proposalPanelOpen}');
   });
 });
-

@@ -38,6 +38,10 @@ interface Entry {
 /** Matches that do not classify a backend error. */
 const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/branches/reflogFilter.ts", line: "return terms.every((term) => haystack.includes(term));", why: "matches the commit filter's text against a reflog entry's message, which is git data being shown, not an error" },
+  { file: "lib/commit/coAuthors.ts", line: "return message", why: "hasCoAuthorTrailer splits the commit message the user is writing into lines to find a trailer; data the user wrote, not an error" },
+  { file: "lib/commit/coAuthors.ts", line: "if (!TRAILER_LINE_RE.test(lines[idx].trim())) return false;", why: "endsWithTrailerBlock tests the draft commit message's last lines against git's trailer syntax; data the user wrote, not an error" },
+  { file: "lib/commit/coAuthors.ts", line: "const lines = trimmedEnd.split(/\\r?\\n/);", why: "appendCoAuthorTrailer splits the draft commit message to place a Co-authored-by trailer; data the user wrote, not an error" },
+  { file: "lib/commit/coAuthors.ts", line: "const nonEmpty = message", why: "isCoAuthorTrailerOnly reads the draft commit message's lines to refuse a trailer-only amend; data the user wrote, not an error" },
   { file: "lib/components/CommitRow.svelte", line: "const match = msg.match(/^([a-zA-Z]+)(\\([^\\)]+\\))?(!)?:\\s/);", why: "parses a commit subject's conventional-commit prefix, which is data the user wrote" },
   { file: "lib/diagnostics/diagnostics.ts", line: "return /effect_update_depth_exceeded/i.test(message)", why: "recognises the webview's own console noise, not a backend error" },
   { file: "lib/diagnostics/diagnostics.ts", line: "|| /svelte\\.dev\\/e\\/effect_update_depth_exceeded/i.test(message);", why: "recognises the webview's own console noise, not a backend error" },
@@ -57,7 +61,8 @@ const NOT_A_CLASSIFIER: readonly Entry[] = [
   { file: "lib/repos/gitPreflight.ts", line: "if (e.length > 320 || /[\\s<>\\u0000-\\u001f\\u007f]/.test(e) || at <= 0 || at === e.length - 1) {", why: "validates an email address the user typed (`e` is the email)" },
   { file: "lib/repos/paths.ts", line: "if (/Mac|Macintosh|Win/i.test(platform) || /Mac OS X|Windows/i.test(ua)) {", why: "reads the browser's platform and user agent, not an error" },
   { file: "lib/stores/mutationScan.ts", line: "if (isRange(inner) && !templateType.test(String((inner as { type?: unknown }).type))) {", why: "tests a syntax-tree node's type name in a source scan" },
-  { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", count: 2, why: "takes the first line of the commit message the user typed, for the activity label" },
+  { file: "lib/stores/repoStore.ts", line: "runMutating(\"commit\", message.split(\"\\n\")[0].slice(0, 80), (path) =>", why: "takes the first line of the commit message the user typed, for the quick-commit activity label" },
+  { file: "lib/stores/repoStore.ts", line: "? message.split(\"\\n\")[0].slice(0, 80)", why: "takes the first line of the commit message the user typed, for the commit activity label" },
   { file: "lib/stores/sourceScan.ts", line: "const next = rest.search(/\\n  (?:async )?function \\w+\\(|\\n<\\/script>/);", why: "searches source text for the next function, in a source scan" },
   { file: "lib/terminal/xtermLogger.ts", line: "return trimmed === \"\" || trimmed === \"null\" || trimmed === \"undefined\";", count: 2, why: "recognises the empty shader/program info log that @xterm/addon-webgl hands its logger on a lost WebGL context (`null` coerced to text); a third-party renderer's log message, not a backend error" },
 ];

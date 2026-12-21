@@ -681,6 +681,16 @@ impl Resolver {
                     shape,
                     cta,
                 )
+                .or_else(|| {
+                    (family == LangFamily::JsTs && shape.contains('.')).then(|| {
+                        self.evaluate_ts_fluent_chain(
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            shape,
+                            None,
+                        )
+                    })?
+                })
             }) {
                 return Some(from_factory);
             }
@@ -1997,14 +2007,17 @@ impl Resolver {
 
         // Dotted chain `prefix.member`.
         if let Some((prefix, member)) = expr.rsplit_once('.') {
-            if !Self::is_plain_ident(member) || prefix.is_empty() {
+            let is_tuple_index = Self::is_rust_tuple_index(member);
+            if (!Self::is_plain_ident(member) && !is_tuple_index) || prefix.is_empty() {
                 return None;
             }
             // Explicit Result/Option unwrapping methods peel one layer.
-            if matches!(
-                member,
-                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-            ) {
+            if !is_tuple_index
+                && matches!(
+                    member,
+                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+                )
+            {
                 if let Some(prefix_raw) = self.rust_eval_expr_raw_type_at(
                     file,
                     scope,
@@ -2033,7 +2046,14 @@ impl Resolver {
                 {
                     return Some(field_raw);
                 }
+                if is_tuple_index {
+                    return None;
+                }
                 return self.rust_method_raw_return_type(file, scope, &base_type, member);
+            }
+
+            if is_tuple_index {
+                return None;
             }
 
             // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
@@ -2507,7 +2527,8 @@ impl Resolver {
         } else {
             (raw_member, false)
         };
-        if !Self::is_plain_ident(member) {
+        let is_tuple_index = family == LangFamily::Rust && Self::is_rust_tuple_index(member);
+        if !Self::is_plain_ident(member) && !is_tuple_index {
             return None;
         }
         let root = Self::path_root(prefix);
@@ -2521,9 +2542,23 @@ impl Resolver {
                     return Some(field_type);
                 }
             }
+            if is_tuple_index {
+                return None;
+            }
 
             // 2. Check if member is a method on base_type
-            return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            if let Some(ty) =
+                self.method_return_nominal_type(family, file, scope, &base_type, member)
+            {
+                return Some(ty);
+            }
+            if family == LangFamily::JsTs {
+                return self.evaluate_ts_fluent_chain(file, scope, chain, binding);
+            }
+            return None;
+        }
+        if is_tuple_index {
+            return None;
         }
 
         // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
@@ -2534,8 +2569,20 @@ impl Resolver {
                 self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
             {
                 if let Some(written) = self.return_types.get(&(callee_file, callee)) {
-                    return Self::admissible_nominal_type_for(Some(family), written.trim());
+                    if let Some(ty) =
+                        Self::admissible_nominal_type_for(Some(family), written.trim())
+                    {
+                        return Some(ty);
+                    }
                 }
+            }
+        }
+
+        // Multi-step TypeScript fluent chain fallback (`z.string().min().max()`,
+        // `z.core.string().min()`, `z.object().nullable().refine()`).
+        if family == LangFamily::JsTs {
+            if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
+                return Some(ty);
             }
         }
 
@@ -2659,6 +2706,244 @@ impl Resolver {
         Some(nominal)
     }
 
+    /// Fluent-chain-only variant of [`Self::method_return_nominal_type`] for
+    /// TypeScript builder methods whose written return type is `this` or an
+    /// indexed parameterized nominal type (`ZodNullable<this>`,
+    /// `ZodFunction<Args, Out>`).
+    fn ts_fluent_method_return_nominal_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        if let Some(nominal) =
+            self.method_return_nominal_type(LangFamily::JsTs, file, scope, base_type, method)
+        {
+            return Some(nominal);
+        }
+        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
+        let key = (LangFamily::JsTs, bare_base.to_string(), method.to_string());
+        let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
+            match hits.as_slice() {
+                [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
+                _ => return None,
+            }
+        } else if let Some((found_file, found, _)) =
+            self.inherited_method(LangFamily::JsTs, bare_base, method)
+        {
+            (found_file, found)
+        } else {
+            return None;
+        };
+        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        self.ts_admissible_nominal_return_type(written, Some(bare_base))
+    }
+
+    /// Maximum segments evaluated in a single TypeScript fluent expression
+    /// chain (`z.string().min().max().regex()`).
+    const TS_FLUENT_CHAIN_MAX_STEPS: usize = 32;
+
+    /// Builtin / standard-library TypeScript container and utility generics
+    /// whose outer name must never be treated as a user nominal builder type.
+    const TS_NON_NOMINAL_GENERICS: &'static [&'static str] = &[
+        "Array",
+        "ReadonlyArray",
+        "Set",
+        "ReadonlySet",
+        "Map",
+        "ReadonlyMap",
+        "WeakMap",
+        "WeakSet",
+        "Promise",
+        "PromiseLike",
+        "Record",
+        "Partial",
+        "Required",
+        "Readonly",
+        "Pick",
+        "Omit",
+        "Exclude",
+        "Extract",
+        "NonNullable",
+        "ReturnType",
+        "Parameters",
+        "InstanceType",
+        "Awaited",
+        "Iterable",
+        "AsyncIterable",
+        "Iterator",
+        "Generator",
+        "AsyncGenerator",
+    ];
+
+    /// Extracts an admissible TypeScript nominal type from a written return
+    /// type, handling `this` builder propagation, transparent TS wrappers
+    /// (`T | null`, `Readonly<T>`), and indexed parameterized nominal types
+    /// (`ZodNullable<this>`, `ZodObject<T>`, `ZodFunction<Args, Out>`) while
+    /// refusing builtin container/utility generics (`Promise<T>`, `Array<T>`,
+    /// `Map<K, V>`).
+    pub(super) fn ts_admissible_nominal_return_type(
+        &self,
+        written: &str,
+        current_base: Option<&str>,
+    ) -> Option<String> {
+        let trimmed = written.trim();
+        if trimmed == "this" {
+            return current_base.map(str::to_string);
+        }
+        if let Some(nominal) = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), trimmed) {
+            return Some(nominal);
+        }
+        let s = Self::strip_type_prefixes(trimmed);
+        let s = Self::normalize_ts_nominal_wrappers(s)?;
+        let open = s.find('<')?;
+        if !s.ends_with('>') || s.contains('*') {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (idx, ch) in s[open..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && open + idx + 1 != s.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let outer = s[..open].trim();
+        let bare = outer.rsplit('.').next()?.trim();
+        if !Self::is_plain_ident(bare) || Self::TS_NON_NOMINAL_GENERICS.contains(&bare) {
+            return None;
+        }
+        let indexed_nominal = self.symbol_index.get(bare).is_some_and(|hits| {
+            hits.iter().any(|(_, kind, fam, _)| {
+                *fam == LangFamily::JsTs
+                    && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
+            })
+        });
+        indexed_nominal.then(|| bare.to_string())
+    }
+
+    /// Evaluates a TypeScript fluent expression chain of arbitrary bounded
+    /// length (`z.string().min().max()`, `z.core.string().min()`,
+    /// `z.object().nullable().refine()`, `z.function().input()`, or
+    /// value-rooted `schema.min().max()`), enforcing a nominal type check at
+    /// every step and abstaining immediately when any step lacks nominal
+    /// return-type evidence.
+    pub(super) fn evaluate_ts_fluent_chain(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let mut segments: Vec<(&str, bool)> = Vec::new();
+        for raw in chain.split('.') {
+            let (name, is_call) = match Self::called_receiver(raw) {
+                Some(callee) => (callee, true),
+                None => (raw, false),
+            };
+            if !Self::is_plain_ident(name) {
+                return None;
+            }
+            segments.push((name, is_call));
+            if segments.len() > Self::TS_FLUENT_CHAIN_MAX_STEPS {
+                return None;
+            }
+        }
+        if segments.len() < 2 {
+            return None;
+        }
+
+        let root_name = segments[0].0;
+        let root_shadowed = binding.is_some_and(|b| b.name == root_name)
+            || scope.is_some_and(|s| self.scope_shadows(LangFamily::JsTs, file, s, root_name));
+
+        // 1. Determine the starting nominal type and the first remaining step.
+        let mut start: Option<(String, usize)> = None;
+
+        // 1a. Value-rooted chain (`this.builder.step`, `schema.min.max`).
+        if Self::receiver_is_self(root_name) {
+            if let Some(owner) = scope.and_then(|s| self.declaring_type_of(file, s)) {
+                start = Some((owner.to_string(), 1));
+            }
+        } else if let Some(base_ty) = self.receiver_type_for(
+            file,
+            scope,
+            root_name,
+            binding.filter(|b| b.name == root_name),
+        ) {
+            start = Some((base_ty, 1));
+        }
+
+        // 1b. Namespace-rooted factory call (`z.string()`, `z.core.string()`):
+        // walk 1+ namespace segments over `ts_export_graph` to locate the
+        // factory function and seed the chain with its nominal return type.
+        if start.is_none() && !root_shadowed {
+            for ns_len in 1..segments.len() {
+                if segments[..ns_len].iter().any(|(_, is_call)| *is_call) {
+                    break;
+                }
+                let ns_prefix: String = segments[..ns_len]
+                    .iter()
+                    .map(|(seg, _)| *seg)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let factory_name = segments[ns_len].0;
+                if let Some((callee_file, callee)) = self.ts_export_graph_resolve_receiver_member(
+                    file,
+                    scope,
+                    &ns_prefix,
+                    factory_name,
+                ) {
+                    if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                        if let Some(ty) =
+                            self.ts_admissible_nominal_return_type(written.trim(), None)
+                        {
+                            start = Some((ty, ns_len + 1));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. Bare imported or same-file factory root (`string().min().max()`).
+        if start.is_none() && !root_shadowed {
+            if let Some((callee_file, callee)) =
+                self.resolve_factory_callee(LangFamily::JsTs, file, scope, root_name)
+            {
+                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    if let Some(ty) = self.ts_admissible_nominal_return_type(written.trim(), None) {
+                        start = Some((ty, 1));
+                    }
+                }
+            }
+        }
+
+        let (mut current, next_idx) = start?;
+
+        // 2. Propagate nominal types across every remaining fluent step.
+        for &(member, is_call) in &segments[next_idx..] {
+            if !is_call {
+                if let Some(field_ty) = self.field_type_through(file, scope, &current, member) {
+                    current = field_ty;
+                    continue;
+                }
+            }
+            current = self.ts_fluent_method_return_nominal_type(file, scope, &current, member)?;
+        }
+
+        Some(current)
+    }
+
     /// `root.field` or `root->field` with exactly one hop of plain identifiers
     /// — the shape `w.Priority.valid()`, `h.engine.tick()`, and
     /// `$this->engine->tick()` need. Deeper chains and `::` paths are refused:
@@ -2690,6 +2975,11 @@ impl Resolver {
 
     pub(super) fn is_plain_ident(name: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// Whether `name` is a Rust tuple-struct positional field index (`"0"`, `"1"`, ...).
+    pub(super) fn is_rust_tuple_index(name: &str) -> bool {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
     }
 
     /// Nominal type from a binding's written annotation or simple initializer.
@@ -3606,32 +3896,74 @@ impl Resolver {
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
-        let owner_file =
-            imported.or_else(|| {
-                // A file that imports the name from outside the index, or from a
-                // local module the index does not hold, has said which `owner` it
-                // means, and the in-repo type of that name is not it. A glob
-                // import from either counts too: a name a file neither declares
-                // nor imports by name is in scope only through a glob, and that one
-                // may be where it comes from.
-                if self.names_a_non_local_import(file, &owner) {
+        let owner_file = imported.or_else(|| {
+            // A file that imports the name from outside the index, or from a
+            // local module the index does not hold, has said which `owner` it
+            // means, and the in-repo type of that name is not it. A glob
+            // import from either counts too: a name a file neither declares
+            // nor imports by name is in scope only through a glob, and that one
+            // may be where it comes from.
+            if self.names_a_non_local_import(file, &owner) {
+                return None;
+            }
+            // Outside Rust an interface, trait or (Ruby) module can own
+            // the field too: Java/C# interface constants, PHP traits, and
+            // Ruby mixin `@ivar`s.
+            let candidates: Vec<&str> = self
+                .symbol_index
+                .get(&owner)?
+                .iter()
+                .filter(|(_, kind, candidate_family, _)| {
+                    family.admits(*candidate_family)
+                        && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                            || (family != LangFamily::Rust
+                                && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
+                            || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
+                })
+                .map(|(path, ..)| path.as_str())
+                .collect();
+            if family == LangFamily::Rust {
+                let parents = self.rust_module_graph.parent_files_of(file);
+                if !parents.is_empty() {
+                    let parent_hits: Vec<&str> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|path| parents.iter().any(|p| p == path))
+                        .collect();
+                    if parent_hits.len() == 1 {
+                        return Some(parent_hits[0].to_string());
+                    }
+                    if parent_hits.len() > 1 {
+                        return None;
+                    }
+                }
+                let file_roots = self.rust_module_graph.crate_roots_of(file);
+                let file_crate_key = self.rust_crate_key(file);
+                let same_crate_hits: Vec<&str> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|cand| {
+                        if !file_roots.is_empty() {
+                            let cand_roots = self.rust_module_graph.crate_roots_of(cand);
+                            if !cand_roots.is_empty() {
+                                return cand_roots.iter().any(|r| file_roots.contains(r));
+                            }
+                        }
+                        if file_crate_key != super::rust_site_scope::NO_MANIFEST {
+                            return self.rust_crate_key(cand) == file_crate_key;
+                        }
+                        false
+                    })
+                    .collect();
+                if same_crate_hits.len() == 1 {
+                    return Some(same_crate_hits[0].to_string());
+                }
+                if same_crate_hits.len() > 1 {
                     return None;
                 }
-                // Outside Rust an interface, trait or (Ruby) module can own
-                // the field too: Java/C# interface constants, PHP traits, and
-                // Ruby mixin `@ivar`s.
-                let mut types = self.symbol_index.get(&owner)?.iter().filter(
-                    |(_, kind, candidate_family, _)| {
-                        family.admits(*candidate_family)
-                            && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
-                                || (family != LangFamily::Rust
-                                    && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
-                                || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
-                    },
-                );
-                let (path, ..) = types.next()?;
-                types.next().is_none().then(|| path.clone())
-            })?;
+            }
+            (candidates.len() == 1).then(|| candidates[0].to_string())
+        })?;
         (owner_file != file).then_some((owner_file, owner))
     }
 

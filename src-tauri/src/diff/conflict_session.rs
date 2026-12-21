@@ -46,6 +46,7 @@ pub struct ConflictSnapshot {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum ConflictFileChoice {
     Chunks(Vec<ConflictResolutionChoice>),
+    Content(String),
     Ours,
     Theirs,
     WorkingTree,
@@ -872,6 +873,54 @@ fn desired(
                 true,
             ))
         }
+        ConflictFileChoice::Content(text) => {
+            if text.len() > MAX_BYTES {
+                return Err("Resolved content exceeds the 16 MiB resolution limit".into());
+            }
+            if source.mode == "160000" {
+                return Err(
+                    "A directory or submodule occupies this path; resolve it externally".into(),
+                );
+            }
+            if source.mode == "120000" {
+                return Err("Symbolic links cannot be resolved with text content".into());
+            }
+            ConflictResolver::validate_marker_free(
+                text,
+                conflict_marker_size(repo, &snap.file_path)?,
+            )?;
+            let bytes = text.as_bytes().to_vec();
+            let oid = String::from_utf8(mutation(
+                repo,
+                None,
+                &[
+                    "hash-object",
+                    "-w",
+                    &format!("--path={}", snap.file_path),
+                    "--stdin",
+                ],
+                &bytes,
+                judge,
+            )?)
+            .map_err(|e| e.to_string())?
+            .trim()
+            .to_owned();
+            let mode = if matches!(source.mode.as_str(), "100644" | "100755") {
+                source.mode.clone()
+            } else {
+                merged_regular_mode(&snap.stages)
+                    .unwrap_or("100644")
+                    .to_string()
+            };
+            Ok((
+                Worktree {
+                    bytes: Some(bytes),
+                    mode,
+                },
+                Some(oid),
+                true,
+            ))
+        }
         ConflictFileChoice::WorkingTree | ConflictFileChoice::StageOnly => {
             if source.mode == "missing" {
                 return Ok((source.clone(), None, false));
@@ -924,6 +973,69 @@ pub fn save(
     save_with_gate(repo_path, request, |_, _| Ok(()), |_| Ok(()))
 }
 
+/// Lists all currently unmerged (conflicted) relative paths in `repo`, sorted
+/// and deduplicated.
+pub fn list_conflicted_paths(repo_path: &str) -> Result<Vec<String>, CommandError> {
+    let repo = validate_repo(repo_path)?;
+    let raw = git_text(&repo, &["diff", "--name-only", "--diff-filter=U"])?;
+    let mut paths: Vec<String> = raw
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    paths.sort();
+    paths.dedup();
+    Ok(paths)
+}
+
+/// Reads the 3-way index stage blobs (`base`, `ours`, `theirs`) for a conflict
+/// snapshot and builds the corresponding [`ConflictFileKey`].
+pub fn extract_stage_blobs(
+    repo_path: &str,
+    snap: &ConflictSnapshot,
+) -> Result<
+    (
+        ConflictFileKey,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+        Option<Vec<u8>>,
+    ),
+    CommandError,
+> {
+    let repo = validate_repo(repo_path)?;
+    let stage = |num: u8| snap.stages.iter().find(|s| s.stage == num);
+    let read_stage = |entry: Option<&ConflictStage>| -> Result<Option<Vec<u8>>, CommandError> {
+        let Some(entry) = entry else {
+            return Ok(None);
+        };
+        if entry.mode == "160000" || entry.size > MAX_BYTES as u64 {
+            return Ok(None);
+        }
+        let bytes = git(&repo, &["cat-file", "blob", &entry.oid])?;
+        Ok(Some(bytes))
+    };
+
+    let base_stage = stage(1);
+    let ours_stage = stage(2);
+    let theirs_stage = stage(3);
+
+    let key = ConflictFileKey::new(
+        &snap.file_path,
+        base_stage.map(|s| s.oid.as_str()).unwrap_or(""),
+        ours_stage.map(|s| s.oid.as_str()).unwrap_or(""),
+        theirs_stage.map(|s| s.oid.as_str()).unwrap_or(""),
+        base_stage.map(|s| s.mode.as_str()).unwrap_or(""),
+        ours_stage.map(|s| s.mode.as_str()).unwrap_or(""),
+        theirs_stage.map(|s| s.mode.as_str()).unwrap_or(""),
+    );
+
+    let base_bytes = read_stage(base_stage)?;
+    let ours_bytes = read_stage(ours_stage)?;
+    let theirs_bytes = read_stage(theirs_stage)?;
+    Ok((key, base_bytes, ours_bytes, theirs_bytes))
+}
+
 /// The checked source determines the required file capability. Every mutating
 /// Git command is separately judged with its exact argv before execution.
 pub fn save_with_gate(
@@ -945,6 +1057,11 @@ pub fn save_with_gate(
             return Err("Resolution choices exceed the editor limit".into());
         }
     }
+    if let ConflictFileChoice::Content(text) = &request.choice {
+        if text.len() > MAX_BYTES {
+            return Err("Resolved content exceeds the 16 MiB resolution limit".into());
+        }
+    }
     let repo = validate_repo(repo_path)?;
     let mutex = worktree_mutation_lock(&repo);
     let _guard = mutex
@@ -963,6 +1080,11 @@ pub fn save_with_gate(
     let file_op = match selected_stage {
         Some(stage) if !current.stages.iter().any(|entry| entry.stage == stage) => "delete",
         Some(_) if source.mode == "missing" => "create",
+        None if source.mode == "missing"
+            && matches!(request.choice, ConflictFileChoice::Content(_)) =>
+        {
+            "create"
+        }
         None if source.mode == "missing"
             && matches!(
                 request.choice,
@@ -1532,6 +1654,21 @@ pub fn build_resolved_proposal_tree(
                     path: path.clone(),
                     mode: mode.clone(),
                     oid_or_bytes: Some(Err((mode, bytes))),
+                }
+            }
+            ProposalResolutionChoice::SessionChoice(ConflictFileChoice::Content(text)) => {
+                if text.len() > MAX_BYTES {
+                    return Err("Resolved content exceeds the 16 MiB resolution limit".into());
+                }
+                ConflictResolver::validate_marker_free(text, conflict_marker_size(&repo, path)?)?;
+                let blob_mode = conflict.conflict_blob_mode.as_deref().unwrap_or("100644");
+                let mode = merged_regular_mode(&stages)
+                    .unwrap_or(blob_mode)
+                    .to_string();
+                PreparedResolution {
+                    path: path.clone(),
+                    mode: mode.clone(),
+                    oid_or_bytes: Some(Err((mode, text.as_bytes().to_vec()))),
                 }
             }
         };

@@ -503,6 +503,9 @@ pub struct Resolver {
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: TrackedMap<String, String>,
+    /// TypeScript / JavaScript module export graph: per-file outgoing named,
+    /// namespace (`export * as ns`), and wildcard (`export *`) re-export edges.
+    ts_export_graph: TrackedMap<String, ts_export_graph::TsModuleExportNode>,
     /// Set when the glob expansion behind `reexport_chains` or restricted
     /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
     /// are a partial map. See [`Self::reexport_glob_cutoff`].
@@ -826,6 +829,11 @@ pub struct Resolver {
     scope_children: ScopeChildren,
     #[serde(skip, default = "snapshot::default_go_modules")]
     go_modules: TrackedVec<GoModule>,
+    /// Synthetic root `GoModule` prefix inferred from persisted extraction
+    /// imports when `go_modules` was empty during `index_extractions`.
+    /// Persisted in resolver snapshots so `read_snapshot` restores the exact
+    /// same synthetic root module on incremental delta builds.
+    synthetic_go_module_prefix: Option<String>,
     /// Whether `go_modules` was supplied for the snapshot currently indexed.
     ///
     /// `index_go_modules` and `index_extractions` are two calls that together
@@ -1235,6 +1243,7 @@ impl Resolver {
             rust_signatures: TrackedMap::new(TableId::RustSignatures),
             unexported_symbols: TrackedSet::new(TableId::UnexportedSymbols),
             reexport_chains: TrackedMap::new(TableId::ReexportChains),
+            ts_export_graph: TrackedMap::new(TableId::TsExportGraph),
             reexport_glob_cutoff: TrackedValue::new(TableId::ReexportGlobCutoff, None),
             rust_restricted_reexports: TrackedMap::new(TableId::RustRestrictedReexports),
             rust_restricted_module_globs: TrackedMap::new(TableId::RustRestrictedModuleGlobs),
@@ -1301,6 +1310,7 @@ impl Resolver {
             symbol_parents: TrackedMap::new(TableId::SymbolParents),
             scope_children: TrackedMap::new(TableId::ScopeChildren),
             go_modules: TrackedVec::new(TableId::GoModules),
+            synthetic_go_module_prefix: None,
             go_modules_fresh: false,
             ts_projects: TrackedVec::new(TableId::TsProjects),
             ts_projects_fresh: false,
@@ -1418,6 +1428,7 @@ impl Resolver {
         self.rust_signatures.write_fingerprints(&mut out);
         self.unexported_symbols.write_fingerprints(&mut out);
         self.reexport_chains.write_fingerprints(&mut out);
+        self.ts_export_graph.write_fingerprints(&mut out);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
         self.rust_restricted_reexports.write_fingerprints(&mut out);
         self.rust_restricted_module_globs
@@ -1680,6 +1691,7 @@ pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 
+mod ts_export_graph;
 mod ts_mapping;
 
 mod receiver_types;

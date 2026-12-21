@@ -3227,7 +3227,7 @@ mod tests {
             "notify_wake() with active work must immediately restore 2000 ms cadence"
         );
         assert!(
-            wake_start.elapsed() < Duration::from_secs(3),
+            wake_start.elapsed() < crate::test_support::coverage_relaxed(Duration::from_secs(3)),
             "wake took {:?}, expected immediate wake well below 6000 ms",
             wake_start.elapsed()
         );

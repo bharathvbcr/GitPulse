@@ -685,6 +685,11 @@ harness = false
 test = false
 
 [[bench]]
+name = "worktree_cache_budget"
+harness = false
+test = false
+
+[[bench]]
 name = "real_repo_commit_graph"
 harness = false
 test = false
@@ -701,6 +706,11 @@ test = false
 
 [[bench]]
 name = "probe_and_mcp_pool"
+harness = false
+test = false
+
+[[bench]]
+name = "divergence_50_worktrees"
 harness = false
 test = false
 
@@ -732,6 +742,11 @@ required-features = ["gui"]
 
 [[test]]
 name = "hook_gate_app"
+required-features = ["gui"]
+
+# Calls waylode_lib::commands::cmd_commit, which the headless build omits.
+[[test]]
+name = "session_provenance_wiring"
 required-features = ["gui"]
 
 [[test]]
