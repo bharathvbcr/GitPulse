@@ -369,6 +369,30 @@ fn check_task_readiness(
     Ok(())
 }
 
+/// Maps the shared fail-closed launch preflight gate outcome into a
+/// [`WorkbenchError`], never swallowing evaluation errors.
+fn map_preflight_gate_result(
+    res: Result<
+        Result<
+            crate::engine::agent_bus::LaunchPreflightVerdict,
+            Box<crate::engine::agent_bus::LaunchPreflightRefusal>,
+        >,
+        crate::ipc_error::CommandError,
+    >,
+) -> Result<(), WorkbenchError> {
+    match res {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(refusal)) => Err(WorkbenchError::new(refusal.code, refusal.message)),
+        Err(err) => Err(WorkbenchError::new(
+            "preflight_failed",
+            format!(
+                "Launch preflight failed: {}. Resolve the repository/radar error or pass override_conflicts=true to proceed.",
+                err.into_message()
+            ),
+        )),
+    }
+}
+
 /// Runs the shared 3-layer preflight conflict gate before any worktree is
 /// provisioned or any attempt is committed to the store.
 fn check_launch_preflight(
@@ -378,23 +402,27 @@ fn check_launch_preflight(
     if input.override_conflicts {
         return Ok(());
     }
-    let description = state
-        .with_store(|store| {
-            query(
-                store,
-                "items.get",
-                &json!({"id": input.task_id}).to_string(),
-            )
-        })
-        .ok()
-        .and_then(|task| task["item"]["description"].as_str().map(str::to_owned))
-        .unwrap_or_default();
-    let candidate_files =
-        super::intake::declared_paths(&input.repo_path, &input.task_id, &description);
-    let candidate_symbols = super::intake::declared_symbols(&input.repo_path, &input.task_id);
+    // Validate repository availability explicitly so non-git, missing, bare,
+    // or broken-HEAD paths continue to report `repository_unavailable`.
+    checkout(&input.repo_path)?;
+    let (_, root, _) = crate::terminal::checkout_root(&input.repo_path).map_err(unavailable)?;
+    let repo_root = native_path(&root)?;
+    let task = state.with_store(|store| {
+        query(
+            store,
+            "items.get",
+            &json!({"id": input.task_id}).to_string(),
+        )
+    })?;
+    let description = task["item"]["description"]
+        .as_str()
+        .unwrap_or_default()
+        .to_owned();
+    let candidate_files = super::intake::declared_paths(&repo_root, &input.task_id, &description);
+    let candidate_symbols = super::intake::declared_symbols(&repo_root, &input.task_id);
     let req = crate::engine::agent_bus::LaunchPreflightRequest {
-        repo_path: input.repo_path.clone(),
-        checkout_path: Some(input.repo_path.clone()),
+        repo_path: repo_root.clone(),
+        checkout_path: Some(repo_root),
         target_branch: None,
         candidate_files,
         candidate_symbols,
@@ -403,16 +431,7 @@ fn check_launch_preflight(
         exclude_run_id: Some(input.id.clone()),
         isolate_worktree: input.worktree,
     };
-    match crate::engine::agent_bus::evaluate_launch_preflight(&req) {
-        Ok(verdict) if verdict.blocked => Err(WorkbenchError::new(
-            "preflight_conflict",
-            crate::engine::agent_bus::format_preflight_refusal(&verdict),
-        )),
-        Ok(_) => Ok(()),
-        // Non-git or unavailable paths are already checked with specific
-        // repository_unavailable errors by `checkout()` right below.
-        Err(_) => Ok(()),
-    }
+    map_preflight_gate_result(crate::engine::agent_bus::check_launch_preflight_gate(&req))
 }
 
 fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value, WorkbenchError> {
@@ -451,6 +470,14 @@ fn prepare_kind(state: &WorkbenchState, input: &str, kind: &str) -> Result<Value
         managed_adapter_gate(state, &input.provider)?;
     }
     let model_choice = recorded_model_choice(&input, kind)?;
+    // Admit host pressure before running git/preflight probes so severe load
+    // sheds immediately at the expected site (`ensure_room` for worktrees,
+    // `checkout_probe` for in-place launches).
+    if input.worktree {
+        admit_launch(crate::sysload::Site::EnsureRoom, &input.repo_path)?;
+    } else {
+        admit_launch(crate::sysload::Site::CheckoutProbe, &input.repo_path)?;
+    }
     check_launch_preflight(state, &input)?;
     // Two retries can both find nothing above and both send; the store
     // commits one and refuses the other, whose host-read fields differ, as
@@ -1128,8 +1155,12 @@ mod tests {
                 .to_string(),
             )
             .unwrap();
+        // Fail-closed preflight rejects an unreadable `.git/gitpulse` lane store;
+        // bypass preflight explicitly to verify best-effort claim recording.
+        let mut blocked_req = prepare(&blocked_root);
+        blocked_req["override_conflicts"] = json!(true);
         let still = blocked_state
-            .request("runs.prepare_terminal", &prepare(&blocked_root).to_string())
+            .request("runs.prepare_terminal", &blocked_req.to_string())
             .unwrap();
         assert_eq!(still["item"]["state"], "prepared");
     }
@@ -1497,6 +1528,9 @@ mod tests {
         input["id"] = json!(id);
         input["request_id"] = json!(format!("prepare-{id}"));
         input["worktree"] = json!(true);
+        // Lifecycle/capacity tests seed an unscoped dummy task; explicitly
+        // bypass the fail-closed unscoped-worktree preflight gate here.
+        input["override_conflicts"] = json!(true);
         input
     }
 
@@ -2956,5 +2990,62 @@ mod tests {
             .request("runs.prepare_terminal", &overridden.to_string())
             .unwrap();
         assert_eq!(replayed["item"]["id"], "run-override");
+    }
+
+    #[test]
+    fn check_launch_preflight_fails_closed_on_degraded_unscoped_worktree_and_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("repo");
+        init(&root);
+        commit(&root);
+        let state = host(&dir.path().join("profile.sqlite"));
+        seed(&state, &root);
+
+        // 1. Unscoped isolated worktree launch (no planned files/symbols) fails closed with `preflight_conflict`.
+        let mut unscoped = prepare(&root);
+        unscoped["id"] = json!("run-unscoped");
+        unscoped["request_id"] = json!("prepare-unscoped");
+        unscoped["worktree"] = json!(true);
+        let refused = state
+            .request("runs.prepare_terminal", &unscoped.to_string())
+            .unwrap_err();
+        assert_eq!(refused.code, "preflight_conflict");
+        assert!(
+            refused.message.contains("candidate_files"),
+            "expected unscoped degraded reason: {}",
+            refused.message
+        );
+        assert!(
+            !root.join(".git").join("worktrees").exists(),
+            "degraded refusal must not provision a worktree"
+        );
+
+        // 2. Non-git directory still reports `repository_unavailable`.
+        let non_git = dir.path().join("plain-dir");
+        std::fs::create_dir_all(&non_git).unwrap();
+        let mut non_git_req = prepare(&non_git);
+        non_git_req["id"] = json!("run-nongit");
+        non_git_req["request_id"] = json!("prepare-nongit");
+        let err = state
+            .request("runs.prepare_terminal", &non_git_req.to_string())
+            .unwrap_err();
+        assert_eq!(err.code, "repository_unavailable");
+
+        // 3. Preflight evaluation errors fail closed instead of being swallowed as Ok(()).
+        let err = super::map_preflight_gate_result(Err(crate::ipc_error::CommandError::plain(
+            "radar scan failed: git worktree list exited 128",
+        )))
+        .unwrap_err();
+        assert_eq!(err.code, "preflight_failed");
+        assert!(
+            err.message.contains("radar scan failed"),
+            "expected underlying error message: {}",
+            err.message
+        );
+        assert!(
+            err.message.contains("override_conflicts=true"),
+            "expected override guidance: {}",
+            err.message
+        );
     }
 }

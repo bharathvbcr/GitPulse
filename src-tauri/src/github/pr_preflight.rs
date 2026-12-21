@@ -785,8 +785,9 @@ pub fn preflight_pull_request(
 /// passes an explicit override.
 ///
 /// Always evaluates fresh preflight state against the repository's
-/// [`super::pr_coordinator::PrGatePolicy`] (fail-closed by default: stale head,
-/// merge conflicts, failing CI checks, and failed `ci_local` notes).
+/// [`super::pr_coordinator::PrGatePolicy`] (fail-closed by default: empty or
+/// stale head, non-clean mergeability, failing CI checks, failed `ci_local`
+/// notes, and blocked/unknown verdicts).
 pub fn verify_merge_preflight(
     repo_path: &str,
     number: u64,
@@ -795,6 +796,21 @@ pub fn verify_merge_preflight(
     let coordinator = super::pr_coordinator::PrCoordinator::for_repo(repo_path);
     let (report, _eval) =
         coordinator.enforce_merge_gate(repo_path, number, expected_head_oid, false, None)?;
+    Ok(report)
+}
+
+#[cfg(test)]
+fn verify_merge_preflight_report(
+    report: PrPreflightReport,
+    number: u64,
+    expected_head_oid: &str,
+) -> Result<PrPreflightReport, CommandError> {
+    let policy = super::pr_coordinator::PrGatePolicy::default();
+    let action = super::pr_coordinator::PrGateAction::Merge {
+        number,
+        expected_head_oid: expected_head_oid.to_string(),
+    };
+    super::pr_coordinator::evaluate_preflight_gate(&report, &policy, &action, false, None)?;
     Ok(report)
 }
 
@@ -1089,5 +1105,140 @@ mod tests {
             "expected affected tests >= 1: {:?}",
             report.devmap_blast
         );
+    }
+
+    fn clean_merge_report(head_oid: &str) -> PrPreflightReport {
+        PrPreflightReport {
+            verdict: "ready".into(),
+            number: Some(77),
+            head_ref: "feat/safe".into(),
+            base_ref: "main".into(),
+            head_oid: head_oid.into(),
+            base_oid: "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb".into(),
+            working_tree_clean: true,
+            dirty_files_count: 0,
+            ci_note: PrPreflightCiNote {
+                status: "passed".into(),
+                verdict: Some("pass".into()),
+                checked_by: Some("ci_local".into()),
+                verified_at: Some(1_700_000_000),
+                reason: None,
+            },
+            mergeability: PrPreflightMergeability {
+                state: "clean".into(),
+                conflict_paths: Vec::new(),
+                conflict_paths_total: 0,
+                reason: None,
+            },
+            collision_radar: PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
+                reason: None,
+            },
+            ci_status: "success".into(),
+            failing_checks: Vec::new(),
+            pending_checks: Vec::new(),
+            warnings: Vec::new(),
+            blockers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn verify_merge_preflight_fails_closed_on_all_unsafe_branches_and_allows_ready_or_warn() {
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+        // Ready + clean + matching head passes.
+        assert!(verify_merge_preflight_report(clean_merge_report(head), 77, head).is_ok());
+
+        // Warn + clean + matching head passes.
+        let mut warn = clean_merge_report(head);
+        warn.verdict = "warn".into();
+        warn.warnings
+            .push("No local ci_local verification note".into());
+        assert!(verify_merge_preflight_report(warn, 77, head).is_ok());
+
+        // Empty head_oid fails closed.
+        let empty_head = clean_merge_report("");
+        let err = verify_merge_preflight_report(empty_head, 77, head)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("could not be resolved"), "{err}");
+
+        // Stale head_oid fails closed.
+        let stale_head = clean_merge_report("cccccccccccccccccccccccccccccccccccccccc");
+        let err = verify_merge_preflight_report(stale_head, 77, head)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("stale"), "{err}");
+
+        // Unknown mergeability fails closed.
+        let mut unknown_merge = clean_merge_report(head);
+        unknown_merge.mergeability.state = "unknown".into();
+        unknown_merge.mergeability.reason = Some("partial clone detected".into());
+        let err = verify_merge_preflight_report(unknown_merge, 77, head)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("unknown"), "{err}");
+        assert!(err.contains("partial clone"), "{err}");
+
+        // Conflict mergeability fails closed.
+        let mut conflict_merge = clean_merge_report(head);
+        conflict_merge.mergeability.state = "conflict".into();
+        conflict_merge.mergeability.conflict_paths = vec!["src/main.rs".into()];
+        conflict_merge.mergeability.conflict_paths_total = 1;
+        let err = verify_merge_preflight_report(conflict_merge, 77, head)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("src/main.rs"), "{err}");
+
+        // Blocked verdicts (draft, non-OPEN, GitHub CONFLICTING, failing CI, failed ci_local, radar ODB) fail closed.
+        let mut non_open = clean_merge_report(head);
+        non_open.verdict = "blocked".into();
+        non_open
+            .blockers
+            .push("Pull request state is CLOSED".into());
+        assert!(verify_merge_preflight_report(non_open, 77, head).is_err());
+
+        let mut gh_conflict = clean_merge_report(head);
+        gh_conflict.verdict = "blocked".into();
+        gh_conflict
+            .blockers
+            .push("GitHub reports merge conflicts on this pull request".into());
+        assert!(verify_merge_preflight_report(gh_conflict, 77, head).is_err());
+
+        let mut failed_ci = clean_merge_report(head);
+        failed_ci.verdict = "blocked".into();
+        failed_ci.failing_checks.push(PullRequestCheckRun {
+            name: "clippy".into(),
+            status: "COMPLETED".into(),
+            conclusion: "FAILURE".into(),
+            check_run_id: Some(12),
+            details_url: String::new(),
+            workflow_name: "CI".into(),
+            bucket: "fail".into(),
+        });
+        assert!(verify_merge_preflight_report(failed_ci, 77, head).is_err());
+
+        let mut failed_note = clean_merge_report(head);
+        failed_note.verdict = "blocked".into();
+        failed_note.ci_note.status = "failed".into();
+        assert!(verify_merge_preflight_report(failed_note, 77, head).is_err());
+
+        // Unknown verdict fails closed.
+        let mut unknown_verdict = clean_merge_report(head);
+        unknown_verdict.verdict = "unknown".into();
+        assert!(verify_merge_preflight_report(unknown_verdict, 77, head).is_err());
     }
 }

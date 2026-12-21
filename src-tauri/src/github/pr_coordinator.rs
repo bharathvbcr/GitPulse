@@ -238,26 +238,30 @@ pub fn evaluate_preflight_gate(
     let mut blockers: Vec<String> = Vec::new();
     let mut warnings: Vec<String> = report.warnings.clone();
 
-    // 1. Stale head check (merge only).
+    // 1. Empty or stale head check (merge only).
     if let PrGateAction::Merge {
         number,
         expected_head_oid,
     } = action
     {
-        if policy.block_on_stale_head
-            && !report.head_oid.is_empty()
-            && !expected_head_oid.is_empty()
-            && report.head_oid != *expected_head_oid
-        {
+        if report.head_oid.is_empty() {
             blockers.push(format!(
-                "head commit for PR #{number} is stale (expected {}, found {})",
-                &expected_head_oid[..8.min(expected_head_oid.len())],
+                "head commit for PR #{number} could not be resolved during preflight"
+            ));
+        } else if policy.block_on_stale_head && report.head_oid != *expected_head_oid {
+            let expected_preview = if expected_head_oid.is_empty() {
+                "<empty>"
+            } else {
+                &expected_head_oid[..8.min(expected_head_oid.len())]
+            };
+            blockers.push(format!(
+                "head commit for PR #{number} is stale (expected {expected_preview}, found {})",
                 &report.head_oid[..8.min(report.head_oid.len())]
             ));
         }
     }
 
-    // 2. Merge conflict check.
+    // 2. Merge conflict and mergeability check.
     let has_gh_conflict = report
         .blockers
         .iter()
@@ -291,6 +295,18 @@ pub fn evaluate_preflight_gate(
         } else {
             warnings.push(format!("Advisory conflict: {msg}"));
         }
+    } else if matches!(action, PrGateAction::Merge { .. }) && report.mergeability.state != "clean" {
+        let detail = report
+            .mergeability
+            .reason
+            .as_deref()
+            .filter(|r| !r.trim().is_empty())
+            .map(|r| format!(": {r}"))
+            .unwrap_or_default();
+        blockers.push(format!(
+            "local mergeability state is '{}' (expected 'clean'){detail}",
+            report.mergeability.state
+        ));
     }
 
     // 3. Failing GitHub CI checks.
@@ -346,6 +362,18 @@ pub fn evaluate_preflight_gate(
     }
 
     blockers.extend(structural_blockers);
+
+    // 6. Fail-closed merge verdict check: merges may proceed only when the
+    // overall preflight verdict is `"ready"` or `"warn"`.
+    if matches!(action, PrGateAction::Merge { .. })
+        && blockers.is_empty()
+        && !matches!(report.verdict.as_str(), "ready" | "warn")
+    {
+        blockers.push(format!(
+            "preflight verdict is '{}' (must be 'ready' or 'warn')",
+            report.verdict
+        ));
+    }
 
     let clean_reason = sanitize_override_reason(override_reason);
 
@@ -1265,7 +1293,10 @@ pub fn parse_actions_job_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::pr_preflight::{PrPreflightCiNote, PrPreflightMergeability};
+    use crate::github::pr_preflight::{
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability,
+    };
     use crate::github::PullRequestCheckRun;
 
     fn sample_preflight() -> PrPreflightReport {
@@ -1289,6 +1320,23 @@ mod tests {
                 state: "clean".into(),
                 conflict_paths: Vec::new(),
                 conflict_paths_total: 0,
+                reason: None,
+            },
+            collision_radar: PrPreflightCollisionRadar {
+                state: "clean".into(),
+                odb_conflicts: 0,
+                claim_conflicts: 0,
+                semantic_conflicts: 0,
+                conflict_paths: Vec::new(),
+                truncated: false,
+                reason: None,
+            },
+            devmap_blast: PrPreflightDevmapBlast {
+                available: false,
+                changed_files_count: 0,
+                total_impacted: 0,
+                affected_tests_count: 0,
+                truncated: false,
                 reason: None,
             },
             ci_status: "success".into(),
@@ -1385,6 +1433,91 @@ mod tests {
         let msg = err.into_message();
         assert!(msg.contains("conflict"));
         assert!(!msg.contains("ci_local"));
+    }
+
+    #[test]
+    fn merge_gate_fails_closed_on_empty_head_unknown_mergeability_and_blocked_or_unknown_verdict() {
+        let policy = PrGatePolicy::default();
+        let expected_head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let action = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: expected_head.into(),
+        };
+
+        // 1. Clean ready report passes.
+        let ready = sample_preflight();
+        let eval = evaluate_preflight_gate(&ready, &policy, &action, false, None).unwrap();
+        assert!(eval.allowed);
+        assert!(!eval.overridden);
+
+        // 2. Clean warn report passes.
+        let mut warn = sample_preflight();
+        warn.verdict = "warn".into();
+        warn.warnings.push("1 check run(s) still pending".into());
+        assert!(evaluate_preflight_gate(&warn, &policy, &action, false, None).is_ok());
+
+        // 3. Empty head_oid (e.g. gh unavailable) is refused.
+        let mut empty_head = sample_preflight();
+        empty_head.head_oid.clear();
+        let err = evaluate_preflight_gate(&empty_head, &policy, &action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("could not be resolved"), "{err}");
+        assert!(err.contains("override_preflight=true"), "{err}");
+
+        // 4. Unknown mergeability (e.g. partial clone or 10s timeout) is refused.
+        let mut unknown_merge = sample_preflight();
+        unknown_merge.mergeability.state = "unknown".into();
+        unknown_merge.mergeability.reason = Some("merge-tree timed out after 10s budget".into());
+        unknown_merge.verdict = "unknown".into();
+        let err = evaluate_preflight_gate(&unknown_merge, &policy, &action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("unknown"), "{err}");
+        assert!(err.contains("10s budget"), "{err}");
+
+        // 5. Blocked verdict (e.g. draft PR, non-OPEN, Collision Radar ODB conflict) is refused.
+        let mut draft_blocked = sample_preflight();
+        draft_blocked.verdict = "blocked".into();
+        draft_blocked
+            .blockers
+            .push("Pull request is still marked as draft".into());
+        let err = evaluate_preflight_gate(&draft_blocked, &policy, &action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("draft"), "{err}");
+
+        let mut radar_blocked = sample_preflight();
+        radar_blocked.verdict = "blocked".into();
+        radar_blocked
+            .blockers
+            .push("Collision radar detected 1 active ODB merge conflict(s) for feat/demo".into());
+        let err = evaluate_preflight_gate(&radar_blocked, &policy, &action, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("Collision radar"), "{err}");
+
+        // 6. Bare verdict == "blocked" or "unknown" with no explicit blocker entries still fails closed.
+        for bad_verdict in ["blocked", "unknown"] {
+            let mut report = sample_preflight();
+            report.verdict = bad_verdict.into();
+            let err = evaluate_preflight_gate(&report, &policy, &action, false, None)
+                .unwrap_err()
+                .into_message();
+            assert!(err.contains(bad_verdict), "{err}");
+        }
+
+        // 7. Explicit override_preflight=true bypasses refusal.
+        let overridden = evaluate_preflight_gate(
+            &unknown_merge,
+            &policy,
+            &action,
+            true,
+            Some("Verified manually"),
+        )
+        .unwrap();
+        assert!(overridden.allowed);
+        assert!(overridden.overridden);
     }
 
     #[test]

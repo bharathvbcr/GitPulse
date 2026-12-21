@@ -8956,6 +8956,14 @@ pub fn evaluate_launch_preflight(
 
     let offending_paths: Vec<String> = offending_set.into_iter().collect();
     let holding_lanes: Vec<String> = holding_set.into_iter().collect();
+    let unscoped_isolated =
+        req.isolate_worktree && candidate_files.is_empty() && candidate_symbols.is_empty();
+    if unscoped_isolated {
+        report.scan_errors.push(RadarScanError {
+            worktree: checkout_ref.to_string(),
+            error: "unscoped isolated worktree launch: no candidate_files or candidate_symbols declared; preflight coverage is incomplete".to_string(),
+        });
+    }
     let blocked = !claim_hits.is_empty()
         || !dirty_hits.is_empty()
         || !semantic_hits.is_empty()
@@ -8963,12 +8971,18 @@ pub fn evaluate_launch_preflight(
         || branch_divergence
             .as_ref()
             .is_some_and(|d| !d.merge_conflicts.is_empty());
-    let degraded =
-        report.truncated || report.worktrees_unscanned > 0 || !report.scan_errors.is_empty();
+    let degraded = report.truncated
+        || report.worktrees_unscanned > 0
+        || !report.scan_errors.is_empty()
+        || unscoped_isolated;
 
     let summary = build_preflight_summary(
         blocked,
         degraded,
+        unscoped_isolated,
+        report.truncated,
+        report.worktrees_unscanned,
+        &report.scan_errors,
         &claim_hits,
         &dirty_hits,
         &semantic_hits,
@@ -8979,7 +8993,7 @@ pub fn evaluate_launch_preflight(
     );
 
     Ok(LaunchPreflightVerdict {
-        ok: !blocked,
+        ok: !blocked && !degraded,
         blocked,
         degraded,
         summary,
@@ -9002,6 +9016,10 @@ pub fn evaluate_launch_preflight(
 fn build_preflight_summary(
     blocked: bool,
     degraded: bool,
+    unscoped_isolated: bool,
+    truncated: bool,
+    worktrees_unscanned: usize,
+    scan_errors: &[RadarScanError],
     claim_hits: &[PreflightClaimHit],
     dirty_hits: &[PreflightDirtyHit],
     semantic_hits: &[PreflightSemanticHit],
@@ -9012,7 +9030,33 @@ fn build_preflight_summary(
 ) -> String {
     if !blocked {
         if degraded {
-            return "No blocking conflicts found, but preflight coverage was partial.".to_string();
+            let mut reasons = Vec::new();
+            if unscoped_isolated {
+                reasons.push(
+                    "isolated worktree launch has no candidate_files or candidate_symbols declared"
+                        .to_string(),
+                );
+            }
+            if truncated {
+                reasons.push("radar scan was truncated by budget".to_string());
+            }
+            if worktrees_unscanned > 0 {
+                reasons.push(format!(
+                    "{worktrees_unscanned} worktree{} left unscanned",
+                    if worktrees_unscanned == 1 { "" } else { "s" }
+                ));
+            }
+            if !scan_errors.is_empty() && (!unscoped_isolated || scan_errors.len() > 1) {
+                reasons.push(format!(
+                    "{} radar scan error{}",
+                    scan_errors.len(),
+                    if scan_errors.len() == 1 { "" } else { "s" }
+                ));
+            }
+            if reasons.is_empty() {
+                return "Preflight degraded: radar coverage was incomplete.".to_string();
+            }
+            return format!("Preflight degraded: {}.", reasons.join("; "));
         }
         return "Preflight passed with no detected conflicts.".to_string();
     }
@@ -9096,12 +9140,62 @@ fn build_preflight_summary(
     summary
 }
 
-/// Formats a concise refusal message for workbench and MCP launch gates.
+/// Refusal returned by the shared fail-closed launch preflight gate when a
+/// verdict is either `blocked` or `degraded`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LaunchPreflightRefusal {
+    pub code: &'static str,
+    pub message: String,
+    pub verdict: LaunchPreflightVerdict,
+}
+
+/// Formats a deterministic refusal message with remediation guidance for
+/// workbench and MCP launch gates.
 pub fn format_preflight_refusal(verdict: &LaunchPreflightVerdict) -> String {
-    format!(
-        "{} Resolve the conflict or explicitly override preflight to proceed.",
-        verdict.summary
-    )
+    if verdict.blocked {
+        format!(
+            "{} Resolve the conflict or explicitly override preflight (override_conflicts=true / force=true) to proceed.",
+            verdict.summary
+        )
+    } else if verdict.degraded {
+        format!(
+            "{} Declare candidate_files/candidate_symbols or resolve radar scan errors, or explicitly override preflight (override_conflicts=true / force=true) to proceed.",
+            verdict.summary
+        )
+    } else {
+        verdict.summary.clone()
+    }
+}
+
+/// Enforces the fail-closed launch gate against an already-computed
+/// [`LaunchPreflightVerdict`].
+///
+/// Refuses launches whenever `verdict.blocked || verdict.degraded`, returning
+/// a deterministic [`LaunchPreflightRefusal`] with remediation guidance.
+pub fn enforce_launch_preflight_verdict(
+    verdict: LaunchPreflightVerdict,
+) -> Result<LaunchPreflightVerdict, Box<LaunchPreflightRefusal>> {
+    if verdict.blocked || verdict.degraded {
+        let message = format_preflight_refusal(&verdict);
+        return Err(Box::new(LaunchPreflightRefusal {
+            code: "preflight_conflict",
+            message,
+            verdict,
+        }));
+    }
+    Ok(verdict)
+}
+
+/// Shared fail-closed launch preflight gate used by workbench preparation,
+/// `waylode_terminal_spawn`, and `waylode_kickoff_agent`.
+///
+/// Evaluates [`evaluate_launch_preflight`] and refuses launches whenever
+/// `verdict.blocked || verdict.degraded`.
+pub fn check_launch_preflight_gate(
+    req: &LaunchPreflightRequest,
+) -> Result<Result<LaunchPreflightVerdict, Box<LaunchPreflightRefusal>>, CommandError> {
+    let verdict = evaluate_launch_preflight(req)?;
+    Ok(enforce_launch_preflight_verdict(verdict))
 }
 
 /// Deterministic conflict-graph batch planner for Wave Launch.
@@ -14901,6 +14995,111 @@ mod tests {
             .offending_paths
             .iter()
             .any(|p| p == "other.rs"));
+    }
+
+    #[test]
+    fn launch_preflight_fails_closed_on_unscoped_isolated_and_degraded_verdicts() {
+        let repo_dir = crate::test_support::git_repo();
+        let repo = repo_dir.path().to_str().unwrap();
+
+        // 1. Unscoped isolated worktree launch sets degraded=true, ok=false, and records coverage reason.
+        let unscoped_req = LaunchPreflightRequest {
+            repo_path: repo.to_string(),
+            checkout_path: Some(repo.to_string()),
+            target_branch: Some("feat/unscoped".to_string()),
+            candidate_files: Vec::new(),
+            candidate_symbols: Vec::new(),
+            exclude_agent_id: None,
+            exclude_run_id: None,
+            exclude_session_id: None,
+            isolate_worktree: true,
+        };
+        let verdict = evaluate_launch_preflight(&unscoped_req).unwrap();
+        assert!(!verdict.blocked, "unscoped launch is degraded, not blocked");
+        assert!(
+            verdict.degraded,
+            "unscoped isolated launch must be degraded"
+        );
+        assert!(!verdict.ok, "degraded verdict must set ok=false");
+        assert!(
+            verdict
+                .scan_errors
+                .iter()
+                .any(|e| e.error.contains("unscoped isolated worktree")),
+            "expected explicit coverage reason in scan_errors: {:?}",
+            verdict.scan_errors
+        );
+        assert!(
+            verdict.summary.contains("candidate_files"),
+            "summary must explain degraded scope: {}",
+            verdict.summary
+        );
+
+        // 2. Shared launch gate helper refuses unscoped isolated launch with remediation guidance.
+        let refusal = check_launch_preflight_gate(&unscoped_req)
+            .unwrap()
+            .unwrap_err();
+        assert_eq!(refusal.code, "preflight_conflict");
+        assert!(refusal.verdict.degraded);
+        assert!(refusal.message.contains("override_conflicts=true"));
+        assert!(refusal.message.contains("force=true"));
+
+        // 3. Shared launch gate helper refuses truncated, unscanned, and scan-errored verdicts.
+        for (label, mutate) in [
+            (
+                "truncated",
+                Box::new(|v: &mut LaunchPreflightVerdict| {
+                    v.truncated = true;
+                    v.degraded = true;
+                    v.ok = false;
+                }) as Box<dyn Fn(&mut LaunchPreflightVerdict)>,
+            ),
+            (
+                "worktrees_unscanned",
+                Box::new(|v: &mut LaunchPreflightVerdict| {
+                    v.worktrees_unscanned = 2;
+                    v.degraded = true;
+                    v.ok = false;
+                }),
+            ),
+            (
+                "scan_errors",
+                Box::new(|v: &mut LaunchPreflightVerdict| {
+                    v.scan_errors.push(RadarScanError {
+                        worktree: repo.to_string(),
+                        error: "git status failed".into(),
+                    });
+                    v.degraded = true;
+                    v.ok = false;
+                }),
+            ),
+        ] {
+            let mut v = LaunchPreflightVerdict {
+                ok: true,
+                blocked: false,
+                degraded: false,
+                summary: format!("Preflight degraded: {label}."),
+                offending_paths: Vec::new(),
+                holding_lanes: Vec::new(),
+                claim_hits: Vec::new(),
+                dirty_hits: Vec::new(),
+                semantic_hits: Vec::new(),
+                odb_hits: Vec::new(),
+                branch_divergence: None,
+                csr_graph_available: false,
+                worktrees_scanned: 1,
+                worktrees_unscanned: 0,
+                truncated: false,
+                scan_errors: Vec::new(),
+            };
+            mutate(&mut v);
+            let err = enforce_launch_preflight_verdict(v).unwrap_err();
+            assert_eq!(err.code, "preflight_conflict", "failed for {label}");
+            assert!(
+                err.message.contains("override_conflicts=true"),
+                "failed for {label}"
+            );
+        }
     }
 
     /// Two candidates with the same rank share a priority tier, so the

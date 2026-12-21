@@ -7265,16 +7265,17 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     isolate_worktree: a.isolate_worktree.unwrap_or(false)
                         || a.worktree_branch.is_some(),
                 };
-                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
-                    .map_err(CommandError::into_message)?;
-                if verdict.blocked {
+                if let Err(refusal) =
+                    crate::engine::agent_bus::check_launch_preflight_gate(&preflight_req)
+                        .map_err(CommandError::into_message)?
+                {
                     return Ok(json!({
                         "ok": false,
                         "refused": true,
-                        "code": "preflight_conflict",
-                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "code": refusal.code,
+                        "reason": refusal.message,
                         "repo_path": repo_path,
-                        "preflight": verdict,
+                        "preflight": refusal.verdict,
                     }));
                 }
             }
@@ -7710,20 +7711,21 @@ pub(crate) fn handle_tool_call(requested: &str, arguments: &Value) -> Result<Val
                     exclude_run_id: None,
                     isolate_worktree: a.isolate_worktree.unwrap_or(true),
                 };
-                let verdict = crate::engine::agent_bus::evaluate_launch_preflight(&preflight_req)
-                    .map_err(CommandError::into_message)?;
-                if verdict.blocked {
+                if let Err(refusal) =
+                    crate::engine::agent_bus::check_launch_preflight_gate(&preflight_req)
+                        .map_err(CommandError::into_message)?
+                {
                     return Ok(json!({
                         "ok": false,
                         "refused": true,
-                        "code": "preflight_conflict",
-                        "reason": crate::engine::agent_bus::format_preflight_refusal(&verdict),
+                        "code": refusal.code,
+                        "reason": refusal.message,
                         "task_id": a.task_id,
                         "to_agent": a.to_agent,
                         "branch": branch,
                         "worktree_created": false,
                         "task_updated": false,
-                        "preflight": verdict,
+                        "preflight": refusal.verdict,
                     }));
                 }
             }
@@ -20205,6 +20207,53 @@ mod deferral_retry_tests {
         assert!(
             kickoff_forced.get("refused").is_none(),
             "forced kickoff must not be refused: {kickoff_forced}"
+        );
+
+        // 4. Unscoped isolated launches fail closed (degraded=true) in both kickoff and spawn unless force=true.
+        let unscoped_kickoff = handle_tool_call(
+            "waylode_kickoff_agent",
+            &json!({
+                "repo_path": repo_path,
+                "from_agent": "claude:lead",
+                "to_agent": "codex:worker-unscoped",
+                "task_id": "task-unscoped",
+                "branch": "feat/unscoped",
+                "isolate_worktree": true,
+            }),
+        )
+        .expect("unscoped kickoff refusal returns structured JSON");
+        assert_eq!(unscoped_kickoff["ok"], false, "{unscoped_kickoff}");
+        assert_eq!(unscoped_kickoff["refused"], true, "{unscoped_kickoff}");
+        assert_eq!(
+            unscoped_kickoff["code"], "preflight_conflict",
+            "{unscoped_kickoff}"
+        );
+        assert_eq!(
+            unscoped_kickoff["preflight"]["degraded"], true,
+            "{unscoped_kickoff}"
+        );
+        assert_eq!(
+            unscoped_kickoff["preflight"]["ok"], false,
+            "{unscoped_kickoff}"
+        );
+
+        let unscoped_spawn = handle_tool_call(
+            "waylode_terminal_spawn",
+            &json!({
+                "repo_path": repo_path,
+                "isolate_worktree": true,
+            }),
+        )
+        .expect("unscoped spawn refusal returns structured JSON");
+        assert_eq!(unscoped_spawn["ok"], false, "{unscoped_spawn}");
+        assert_eq!(unscoped_spawn["refused"], true, "{unscoped_spawn}");
+        assert_eq!(
+            unscoped_spawn["code"], "preflight_conflict",
+            "{unscoped_spawn}"
+        );
+        assert_eq!(
+            unscoped_spawn["preflight"]["degraded"], true,
+            "{unscoped_spawn}"
         );
     }
 
