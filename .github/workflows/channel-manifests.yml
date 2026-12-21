@@ -67,9 +67,9 @@ on:
         required: false
         type: string
       repo:
-        description: 'Target release repository (defaults to bharathvbcr/waylode-releases; pass bharathvbcr/GitPulse for legacy bridge releases)'
+        description: 'Target release repository (defaults to bharathvbcr/GitPulse; pass bharathvbcr/waylode-releases or bharathvbcr/GitPulse-labs for external targets)'
         required: false
-        default: bharathvbcr/waylode-releases
+        default: bharathvbcr/GitPulse
         type: string
 
 # One literal group for every manifest write, from every caller: the writes are
@@ -95,7 +95,7 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ inputs.repo || 'bharathvbcr/waylode-releases' }}
+      GH_REPO: ${{ inputs.repo || 'bharathvbcr/GitPulse' }}
       MANIFEST_ACTION: ${{ inputs.action || 'publish' }}
       MANIFEST_TAG: ${{ inputs.tag || github.event.release.tag_name }}
       MANIFEST_VERSION: ${{ inputs.version }}
@@ -119,8 +119,8 @@ jobs:
 
       - name: Publish The Manifests
         env:
-          # Scoped release-only token for bharathvbcr/waylode-releases (no write access to GitPulse-labs).
-          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
+          # Use GITHUB_TOKEN when targeting this repository; fall back to the scoped release token for external targets.
+          GH_TOKEN: ${{ env.GH_REPO == github.repository && secrets.GITHUB_TOKEN || secrets.WAYLODE_RELEASES_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
@@ -135,7 +135,7 @@ jobs:
       - name: Update Winget And Homebrew Manifests
         if: ${{ env.MANIFEST_ACTION == 'publish' && startsWith(env.MANIFEST_TAG, 'v') }}
         env:
-          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
+          GH_TOKEN: ${{ env.GH_REPO == github.repository && secrets.GITHUB_TOKEN || secrets.WAYLODE_RELEASES_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail

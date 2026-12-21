@@ -43,13 +43,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-/// Dedicated public release repository hosting signed installers and the
-/// rolling `update-channels` manifests for all four Waylode channels
-/// (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`).
-///
-/// Deliberately a literal rather than `CARGO_PKG_REPOSITORY` so binary
-/// distribution and release credentials stay isolated from source repos.
-pub const REPOSITORY_URL: &str = "https://github.com/bharathvbcr/waylode-releases";
+/// Upstream repository URL from `Cargo.toml` (`https://github.com/bharathvbcr/GitPulse`),
+/// so update endpoints cannot drift from the primary release repository.
+pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
 
 /// Version of the running build.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -4227,13 +4223,13 @@ pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
 /// path allowlist:
 /// - Enterprise `custom_base_url` pins URLs to the policy-specified HTTPS base.
 /// - Public OSS channels (`oss-stable`, `oss-beta`) permit downloads from
-///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`
-///   and legacy bridge downloads from
-///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`.
+///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`
+///   and dedicated release mirror downloads from
+///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`.
 /// - Labs channels (`labs-stable`, `labs-beta`) permit the configured HTTPS
 ///   entitlement broker origin (`/v1/updates/channels/labs-...` and
-///   `/v1/updates/download/...`) as well as public `bharathvbcr/waylode-releases`
-///   and legacy `bharathvbcr/GitPulse` release downloads, while refusing
+///   `/v1/updates/download/...`) as well as public `bharathvbcr/GitPulse`
+///   and `bharathvbcr/waylode-releases` release downloads, while refusing
 ///   arbitrary third-party hosts.
 pub fn validate_updater_url(
     raw: &str,
@@ -4253,9 +4249,10 @@ pub fn validate_updater_url(
             .trim_end_matches(".git")
             .trim_end_matches('/')
     );
-    const LEGACY_PUBLIC_RELEASES_PREFIX: &str =
-        "https://github.com/bharathvbcr/GitPulse/releases/download/";
-    if url.starts_with(&public_releases_prefix) || url.starts_with(LEGACY_PUBLIC_RELEASES_PREFIX) {
+    const DEDICATED_PUBLIC_RELEASES_PREFIX: &str =
+        "https://github.com/bharathvbcr/waylode-releases/releases/download/";
+    if url.starts_with(&public_releases_prefix) || url.starts_with(DEDICATED_PUBLIC_RELEASES_PREFIX)
+    {
         return Ok(url);
     }
 
@@ -5081,6 +5078,29 @@ mod tests {
     }
 
     #[test]
+    fn installer_persisted_oss_channels_parse_without_labs_entitlement() {
+        let oss_stable = ReleaseChannel::parse("oss-stable").expect("oss-stable must parse");
+        assert_eq!(oss_stable, ReleaseChannel::OssStable);
+        assert!(!oss_stable.requires_labs_entitlement());
+
+        let oss_beta = ReleaseChannel::parse("oss-beta").expect("oss-beta must parse");
+        assert_eq!(oss_beta, ReleaseChannel::OssBeta);
+        assert!(!oss_beta.requires_labs_entitlement());
+
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("channel.json");
+        std::fs::write(&path, "{\"channel\":\"oss-stable\"}\n").unwrap();
+        let loaded_stable = load_channel_from(&path).expect("load oss-stable channel.json");
+        assert_eq!(loaded_stable, ReleaseChannel::OssStable);
+        assert!(!loaded_stable.requires_labs_entitlement());
+
+        std::fs::write(&path, "{\"channel\":\"oss-beta\"}\n").unwrap();
+        let loaded_beta = load_channel_from(&path).expect("load oss-beta channel.json");
+        assert_eq!(loaded_beta, ReleaseChannel::OssBeta);
+        assert!(!loaded_beta.requires_labs_entitlement());
+    }
+
+    #[test]
     fn validates_signed_https_manifest_and_rejects_tampering_downgrades_and_http() {
         let (signing, verifying) = test_keypair();
         let manifest = signed_manifest(
@@ -5513,12 +5533,15 @@ mod tests {
             .expect("peer Labs public key must be configured in nextPubkey");
         let (labs_key_id, _) = parse_minisign_pubkey(next_key).expect("peer Labs pubkey parses");
         assert_eq!(u64::from_le_bytes(labs_key_id), 0x6B37_F0E1_3B68_AD97);
+        assert_eq!(REPOSITORY_URL, "https://github.com/bharathvbcr/GitPulse");
         let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
         assert_eq!(endpoints.len(), 4);
         for url in &endpoints {
             assert!(
-                url.starts_with("https://github.com/bharathvbcr/waylode-releases/releases/download/update-channels/"),
-                "endpoint must target dedicated release repository: {url}"
+                url.starts_with(
+                    "https://github.com/bharathvbcr/GitPulse/releases/download/update-channels/"
+                ),
+                "endpoint must target canonical GitPulse release repository: {url}"
             );
         }
     }
