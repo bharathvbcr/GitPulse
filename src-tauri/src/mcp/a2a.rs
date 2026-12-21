@@ -4232,18 +4232,32 @@ mod unit_tests {
         assert_eq!(res["ok"], true);
 
         // 7. waylode_kickoff_agent
-        // The launch gate may still hold it; only the identity rule is under test.
-        super::super::handle_tool_call(
-            "waylode_kickoff_agent",
-            &json!({
+        let kickoff = |files: Option<Value>| {
+            let mut args = json!({
                 "repo_path": repo_str,
                 "from_agent": "claude:owner",
                 "to_agent": "claude:other",
                 "task_id": "task-owner-1",
                 "isolate_worktree": false,
-            }),
-        )
-        .expect("owning caller may kick off agent");
+            });
+            if let Some(files) = files {
+                args["claimed_files"] = files;
+            }
+            super::super::handle_tool_call("waylode_kickoff_agent", &args)
+                .expect("owning caller may kick off agent")
+        };
+        // With no scope, in the checkout where this caller's own lane still claims files, the
+        // launch preflight (`evaluate_launch_preflight`, layer 1) holds the launch.
+        let held = kickoff(None);
+        assert_eq!(held["ok"], false, "{held}");
+        assert_eq!(held["refused"], true, "{held}");
+        assert_eq!(held["code"], "preflight_conflict", "{held}");
+        assert_eq!(held["preflight"]["claim_hits"][0]["holder"], "claude:owner", "{held}");
+        assert_eq!(held["task_updated"], false, "{held}");
+        // With files nobody holds, it goes through.
+        let res = kickoff(Some(json!(["src/kickoff.rs"])));
+        assert_eq!(res["ok"], true, "{res}");
+        assert_eq!(res["claim"]["agent_id"], "claude:other", "{res}");
 
         // 8. waylode_worktree_release
         let res = super::super::handle_tool_call(
