@@ -9,7 +9,7 @@
 # and aarch64:
 #   - Waylode headless: wayloded, waylode-mcp, waylode-hook, waylode-ptyd
 #   - DevCouncil:       devmap, dcstore, dcverify, dcgrep
-#   - Manvi:            manvi
+#   - Manvi:            manvi, manvi-proxy-bridge
 #
 # Source compilation is disabled by default and only runs when --from-source
 # (or WAYLODE_FROM_SOURCE=1) is explicitly requested.
@@ -254,7 +254,9 @@ else
 
   if [ "$SKIP_MANVI" = "0" ]; then
     asset="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"
+    bridge_asset="manvi-proxy-bridge-${MANVI_VERSION}-linux-${MANVI_ARCH}"
     fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${asset}" "$TMP_DIR/${asset}"
+    fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${bridge_asset}" "$TMP_DIR/${bridge_asset}"
     fetch_file "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" "$TMP_DIR/MANVI_SHA256SUMS"
     grep -E "[[:space:]](\*)?${asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi.sha256" || true
     if [ ! -s "$TMP_DIR/manvi.sha256" ]; then
@@ -263,6 +265,13 @@ else
     fi
     (cd "$TMP_DIR" && verify_sha256 "manvi.sha256")
     install -m 0755 "$TMP_DIR/${asset}" "$BIN_DIR/manvi"
+    grep -E "[[:space:]](\*)?${bridge_asset}\$" "$TMP_DIR/MANVI_SHA256SUMS" > "$TMP_DIR/manvi-proxy-bridge.sha256" || true
+    if [ ! -s "$TMP_DIR/manvi-proxy-bridge.sha256" ]; then
+      printf 'bootstrap.sh: checksum entry missing for %s\n' "$bridge_asset" >&2
+      exit 1
+    fi
+    (cd "$TMP_DIR" && verify_sha256 "manvi-proxy-bridge.sha256")
+    install -m 0755 "$TMP_DIR/${bridge_asset}" "$BIN_DIR/manvi-proxy-bridge"
   fi
 fi
 

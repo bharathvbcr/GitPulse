@@ -114,7 +114,9 @@ fn assert_rows_and_crossings_match(
         incremental.max_lane, fresh.max_lane,
         "{label}: max_lane mismatch"
     );
-    for (idx, (inc_row, fresh_row)) in incremental.rows.iter().zip(&fresh.rows).enumerate() {
+    let inc_visual = incremental.slice(0, incremental.rows.len()).rows;
+    let fresh_visual = fresh.slice(0, fresh.rows.len()).rows;
+    for (idx, (inc_row, fresh_row)) in inc_visual.iter().zip(&fresh_visual).enumerate() {
         assert_eq!(inc_row.id, fresh_row.id, "{label}: row {idx} id");
         assert_eq!(inc_row.lane, fresh_row.lane, "{label}: row {idx} lane");
         assert_eq!(
@@ -124,6 +126,10 @@ fn assert_rows_and_crossings_match(
         assert_eq!(
             inc_row.active_lanes, fresh_row.active_lanes,
             "{label}: row {idx} active_lanes"
+        );
+        assert_eq!(
+            inc_row.active_lane_colors, fresh_row.active_lane_colors,
+            "{label}: row {idx} active_lane_colors"
         );
         assert_eq!(
             inc_row.connections, fresh_row.connections,
@@ -305,9 +311,11 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix(
+            .solve_incremental_prefix_sparse(
                 &prefix,
                 &base_session.rows,
+                base_session.segments(),
+                base_session.max_end_prefix(),
                 max_rows,
                 &next_hint,
                 Some(old_mainline_id),
@@ -321,12 +329,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
         );
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new(SolvedGraphSession::with_metadata(
-                base_session.handle.clone(),
-                base_session.key.clone(),
-                base_session.rows.clone(),
-                base_session.metadata.clone(),
-            )),
+            Arc::new((*base_session).clone()),
             "gh-updated".to_string(),
             base_session.key.clone(),
             solved,
@@ -355,9 +358,11 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix(
+            .solve_incremental_prefix_sparse(
                 &prefix,
                 &base_session.rows,
+                base_session.segments(),
+                base_session.max_end_prefix(),
                 base_count,
                 &next_hint,
                 Some(old_mainline_id),
@@ -366,12 +371,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             .expect("non-newest-parent: expected prefix-only convergence");
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new(SolvedGraphSession::with_metadata(
-                base_session.handle.clone(),
-                base_session.key.clone(),
-                base_session.rows.clone(),
-                base_session.metadata.clone(),
-            )),
+            Arc::new((*base_session).clone()),
             "gh-side".to_string(),
             base_session.key.clone(),
             solved,
@@ -403,9 +403,11 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             fallback_tip: None,
         };
         let solved = LaneSolver::new(8)
-            .solve_incremental_prefix(
+            .solve_incremental_prefix_sparse(
                 &prefix,
                 &base_session.rows,
+                base_session.segments(),
+                base_session.max_end_prefix(),
                 base_count,
                 &next_hint,
                 Some(old_mainline_id),
@@ -414,12 +416,7 @@ fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_upda
             .expect("multi-tip: expected prefix-only convergence");
 
         let updated = SolvedGraphSession::apply_incremental_prefix(
-            Arc::new(SolvedGraphSession::with_metadata(
-                base_session.handle.clone(),
-                base_session.key.clone(),
-                base_session.rows.clone(),
-                base_session.metadata.clone(),
-            )),
+            Arc::new((*base_session).clone()),
             "gh-multi".to_string(),
             base_session.key.clone(),
             solved,

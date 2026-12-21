@@ -1,9 +1,9 @@
 # Minimal headless OCI runtime for Waylode remote/container runners.
 #
 # Targets linux/amd64 and linux/arm64 without WebKitGTK, GTK 3, Xvfb, Weston,
-# or tmux. Packages the 10 headless binaries on PATH:
+# or tmux. Packages the 11 headless binaries on PATH:
 #   git, wayloded, waylode-mcp, waylode-hook, waylode-ptyd,
-#   devmap, dcstore, dcverify, dcgrep, manvi
+#   devmap, dcstore, dcverify, dcgrep, manvi, manvi-proxy-bridge
 #
 # Build (multi-arch):
 #   docker buildx build --platform linux/amd64,linux/arm64 \
@@ -93,14 +93,20 @@ RUN set -eu; \
     for bin in devmap dcstore dcverify dcgrep; do \
       install -m 0755 "devmap-extract/${bin}" "/out/${bin}"; \
     done; \
-    # Manvi static binary verified via SHA-256 (fail-closed)
+    # Manvi static binary and Linux container proxy bridge verified via SHA-256 (fail-closed)
     MANVI_ASSET="manvi-${MANVI_VERSION}-linux-${MANVI_ARCH}"; \
+    MANVI_BRIDGE_ASSET="manvi-proxy-bridge-${MANVI_VERSION}-linux-${MANVI_ARCH}"; \
     curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_ASSET}" -o "${MANVI_ASSET}"; \
+    curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/${MANVI_BRIDGE_ASSET}" -o "${MANVI_BRIDGE_ASSET}"; \
     curl -fsSL "${MANVI_RELEASE_BASE}/${MANVI_VERSION}/SHA256SUMS" -o MANVI_SHA256SUMS; \
     grep -E "[[:space:]](\*)?${MANVI_ASSET}\$" MANVI_SHA256SUMS > manvi.sha256; \
     test -s manvi.sha256; \
     sha256sum -c manvi.sha256; \
     install -m 0755 "${MANVI_ASSET}" "/out/manvi"; \
+    grep -E "[[:space:]](\*)?${MANVI_BRIDGE_ASSET}\$" MANVI_SHA256SUMS > manvi-proxy-bridge.sha256; \
+    test -s manvi-proxy-bridge.sha256; \
+    sha256sum -c manvi-proxy-bridge.sha256; \
+    install -m 0755 "${MANVI_BRIDGE_ASSET}" "/out/manvi-proxy-bridge"; \
     rm -rf /tmp/fetch
 
 FROM debian:bookworm-slim AS runtime
@@ -161,6 +167,7 @@ COPY --from=companion-fetcher /out/dcstore /usr/local/bin/dcstore
 COPY --from=companion-fetcher /out/dcverify /usr/local/bin/dcverify
 COPY --from=companion-fetcher /out/dcgrep /usr/local/bin/dcgrep
 COPY --from=companion-fetcher /out/manvi /usr/local/bin/manvi
+COPY --from=companion-fetcher /out/manvi-proxy-bridge /usr/local/bin/manvi-proxy-bridge
 
 EXPOSE 2222
 USER waylode

@@ -45,6 +45,21 @@ export const SUITE_BINARIES = [
   "anthropic-account",
 ];
 
+/** Linux-only companion binaries bundled beside `manvi` in Linux suite archives. */
+export const LINUX_SUITE_BINARIES = ["manvi-proxy-bridge"];
+
+/**
+ * Returns the exact required binary list for `target`:
+ * 16 binaries (15 cross-platform + `manvi-proxy-bridge`) on Linux targets,
+ * 15 cross-platform binaries on macOS and Windows targets.
+ *
+ * @param {string} target
+ * @returns {string[]}
+ */
+export function expectedSuiteBinaries(target) {
+  return target.includes("linux") ? [...SUITE_BINARIES, ...LINUX_SUITE_BINARIES] : [...SUITE_BINARIES];
+}
+
 const VALID_FORMATS = new Set(["tar.gz", "zip"]);
 const SHA256_RE = /^[0-9a-f]{64}$/;
 const COMMIT_SHA_RE = /^[0-9a-f]{40}$/;
@@ -198,7 +213,7 @@ export function buildSuiteLock({ repo, tag, version, assets, schemas, pins }) {
           url: `https://github.com/${repo}/releases/download/${tag}/${name}`,
           sha256,
           format: suiteArchiveFormat(target),
-          binaries: [...SUITE_BINARIES],
+          binaries: expectedSuiteBinaries(target),
         },
       ],
     };
@@ -374,8 +389,11 @@ export function validateSuiteLock(lock) {
     }
   }
 
-  // Verify complete, duplicate-free 14-binary coverage per required target.
+  // Verify complete, duplicate-free target-aware binary coverage per required target
+  // (15 binaries including manvi-proxy-bridge on Linux targets; 14 on macOS/Windows).
   for (const target of REQUIRED_TARGETS) {
+    const expectedBins = expectedSuiteBinaries(target);
+    const expectedSet = new Set(expectedBins);
     const seen = new Set();
     const assets = targets[target]?.assets ?? [];
     for (const asset of assets) {
@@ -385,9 +403,12 @@ export function validateSuiteLock(lock) {
         } else {
           seen.add(bin);
         }
+        if (!expectedSet.has(bin)) {
+          errors.push(`target ${target}: unexpected binary "${bin}"`);
+        }
       }
     }
-    for (const expectedBin of SUITE_BINARIES) {
+    for (const expectedBin of expectedBins) {
       if (!seen.has(expectedBin)) {
         errors.push(`target ${target}: missing required suite binary "${expectedBin}"`);
       }
@@ -447,6 +468,18 @@ export function checkRepositorySuiteLock(repoRoot = REPO_ROOT) {
   const syntheticErrors = validateSuiteLock(synthetic);
   if (!syntheticErrors.some((e) => e.includes("synthetic"))) {
     return { ok: false, errors: ["self-test failed: validateSuiteLock did not reject synthetic repeated-character digest"] };
+  }
+
+  // Self-test: Linux targets must require manvi-proxy-bridge and non-Linux targets must reject it.
+  const missingBridge = JSON.parse(JSON.stringify(generated));
+  missingBridge.targets["x86_64-unknown-linux-musl"].assets[0].binaries = [...SUITE_BINARIES];
+  if (!validateSuiteLock(missingBridge).some((e) => e.includes('missing required suite binary "manvi-proxy-bridge"'))) {
+    return { ok: false, errors: ["self-test failed: validateSuiteLock did not require manvi-proxy-bridge on Linux"] };
+  }
+  const extraBridge = JSON.parse(JSON.stringify(generated));
+  extraBridge.targets["aarch64-apple-darwin"].assets[0].binaries = [...SUITE_BINARIES, "manvi-proxy-bridge"];
+  if (!validateSuiteLock(extraBridge).some((e) => e.includes('unexpected binary "manvi-proxy-bridge"'))) {
+    return { ok: false, errors: ["self-test failed: validateSuiteLock did not reject manvi-proxy-bridge on non-Linux target"] };
   }
 
   return { ok: true, version: tag, schemas, pins };

@@ -3,7 +3,7 @@
 
 //! CLI entrypoint for `waylode-gpui-term`:
 //! - `--local-pty-bench --bench-runs <N> [--agent] [--json-out <path>] [--md-out <path>]`
-//! - `--socket <ptyd-v6.sock> --session <id> [--cols <N>] [--rows <N>] [--agent] [--exit-on-session-end]`
+//! - `--socket <ptyd-v6.sock> --session <id> [--cols <N>] [--rows <N>] [--agent] [--exit-on-session-end] [--font-family <name>] [--font-size <px>]`
 //! - `--build-info` (prints JSON build profile & protocol metadata)
 
 use std::path::PathBuf;
@@ -37,7 +37,13 @@ struct CliArgs {
 }
 
 fn parse_args() -> Result<CliArgs, String> {
-    let mut args = std::env::args().skip(1);
+    parse_args_from(std::env::args().skip(1))
+}
+
+fn parse_args_from<I>(mut args: I) -> Result<CliArgs, String>
+where
+    I: Iterator<Item = String>,
+{
     let mut out = CliArgs {
         build_info: false,
         local_pty_bench: false,
@@ -102,6 +108,9 @@ fn parse_args() -> Result<CliArgs, String> {
                 let val = args
                     .next()
                     .ok_or_else(|| "--font-family requires a font family name".to_owned())?;
+                if val.trim().is_empty() {
+                    return Err("--font-family cannot be empty".to_owned());
+                }
                 out.font_family = Some(val);
             }
             "--font-size" => {
@@ -158,7 +167,7 @@ fn parse_args() -> Result<CliArgs, String> {
                        waylode-gpui-term --local-pty-bench --bench-runs 7 [--agent] [--json-out <path>] [--md-out <path>]\n\
                      \n\
                      Interactive mode:\n\
-                       waylode-gpui-term --socket <ptyd-v6.sock> --session <id> [--cols 80] [--rows 24] [--agent] [--exit-on-session-end]"
+                       waylode-gpui-term --socket <ptyd-v6.sock> --session <id> [--cols 80] [--rows 24] [--agent] [--exit-on-session-end] [--font-family <name>] [--font-size <px>]"
                 );
                 std::process::exit(0);
             }
@@ -460,4 +469,26 @@ fn main() {
             }),
         );
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_args_supports_optional_font_overrides_and_rejects_invalid_sizes() {
+        let parsed = parse_args_from(
+            ["--font-family", "JetBrains Mono", "--font-size", "14.5"]
+                .into_iter()
+                .map(str::to_owned),
+        )
+        .expect("valid font CLI overrides");
+        assert_eq!(parsed.font_family.as_deref(), Some("JetBrains Mono"));
+        assert_eq!(parsed.font_size, Some(14.5));
+
+        assert!(parse_args_from(["--font-size", "0"].into_iter().map(str::to_owned)).is_err());
+        assert!(parse_args_from(["--font-size", "-12"].into_iter().map(str::to_owned)).is_err());
+        assert!(parse_args_from(["--font-size", "abc"].into_iter().map(str::to_owned)).is_err());
+        assert!(parse_args_from(["--font-family", "   "].into_iter().map(str::to_owned)).is_err());
+    }
 }

@@ -2321,11 +2321,7 @@ pub fn parse_broker_entitlement_response(
         match (&parsed, status_code) {
             (LabsEntitlementState::Entitled { .. }, 200..=299) => return parsed,
             (LabsEntitlementState::Revoked { .. }, _) => return parsed,
-            (LabsEntitlementState::NotEntitled { .. }, _) => {
-                if !header_revoked {
-                    return parsed;
-                }
-            }
+            (LabsEntitlementState::NotEntitled { .. }, _) if !header_revoked => return parsed,
             _ => {}
         }
     }

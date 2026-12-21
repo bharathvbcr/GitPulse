@@ -30,6 +30,7 @@ pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
+#[cfg(feature = "github-sync")]
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
@@ -42,7 +43,6 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
-mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
@@ -373,8 +373,8 @@ impl WorkbenchState {
         // Startup only, not every capacity sweep: each candidate costs an
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
+        #[cfg(feature = "github-sync")]
         github_sync::sweep_delivering_on_startup(self);
-        queue_driver::sweep_expired_queues(self);
         released
     }
 
@@ -690,16 +690,6 @@ impl WorkbenchState {
         Ok(Some(store))
     }
 
-    /// Opens an independent read-only handle after running the upgrade gate if
-    /// the profile already exists, preventing first-launch `schema_upgrade_required`
-    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
-    /// `verifications.status`).
-    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
-        self.ensure_existing_profile_upgraded()?;
-        let path = self.profile_path()?;
-        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
-    }
-
     /// Checks out a read-only `Store` handle from the bounded pool (opening a
     /// fresh one on miss or when the underlying file inode/path changed) after
     /// ensuring the single backed-up upgrade gate has run.
@@ -862,15 +852,11 @@ impl WorkbenchState {
         if method == "runs.prepare_terminal" {
             return terminal_launch::prepare(self, input);
         }
-        if method == "queue.enqueue_host" {
-            return queue_driver::enqueue_host(self, input);
-        }
-        if method == "queue.verify_combined" {
-            return queue_driver::verify_combined(self, input);
-        }
+        #[cfg(feature = "github-sync")]
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }
+        #[cfg(feature = "github-sync")]
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
         }
