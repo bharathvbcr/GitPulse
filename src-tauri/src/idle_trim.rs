@@ -74,6 +74,8 @@ pub fn run_idle_trim_core(workbench: Option<&crate::workbench::WorkbenchState>) 
     }
     sqlite_trimmed += crate::engine::churn_store::trim_idle();
     sqlite_trimmed += crate::ledger::trim_idle();
+    sqlite_trimmed += crate::ledger::transcript_fts::trim_idle();
+    sqlite_trimmed += crate::sysload::sampler::trim_idle_workbench_runs_cache();
     let os_allocator_trimmed = trim_os_allocator();
     IdleTrimReport {
         ref_cache_evicted,

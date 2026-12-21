@@ -2280,7 +2280,7 @@
                     {/if}
 
                     {#if step.error}
-                      <div class="text-micro text-warn">{step.error}</div>
+                      <div role="alert" class="text-micro text-warn">{step.error}</div>
                     {/if}
 
                     {#if res?.detail}

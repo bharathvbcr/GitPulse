@@ -548,6 +548,7 @@ pub fn install_pre_push_hook(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::procguard::LockedSpawn;
     use crate::test_support::{git_in, git_repo};
 
     #[cfg(unix)]
@@ -752,7 +753,7 @@ mod tests {
         let status_out = Command::new("git")
             .current_dir(root)
             .args(["status", "--porcelain"])
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             status_out.stdout.is_empty(),
@@ -766,7 +767,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         fail_child
             .stdin
@@ -794,7 +795,7 @@ mod tests {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
-            .spawn()
+            .spawn_locked()
             .unwrap();
         pass_child
             .stdin
@@ -832,7 +833,7 @@ mod tests {
             .env("GIT_CONFIG_KEY_0", "core.hooksPath")
             .env("GIT_CONFIG_VALUE_0", &shim_dir)
             .args(["commit", "-m", "verify pre-commit passthrough"])
-            .output()
+            .output_locked()
             .unwrap();
         assert!(
             commit_out.status.success(),
@@ -855,7 +856,7 @@ mod tests {
 
         let resolved = resolve_hooks_dir(root).unwrap();
         assert!(
-            same_path(&resolved, &root.join(".githooks")),
+            same_path(&resolved, root.join(".githooks")),
             "expected .githooks, got {}",
             resolved.display()
         );

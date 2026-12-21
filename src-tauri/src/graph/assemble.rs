@@ -11,9 +11,10 @@ use serde::{Deserialize, Serialize};
 use crate::analyzer::CommitFilter;
 use crate::graph::{
     coarsen_history, collapse_linear_runs, decode_graph_binary, encode_graph_binary,
-    mainline_chain_ids, simplify_history_reporting, BinaryGraphError, CoarsenOptions,
-    GraphPayloadMeta, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, VisualCommitRow,
+    encode_solved_graph_binary, mainline_chain_ids, simplify_history_reporting, BinaryGraphError,
+    CoarsenOptions, GraphPayloadMeta, LaneHint, LaneRowHint, LaneSolver, LinearRunCollapseOptions,
+    MainlineHint, RawCommitNode, RefDecoration, RefKind, SolvedGraph, SolverFrontier,
+    VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -81,6 +82,52 @@ pub struct CommitGraphPayload {
     /// size the gutter accurately from the initial viewport slice alone.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lane: Option<u32>,
+}
+
+/// Compact commit-graph payload holding a sparse [`SolvedGraph`] (without
+/// dense per-row `active_lanes` / `active_lane_colors`) alongside the same
+/// metadata as [`CommitGraphPayload`].
+///
+/// Used on the hot `GPBG` v1 binary encoding and [`crate::graph::SolvedGraphSession`]
+/// caching paths to avoid `O(N × width)` per-row allocations.
+#[derive(Debug, Clone)]
+pub struct SolvedCommitGraphPayload {
+    pub graph: SolvedGraph,
+    pub head_id: Option<String>,
+    pub refs: Vec<RefDecoration>,
+    pub has_more: bool,
+    pub warnings: Vec<String>,
+    pub notices: Vec<String>,
+    pub mainline_id: Option<String>,
+    pub mainline_name: Option<String>,
+    pub graph_token: Option<String>,
+    pub unchanged: bool,
+    pub window_unchanged: bool,
+    pub handle: Option<String>,
+    pub total_rows: Option<usize>,
+    pub max_lane: Option<u32>,
+}
+
+impl SolvedCommitGraphPayload {
+    /// Materializes dense [`VisualCommitRow`]s into a [`CommitGraphPayload`].
+    pub fn into_payload(self) -> CommitGraphPayload {
+        CommitGraphPayload {
+            rows: self.graph.into_visual_rows(),
+            head_id: self.head_id,
+            refs: self.refs,
+            has_more: self.has_more,
+            warnings: self.warnings,
+            notices: self.notices,
+            mainline_id: self.mainline_id,
+            mainline_name: self.mainline_name,
+            graph_token: self.graph_token,
+            unchanged: self.unchanged,
+            window_unchanged: self.window_unchanged,
+            handle: self.handle,
+            total_rows: self.total_rows,
+            max_lane: self.max_lane,
+        }
+    }
 }
 
 /// What a graph load has to say about itself, in the two kinds that must not
@@ -302,6 +349,63 @@ pub fn assemble_commit_graph_with_options(
 /// solving.
 #[allow(clippy::too_many_arguments)]
 pub fn assemble_commit_graph_full(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    lane_hints: &HashMap<String, LaneHint>,
+    coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
+) -> CommitGraphPayload {
+    assemble_commit_graph_full_solved(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        lane_hints,
+        coarsen,
+        collapse_options,
+    )
+    .into_payload()
+}
+
+/// Sparse counterpart of [`assemble_commit_graph`] returning a
+/// [`SolvedCommitGraphPayload`] without materializing dense per-row
+/// `active_lanes` / `active_lane_colors`.
+pub fn assemble_commit_graph_solved(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+) -> SolvedCommitGraphPayload {
+    assemble_commit_graph_full_solved(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        &HashMap::new(),
+        &CoarsenOptions::default(),
+        &LinearRunCollapseOptions::disabled(),
+    )
+}
+
+/// Full sparse graph assembly supporting prior [`LaneHint`] continuity hints,
+/// supernode coarsening, and virtualized linear-run collapsing without
+/// materializing dense per-row active-lane vectors.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full_solved(
     mut raw_commits: Vec<RawCommitNode>,
     max_commits: usize,
     filter: &CommitFilter,
@@ -312,7 +416,7 @@ pub fn assemble_commit_graph_full(
     lane_hints: &HashMap<String, LaneHint>,
     coarsen: &CoarsenOptions,
     collapse_options: &LinearRunCollapseOptions,
-) -> CommitGraphPayload {
+) -> SolvedCommitGraphPayload {
     let has_more = raw_commits.len() > max_commits;
     if has_more {
         raw_commits.truncate(max_commits);
@@ -322,9 +426,10 @@ pub fn assemble_commit_graph_full(
     let mut hint = mainline.hint.clone();
     let mut label_tip: Option<String> = None;
     if !filter.is_empty() {
+        let compiled_regex = filter.compile_text_regex().ok().flatten();
         let keep: Vec<bool> = raw_commits
             .iter()
-            .map(|c| filter.matches_commit(c))
+            .map(|c| filter.matches_commit_with_regex(c, compiled_regex.as_ref()))
             .collect();
         if keep.iter().any(|kept| !kept) {
             let chain = mainline_chain_ids(&raw_commits, &hint);
@@ -351,7 +456,7 @@ pub fn assemble_commit_graph_full(
         || (!coarsen.should_activate(raw_commits.len())
             && collapse_options.should_collapse(raw_commits.len()));
 
-    let rows = if run_linear_collapse {
+    let graph = if run_linear_collapse {
         let mut pinned_ids: HashSet<&str> =
             HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
         for r in &refs {
@@ -374,9 +479,10 @@ pub fn assemble_commit_graph_full(
         if let Some(note) = collapsed.notice() {
             notes.notices.push(note);
         }
-        let mut solved = LaneSolver::new(12).solve_with_hints(collapsed.commits, &hint, lane_hints);
-        if collapsed.run_metadata.len() == solved.len() {
-            for (row, meta) in solved.iter_mut().zip(collapsed.run_metadata) {
+        let mut solved =
+            LaneSolver::new(12).solve_sparse_with_hints(collapsed.commits, &hint, lane_hints);
+        if collapsed.run_metadata.len() == solved.rows.len() {
+            for (row, meta) in solved.rows.iter_mut().zip(collapsed.run_metadata) {
                 row.collapsed_run = meta;
             }
         }
@@ -386,9 +492,10 @@ pub fn assemble_commit_graph_full(
             coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
         notes.notices.extend(coarsened.notice());
 
-        let mut solved = LaneSolver::new(12).solve_with_hints(coarsened.commits, &hint, lane_hints);
+        let mut solved =
+            LaneSolver::new(12).solve_sparse_with_hints(coarsened.commits, &hint, lane_hints);
         if !coarsened.supernodes.is_empty() {
-            for row in &mut solved {
+            for row in &mut solved.rows {
                 if let Some(meta) = coarsened.supernodes.remove(&row.id) {
                     row.supernode = Some(meta);
                 }
@@ -396,9 +503,13 @@ pub fn assemble_commit_graph_full(
         }
         solved
     } else {
-        LaneSolver::new(12).solve_with_hints(raw_commits, &hint, lane_hints)
+        LaneSolver::new(12).solve_sparse_with_hints(raw_commits, &hint, lane_hints)
     };
-    let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
+    let mainline_id = graph
+        .rows
+        .iter()
+        .find(|r| r.is_mainline)
+        .map(|r| r.id.clone());
     let mainline_name = mainline_id.as_deref().and_then(|id| {
         mainline.name_for(id, &refs).or_else(|| {
             label_tip
@@ -406,8 +517,8 @@ pub fn assemble_commit_graph_full(
                 .and_then(|tip| mainline.name_for(tip, &refs))
         })
     });
-    CommitGraphPayload {
-        rows,
+    SolvedCommitGraphPayload {
+        graph,
         head_id,
         refs,
         has_more,
@@ -422,6 +533,180 @@ pub fn assemble_commit_graph_full(
         total_rows: None,
         max_lane: None,
     }
+}
+
+/// Full graph assembly supporting prior row continuity hints
+/// (borrowed directly from either [`VisualCommitRow`] or [`crate::graph::SolvedCommitRow`]
+/// without allocating a `HashMap<String, LaneHint>`), supernode coarsening,
+/// and virtualized linear-run collapsing.
+///
+/// Returns `(payload, frontier, assembly_notices)` where `assembly_notices`
+/// contains only notices produced by coarsening/collapsing/filtering during
+/// assembly (so `window_unchanged` hits on coarsened sessions can replay them).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full_with_row_hints(
+    raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    notes: GraphNotes,
+    prior_rows: &[impl LaneRowHint],
+    coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
+) -> (CommitGraphPayload, SolverFrontier, Vec<String>) {
+    let (solved, frontier, assembly_notices) = assemble_commit_graph_full_solved_with_row_hints(
+        raw_commits,
+        max_commits,
+        filter,
+        refs,
+        default_branch,
+        head_id,
+        notes,
+        prior_rows,
+        coarsen,
+        collapse_options,
+    );
+    (solved.into_payload(), frontier, assembly_notices)
+}
+
+/// Sparse counterpart to [`assemble_commit_graph_full_with_row_hints`] that
+/// returns a compact [`SolvedCommitGraphPayload`] directly without
+/// materializing dense per-row `active_lanes` / `active_lane_colors`.
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full_solved_with_row_hints(
+    mut raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    mut notes: GraphNotes,
+    prior_rows: &[impl LaneRowHint],
+    coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
+) -> (SolvedCommitGraphPayload, SolverFrontier, Vec<String>) {
+    let has_more = raw_commits.len() > max_commits;
+    if has_more {
+        raw_commits.truncate(max_commits);
+    }
+
+    let mainline = resolve_mainline_hint(&refs, default_branch, head_id.as_deref());
+    let mut hint = mainline.hint.clone();
+    let mut label_tip: Option<String> = None;
+    let mut assembly_notices = Vec::new();
+    if !filter.is_empty() {
+        let keep: Vec<bool> = raw_commits
+            .iter()
+            .map(|c| filter.matches_commit(c))
+            .collect();
+        if keep.iter().any(|kept| !kept) {
+            let chain = mainline_chain_ids(&raw_commits, &hint);
+            let simplified = simplify_history_reporting(&raw_commits, &keep);
+            if let Some(note) = simplified.notice() {
+                assembly_notices.push(note.clone());
+                notes.notices.push(note);
+            }
+            raw_commits = simplified.commits;
+            let kept: HashSet<&str> = raw_commits.iter().map(|c| c.id.as_str()).collect();
+            let survivor = chain.iter().find(|id| kept.contains(id.as_str())).cloned();
+            if survivor.is_some() {
+                label_tip = chain.first().cloned();
+            }
+            hint = MainlineHint {
+                branch_tips: survivor.into_iter().collect(),
+                fallback_tip: None,
+            };
+        }
+    }
+
+    let run_linear_collapse = collapse_options.enabled == Some(true)
+        || (!coarsen.should_activate(raw_commits.len())
+            && collapse_options.should_collapse(raw_commits.len()));
+
+    let (graph, frontier) = if run_linear_collapse {
+        let mut pinned_ids: HashSet<&str> =
+            HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
+        for r in &refs {
+            if !r.commit_id.is_empty() {
+                pinned_ids.insert(r.commit_id.as_str());
+            }
+        }
+        if let Some(head) = head_id.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(head);
+        }
+        for tip in &hint.branch_tips {
+            if !tip.is_empty() {
+                pinned_ids.insert(tip.as_str());
+            }
+        }
+        if let Some(fb) = hint.fallback_tip.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(fb);
+        }
+        let collapsed = collapse_linear_runs(&raw_commits, &pinned_ids, collapse_options);
+        if let Some(note) = collapsed.notice() {
+            assembly_notices.push(note.clone());
+            notes.notices.push(note);
+        }
+        let (mut solved, frontier) =
+            LaneSolver::new(12).solve_sparse_with_row_hints(collapsed.commits, &hint, prior_rows);
+        if collapsed.run_metadata.len() == solved.rows.len() {
+            for (row, meta) in solved.rows.iter_mut().zip(collapsed.run_metadata) {
+                row.collapsed_run = meta;
+            }
+        }
+        (solved, frontier)
+    } else if coarsen.should_activate(raw_commits.len()) {
+        let mut coarsened =
+            coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
+        if let Some(note) = coarsened.notice() {
+            assembly_notices.push(note.clone());
+            notes.notices.push(note);
+        }
+
+        let (mut solved, frontier) =
+            LaneSolver::new(12).solve_sparse_with_row_hints(coarsened.commits, &hint, prior_rows);
+        if !coarsened.supernodes.is_empty() {
+            for row in &mut solved.rows {
+                if let Some(meta) = coarsened.supernodes.remove(&row.id) {
+                    row.supernode = Some(meta);
+                }
+            }
+        }
+        (solved, frontier)
+    } else {
+        LaneSolver::new(12).solve_sparse_with_row_hints(raw_commits, &hint, prior_rows)
+    };
+    let mainline_id = graph
+        .rows
+        .iter()
+        .find(|r| r.is_mainline)
+        .map(|r| r.id.clone());
+    let mainline_name = mainline_id.as_deref().and_then(|id| {
+        mainline.name_for(id, &refs).or_else(|| {
+            label_tip
+                .as_deref()
+                .and_then(|tip| mainline.name_for(tip, &refs))
+        })
+    });
+    let payload = SolvedCommitGraphPayload {
+        graph,
+        head_id,
+        refs,
+        has_more,
+        warnings: notes.warnings,
+        notices: notes.notices,
+        mainline_id,
+        mainline_name,
+        graph_token: None,
+        unchanged: false,
+        window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
+    };
+    (payload, frontier, assembly_notices)
 }
 
 /// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.
@@ -440,8 +725,31 @@ pub fn encode_commit_graph_payload(payload: &CommitGraphPayload) -> Vec<u8> {
         handle: payload.handle.clone(),
         total_rows: payload.total_rows,
         max_lane: payload.max_lane,
+        ..Default::default()
     };
     encode_graph_binary(&payload.rows, &meta)
+}
+
+/// Encodes a sparse [`SolvedCommitGraphPayload`] directly into `GPBG` v1
+/// without calling `extract_lane_segments`.
+pub fn encode_solved_commit_graph_payload(payload: &SolvedCommitGraphPayload) -> Vec<u8> {
+    let meta = GraphPayloadMeta {
+        head_id: payload.head_id.clone(),
+        refs: payload.refs.clone(),
+        has_more: payload.has_more,
+        warnings: payload.warnings.clone(),
+        notices: payload.notices.clone(),
+        mainline_id: payload.mainline_id.clone(),
+        mainline_name: payload.mainline_name.clone(),
+        graph_token: payload.graph_token.clone(),
+        unchanged: payload.unchanged,
+        window_unchanged: payload.window_unchanged,
+        handle: payload.handle.clone(),
+        total_rows: payload.total_rows,
+        max_lane: payload.max_lane,
+        ..Default::default()
+    };
+    encode_solved_graph_binary(&payload.graph, &meta)
 }
 
 /// Decodes a `GPBG` v1 binary wire frame back into a [`CommitGraphPayload`].

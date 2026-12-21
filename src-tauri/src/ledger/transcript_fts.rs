@@ -21,12 +21,45 @@ use crate::ipc_error::{CommandError, IpcError};
 use crate::ledger::{self, EventQuery};
 use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 
 /// Default maximum search hits returned when caller omits `limit`.
 pub const DEFAULT_FTS_LIMIT: usize = 30;
 /// Hard cap on search results per query.
 pub const MAX_FTS_LIMIT: usize = 200;
+/// Number of `index_docs` batches between automatic non-blocking `PASSIVE` WAL checkpoints.
+pub const PASSIVE_CHECKPOINT_BATCH_INTERVAL: usize = 16;
+/// Cumulative indexed documents between automatic non-blocking `PASSIVE` WAL checkpoints.
+pub const PASSIVE_CHECKPOINT_DOC_THRESHOLD: usize = 256;
+
+static FTS_OPEN_COUNT: AtomicU64 = AtomicU64::new(0);
+static FTS_DDL_COUNT: AtomicU64 = AtomicU64::new(0);
+static FTS_PASSIVE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+static FTS_TRUNCATE_CHECKPOINT_COUNT: AtomicU64 = AtomicU64::new(0);
+
+/// Snapshot of process-wide FTS5 open, DDL, and checkpoint counters for tests
+/// and benchmarks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[doc(hidden)]
+pub struct FtsMetrics {
+    pub opens: u64,
+    pub ddl_runs: u64,
+    pub passive_checkpoints: u64,
+    pub truncate_checkpoints: u64,
+}
+
+#[doc(hidden)]
+pub fn fts_metrics_snapshot() -> FtsMetrics {
+    FtsMetrics {
+        opens: FTS_OPEN_COUNT.load(Ordering::Relaxed),
+        ddl_runs: FTS_DDL_COUNT.load(Ordering::Relaxed),
+        passive_checkpoints: FTS_PASSIVE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
+        truncate_checkpoints: FTS_TRUNCATE_CHECKPOINT_COUNT.load(Ordering::Relaxed),
+    }
+}
 
 const FTS_SCHEMA: &str = r#"
 CREATE TABLE IF NOT EXISTS fts_docs (
@@ -92,6 +125,8 @@ fn scrub_for_index(raw: &str) -> String {
 /// Handle wrapping a WAL-mode SQLite FTS5 provenance store.
 pub struct TranscriptFtsStore {
     conn: Connection,
+    batches_since_checkpoint: usize,
+    docs_since_checkpoint: usize,
 }
 
 impl TranscriptFtsStore {
@@ -103,13 +138,19 @@ impl TranscriptFtsStore {
         }
         let conn =
             Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
+        FTS_OPEN_COUNT.fetch_add(1, Ordering::Relaxed);
         crate::engine::sqlite_wal::enter_wal(&conn, crate::engine::sqlite_wal::LEDGER_WAL_PATIENCE)
             .map_err(|e| format!("wal pragma {}: {e}", db_path.display()))?;
         conn.pragma_update(None, "synchronous", "NORMAL")
             .map_err(|e| format!("synchronous pragma: {e}"))?;
         conn.execute_batch(FTS_SCHEMA)
             .map_err(|e| format!("init FTS5 schema: {e}"))?;
-        Ok(Self { conn })
+        FTS_DDL_COUNT.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            conn,
+            batches_since_checkpoint: 0,
+            docs_since_checkpoint: 0,
+        })
     }
 
     /// Opens an in-memory FTS5 store (useful for fast deterministic unit tests).
@@ -117,12 +158,17 @@ impl TranscriptFtsStore {
     pub fn open_in_memory() -> Result<Self, String> {
         let conn = Connection::open_in_memory().map_err(|e| e.to_string())?;
         conn.execute_batch(FTS_SCHEMA).map_err(|e| e.to_string())?;
-        Ok(Self { conn })
+        Ok(Self {
+            conn,
+            batches_since_checkpoint: 0,
+            docs_since_checkpoint: 0,
+        })
     }
 
     /// Upserts a batch of [`ProvenanceDoc`] records in a single transaction,
-    /// scrubbing all text through `dc_redact`, and runs bounded `TRUNCATE` WAL
-    /// checkpointing afterwards.
+    /// scrubbing all text through `dc_redact`, and periodically runs a
+    /// non-blocking `PRAGMA wal_checkpoint(PASSIVE)` (deferring blocking
+    /// `TRUNCATE` checkpoints to idle trim and explicit maintenance).
     pub fn index_docs(&mut self, docs: &[ProvenanceDoc]) -> Result<usize, String> {
         if docs.is_empty() {
             return Ok(0);
@@ -189,13 +235,32 @@ impl TranscriptFtsStore {
             }
         }
         tx.commit().map_err(|e| format!("commit FTS tx: {e}"))?;
-        let _ = self.checkpoint_wal_truncated();
+        self.batches_since_checkpoint += 1;
+        self.docs_since_checkpoint += count;
+        if self.batches_since_checkpoint >= PASSIVE_CHECKPOINT_BATCH_INTERVAL
+            || self.docs_since_checkpoint >= PASSIVE_CHECKPOINT_DOC_THRESHOLD
+        {
+            let _ = self.checkpoint_wal_passive();
+            self.batches_since_checkpoint = 0;
+            self.docs_since_checkpoint = 0;
+        }
         Ok(count)
+    }
+
+    /// Runs a non-blocking `PRAGMA wal_checkpoint(PASSIVE)`.
+    pub fn checkpoint_wal_passive(&self) -> bool {
+        FTS_PASSIVE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
+        self.conn
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .is_ok()
     }
 
     /// Runs `PRAGMA shrink_memory` and a bounded `PRAGMA wal_checkpoint(TRUNCATE)`
     /// (falling back to `PASSIVE` if readers block), keeping `-wal` files small.
     pub fn checkpoint_wal_truncated(&self) -> bool {
+        FTS_TRUNCATE_CHECKPOINT_COUNT.fetch_add(1, Ordering::Relaxed);
         trim_sqlite_connection(&self.conn)
     }
 
@@ -397,7 +462,138 @@ pub fn build_fts5_match_query(raw: &str) -> Option<String> {
     Some(quoted.join(" OR "))
 }
 
-/// Helper opening an existing or fresh FTS5 store for `repo_path`, syncing
+struct CachedFtsStore {
+    store: TranscriptFtsStore,
+    file_id: Option<crate::workbench::store_probe::FileId>,
+}
+
+type FtsSlot = Arc<Mutex<Option<CachedFtsStore>>>;
+type FtsRegistry = Mutex<HashMap<PathBuf, FtsSlot>>;
+
+fn fts_registry() -> &'static FtsRegistry {
+    static REGISTRY: OnceLock<FtsRegistry> = OnceLock::new();
+    REGISTRY.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn canonical_db_key(db_path: &Path) -> PathBuf {
+    if let Ok(canon) = std::fs::canonicalize(db_path) {
+        return canon;
+    }
+    if let (Some(parent), Some(name)) = (db_path.parent(), db_path.file_name()) {
+        if let Ok(canon_parent) = std::fs::canonicalize(parent) {
+            return canon_parent.join(name);
+        }
+    }
+    db_path.to_path_buf()
+}
+
+fn prune_departed_fts_slots(reg: &mut HashMap<PathBuf, FtsSlot>) {
+    reg.retain(|path, slot| {
+        if Arc::strong_count(slot) > 1 {
+            return true;
+        }
+        let Ok(guard) = slot.try_lock() else {
+            return true;
+        };
+        match guard.as_ref() {
+            Some(cached) => {
+                let current = crate::workbench::store_probe::FileId::at(path);
+                !matches!((cached.file_id, current), (Some(old), Some(now)) if old.replaced_by(&now))
+                    && !(cached.file_id.is_some() && current.is_none())
+            }
+            None => false,
+        }
+    });
+}
+
+/// Executes `body` against the cached [`TranscriptFtsStore`] for `db_path`,
+/// initializing WAL and `FTS_SCHEMA` DDL once per canonical path per process
+/// lifetime. Invalidates and reopens automatically if the underlying file is
+/// replaced or removed, and evicts the cached handle on error.
+pub(crate) fn with_cached_store<T>(
+    db_path: &Path,
+    body: impl FnOnce(&mut TranscriptFtsStore) -> Result<T, String>,
+) -> Result<T, String> {
+    let key = canonical_db_key(db_path);
+    let slot = {
+        let mut reg = fts_registry()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if reg.len() > 32 {
+            prune_departed_fts_slots(&mut reg);
+        }
+        Arc::clone(
+            reg.entry(key.clone())
+                .or_insert_with(|| Arc::new(Mutex::new(None))),
+        )
+    };
+
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    let current_file_id = crate::workbench::store_probe::FileId::at(&key);
+    let stale = match guard.as_ref() {
+        Some(cached) => match (cached.file_id, current_file_id) {
+            (Some(old), Some(now)) => old.replaced_by(&now),
+            (Some(_), None) => true,
+            _ => false,
+        },
+        None => true,
+    };
+    if stale {
+        *guard = None;
+    }
+
+    if guard.is_none() {
+        let store = TranscriptFtsStore::open(&key)?;
+        let opened_file_id = crate::workbench::store_probe::FileId::at(&key);
+        *guard = Some(CachedFtsStore {
+            store,
+            file_id: opened_file_id,
+        });
+    }
+
+    let cached = guard
+        .as_mut()
+        .ok_or_else(|| "FTS store cache unexpectedly empty".to_string())?;
+    let result = body(&mut cached.store);
+    if result.is_err() {
+        *guard = None;
+    }
+    result
+}
+
+/// Best-effort non-blocking idle trim across all cached [`TranscriptFtsStore`]
+/// handles: runs `PRAGMA shrink_memory` and bounded `PRAGMA wal_checkpoint(TRUNCATE)`
+/// (with `PASSIVE` fallback) and prunes departed entries.
+pub(crate) fn trim_idle() -> usize {
+    let slots: Vec<FtsSlot> = {
+        let Ok(mut reg) = fts_registry().try_lock() else {
+            return 0;
+        };
+        prune_departed_fts_slots(&mut reg);
+        reg.values().cloned().collect()
+    };
+    let mut trimmed = 0usize;
+    for slot in slots {
+        let Ok(guard) = slot.try_lock() else {
+            continue;
+        };
+        let Some(cached) = guard.as_ref() else {
+            continue;
+        };
+        if cached.store.checkpoint_wal_truncated() {
+            trimmed += 1;
+        }
+    }
+    trimmed
+}
+
+/// Benchmark-only wrapper invoking [`trim_idle`].
+#[doc(hidden)]
+pub fn bench_trim_idle() -> usize {
+    trim_idle()
+}
+
+/// Helper opening (or reusing a cached) FTS5 store for `repo_path`, syncing
 /// recent ledger & turn-checkpoint entries, and executing `query`.
 pub fn search_repo_provenance(
     repo_path: &str,
@@ -405,9 +601,10 @@ pub fn search_repo_provenance(
     limit: usize,
 ) -> Result<Vec<TranscriptFtsHit>, String> {
     let db = fts_db_path(repo_path);
-    let mut store = TranscriptFtsStore::open(&db)?;
-    let _ = store.sync_repo_sources(repo_path);
-    store.search(query, limit)
+    with_cached_store(&db, |store| {
+        let _ = store.sync_repo_sources(repo_path);
+        store.search(query, limit)
+    })
 }
 
 /// Queries the cross-session SQLite FTS5 provenance index for `repo_path`.
@@ -574,5 +771,106 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].session_id, "sess-ledger-1");
         assert_eq!(hits[0].file_path.as_deref(), Some("src/auth.rs"));
+    }
+
+    #[test]
+    fn search_repo_provenance_reuses_cached_store_without_rerunning_ddl_and_matches_fresh_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().canonicalize().unwrap();
+        let repo_str = repo.to_string_lossy().into_owned();
+        crate::test_support::git_in(&repo, &["init", "-b", "main"]);
+
+        ledger::record(ledger::Draft {
+            repo_path: repo_str.clone(),
+            actor_kind: Some(ledger::ActorKind::Agent),
+            actor_id: Some("claude".into()),
+            session_id: Some("sess-cache-1".into()),
+            action: "file.edit".into(),
+            object: Some("src/router.rs".into()),
+            outcome: Some(ledger::Outcome::Ok),
+            detail_json: Some("{\"reason\":\"cache fts store handle\"}".into()),
+            ..Default::default()
+        });
+
+        let before = fts_metrics_snapshot();
+        let first_hits = search_repo_provenance(&repo_str, "router.rs cache", 10).unwrap();
+        for _ in 0..20 {
+            let hits = search_repo_provenance(&repo_str, "router.rs cache", 10).unwrap();
+            assert_eq!(hits, first_hits);
+        }
+        let after = fts_metrics_snapshot();
+        assert_eq!(
+            after.opens - before.opens,
+            1,
+            "repeated search_repo_provenance should open FTS DB once"
+        );
+        assert_eq!(
+            after.ddl_runs - before.ddl_runs,
+            1,
+            "repeated search_repo_provenance must execute FTS_SCHEMA DDL once"
+        );
+
+        // Parity with a fresh uncached open.
+        let fresh = TranscriptFtsStore::open(&fts_db_path(&repo_str)).unwrap();
+        let fresh_hits = fresh.search("router.rs cache", 10).unwrap();
+        assert_eq!(first_hits, fresh_hits);
+
+        // Error inside `with_cached_store` evicts the handle so the next call reopens.
+        let db = fts_db_path(&repo_str);
+        let err: Result<(), String> = with_cached_store(&db, |_| Err("simulated failure".into()));
+        assert!(err.is_err());
+        let before_reopen = fts_metrics_snapshot();
+        let recovered = search_repo_provenance(&repo_str, "router.rs cache", 10).unwrap();
+        assert_eq!(recovered, first_hits);
+        assert_eq!(
+            fts_metrics_snapshot().opens - before_reopen.opens,
+            1,
+            "evicted handle must reopen on next search"
+        );
+
+        // Idle trim runs bounded TRUNCATE checkpointing on cached FTS stores.
+        let before_trim = fts_metrics_snapshot();
+        assert!(trim_idle() >= 1);
+        assert!(
+            fts_metrics_snapshot().truncate_checkpoints > before_trim.truncate_checkpoints,
+            "idle trim must run bounded TRUNCATE checkpoint on cached FTS store"
+        );
+    }
+
+    #[test]
+    fn index_docs_uses_periodic_passive_checkpoints_instead_of_per_batch_truncate() {
+        let dir = tempfile::tempdir().unwrap();
+        let db_path = dir.path().join(".devcouncil").join("transcript_fts.sqlite");
+        let mut store = TranscriptFtsStore::open(&db_path).expect("open WAL FTS5");
+
+        let before = fts_metrics_snapshot();
+        for i in 0..20 {
+            store
+                .index_docs(&[ProvenanceDoc {
+                    doc_id: format!("batch-doc-{i}"),
+                    source_kind: "transcript".into(),
+                    session_id: "sess-batch".into(),
+                    file_path: Some(format!("src/mod_{i}.rs")),
+                    timestamp: format!("2026-12-20T00:00:{i:02}.000Z"),
+                    body: format!("indexed batch {i} without blocking truncate"),
+                }])
+                .unwrap();
+        }
+        let after = fts_metrics_snapshot();
+
+        assert_eq!(
+            after.truncate_checkpoints - before.truncate_checkpoints,
+            0,
+            "index_docs must not run blocking TRUNCATE checkpoints per batch"
+        );
+        assert_eq!(
+            after.passive_checkpoints - before.passive_checkpoints,
+            (20 / PASSIVE_CHECKPOINT_BATCH_INTERVAL) as u64,
+            "index_docs must run periodic PASSIVE checkpoints every {PASSIVE_CHECKPOINT_BATCH_INTERVAL} batches"
+        );
+
+        let hits = store.search("mod_19.rs", 5).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].doc_id, "batch-doc-19");
     }
 }

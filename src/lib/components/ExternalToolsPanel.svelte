@@ -119,7 +119,7 @@
 
 <div class="space-y-2">
   {#if loadError}
-    <p class="text-warn text-micro">{loadError}</p>
+    <p role="alert" class="text-warn text-micro">{loadError}</p>
   {:else if !status}
     <p class="text-textMuted text-micro">Checking installed tools…</p>
   {:else}

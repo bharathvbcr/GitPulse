@@ -1129,7 +1129,7 @@
       {#if runHooks}
         <div class="rounded-xl bg-surface p-1.5 text-micro text-textMuted" data-testid="worktree-hooks-consent">
           {#if hooksError}
-            <p class="text-danger">{hooksError}</p>
+            <p role="alert" class="text-danger">{hooksError}</p>
           {:else if hooksBusy && !hooksPreview}
             <p>Reading the hooks file…</p>
           {:else if !hooksPreview}
@@ -1160,7 +1160,7 @@
   {/if}
 
   {#if error}
-    <div class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
+    <div role="alert" class="gp-notice mx-1 mb-1" data-tone="danger" title={error}>{error}</div>
   {/if}
 
   {#if dirtyQueue.length > 0 || eligibleLand.length > 0}
@@ -1648,7 +1648,7 @@
             <div class="flex items-center gap-1 pl-1 pb-0.5 min-w-0">
               {#if bindingErrors[wt.path]}
                 <!-- Not bound and not unbound: the binding could not be read. -->
-                <span class="text-micro text-warn truncate" title={bindingErrors[wt.path]}>task state unavailable</span>
+                <span role="alert" class="text-micro text-warn truncate" title={bindingErrors[wt.path]}>task state unavailable</span>
               {:else if bound}
                 <span
                   class="gp-chip shrink-0 font-mono" data-tone="accent" data-kind="count"
@@ -1714,7 +1714,7 @@
               The store reports its own error; a read that threw has no store
               answer at all, which is the same "we do not know".
             -->
-            <div class="pl-1 pb-0.5 text-micro text-warn truncate" title={taskView?.error ?? taskStateError ?? ""}>
+            <div role="alert" class="pl-1 pb-0.5 text-micro text-warn truncate" title={taskView?.error ?? taskStateError ?? ""}>
               task state unavailable
             </div>
           {/if}

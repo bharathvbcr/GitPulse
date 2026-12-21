@@ -623,11 +623,14 @@ pub(super) fn extract_node(
                         }
                     }
                 }
-                // `const f = () => …` and `const f = useCallback(() => …)` both
-                // bind `f` to a function; see `JS_FUNCTION_WRAPPERS`.
+                // `const f = () => …`, `const f = useCallback(() => …)`, and
+                // `export const ZodPreprocess = core.$constructor(…)` all bind
+                // callable functions; see `JS_FUNCTION_WRAPPERS` and
+                // `js_callable_factory_initializer`.
                 let binds_function = value.is_some_and(|value| {
                     matches!(value.kind(), "arrow_function" | "function_expression")
                         || js_wrapped_function(value, source).is_some()
+                        || js_callable_factory_initializer(value, source)
                 });
                 // A module-level binding — with or without an initializer
                 // (`export let U: number;`), and every name a destructuring

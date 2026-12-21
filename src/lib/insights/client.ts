@@ -26,6 +26,7 @@ export function getLaunchPreflight(params: LaunchPreflightParams): Promise<Launc
     candidateFiles: params.candidateFiles ?? null,
     candidateSymbols: params.candidateSymbols ?? null,
     isolateWorktree: params.isolateWorktree ?? false,
+    promptText: params.promptText ?? null,
   });
 }
 

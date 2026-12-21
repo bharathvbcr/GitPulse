@@ -1265,7 +1265,10 @@ pub fn parse_actions_job_log(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::github::pr_preflight::{PrPreflightCiNote, PrPreflightMergeability};
+    use crate::github::pr_preflight::{
+        PrPreflightCiNote, PrPreflightCollisionRadar, PrPreflightDevmapBlast,
+        PrPreflightMergeability,
+    };
     use crate::github::PullRequestCheckRun;
 
     fn sample_preflight() -> PrPreflightReport {
@@ -1291,12 +1294,7 @@ mod tests {
                 conflict_paths_total: 0,
                 reason: None,
             },
-            ci_status: "success".into(),
-            failing_checks: Vec::new(),
-            pending_checks: Vec::new(),
-            warnings: Vec::new(),
-            blockers: Vec::new(),
-            collision_radar: crate::github::pr_preflight::PrPreflightCollisionRadar {
+            collision_radar: PrPreflightCollisionRadar {
                 state: "clean".into(),
                 odb_conflicts: 0,
                 claim_conflicts: 0,
@@ -1305,7 +1303,7 @@ mod tests {
                 truncated: false,
                 reason: None,
             },
-            devmap_blast: crate::github::pr_preflight::PrPreflightDevmapBlast {
+            devmap_blast: PrPreflightDevmapBlast {
                 available: false,
                 changed_files_count: 0,
                 total_impacted: 0,
@@ -1313,6 +1311,11 @@ mod tests {
                 truncated: false,
                 reason: None,
             },
+            ci_status: "success".into(),
+            failing_checks: Vec::new(),
+            pending_checks: Vec::new(),
+            warnings: Vec::new(),
+            blockers: Vec::new(),
         }
     }
 
@@ -1371,9 +1374,11 @@ mod tests {
 
     #[test]
     fn per_repo_policy_supports_draft_bypass_and_advisory_ci_local() {
-        let mut policy = PrGatePolicy::default();
-        policy.allow_draft_pr_bypass = true;
-        policy.advisory_ci_local = true;
+        let policy = PrGatePolicy {
+            allow_draft_pr_bypass: true,
+            advisory_ci_local: true,
+            ..PrGatePolicy::default()
+        };
 
         let mut report = sample_preflight();
         report.number = None;
