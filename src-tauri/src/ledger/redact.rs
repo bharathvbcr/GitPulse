@@ -428,7 +428,7 @@ fn normalized_cli_flag(value: &str) -> Option<String> {
 /// Mirrored by `SECRET_FIELD_NAMES` in `src/lib/diagnostics/diagnostics.ts`,
 /// and bound to it by `scripts/diagnostics-contract.test.ts` so the two cannot
 /// drift apart unnoticed.
-pub(crate) const SECRET_FIELD_NAMES: [&str; 20] = [
+pub(crate) const SECRET_FIELD_NAMES: [&str; 19] = [
     "password",
     "passwd",
     "api_key",
@@ -448,7 +448,6 @@ pub(crate) const SECRET_FIELD_NAMES: [&str; 20] = [
     "cookie",
     "set_cookie",
     "private_key",
-    "private_token",
 ];
 
 /// Trailing words that make a compound name a credential name.
