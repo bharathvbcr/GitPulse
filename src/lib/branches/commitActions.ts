@@ -17,7 +17,7 @@
  */
 import { get } from "svelte/store";
 import { invoke } from "../ipc/invoke";
-import { repoStore } from "../stores/repoStore";
+import { repoStore, type MutationTarget } from "../stores/repoStore";
 import { askConfirm, askText } from "../stores/modalStore";
 import { toastStore } from "../stores/toastStore";
 import { reportFailure } from "../stores/mutationOutcome";
@@ -46,6 +46,99 @@ export async function createBranchAt(commitId: string, label?: string): Promise<
   const outcome = await repoStore.createBranch(trimmed, commitId, target);
   if (!reportFailure(outcome, "Couldn't create the branch")) return false;
   toastStore.success(`Created branch "${trimmed}" at ${shortHash(commitId)}`);
+  return true;
+}
+
+/**
+ * Announces a completed branch force-move and offers an Undo action that
+ * repoints the branch back to its previous tip SHA in the captured repository.
+ */
+export function offerForceMoveUndo(
+  branchName: string,
+  previousTip: string | undefined,
+  destination: string,
+  target: MutationTarget | null,
+): void {
+  const destLabel = /^[0-9a-f]{12,64}$/i.test(destination) ? shortHash(destination) : destination;
+  const message = `Moved branch "${branchName}" to ${destLabel}`;
+  if (!previousTip) {
+    toastStore.success(message);
+    return;
+  }
+  let running = false;
+  const id = toastStore.action(message, "Undo", async () => {
+    if (running) return false;
+    running = true;
+    try {
+      const outcome = await repoStore.forceMoveBranch(branchName, previousTip, target);
+      if (outcome.ok) {
+        toastStore.success(`Restored branch "${branchName}" to ${shortHash(previousTip)}`);
+        return true;
+      }
+      reportFailure(outcome, "Couldn't undo the branch move");
+      toastStore.restart(id);
+      return false;
+    } finally {
+      running = false;
+    }
+  });
+}
+
+/**
+ * Force-moves an unchecked-out local branch to `commitId` (`git branch -f`).
+ *
+ * Captures the active repository target before any prompt so a tab switch
+ * cannot redirect the write, prompts for a local non-current branch, confirms
+ * the pointer rewrite, invokes `repoStore.forceMoveBranch`, and offers an undo
+ * toast that repoints the branch to its returned previous tip SHA.
+ */
+export async function forceMoveBranchTo(commitId: string, label?: string): Promise<boolean> {
+  if (!commitId) return false;
+  const target = repoStore.captureTarget();
+  const branches = get(repoStore).branches;
+  const localMovable = branches.filter((b) => !b.is_remote && !b.is_current);
+  if (localMovable.length === 0) {
+    toastStore.info("No unchecked-out local branches to move.");
+    return false;
+  }
+  const currentNames = new Set(
+    branches.filter((b) => !b.is_remote && b.is_current).map((b) => b.name),
+  );
+  const movableNames = new Set(localMovable.map((b) => b.name));
+  const previewNames = localMovable.slice(0, 6).map((b) => b.name).join(", ");
+  const suffix = localMovable.length > 6 ? `, +${localMovable.length - 6} more` : "";
+  const chosen = await askText({
+    title: "Move Branch Here",
+    message:
+      `Move a local branch to ${shortHash(commitId, 8)}${label ? ` (${label})` : ""}.\n` +
+      `Available: ${previewNames}${suffix}`,
+    placeholder: localMovable[0].name,
+    initialValue: localMovable.length === 1 ? localMovable[0].name : "",
+    confirmLabel: "Next",
+    validate: (value) => {
+      const trimmed = value.trim();
+      if (!trimmed) return "Enter a local branch name.";
+      if (currentNames.has(trimmed)) {
+        return "Use Reset Branch Here to move the checked-out branch.";
+      }
+      if (!movableNames.has(trimmed)) {
+        return `Branch "${trimmed}" is not an unchecked-out local branch.`;
+      }
+      return null;
+    },
+  });
+  const branchName = chosen?.trim();
+  if (!branchName) return false;
+  const confirmed = await askConfirm({
+    title: "Move branch pointer?",
+    message: `Force-move "${branchName}" to ${shortHash(commitId, 8)}${label ? ` (${label})` : ""}? Commits unique to "${branchName}" may become unreachable until undone.`,
+    confirmLabel: "Move branch",
+    destructive: true,
+  });
+  if (!confirmed) return false;
+  const outcome = await repoStore.forceMoveBranch(branchName, commitId, target);
+  if (!reportFailure(outcome, "Couldn't move the branch")) return false;
+  offerForceMoveUndo(branchName, outcome.output, commitId, target);
   return true;
 }
 

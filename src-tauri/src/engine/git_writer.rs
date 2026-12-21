@@ -2586,6 +2586,39 @@ Unset the local override with `git config --local --unset-all user.name` and \
         ])
     }
 
+    /// Git's argv for `branch -f <name> <target>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::force_move_branch`] so the judged
+    /// line is always the line that executes.
+    pub fn force_move_branch_argv(
+        branch_name: &str,
+        target: &str,
+    ) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        validate_oid_or_revision(target)?;
+        Ok(vec![
+            "git".into(),
+            "branch".into(),
+            "-f".into(),
+            branch_name.into(),
+            target.into(),
+        ])
+    }
+
+    /// Git's argv for `switch --orphan <name>`, validated like [`Self::create_branch_argv`].
+    ///
+    /// Shared by the command gate and [`Self::create_orphan_branch`] so the
+    /// judged line is always the line that executes.
+    pub fn create_orphan_branch_argv(branch_name: &str) -> Result<Vec<String>, CommandError> {
+        validate_short_ref_name(branch_name)?;
+        Ok(vec![
+            "git".into(),
+            "switch".into(),
+            "--orphan".into(),
+            branch_name.into(),
+        ])
+    }
+
     /// Git's argv for `apply --cached --unidiff-zero --recount -`: the line
     /// both selective stage and selective unstage judge and
     /// [`Self::apply_patch_to_index`] runs. It takes no input, so there is
@@ -3129,6 +3162,78 @@ Unset the local override with `git config --local --unset-all user.name` and \
             Self::clear_stack_metadata(&repo, old_name)?;
         }
         Ok(())
+    }
+
+    /// Force-moves an unchecked-out local branch to `target` via `git branch -f`,
+    /// recording a pre-operation undo snapshot before acquiring `repo_mutation_lock`.
+    ///
+    /// Refuses branches checked out in the main or any linked worktree (directing
+    /// callers to `Reset Branch Here`), clears stale stack metadata for the moved
+    /// branch, and returns the branch's previous tip SHA so callers can offer an
+    /// immediate undo action.
+    pub fn force_move_branch(
+        repo_path: &str,
+        branch_name: &str,
+        target: &str,
+    ) -> Result<String, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::force_move_branch_argv(branch_name, target)?;
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so it
+        // must run before we lock `repo_mutation_lock` to avoid deadlocking.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if is_checked_out_in_any_worktree(&repo, branch_name)? {
+            return Err(format!(
+                "Cannot force-move '{branch_name}': it is checked out in a worktree. Use Reset Branch Here to move the checked-out branch."
+            )
+            .into());
+        }
+        let old_tip = git_text(
+            &repo,
+            &[
+                "rev-parse",
+                "--verify",
+                &format!("refs/heads/{branch_name}"),
+            ],
+        )?
+        .trim()
+        .to_string();
+        validate_oid(&old_tip)?;
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Ok(old_tip)
+    }
+
+    /// Creates and switches to an unborn orphan branch via `git switch --orphan`.
+    ///
+    /// Acquires `worktree_mutation_lock`, records a pre-operation undo snapshot
+    /// before locking `repo_mutation_lock` (respecting the canonical
+    /// `worktree_mutation_lock` -> `repo_mutation_lock` tier order), runs
+    /// `git switch --orphan`, clears any stale stack metadata for `branch_name`,
+    /// and returns the resulting [`CheckoutOutcome`].
+    pub fn create_orphan_branch(
+        repo_path: &str,
+        branch_name: &str,
+    ) -> Result<CheckoutOutcome, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let argv = Self::create_orphan_branch_argv(branch_name)?;
+        let _wt_lock = worktree_mutation_lock(&repo);
+        let _wt_guard = _wt_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        // `record_op_snapshot` acquires `repo_mutation_lock` internally, so call
+        // it while holding only `worktree_mutation_lock`.
+        Self::record_op_snapshot(repo_path, &argv.join(" "), None, None, &OpAsk::default())?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _repo_guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        git_text(&repo, &Self::argv_refs(&argv)[1..])?;
+        Self::clear_stack_metadata(&repo, branch_name)?;
+        Self::checkout_outcome(&repo)
     }
 
     pub fn apply_patch_to_index(repo_path: &str, patch_content: &str) -> Result<(), CommandError> {
@@ -14337,6 +14442,271 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    #[test]
+    fn force_move_and_orphan_argv_validate_inputs_and_reject_flag_injection() {
+        assert_eq!(
+            GitWriter::force_move_branch_argv("feat/topic", "HEAD~1").unwrap(),
+            vec!["git", "branch", "-f", "feat/topic", "HEAD~1"]
+        );
+        assert_eq!(
+            GitWriter::create_orphan_branch_argv("gh-pages").unwrap(),
+            vec!["git", "switch", "--orphan", "gh-pages"]
+        );
+
+        for bad_branch in [
+            "",
+            "-f",
+            "--orphan",
+            "refs/heads/main",
+            "bad..name",
+            "bad name",
+        ] {
+            assert!(
+                GitWriter::force_move_branch_argv(bad_branch, "HEAD").is_err(),
+                "force_move_branch_argv must reject branch '{bad_branch}'"
+            );
+            assert!(
+                GitWriter::create_orphan_branch_argv(bad_branch).is_err(),
+                "create_orphan_branch_argv must reject branch '{bad_branch}'"
+            );
+        }
+
+        for bad_target in ["", "-f", "--delete", "HEAD@{1}", "a..b", "HEAD^{tree}"] {
+            assert!(
+                GitWriter::force_move_branch_argv("feat/topic", bad_target).is_err(),
+                "force_move_branch_argv must reject target '{bad_target}'"
+            );
+        }
+    }
+
+    fn init_branch_test_repo() -> tempfile::TempDir {
+        let dir = tempfile::TempDir::new().unwrap();
+        let repo = dir.path();
+        let status = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(repo)
+            .status()
+            .unwrap();
+        assert!(status.success(), "git init failed");
+        crate::test_support::trust_repo(repo);
+        git_text(repo, &["config", "user.name", "Test User"]).unwrap();
+        git_text(repo, &["config", "user.email", "test@example.com"]).unwrap();
+        git_text(repo, &["config", "commit.gpgsign", "false"]).unwrap();
+        std::fs::write(repo.join("README.md"), "hello\n").unwrap();
+        git_text(repo, &["add", "README.md"]).unwrap();
+        git_text(repo, &["commit", "-m", "initial"]).unwrap();
+        dir
+    }
+
+    #[test]
+    fn force_move_branch_moves_ref_records_op_snapshot_clears_stack_and_returns_old_tip() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("second.txt"), "two\n").unwrap();
+        git_text(repo, &["add", "second.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        GitWriter::create_branch(repo_str, "feat/move-me", Some(&second_sha)).unwrap();
+        GitWriter::set_stack_parent(repo, "feat/move-me", "main", Some(&first_sha)).unwrap();
+
+        let before_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+
+        let prev_tip = GitWriter::force_move_branch(repo_str, "feat/move-me", &first_sha).unwrap();
+        assert_eq!(prev_tip, second_sha);
+
+        let new_tip = git_text(repo, &["rev-parse", "refs/heads/feat/move-me"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(new_tip, first_sha);
+
+        let after_ops = git_text(
+            repo,
+            &["for-each-ref", "--format=%(refname)", "refs/gitpulse/ops"],
+        )
+        .unwrap()
+        .lines()
+        .count();
+        assert!(
+            after_ops > before_ops,
+            "force_move_branch must record a pre-op undo snapshot"
+        );
+        assert!(
+            !GitWriter::read_stack_metadata(repo)
+                .unwrap()
+                .contains_key("feat/move-me"),
+            "force_move_branch must clear stale stack metadata"
+        );
+    }
+
+    #[test]
+    fn force_move_branch_refuses_branch_checked_out_in_main_or_linked_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let head_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let current = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        let err = GitWriter::force_move_branch(repo_str, &current, &head_sha)
+            .expect_err("checked-out main branch must be refused");
+        assert!(
+            err.message().contains("Reset Branch Here"),
+            "error should direct user to Reset Branch Here: {err:?}"
+        );
+
+        // Linked worktree checkout must also be refused.
+        let wt_parent = tempfile::tempdir().unwrap();
+        let wt_path = wt_parent.path().join("wt-linked");
+        git_text(
+            repo,
+            &[
+                "worktree",
+                "add",
+                "-b",
+                "feat/linked",
+                wt_path.to_str().unwrap(),
+            ],
+        )
+        .unwrap();
+
+        let wt_err = GitWriter::force_move_branch(repo_str, "feat/linked", &head_sha)
+            .expect_err("branch checked out in linked worktree must be refused");
+        assert!(
+            wt_err.message().contains("Reset Branch Here"),
+            "linked worktree error should direct user to Reset Branch Here: {wt_err:?}"
+        );
+    }
+
+    #[test]
+    fn create_orphan_branch_creates_unborn_head_with_zero_parents_and_respects_dirty_worktree() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+        let original_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("initial branch");
+
+        // Dirty tracked change conflicts with `git switch --orphan` and must leave HEAD unchanged.
+        std::fs::write(repo.join("README.md"), "dirty-uncommitted\n").unwrap();
+        let dirty_err = GitWriter::create_orphan_branch(repo_str, "orphan/dirty");
+        assert!(
+            dirty_err.is_err(),
+            "dirty tracked file should fail orphan switch"
+        );
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some(original_branch.as_str())
+        );
+
+        // Clean working tree succeeds and yields an unborn HEAD with zero parents on first commit.
+        git_text(repo, &["checkout", "--", "README.md"]).unwrap();
+        let outcome = GitWriter::create_orphan_branch(repo_str, "orphan/docs").unwrap();
+        assert!(!outcome.detached);
+        assert_eq!(
+            crate::engine::git_reader::head_branch(repo)
+                .unwrap()
+                .as_deref(),
+            Some("orphan/docs")
+        );
+        assert!(
+            git_text(repo, &["rev-parse", "--verify", "HEAD"]).is_err(),
+            "orphan branch HEAD must be unborn before first commit"
+        );
+
+        std::fs::write(repo.join("orphan.txt"), "root\n").unwrap();
+        git_text(repo, &["add", "orphan.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "orphan root"]).unwrap();
+        let parents = git_text(repo, &["rev-list", "--parents", "-n", "1", "HEAD"]).unwrap();
+        assert_eq!(
+            parents.split_whitespace().count(),
+            1,
+            "orphan root commit must have zero parents: {parents}"
+        );
+    }
+
+    #[test]
+    fn force_move_and_orphan_branch_median_latency_under_150ms() {
+        let dir = init_branch_test_repo();
+        let repo = dir.path();
+        let repo_str = repo.to_str().unwrap();
+
+        let first_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        std::fs::write(repo.join("b.txt"), "b\n").unwrap();
+        git_text(repo, &["add", "b.txt"]).unwrap();
+        git_text(repo, &["commit", "-m", "second"]).unwrap();
+        let second_sha = git_text(repo, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        let main_branch = crate::engine::git_reader::head_branch(repo)
+            .unwrap()
+            .expect("main branch");
+
+        GitWriter::create_branch(repo_str, "bench/move", Some(&first_sha)).unwrap();
+
+        let mut move_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let target = if i % 2 == 0 { &second_sha } else { &first_sha };
+            let start = std::time::Instant::now();
+            GitWriter::force_move_branch(repo_str, "bench/move", target).unwrap();
+            move_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        }
+        let mut move_measured = move_samples_ms[1..].to_vec();
+        move_measured.sort_by(|a, b| a.total_cmp(b));
+        let move_median = move_measured[move_measured.len() / 2];
+
+        let mut orphan_samples_ms = Vec::with_capacity(10);
+        for i in 0..10 {
+            let name = format!("bench/orphan-{i}");
+            let start = std::time::Instant::now();
+            GitWriter::create_orphan_branch(repo_str, &name).unwrap();
+            orphan_samples_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            git_text(repo, &["switch", &main_branch]).unwrap();
+        }
+        let mut orphan_measured = orphan_samples_ms[1..].to_vec();
+        orphan_measured.sort_by(|a, b| a.total_cmp(b));
+        let orphan_median = orphan_measured[orphan_measured.len() / 2];
+
+        eprintln!(
+            "TIMING: force_move_branch median={move_median:.2}ms (9 measured runs after 1 warmup), create_orphan_branch median={orphan_median:.2}ms (9 measured runs after 1 warmup)"
+        );
+
+        assert!(
+            move_median < 150.0,
+            "force_move_branch median {move_median:.2}ms exceeded 150ms (samples: {move_measured:?})"
+        );
+        assert!(
+            orphan_median < 150.0,
+            "create_orphan_branch median {orphan_median:.2}ms exceeded 150ms (samples: {orphan_measured:?})"
+        );
     }
 }
 

@@ -140,6 +140,7 @@ import {
   WORKTREE_ONLY,
 } from "../repos/mutationRunner";
 import type {
+  CheckoutOutcome,
   MutationOutcome,
   MutationTarget,
   ResetMode,
@@ -991,6 +992,16 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         (path) => invokeFn("cmd_create_branch", { repoPath: path, branchName, startPoint }),
         { target, facet: "branches" },
       ),
+    createOrphanBranch: async (
+      branchName: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<CheckoutOutcome>> =>
+      runMutating<CheckoutOutcome>(
+        "branch-orphan",
+        branchName,
+        (path) => invokeFn("cmd_create_orphan_branch", { repoPath: path, branchName }),
+        { target },
+      ),
     renameBranch: async (
       oldName: string,
       newName: string,
@@ -1000,6 +1011,18 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
         "branch-rename",
         `${oldName} → ${newName}`,
         (path) => invokeFn("cmd_rename_branch", { repoPath: path, oldName, newName }),
+        { target, facet: "branches" },
+      ),
+    forceMoveBranch: async (
+      branchName: string,
+      targetRef: string,
+      target?: MutationTarget | null,
+    ): Promise<MutationOutcome<string>> =>
+      runMutating<string>(
+        "branch-force-move",
+        `${branchName} → ${targetRef}`,
+        (path) =>
+          invokeFn("cmd_force_move_branch", { repoPath: path, branchName, target: targetRef }),
         { target, facet: "branches" },
       ),
     deleteBranch: async (

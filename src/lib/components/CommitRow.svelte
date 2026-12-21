@@ -32,7 +32,7 @@
   import { reportFailure } from "../stores/mutationOutcome";
   import { repoStore } from "../stores/repoStore";
   import { filterStore } from "../stores/filterStore";
-  import { createBranchAt, resetKeepTo } from "../branches/commitActions";
+  import { createBranchAt, forceMoveBranchTo, resetKeepTo } from "../branches/commitActions";
   import { shortRefLabel } from "../graph/refScope";
   import { portal } from "../dom/portal";
   import { LAYERS } from "../ui/layers";
@@ -173,6 +173,11 @@
   async function createBranchHere() {
     closeMenu();
     await createBranchAt(row.id);
+  }
+
+  async function moveBranchHere() {
+    closeMenu();
+    await forceMoveBranchTo(row.id);
   }
 
   async function resetHere() {
@@ -504,6 +509,14 @@
     >
       <Plus size={12} class="text-textMuted" />
       <span>Create branch here…</span>
+    </button>
+    <button
+      role="menuitem"
+      class="gp-menu-item"
+      onclick={() => void moveBranchHere()}
+    >
+      <GitBranch size={12} class="text-textMuted" />
+      <span>Move branch here…</span>
     </button>
     <button
       role="menuitem"
