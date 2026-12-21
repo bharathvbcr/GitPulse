@@ -4479,7 +4479,7 @@ impl ConfigScope {
 /// One value of the effective config with the layer it was read from. Unlike
 /// [`config_snapshot`] every value of a multi-valued key is kept, in git's
 /// reading order (later wins for a single-valued key).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ConfigEntry {
     /// Lowercased section and variable, subsection case kept.
     pub key: String,

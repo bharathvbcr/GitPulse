@@ -6,7 +6,9 @@ use crate::engine::git_cli::{
     git_text_network, git_with_stdin, git_with_timeout, is_transient_git_lock_error,
     resolve_git_common_dir, resolve_git_dir, sandbox_join, validate_repo,
 };
-use crate::engine::git_reader::{config_snapshot, config_snapshot_fresh};
+use crate::engine::git_reader::{
+    config_entries_fresh, config_snapshot, config_snapshot_fresh, ConfigEntry,
+};
 use crate::engine::process::{
     is_deferred_under_load, is_slot_wait_timeout, with_background_processes, BoundedRun,
     OutputStream, ProcessObserver, NETWORK_TIMEOUT,
@@ -3699,6 +3701,322 @@ Unset the local override with `git config --local --unset-all user.name` and \
     pub fn pull_rebase_config(repo_path: &str) -> Result<Option<String>, CommandError> {
         let repo = validate_repo(repo_path)?;
         Self::config_value(&repo, "pull.rebase")
+    }
+
+    /// Maximum size of `$GIT_COMMON_DIR/info/exclude` read or written through
+    /// the UI (1 MiB, matching `devmap::init::EXCLUDE_READ_CAP`).
+    pub const GIT_EXCLUDE_CAP: usize = 1024 * 1024;
+
+    /// Maximum byte length for a local Git config value written through the UI.
+    const MAX_CONFIG_VALUE_BYTES: usize = 4096;
+
+    /// Validates a Git config key for local editing and rejects executable,
+    /// hook, credential, alias, filter, or include keys that could execute
+    /// arbitrary commands or redirect trust boundaries.
+    pub fn validate_repo_config_key(raw_key: &str) -> Result<String, CommandError> {
+        let key = raw_key.trim();
+        if key.is_empty() || key.len() > 256 {
+            return Err("Config key must be between 1 and 256 characters".into());
+        }
+        if !key.is_ascii() || key.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err("Config key cannot contain whitespace or control characters".into());
+        }
+        let Some((section, rest)) = key.split_once('.') else {
+            return Err(
+                "Config key must include a section and variable name (e.g. pull.rebase)".into(),
+            );
+        };
+        let (subsection, variable) = match rest.rsplit_once('.') {
+            Some((sub, var)) => (Some(sub), var),
+            None => (None, rest),
+        };
+        let valid_ident = |part: &str| {
+            !part.is_empty()
+                && part.as_bytes()[0].is_ascii_alphabetic()
+                && part.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        };
+        if !valid_ident(section) || !valid_ident(variable) {
+            return Err(format!("Invalid Git config key: {key}").into());
+        }
+        if let Some(sub) = subsection {
+            if sub.is_empty() {
+                return Err(format!("Invalid Git config key: {key}").into());
+            }
+        }
+        let sec = section.to_ascii_lowercase();
+        let var = variable.to_ascii_lowercase();
+        let blocked = matches!(
+            (sec.as_str(), var.as_str()),
+            (
+                "core",
+                "hookspath"
+                    | "sshcommand"
+                    | "fsmonitor"
+                    | "editor"
+                    | "pager"
+                    | "askpass"
+                    | "gitproxy"
+            ) | ("credential", "helper")
+                | ("alias", _)
+                | ("filter", "clean" | "smudge" | "process")
+                | ("diff", "textconv" | "command" | "external")
+                | ("merge", "driver")
+                | ("difftool", "cmd")
+                | ("mergetool", "cmd")
+                | ("gpg", "program")
+                | ("include", "path")
+                | ("includeif", "path")
+                | ("sendemail", "sendmailcmd")
+                | ("sequence", "editor")
+                | ("web", "browser")
+                | ("browser", "cmd")
+                | ("man", "cmd")
+                | ("remote", "uploadpack" | "receivepack")
+                | ("uploadpack", _)
+                | ("receivepack", _)
+        );
+        if blocked {
+            return Err(format!(
+                "Editing `{key}` is not permitted from the UI for security reasons"
+            )
+            .into());
+        }
+        Ok(key.to_string())
+    }
+
+    /// Validates a local Git config value before it is passed to `git config`.
+    pub fn validate_repo_config_value(key: &str, value: &str) -> Result<String, CommandError> {
+        if value.len() > Self::MAX_CONFIG_VALUE_BYTES {
+            return Err(format!(
+                "Config value exceeds {} byte limit",
+                Self::MAX_CONFIG_VALUE_BYTES
+            )
+            .into());
+        }
+        if value.chars().any(char::is_control) {
+            return Err("Config value cannot contain control characters".into());
+        }
+        let lower = key.to_ascii_lowercase();
+        if lower == "user.name" {
+            let trimmed = value.trim();
+            if trimmed.is_empty() || trimmed.len() > 256 {
+                return Err("Enter a name of 1 to 256 printable characters".into());
+            }
+            if trimmed.contains(['<', '>']) {
+                return Err("A name cannot contain < or >".into());
+            }
+            return Ok(trimmed.to_string());
+        }
+        if lower == "user.email" {
+            let trimmed = value.trim();
+            let valid_email = trimmed.len() <= 320
+                && !trimmed
+                    .chars()
+                    .any(|c| c.is_control() || c.is_whitespace() || c == '<' || c == '>')
+                && trimmed
+                    .rsplit_once('@')
+                    .is_some_and(|(local, domain)| !local.is_empty() && !domain.is_empty());
+            if !valid_email {
+                return Err("Enter an email address such as you@example.org".into());
+            }
+            return Ok(trimmed.to_string());
+        }
+        Ok(value.to_string())
+    }
+
+    /// Exact argv [`Self::set_repo_config_value`] runs, shared with the policy gate.
+    pub fn set_repo_config_argv(key: &str, value: &str) -> Vec<String> {
+        vec![
+            "git".to_string(),
+            "config".to_string(),
+            "--local".to_string(),
+            key.to_string(),
+            value.to_string(),
+        ]
+    }
+
+    /// Exact argv [`Self::unset_repo_config_value`] runs, shared with the policy gate.
+    pub fn unset_repo_config_argv(key: &str) -> Vec<String> {
+        vec![
+            "git".to_string(),
+            "config".to_string(),
+            "--local".to_string(),
+            "--unset-all".to_string(),
+            key.to_string(),
+        ]
+    }
+
+    /// Effective Git configuration entries for `repo_path` with their scopes.
+    pub fn list_repo_config(repo_path: &str) -> Result<Vec<ConfigEntry>, CommandError> {
+        let repo = validate_repo(repo_path)?;
+        config_entries_fresh(&repo)
+    }
+
+    /// Sets a validated local Git config key under the repository mutation lock.
+    pub fn set_repo_config_value(
+        repo_path: &str,
+        key: &str,
+        value: &str,
+    ) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let key = Self::validate_repo_config_key(key)?;
+        let value = Self::validate_repo_config_value(&key, value)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::set_repo_config_argv(&key, &value);
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        git_text(&repo, &args)?;
+        Ok(())
+    }
+
+    /// Unsets a validated local Git config key under the repository mutation lock.
+    /// Treats an already-unset key (exit code 5) as a no-op.
+    pub fn unset_repo_config_value(repo_path: &str, key: &str) -> Result<(), CommandError> {
+        let repo = validate_repo(repo_path)?;
+        let key = Self::validate_repo_config_key(key)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let argv = Self::unset_repo_config_argv(&key);
+        let args: Vec<&str> = argv.iter().skip(1).map(String::as_str).collect();
+        let run = git_captured(&repo, &args)?;
+        match run.status_code {
+            0 | 5 => Ok(()),
+            code => Err(format!(
+                "git config --local --unset-all {key} exited {code}: {}",
+                String::from_utf8_lossy(&run.stderr).trim()
+            )
+            .into()),
+        }
+    }
+
+    /// Reads `$GIT_COMMON_DIR/info/exclude`, returning empty text when absent.
+    /// Refuses symlinks, files over [`Self::GIT_EXCLUDE_CAP`], and non-UTF-8 content
+    /// without truncating or modifying the file.
+    pub fn read_git_exclude(repo_path: &str) -> Result<String, CommandError> {
+        use crate::fs_entry::{read_bounded_nofollow, BoundedRead};
+        let repo = validate_repo(repo_path)?;
+        let common = resolve_git_common_dir(&repo)?;
+        let info_dir = common.join("info");
+        match std::fs::symlink_metadata(&info_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Refusing {} because it is not a real directory",
+                    info_dir.display()
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(String::new());
+            }
+            Err(err) => {
+                return Err(format!("Failed to stat {}: {err}", info_dir.display()).into());
+            }
+        }
+        let exclude = info_dir.join("exclude");
+        let buf = match read_bounded_nofollow(&exclude, Self::GIT_EXCLUDE_CAP) {
+            Ok(buf) => buf,
+            Err(BoundedRead::Io(err)) if err.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(String::new());
+            }
+            Err(BoundedRead::NotRegular) => {
+                return Err(
+                    format!("Refusing non-regular exclude file {}", exclude.display()).into(),
+                );
+            }
+            Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
+                return Err(format!(
+                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    exclude.display(),
+                    Self::GIT_EXCLUDE_CAP
+                )
+                .into());
+            }
+            Err(BoundedRead::Io(err)) => {
+                #[cfg(unix)]
+                if err.raw_os_error() == Some(libc::ELOOP) {
+                    return Err(
+                        format!("Refusing symlinked exclude file {}", exclude.display()).into(),
+                    );
+                }
+                return Err(format!("Failed to read {}: {err}", exclude.display()).into());
+            }
+        };
+        String::from_utf8(buf).map_err(|_| {
+            CommandError::from(format!(
+                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                exclude.display()
+            ))
+        })
+    }
+
+    /// Atomically writes `$GIT_COMMON_DIR/info/exclude` under the repository
+    /// mutation lock, creating `info/` if missing and refusing symlinks or
+    /// payloads exceeding [`Self::GIT_EXCLUDE_CAP`].
+    pub fn write_git_exclude(repo_path: &str, content: &str) -> Result<(), CommandError> {
+        use std::io::Write;
+        static NEXT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        if content.len() > Self::GIT_EXCLUDE_CAP {
+            return Err(format!(
+                "Exclude content exceeds {} byte limit",
+                Self::GIT_EXCLUDE_CAP
+            )
+            .into());
+        }
+        let repo = validate_repo(repo_path)?;
+        let common = resolve_git_common_dir(&repo)?;
+        let _repo_lock = repo_mutation_lock(&repo);
+        let _guard = _repo_lock
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let info_dir = common.join("info");
+        match std::fs::symlink_metadata(&info_dir) {
+            Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+                return Err(format!(
+                    "Refusing {} because it is not a real directory",
+                    info_dir.display()
+                )
+                .into());
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                std::fs::create_dir_all(&info_dir).map_err(|e| {
+                    CommandError::from(format!("Failed to create {}: {e}", info_dir.display()))
+                })?;
+            }
+            Err(err) => {
+                return Err(format!("Failed to stat {}: {err}", info_dir.display()).into());
+            }
+        }
+        let exclude = info_dir.join("exclude");
+        if let Ok(meta) = std::fs::symlink_metadata(&exclude) {
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                return Err(
+                    format!("Refusing non-regular exclude file {}", exclude.display()).into(),
+                );
+            }
+        }
+        let seq = NEXT_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let tmp_path = info_dir.join(format!("exclude.{}.{seq}.tmp", std::process::id()));
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        let write_result = (|| -> std::io::Result<()> {
+            let mut file = options.open(&tmp_path)?;
+            file.write_all(content.as_bytes())?;
+            file.sync_all()?;
+            drop(file);
+            std::fs::rename(&tmp_path, &exclude)?;
+            Ok(())
+        })();
+        if let Err(err) = write_result {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("Failed to write {}: {err}", exclude.display()).into());
+        }
+        Ok(())
     }
 
     /// Arguments after `git` for a push. The command gate judges this exact
@@ -14337,6 +14655,265 @@ mod move_path_leftovers {
             "{err:?}"
         );
         assert_eq!(std::fs::read_to_string(&path).unwrap(), future);
+    }
+
+    fn init_config_test_repo() -> tempfile::TempDir {
+        use crate::procguard::LockedSpawn;
+        let dir = tempfile::TempDir::new().unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q", "-b", "main"])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git init");
+        assert!(out.status.success());
+        crate::test_support::trust_repo(dir.path());
+        std::fs::write(dir.path().join("tracked.txt"), "base\n").unwrap();
+        let add = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "add",
+                "--",
+                "tracked.txt",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git add");
+        assert!(add.status.success());
+        let commit = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.org",
+                "commit",
+                "-q",
+                "-m",
+                "init",
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .expect("spawn git commit");
+        assert!(commit.status.success());
+        dir
+    }
+
+    #[test]
+    fn repo_config_lists_sets_unsets_and_rejects_blocked_keys() {
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+
+        // Blocked executable, hook, and credential keys must be refused before spawning git.
+        for blocked in [
+            "core.hooksPath",
+            "core.sshCommand",
+            "core.fsmonitor",
+            "credential.helper",
+            "credential.https://example.com.helper",
+            "alias.co",
+            "filter.lfs.clean",
+            "diff.custom.textconv",
+            "merge.custom.driver",
+            "include.path",
+            "includeIf.gitdir:/tmp/.path",
+            "gpg.program",
+        ] {
+            let set_err = GitWriter::set_repo_config_value(path, blocked, "echo pwned")
+                .expect_err("blocked key must fail on set");
+            assert!(
+                set_err.message().contains("not permitted"),
+                "{blocked}: {set_err:?}"
+            );
+            let unset_err = GitWriter::unset_repo_config_value(path, blocked)
+                .expect_err("blocked key must fail on unset");
+            assert!(
+                unset_err.message().contains("not permitted"),
+                "{blocked}: {unset_err:?}"
+            );
+        }
+
+        // Setting and reading curated local keys.
+        GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "fetch.prune", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "rerere.enabled", "true").unwrap();
+        GitWriter::set_repo_config_value(path, "user.name", "Ada Lovelace").unwrap();
+        GitWriter::set_repo_config_value(path, "user.email", "ada@example.org").unwrap();
+
+        let entries = GitWriter::list_repo_config(path).unwrap();
+        let find_local = |k: &str| {
+            entries
+                .iter()
+                .rev()
+                .find(|e| e.scope == crate::engine::git_reader::ConfigScope::Local && e.key == k)
+                .map(|e| e.value.as_str())
+        };
+        assert_eq!(find_local("pull.rebase"), Some("true"));
+        assert_eq!(find_local("fetch.prune"), Some("true"));
+        assert_eq!(find_local("rerere.enabled"), Some("true"));
+        assert_eq!(find_local("user.name"), Some("Ada Lovelace"));
+        assert_eq!(find_local("user.email"), Some("ada@example.org"));
+
+        // Unsetting removes the local override, and a second unset is an idempotent no-op.
+        GitWriter::unset_repo_config_value(path, "pull.rebase").unwrap();
+        GitWriter::unset_repo_config_value(path, "pull.rebase").unwrap();
+        let after = GitWriter::list_repo_config(path).unwrap();
+        assert!(
+            !after.iter().any(|e| {
+                e.scope == crate::engine::git_reader::ConfigScope::Local && e.key == "pull.rebase"
+            }),
+            "pull.rebase local override should be removed"
+        );
+    }
+
+    #[test]
+    fn git_exclude_reads_writes_worktrees_and_enforces_safety_caps() {
+        use crate::procguard::LockedSpawn;
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+
+        // Missing info/exclude (and missing info/ dir) reads as empty string and creates info/ on save.
+        let info_dir = dir.path().join(".git").join("info");
+        let _ = std::fs::remove_dir_all(&info_dir);
+        assert_eq!(GitWriter::read_git_exclude(path).unwrap(), "");
+
+        GitWriter::write_git_exclude(path, "*.local\n.env.secret\n").unwrap();
+        assert_eq!(
+            GitWriter::read_git_exclude(path).unwrap(),
+            "*.local\n.env.secret\n"
+        );
+
+        // Linked worktree shares $GIT_COMMON_DIR/info/exclude.
+        let host = tempfile::TempDir::new().unwrap();
+        let linked = host.path().join("linked-wt");
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "wt-branch",
+                linked.to_str().unwrap(),
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{:?}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        crate::test_support::trust_repo(&linked);
+        let linked_path = linked.to_str().unwrap();
+
+        assert_eq!(
+            GitWriter::read_git_exclude(linked_path).unwrap(),
+            "*.local\n.env.secret\n"
+        );
+        GitWriter::write_git_exclude(linked_path, "*.local\nfrom-worktree/\n").unwrap();
+        assert_eq!(
+            GitWriter::read_git_exclude(path).unwrap(),
+            "*.local\nfrom-worktree/\n"
+        );
+
+        // Non-UTF-8 content is refused without truncating user data.
+        let exclude_file = info_dir.join("exclude");
+        let invalid_bytes = vec![0xff, 0xfe, b'\n'];
+        std::fs::write(&exclude_file, &invalid_bytes).unwrap();
+        let utf8_err = GitWriter::read_git_exclude(path).expect_err("non-UTF-8 must fail");
+        assert!(utf8_err.message().contains("UTF-8"), "{utf8_err:?}");
+        assert_eq!(std::fs::read(&exclude_file).unwrap(), invalid_bytes);
+
+        // Over 1 MiB file is refused without truncating user data.
+        let oversized = vec![b'a'; GitWriter::GIT_EXCLUDE_CAP + 1];
+        std::fs::write(&exclude_file, &oversized).unwrap();
+        let cap_err = GitWriter::read_git_exclude(path).expect_err("oversized exclude must fail");
+        assert!(cap_err.message().contains("limit"), "{cap_err:?}");
+        assert_eq!(
+            std::fs::read(&exclude_file).unwrap().len(),
+            GitWriter::GIT_EXCLUDE_CAP + 1
+        );
+
+        let write_cap_err =
+            GitWriter::write_git_exclude(path, &"x".repeat(GitWriter::GIT_EXCLUDE_CAP + 1))
+                .expect_err("oversized write must fail");
+        assert!(
+            write_cap_err.message().contains("limit"),
+            "{write_cap_err:?}"
+        );
+
+        // Clean up linked worktree.
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output_locked();
+    }
+
+    #[test]
+    fn repo_config_and_exclude_warm_read_latency_is_under_50ms() {
+        use crate::procguard::LockedSpawn;
+        let dir = init_config_test_repo();
+        let path = dir.path().to_str().unwrap();
+        GitWriter::set_repo_config_value(path, "pull.rebase", "true").unwrap();
+        GitWriter::write_git_exclude(path, "*.tmp\n.env.local\n").unwrap();
+
+        let host = tempfile::TempDir::new().unwrap();
+        let linked = host.path().join("timing-wt");
+        let out = std::process::Command::new("git")
+            .args([
+                "worktree",
+                "add",
+                "-b",
+                "timing-branch",
+                linked.to_str().unwrap(),
+            ])
+            .current_dir(dir.path())
+            .output_locked()
+            .unwrap();
+        assert!(out.status.success());
+        crate::test_support::trust_repo(&linked);
+        let linked_path = linked.to_str().unwrap();
+
+        // Warm-up reads.
+        let _ = GitWriter::list_repo_config(path).unwrap();
+        let _ = GitWriter::read_git_exclude(path).unwrap();
+        let _ = GitWriter::list_repo_config(linked_path).unwrap();
+        let _ = GitWriter::read_git_exclude(linked_path).unwrap();
+
+        let measure = |label: &str, f: &dyn Fn()| {
+            let mut samples_us = Vec::with_capacity(10);
+            for _ in 0..10 {
+                let start = Instant::now();
+                f();
+                samples_us.push(start.elapsed().as_micros());
+            }
+            samples_us.sort_unstable();
+            let median_ms = samples_us[5] as f64 / 1000.0;
+            let p95_ms = samples_us[9] as f64 / 1000.0;
+            eprintln!("[timing] {label}: median={median_ms:.2}ms p95={p95_ms:.2}ms");
+            assert!(
+                p95_ms < 50.0,
+                "{label} warm p95 latency {p95_ms:.2}ms exceeded 50ms budget"
+            );
+        };
+
+        measure("list_repo_config (standard)", &|| {
+            let _ = GitWriter::list_repo_config(path).unwrap();
+        });
+        measure("read_git_exclude (standard)", &|| {
+            let _ = GitWriter::read_git_exclude(path).unwrap();
+        });
+        measure("list_repo_config (worktree)", &|| {
+            let _ = GitWriter::list_repo_config(linked_path).unwrap();
+        });
+        measure("read_git_exclude (worktree)", &|| {
+            let _ = GitWriter::read_git_exclude(linked_path).unwrap();
+        });
+
+        let _ = std::process::Command::new("git")
+            .args(["worktree", "remove", "--force", linked.to_str().unwrap()])
+            .current_dir(dir.path())
+            .output_locked();
     }
 }
 

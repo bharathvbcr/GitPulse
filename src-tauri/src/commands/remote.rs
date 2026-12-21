@@ -135,6 +135,67 @@ pub async fn cmd_pull_rebase_config(repo_path: String) -> Result<Option<String>,
     off_thread(move || GitWriter::pull_rebase_config(&repo_path)).await
 }
 
+/// Effective Git configuration entries for this repository with their scopes.
+#[tauri::command(async)]
+pub async fn cmd_list_repo_config(repo_path: String) -> Result<Vec<ConfigEntry>, IpcError> {
+    off_thread(move || GitWriter::list_repo_config(&repo_path)).await
+}
+
+/// Sets a validated local Git configuration key after the policy gate judges
+/// the exact `git config --local` argv.
+#[tauri::command(async)]
+pub async fn cmd_set_repo_config(
+    repo_path: String,
+    key: String,
+    value: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let key = GitWriter::validate_repo_config_key(&key)?;
+        let value = GitWriter::validate_repo_config_value(&key, &value)?;
+        let argv = GitWriter::set_repo_config_argv(&key, &value);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        GitWriter::set_repo_config_value(&repo_path, &key, &value)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Unsets a validated local Git configuration key so the repository falls back
+/// to any inherited global/system/default setting.
+#[tauri::command(async)]
+pub async fn cmd_unset_repo_config(
+    repo_path: String,
+    key: String,
+) -> Result<Guarded<()>, IpcError> {
+    off_thread(move || {
+        let key = GitWriter::validate_repo_config_key(&key)?;
+        let argv = GitWriter::unset_repo_config_argv(&key);
+        let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
+        let policy = guard(&repo_path, &refs)?;
+        GitWriter::unset_repo_config_value(&repo_path, &key)?;
+        Ok(Guarded { policy, output: () })
+    })
+    .await
+}
+
+/// Reads `$GIT_COMMON_DIR/info/exclude`, returning empty text when absent.
+#[tauri::command(async)]
+pub async fn cmd_read_git_exclude(repo_path: String) -> Result<String, IpcError> {
+    off_thread(move || GitWriter::read_git_exclude(&repo_path)).await
+}
+
+/// Atomically writes `$GIT_COMMON_DIR/info/exclude` for this repository and its
+/// linked worktrees.
+#[tauri::command(async)]
+pub async fn cmd_write_git_exclude(repo_path: String, content: String) -> Result<(), IpcError> {
+    off_thread(move || {
+        crate::engine::process::mark_user_action(&repo_path);
+        GitWriter::write_git_exclude(&repo_path, &content)
+    })
+    .await
+}
+
 #[tauri::command(async)]
 pub async fn cmd_pull(
     repo_path: String,
