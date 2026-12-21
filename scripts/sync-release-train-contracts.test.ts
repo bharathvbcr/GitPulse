@@ -62,6 +62,23 @@ describe("sync-release-train-contracts", () => {
           expectedManifestDigest: "0".repeat(64),
         }),
       ).toThrow(/expected contracts_manifest_digest/);
+
+      // Fail closed, with nothing written, when the golden vectors are missing
+      // upstream or package.json disagrees with the manifest.
+      const before = fs.readFileSync(path.join(consumer, "packages/shared-contracts/manifest.json"));
+      const goldenPath = path.join(upstream, "protocols/schema-versions/compat-golden-vectors.json");
+      const golden = fs.readFileSync(goldenPath);
+      fs.rmSync(goldenPath);
+      expect(() => syncSharedContracts({ root: consumer, upstreamDir: upstream })).toThrow(
+        /missing protocols\/schema-versions\/compat-golden-vectors\.json/,
+      );
+      fs.writeFileSync(goldenPath, golden);
+      upPkg.version = "1.0.2";
+      fs.writeFileSync(upPkgPath, `${JSON.stringify(upPkg, null, 2)}\n`);
+      expect(() => syncSharedContracts({ root: consumer, upstreamDir: upstream })).toThrow(
+        /package\.json version 1\.0\.2 differs/,
+      );
+      expect(fs.readFileSync(path.join(consumer, "packages/shared-contracts/manifest.json"))).toEqual(before);
     } finally {
       fs.rmSync(upstream, { recursive: true, force: true });
       fs.rmSync(consumer, { recursive: true, force: true });

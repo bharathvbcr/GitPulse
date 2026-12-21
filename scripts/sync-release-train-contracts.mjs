@@ -14,7 +14,11 @@
  * - `packages/shared-contracts/devmap-tools.json`
  * - `packages/shared-contracts/serve.ops.schema.json`
  * - `protocols/schema-versions/v1.json`
- * - `protocols/schema-versions/compat-golden-vectors.json` (when present upstream)
+ * - `protocols/schema-versions/compat-golden-vectors.json` (required: the
+ *   in-process companion verifier's parity tests read it)
+ *
+ * Every source is read and checked before any file is written, so a missing or
+ * inconsistent upstream file leaves the checkout untouched.
  */
 import fs from "node:fs";
 import path from "node:path";
@@ -49,6 +53,12 @@ export function syncSharedContracts({
       `fail-closed: expected contracts_manifest_digest=${expectedManifestDigest}, upstream has ${manifest.digest}`,
     );
   }
+  const pkgJson = JSON.parse(fs.readFileSync(path.join(srcPkgDir, "package.json"), "utf8"));
+  if (pkgJson.version !== manifest.version) {
+    throw new Error(
+      `fail-closed: upstream package.json version ${pkgJson.version} differs from manifest.json version ${manifest.version}`,
+    );
+  }
   const v1Digest = manifest.files?.["schema-versions/v1.json"] ?? "";
   if (expectedSchemaVersionsDigest && v1Digest !== expectedSchemaVersionsDigest) {
     throw new Error(
@@ -65,19 +75,17 @@ export function syncSharedContracts({
     ["packages/shared-contracts/schema-versions/v1.json", "protocols/schema-versions/v1.json"],
   ];
 
-  const goldenSrc = path.join(upstreamDir, "protocols", "schema-versions", "compat-golden-vectors.json");
-  if (fs.existsSync(goldenSrc)) {
-    copies.push([
-      "protocols/schema-versions/compat-golden-vectors.json",
-      "protocols/schema-versions/compat-golden-vectors.json",
-    ]);
+  const goldenRel = "protocols/schema-versions/compat-golden-vectors.json";
+  if (!fs.existsSync(path.join(upstreamDir, goldenRel))) {
+    throw new Error(`fail-closed: upstream is missing ${goldenRel}`);
   }
+  copies.push([goldenRel, goldenRel]);
+
+  const staged = copies.map(([srcRel, dstRel]) => [dstRel, fs.readFileSync(path.join(upstreamDir, srcRel))]);
 
   const updated = [];
-  for (const [srcRel, dstRel] of copies) {
-    const src = path.join(upstreamDir, srcRel);
+  for (const [dstRel, bytes] of staged) {
     const dst = path.join(root, dstRel);
-    const bytes = fs.readFileSync(src);
     const prev = fs.existsSync(dst) ? fs.readFileSync(dst) : null;
     if (prev && prev.equals(bytes)) {
       continue;

@@ -13,7 +13,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use waylode_lib::tool_install::compat::{
-    is_available, verify_binary, COMPAT_MANIFEST_DIGEST, EMBEDDED_MANIFEST_JSON, ENV_COMPAT_BINARY,
+    verify_binary, COMPAT_MANIFEST_DIGEST, EMBEDDED_MANIFEST_JSON, ENV_COMPAT_BINARY,
 };
 
 #[derive(Debug, Deserialize)]
@@ -37,10 +37,6 @@ struct GoldenVector {
 
 #[test]
 fn embedded_manifest_matches_shared_contracts() {
-    assert!(
-        is_available(),
-        "embedded compat verifier must be available without dc-compat"
-    );
     let repo_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
     let v1_disk = std::fs::read_to_string(
         repo_root.join("packages/shared-contracts/schema-versions/v1.json"),

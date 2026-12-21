@@ -9,8 +9,18 @@
 //! neutral temporary directory with bounded timeouts and output caps — no
 //! external `dc-compat` binary on `PATH` is required.
 //!
-//! When `DC_COMPAT_BINARY` is explicitly set in the environment, delegates to
-//! that binary after fail-closed protocol version and manifest digest checks.
+//! The embedded manifest must hash to the digest the shared-contracts manifest
+//! pins before any verdict is trusted. `dc-compat` is never looked up on
+//! `PATH`. When `DC_COMPAT_BINARY` names one, it is run as well, under every
+//! check Waylode applied to it before (identity, wire protocol and manifest
+//! digest on `--version` and on the response, one result about the binary that
+//! was asked about), and it can only withhold trust: a companion is accepted
+//! only when both verifiers accept it.
+//!
+//! Refusals carry a named reason (`manifest_unreadable`,
+//! `manifest_schema_unknown`, `manifest_digest_mismatch`, `companion_missing`,
+//! `unknown_companion`, `verifier_override_refused`) so doctor output says which
+//! check failed.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -38,8 +48,31 @@ pub const COMPAT_MANIFEST_DIGEST: &str = env!("WAYLODE_COMPAT_MANIFEST_DIGEST");
 /// `sidecar-pins.json` by `build.rs`.
 pub const DC_COMPAT_PIN_REV: &str = env!("WAYLODE_DC_COMPAT_REV");
 
-/// Optional environment variable pointing directly at an external `dc-compat` binary.
+/// Optional environment variable naming an external `dc-compat` to consult in
+/// addition to the in-process verifier. It is never looked up on `PATH`.
 pub const ENV_COMPAT_BINARY: &str = "DC_COMPAT_BINARY";
+
+/// Named reasons the compatibility verifier refuses with; each appears
+/// verbatim in the refusal text.
+pub(crate) const REASON_MANIFEST_UNREADABLE: &str = "manifest_unreadable";
+pub(crate) const REASON_MANIFEST_SCHEMA_UNKNOWN: &str = "manifest_schema_unknown";
+pub(crate) const REASON_MANIFEST_DIGEST_MISMATCH: &str = "manifest_digest_mismatch";
+pub(crate) const REASON_COMPANION_MISSING: &str = "companion_missing";
+pub(crate) const REASON_UNKNOWN_COMPANION: &str = "unknown_companion";
+pub(crate) const REASON_VERIFIER_OVERRIDE_REFUSED: &str = "verifier_override_refused";
+
+/// A verifier-level refusal: no verdict about any companion can be trusted.
+fn refuse(reason: &str, detail: impl std::fmt::Display) -> String {
+    format!("compatibility verifier refused ({reason}): {detail}")
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
 
 /// Required File Explorer capability flags for `dcgrep`.
 const REQUIRED_DCGREP_CAPABILITIES: &[&str] = &[
@@ -149,13 +182,47 @@ struct ManifestSchemas {
 }
 
 impl ManifestSchemas {
+    /// The schema expectations every verdict is judged against: the embedded
+    /// manifest, after proving it hashes to the pinned digest.
     fn embedded() -> Result<Self, String> {
-        Self::from_json_str(EMBEDDED_MANIFEST_JSON)
+        Self::load_verified(EMBEDDED_MANIFEST_JSON, COMPAT_MANIFEST_DIGEST)
     }
 
-    fn from_json_str(raw: &str) -> Result<Self, String> {
-        let doc: Value =
-            serde_json::from_str(raw).map_err(|e| format!("invalid manifest JSON: {e}"))?;
+    /// Refuses by name when `raw` is empty or unparsable, does not hash to
+    /// `pinned_digest`, or lacks a key this verifier enforces. The digest is
+    /// checked before the bytes are parsed, so a tampered manifest is never read.
+    fn load_verified(raw: &str, pinned_digest: &str) -> Result<Self, String> {
+        if raw.trim().is_empty() {
+            return Err(refuse(
+                REASON_MANIFEST_UNREADABLE,
+                "embedded schema-versions/v1.json is empty",
+            ));
+        }
+        let got = sha256_hex(raw.as_bytes());
+        if got != pinned_digest {
+            return Err(refuse(
+                REASON_MANIFEST_DIGEST_MISMATCH,
+                format!(
+                    "embedded schema-versions/v1.json sha256={got} does not match the digest {pinned_digest} pinned by the shared-contracts manifest; rebuild Waylode from a synced checkout"
+                ),
+            ));
+        }
+        let doc: Value = serde_json::from_str(raw).map_err(|e| {
+            refuse(
+                REASON_MANIFEST_UNREADABLE,
+                format!("schema-versions/v1.json is not valid JSON: {e}"),
+            )
+        })?;
+        if !doc.is_object() {
+            return Err(refuse(
+                REASON_MANIFEST_UNREADABLE,
+                "schema-versions/v1.json is not a JSON object",
+            ));
+        }
+        Self::from_value(&doc).map_err(|e| refuse(REASON_MANIFEST_SCHEMA_UNKNOWN, e))
+    }
+
+    fn from_value(doc: &Value) -> Result<Self, String> {
         let req_i64 = |group: &str, key: &str| -> Result<i64, String> {
             doc.get(group)
                 .and_then(|g| g.get(key))
@@ -233,12 +300,6 @@ pub(crate) fn is_managed_by_compat(id: &str) -> bool {
     )
 }
 
-/// Embedded manifest-driven compatibility verification is always available
-/// without requiring an external `dc-compat` binary on `PATH`.
-pub fn is_available() -> bool {
-    true
-}
-
 fn explicit_compat_binary_override() -> Option<String> {
     std::env::var(ENV_COMPAT_BINARY)
         .ok()
@@ -289,6 +350,8 @@ fn verify_compat_verifier(bin: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Runs the external verifier and applies every check Waylode applied to it
+/// before, plus: exactly one result, about the binary that was asked about.
 fn verify_binary_via_external(
     compat_bin: &str,
     name: &str,
@@ -337,20 +400,63 @@ fn verify_binary_via_external(
             resp.manifest_digest
         ));
     }
-    resp.results
-        .into_iter()
-        .next()
-        .ok_or_else(|| format!("`dc-compat check` returned no result for `{name}`"))
+    if resp.results.len() != 1 {
+        return Err(format!(
+            "`dc-compat check` returned {} results for `{name}` (expected 1)",
+            resp.results.len()
+        ));
+    }
+    let res = resp.results.into_iter().next().expect("one result");
+    if res.name != name || res.path != path {
+        return Err(format!(
+            "`dc-compat check` answered for `{}` at {:?}, not `{name}` at {path:?}",
+            res.name, res.path
+        ));
+    }
+    Ok(res)
 }
 
-/// Verifies one companion binary against the embedded `schema-versions/v1.json`
-/// manifest directly (without requiring `dc-compat` on `PATH`), or through an
-/// explicitly configured `DC_COMPAT_BINARY` override if set.
+/// Verifies one companion binary in-process against the embedded, digest-pinned
+/// `schema-versions/v1.json`. When `DC_COMPAT_BINARY` is set, that verifier
+/// must accept the binary too; its refusal is the verdict reported, and a
+/// verifier that cannot be run or fails a check refuses outright.
+///
+/// `Err` means no verdict could be trusted; a result with `ok == false` is a
+/// verdict against the companion. Both refuse.
 pub fn verify_binary(name: &str, path: &str) -> Result<CompatBinaryResult, String> {
-    if let Some(compat_bin) = explicit_compat_binary_override() {
-        return verify_binary_via_external(&compat_bin, name, path);
+    let manifest = ManifestSchemas::embedded()?;
+    let in_process = verify_binary_embedded(name, path, &manifest)?;
+    let Some(compat_bin) = explicit_compat_binary_override() else {
+        return Ok(in_process);
+    };
+    let external = verify_binary_via_external(&compat_bin, name, path).map_err(|e| {
+        refuse(
+            REASON_VERIFIER_OVERRIDE_REFUSED,
+            format!("{ENV_COMPAT_BINARY}={compat_bin}: {e}"),
+        )
+    })?;
+    if !external.ok {
+        return Ok(external);
     }
-    verify_binary_embedded(name, path)
+    Ok(in_process)
+}
+
+/// Why a companion cannot be run before any probe spawns it.
+fn companion_unrunnable(path: &str) -> Option<String> {
+    if path.trim().is_empty() {
+        return Some("no binary path supplied".into());
+    }
+    let p = Path::new(path);
+    if p.components().count() <= 1 && !p.is_absolute() {
+        return process::find_external_tool(path)
+            .is_none()
+            .then(|| format!("{path:?} is not on PATH"));
+    }
+    match std::fs::metadata(p) {
+        Ok(meta) if meta.is_dir() => Some(format!("{path} is a directory")),
+        Ok(_) => None,
+        Err(e) => Some(format!("{path}: {e}")),
+    }
 }
 
 fn canonical_binary_kind(name: &str) -> Option<&'static str> {
@@ -618,8 +724,11 @@ fn run_json_probe(bin: &str, args: &[&str], neutral_dir: &Path) -> Result<Value,
     Err(format!("`{label}` did not emit valid JSON"))
 }
 
-fn verify_binary_embedded(name: &str, path: &str) -> Result<CompatBinaryResult, String> {
-    let manifest = ManifestSchemas::embedded()?;
+fn verify_binary_embedded(
+    name: &str,
+    path: &str,
+    manifest: &ManifestSchemas,
+) -> Result<CompatBinaryResult, String> {
     let Some(kind) = canonical_binary_kind(name) else {
         return Ok(CompatBinaryResult {
             name: name.to_string(),
@@ -631,30 +740,30 @@ fn verify_binary_embedded(name: &str, path: &str) -> Result<CompatBinaryResult, 
             reported: BTreeMap::new(),
             mismatches: Vec::new(),
             missing_fields: Vec::new(),
-            detail: format!("unknown companion binary type {name:?}"),
+            detail: format!("{REASON_UNKNOWN_COMPANION}: unknown companion binary type {name:?}"),
             remediation: "Pass a supported companion binary name (devmap, dcstore, dcverify, dcgrep, devcouncil, manvi-desktop, bank).".into(),
         });
     };
 
-    if path.trim().is_empty() {
+    if let Some(why) = companion_unrunnable(path) {
         return Ok(unavailable_result(
             name,
             path,
-            expected_map_for(kind, &manifest),
-            format!("no binary path supplied for {name}"),
+            expected_map_for(kind, manifest),
+            format!("{REASON_COMPANION_MISSING}: {name} binary cannot be run: {why}"),
             remediation_for(kind),
         ));
     }
 
     let temp_dir = NeutralTempDir::create()?;
     let res = match kind {
-        "devmap" => check_devmap(name, path, &manifest, temp_dir.path()),
-        "dcstore" => check_dcstore(name, path, &manifest, temp_dir.path()),
-        "dcverify" => check_dcverify(name, path, &manifest, temp_dir.path()),
-        "dcgrep" => check_dcgrep(name, path, &manifest, temp_dir.path()),
-        "devcouncil" => check_devcouncil(name, path, &manifest, temp_dir.path()),
-        "manvi-desktop" => check_manvi_desktop(name, path, &manifest, temp_dir.path()),
-        "bank" => check_bank(name, path, &manifest, temp_dir.path()),
+        "devmap" => check_devmap(name, path, manifest, temp_dir.path()),
+        "dcstore" => check_dcstore(name, path, manifest, temp_dir.path()),
+        "dcverify" => check_dcverify(name, path, manifest, temp_dir.path()),
+        "dcgrep" => check_dcgrep(name, path, manifest, temp_dir.path()),
+        "devcouncil" => check_devcouncil(name, path, manifest, temp_dir.path()),
+        "manvi-desktop" => check_manvi_desktop(name, path, manifest, temp_dir.path()),
+        "bank" => check_bank(name, path, manifest, temp_dir.path()),
         _ => unreachable!(),
     };
     Ok(res)
@@ -1295,9 +1404,7 @@ pub(crate) fn format_diagnostics(res: &CompatBinaryResult) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::Mutex;
-
-    static ENV_LOCK: Mutex<()> = Mutex::new(());
+    use crate::test_support::env::{bind_env, env_serial};
 
     #[cfg(unix)]
     fn write_stub(dir: &std::path::Path, name: &str, body: &str) -> std::path::PathBuf {
@@ -1313,7 +1420,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn refuses_stale_compat_verifier_manifest_digest() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let serial = env_serial();
         let dir = std::env::temp_dir().join(format!(
             "gitpulse-compat-stale-verifier-{}",
             std::process::id()
@@ -1328,11 +1435,13 @@ mod tests {
                 "printf '%s\\n' '{{\"ok\":true,\"id\":\"dc-compat\",\"component\":\"dc-compat\",\"version\":\"0.2.4\",\"protocol_version\":{COMPAT_PROTOCOL_VERSION},\"manifest_digest\":\"0000000000000000000000000000000000000000000000000000000000000000\"}}'"
             ),
         );
-        unsafe { std::env::set_var(ENV_COMPAT_BINARY, &stub) };
+        let env = bind_env(&serial).set(ENV_COMPAT_BINARY, &stub);
         let err = verify_binary("devmap", "/tmp/devmap").expect_err("stale verifier must fail");
-        unsafe { std::env::remove_var(ENV_COMPAT_BINARY) };
+        drop(env);
         let _ = std::fs::remove_dir_all(&dir);
 
+        assert!(err.contains(REASON_VERIFIER_OVERRIDE_REFUSED), "{err}");
+        assert!(err.contains(ENV_COMPAT_BINARY), "{err}");
         assert!(err.contains("stale `dc-compat` verifier"), "{err}");
         assert!(err.contains(COMPAT_MANIFEST_DIGEST), "{err}");
     }
@@ -1340,7 +1449,7 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn refuses_stale_devmap_and_mixed_schema_dcstore_via_shared_verifier() {
-        let _guard = ENV_LOCK.lock().unwrap();
+        let serial = env_serial();
         let dir = std::env::temp_dir().join(format!(
             "gitpulse-compat-stale-companions-{}",
             std::process::id()
@@ -1368,10 +1477,10 @@ esac"#
             ),
         );
 
-        unsafe { std::env::set_var(ENV_COMPAT_BINARY, &stub) };
+        let env = bind_env(&serial).set(ENV_COMPAT_BINARY, &stub);
         let devmap_res = verify_binary("devmap", "/tmp/devmap").expect("compat response");
         let dcstore_res = verify_binary("dcstore", "/tmp/dcstore").expect("compat response");
-        unsafe { std::env::remove_var(ENV_COMPAT_BINARY) };
+        drop(env);
         let _ = std::fs::remove_dir_all(&dir);
 
         assert!(!devmap_res.ok);
@@ -1415,8 +1524,8 @@ esac"#
             expect_missing_fields: Vec<String>,
         }
 
-        let _guard = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var(ENV_COMPAT_BINARY) };
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove(ENV_COMPAT_BINARY);
 
         let vectors_path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../protocols/schema-versions/compat-golden-vectors.json");
@@ -1473,8 +1582,8 @@ esac"#
     #[cfg(unix)]
     #[test]
     fn live_companion_binaries_verify_without_dc_compat() {
-        let _guard = ENV_LOCK.lock().unwrap();
-        unsafe { std::env::remove_var(ENV_COMPAT_BINARY) };
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove(ENV_COMPAT_BINARY);
 
         let devmap_bin = std::env::var("WAYLODE_LIVE_DEVMAP_BIN").ok().or_else(|| {
             let cand = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1539,5 +1648,427 @@ esac"#
             manifest["files"]["schema-versions/v1.json"].as_str(),
             Some(COMPAT_MANIFEST_DIGEST)
         );
+    }
+
+    /// The embedded manifest is DevCouncil's; the native probes judge against
+    /// the vendored crates. Both must name the same versions, or one verifier
+    /// would refuse what the other accepts.
+    #[test]
+    fn embedded_manifest_matches_vendored_constants() {
+        use super::super::components as c;
+        let m = ManifestSchemas::embedded().expect("embedded manifest");
+        assert_eq!(
+            m.devmap_store_current,
+            i64::from(devmap_store::schema::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            m.devmap_store_min_reader,
+            i64::from(devmap_store::schema::MIN_READER_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            m.devmap_extraction,
+            devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+        );
+        assert_eq!(
+            m.devmap_code_graph,
+            i64::from(devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            m.devmap_resolution_reuse_epoch,
+            devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+        );
+        assert_eq!(
+            m.devmap_stack_lease_format,
+            i64::from(devmap_query::stacked::STACK_FORMAT_VERSION)
+        );
+        assert_eq!(
+            m.devmap_host_contract,
+            i64::from(devmap_query::contract::HOST_CONTRACT_VERSION)
+        );
+        assert_eq!(
+            m.devmap_csr_graph,
+            i64::from(devmap_store::csr::DC_GRAPH_VERSION)
+        );
+        assert_eq!(m.dc_store_schema, c::EXPECTED_DCSTORE_SCHEMA_VERSION);
+        assert_eq!(m.dc_store_workbench, c::EXPECTED_DCSTORE_WORKBENCH_SCHEMA);
+        assert_eq!(m.dc_verify_schema, c::EXPECTED_DCVERIFY_SCHEMA_VERSION);
+        assert_eq!(
+            m.dc_verify_evidence_schema,
+            c::EXPECTED_DCVERIFY_EVIDENCE_SCHEMA_VERSION
+        );
+        assert_eq!(m.dc_grep_schema, c::EXPECTED_DCGREP_SCHEMA_VERSION);
+        assert_eq!(
+            m.devcouncil_protocol,
+            c::EXPECTED_DEVCOUNCIL_PROTOCOL_VERSION
+        );
+    }
+
+    /// Each manifest-level failure refuses with its named reason, and no
+    /// verdict is produced from a manifest that did not pass.
+    #[test]
+    fn manifest_failures_refuse_with_named_reasons() {
+        let pin = |raw: &str| sha256_hex(raw.as_bytes());
+        let without_key = EMBEDDED_MANIFEST_JSON.replacen(
+            "\"workbench_schema\"",
+            "\"workbench_schema_renamed\"",
+            1,
+        );
+        assert_ne!(
+            without_key, EMBEDDED_MANIFEST_JSON,
+            "fixture lost workbench_schema"
+        );
+        let wrong_type = EMBEDDED_MANIFEST_JSON.replacen(
+            "\"csr_graph_version\": 2",
+            "\"csr_graph_version\": \"two\"",
+            1,
+        );
+        assert_ne!(
+            wrong_type, EMBEDDED_MANIFEST_JSON,
+            "fixture lost csr_graph_version"
+        );
+        let zeros = "0".repeat(64);
+        let cases: Vec<(&str, String, String, &str, &str)> = vec![
+            (
+                "empty",
+                String::new(),
+                pin(""),
+                REASON_MANIFEST_UNREADABLE,
+                "empty",
+            ),
+            (
+                "unparsable",
+                "{not json".into(),
+                pin("{not json"),
+                REASON_MANIFEST_UNREADABLE,
+                "not valid JSON",
+            ),
+            (
+                "not_an_object",
+                "[1,2]".into(),
+                pin("[1,2]"),
+                REASON_MANIFEST_UNREADABLE,
+                "not a JSON object",
+            ),
+            (
+                "missing_key",
+                without_key.clone(),
+                pin(&without_key),
+                REASON_MANIFEST_SCHEMA_UNKNOWN,
+                "dc_store.workbench_schema",
+            ),
+            (
+                "wrong_type",
+                wrong_type.clone(),
+                pin(&wrong_type),
+                REASON_MANIFEST_SCHEMA_UNKNOWN,
+                "devmap_formats.csr_graph_version",
+            ),
+            (
+                "tampered",
+                without_key.clone(),
+                COMPAT_MANIFEST_DIGEST.to_string(),
+                REASON_MANIFEST_DIGEST_MISMATCH,
+                "does not match the digest",
+            ),
+            (
+                "stale_pin",
+                EMBEDDED_MANIFEST_JSON.to_string(),
+                zeros.clone(),
+                REASON_MANIFEST_DIGEST_MISMATCH,
+                zeros.as_str(),
+            ),
+        ];
+        for (label, raw, pinned, reason, detail) in &cases {
+            let err = ManifestSchemas::load_verified(raw, pinned)
+                .expect_err(&format!("{label}: must refuse"));
+            assert!(err.contains(&format!("({reason})")), "{label}: {err}");
+            assert!(err.contains(detail), "{label}: {err}");
+        }
+        ManifestSchemas::load_verified(EMBEDDED_MANIFEST_JSON, COMPAT_MANIFEST_DIGEST)
+            .expect("control: the embedded manifest under its own pin loads");
+    }
+
+    /// A companion that cannot be run, or is not one this verifier knows,
+    /// is an unavailable verdict naming why, and nothing is spawned for it.
+    #[cfg(unix)]
+    #[test]
+    fn unrunnable_and_unknown_companions_refuse_with_named_reasons() {
+        let serial = env_serial();
+        let _env = bind_env(&serial).remove(ENV_COMPAT_BINARY);
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let missing = dir.path().join("dcstore").display().to_string();
+        let as_dir = dir.path().display().to_string();
+        let real = write_stub(dir.path(), "real-dcstore", "exit 0")
+            .display()
+            .to_string();
+        let cases = [
+            ("empty_path", "dcstore", "", REASON_COMPANION_MISSING),
+            (
+                "nonexistent",
+                "dcstore",
+                missing.as_str(),
+                REASON_COMPANION_MISSING,
+            ),
+            (
+                "directory",
+                "dcstore",
+                as_dir.as_str(),
+                REASON_COMPANION_MISSING,
+            ),
+            (
+                "bare_name_not_on_path",
+                "dcstore",
+                "dcstore-not-installed-anywhere",
+                REASON_COMPANION_MISSING,
+            ),
+            (
+                "unknown_companion",
+                "not-a-companion",
+                real.as_str(),
+                REASON_UNKNOWN_COMPANION,
+            ),
+        ];
+        for (label, name, path, reason) in cases {
+            let res = verify_binary(name, path).unwrap_or_else(|e| panic!("{label}: {e}"));
+            assert!(!res.ok, "{label}: {res:?}");
+            assert_eq!(res.status, "unavailable", "{label}: {res:?}");
+            assert!(
+                res.detail.starts_with(&format!("{reason}:")),
+                "{label}: {res:?}"
+            );
+        }
+    }
+
+    fn dcstore_stub_body(schema: i64, workbench: i64) -> String {
+        format!(
+            "printf '%s\\n' '{{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"schema_version\":{schema},\"workbench_schema\":{workbench}}}'"
+        )
+    }
+
+    /// A `dc-compat` stub that answers `--version` truthfully, touches
+    /// `sentinel` whenever it runs, and answers `check` with `check_json`
+    /// (`@PATH@` is replaced with the requested path).
+    #[cfg(unix)]
+    fn dc_compat_stub(
+        dir: &Path,
+        sentinel: &Path,
+        version_json: &str,
+        check_json: &str,
+    ) -> PathBuf {
+        let body = format!(
+            r#": > '{sentinel}'
+if [ "$1" = "--version" ]; then
+  printf '%s\n' '{version_json}'
+  exit 0
+fi
+req=$(cat)
+path=$(printf '%s' "$req" | sed -n 's/.*"path":"\([^"]*\)".*/\1/p')
+printf '%s\n' '{check_json}' | sed "s|@PATH@|$path|g"
+"#,
+            sentinel = sentinel.display(),
+        );
+        write_stub(dir, "dc-compat", &body)
+    }
+
+    fn version_json(digest: &str) -> String {
+        format!(
+            r#"{{"ok":true,"id":"dc-compat","component":"dc-compat","version":"0.2.5","protocol_version":{COMPAT_PROTOCOL_VERSION},"manifest_digest":"{digest}"}}"#
+        )
+    }
+
+    fn check_json(protocol: u32, digest: &str, results: &str) -> String {
+        format!(
+            r#"{{"ok":true,"protocol_version":{protocol},"manifest_digest":"{digest}","verifier_version":"0.2.5","results":[{results}]}}"#
+        )
+    }
+
+    fn result_json(name: &str, path: &str, ok: bool, status: &str) -> String {
+        format!(
+            r#"{{"name":"{name}","path":"{path}","ok":{ok},"status":"{status}","detail":"stub verdict"}}"#
+        )
+    }
+
+    /// `DC_COMPAT_BINARY` is the only way `dc-compat` is consulted; when set it
+    /// must accept too, every check on it refuses by name, and it can withhold
+    /// trust but never grant it.
+    #[cfg(unix)]
+    #[test]
+    fn dc_compat_binary_override_can_only_withhold_trust() {
+        let serial = env_serial();
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let schema = super::super::components::EXPECTED_DCSTORE_SCHEMA_VERSION;
+        let workbench = super::super::components::EXPECTED_DCSTORE_WORKBENCH_SCHEMA;
+        let store = write_stub(dir.path(), "dcstore", &dcstore_stub_body(schema, workbench))
+            .display()
+            .to_string();
+        let stale_dir = dir.path().join("stale");
+        std::fs::create_dir_all(&stale_dir).unwrap();
+        let stale_store = write_stub(
+            &stale_dir,
+            "dcstore",
+            &dcstore_stub_body(schema, workbench - 1),
+        )
+        .display()
+        .to_string();
+        let sentinel = dir.path().join("dc-compat-ran");
+        let good_version = version_json(COMPAT_MANIFEST_DIGEST);
+        let agrees = check_json(
+            COMPAT_PROTOCOL_VERSION,
+            COMPAT_MANIFEST_DIGEST,
+            &result_json("dcstore", "@PATH@", true, "compatible"),
+        );
+
+        // Unset: a dc-compat on PATH is never consulted.
+        {
+            let path_dir = dir.path().join("on-path");
+            std::fs::create_dir_all(&path_dir).unwrap();
+            dc_compat_stub(&path_dir, &sentinel, &good_version, &agrees);
+            let path = format!(
+                "{}:{}",
+                path_dir.display(),
+                std::env::var("PATH").unwrap_or_default()
+            );
+            let _env = bind_env(&serial)
+                .remove(ENV_COMPAT_BINARY)
+                .set("PATH", path);
+            let res = verify_binary("dcstore", &store).expect("verdict");
+            assert!(res.ok, "{res:?}");
+            assert!(
+                !sentinel.exists(),
+                "dc-compat on PATH was consulted without DC_COMPAT_BINARY"
+            );
+        }
+
+        let run_with = |version: &str, check: &str, companion: &str| {
+            let sub = tempfile::TempDir::new_in(dir.path()).unwrap();
+            let _ = std::fs::remove_file(&sentinel);
+            let bin = dc_compat_stub(sub.path(), &sentinel, version, check);
+            let _env = bind_env(&serial).set(ENV_COMPAT_BINARY, &bin);
+            let out = verify_binary("dcstore", companion);
+            (out, sentinel.exists())
+        };
+
+        // Set and agreeing: consulted, and the companion is accepted.
+        let (out, ran) = run_with(&good_version, &agrees, &store);
+        assert!(ran, "DC_COMPAT_BINARY was not consulted");
+        assert!(out.expect("verdict").ok);
+
+        // Set and refusing: its verdict is reported.
+        let refuses = check_json(
+            COMPAT_PROTOCOL_VERSION,
+            COMPAT_MANIFEST_DIGEST,
+            &result_json("dcstore", "@PATH@", false, "mixed_schema"),
+        );
+        let res = run_with(&good_version, &refuses, &store)
+            .0
+            .expect("verdict");
+        assert!(!res.ok && res.status == "mixed_schema", "{res:?}");
+
+        // Set and agreeing about a stale companion: still refused in-process.
+        let res = run_with(&good_version, &agrees, &stale_store)
+            .0
+            .expect("verdict");
+        assert!(
+            !res.ok,
+            "an override granted trust to a stale companion: {res:?}"
+        );
+
+        // Every check on the override refuses by name.
+        let zeros = "0".repeat(64);
+        let missing = dir.path().join("no-such-dc-compat");
+        {
+            let _env = bind_env(&serial).set(ENV_COMPAT_BINARY, &missing);
+            let err = verify_binary("dcstore", &store).expect_err("missing override");
+            assert!(
+                err.contains(REASON_VERIFIER_OVERRIDE_REFUSED) && err.contains(ENV_COMPAT_BINARY),
+                "{err}"
+            );
+        }
+        let cases: Vec<(&str, String, String, &str)> = vec![
+            (
+                "identity",
+                r#"{"ok":true,"id":"not-dc-compat","protocol_version":1,"manifest_digest":"x"}"#
+                    .into(),
+                agrees.clone(),
+                "unexpected identity",
+            ),
+            (
+                "verifier_digest",
+                version_json(&zeros),
+                agrees.clone(),
+                "stale `dc-compat` verifier",
+            ),
+            (
+                "response_digest",
+                good_version.clone(),
+                check_json(
+                    COMPAT_PROTOCOL_VERSION,
+                    &zeros,
+                    &result_json("dcstore", "@PATH@", true, "compatible"),
+                ),
+                "stale `dc-compat` response",
+            ),
+            (
+                "response_protocol",
+                good_version.clone(),
+                check_json(
+                    2,
+                    COMPAT_MANIFEST_DIGEST,
+                    &result_json("dcstore", "@PATH@", true, "compatible"),
+                ),
+                "protocol_version=2",
+            ),
+            (
+                "answered_for_another_binary",
+                good_version.clone(),
+                check_json(
+                    COMPAT_PROTOCOL_VERSION,
+                    COMPAT_MANIFEST_DIGEST,
+                    &result_json("devmap", "@PATH@", true, "compatible"),
+                ),
+                "not `dcstore`",
+            ),
+            (
+                "answered_for_another_path",
+                good_version.clone(),
+                check_json(
+                    COMPAT_PROTOCOL_VERSION,
+                    COMPAT_MANIFEST_DIGEST,
+                    &result_json("dcstore", "/elsewhere", true, "compatible"),
+                ),
+                "/elsewhere",
+            ),
+            (
+                "no_results",
+                good_version.clone(),
+                check_json(COMPAT_PROTOCOL_VERSION, COMPAT_MANIFEST_DIGEST, ""),
+                "0 results",
+            ),
+            (
+                "two_results",
+                good_version.clone(),
+                check_json(
+                    COMPAT_PROTOCOL_VERSION,
+                    COMPAT_MANIFEST_DIGEST,
+                    &format!(
+                        "{},{}",
+                        result_json("dcstore", "@PATH@", true, "compatible"),
+                        result_json("dcstore", "@PATH@", true, "compatible")
+                    ),
+                ),
+                "2 results",
+            ),
+        ];
+        for (label, version, check, want) in cases {
+            let err = run_with(&version, &check, &store)
+                .0
+                .expect_err(&format!("{label}: must refuse"));
+            assert!(
+                err.contains(REASON_VERIFIER_OVERRIDE_REFUSED),
+                "{label}: {err}"
+            );
+            assert!(err.contains(ENV_COMPAT_BINARY), "{label}: {err}");
+            assert!(err.contains(want), "{label}: {err}");
+        }
     }
 }
