@@ -4,7 +4,8 @@ use super::{
 };
 use crate::schema::{
     declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
-    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
+    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, DELTA_REUSE_TABLES, FTS_INTEGRITY_WATERMARK_TABLE,
+    GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
     MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17,
     MIGRATION_V17_TO_V18_BACKFILL_EDGES, MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED,
     MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
@@ -852,9 +853,18 @@ impl Store {
         Ok(())
     }
 
+    fn heal_additive_metadata_tables(conn: &Connection) -> Result<()> {
+        if !conn.is_readonly(rusqlite::MAIN_DB)? {
+            conn.execute_batch(FTS_INTEGRITY_WATERMARK_TABLE)?;
+            conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+            conn.execute_batch(DELTA_REUSE_TABLES)?;
+        }
+        Ok(())
+    }
+
     /// The raw, validated `seed_rebind` row (`None` when the table is absent or
     /// empty), whether or not it still describes the store.
-    fn seed_rebind_row(conn: &Connection) -> Result<Option<String>> {
+    pub(super) fn seed_rebind_row(conn: &Connection) -> Result<Option<String>> {
         if !Self::relation_is_table(conn, "seed_rebind")? {
             return Ok(None);
         }
@@ -1298,6 +1308,7 @@ impl Store {
             Self::release_free_pages(tx)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
+            Self::heal_additive_metadata_tables(tx)?;
             Self::validate_schema(tx)?;
             tx.execute(
                 &format!("PRAGMA user_version = {}", CURRENT_SCHEMA_VERSION),
@@ -1800,6 +1811,7 @@ impl Store {
         // later build of the same version added to the fresh schema.
         Self::heal_payload_digest(conn)?;
         Self::heal_seed_rebind_table(conn)?;
+        Self::heal_additive_metadata_tables(conn)?;
         // Whatever a same-version writer left unconverted stays so, and the
         // readers refuse it by name; only the migration refuses the store. The
         // list is not dropped: `Store::status` asks the same question of the

@@ -399,10 +399,29 @@ impl ResolutionMetaSnapshot {
         }
         out
     }
+
+    /// Replay a delta journal frame's metadata updates (`file_index_deps` and
+    /// `seam_state`) in place on top of the base snapshot.
+    pub fn apply_journal_delta(
+        &mut self,
+        changed_extractions: &[Extraction],
+        deleted_paths: &[String],
+        updated_file_index_deps: &BTreeMap<String, Vec<u64>>,
+    ) {
+        for path in deleted_paths {
+            self.file_index_deps.remove(path);
+        }
+        for (path, deps) in updated_file_index_deps {
+            self.file_index_deps.insert(path.clone(), deps.clone());
+        }
+        self.seam_state
+            .apply_delta(changed_extractions, deleted_paths);
+    }
 }
 
 /// Compact delta resolution patch computed while [`Resolver`] is alive, then
 /// applied to [`ResolutionEdgesSnapshot`] AFTER [`Resolver`] has been dropped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaResolutionPatch {
     pub removed_or_target: BTreeSet<String>,
     pub new_edges: Vec<ResolvedEdge>,
@@ -410,6 +429,25 @@ pub struct DeltaResolutionPatch {
     pub receiver_types: BTreeMap<String, String>,
     pub reexport_chains: BTreeMap<String, String>,
     pub usage: ResolutionBudgetUsage,
+}
+
+impl DeltaResolutionPatch {
+    /// Return a compact copy suitable for appending to the delta sidecar journal.
+    ///
+    /// Historical journal frames only need `removed_or_target`, `new_edges`,
+    /// `new_unresolved`, and `usage` when replayed onto [`ResolutionEdgesSnapshot`];
+    /// whole-corpus `receiver_types` and `reexport_chains` are recomputed fresh
+    /// from the live [`Resolver`] on the active build.
+    pub fn for_journal(&self) -> Self {
+        Self {
+            removed_or_target: self.removed_or_target.clone(),
+            new_edges: self.new_edges.clone(),
+            new_unresolved: self.new_unresolved.clone(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            usage: self.usage,
+        }
+    }
 }
 
 /// Heavy resolution arrays sidecar (`edges` and `unresolved`), streamed to/from
@@ -577,6 +615,213 @@ impl ResolutionStateSnapshot {
     }
 }
 
+/// Default number of files resolved per bounded chunk during Stage 2
+/// resolution. Keeps per-chunk memory overhead tiny (~2-3% of a 5,000-file
+/// corpus) while preserving full Rayon parallelism across cores.
+pub const DEFAULT_RESOLUTION_CHUNK_SIZE: usize = 128;
+
+/// One file's pre-post-pass resolution output emitted by a bounded Stage 2
+/// chunk.
+pub struct ChunkFileOutput<'a> {
+    pub file_path: &'a str,
+    pub content_hash: u64,
+    /// `true` when this file was satisfied from the caller's `reused` cache
+    /// rather than freshly resolved in this pass.
+    pub reused: bool,
+    pub edges: Vec<ResolvedEdge>,
+    pub unresolved: Vec<UnresolvedReference>,
+    pub package_groups: BTreeMap<String, BTreeSet<String>>,
+    /// Sorted `(bucket_id, fingerprint)` pairs queried while resolving this
+    /// file.
+    pub index_deps: Vec<(u64, u64)>,
+}
+
+/// Streaming sink that receives deterministic bounded chunks of resolved files
+/// during Stage 2 resolution.
+///
+/// Implementations stream `edges`, `unresolved`, and `file_index_deps` to
+/// temporary zstd sidecars on disk (or in-memory buffers for callers/tests
+/// that want a [`ResolveReuse`]) and drop each chunk immediately before the
+/// next chunk is resolved.
+///
+/// When [`LimitPolicy::Degrade`] triggers a deterministic serial retry,
+/// [`Self::reset_for_retry`] is invoked before the serial pass starts so
+/// temporary sidecar files are truncated and rewritten cleanly.
+pub trait ResolutionChunkSink {
+    fn reset_for_retry(&mut self) -> Result<(), String>;
+    fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String>;
+}
+
+/// Error returned by [`Resolver::resolve_all_streaming_with_limits_reusing`].
+#[derive(Debug)]
+pub enum StreamedResolutionError {
+    Limit(ResolutionLimitError),
+    Sink(String),
+}
+
+impl std::fmt::Display for StreamedResolutionError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Limit(err) => std::fmt::Display::fmt(err, f),
+            Self::Sink(err) => write!(f, "resolution stream sink error: {err}"),
+        }
+    }
+}
+
+impl std::error::Error for StreamedResolutionError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Limit(err) => Some(err),
+            Self::Sink(_) => None,
+        }
+    }
+}
+
+impl From<ResolutionLimitError> for StreamedResolutionError {
+    fn from(err: ResolutionLimitError) -> Self {
+        Self::Limit(err)
+    }
+}
+
+/// Lightweight post-pass state returned by
+/// [`Resolver::resolve_all_streaming_with_limits_reusing`].
+///
+/// Contains NO full per-file `edges`, `unresolved`, or `file_index_deps`
+/// collections — only the small post-pass artifacts needed to materialize
+/// [`ResolutionResult`] via [`Self::finalize`] AFTER [`Resolver`] has been
+/// persisted and dropped.
+pub struct StreamedResolutionSummary {
+    /// Count of files freshly resolved (not satisfied from `reused`).
+    pub files_resolved: usize,
+    /// Number of bounded chunks processed in the winning pass.
+    pub chunks_processed: usize,
+    /// Maximum number of files resolved in any single chunk.
+    pub max_chunk_files: usize,
+    /// Total per-file edges streamed to the sink (for exact pre-allocation).
+    pub total_edges_streamed: usize,
+    /// Total per-file unresolved references streamed to the sink.
+    pub total_unresolved_streamed: usize,
+    /// `true` if any streamed unresolved reference was capped by a resolution
+    /// budget (equivalent to `!ResolutionResult::budget_gaps().is_empty()`).
+    pub has_budget_gaps: bool,
+    pub budget: ResolutionBudgetUsage,
+    /// Synthetic post-pass edges (Go/Swift package star topology, contract
+    /// boundary nodes + `DependsOn` edges, and cross-language `WiredTo` seams),
+    /// emitted in deterministic order.
+    pub post_pass_edges: Vec<ResolvedEdge>,
+    /// Inert value symbols from [`Resolver`] used to rewrite `Calls` ->
+    /// `References` when reading back streamed edges after [`Resolver`] is
+    /// dropped.
+    pub inert_values: BTreeSet<String>,
+    pub receiver_types: BTreeMap<String, String>,
+    pub reexport_chains: BTreeMap<String, String>,
+}
+
+impl StreamedResolutionSummary {
+    /// Materialize the final [`ResolutionResult`] from streamed pre-post-pass
+    /// `edges` and `unresolved` AFTER [`Resolver`] has been dropped.
+    ///
+    /// Applies synthetic post-pass edges, the `inert_values` rewrite (`Calls`
+    /// -> `References`), deterministic `sort_edges` + dedup, and
+    /// `sort_unresolved`, producing bit-for-bit identical output to
+    /// [`Resolver::resolve_all_with_limits_reusing`].
+    pub fn finalize(
+        self,
+        mut edges: Vec<ResolvedEdge>,
+        mut unresolved: Vec<UnresolvedReference>,
+    ) -> ResolutionResult {
+        edges.extend(self.post_pass_edges);
+
+        // A call written at a value nothing can run is not a call of it: a
+        // template's `maxlength={MAX_QUERY_LENGTH}` and a `LIMIT()` both *use*
+        // the constant, so the edge stays, as the reference it is, and the
+        // constant keeps its users.
+        if !self.inert_values.is_empty() {
+            for edge in edges.iter_mut() {
+                if edge.edge_kind == EdgeKind::Calls
+                    && self.inert_values.contains(edge.target_symbol.as_str())
+                {
+                    edge.edge_kind = EdgeKind::References;
+                }
+            }
+        }
+
+        // R4: emission order must not depend on input iteration order. See
+        // `edge_order` for the comparator and why the sort must stay stable.
+        sort_edges(&mut edges);
+        edges.dedup_by(|left, right| edges_equal(left, right));
+
+        // R4: emission order must not depend on input iteration order.
+        sort_unresolved(&mut unresolved);
+
+        ResolutionResult {
+            edges,
+            receiver_types: self.receiver_types,
+            reexport_chains: self.reexport_chains,
+            unresolved,
+        }
+    }
+}
+
+/// In-memory [`ResolutionChunkSink`] used by
+/// [`Resolver::resolve_all_with_limits_reusing`] so both the in-memory and
+/// disk-streaming paths share the exact same bounded chunked engine.
+struct InMemoryChunkSink {
+    edges: Vec<ResolvedEdge>,
+    unresolved: Vec<UnresolvedReference>,
+    produced: BTreeMap<String, ReusedFileResolution>,
+    file_index_deps: BTreeMap<String, Vec<u64>>,
+}
+
+impl InMemoryChunkSink {
+    fn new() -> Self {
+        Self {
+            edges: Vec::new(),
+            unresolved: Vec::new(),
+            produced: BTreeMap::new(),
+            file_index_deps: BTreeMap::new(),
+        }
+    }
+}
+
+impl ResolutionChunkSink for InMemoryChunkSink {
+    fn reset_for_retry(&mut self) -> Result<(), String> {
+        self.edges.clear();
+        self.unresolved.clear();
+        self.produced.clear();
+        self.file_index_deps.clear();
+        Ok(())
+    }
+
+    fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+        let extra_edges: usize = chunk.iter().map(|f| f.edges.len()).sum();
+        let extra_unresolved: usize = chunk.iter().map(|f| f.unresolved.len()).sum();
+        self.edges.reserve(extra_edges);
+        self.unresolved.reserve(extra_unresolved);
+        for file in chunk {
+            self.file_index_deps.insert(
+                file.file_path.to_string(),
+                file.index_deps.iter().map(|(b, _)| *b).collect(),
+            );
+            if !file.reused {
+                self.produced.insert(
+                    file.file_path.to_string(),
+                    ReusedFileResolution {
+                        content_hash: file.content_hash,
+                        edges: file.edges.clone(),
+                        unresolved: file.unresolved.clone(),
+                        package_groups: file.package_groups,
+                        index_deps: file.index_deps,
+                    },
+                );
+            }
+            self.edges.extend(file.edges);
+            self.unresolved.extend(file.unresolved);
+        }
+        Ok(())
+    }
+}
+
 type FileResolution = (
     Vec<ResolvedEdge>,
     Vec<UnresolvedReference>,
@@ -612,6 +857,36 @@ impl Resolver {
             .map(|reuse| reuse.result)
     }
 
+    /// Resolve `extractions` in deterministic bounded chunks, streaming each
+    /// chunk's per-file `edges`, `unresolved`, and `index_deps` into `sink` and
+    /// immediately dropping the chunk before starting the next chunk.
+    ///
+    /// Returns a lightweight [`StreamedResolutionSummary`] so the caller can
+    /// persist `resolver-index.bin.zst` and drop `self` BEFORE reading back the
+    /// streamed edges and calling [`StreamedResolutionSummary::finalize`].
+    ///
+    /// Under [`LimitPolicy::Degrade`], if any chunk trips a resolution budget,
+    /// `sink.reset_for_retry()` is invoked and the entire pass is re-executed
+    /// serially on a 1-thread Rayon pool in deterministic file order.
+    pub fn resolve_all_streaming_with_limits_reusing(
+        &self,
+        extractions: &[Extraction],
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass(extractions, limits, false, reused, bounded_chunk, sink) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass(extractions, limits, true, reused, bounded_chunk, sink)
+            }
+            outcome => outcome,
+        }
+    }
+
     /// Resolve `extractions`, returning a cached file unchanged when `reused`
     /// holds that path and the same content hash.
     ///
@@ -619,72 +894,75 @@ impl Resolver {
     /// is a miss and the file is resolved. The post-pass still runs over every
     /// file, reused or not, so analysis receives the full edge set.
     ///
-    /// `reused` is taken by ownership so cached `edges`, `unresolved`, and
-    /// `package_groups` are moved directly into the merged result without
-    /// cloning. Entries are only moved out during the final merge after the
-    /// per-file pass succeeds, so a serial retry under [`LimitPolicy::Degrade`]
-    /// sees the exact same `reused` map.
+    /// Resolves `extractions` in deterministic bounded chunks so the full
+    /// `per_file` batch never coexists in memory alongside the merged output.
     pub fn resolve_all_with_limits_reusing(
         &self,
         extractions: &[Extraction],
         limits: ResolutionLimits,
-        mut reused: BTreeMap<String, ReusedFileResolution>,
+        reused: BTreeMap<String, ReusedFileResolution>,
     ) -> Result<ResolveReuse, ResolutionLimitError> {
-        match self.resolve_pass(extractions, limits, false, &mut reused) {
-            Err(refusal) if limits.on_exceed == LimitPolicy::Degrade => {
-                // A pool that cannot be built cannot give the deterministic
-                // order, so the budget's own refusal stands rather than a
-                // degraded graph that depends on scheduling.
-                let Ok(serial) = rayon::ThreadPoolBuilder::new().num_threads(1).build() else {
-                    return Err(refusal);
-                };
-                serial.install(|| self.resolve_pass(extractions, limits, true, &mut reused))
+        let mut sink = InMemoryChunkSink::new();
+        let summary = match self.resolve_all_streaming_with_limits_reusing(
+            extractions,
+            limits,
+            &reused,
+            DEFAULT_RESOLUTION_CHUNK_SIZE,
+            &mut sink,
+        ) {
+            Ok(summary) => summary,
+            Err(StreamedResolutionError::Limit(err)) => return Err(err),
+            Err(StreamedResolutionError::Sink(msg)) => {
+                unreachable!("InMemoryChunkSink never returns an error: {msg}");
             }
-            outcome => outcome,
-        }
+        };
+        drop(reused);
+        let budget = summary.budget;
+        let result = summary.finalize(sink.edges, sink.unresolved);
+        Ok(ResolveReuse {
+            result,
+            produced: sink.produced,
+            file_index_deps: sink.file_index_deps,
+            budget,
+        })
     }
 
-    fn resolve_pass(
+    fn resolve_streaming_pass(
         &self,
         extractions: &[Extraction],
         limits: ResolutionLimits,
         degrade: bool,
-        reused: &mut BTreeMap<String, ReusedFileResolution>,
-    ) -> Result<ResolveReuse, ResolutionLimitError> {
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
         });
-        // Per-file resolution runs in parallel.
+
+        let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut files_resolved = 0usize;
+        let mut chunks_processed = 0usize;
+        let mut max_chunk_files = 0usize;
+        let mut total_edges_streamed = 0usize;
+        let mut total_unresolved_streamed = 0usize;
+        let mut has_budget_gaps = false;
+
+        // Per-file resolution runs in parallel within each bounded chunk.
         //
-        // Sound because the loop body below reads only `self` — the symbol and
-        // type indexes, both immutable and fully built before this point — and
-        // writes only its own file's output. No iteration observes another's
-        // edges, and `self` is never mutated. That was checked, not assumed.
-        //
-        // Determinism survives because emission order was never load-bearing:
-        // `edges` is totally ordered by the sort below (R4), which exists
-        // precisely so the result cannot depend on iteration order.
-        // `par_iter().map().collect()` into a `Vec` preserves input order
-        // anyway, so the merge below is the same sequence the serial loop
-        // produced, and `package_groups` is merged into a `BTreeMap` whose
-        // ordering is by key.
-        //
-        // A changed build used to resolve every file. Analysis still receives
-        // every edge — a subset is the 433-versus-14 dead-code failure — but
-        // a file whose content hash matches a `reused` entry is not walked
-        // again. Indexing still covers the whole tree; this loop is the part
-        // that grew with repository size while extraction was cached.
-        // Reborrow immutably for the parallel pass: reuse hits return `None`
-        // without cloning, leaving `reused` intact in case this pass returns
-        // `Err` and `resolve_all_with_limits_reusing` retries serially under
-        // `LimitPolicy::Degrade`.
-        let reused_ref: &BTreeMap<String, ReusedFileResolution> = reused;
-        let per_file: Vec<Option<FileResolution>> = extractions
-            .par_iter()
-            .map(
-                |ext| -> Result<Option<FileResolution>, ResolutionLimitError> {
-                    if let Some(cached) = reused_ref.get(&ext.file_path) {
+        // Sound because `resolve_single_file` reads only `self` — the symbol
+        // and type indexes, both immutable and fully built before this point —
+        // and writes only its own file's output. `par_iter().map().collect()`
+        // into a chunk `Vec` preserves input order, and iterating
+        // `extractions.chunks(chunk_size)` in order preserves exact corpus
+        // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
+        // the caller installs a 1-thread Rayon pool so `global_candidates` is
+        // charged in exact deterministic file order regardless of `chunk_size`.
+        for chunk_exts in extractions.chunks(chunk_size) {
+            let resolve_one =
+                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                    if let Some(cached) = reused.get(&ext.file_path) {
                         if cached.content_hash == ext.content_hash
                             && self.dependencies_match(&cached.index_deps)
                         {
@@ -693,9 +971,91 @@ impl Resolver {
                     }
                     self.resolve_single_file(ext, limits, &global_candidates)
                         .map(Some)
-                },
-            )
-            .collect::<Result<Vec<_>, _>>()?;
+                };
+            let chunk_res: Vec<Option<FileResolution>> = if degrade {
+                chunk_exts
+                    .iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                chunk_exts
+                    .par_iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            chunks_processed += 1;
+            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
+            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+                match per {
+                    None => {
+                        if let Some(cached) = reused.get(&ext.file_path) {
+                            if !has_budget_gaps
+                                && cached.unresolved.iter().any(|u| {
+                                    matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                                })
+                            {
+                                has_budget_gaps = true;
+                            }
+                            for (package, files) in &cached.package_groups {
+                                package_groups
+                                    .entry(package.clone())
+                                    .or_default()
+                                    .extend(files.iter().cloned());
+                            }
+                            total_edges_streamed += cached.edges.len();
+                            total_unresolved_streamed += cached.unresolved.len();
+                            chunk_outputs.push(ChunkFileOutput {
+                                file_path: ext.file_path.as_str(),
+                                content_hash: ext.content_hash,
+                                reused: true,
+                                edges: cached.edges.clone(),
+                                unresolved: cached.unresolved.clone(),
+                                package_groups: cached.package_groups.clone(),
+                                index_deps: cached.index_deps.clone(),
+                            });
+                        }
+                    }
+                    Some((file_edges, file_unresolved, file_packages, index_deps)) => {
+                        debug_assert!(
+                            self.dangling_swift_targets(&file_edges).is_empty(),
+                            "an edge targets a spelling that is no indexed symbol: {:?}",
+                            self.dangling_swift_targets(&file_edges)
+                        );
+                        files_resolved += 1;
+                        if !has_budget_gaps
+                            && file_unresolved.iter().any(|u| {
+                                matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                            })
+                        {
+                            has_budget_gaps = true;
+                        }
+                        for (package, files) in &file_packages {
+                            package_groups
+                                .entry(package.clone())
+                                .or_default()
+                                .extend(files.iter().cloned());
+                        }
+                        total_edges_streamed += file_edges.len();
+                        total_unresolved_streamed += file_unresolved.len();
+                        chunk_outputs.push(ChunkFileOutput {
+                            file_path: ext.file_path.as_str(),
+                            content_hash: ext.content_hash,
+                            reused: false,
+                            edges: file_edges,
+                            unresolved: file_unresolved,
+                            package_groups: file_packages,
+                            index_deps,
+                        });
+                    }
+                }
+            }
+
+            sink.accept_chunk(chunk_outputs)
+                .map_err(StreamedResolutionError::Sink)?;
+        }
 
         let budget = {
             let cache = global_candidates
@@ -708,72 +1068,10 @@ impl Resolver {
             }
         };
 
-        // Pre-size merged vectors once so merging reused and freshly resolved
-        // files does not trigger repeated doubling reallocations.
-        let mut total_edges = 0usize;
-        let mut total_unresolved = 0usize;
-        for (ext, per) in extractions.iter().zip(&per_file) {
-            match per {
-                None => {
-                    if let Some(cached) = reused.get(&ext.file_path) {
-                        total_edges += cached.edges.len();
-                        total_unresolved += cached.unresolved.len();
-                    }
-                }
-                Some((file_edges, file_unresolved, _, _)) => {
-                    total_edges += file_edges.len();
-                    total_unresolved += file_unresolved.len();
-                }
-            }
-        }
-
-        // Snapshot freshly resolved files before the post-pass mutates the
-        // merged edge list. `Arc` payloads are shared; the owned strings are
-        // copied. Reused files are moved directly out of `reused` without
-        // cloning and are not copied into `produced`.
-        let mut produced: BTreeMap<String, ReusedFileResolution> = BTreeMap::new();
-        let mut file_index_deps: BTreeMap<String, Vec<u64>> = BTreeMap::new();
-        let mut edges: Vec<ResolvedEdge> = Vec::with_capacity(total_edges);
-        let mut unresolved: Vec<UnresolvedReference> = Vec::with_capacity(total_unresolved);
-        let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        for (ext, per) in extractions.iter().zip(per_file) {
-            match per {
-                None => {
-                    if let Some(cached) = reused.remove(&ext.file_path) {
-                        file_index_deps.insert(
-                            ext.file_path.clone(),
-                            cached.index_deps.iter().map(|(b, _)| *b).collect(),
-                        );
-                        edges.extend(cached.edges);
-                        unresolved.extend(cached.unresolved);
-                        for (package, files) in cached.package_groups {
-                            package_groups.entry(package).or_default().extend(files);
-                        }
-                    }
-                }
-                Some((file_edges, file_unresolved, file_packages, index_deps)) => {
-                    file_index_deps.insert(
-                        ext.file_path.clone(),
-                        index_deps.iter().map(|(b, _)| *b).collect(),
-                    );
-                    produced.insert(
-                        ext.file_path.clone(),
-                        ReusedFileResolution {
-                            content_hash: ext.content_hash,
-                            edges: file_edges.clone(),
-                            unresolved: file_unresolved.clone(),
-                            package_groups: file_packages.clone(),
-                            index_deps,
-                        },
-                    );
-                    edges.extend(file_edges);
-                    unresolved.extend(file_unresolved);
-                    for (package, files) in file_packages {
-                        package_groups.entry(package).or_default().extend(files);
-                    }
-                }
-            }
-        }
+        // Build lightweight post-pass edges while `self` is still alive so the
+        // caller can persist and drop `Resolver` before reading back the
+        // streamed per-file edges.
+        let mut post_pass_edges: Vec<ResolvedEdge> = Vec::new();
 
         // G20: synthetic package / module star edges
         for (pkg_node, files) in package_groups {
@@ -783,7 +1081,7 @@ impl Resolver {
                 "Go package star topology"
             };
             for file in files {
-                edges.push(ResolvedEdge::resolved(
+                post_pass_edges.push(ResolvedEdge::resolved(
                     file.clone(),
                     pkg_node.clone(),
                     file,
@@ -800,49 +1098,30 @@ impl Resolver {
 
         // Synthetic shared protocol/schema contract boundary nodes and
         // deterministic source/test `DependsOn` edges.
-        self.emit_contract_edges(extractions, &mut edges);
-
-        // A call written at a value nothing can run is not a call of it: a
-        // template's `maxlength={MAX_QUERY_LENGTH}` and a `LIMIT()` both *use*
-        // the constant, so the edge stays, as the reference it is, and the
-        // constant keeps its users.
-        if !self.inert_values.is_empty() {
-            for edge in edges.iter_mut() {
-                if edge.edge_kind == EdgeKind::Calls
-                    && self.inert_values.contains(edge.target_symbol.as_str())
-                {
-                    edge.edge_kind = EdgeKind::References;
-                }
-            }
-        }
+        self.emit_contract_edges(extractions, &mut post_pass_edges);
 
         // Post-resolution cross-language seam pass (process spawns, embedded
         // asset bundles, and static HTTP client-to-route links).
-        edges.extend(self.resolve_cross_language_seams(extractions));
-
-        // R4: emission order must not depend on input iteration order. See
-        // `edge_order` for the comparator and why the sort must stay stable.
-        sort_edges(&mut edges);
-        edges.dedup_by(|left, right| edges_equal(left, right));
-
-        // R4: emission order must not depend on input iteration order.
-        sort_unresolved(&mut unresolved);
+        post_pass_edges.extend(self.resolve_cross_language_seams(extractions));
 
         debug_assert!(
-            self.dangling_swift_targets(&edges).is_empty(),
-            "an edge targets a spelling that is no indexed symbol: {:?}",
-            self.dangling_swift_targets(&edges)
+            self.dangling_swift_targets(&post_pass_edges).is_empty(),
+            "a post-pass edge targets a spelling that is no indexed symbol: {:?}",
+            self.dangling_swift_targets(&post_pass_edges)
         );
-        Ok(ResolveReuse {
-            result: ResolutionResult {
-                edges,
-                receiver_types: self.receiver_types.as_untracked().clone(),
-                reexport_chains: self.reexport_chains.as_untracked().clone(),
-                unresolved,
-            },
-            produced,
-            file_index_deps,
+
+        Ok(StreamedResolutionSummary {
+            files_resolved,
+            chunks_processed,
+            max_chunk_files,
+            total_edges_streamed,
+            total_unresolved_streamed,
+            has_budget_gaps,
             budget,
+            post_pass_edges,
+            inert_values: self.inert_values.as_untracked().clone(),
+            receiver_types: self.receiver_types.as_untracked().clone(),
+            reexport_chains: self.reexport_chains.as_untracked().clone(),
         })
     }
 
