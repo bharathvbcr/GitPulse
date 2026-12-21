@@ -35,6 +35,8 @@ import {
   expectedUploadNames,
   gpgSignedInstallerNames,
   hasPeAuthenticodeSignature,
+  msiHasDigitalSignatureStream,
+  peSecurityDirectoryIsEmpty,
   releaseArtifactNames,
   signedAssetNames,
   signedInstallerNames,
@@ -1749,5 +1751,80 @@ describe("headless Linux bundle manifest and inspection", () => {
     expect(missingResult.violations).toContain("missing: waylode-ptyd");
 
     expect(() => inspectHeadlessBundle({ archivePath: wrongArch, platform: "macos-latest" })).toThrow(/unknown headless Linux platform/);
+  });
+});
+
+describe("Windows declared-unsigned verification", () => {
+  const stable = "0.2.6";
+  const pe = (certOffset: number, certSize: number) => {
+    const buf = Buffer.alloc(512);
+    buf[0] = 0x4d;
+    buf[1] = 0x5a;
+    buf.writeUInt32LE(0x80, 0x3c);
+    buf.write("PE\0\0", 0x80, "latin1");
+    buf.writeUInt16LE(0x20b, 0x80 + 24);
+    buf.writeUInt32LE(certOffset, 0x128);
+    buf.writeUInt32LE(certSize, 0x12c);
+    return buf;
+  };
+  const msi = (signed: boolean) => Buffer.concat([Buffer.alloc(64), Buffer.from(signed ? "\u0005DigitalSignature" : "\u0005SummaryInformation", "utf16le"), Buffer.alloc(64)]);
+  const stage = (exe: Buffer, msiBuf: Buffer) => {
+    const dir = mkdtempSync(path.join(tmpdir(), "waylode-unsigned-"));
+    tempDirs.push(dir);
+    for (const name of [...PLATFORM_INSTALLERS["windows-latest"](stable), ...PLATFORM_INSTALLERS["windows-11-arm"](stable)]) {
+      writeFileSync(path.join(dir, name), name.endsWith(".exe") ? exe : name.endsWith(".msi") ? msiBuf : Buffer.from("x"));
+    }
+    return dir;
+  };
+  const opts = { version: stable, scope: "windows" as const, windowsDeclaredUnsigned: true };
+
+  it("classifies PE security directories: empty, signed, partial and unparseable", () => {
+    expect(peSecurityDirectoryIsEmpty(pe(0, 0))).toBe(true);
+    expect(peSecurityDirectoryIsEmpty(pe(0x180, 0x40))).toBe(false);
+    expect(peSecurityDirectoryIsEmpty(pe(0, 8))).toBe(false);
+    expect(peSecurityDirectoryIsEmpty(pe(0x1000, 0x40))).toBe(false);
+    expect(peSecurityDirectoryIsEmpty(Buffer.from("not a pe"))).toBeNull();
+    expect(msiHasDigitalSignatureStream(msi(true))).toBe(true);
+    expect(msiHasDigitalSignatureStream(msi(false))).toBe(false);
+  });
+
+  it("passes truly unsigned installers, on any platform, without calling signtool", () => {
+    const dir = stage(pe(0, 0), msi(false));
+    for (const platform of ["linux", "win32"]) {
+      const calls: string[] = [];
+      const res = verifyOsSignatures({ dir, ...opts, platform, runner: (cmd) => { calls.push(cmd); return { status: 1 }; } });
+      expect(res.violations).toEqual([]);
+      expect(res.ok).toBe(true);
+      expect(calls).toEqual([]);
+    }
+  });
+
+  it("refuses a signed, partially signed or unparseable installer rather than calling it declared unsigned", () => {
+    for (const exe of [pe(0x180, 0x40), pe(0x1000, 0x40), pe(0, 8)]) {
+      const res = verifyOsSignatures({ dir: stage(exe, msi(false)), ...opts, platform: "linux" });
+      expect(res.ok).toBe(false);
+      expect(res.violations.join("\n")).toContain("declared unsigned");
+    }
+    const signedMsi = verifyOsSignatures({ dir: stage(pe(0, 0), msi(true)), ...opts, platform: "linux" });
+    expect(signedMsi.ok).toBe(false);
+    expect(signedMsi.violations.join("\n")).toContain("digital signature stream");
+    const garbage = verifyOsSignatures({ dir: stage(Buffer.from("garbage".repeat(64)), msi(false)), ...opts, platform: "linux" });
+    expect(garbage.ok).toBe(false);
+    expect(garbage.violations.join("\n")).toContain("cannot parse PE headers");
+  });
+
+  it("still requires every Windows asset to be present and refuses mixing with --require-authenticode", () => {
+    const dir = stage(pe(0, 0), msi(false));
+    rmSync(path.join(dir, PLATFORM_INSTALLERS["windows-latest"](stable)[0]));
+    expect(verifyOsSignatures({ dir, ...opts, platform: "linux" }).ok).toBe(false);
+    const both = verifyOsSignatures({ dir: stage(pe(0, 0), msi(false)), ...opts, platform: "linux", requireAuthenticode: true });
+    expect(both.ok).toBe(false);
+    expect(both.violations.join("\n")).toContain("mutually exclusive");
+  });
+
+  it("the CLI flag passes an unsigned set and fails a signed one", async () => {
+    const run = (dir: string) => execFileAsync("node", [scriptPath, "--verify-signatures", dir, "--tag", `v${stable}`, "--scope", "windows", "--windows-declared-unsigned"]).then(() => 0, (e: { code: number }) => e.code);
+    expect(await run(stage(pe(0, 0), msi(false)))).toBe(0);
+    expect(await run(stage(pe(0x180, 0x40), msi(false)))).toBe(1);
   });
 });
