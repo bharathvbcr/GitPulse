@@ -437,7 +437,7 @@ describe("onboardingStore", () => {
       stale: [] as Array<{ field: string; path: string; reason: string; detail: string }>,
     };
     vi.mocked(invoke).mockResolvedValue(saved);
-    await dismissFirstRun();
+    await expect(dismissFirstRun()).resolves.toBe(true);
     expect(invoke).toHaveBeenCalledWith(
       "cmd_tool_config_save",
       expect.objectContaining({
@@ -446,6 +446,7 @@ describe("onboardingStore", () => {
         }),
       }),
     );
+    expect(get(onboardingStore.actionError)).toBeNull();
 
     vi.mocked(invoke).mockResolvedValue({
       ...saved,
@@ -470,6 +471,29 @@ describe("onboardingStore", () => {
         }),
       }),
     );
+  });
+
+  it("dismissFirstRun catches config-write failures, sets actionError, and clears it on retry", async () => {
+    onboardingStore.actionError.set(null);
+    vi.mocked(invoke).mockRejectedValueOnce(new Error("disk full"));
+
+    await expect(dismissFirstRun()).resolves.toBe(false);
+    expect(get(onboardingStore.actionError)).toContain("disk full");
+
+    const saved = {
+      config: {
+        version: 1,
+        devmap: {},
+        manvi: {},
+        onboarding: { skipped_tools: [] as string[], dismissed: true },
+      },
+      path: "/tmp/tools.json",
+      stale: [] as Array<{ field: string; path: string; reason: string; detail: string }>,
+    };
+    vi.mocked(invoke).mockResolvedValueOnce(saved);
+    await expect(dismissFirstRun()).resolves.toBe(true);
+    expect(get(onboardingStore.actionError)).toBeNull();
+    expect(get(onboardingStore.config)?.config.onboarding.dismissed).toBe(true);
   });
 });
 
@@ -691,5 +715,122 @@ describe("bestInstallRung & stack install", () => {
     const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
     expect(installCalls).toHaveLength(1);
     expect(get(onboardingStore.stackInstall).failed).toEqual({ tool: "devmap", reason: "cargo failed" });
+  });
+
+  it("runInstallStack rejects a concurrent second call during pre-install awaits", async () => {
+    let releaseStatus!: (value: unknown) => void;
+    vi.mocked(invoke).mockImplementation((cmd: string, rawArgs?: unknown) => {
+      const args = rawArgs as { tool?: string } | undefined;
+      if (cmd === "cmd_external_tools_status") {
+        return new Promise((resolve) => {
+          releaseStatus = resolve;
+        }) as never;
+      }
+      if (cmd === "cmd_devcouncil_suite_status") {
+        return Promise.resolve({
+          suite: {
+            components: [
+              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: false, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+            ],
+            presets: [],
+            complete: false,
+          },
+          doctor: null,
+          doctor_reason: "no repo",
+          warnings: [],
+        }) as never;
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return Promise.resolve({
+          tool: args?.tool,
+          selected: "local_checkout",
+          rungs: [{ rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" }],
+        }) as never;
+      }
+      if (cmd === "cmd_external_tool_install") {
+        return Promise.resolve({
+          tool: args?.tool,
+          ok: true,
+          binary: `/bin/${args?.tool}`,
+          lookup: "path_search",
+          version: "1.0.0",
+          source_used: null,
+          command: "install",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        }) as never;
+      }
+      if (cmd === "cmd_tool_verify") {
+        return Promise.resolve({ tool: args?.tool, ok: true, binary: `/bin/${args?.tool}`, detail: "ok" }) as never;
+      }
+      return Promise.resolve(undefined) as never;
+    });
+
+    const first = runInstallStack({ devcouncilPreset: "analysis" });
+    expect(get(onboardingStore.stackInstall).active).toBe(true);
+    expect(get(onboardingStore.installing)).toBeNull();
+
+    // Second call arrives while the first is still awaiting pre-install status/ladder.
+    await expect(runInstallStack({ devcouncilPreset: "analysis" })).resolves.toBe(false);
+
+    // Let the first run finish cleanly (including post-install status refresh).
+    await flush();
+    vi.mocked(invoke).mockImplementation(async (cmd: string, rawArgs?: unknown) => {
+      const args = rawArgs as { tool?: string } | undefined;
+      if (cmd === "cmd_external_tools_status") {
+        return { devmap: { tool: "devmap", installed: true }, manvi: { tool: "manvi", installed: true } };
+      }
+      if (cmd === "cmd_devcouncil_suite_status") {
+        return {
+          suite: {
+            components: [
+              { id: "devmap", label: "DevMap", need: "required", purpose: "", installed: false, path: null, version: { kind: "unavailable", detail: "" }, reason: null, presets: ["analysis"] },
+            ],
+            presets: [],
+            complete: false,
+          },
+          doctor: null,
+          doctor_reason: "no repo",
+          warnings: [],
+        };
+      }
+      if (cmd === "cmd_tool_ladder") {
+        return {
+          tool: args?.tool,
+          selected: "local_checkout",
+          rungs: [{ rung: "local_checkout", available: true, block: null, command: "install", cost: "1m" }],
+        };
+      }
+      if (cmd === "cmd_external_tool_install") {
+        return {
+          tool: args?.tool,
+          ok: true,
+          binary: `/bin/${args?.tool}`,
+          lookup: "path_search",
+          version: "1.0.0",
+          source_used: null,
+          command: "install",
+          exit_code: 0,
+          stdout: "",
+          stderr: "",
+          timed_out: false,
+          cancelled: false,
+          reason: null,
+        };
+      }
+      if (cmd === "cmd_tool_verify") {
+        return { tool: args?.tool, ok: true, binary: `/bin/${args?.tool}`, detail: "ok" };
+      }
+      return {};
+    });
+    releaseStatus({ devmap: { tool: "devmap", installed: false }, manvi: { tool: "manvi", installed: false } });
+    await expect(first).resolves.toBe(true);
+    expect(get(onboardingStore.stackInstall).active).toBe(false);
+    const installCalls = vi.mocked(invoke).mock.calls.filter(([cmd]) => cmd === "cmd_external_tool_install");
+    expect(installCalls).toHaveLength(2);
   });
 });

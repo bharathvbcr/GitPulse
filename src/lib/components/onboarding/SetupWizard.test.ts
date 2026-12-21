@@ -143,3 +143,23 @@ describe("SetupWizard three-rung ladder copy", () => {
     );
   });
 });
+
+describe("SetupWizard busy guards and error handling", () => {
+  it("guards Quick Install and single-tool install controls while a stack install is active", () => {
+    expect(source).toContain("{#if $stackInstall.active || $installing !== null}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || !anyMissingInstallReady}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.devmap.install_ready : false)}");
+    expect(source).toContain("disabled={$stackInstall.active || $installing !== null || ($status ? !$status.manvi.install_ready : false)}");
+  });
+
+  it("handles folder-picker errors and guards cloning in the Source step", () => {
+    expect(source).toMatch(/async function pickCloneParent\(\)[\s\S]*?try \{[\s\S]*?cmd_pick_folder[\s\S]*?\} catch \(e\) \{[\s\S]*?cloneNote = describeError\(e, "setup-wizard"\)/);
+    expect(source).toMatch(/async function doClone\(\)[\s\S]*?if \(!cloneParent \|\| cloning\) return;[\s\S]*?cloning = true;[\s\S]*?finally \{[\s\S]*?cloning = false;/);
+    expect(source).toMatch(/disabled=\{cloning\} onclick=\{\(\) => void pickCloneParent\(\)\}/);
+    expect(source).toMatch(/disabled=\{cloning\} onclick=\{\(\) => void doClone\(\)\}/);
+  });
+
+  it("forwards pre-tokenized argv to enqueueConsoleLaunch for terminal installs", () => {
+    expect(source).toMatch(/enqueueConsoleLaunch\(\{[\s\S]*?argv: installSpec\.argv/);
+  });
+});
