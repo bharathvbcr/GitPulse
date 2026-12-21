@@ -966,7 +966,7 @@
             </div>
           {/if}
         {:else if entry.error}
-          <div class="text-danger flex items-start gap-1.5">
+          <div role="alert" class="text-danger flex items-start gap-1.5">
             <AlertCircle size={14} class="shrink-0 mt-0.5" aria-hidden="true" />
             <span>{entry.error}</span>
           </div>
@@ -1083,7 +1083,7 @@
 <!-- Smart Input Bar -->
 <div class="p-3 shrink-0 space-y-2 relative">
   {#if validationError}
-    <div class="gp-notice mx-0! mt-0! flex items-center gap-1.5" data-tone="danger">
+    <div role="alert" class="gp-notice mx-0! mt-0! flex items-center gap-1.5" data-tone="danger">
       <AlertCircle size={13} class="shrink-0" aria-hidden="true" />
       <span class="flex-1">{validationError}</span>
       {#if isShellSyntaxError(validationError) && onOpenInShell}

@@ -1,12 +1,14 @@
 // SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
 // SPDX-License-Identifier: MIT OR Apache-2.0
 
-//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`).
+//! Unified `waylode` CLI dispatch (`status`, `doctor`, `open`, `worktree`, `daemon`, `workspace`, `pr`, `update`).
 
 pub mod daemon;
 pub mod doctor;
 pub mod open;
+pub mod pr;
 pub mod status;
+pub mod update;
 pub mod workspace;
 pub mod worktree;
 
@@ -34,6 +36,8 @@ pub enum CliCommand {
         repo: Option<String>,
     },
     Workspace(workspace::WorkspaceCommand),
+    Pr(pr::PrCommand),
+    Update(update::UpdateCommand),
     Help(&'static str),
 }
 
@@ -105,6 +109,8 @@ pub fn parse_args(args: &[OsString]) -> Option<Result<CliCommand, String>> {
         })),
         "daemon" => Some(parse_daemon(rest)),
         "workspace" => Some(workspace::parse(rest).map(CliCommand::Workspace)),
+        "pr" => Some(pr::parse(rest).map(CliCommand::Pr)),
+        "update" => Some(update::parse(rest).map(CliCommand::Update)),
         _ => None,
     }
 }
@@ -238,6 +244,8 @@ pub fn execute(cmd: CliCommand) -> i32 {
         CliCommand::Worktree { args } => worktree::run(&args),
         CliCommand::Daemon { serve_stdio, repo } => daemon::run(serve_stdio, repo.as_deref()),
         CliCommand::Workspace(sub) => workspace::run(sub),
+        CliCommand::Pr(sub) => pr::run(sub),
+        CliCommand::Update(sub) => update::run(sub),
     }
 }
 
@@ -487,6 +495,39 @@ mod tests {
         ));
         assert!(matches!(
             parse_args(&os(&["workspace", "bogus"])),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn parses_update_options() {
+        assert_eq!(
+            parse_args(&os(&["update", "check", "--json"])),
+            Some(Ok(CliCommand::Update(update::UpdateCommand::Check {
+                json: true,
+                channel: None,
+                manifest: None,
+                pubkey: None,
+            })))
+        );
+        assert_eq!(
+            parse_args(&os(&["update", "apply", "--yes", "--json"])),
+            Some(Ok(CliCommand::Update(update::UpdateCommand::Apply {
+                yes: true,
+                json: true,
+                channel: None,
+                manifest: None,
+                pubkey: None,
+                bin_dir: None,
+                payload: None,
+            })))
+        );
+        assert!(matches!(
+            parse_args(&os(&["update", "--help"])),
+            Some(Ok(CliCommand::Update(update::UpdateCommand::Help(_))))
+        ));
+        assert!(matches!(
+            parse_args(&os(&["update", "bogus"])),
             Some(Err(_))
         ));
     }

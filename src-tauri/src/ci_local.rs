@@ -311,8 +311,9 @@ fn find_go_modules(repo_root: &Path) -> Vec<Option<String>> {
 }
 
 /// Optional `[land_queue]` section in `.waylode/ci.toml` controlling how
-/// scratch verification treats narrowed (`"passed-affected"`) verdicts and
-/// which target branches require scratch verification.
+/// scratch verification treats narrowed (`"passed-affected"`) verdicts,
+/// which target branches require scratch verification, and opt-in speculative
+/// merge-train / lookahead settings for trusted repositories.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct DeclarativeLandQueueConfig {
     pub scratch_verification_policy: Option<crate::engine::land_queue::ScratchVerificationPolicy>,
@@ -321,6 +322,7 @@ pub struct DeclarativeLandQueueConfig {
     pub protected_branches: Vec<String>,
     pub speculative_train_enabled: Option<bool>,
     pub speculative_train_depth: Option<usize>,
+    pub speculative_lookahead: Option<bool>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -784,7 +786,7 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                         "false" => false,
                         _ => {
                             return Err(format!(
-                                "Expected boolean for `[land_queue].speculative_train_enabled` on line {} of .waylode/ci.toml",
+                                "Expected boolean for [land_queue].speculative_train_enabled on line {} of .waylode/ci.toml",
                                 line_no + 1
                             )
                             .into())
@@ -792,19 +794,35 @@ fn parse_declarative_ci_toml(text: &str) -> Result<DeclarativeCiConfig, CommandE
                     });
                 } else if key == "speculative_train_depth" {
                     let depth = val.parse::<usize>().map_err(|_| {
-                        format!(
-                            "Expected positive integer for `[land_queue].speculative_train_depth` on line {} of .waylode/ci.toml",
+                        CommandError::from(format!(
+                            "Expected integer 1..={} for [land_queue].speculative_train_depth on line {} of .waylode/ci.toml, got `{val}`",
+                            crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH,
                             line_no + 1
-                        )
+                        ))
                     })?;
-                    if depth == 0 {
+                    if !(1..=crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH)
+                        .contains(&depth)
+                    {
                         return Err(format!(
-                            "Invalid `[land_queue].speculative_train_depth` value `0` on line {} of .waylode/ci.toml (must be >= 1)",
-                            line_no + 1
+                            "Invalid [land_queue].speculative_train_depth `{depth}` on line {} of .waylode/ci.toml (expected 1..={})",
+                            line_no + 1,
+                            crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
                         )
                         .into());
                     }
                     lq.speculative_train_depth = Some(depth);
+                } else if key == "speculative_lookahead" {
+                    lq.speculative_lookahead = Some(match val {
+                        "true" => true,
+                        "false" => false,
+                        _ => {
+                            return Err(format!(
+                                "Expected boolean for [land_queue].speculative_lookahead on line {} of .waylode/ci.toml",
+                                line_no + 1
+                            )
+                            .into())
+                        }
+                    });
                 } else if let Some(branch_raw) = key
                     .strip_prefix("target_branch_policies.")
                     .or_else(|| key.strip_prefix("branches."))
@@ -4471,16 +4489,19 @@ args = ["check"]
     }
 
     #[test]
-    fn declarative_land_queue_parses_and_validates_speculative_train_keys() {
+    fn declarative_land_queue_parses_speculative_settings_and_fails_closed_on_invalid_or_untrusted()
+    {
         let valid = r#"
 [land_queue]
 speculative_train_enabled = true
 speculative_train_depth = 3
+speculative_lookahead = false
 "#;
-        let parsed = parse_declarative_ci_toml(valid).expect("valid train config must parse");
-        let lq = parsed.land_queue.expect("[land_queue] section present");
+        let parsed = parse_declarative_ci_toml(valid).expect("valid speculative [land_queue]");
+        let lq = parsed.land_queue.expect("land_queue section present");
         assert_eq!(lq.speculative_train_enabled, Some(true));
         assert_eq!(lq.speculative_train_depth, Some(3));
+        assert_eq!(lq.speculative_lookahead, Some(false));
 
         let disabled = r#"
 [land_queue]
@@ -4495,21 +4516,44 @@ speculative_train_depth = 1
         assert_eq!(lq_disabled.speculative_train_enabled, Some(false));
         assert_eq!(lq_disabled.speculative_train_depth, Some(1));
 
-        for invalid in [
-            "[land_queue]\nspeculative_train_depth = 0\n",
-            "[land_queue]\nspeculative_train_depth = -2\n",
-            "[land_queue]\nspeculative_train_depth = \"2\"\n",
-            "[land_queue]\nspeculative_train_depth = 2.5\n",
+        for bad in [
+            "[land_queue]\nspeculative_train_enabled = \"yes\"\n",
             "[land_queue]\nspeculative_train_enabled = \"true\"\n",
             "[land_queue]\nspeculative_train_enabled = 1\n",
+            "[land_queue]\nspeculative_train_depth = 0\n",
+            "[land_queue]\nspeculative_train_depth = -2\n",
+            "[land_queue]\nspeculative_train_depth = 99\n",
+            "[land_queue]\nspeculative_train_depth = \"two\"\n",
+            "[land_queue]\nspeculative_train_depth = 2.5\n",
+            "[land_queue]\nspeculative_lookahead = 1\n",
         ] {
-            let err = parse_declarative_ci_toml(invalid)
-                .expect_err(&format!("invalid [land_queue] TOML must fail: {invalid:?}"));
             assert!(
-                !err.message().is_empty(),
-                "error message must not be empty for {invalid:?}"
+                parse_declarative_ci_toml(bad).is_err(),
+                "expected invalid [land_queue] config to fail closed: {bad}"
             );
         }
+
+        let _serial = crate::test_support::env::env_serial();
+        let dir = crate::test_support::git_repo();
+        let repo = dir.path();
+        crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(repo.join(".waylode/ci.toml"), valid).unwrap();
+
+        assert!(
+            load_declarative_ci_config(repo).is_err(),
+            "untrusted repository must fail closed when loading .waylode/ci.toml"
+        );
+
+        crate::test_support::trust_repo(repo);
+        let trusted = load_declarative_ci_config(repo)
+            .expect("trusted repo loads .waylode/ci.toml")
+            .expect("config present")
+            .land_queue
+            .expect("land_queue present");
+        assert_eq!(trusted.speculative_train_enabled, Some(true));
+        assert_eq!(trusted.speculative_train_depth, Some(3));
+        assert_eq!(trusted.speculative_lookahead, Some(false));
     }
 
     #[test]

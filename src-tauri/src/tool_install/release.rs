@@ -956,10 +956,10 @@ pub fn resolve_with_fallback(
 ///
 /// BEGIN GENERATED: gitpulse-release-rs-compat
 /// - devmap: the latest published release, v0.2.3, writes store schema 22 and this
-///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 3.
+///   reader requires at least 30 (`MIN_READER_SCHEMA_VERSION`) and host contract 4.
 /// - Manvi: the latest published release, v0.0.5, was built against DevCouncil
 ///   `97741aec`, whose dc-store is schema 9 with no workbench schema; this
-///   build's profile is dc-store 11 / workbench 19, and the profile migrates
+///   build's profile is dc-store 12 / workbench 20, and the profile migrates
 ///   one way, so that Manvi would be a stale reader of the shared task store.
 ///
 /// END GENERATED: gitpulse-release-rs-compat
@@ -3484,7 +3484,7 @@ mod tests {
         let devmap_json = include_str!("fixtures/devmap-golden-manifest-v1.json");
         let devmap_manifest: SignedReleaseManifest =
             serde_json::from_str(devmap_json).expect("valid devmap golden manifest JSON");
-        assert_eq!(devmap_manifest.workbench_schema, Some(19));
+        assert_eq!(devmap_manifest.workbench_schema, Some(20));
         verify_sidecar_manifest_signature(&devmap_manifest, &GOLDEN_TEST_VERIFYING_KEY)
             .expect("Node.js-signed devmap manifest must verify in Rust");
         verify_schema_parity(ExternalTool::Devmap, &devmap_manifest)
@@ -3508,7 +3508,7 @@ mod tests {
         let manvi_json = include_str!("fixtures/manvi-golden-manifest-v1.json");
         let manvi_manifest: SignedReleaseManifest =
             serde_json::from_str(manvi_json).expect("valid manvi golden manifest JSON");
-        assert_eq!(manvi_manifest.workbench_schema, Some(19));
+        assert_eq!(manvi_manifest.workbench_schema, Some(20));
         verify_sidecar_manifest_signature(&manvi_manifest, &GOLDEN_TEST_VERIFYING_KEY)
             .expect("Node.js-signed manvi manifest must verify in Rust");
         verify_schema_parity(ExternalTool::Manvi, &manvi_manifest)

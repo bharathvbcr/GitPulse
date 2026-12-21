@@ -23,6 +23,7 @@
  *      with no stale entries.
  *   6. Every differing shared `src/**\/*.svelte` component is in `contracts/svelte-parity-allowlist.json`
  *      with no stale allowlist entries.
+ *   7. Sibling `distribution/install.sh` and `distribution/install.ps1` are byte-for-byte identical.
  *
  * Pass `--require-sibling` in CI so a missing sibling checkout fails closed
  * (`unverifiable`, exit 1) instead of reporting `absent` and exiting 0.
@@ -34,7 +35,7 @@ import { existsSync, readdirSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { formatUsage, wantsHelp } from "./usage.mjs";
-import { withoutComments } from "./check-schema-parity.mjs";
+import { rustConstant, withoutComments } from "./check-schema-parity.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -68,6 +69,14 @@ export const DC_STORE_WORKBENCH_REL = path.join(
   "workbench",
   "mod.rs",
 );
+export const DC_STORE_LIB_REL = path.join("src-tauri", "vendored", "dc-store", "src", "lib.rs");
+/** DevCouncil's declaration of the schema numbers it owns, taken byte for byte
+ *  from DevCouncil `protocols/schema-versions/v1.json` at the vendored commit. */
+export const SCHEMA_VERSIONS_REL = path.join("protocols", "schema-versions", "v1.json");
+export const INSTALLER_PARITY_RELS = Object.freeze([
+  path.join("distribution", "install.sh"),
+  path.join("distribution", "install.ps1"),
+]);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -1024,6 +1033,70 @@ export function checkSiblingContractParity(repoRoot, siblingRoot, opts = {}) {
 }
 
 /**
+ * Checks sibling repo `distribution/install.sh` and `distribution/install.ps1`
+ * byte-for-byte parity so channel-resolution or security updates cannot drift
+ * between `GitPulse` and `GitPulse-labs`.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingInstallerParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling distribution/install.{sh,ps1}";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const diffs = [];
+  for (const rel of INSTALLER_PARITY_RELS) {
+    const posixRel = rel.replace(/\\/g, "/");
+    const ours = path.join(repoRoot, rel);
+    const theirs = path.join(siblingRoot, rel);
+    if (!existsSync(ours)) {
+      missing.push(`${posixRel} (local)`);
+      continue;
+    }
+    if (!existsSync(theirs)) {
+      missing.push(`${posixRel} (sibling)`);
+      continue;
+    }
+    const ourBytes = readFileSync(ours);
+    const theirBytes = readFileSync(theirs);
+    if (!ourBytes.equals(theirBytes)) {
+      diffs.push(`${posixRel} (${sha256Hex(ourBytes).slice(0, 12)} vs ${sha256Hex(theirBytes).slice(0, 12)})`);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `missing installer file(s): ${missing.join(", ")}`,
+    };
+  }
+  if (diffs.length > 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `differs from ${siblingRoot}: ${diffs.join("; ")}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${INSTALLER_PARITY_RELS.length} installer scripts identical to ${siblingRoot}`,
+  };
+}
+
+/**
  * Checks shared Svelte components between `repoRoot` and `siblingRoot` against
  * `contracts/svelte-parity-allowlist.json`.
  * @param {string} repoRoot
@@ -1096,22 +1169,6 @@ export function checkSharedSvelteParity(repoRoot, siblingRoot, opts = {}) {
 }
 
 /**
- * Compares two `major.minor.patch` semver strings.
- * @param {string} a
- * @param {string} b
- * @returns {number}
- */
-function compareSemver(a, b) {
-  const pa = a.split(".").map((n) => Number.parseInt(n, 10));
-  const pb = b.split(".").map((n) => Number.parseInt(n, 10));
-  for (let i = 0; i < 3; i++) {
-    const diff = (pa[i] ?? 0) - (pb[i] ?? 0);
-    if (diff !== 0) return diff;
-  }
-  return 0;
-}
-
-/**
  * Reads vendored `dc-store` Cargo.toml `version` and `WORKBENCH_SCHEMA`.
  * @param {string} repoRoot
  * @returns {{ present: false } | { present: true, version: string | null, workbenchSchema: number | null }}
@@ -1139,36 +1196,76 @@ export function readDcStoreInfo(repoRoot) {
 }
 
 /**
- * Verifies local vendored `dc-store` bumps its crate version when `WORKBENCH_SCHEMA` advances.
- * Schema 17 shipped as `0.2.5`; schema 19+ must be at least `0.2.6`.
+ * The vendored `dc-store` constants, and the key in DevCouncil's
+ * `schema-versions/v1.json` `dc_store` group that declares each.
+ */
+const DC_STORE_DECLARED_CONSTANTS = Object.freeze([
+  { rel: DC_STORE_LIB_REL, constant: "SCHEMA_VERSION", key: "schema_version" },
+  { rel: DC_STORE_WORKBENCH_REL, constant: "WORKBENCH_SCHEMA", key: "workbench_schema" },
+]);
+
+/**
+ * Verifies the vendored `dc-store` schema constants equal the numbers DevCouncil
+ * declares for them in `protocols/schema-versions/v1.json`.
+ *
+ * DevCouncil versions the dc-store schema by these constants and records them in
+ * that file; every crate in its workspace keeps the workspace version (0.2.5 at
+ * schema 12 / workbench 20), so the crate version says nothing about the schema
+ * and plays no part here. A declaration or constant that cannot be read is
+ * `unverifiable`, never a match; `absent` only when this edition carries neither
+ * the vendored crate nor the declaration.
  * @param {string} repoRoot
  * @returns {Row}
  */
 export function checkLocalDcStoreSchemaVersion(repoRoot) {
-  const reader = "Vendored dc-store schema vs Cargo.toml version";
-  const info = readDcStoreInfo(repoRoot);
-  if (!info.present) {
-    return { reader, verdict: "absent", detail: "vendored dc-store not present" };
+  const reader = "Vendored dc-store constants vs schema-versions/v1.json";
+  const crateDir = path.join(repoRoot, path.dirname(DC_STORE_CARGO_REL));
+  const manifestPath = path.join(repoRoot, SCHEMA_VERSIONS_REL);
+  if (!existsSync(crateDir) && !existsSync(manifestPath)) {
+    return { reader, verdict: "absent", detail: `neither vendored dc-store nor ${SCHEMA_VERSIONS_REL} present` };
   }
-  if (!info.version || info.workbenchSchema === null) {
-    return {
-      reader,
-      verdict: "unverifiable",
-      detail: `could not read dc-store version (${info.version ?? "missing"}) or WORKBENCH_SCHEMA (${info.workbenchSchema ?? "missing"})`,
-    };
+
+  /** @type {Record<string, unknown>} */
+  let declared;
+  try {
+    declared = JSON.parse(readFileSync(manifestPath, "utf8"))?.dc_store ?? {};
+  } catch (error) {
+    const reason = error instanceof Error ? error.message : String(error);
+    return { reader, verdict: "unverifiable", detail: `cannot read ${SCHEMA_VERSIONS_REL}: ${reason}` };
   }
-  if (info.workbenchSchema >= 19 && compareSemver(info.version, "0.2.6") < 0) {
+
+  const mismatches = [];
+  const readings = [];
+  for (const { rel, constant, key } of DC_STORE_DECLARED_CONSTANTS) {
+    const expected = declared[key];
+    if (!Number.isSafeInteger(expected)) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: `${SCHEMA_VERSIONS_REL} declares no integer dc_store.${key} (found ${JSON.stringify(expected)})`,
+      };
+    }
+    const file = path.join(repoRoot, rel);
+    const actual = existsSync(file) ? rustConstant(readFileSync(file, "utf8"), constant) : null;
+    if (actual === null) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: `could not read pub const ${constant} from ${rel.split(path.sep).join("/")}`,
+      };
+    }
+    readings.push(`${constant}=${actual}`);
+    if (actual !== expected) mismatches.push(`${constant}=${actual}, but ${SCHEMA_VERSIONS_REL} declares ${expected}`);
+  }
+
+  if (mismatches.length > 0) {
     return {
       reader,
       verdict: "stale",
-      detail: `WORKBENCH_SCHEMA=${info.workbenchSchema} requires dc-store version >= 0.2.6 (found ${info.version}); bump Cargo.toml when WORKBENCH_SCHEMA changes`,
+      detail: `${mismatches.join("; ")}; re-vendor dc-store and take DevCouncil's schema-versions/v1.json from the same commit`,
     };
   }
-  return {
-    reader,
-    verdict: "match",
-    detail: `WORKBENCH_SCHEMA=${info.workbenchSchema}, dc-store v${info.version}`,
-  };
+  return { reader, verdict: "match", detail: `${readings.join(", ")}, as DevCouncil declares` };
 }
 
 /**
@@ -1307,6 +1404,7 @@ export function collect(opts = {}) {
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
       rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -1320,6 +1418,7 @@ export function collect(opts = {}) {
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
     checkLabsDenylistCoverage(repoRoot, siblingRoot, { requireSibling }),
     checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };

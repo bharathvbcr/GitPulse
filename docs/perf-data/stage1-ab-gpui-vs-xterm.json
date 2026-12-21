@@ -1,0 +1,1249 @@
+{
+  "schema_version": 1,
+  "benchmark": "stage1-ab-gpui-vs-xterm-webgl",
+  "generated_at": "2026-12-21T05:16:41.726Z",
+  "platform": "linux",
+  "arch": "x64",
+  "build_profile": "release",
+  "display_surface": "linux-x11",
+  "headless": false,
+  "live_display_verified": true,
+  "ptyd_protocol": 6,
+  "gpui_version": "0.3.0",
+  "runs_per_arm": 7,
+  "modes": [
+    "redraw",
+    "flood",
+    "idle"
+  ],
+  "arms": [
+    "gpui",
+    "xterm-webgl"
+  ],
+  "summary": {
+    "redraw_frame_p95_ms": {
+      "gpui": {
+        "n": 7,
+        "min": 48.34,
+        "p25": 48.38,
+        "median": 48.43,
+        "p75": 48.51,
+        "iqr": 0.13,
+        "p95": 48.568,
+        "max": 48.58
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 27,
+        "p25": 28,
+        "median": 28,
+        "p75": 31.5,
+        "iqr": 3.5,
+        "p95": 34,
+        "max": 34
+      }
+    },
+    "redraw_dropped_frame_fraction": {
+      "gpui": {
+        "n": 7,
+        "min": 0,
+        "p25": 0,
+        "median": 0,
+        "p75": 0,
+        "iqr": 0,
+        "p95": 0,
+        "max": 0
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 0.1001,
+        "p25": 0.1263,
+        "median": 0.1464,
+        "p75": 0.196,
+        "iqr": 0.0696,
+        "p95": 0.2597,
+        "max": 0.2813
+      }
+    },
+    "redraw_dsr_p95_ms": {
+      "gpui": {
+        "n": 7,
+        "min": 3.3618,
+        "p25": 3.468,
+        "median": 4.1619,
+        "p75": 4.7096,
+        "iqr": 1.2416,
+        "p95": 5.4945,
+        "max": 5.6663
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 27.6561,
+        "p25": 28.6839,
+        "median": 31.2342,
+        "p75": 34.8928,
+        "iqr": 6.2089,
+        "p95": 151.4874,
+        "max": 201.3631
+      }
+    },
+    "redraw_main_thread_cpu_s": {
+      "gpui": {
+        "n": 7,
+        "min": 1.27,
+        "p25": 1.285,
+        "median": 1.3,
+        "p75": 1.345,
+        "iqr": 0.06,
+        "p95": 1.49,
+        "max": 1.55
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 5.07,
+        "p25": 5.15,
+        "median": 5.25,
+        "p75": 5.475,
+        "iqr": 0.325,
+        "p95": 5.638,
+        "max": 5.68
+      }
+    },
+    "flood_mb_per_s": {
+      "gpui": {
+        "n": 7,
+        "min": 6.938,
+        "p25": 7.3779,
+        "median": 7.4029,
+        "p75": 7.4984,
+        "iqr": 0.1205,
+        "p95": 7.5405,
+        "max": 7.5584
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 5.2301,
+        "p25": 5.273,
+        "median": 5.2868,
+        "p75": 5.3305,
+        "iqr": 0.0575,
+        "p95": 5.4261,
+        "max": 5.4492
+      }
+    },
+    "flood_dsr_p95_ms": {
+      "gpui": {
+        "n": 7,
+        "min": 4.1888,
+        "p25": 6.7566,
+        "median": 8.553,
+        "p75": 9.7171,
+        "iqr": 2.9605,
+        "p95": 12.1293,
+        "max": 12.8873
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 0.4008,
+        "p25": 3.8057,
+        "median": 41.3936,
+        "p75": 46.3259,
+        "iqr": 42.5202,
+        "p95": 54.6145,
+        "max": 56.8413
+      }
+    },
+    "rss_mib": {
+      "gpui": {
+        "n": 7,
+        "min": 145.1367,
+        "p25": 145.2461,
+        "median": 145.2852,
+        "p75": 145.5606,
+        "iqr": 0.3144,
+        "p95": 145.6926,
+        "max": 145.7031
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 339.0547,
+        "p25": 341.6582,
+        "median": 344.168,
+        "p75": 346.0391,
+        "iqr": 4.3809,
+        "p95": 347.311,
+        "max": 347.7188
+      }
+    },
+    "idle_cpu_pct": {
+      "gpui": {
+        "n": 7,
+        "min": 1.9655,
+        "p25": 2.0318,
+        "median": 2.0652,
+        "p75": 2.1485,
+        "iqr": 0.1166,
+        "p95": 2.329,
+        "max": 2.3993
+      },
+      "xterm-webgl": {
+        "n": 7,
+        "min": 15.9542,
+        "p25": 16.026,
+        "median": 16.0543,
+        "p75": 16.1772,
+        "iqr": 0.1511,
+        "p95": 16.3724,
+        "max": 16.4213
+      }
+    }
+  },
+  "verdict": {
+    "status": "fail",
+    "decided": true,
+    "passed": false,
+    "reasons": [
+      "GPUI redraw frame p95 (48.43 ms) exceeds xterm-webgl (28.00 ms) by >5%"
+    ],
+    "comparisons": {
+      "redraw_frame_p95_ms": {
+        "gpui_median": 48.43,
+        "xterm_webgl_median": 28,
+        "ratio": 1.7296
+      },
+      "redraw_dropped_frame_fraction": {
+        "gpui_median": 0,
+        "xterm_webgl_median": 0.1464,
+        "ratio": 0
+      },
+      "redraw_dsr_p95_ms": {
+        "gpui_median": 4.1619,
+        "xterm_webgl_median": 31.2342,
+        "ratio": 0.1332
+      },
+      "redraw_main_thread_cpu_s": {
+        "gpui_median": 1.3,
+        "xterm_webgl_median": 5.25,
+        "ratio": 0.2476
+      },
+      "flood_mb_per_s": {
+        "gpui_median": 7.4029,
+        "xterm_webgl_median": 5.2868,
+        "ratio": 1.4003
+      },
+      "flood_dsr_p95_ms": {
+        "gpui_median": 8.553,
+        "xterm_webgl_median": 41.3936,
+        "ratio": 0.2066
+      },
+      "rss_mib": {
+        "gpui_median": 145.2852,
+        "xterm_webgl_median": 344.168,
+        "ratio": 0.4221
+      },
+      "idle_cpu_pct": {
+        "gpui_median": 2.0652,
+        "xterm_webgl_median": 16.0543,
+        "ratio": 0.1286
+      }
+    }
+  },
+  "gpui_tradeoffs": {
+    "strengths": [
+      "No webview workarounds: native Metal/Vulkan rendering eliminates WKWebView/WebKit process crashes, WebGL context eviction under multi-pane GPU slot pressure, and DOM/canvas fallback churn.",
+      "No JSON IPC round-trip: connects directly to waylode-ptyd PROTOCOL = 6 over a binary Unix domain socket (raw payloads, no base64, no Tauri IPC bridge or JS main-thread marshaling).",
+      "Path to remove the vendored Tauri fork: decoupling the terminal renderer from WKWebView removes the primary driver of custom Tauri/WebKit patches.",
+      "Lower baseline RSS and idle CPU: avoids hosting a separate WebContent process with Svelte, @xterm/xterm, and WebGL glyph atlases per window."
+    ],
+    "weaknesses": [
+      "Manual AccessKit accessibility wiring: GPUI exposes low-level Element::a11y_role/write_a11y_info hooks without a built-in terminal screen-reader model, making VoiceOver/NVDA/Orca support our maintenance burden.",
+      "Manual EntityInputHandler IME composition wiring: preedit marking, range replacement, and CJK/dead-key edge cases across macOS/Linux/Windows must be implemented and maintained by hand.",
+      "Missing webview and Mermaid or Markdown libraries: extending GPUI beyond the terminal pane would lose mature web libraries (Mermaid, Markdown/KaTeX, CSS layout, Playwright harnesses).",
+      "Loss of shared packages/waylode-core TypeScript used by the mobile app: non-terminal GPUI rewrites would split or duplicate domain logic shared with the mobile client.",
+      "Pre-1.0 API churn: gpui = \"=0.3.0\" breaks source compatibility across minor releases and carries no formal MSRV guarantee.",
+      "Windows waylode-ptyd transport gap: waylode-ptyd uses Unix domain sockets on main; Windows ConPTY named-pipe daemon transport is not yet shipped and is out of scope for Stage 1."
+    ]
+  },
+  "runs": [
+    {
+      "at": "2026-12-21T05:03:29.939Z",
+      "iteration": 1,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 89104,
+      "wall_s": 14.989,
+      "main_thread_cpu_s": 1.3,
+      "process_cpu_s": 11.69,
+      "rss_mib": 145.668,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.8335,
+      "dsr_p95_ms": 3.4824,
+      "frame_intervals": 314,
+      "frame_period_ms": 47.98,
+      "frame_p50_ms": 48,
+      "frame_p95_ms": 48.54,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 1.27,
+        "load_end": 0.91,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:03:48.372Z",
+      "iteration": 1,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 89374,
+      "wall_s": 15.0097,
+      "main_thread_cpu_s": 5.68,
+      "process_cpu_s": 36.98,
+      "rss_mib": 346.3594,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 17.5561,
+      "dsr_p95_ms": 201.3631,
+      "frame_intervals": 756,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 19,
+      "frame_p95_ms": 28,
+      "dropped_frame_fraction": 0.1257,
+      "host": {
+        "load_start": 0.91,
+        "load_end": 1.54,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:03:55.455Z",
+      "iteration": 1,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 89448,
+      "wall_s": 6.7541,
+      "main_thread_cpu_s": 1.12,
+      "process_cpu_s": 7.15,
+      "rss_mib": 162.9414,
+      "bytes": 52428810,
+      "mb_per_s": 7.4029,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 8.553,
+      "dsr_p95_ms": 8.553,
+      "host": {
+        "load_start": 1.54,
+        "load_end": 2.38,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:04:06.363Z",
+      "iteration": 1,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 89591,
+      "wall_s": 9.4878,
+      "main_thread_cpu_s": 5.19,
+      "process_cpu_s": 19.27,
+      "rss_mib": 389.8984,
+      "bytes": 52428810,
+      "mb_per_s": 5.2699,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 49.4186,
+      "dsr_p95_ms": 49.4186,
+      "host": {
+        "load_start": 2.38,
+        "load_end": 3.69,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:04:36.694Z",
+      "iteration": 1,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 89671,
+      "wall_s": 30.0211,
+      "main_thread_cpu_s": 0.48,
+      "process_cpu_s": 0.65,
+      "rss_mib": 142.4063,
+      "idle_cpu_pct": 2.1651,
+      "host": {
+        "load_start": 3.69,
+        "load_end": 2.24,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:05:08.144Z",
+      "iteration": 1,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 89945,
+      "wall_s": 30.022,
+      "main_thread_cpu_s": 1.2,
+      "process_cpu_s": 4.93,
+      "rss_mib": 337.8242,
+      "idle_cpu_pct": 16.4213,
+      "host": {
+        "load_start": 2.24,
+        "load_end": 1.91,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:05:26.622Z",
+      "iteration": 2,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 90112,
+      "wall_s": 15.0005,
+      "main_thread_cpu_s": 5.07,
+      "process_cpu_s": 38.89,
+      "rss_mib": 339.4922,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 19.8394,
+      "dsr_p95_ms": 29.3861,
+      "frame_intervals": 804,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 18,
+      "frame_p95_ms": 28,
+      "dropped_frame_fraction": 0.1269,
+      "host": {
+        "load_start": 1.91,
+        "load_end": 2.45,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:05:43.898Z",
+      "iteration": 2,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 90187,
+      "wall_s": 14.99,
+      "main_thread_cpu_s": 1.27,
+      "process_cpu_s": 11.34,
+      "rss_mib": 145.2656,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.9407,
+      "dsr_p95_ms": 5.0935,
+      "frame_intervals": 312,
+      "frame_period_ms": 47.99,
+      "frame_p50_ms": 47.99,
+      "frame_p95_ms": 48.43,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 2.45,
+        "load_end": 2.33,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:05:54.425Z",
+      "iteration": 2,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 90334,
+      "wall_s": 9.1756,
+      "main_thread_cpu_s": 5.09,
+      "process_cpu_s": 18.39,
+      "rss_mib": 388.0664,
+      "bytes": 52428810,
+      "mb_per_s": 5.4492,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 43.2331,
+      "dsr_p95_ms": 43.2331,
+      "host": {
+        "load_start": 2.55,
+        "load_end": 3.55,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:06:01.537Z",
+      "iteration": 2,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 90409,
+      "wall_s": 6.7735,
+      "main_thread_cpu_s": 1.14,
+      "process_cpu_s": 7.16,
+      "rss_mib": 165.7695,
+      "bytes": 52428810,
+      "mb_per_s": 7.3817,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 8.2055,
+      "dsr_p95_ms": 8.2055,
+      "host": {
+        "load_start": 3.55,
+        "load_end": 3.59,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:06:32.981Z",
+      "iteration": 2,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 90554,
+      "wall_s": 30.0234,
+      "main_thread_cpu_s": 1.21,
+      "process_cpu_s": 4.79,
+      "rss_mib": 338.0508,
+      "idle_cpu_pct": 15.9542,
+      "host": {
+        "load_start": 3.59,
+        "load_end": 2.17,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:07:03.327Z",
+      "iteration": 2,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 90634,
+      "wall_s": 30.0087,
+      "main_thread_cpu_s": 0.5,
+      "process_cpu_s": 0.72,
+      "rss_mib": 142.3672,
+      "idle_cpu_pct": 2.3993,
+      "host": {
+        "load_start": 2.17,
+        "load_end": 1.32,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:07:20.694Z",
+      "iteration": 3,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 90695,
+      "wall_s": 14.9912,
+      "main_thread_cpu_s": 1.55,
+      "process_cpu_s": 12.32,
+      "rss_mib": 145.2852,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.9206,
+      "dsr_p95_ms": 3.3618,
+      "frame_intervals": 311,
+      "frame_period_ms": 47.96,
+      "frame_p50_ms": 47.99,
+      "frame_p95_ms": 48.42,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 1.32,
+        "load_end": 1.14,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:07:39.223Z",
+      "iteration": 3,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 90855,
+      "wall_s": 15.0007,
+      "main_thread_cpu_s": 5.15,
+      "process_cpu_s": 38.05,
+      "rss_mib": 347.7188,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 16.9929,
+      "dsr_p95_ms": 27.6561,
+      "frame_intervals": 806,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 19,
+      "frame_p95_ms": 28,
+      "dropped_frame_fraction": 0.1464,
+      "host": {
+        "load_start": 1.14,
+        "load_end": 1.88,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:07:46.267Z",
+      "iteration": 3,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 91038,
+      "wall_s": 6.7806,
+      "main_thread_cpu_s": 1.14,
+      "process_cpu_s": 7.09,
+      "rss_mib": 166.3164,
+      "bytes": 52428810,
+      "mb_per_s": 7.374,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 12.8873,
+      "dsr_p95_ms": 12.8873,
+      "host": {
+        "load_start": 1.81,
+        "load_end": 2.31,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:07:57.172Z",
+      "iteration": 3,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 91183,
+      "wall_s": 9.4576,
+      "main_thread_cpu_s": 5.32,
+      "process_cpu_s": 19.45,
+      "rss_mib": 396.7188,
+      "bytes": 52428810,
+      "mb_per_s": 5.2868,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 6.3874,
+      "dsr_p95_ms": 6.3874,
+      "host": {
+        "load_start": 2.31,
+        "load_end": 2.88,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:08:27.477Z",
+      "iteration": 3,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 91260,
+      "wall_s": 30.0223,
+      "main_thread_cpu_s": 0.43,
+      "process_cpu_s": 0.6,
+      "rss_mib": 142.6602,
+      "idle_cpu_pct": 1.9985,
+      "host": {
+        "load_start": 2.88,
+        "load_end": 1.75,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:08:58.909Z",
+      "iteration": 3,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 91409,
+      "wall_s": 30.0231,
+      "main_thread_cpu_s": 1.23,
+      "process_cpu_s": 4.82,
+      "rss_mib": 335.1094,
+      "idle_cpu_pct": 16.0543,
+      "host": {
+        "load_start": 1.75,
+        "load_end": 1.06,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:09:17.471Z",
+      "iteration": 4,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 91580,
+      "wall_s": 15.0097,
+      "main_thread_cpu_s": 5.25,
+      "process_cpu_s": 39.46,
+      "rss_mib": 343.8242,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 18.6768,
+      "dsr_p95_ms": 31.2342,
+      "frame_intervals": 750,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 19,
+      "frame_p95_ms": 34,
+      "dropped_frame_fraction": 0.2093,
+      "host": {
+        "load_start": 1.29,
+        "load_end": 2.23,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:09:34.767Z",
+      "iteration": 4,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 91657,
+      "wall_s": 14.9903,
+      "main_thread_cpu_s": 1.3,
+      "process_cpu_s": 10.85,
+      "rss_mib": 145.4531,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.8807,
+      "dsr_p95_ms": 3.4536,
+      "frame_intervals": 312,
+      "frame_period_ms": 48,
+      "frame_p50_ms": 47.99,
+      "frame_p95_ms": 48.34,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 2.23,
+        "load_end": 1.67,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:09:45.559Z",
+      "iteration": 4,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 91803,
+      "wall_s": 9.3073,
+      "main_thread_cpu_s": 5.21,
+      "process_cpu_s": 18.95,
+      "rss_mib": 397.9961,
+      "bytes": 52428810,
+      "mb_per_s": 5.3721,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 56.8413,
+      "dsr_p95_ms": 56.8413,
+      "host": {
+        "load_start": 1.67,
+        "load_end": 2.5,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:09:52.422Z",
+      "iteration": 4,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 91878,
+      "wall_s": 6.6151,
+      "main_thread_cpu_s": 1.1,
+      "process_cpu_s": 6.96,
+      "rss_mib": 165.3672,
+      "bytes": 52428810,
+      "mb_per_s": 7.5584,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 10.3605,
+      "dsr_p95_ms": 10.3605,
+      "host": {
+        "load_start": 2.5,
+        "load_end": 2.78,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:10:23.848Z",
+      "iteration": 4,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 92024,
+      "wall_s": 30.0153,
+      "main_thread_cpu_s": 1.26,
+      "process_cpu_s": 4.88,
+      "rss_mib": 332.4492,
+      "idle_cpu_pct": 16.2584,
+      "host": {
+        "load_start": 2.78,
+        "load_end": 1.68,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:10:54.171Z",
+      "iteration": 4,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 92101,
+      "wall_s": 30.0222,
+      "main_thread_cpu_s": 0.45,
+      "process_cpu_s": 0.64,
+      "rss_mib": 141.9102,
+      "idle_cpu_pct": 2.1318,
+      "host": {
+        "load_start": 1.68,
+        "load_end": 1.02,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:11:11.399Z",
+      "iteration": 5,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 92282,
+      "wall_s": 14.9892,
+      "main_thread_cpu_s": 1.35,
+      "process_cpu_s": 11.84,
+      "rss_mib": 145.7031,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.9464,
+      "dsr_p95_ms": 4.3257,
+      "frame_intervals": 312,
+      "frame_period_ms": 48.01,
+      "frame_p50_ms": 48,
+      "frame_p95_ms": 48.48,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 1.02,
+        "load_end": 0.95,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:11:30.621Z",
+      "iteration": 5,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 92432,
+      "wall_s": 15.018,
+      "main_thread_cpu_s": 5.54,
+      "process_cpu_s": 38.96,
+      "rss_mib": 345.7188,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 19.4894,
+      "dsr_p95_ms": 27.9817,
+      "frame_intervals": 783,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 19,
+      "frame_p95_ms": 29,
+      "dropped_frame_fraction": 0.1826,
+      "host": {
+        "load_start": 0.95,
+        "load_end": 1.27,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:11:37.602Z",
+      "iteration": 5,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 92505,
+      "wall_s": 6.6684,
+      "main_thread_cpu_s": 1.1,
+      "process_cpu_s": 7.01,
+      "rss_mib": 166.0508,
+      "bytes": 52428810,
+      "mb_per_s": 7.498,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 9.0737,
+      "dsr_p95_ms": 9.0737,
+      "host": {
+        "load_start": 1.27,
+        "load_end": 1.4,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:11:48.487Z",
+      "iteration": 5,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 92650,
+      "wall_s": 9.4765,
+      "main_thread_cpu_s": 5.36,
+      "process_cpu_s": 19.37,
+      "rss_mib": 388.1367,
+      "bytes": 52428810,
+      "mb_per_s": 5.2762,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.4008,
+      "dsr_p95_ms": 0.4008,
+      "host": {
+        "load_start": 1.4,
+        "load_end": 2.36,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:12:18.805Z",
+      "iteration": 5,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 92723,
+      "wall_s": 30.0224,
+      "main_thread_cpu_s": 0.44,
+      "process_cpu_s": 0.62,
+      "rss_mib": 142.8438,
+      "idle_cpu_pct": 2.0651,
+      "host": {
+        "load_start": 2.36,
+        "load_end": 1.43,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:12:50.229Z",
+      "iteration": 5,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 92872,
+      "wall_s": 30.023,
+      "main_thread_cpu_s": 1.22,
+      "process_cpu_s": 4.81,
+      "rss_mib": 332.9258,
+      "idle_cpu_pct": 16.0211,
+      "host": {
+        "load_start": 1.43,
+        "load_end": 1.25,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:13:08.796Z",
+      "iteration": 6,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 93042,
+      "wall_s": 15.0026,
+      "main_thread_cpu_s": 5.15,
+      "process_cpu_s": 38.65,
+      "rss_mib": 344.168,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 20.5916,
+      "dsr_p95_ms": 34.6749,
+      "frame_intervals": 819,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 18,
+      "frame_p95_ms": 27,
+      "dropped_frame_fraction": 0.1001,
+      "host": {
+        "load_start": 1.25,
+        "load_end": 1.61,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:13:26.091Z",
+      "iteration": 6,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 93116,
+      "wall_s": 14.9891,
+      "main_thread_cpu_s": 1.34,
+      "process_cpu_s": 11.89,
+      "rss_mib": 145.1367,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 1.009,
+      "dsr_p95_ms": 4.1619,
+      "frame_intervals": 311,
+      "frame_period_ms": 48,
+      "frame_p50_ms": 47.99,
+      "frame_p95_ms": 48.58,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 1.61,
+        "load_end": 1.82,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:13:37.195Z",
+      "iteration": 6,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 93263,
+      "wall_s": 9.5601,
+      "main_thread_cpu_s": 5.39,
+      "process_cpu_s": 19.88,
+      "rss_mib": 393.8398,
+      "bytes": 52428810,
+      "mb_per_s": 5.2301,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 1.224,
+      "dsr_p95_ms": 1.224,
+      "host": {
+        "load_start": 1.82,
+        "load_end": 2.61,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:13:44.628Z",
+      "iteration": 6,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 93339,
+      "wall_s": 7.2067,
+      "main_thread_cpu_s": 1.17,
+      "process_cpu_s": 7.4,
+      "rss_mib": 166.3945,
+      "bytes": 52428810,
+      "mb_per_s": 6.938,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 4.1888,
+      "dsr_p95_ms": 4.1888,
+      "host": {
+        "load_start": 2.61,
+        "load_end": 3.6,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:14:16.065Z",
+      "iteration": 6,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 93481,
+      "wall_s": 30.0076,
+      "main_thread_cpu_s": 1.25,
+      "process_cpu_s": 4.83,
+      "rss_mib": 326.6797,
+      "idle_cpu_pct": 16.0959,
+      "host": {
+        "load_start": 3.6,
+        "load_end": 2.18,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:14:46.383Z",
+      "iteration": 6,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 93683,
+      "wall_s": 30.0219,
+      "main_thread_cpu_s": 0.44,
+      "process_cpu_s": 0.62,
+      "rss_mib": 141.9844,
+      "idle_cpu_pct": 2.0652,
+      "host": {
+        "load_start": 2.18,
+        "load_end": 1.32,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:15:03.619Z",
+      "iteration": 7,
+      "mode": "redraw",
+      "arm": "gpui",
+      "renderer_pid": 93743,
+      "wall_s": 14.9885,
+      "main_thread_cpu_s": 1.27,
+      "process_cpu_s": 11.8,
+      "rss_mib": 145.2266,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 0.9821,
+      "dsr_p95_ms": 5.6663,
+      "frame_intervals": 311,
+      "frame_period_ms": 48,
+      "frame_p50_ms": 47.99,
+      "frame_p95_ms": 48.34,
+      "dropped_frame_fraction": 0,
+      "host": {
+        "load_start": 1.32,
+        "load_end": 1.56,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:15:22.058Z",
+      "iteration": 7,
+      "mode": "redraw",
+      "arm": "xterm-webgl",
+      "renderer_pid": 93888,
+      "wall_s": 15.0055,
+      "main_thread_cpu_s": 5.41,
+      "process_cpu_s": 39.2,
+      "rss_mib": 339.0547,
+      "cols": 80,
+      "rows": 24,
+      "hz": 60,
+      "frames_written": 900,
+      "frames_skipped": 0,
+      "bytes": 2464932,
+      "dsr_n": 60,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 20.283,
+      "dsr_p95_ms": 35.1108,
+      "frame_intervals": 718,
+      "frame_period_ms": 16,
+      "frame_p50_ms": 20,
+      "frame_p95_ms": 34,
+      "dropped_frame_fraction": 0.2813,
+      "host": {
+        "load_start": 1.56,
+        "load_end": 2.79,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:15:29.075Z",
+      "iteration": 7,
+      "mode": "flood",
+      "arm": "gpui",
+      "renderer_pid": 93966,
+      "wall_s": 6.6678,
+      "main_thread_cpu_s": 1.13,
+      "process_cpu_s": 7.35,
+      "rss_mib": 166.8008,
+      "bytes": 52428810,
+      "mb_per_s": 7.4988,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 5.3076,
+      "dsr_p95_ms": 5.3076,
+      "host": {
+        "load_start": 2.79,
+        "load_end": 3.05,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:15:39.881Z",
+      "iteration": 7,
+      "mode": "flood",
+      "arm": "xterm-webgl",
+      "renderer_pid": 94110,
+      "wall_s": 9.4537,
+      "main_thread_cpu_s": 5.21,
+      "process_cpu_s": 19.06,
+      "rss_mib": 397.9492,
+      "bytes": 52428810,
+      "mb_per_s": 5.2889,
+      "dsr_n": 1,
+      "dsr_lost": 0,
+      "dsr_p50_ms": 41.3936,
+      "dsr_p95_ms": 41.3936,
+      "host": {
+        "load_start": 3.05,
+        "load_end": 3.74,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:16:10.204Z",
+      "iteration": 7,
+      "mode": "idle",
+      "arm": "gpui",
+      "renderer_pid": 94184,
+      "wall_s": 30.0175,
+      "main_thread_cpu_s": 0.42,
+      "process_cpu_s": 0.59,
+      "rss_mib": 141.8047,
+      "idle_cpu_pct": 1.9655,
+      "host": {
+        "load_start": 3.74,
+        "load_end": 2.26,
+        "cpus": 4
+      }
+    },
+    {
+      "at": "2026-12-21T05:16:41.626Z",
+      "iteration": 7,
+      "mode": "idle",
+      "arm": "xterm-webgl",
+      "renderer_pid": 94333,
+      "wall_s": 30.0044,
+      "main_thread_cpu_s": 1.24,
+      "process_cpu_s": 4.81,
+      "rss_mib": 331.9844,
+      "idle_cpu_pct": 16.031,
+      "host": {
+        "load_start": 2.26,
+        "load_end": 1.37,
+        "cpus": 4
+      }
+    }
+  ]
+}

@@ -66,6 +66,11 @@ on:
         description: 'set-rollout: an integer from 0 to 100'
         required: false
         type: string
+      repo:
+        description: 'Target release repository (defaults to bharathvbcr/waylode-releases; pass bharathvbcr/GitPulse for legacy bridge releases)'
+        required: false
+        default: bharathvbcr/waylode-releases
+        type: string
 
 # One literal group for every manifest write, from every caller: the writes are
 # read-modify-write on three shared files. No github.workflow in the key, or a
@@ -90,7 +95,7 @@ jobs:
     permissions:
       contents: write
     env:
-      GH_REPO: ${{ github.repository }}
+      GH_REPO: ${{ inputs.repo || 'bharathvbcr/waylode-releases' }}
       MANIFEST_ACTION: ${{ inputs.action || 'publish' }}
       MANIFEST_TAG: ${{ inputs.tag || github.event.release.tag_name }}
       MANIFEST_VERSION: ${{ inputs.version }}
@@ -114,11 +119,12 @@ jobs:
 
       - name: Publish The Manifests
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # Scoped release-only token for bharathvbcr/waylode-releases (no write access to GitPulse-labs).
+          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail
-          args=(--action "$MANIFEST_ACTION")
+          args=(--action "$MANIFEST_ACTION" --repo "$GH_REPO")
           if [ -n "$MANIFEST_TAG" ]; then args+=(--tag "$MANIFEST_TAG"); fi
           if [ -n "$MANIFEST_VERSION" ]; then args+=(--version "$MANIFEST_VERSION"); fi
           if [ -n "$MANIFEST_CHANNEL" ]; then args+=(--channel "$MANIFEST_CHANNEL"); fi
@@ -129,7 +135,7 @@ jobs:
       - name: Update Winget And Homebrew Manifests
         if: ${{ env.MANIFEST_ACTION == 'publish' && startsWith(env.MANIFEST_TAG, 'v') }}
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.WAYLODE_RELEASES_TOKEN }}
         shell: bash
         run: |
           set -euo pipefail

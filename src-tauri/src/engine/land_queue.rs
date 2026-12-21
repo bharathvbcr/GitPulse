@@ -34,8 +34,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::engine::conflict_resolver::resolve_conflict_file;
 use crate::engine::git_cli::{
-    git_captured, git_captured_with_alternate_objects, git_spawn_quarantined_streaming,
-    resolve_git_common_dir, without_lazy_fetch,
+    git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
     apply_provenance_trailers, is_full_oid, repo_mutation_lock, CommitSessionContext, GitWriter,
@@ -47,8 +46,7 @@ use crate::engine::land_proposals::{
 };
 use crate::engine::merge_tree::{
     active_commit_hooks, already_covered, checkout_holders_for_target, land_verified,
-    verify_in_scratch_with_free_space_in_slot,
-    verify_in_scratch_with_free_space_in_slot_and_alternates, verify_in_scratch_with_pool_capacity,
+    verify_in_scratch_with_free_space_in_slot_and_alternates,
     verify_in_scratch_with_pool_capacity_and_alternates, CandidateVerifier, HeldReason,
     IntegrateFailure, ScratchReport, DEFAULT_SCRATCH_POOL_CAPACITY,
 };
@@ -615,7 +613,7 @@ pub fn plan_merge_queue_report(
         ..devmap_query::MergeQueuePlanOptions::default()
     };
 
-    let mut report = match devmap_query::plan_merge_queue(&repo, &store, targets, &options) {
+    let report = match devmap_query::plan_merge_queue(&repo, &store, targets, &options) {
         Ok(report) => report,
         Err(err) => devmap_query::MergeQueuePlanReport::degraded(
             targets,
@@ -623,31 +621,6 @@ pub fn plan_merge_queue_report(
             format!("merge-queue planning failed: {err}"),
         ),
     };
-    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse")
-        && options.external_conflicts.is_empty()
-    {
-        match crate::devmap::serve::plan_merge_queue_via_mcp(
-            &repo,
-            targets,
-            options.base_ref.as_deref(),
-            options.limit,
-            options.max_targets,
-            std::time::Duration::from_millis(options.budget_ms),
-        ) {
-            Ok(remote_report) => {
-                report = remote_report;
-            }
-            Err(err) => {
-                let base_reason = report.degraded_reason.unwrap_or_else(|| {
-                    "semantic conflict detection requires tree-sitter parse support".to_string()
-                });
-                report.degraded_reason = Some(format!(
-                    "{base_reason}; devmap-serve MCP delegation failed ({})",
-                    err.into_message()
-                ));
-            }
-        }
-    }
     Ok(report)
 }
 
@@ -874,42 +847,51 @@ pub(crate) fn evaluate_ci_report(
     }
 }
 
+/// Effective per-`(repo, target_branch)` speculative merge-train and lookahead
+/// settings resolved from host `ToolConfig` (for [`LandQueueRegistry::global`])
+/// and trusted `.waylode/ci.toml` `[land_queue]` overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResolvedSpeculativeSettings {
+    pub speculative_train_enabled: bool,
+    pub speculative_train_depth: usize,
+    pub speculative_lookahead: bool,
+}
+
 /// Pre-resolves the DevMap affected-test manifest from `repo` using the changed
-/// files between `base_tip` and `candidate_tip`.
+/// files between `base_tip` and `candidate_tip`. When `quarantine` is `Some`,
+/// reads the diff inside the quarantine object environment without requiring
+/// `candidate_tip` to exist in `<common>/objects`.
 fn pre_resolve_affected_manifest(
     repo: &Path,
     base_tip: &str,
     candidate_tip: &str,
+    quarantine: Option<&QuarantineSession>,
 ) -> crate::ci_local::PreResolvedTestManifest {
-    pre_resolve_affected_manifest_with_alternates(repo, base_tip, candidate_tip, None)
-}
-
-/// Like [`pre_resolve_affected_manifest`], but appends `alternate_objects` to
-/// `GIT_ALTERNATE_OBJECT_DIRECTORIES` so `git diff` can inspect a quarantined
-/// candidate commit without migrating it into the live object database.
-fn pre_resolve_affected_manifest_with_alternates(
-    repo: &Path,
-    base_tip: &str,
-    candidate_tip: &str,
-    alternate_objects: Option<&Path>,
-) -> crate::ci_local::PreResolvedTestManifest {
-    let diff = git_captured_with_alternate_objects(
-        repo,
-        &["diff", "--name-only", base_tip, candidate_tip],
-        alternate_objects,
-    )
-    .and_then(|out| out.require_complete("git diff"));
-    let seeds: Vec<String> = match diff {
-        Ok(out) if out.success => String::from_utf8_lossy(&out.stdout)
-            .lines()
-            .map(str::trim)
-            .filter(|l| !l.is_empty())
-            .map(|l| l.replace('\\', "/"))
-            .collect(),
-        _ => {
-            return crate::ci_local::PreResolvedTestManifest::full_suite(
-                "could not diff base and candidate to seed affected tests",
-            );
+    let seeds: Vec<String> = match quarantine {
+        Some(q) => match q.diff_name_only(base_tip, candidate_tip) {
+            Ok(files) => files,
+            Err(_) => {
+                return crate::ci_local::PreResolvedTestManifest::full_suite(
+                    "could not diff base and candidate in quarantine to seed affected tests",
+                );
+            }
+        },
+        None => {
+            let diff = git_captured(repo, &["diff", "--name-only", base_tip, candidate_tip])
+                .and_then(|out| out.require_complete("git diff"));
+            match diff {
+                Ok(out) if out.success => String::from_utf8_lossy(&out.stdout)
+                    .lines()
+                    .map(str::trim)
+                    .filter(|l| !l.is_empty())
+                    .map(|l| l.replace('\\', "/"))
+                    .collect(),
+                _ => {
+                    return crate::ci_local::PreResolvedTestManifest::full_suite(
+                        "could not diff base and candidate to seed affected tests",
+                    );
+                }
+            }
         }
     };
     if seeds.is_empty() {
@@ -1104,7 +1086,12 @@ pub struct LandQueueRegistry {
     #[cfg(test)]
     free_space_override: Option<FreeSpace>,
     #[cfg(test)]
+    shed_override: Option<Arc<dyn Fn() -> crate::sysload::Shed + Send + Sync>>,
+    #[cfg(test)]
     devmap_scorer: Option<DevMapImpactScorer>,
+    /// When `true` (only on [`LandQueueRegistry::global`]), speculative settings
+    /// read live host `tool_config::land_queue()` without process restart.
+    use_runtime_config: bool,
     closed: AtomicBool,
     inner: Mutex<RegistryInner>,
     #[cfg(test)]
@@ -1118,10 +1105,15 @@ pub struct LandQueueRegistry {
 }
 
 impl LandQueueRegistry {
-    /// Shared global landing queue with default settings.
+    /// Shared global landing queue with default settings and live host/repo
+    /// speculative config resolution.
     pub fn global() -> &'static Arc<LandQueueRegistry> {
         static GLOBAL: OnceLock<Arc<LandQueueRegistry>> = OnceLock::new();
-        GLOBAL.get_or_init(|| Arc::new(Self::new(LandQueueConfig::default())))
+        GLOBAL.get_or_init(|| {
+            let mut reg = Self::new(LandQueueConfig::default());
+            reg.use_runtime_config = true;
+            Arc::new(reg)
+        })
     }
 
     pub fn new(config: LandQueueConfig) -> Self {
@@ -1134,7 +1126,10 @@ impl LandQueueRegistry {
             #[cfg(test)]
             free_space_override: None,
             #[cfg(test)]
+            shed_override: None,
+            #[cfg(test)]
             devmap_scorer: None,
+            use_runtime_config: false,
             closed: AtomicBool::new(false),
             inner: Mutex::new(RegistryInner {
                 lanes: HashMap::new(),
@@ -1290,6 +1285,15 @@ impl LandQueueRegistry {
     #[cfg(test)]
     pub(crate) fn with_free_space(mut self, free_space: FreeSpace) -> Self {
         self.free_space_override = Some(free_space);
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_shed_override<F>(mut self, shed: F) -> Self
+    where
+        F: Fn() -> crate::sysload::Shed + Send + Sync + 'static,
+    {
+        self.shed_override = Some(Arc::new(shed));
         self
     }
 
@@ -1613,7 +1617,7 @@ impl LandQueueRegistry {
             }
             ScratchVerificationPolicy::AcceptNarrowed
             | ScratchVerificationPolicy::PromoteToFullSuite => {
-                pre_resolve_affected_manifest(&req.repo, &actual_tip, &candidate_commit_oid)
+                pre_resolve_affected_manifest(&req.repo, &actual_tip, &candidate_commit_oid, None)
             }
         };
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
@@ -1773,16 +1777,95 @@ impl LandQueueRegistry {
         crate::sysload::free_bytes
     }
 
-    /// Returns `true` when scratch pool capacity, disk headroom, and host CPU
-    /// parallelism allow concurrent scratch worktrees for parallel bisection or
-    /// speculative lookahead. Degrades gracefully to sequential bisection
-    /// whenever any budget check fails.
+    /// Resolves effective speculative merge-train and lookahead settings for
+    /// `(repo, target_branch)`.
+    ///
+    /// For [`LandQueueRegistry::global`], starts from live host settings in
+    /// `tools.json` (`crate::tool_config::land_queue()`) so updates saved via
+    /// IPC apply without restarting the process; for explicit test registries,
+    /// starts from `self.config`. Trusted `.waylode/ci.toml` `[land_queue]`
+    /// overrides apply on top. If `.waylode/ci.toml` exists in an untrusted
+    /// repository or fails to parse, fails closed (`speculative_train_enabled =
+    /// false`, `speculative_train_depth = 1`, `speculative_lookahead = false`).
+    pub fn resolve_speculative_settings(
+        &self,
+        repo: &Path,
+        target_branch: &str,
+    ) -> ResolvedSpeculativeSettings {
+        let mut resolved = if self.use_runtime_config {
+            let host = crate::tool_config::land_queue();
+            ResolvedSpeculativeSettings {
+                speculative_train_enabled: host.speculative_train_enabled,
+                speculative_train_depth: host
+                    .speculative_train_depth
+                    .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH),
+                speculative_lookahead: host.speculative_lookahead,
+            }
+        } else {
+            ResolvedSpeculativeSettings {
+                speculative_train_enabled: self.config.speculative_train_enabled,
+                speculative_train_depth: self
+                    .config
+                    .speculative_train_depth
+                    .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH),
+                speculative_lookahead: self.config.speculative_lookahead,
+            }
+        };
+
+        match crate::ci_local::load_declarative_ci_config(repo) {
+            Ok(Some(ci_cfg)) => {
+                if let Some(lq) = ci_cfg.land_queue {
+                    if let Some(enabled) = lq.speculative_train_enabled {
+                        resolved.speculative_train_enabled = enabled;
+                    }
+                    if let Some(depth) = lq.speculative_train_depth {
+                        resolved.speculative_train_depth =
+                            depth.clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH);
+                    }
+                    if let Some(lookahead) = lq.speculative_lookahead {
+                        resolved.speculative_lookahead = lookahead;
+                    }
+                }
+            }
+            Ok(None) => {}
+            Err(err) => {
+                log::warn!(
+                    target: "land_queue",
+                    "failing closed speculative settings for {} on {}: {}",
+                    repo.display(),
+                    target_branch,
+                    err.message()
+                );
+                resolved.speculative_train_enabled = false;
+                resolved.speculative_train_depth = 1;
+                resolved.speculative_lookahead = false;
+            }
+        }
+
+        resolved.speculative_train_depth = resolved
+            .speculative_train_depth
+            .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH);
+        resolved
+    }
+
+    fn is_load_shedding(&self) -> bool {
+        #[cfg(test)]
+        if let Some(ref override_fn) = self.shed_override {
+            let shed = override_fn();
+            return shed.background || shed.reactive;
+        }
+        crate::engine::process::is_shedding()
+    }
+
+    /// Returns `true` when scratch pool capacity, disk headroom, host load
+    /// governor, and CPU parallelism allow concurrent scratch worktrees for
+    /// parallel bisection or speculative lookahead. Degrades gracefully to
+    /// sequential verification whenever any budget check fails.
     fn can_parallel_bisect(&self, repo: &Path) -> bool {
         if self.config.scratch_pool_capacity < 2 {
             return false;
         }
-        let shed = crate::sysload::shed();
-        if shed.background || shed.reactive {
+        if self.is_load_shedding() {
             return false;
         }
         let cpus = std::thread::available_parallelism()
@@ -1826,7 +1909,7 @@ impl LandQueueRegistry {
             }
             ScratchVerificationPolicy::AcceptNarrowed
             | ScratchVerificationPolicy::PromoteToFullSuite => {
-                pre_resolve_affected_manifest(repo, base_tip, candidate_tip)
+                pre_resolve_affected_manifest(repo, base_tip, candidate_tip, None)
             }
         };
         let runner_fp = crate::ci_local::compute_runner_fingerprint(repo, Some(&manifest));
@@ -1914,7 +1997,8 @@ impl LandQueueRegistry {
         base_tip: &str,
         expected_next_tip: &str,
     ) {
-        if !registry.config.speculative_lookahead || !registry.can_parallel_bisect(repo) {
+        let resolved = registry.resolve_speculative_settings(repo, &lane.key.target_branch);
+        if !resolved.speculative_lookahead || !registry.can_parallel_bisect(repo) {
             return;
         }
         disarm_speculation(lane, true);
@@ -1937,7 +2021,7 @@ impl LandQueueRegistry {
     }
 
     fn maybe_spawn_speculative_worker(registry: &RegistryRef, lane: &Arc<Lane>) {
-        if !registry.config.speculative_lookahead || registry.is_closed() {
+        if registry.is_closed() {
             return;
         }
         let job = {
@@ -1953,7 +2037,8 @@ impl LandQueueRegistry {
         if job.cancel_discard.load(Ordering::Acquire) {
             return;
         }
-        if !registry.can_parallel_bisect(&job.repo) {
+        let resolved = registry.resolve_speculative_settings(&job.repo, &lane.key.target_branch);
+        if !resolved.speculative_lookahead || !registry.can_parallel_bisect(&job.repo) {
             return;
         }
         let max_size = *lane
@@ -2059,10 +2144,12 @@ impl LandQueueRegistry {
             return;
         }
 
-        // Keep `attempt.quarantine` alive through scratch verification and drop
-        // it without calling `pack_and_migrate()` — lookahead only populates the
-        // scoped tree-verdict cache, so speculative objects never touch
-        // `<common>/objects/pack/`.
+        // Keep speculative lookahead objects strictly isolated in the
+        // quarantine directory — never call pack_and_migrate() here because
+        // lookahead only warms the scoped tree verification cache and must
+        // write zero objects into `<common>/objects/pack/`.
+        attempt.quarantine.close_stream();
+
         let candidate_tree_oid = attempt
             .cur_tree_oid
             .clone()
@@ -2075,11 +2162,6 @@ impl LandQueueRegistry {
             return;
         }
 
-        let quarantine_dir = attempt
-            .quarantine
-            .prepare_for_alternate_read()
-            .to_path_buf();
-
         let policy = self
             .config
             .resolve_verification_policy(&job.repo, &lane.key.target_branch);
@@ -2091,14 +2173,12 @@ impl LandQueueRegistry {
                 ))
             }
             ScratchVerificationPolicy::AcceptNarrowed
-            | ScratchVerificationPolicy::PromoteToFullSuite => {
-                pre_resolve_affected_manifest_with_alternates(
-                    &job.repo,
-                    &job.expected_next_tip,
-                    &attempt.cur_tip,
-                    Some(&quarantine_dir),
-                )
-            }
+            | ScratchVerificationPolicy::PromoteToFullSuite => pre_resolve_affected_manifest(
+                &job.repo,
+                &job.expected_next_tip,
+                &attempt.cur_tip,
+                Some(&attempt.quarantine),
+            ),
         };
         let runner_fp = crate::ci_local::compute_runner_fingerprint(&job.repo, Some(&manifest));
         let scoped_cache = {
@@ -2126,11 +2206,11 @@ impl LandQueueRegistry {
         if let Ok(report) = verify_candidate_in_scratch_pooled_with_alternates(
             &job.repo,
             &attempt.cur_tip,
+            Some(attempt.quarantine.path()),
             &mut verifier,
             &mut gate,
             self.effective_free_space(),
             self.config.scratch_pool_capacity,
-            Some(&quarantine_dir),
         ) {
             if is_invalidated(true) {
                 return;
@@ -2146,15 +2226,23 @@ impl LandQueueRegistry {
         drop(attempt.quarantine);
     }
 
-    fn effective_speculative_depth(&self, repo: &Path) -> usize {
-        let (enabled, configured) = self.config.resolve_speculative_train_config(repo);
-        if !enabled || configured <= 1 {
+    /// Computes the active speculative merge-train depth for `(repo,
+    /// target_branch)`, combining resolved host/repository config with host
+    /// load governor shedding and `LOW_DISK_FLOOR` headroom.
+    pub fn effective_speculative_depth(&self, repo: &Path, target_branch: &str) -> usize {
+        let resolved = self.resolve_speculative_settings(repo, target_branch);
+        if !resolved.speculative_train_enabled {
+            return 1;
+        }
+        let configured = resolved
+            .speculative_train_depth
+            .clamp(1, MAX_SPECULATIVE_TRAIN_DEPTH);
+        if configured <= 1 {
             return 1;
         }
         // Bound speculative concurrency under the host load governor so CPU
         // or memory pressure never spawns parallel scratch verifications.
-        let shed = crate::sysload::shed();
-        if shed.background || shed.reactive {
+        if self.is_load_shedding() {
             return 1;
         }
         // Bound speculative scratch worktrees under LOW_DISK_FLOOR.
@@ -2497,8 +2585,9 @@ impl LandQueueRegistry {
         match prepared {
             SpeculativePrepOutcome::Ready(ready) => {
                 let mut ready = *ready;
-                // Fast-path speculative hit: publish directly without rebuilding
-                // or re-verifying!
+                // Fast-path speculative hit: migrate quarantined objects only
+                // now that the front batch has landed cleanly and this
+                // candidate is being promoted for commit.
                 let batch_size = batch.len();
                 let mut final_outcomes: Vec<Option<Result<LandOutcome, LandError>>> =
                     vec![None; batch_size];
@@ -2583,14 +2672,11 @@ impl LandQueueRegistry {
                     return BatchExecutionNext::None;
                 }
 
-                // Migrate the deferred quarantine pack into `<common>/objects/pack/`
-                // only now that `tip_matches` has been confirmed and right before
-                // CAS publication.
-                if let Some(mut quarantine) = ready.quarantine.take() {
-                    if quarantine.pack_and_migrate().is_err() {
-                        return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1);
-                    }
+                if ready.quarantine.pack_and_migrate().is_err() {
+                    drop(ready.quarantine);
+                    return self.execute_batch_with_speculation(reg_ref, lane, batch, 0, 1);
                 }
+                drop(ready.quarantine);
 
                 let publish = self.publish_attempt(
                     &repo,
@@ -2739,7 +2825,7 @@ impl LandQueueRegistry {
         )> = None;
         let mut front_succeeded_cleanly = false;
         let mut front_published_tip: Option<String> = None;
-        let allow_speculation = self.effective_speculative_depth(&repo) > 1
+        let allow_speculation = self.effective_speculative_depth(&repo, &key.target_branch) > 1
             && !batch
                 .iter()
                 .any(|e| e.req.branch_wide_ticket || !e.req.hot_files.is_empty());
@@ -3739,15 +3825,18 @@ impl LandQueueRegistry {
         // `<common>/objects/pack/` only upon promotion in
         // `execute_speculative_or_rebuild` after `tip_matches` succeeds.
         let mut attempt = attempt;
+        // Defer pack_and_migrate() until the front batch lands and this
+        // speculative candidate is promoted for commit. Close the streaming
+        // merge-tree child now so no idle git process sits around while the
+        // front batch finishes, and verify against the quarantine directory as
+        // a temporary alternate ODB.
+        attempt.quarantine.close_stream();
+
         let has_auto_resolved = !attempt.auto_resolved_verdicts.is_empty();
         let candidate_tree_oid = attempt
             .cur_tree_oid
             .clone()
             .or_else(|| attempt.quarantine.tree_of(&attempt.cur_tip).ok());
-        let quarantine_dir = attempt
-            .quarantine
-            .prepare_for_alternate_read()
-            .to_path_buf();
         let mut verified_tip: Option<String> = None;
         let mut verified_tree_oid: Option<String> = None;
         let mut verify_outcome: Option<ScratchVerifyOutcome> = None;
@@ -3771,14 +3860,12 @@ impl LandQueueRegistry {
                     ))
                 }
                 ScratchVerificationPolicy::AcceptNarrowed
-                | ScratchVerificationPolicy::PromoteToFullSuite => {
-                    pre_resolve_affected_manifest_with_alternates(
-                        &repo,
-                        spec_base_tip,
-                        &attempt.cur_tip,
-                        Some(&quarantine_dir),
-                    )
-                }
+                | ScratchVerificationPolicy::PromoteToFullSuite => pre_resolve_affected_manifest(
+                    &repo,
+                    spec_base_tip,
+                    &attempt.cur_tip,
+                    Some(&attempt.quarantine),
+                ),
             };
             let runner_fingerprint =
                 crate::ci_local::compute_runner_fingerprint(&repo, Some(&manifest));
@@ -3815,9 +3902,9 @@ impl LandQueueRegistry {
                     &repo,
                     &attempt.cur_tip,
                     slot_index,
+                    Some(attempt.quarantine.path()),
                     &mut verifier,
                     &mut gate,
-                    Some(&quarantine_dir),
                 ) {
                     Ok(report) => {
                         if report.verified {
@@ -3893,11 +3980,6 @@ impl LandQueueRegistry {
             }
         }
 
-        let quarantine = if attempt.members.is_empty() {
-            None
-        } else {
-            Some(attempt.quarantine)
-        };
         Some(SpeculativePrepared {
             batch,
             base_tip: spec_base_tip.to_string(),
@@ -3912,7 +3994,7 @@ impl LandQueueRegistry {
                 verify_outcome,
                 scratch_note,
                 tree_verify_cache_hits,
-                quarantine,
+                quarantine: attempt.quarantine,
             })),
         })
     }
@@ -5297,7 +5379,7 @@ fn plan_remaining_lanes(
         ..Default::default()
     };
 
-    let mut report = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
+    let report = match devmap_query::plan_merge_queue(repo, &store, &targets, &opts) {
         Ok(report) => report,
         Err(err) => {
             return fifo_fallback(
@@ -5308,45 +5390,6 @@ fn plan_remaining_lanes(
             );
         }
     };
-
-    if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse") {
-        match crate::devmap::serve::plan_merge_queue_via_mcp(
-            repo,
-            &targets,
-            Some(tip),
-            opts.limit,
-            opts.max_targets,
-            std::time::Duration::from_millis(plan_budget_ms),
-        ) {
-            Ok(remote_report) => {
-                // Ensure external_conflicts (which are local to land_queue) are not violated
-                // by any compatible batch returned by devmap-serve.
-                let external_pair_collides = external_conflicts.iter().any(|ec| {
-                    remote_report.compatible_batches.iter().any(|cb| {
-                        cb.targets.iter().any(|t| t == &ec.target_a)
-                            && cb.targets.iter().any(|t| t == &ec.target_b)
-                    })
-                });
-                if external_pair_collides {
-                    report.degraded_reason = Some(
-                        "devmap-serve MCP plan conflicted with local external_conflicts; falling back to FIFO order"
-                            .to_string(),
-                    );
-                } else {
-                    report = remote_report;
-                }
-            }
-            Err(err) => {
-                let base_reason = report.degraded_reason.unwrap_or_else(|| {
-                    "semantic conflict detection requires tree-sitter parse support".to_string()
-                });
-                report.degraded_reason = Some(format!(
-                    "{base_reason}; devmap-serve MCP delegation failed ({})",
-                    err.into_message()
-                ));
-            }
-        }
-    }
 
     plan_batches_from_report(remaining, oid_to_indices, report)
 }
@@ -5693,7 +5736,7 @@ struct PreparedAttempt {
     verify_outcome: Option<ScratchVerifyOutcome>,
     scratch_note: Option<String>,
     tree_verify_cache_hits: usize,
-    quarantine: Option<QuarantineSession>,
+    quarantine: QuarantineSession,
 }
 
 enum SpeculativePrepOutcome {
@@ -5908,10 +5951,11 @@ fn verify_candidate_in_scratch_pooled(
     free_space: FreeSpace,
     pool_capacity: usize,
 ) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_pool_capacity(
+    verify_candidate_in_scratch_pooled_with_alternates(
         repo,
         candidate,
-        Some(verifier),
+        None,
+        verifier,
         gate,
         free_space,
         pool_capacity,
@@ -5921,11 +5965,11 @@ fn verify_candidate_in_scratch_pooled(
 fn verify_candidate_in_scratch_pooled_with_alternates(
     repo: &Path,
     candidate: &str,
+    alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
     free_space: FreeSpace,
     pool_capacity: usize,
-    alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_pool_capacity_and_alternates(
         repo,
@@ -5939,8 +5983,7 @@ fn verify_candidate_in_scratch_pooled_with_alternates(
 }
 
 /// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
-/// against it. A failing verifier is an error (nothing lands); the report says
-/// whether the verifier ran and passed, and carries any cold fallback.
+/// against it.
 fn verify_candidate_in_scratch_in_slot(
     repo: &Path,
     candidate: &str,
@@ -5948,23 +5991,21 @@ fn verify_candidate_in_scratch_in_slot(
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
 ) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_free_space_in_slot(
-        repo,
-        candidate,
-        slot_index,
-        Some(verifier),
-        gate,
-        crate::sysload::free_bytes,
+    verify_candidate_in_scratch_in_slot_with_alternates(
+        repo, candidate, slot_index, None, verifier, gate,
     )
 }
 
+/// Checks the candidate out in scratch slot `slot_index` and runs `verifier`
+/// against it, optionally exposing a temporary quarantine object directory via
+/// `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
 fn verify_candidate_in_scratch_in_slot_with_alternates(
     repo: &Path,
     candidate: &str,
     slot_index: usize,
+    alternate_objects: Option<&Path>,
     verifier: &mut CandidateVerifier<'_>,
     gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
-    alternate_objects: Option<&Path>,
 ) -> Result<ScratchReport, IntegrateFailure> {
     verify_in_scratch_with_free_space_in_slot_and_alternates(
         repo,
@@ -6600,6 +6641,45 @@ impl QuarantineSession {
         })
     }
 
+    fn path(&self) -> &Path {
+        self.quarantine.path()
+    }
+
+    fn close_stream(&mut self) {
+        self.stream.take();
+    }
+
+    fn diff_name_only(
+        &self,
+        base_tip: &str,
+        candidate_tip: &str,
+    ) -> Result<Vec<String>, LandError> {
+        let run = self
+            .quarantine
+            .run(
+                &self.repo,
+                &["diff", "--name-only", base_tip, candidate_tip],
+                self.deadline,
+            )
+            .map_err(|e| LandError::Failed {
+                message: e.to_string(),
+            })?;
+        if !run.success {
+            return Err(LandError::Failed {
+                message: format!(
+                    "quarantined diff --name-only failed: {}",
+                    String::from_utf8_lossy(&run.stderr).trim()
+                ),
+            });
+        }
+        Ok(String::from_utf8_lossy(&run.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(|l| l.replace('\\', "/"))
+            .collect())
+    }
+
     fn commit_exists(&self, oid: &str) -> Result<bool, LandError> {
         let spec = format!("{oid}^{{commit}}");
         let run = self
@@ -6839,15 +6919,6 @@ impl QuarantineSession {
             format!("git merge-tree --stdin exited {code}: {detail}")
         };
         Err(LandError::Failed { message: msg })
-    }
-
-    /// Closes any active `merge-tree --stdin` stream so all loose objects are
-    /// flushed and no spawn-gate permit is held while verifying in scratch,
-    /// returning the quarantine object directory path for
-    /// `GIT_ALTERNATE_OBJECT_DIRECTORIES`.
-    fn prepare_for_alternate_read(&mut self) -> &Path {
-        self.stream.take();
-        self.quarantine.path()
     }
 
     /// Scans loose objects in the quarantine, packs them into one fsynced pack
@@ -11259,7 +11330,7 @@ qa = "require_full_suite"
             caller_2_oid.clone(),
             callee_oid.clone(),
         ];
-        let mut report = devmap_query::plan_merge_queue(
+        let report = devmap_query::plan_merge_queue(
             repo,
             &store,
             &targets,
@@ -11270,22 +11341,32 @@ qa = "require_full_suite"
         )
         .unwrap();
         drop(store);
-        if report.experimental_semantic_conflict_status.as_deref() == Some("degraded_no_parse") {
-            if let Ok(remote_report) = crate::devmap::serve::plan_merge_queue_via_mcp(
-                repo,
-                &targets,
-                Some(&base),
-                devmap_query::DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
-                devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
-                Duration::from_millis(devmap_query::DEFAULT_MERGE_QUEUE_BUDGET_MS),
-            ) {
-                report = remote_report;
-            }
-        }
         assert!(
             report.verified,
             "expected verified planner report, got status={} degraded_reason={:?}",
             report.status, report.degraded_reason
+        );
+        // The planner itself, before any landing, must keep the callee in an earlier
+        // batch than both callers. Waylode links devmap-query without `parse`, so a
+        // touched callee counts as declaration drift and its 1-hop links stay hard
+        // conflicts, never `advisory_links` merged into one batch.
+        assert!(
+            report.advisory_links.is_empty(),
+            "no-parse planner must not soften a touched callee's 1-hop links: {:?}",
+            report.advisory_links
+        );
+        let batch_of = |oid: &str| {
+            report
+                .compatible_batches
+                .iter()
+                .position(|b| b.targets.iter().any(|t| t == oid))
+                .unwrap_or_else(|| panic!("{oid} missing from compatible_batches"))
+        };
+        assert!(
+            batch_of(&callee_oid) < batch_of(&caller_1_oid)
+                && batch_of(&callee_oid) < batch_of(&caller_2_oid),
+            "callee must be planned ahead of both callers: {:?}",
+            report.compatible_batches
         );
         let callee_risk = report
             .targets
@@ -11403,8 +11484,8 @@ qa = "require_full_suite"
                     caller_callee_edges: vec![],
                     merge_tree_paths: vec![],
                     dependency_direction: Some(direction.to_string()),
-                    semantic_interference_findings: vec![],
                 }],
+                advisory_links: vec![],
                 compatible_batches: vec![
                     devmap_query::CompatibleBatch {
                         batch_index: 0,
@@ -11419,7 +11500,6 @@ qa = "require_full_suite"
                         total_risk_score: 73,
                     },
                 ],
-                experimental_semantic_conflict_status: None,
             };
 
             let mut oid_to_indices = HashMap::new();
@@ -12103,7 +12183,7 @@ qa = "require_full_suite"
             ],
         );
         let cli_fixture_db =
-            devmap_extract::paths::store_path(&cli_fixture_dir.path().canonicalize().unwrap());
+            devmap_extract::paths::store_path(cli_fixture_dir.path().canonicalize().unwrap());
 
         let rel_store = devmap_extract::paths::store_path(Path::new("."));
         let rel_store_parent = rel_store.parent().unwrap();
@@ -13953,7 +14033,7 @@ qa = "require_full_suite"
             LandQueueConfig::default().resolve_speculative_train_config(repo),
             (false, 1)
         );
-        assert_eq!(default_reg.effective_speculative_depth(repo), 1);
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 1);
 
         // Once trusted, `.waylode/ci.toml` enables the train at depth 3.
         crate::test_support::trust_repo(repo);
@@ -13961,16 +14041,19 @@ qa = "require_full_suite"
             LandQueueConfig::default().resolve_speculative_train_config(repo),
             (true, 3)
         );
-        assert_eq!(default_reg.effective_speculative_depth(repo), 3);
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 3);
 
-        // Explicit LandQueueConfig takes precedence over `.waylode/ci.toml`.
+        // Trusted `.waylode/ci.toml` overrides `LandQueueConfig` depth (3),
+        // while removing `.waylode/ci.toml` falls back to explicit `LandQueueConfig` (4).
         let mut explicit_reg = LandQueueRegistry::new(LandQueueConfig {
             speculative_train_enabled: true,
             speculative_train_depth: 4,
             ..LandQueueConfig::default()
         });
         explicit_reg.free_space_override = Some(|_| crate::sysload::Reading::Value(u64::MAX));
-        assert_eq!(explicit_reg.effective_speculative_depth(repo), 4);
+        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 3);
+        std::fs::remove_file(repo.join(".waylode/ci.toml")).unwrap();
+        assert_eq!(explicit_reg.effective_speculative_depth(repo, "main"), 4);
 
         // Invalid `.waylode/ci.toml` fails closed to depth 1.
         std::fs::write(
@@ -13982,7 +14065,7 @@ qa = "require_full_suite"
             LandQueueConfig::default().resolve_speculative_train_config(repo),
             (false, 1)
         );
-        assert_eq!(default_reg.effective_speculative_depth(repo), 1);
+        assert_eq!(default_reg.effective_speculative_depth(repo, "main"), 1);
     }
 
     #[test]
@@ -14111,6 +14194,443 @@ qa = "require_full_suite"
             println!(
                 "BENCH n={n:3} | baseline_min={min_base:7.1}ms | spec_min={min_spec:7.1}ms | delta={delta_pct:+6.1}% | noise_floor={noise_floor_pct:5.1}% | spec_hits={max_hits} | fault_isolation_runs={bisect_runs} (linear={linear}) | bisect_depth={bisect_depth}",
                 linear = n + 1
+            );
+        }
+    }
+
+    #[test]
+    fn global_land_queue_resolves_tool_config_and_ci_toml_and_fails_closed_when_untrusted() {
+        let serial = crate::test_support::env::env_serial();
+        let cfg_dir = tempfile::TempDir::new().unwrap();
+        let cfg_path = cfg_dir.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&serial)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // Default posture: speculative train is off, so global_land_queue() reports depth 1.
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1
+        );
+
+        // Saving land_queue.speculative_train_enabled = true through tool_config::save_confirmed
+        // (the same path cmd_tool_config_save uses) updates global_land_queue() without restart.
+        let mut cfg = crate::tool_config::ToolConfig::default();
+        cfg.land_queue.speculative_train_enabled = true;
+        cfg.land_queue.speculative_train_depth = 3;
+        crate::tool_config::save_confirmed(&cfg, &|_, _| true).expect("save tool config");
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            3,
+            "global_land_queue() must observe updated tools.json without process restart"
+        );
+
+        // Reset host config to default (off); verify trusted .waylode/ci.toml can opt in.
+        let def = crate::tool_config::ToolConfig::default();
+        crate::tool_config::save_confirmed(&def, &|_, _| true).expect("reset tool config");
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1
+        );
+
+        std::fs::create_dir_all(repo.join(".waylode")).unwrap();
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 4\n",
+        )
+        .unwrap();
+
+        // Untrusted repository with .waylode/ci.toml must fail closed even if host config enabled it.
+        crate::repository_trust::revoke(repo.to_str().unwrap()).expect("revoke trust");
+        crate::tool_config::save_confirmed(&cfg, &|_, _| true).expect("re-enable host config");
+        let untrusted_resolved = global_land_queue().resolve_speculative_settings(repo, "main");
+        assert!(
+            !untrusted_resolved.speculative_train_enabled,
+            "untrusted repo must fail closed to speculative_train_enabled = false"
+        );
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1,
+            "untrusted repo must fail closed to effective_speculative_depth == 1"
+        );
+
+        // Once trusted, .waylode/ci.toml applies cleanly.
+        crate::test_support::trust_repo(repo);
+        crate::tool_config::save_confirmed(&def, &|_, _| true).expect("host default off");
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            4,
+            "trusted .waylode/ci.toml must enable speculative train depth 4"
+        );
+
+        // Malformed [land_queue] in .waylode/ci.toml fails closed to speculative_train_enabled = false.
+        std::fs::write(
+            repo.join(".waylode/ci.toml"),
+            "[land_queue]\nspeculative_train_enabled = true\nspeculative_train_depth = 0\n",
+        )
+        .unwrap();
+        crate::tool_config::save_confirmed(&cfg, &|_, _| true).expect("host enabled");
+        let malformed_resolved = global_land_queue().resolve_speculative_settings(repo, "main");
+        assert!(
+            !malformed_resolved.speculative_train_enabled,
+            "malformed [land_queue] must fail closed to speculative_train_enabled = false"
+        );
+        assert_eq!(
+            global_land_queue().effective_speculative_depth(repo, "main"),
+            1
+        );
+    }
+
+    #[test]
+    fn can_parallel_bisect_gates_on_sysload_shed_and_blocks_concurrent_scratch_workers() {
+        use crate::sysload::{inject_governor_with_history, GovernorInput, Level, Shed};
+
+        let dir = init_repo();
+        let repo = dir.path();
+
+        // Part A: Direct crate::sysload::shed() check in can_parallel_bisect().
+        let direct_reg = LandQueueRegistry::new(LandQueueConfig {
+            scratch_pool_capacity: 2,
+            speculative_train_enabled: true,
+            speculative_train_depth: 2,
+            ..LandQueueConfig::default()
+        });
+        assert!(
+            direct_reg.can_parallel_bisect(repo),
+            "expected can_parallel_bisect() == true when host is calm"
+        );
+        {
+            let _shed_guard = inject_governor_with_history(std::iter::repeat_n(
+                GovernorInput::test_pressure(Level::Critical),
+                10,
+            ));
+            let shed = crate::sysload::shed();
+            assert!(
+                shed.background || shed.reactive,
+                "injected critical pressure must signal shedding"
+            );
+            assert!(
+                !direct_reg.can_parallel_bisect(repo),
+                "can_parallel_bisect() must return false when sysload::shed() is active"
+            );
+            assert_eq!(
+                direct_reg.effective_speculative_depth(repo, "main"),
+                1,
+                "effective_speculative_depth() must degrade to 1 under active shedding"
+            );
+        }
+
+        // Part B: Verify both background-only and reactive-only shedding return false.
+        let bg_reg = LandQueueRegistry::new(LandQueueConfig {
+            scratch_pool_capacity: 2,
+            ..LandQueueConfig::default()
+        })
+        .with_shed_override(|| Shed {
+            background: true,
+            reactive: false,
+            cause: None,
+        });
+        assert!(!bg_reg.can_parallel_bisect(repo));
+
+        let reactive_reg = LandQueueRegistry::new(LandQueueConfig {
+            scratch_pool_capacity: 2,
+            ..LandQueueConfig::default()
+        })
+        .with_shed_override(|| Shed {
+            background: false,
+            reactive: true,
+            cause: None,
+        });
+        assert!(!reactive_reg.can_parallel_bisect(repo));
+
+        // Part C: Under active shedding, parallel_bisect_halves and speculative lookahead
+        // must not spawn concurrent scratch worktrees during fault isolation.
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let o1 = make_branch_commit(repo, "shed-ok-1", "s1.txt", "1\n", &base);
+        let o2 = make_branch_commit(repo, "shed-bad", "shed_bad.txt", "bad\n", &base);
+        let o3 = make_branch_commit(repo, "shed-ok-2", "s3.txt", "3\n", &base);
+        let o4 = make_branch_commit(repo, "shed-ok-3", "s4.txt", "4\n", &base);
+
+        let active_verifiers = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let max_concurrent = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let active_v = Arc::clone(&active_verifiers);
+        let max_v = Arc::clone(&max_concurrent);
+
+        let verifier: ScratchVerifier = Arc::new(move |scratch, _| {
+            let cur = active_v.fetch_add(1, Ordering::SeqCst) + 1;
+            max_v.fetch_max(cur, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_millis(25));
+            let res = if scratch.join("shed_bad.txt").exists() {
+                Err("poison under shed".into())
+            } else {
+                Ok(())
+            };
+            active_v.fetch_sub(1, Ordering::SeqCst);
+            res
+        });
+
+        let registry = Arc::new(
+            LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(40),
+                    initial_max_size: 4,
+                    hard_cap: 4,
+                    scratch_pool_capacity: 2,
+                    speculative_lookahead: true,
+                    speculative_train_enabled: true,
+                    speculative_train_depth: 2,
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            )
+            .with_shed_override(|| Shed {
+                background: true,
+                reactive: false,
+                cause: None,
+            }),
+        );
+
+        let outcomes = registry.submit_batch(vec![
+            LandRequest::new(repo, "shed-ok-1", "main", o1),
+            LandRequest::new(repo, "shed-bad", "main", o2),
+            LandRequest::new(repo, "shed-ok-2", "main", o3),
+            LandRequest::new(repo, "shed-ok-3", "main", o4),
+        ]);
+        assert!(outcomes[0].is_ok());
+        assert!(outcomes[1].is_err());
+        assert!(outcomes[2].is_ok());
+        assert!(outcomes[3].is_ok());
+        assert_eq!(
+            registry.parallel_bisect_runs(),
+            0,
+            "parallel_bisect_halves must not run under active sysload::shed()"
+        );
+        assert_eq!(
+            registry.speculative_lookahead_runs(),
+            0,
+            "speculative lookahead must not spawn under active sysload::shed()"
+        );
+        assert!(
+            max_concurrent.load(Ordering::SeqCst) <= 1,
+            "expected zero concurrent scratch verifications under shedding, observed {}",
+            max_concurrent.load(Ordering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn discarded_speculative_lookahead_and_train_write_zero_objects_to_main_odb() {
+        fn list_pack_files(repo: &Path) -> BTreeSet<String> {
+            let common = resolve_git_common_dir(repo).unwrap();
+            let pack_dir = common.join("objects").join("pack");
+            let Ok(entries) = std::fs::read_dir(&pack_dir) else {
+                return BTreeSet::new();
+            };
+            entries
+                .flatten()
+                .filter_map(|e| e.file_name().into_string().ok())
+                .collect()
+        }
+
+        // Part A: Speculative lookahead must never call pack_and_migrate() into `<common>/objects/pack/`.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let oid1 = make_branch_commit(repo, "la-front", "la_front.txt", "front\n", &base);
+            let oid2 = make_branch_commit(repo, "la-next", "la_next.txt", "next\n", &base);
+
+            let front_entered = Arc::new(AtomicBool::new(false));
+            let release_front = Arc::new(AtomicBool::new(false));
+            let spec_candidate_oid = Arc::new(Mutex::new(None::<String>));
+            let packs_during_front = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+
+            let front_entered_v = Arc::clone(&front_entered);
+            let release_front_v = Arc::clone(&release_front);
+            let spec_oid_v = Arc::clone(&spec_candidate_oid);
+            let packs_during_v = Arc::clone(&packs_during_front);
+            let repo_for_v = repo.to_path_buf();
+
+            let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+                if scratch.join("la_front.txt").exists() && !scratch.join("la_next.txt").exists() {
+                    *packs_during_v.lock().unwrap() = list_pack_files(&repo_for_v);
+                    front_entered_v.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err("front failed to invalidate lookahead".into());
+                }
+                if scratch.join("la_front.txt").exists() && scratch.join("la_next.txt").exists() {
+                    *spec_oid_v.lock().unwrap() = Some(candidate.to_string());
+                    return Ok(());
+                }
+                Ok(())
+            });
+
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(20),
+                    initial_max_size: 1,
+                    hard_cap: 1,
+                    scratch_pool_capacity: 2,
+                    speculative_lookahead: true,
+                    speculative_train_enabled: false,
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            ));
+
+            let reg1 = Arc::clone(&registry);
+            let r1 = repo.to_path_buf();
+            let h1 = std::thread::spawn(move || {
+                reg1.submit(LandRequest::new(r1, "la-front", "main", oid1))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(front_entered.load(Ordering::SeqCst));
+
+            let reg2 = Arc::clone(&registry);
+            let r2 = repo.to_path_buf();
+            let h2 = std::thread::spawn(move || {
+                reg2.submit(LandRequest::new(r2, "la-next", "main", oid2))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while spec_candidate_oid.lock().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let spec_oid = spec_candidate_oid
+                .lock()
+                .unwrap()
+                .clone()
+                .expect("speculative lookahead must have verified the next prefix");
+
+            // While front is still in flight and AFTER lookahead verified its
+            // candidate, zero new packs must have been migrated into `<common>/objects/pack/`.
+            let packs_before_front = packs_during_front.lock().unwrap().clone();
+            let packs_after_lookahead = list_pack_files(repo);
+            assert_eq!(
+                packs_after_lookahead, packs_before_front,
+                "speculative lookahead must write zero packs into <common>/objects/pack/"
+            );
+
+            release_front.store(true, Ordering::SeqCst);
+            assert!(h1.join().unwrap().is_err());
+            assert!(h2.join().unwrap().is_ok());
+
+            // The invalidated lookahead commit must never exist in the main ODB.
+            let check =
+                git_captured(repo, &["cat-file", "-e", &format!("{spec_oid}^{{commit}}")]).unwrap();
+            assert!(
+                !check.success,
+                "discarded speculative lookahead commit {spec_oid} leaked into main ODB"
+            );
+        }
+
+        // Part B: Invalidated speculative merge-train slot must write zero packs into
+        // `<common>/objects/pack/` and drop its quarantine cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            let oid1 = make_branch_commit(repo, "tr-front", "tr_front.txt", "bad\n", &base);
+            let oid2 = make_branch_commit(repo, "tr-back", "tr_back.txt", "good\n", &base);
+
+            let front_entered = Arc::new(AtomicBool::new(false));
+            let release_front = Arc::new(AtomicBool::new(false));
+            let spec_candidate_oid = Arc::new(Mutex::new(None::<String>));
+            let packs_during_front = Arc::new(Mutex::new(BTreeSet::<String>::new()));
+
+            let front_entered_v = Arc::clone(&front_entered);
+            let release_front_v = Arc::clone(&release_front);
+            let spec_oid_v = Arc::clone(&spec_candidate_oid);
+            let packs_during_v = Arc::clone(&packs_during_front);
+            let repo_for_v = repo.to_path_buf();
+
+            let verifier: ScratchVerifier = Arc::new(move |scratch, candidate| {
+                if scratch.join("tr_front.txt").exists() && !scratch.join("tr_back.txt").exists() {
+                    *packs_during_v.lock().unwrap() = list_pack_files(&repo_for_v);
+                    front_entered_v.store(true, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(3);
+                    while !release_front_v.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    return Err("front failed to invalidate train slot".into());
+                }
+                if scratch.join("tr_front.txt").exists() && scratch.join("tr_back.txt").exists() {
+                    *spec_oid_v.lock().unwrap() = Some(candidate.to_string());
+                    return Ok(());
+                }
+                Ok(())
+            });
+
+            let registry = Arc::new(LandQueueRegistry::with_verifier(
+                LandQueueConfig {
+                    window: Duration::from_millis(20),
+                    initial_max_size: 1,
+                    hard_cap: 1,
+                    speculative_train_enabled: true,
+                    speculative_train_depth: 2,
+                    ..LandQueueConfig::default()
+                },
+                verifier,
+            ));
+
+            let reg1 = Arc::clone(&registry);
+            let r1 = repo.to_path_buf();
+            let h1 = std::thread::spawn(move || {
+                reg1.submit(LandRequest::new(r1, "tr-front", "main", oid1))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while !front_entered.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(front_entered.load(Ordering::SeqCst));
+
+            let reg2 = Arc::clone(&registry);
+            let r2 = repo.to_path_buf();
+            let h2 = std::thread::spawn(move || {
+                reg2.submit(LandRequest::new(r2, "tr-back", "main", oid2))
+            });
+
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while spec_candidate_oid.lock().unwrap().is_none() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            let spec_oid = spec_candidate_oid.lock().unwrap().clone().expect(
+                "speculative train slot must have verified candidate before front finished",
+            );
+
+            // While front is still verifying and AFTER slot 1 prepared its
+            // candidate, zero new packs must exist in `<common>/objects/pack/`.
+            let packs_before_front = packs_during_front.lock().unwrap().clone();
+            let packs_after_slot = list_pack_files(repo);
+            assert_eq!(
+                packs_after_slot, packs_before_front,
+                "speculative train slot must not migrate packs before front batch lands"
+            );
+
+            release_front.store(true, Ordering::SeqCst);
+            assert!(h1.join().unwrap().is_err());
+            let out2 = h2
+                .join()
+                .unwrap()
+                .expect("trailing batch must rebuild cleanly after invalidation");
+            assert!(out2.telemetry.train_invalidations >= 1);
+
+            // The discarded speculative train commit must never exist in the main ODB.
+            let check =
+                git_captured(repo, &["cat-file", "-e", &format!("{spec_oid}^{{commit}}")]).unwrap();
+            assert!(
+                !check.success,
+                "discarded speculative train commit {spec_oid} leaked into main ODB"
             );
         }
     }

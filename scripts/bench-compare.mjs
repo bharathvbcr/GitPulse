@@ -115,12 +115,14 @@ export function validateReport(report, where) {
  * Collapse a run into a committed baseline: the min and counters per row, and
  * enough provenance to judge how much to trust it.
  * @param {Record<string, any>} results
+ * @param {{ counterOnly?: boolean }} [options]
  */
-export function buildBaseline(results) {
+export function buildBaseline(results, options = {}) {
   const reports = Object.values(results);
   const classes = new Set(reports.map((r) => r.runner_class));
   if (classes.size !== 1) throw new Error(`reports span runner classes ${[...classes].join(", ")}`);
   const sample = reports[0];
+  const counterOnly = Boolean(options.counterOnly);
   /** @type {Record<string, any>} */
   const benches = {};
   for (const report of reports) {
@@ -130,8 +132,8 @@ export function buildBaseline(results) {
       const r = /** @type {any} */ (row);
       rows[name] = {
         n: r.n,
-        time_gated: r.time_gated !== false,
-        min_ns: r.min_ns,
+        time_gated: counterOnly ? false : r.time_gated !== false,
+        min_ns: counterOnly ? 1 : r.min_ns,
         counters: r.counters ?? {},
       };
     }
@@ -139,7 +141,7 @@ export function buildBaseline(results) {
       commit: report.commit ?? null,
       smoke: Boolean(report.smoke),
       cpu_count: report.cpu_count,
-      load1: report.host?.start?.load?.value?.[0] ?? null,
+      load1: counterOnly ? null : (report.host?.start?.load?.value?.[0] ?? null),
       rows,
     };
   }
@@ -148,13 +150,66 @@ export function buildBaseline(results) {
     runner_class: sample.runner_class,
     os: sample.os,
     arch: sample.arch,
+    ...(counterOnly ? { counter_only: true } : {}),
     benches,
   };
 }
 
 /**
+ * Extracts `noise_floor_ns` from a report if recorded in `methodology`, in
+ * any row's `metrics`, or from paired `null A` / `null B` rows.
+ * @param {any} report
+ * @returns {number | null}
+ */
+function extractNoiseFloorNs(report) {
+  if (typeof report.methodology?.noise_floor_ns === "number" && Number.isFinite(report.methodology.noise_floor_ns)) {
+    return report.methodology.noise_floor_ns;
+  }
+  /** @type {number | null} */
+  let maxFromMetrics = null;
+  for (const row of Object.values(report.rows ?? {})) {
+    const nf = /** @type {any} */ (row)?.metrics?.noise_floor_ns;
+    if (typeof nf === "number" && Number.isFinite(nf)) {
+      maxFromMetrics = maxFromMetrics === null ? nf : Math.max(maxFromMetrics, nf);
+    }
+  }
+  if (maxFromMetrics !== null) return maxFromMetrics;
+  // Fall back to paired null A / null B rows if present.
+  const entries = Object.entries(report.rows ?? {});
+  /** @type {Map<string, { a?: number, b?: number }>} */
+  const pairs = new Map();
+  for (const [name, row] of entries) {
+    const m = /^(.*?)\bnull\s+([AB])\b(.*)$/i.exec(name);
+    if (!m) continue;
+    const key = `${m[1].trim()}|${m[3].trim()}`;
+    const slot = pairs.get(key) ?? {};
+    const minNs = /** @type {any} */ (row)?.min_ns;
+    if (Number.isFinite(minNs)) {
+      if (m[2].toUpperCase() === "A") slot.a = minNs;
+      else slot.b = minNs;
+      pairs.set(key, slot);
+    }
+  }
+  let maxPairDiff = null;
+  for (const { a, b } of pairs.values()) {
+    if (a !== undefined && b !== undefined) {
+      const diff = Math.abs(a - b);
+      maxPairDiff = maxPairDiff === null ? diff : Math.max(maxPairDiff, diff);
+    }
+  }
+  return maxPairDiff;
+}
+
+/**
  * @typedef {{ ratio?: number, floorUs?: number, strictNew?: boolean }} Options
- * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[] }} Verdict
+ * @typedef {{
+ *   benches: number,
+ *   rows: number,
+ *   max_p95_ns: number | null,
+ *   max_spread_ns: number | null,
+ *   max_noise_floor_ns: number | null,
+ * }} CompareSummary
+ * @typedef {{ code: 0 | 1 | 2, failures: string[], notes: string[], summary: CompareSummary }} Verdict
  */
 
 /**
@@ -170,8 +225,16 @@ export function compare(baseline, results, options = {}) {
   const failures = [];
   /** @type {string[]} */
   const notes = [];
+  /** @type {CompareSummary} */
+  const summary = {
+    benches: Object.keys(results).length,
+    rows: Object.values(results).reduce((n, r) => n + Object.keys(r.rows ?? {}).length, 0),
+    max_p95_ns: null,
+    max_spread_ns: null,
+    max_noise_floor_ns: null,
+  };
   if (!baseline || baseline.schema !== SCHEMA || typeof baseline.benches !== "object") {
-    return { code: 2, failures: ["the baseline is not a schema-1 baseline file"], notes };
+    return { code: 2, failures: ["the baseline is not a schema-1 baseline file"], notes, summary };
   }
   for (const report of Object.values(results)) {
     if (report.runner_class !== baseline.runner_class) {
@@ -182,15 +245,41 @@ export function compare(baseline, results, options = {}) {
             `Times are only comparable within one class; seed a baseline for ${report.runner_class} instead.`,
         ],
         notes,
+        summary,
       };
     }
   }
+  for (const report of Object.values(results)) {
+    const nf = extractNoiseFloorNs(report);
+    if (nf !== null) {
+      summary.max_noise_floor_ns =
+        summary.max_noise_floor_ns === null ? nf : Math.max(summary.max_noise_floor_ns, nf);
+    }
+    for (const row of Object.values(report.rows ?? {})) {
+      const r = /** @type {any} */ (row);
+      const p95 = Number.isFinite(r.p95_ns) ? r.p95_ns : null;
+      const spread = Number.isFinite(r.spread_ns)
+        ? r.spread_ns
+        : p95 !== null && Number.isFinite(r.min_ns)
+          ? Math.max(0, p95 - r.min_ns)
+          : null;
+      if (p95 !== null) {
+        summary.max_p95_ns = summary.max_p95_ns === null ? p95 : Math.max(summary.max_p95_ns, p95);
+      }
+      if (spread !== null) {
+        summary.max_spread_ns =
+          summary.max_spread_ns === null ? spread : Math.max(summary.max_spread_ns, spread);
+      }
+    }
+  }
+  const counterOnlyBaseline = baseline.counter_only === true;
   for (const [bench, base] of Object.entries(baseline.benches)) {
     const run = results[bench];
     if (!run) {
       failures.push(`${bench}: baselined but produced no report in this run`);
       continue;
     }
+    const benchNoiseFloor = extractNoiseFloorNs(run);
     const load1 = run.host?.start?.load?.value?.[0];
     if (typeof load1 === "number" && run.cpu_count > 0 && load1 / run.cpu_count > 1) {
       notes.push(
@@ -211,12 +300,25 @@ export function compare(baseline, results, options = {}) {
         const now = row.counters?.[key];
         if (was !== now) failures.push(`${where}: work counter ${key} changed ${was ?? "(absent)"} -> ${now ?? "(absent)"}`);
       }
-      if (b.time_gated !== false && row.time_gated !== false) {
+      if (!counterOnlyBaseline && b.time_gated !== false && row.time_gated !== false) {
         const grew = row.min_ns - b.min_ns;
         if (row.min_ns > b.min_ns * ratio && grew > floorNs) {
+          const telemetry = [];
+          if (Number.isFinite(row.p95_ns)) telemetry.push(`p95_ns=${row.p95_ns} (${fmt(row.p95_ns)})`);
+          const spreadNs = Number.isFinite(row.spread_ns)
+            ? row.spread_ns
+            : Number.isFinite(row.p95_ns)
+              ? Math.max(0, row.p95_ns - row.min_ns)
+              : null;
+          if (spreadNs !== null) telemetry.push(`spread_ns=${spreadNs} (${fmt(spreadNs)})`);
+          const rowNf = Number.isFinite(row.metrics?.noise_floor_ns)
+            ? row.metrics.noise_floor_ns
+            : benchNoiseFloor;
+          if (rowNf !== null) telemetry.push(`noise_floor_ns=${Math.round(rowNf)} (${fmt(rowNf)})`);
+          const extra = telemetry.length > 0 ? `; ${telemetry.join(", ")}` : "";
           failures.push(
             `${where}: min-of-${row.n} ${fmt(row.min_ns)} vs baseline ${fmt(b.min_ns)} ` +
-              `(${(row.min_ns / b.min_ns).toFixed(2)}x, limit ${ratio}x and ${fmt(floorNs)} absolute)`,
+              `(${(row.min_ns / b.min_ns).toFixed(2)}x, limit ${ratio}x and ${fmt(floorNs)} absolute${extra})`,
           );
         }
       }
@@ -236,7 +338,7 @@ export function compare(baseline, results, options = {}) {
       else notes.push(line);
     }
   }
-  return { code: failures.length > 0 ? 1 : 0, failures, notes };
+  return { code: failures.length > 0 ? 1 : 0, failures, notes, summary };
 }
 
 /** @param {number} ns */
@@ -249,8 +351,8 @@ function fmt(ns) {
 
 /** @param {string[]} argv */
 export function parseArgs(argv) {
-  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean }} */
-  const out = { strictNew: false };
+  /** @type {{ results?: string, baseline?: string, writeBaseline?: string, ratio?: number, floorUs?: number, strictNew: boolean, counterOnly: boolean }} */
+  const out = { strictNew: false, counterOnly: false };
   for (let i = 0; i < argv.length; i += 1) {
     const arg = argv[i];
     const value = () => {
@@ -264,6 +366,7 @@ export function parseArgs(argv) {
     else if (arg === "--ratio") out.ratio = Number(value());
     else if (arg === "--floor-us") out.floorUs = Number(value());
     else if (arg === "--strict-new") out.strictNew = true;
+    else if (arg === "--counter-only") out.counterOnly = true;
     else throw new Error(`unknown argument ${arg}`);
   }
   if (!out.results) throw new Error("--results <dir> is required");
@@ -274,6 +377,27 @@ export function parseArgs(argv) {
     if (out[key] !== undefined && !(out[key] > 0)) throw new Error(`--${key === "ratio" ? "ratio" : "floor-us"} must be positive`);
   }
   return out;
+}
+
+/** @param {CompareSummary} summary */
+export function formatTelemetrySummary(summary) {
+  const parts = [];
+  parts.push(
+    summary.max_p95_ns !== null
+      ? `p95_ns=${summary.max_p95_ns} (${fmt(summary.max_p95_ns)})`
+      : "p95_ns=n/a",
+  );
+  parts.push(
+    summary.max_spread_ns !== null
+      ? `spread_ns=${summary.max_spread_ns} (${fmt(summary.max_spread_ns)})`
+      : "spread_ns=n/a",
+  );
+  parts.push(
+    summary.max_noise_floor_ns !== null
+      ? `noise_floor_ns=${Math.round(summary.max_noise_floor_ns)} (${fmt(summary.max_noise_floor_ns)})`
+      : "noise_floor_ns=n/a",
+  );
+  return `summary: max ${parts.join(" · ")}`;
 }
 
 /** @param {string[]} argv */
@@ -294,11 +418,11 @@ export function main(argv) {
   }
   if (args.writeBaseline) {
     try {
-      const baseline = buildBaseline(results);
+      const baseline = buildBaseline(results, { counterOnly: args.counterOnly });
       mkdirSync(path.dirname(args.writeBaseline), { recursive: true });
       writeFileSync(args.writeBaseline, `${JSON.stringify(baseline, null, 2)}\n`);
       const rows = Object.values(baseline.benches).reduce((n, b) => n + Object.keys(b.rows).length, 0);
-      console.log(`bench-compare: wrote ${args.writeBaseline} (${Object.keys(baseline.benches).length} benches, ${rows} rows, class ${baseline.runner_class})`);
+      console.log(`bench-compare: wrote ${args.writeBaseline} (${Object.keys(baseline.benches).length} benches, ${rows} rows, class ${baseline.runner_class}${args.counterOnly ? ", counter-only" : ""})`);
       return 0;
     } catch (error) {
       console.error(`bench-compare: ${messageOf(error)}`);
@@ -324,6 +448,7 @@ export function main(argv) {
   const verdict = compare(baseline, results, { ratio: args.ratio, floorUs: args.floorUs, strictNew: args.strictNew });
   for (const note of verdict.notes) console.log(`note: ${note}`);
   for (const failure of verdict.failures) console.error(`FAIL: ${failure}`);
+  console.log(formatTelemetrySummary(verdict.summary));
   if (verdict.code === 0) {
     const rows = Object.values(results).reduce((n, r) => n + Object.keys(r.rows).length, 0);
     console.log(`OK: ${Object.keys(results).length} benches, ${rows} rows within ${args.ratio ?? DEFAULT_RATIO}x of baseline ${baseline.runner_class}`);

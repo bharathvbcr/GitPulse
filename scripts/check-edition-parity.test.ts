@@ -18,6 +18,7 @@ import {
   checkSharedSvelteParity,
   checkSiblingContractParity,
   checkSiblingDcStoreParity,
+  checkSiblingInstallerParity,
   collect,
   computeLabsOnlyPaths,
   parseArgs,
@@ -488,13 +489,11 @@ describe("check-edition-parity (GitPulse Primary)", () => {
 
     seed(oss, "0.2.6", 19);
     seed(labs, "0.2.6", 19);
-    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("match");
     expect(checkSiblingDcStoreParity(oss, labs).verdict).toBe("match");
 
     // Unversioned schema drift: schemas diverge while Cargo.toml version is unchanged.
     seed(oss, "0.2.5", 19);
     seed(labs, "0.2.5", 17);
-    expect(checkLocalDcStoreSchemaVersion(oss).verdict).toBe("stale");
     const drift = checkSiblingDcStoreParity(oss, labs);
     expect(drift.verdict).toBe("stale");
     expect(drift.detail).toContain("unversioned dc-store schema drift");
@@ -505,5 +504,134 @@ describe("check-edition-parity (GitPulse Primary)", () => {
     const verMismatch = checkSiblingDcStoreParity(oss, labs);
     expect(verMismatch.verdict).toBe("stale");
     expect(verMismatch.detail).toContain("version mismatch");
+  });
+
+  // DevCouncil versions the dc-store schema by the constants themselves and
+  // declares them in protocols/schema-versions/v1.json; every crate in its
+  // workspace stays at the workspace version (0.2.5 at schema 12 / workbench
+  // 20). So the vendored constants are held to that declaration, and the crate
+  // version plays no part.
+  describe("vendored dc-store constants against schema-versions/v1.json", () => {
+    const seed = (
+      root: string,
+      opts: { version?: string; schema?: string | null; workbench?: string | null; manifest?: string | null },
+    ) => {
+      writeFile(root, "src-tauri/vendored/dc-store/Cargo.toml", `[package]\nname = "dc-store"\nversion = "${opts.version ?? "0.2.5"}"\n`);
+      if (opts.schema !== null) {
+        writeFile(root, "src-tauri/vendored/dc-store/src/lib.rs", opts.schema ?? "pub const SCHEMA_VERSION: u32 = 12;\n");
+      }
+      if (opts.workbench !== null) {
+        writeFile(root, "src-tauri/vendored/dc-store/src/workbench/mod.rs", opts.workbench ?? "pub const WORKBENCH_SCHEMA: i64 = 20;\n");
+      }
+      if (opts.manifest !== null) {
+        writeFile(
+          root,
+          "protocols/schema-versions/v1.json",
+          opts.manifest ?? JSON.stringify({ dc_store: { schema_version: 12, workbench_schema: 20 } }),
+        );
+      }
+    };
+
+    it("matches when the constants equal the declared numbers, whatever the crate version", () => {
+      const root = makeTempDir("dcstore-decl-match-");
+      seed(root, { version: "0.2.5" });
+      const row = checkLocalDcStoreSchemaVersion(root);
+      expect(row.verdict).toBe("match");
+      expect(row.detail).toContain("SCHEMA_VERSION=12");
+      expect(row.detail).toContain("WORKBENCH_SCHEMA=20");
+    });
+
+    it("is stale when a vendored constant differs from the declaration", () => {
+      const root = makeTempDir("dcstore-decl-stale-");
+      seed(root, { version: "0.2.6", workbench: "pub const WORKBENCH_SCHEMA: i64 = 19;\n" });
+      const row = checkLocalDcStoreSchemaVersion(root);
+      expect(row.verdict).toBe("stale");
+      expect(row.detail).toContain("WORKBENCH_SCHEMA=19");
+      expect(row.detail).toContain("declares 20");
+
+      const schemaRoot = makeTempDir("dcstore-decl-stale-schema-");
+      seed(schemaRoot, { schema: "pub const SCHEMA_VERSION: u32 = 11;\n" });
+      expect(checkLocalDcStoreSchemaVersion(schemaRoot).verdict).toBe("stale");
+    });
+
+    it("fails closed when the declaration or a constant cannot be read", () => {
+      const noManifest = makeTempDir("dcstore-decl-nomanifest-");
+      seed(noManifest, { manifest: null });
+      expect(checkLocalDcStoreSchemaVersion(noManifest).verdict).toBe("unverifiable");
+
+      const badJson = makeTempDir("dcstore-decl-badjson-");
+      seed(badJson, { manifest: "{ not json" });
+      expect(checkLocalDcStoreSchemaVersion(badJson).verdict).toBe("unverifiable");
+
+      const noKeys = makeTempDir("dcstore-decl-nokeys-");
+      seed(noKeys, { manifest: JSON.stringify({ dc_store: { schema_version: "12" } }) });
+      expect(checkLocalDcStoreSchemaVersion(noKeys).verdict).toBe("unverifiable");
+
+      const noLib = makeTempDir("dcstore-decl-nolib-");
+      seed(noLib, { schema: null });
+      expect(checkLocalDcStoreSchemaVersion(noLib).verdict).toBe("unverifiable");
+
+      const unparsable = makeTempDir("dcstore-decl-unparsable-");
+      seed(unparsable, { workbench: "pub const WORKBENCH_SCHEMA: i64 = next();\n" });
+      expect(checkLocalDcStoreSchemaVersion(unparsable).verdict).toBe("unverifiable");
+    });
+
+    it("is absent only when neither the vendored crate nor the declaration exists", () => {
+      const empty = makeTempDir("dcstore-decl-empty-");
+      expect(checkLocalDcStoreSchemaVersion(empty).verdict).toBe("absent");
+
+      const declOnly = makeTempDir("dcstore-decl-only-");
+      writeFile(declOnly, "protocols/schema-versions/v1.json", JSON.stringify({ dc_store: { schema_version: 12, workbench_schema: 20 } }));
+      expect(checkLocalDcStoreSchemaVersion(declOnly).verdict).toBe("unverifiable");
+    });
+  });
+
+  it("enforces byte-for-byte sibling parity for distribution/install.sh and distribution/install.ps1", () => {
+    const oss = makeTempDir("installer-oss-");
+    const labs = makeTempDir("installer-labs-");
+    const shContent = '#!/bin/sh\nVERSION=""\n';
+    const ps1Content = 'param([string]$Version = "")\r\n';
+
+    writeFile(oss, "distribution/install.sh", shContent);
+    writeFile(oss, "distribution/install.ps1", ps1Content);
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", ps1Content);
+
+    // Matching installers report match.
+    const matchRow = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(matchRow.verdict).toBe("match");
+
+    // Differing install.sh reports stale.
+    writeFile(labs, "distribution/install.sh", '#!/bin/sh\nVERSION="v0.2.0-beta.2"\n');
+    const shDrift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(shDrift.verdict).toBe("stale");
+    expect(shDrift.detail).toContain("distribution/install.sh");
+
+    // Differing install.ps1 reports stale.
+    writeFile(labs, "distribution/install.sh", shContent);
+    writeFile(labs, "distribution/install.ps1", 'param([string]$Version = "v0.2.0-beta.2")\r\n');
+    const ps1Drift = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(ps1Drift.verdict).toBe("stale");
+    expect(ps1Drift.detail).toContain("distribution/install.ps1");
+
+    // Missing installer file fails closed as unverifiable.
+    rmSync(path.join(labs, "distribution/install.ps1"));
+    const missingFile = checkSiblingInstallerParity(oss, labs, { requireSibling: true });
+    expect(missingFile.verdict).toBe("unverifiable");
+    expect(missingFile.detail).toContain("distribution/install.ps1");
+
+    // Missing sibling checkout fails closed with --require-sibling, absent otherwise.
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: true }).verdict).toBe("unverifiable");
+    expect(checkSiblingInstallerParity(oss, null, { requireSibling: false }).verdict).toBe("absent");
+
+    // Wired into collect() for both --mode labs and --mode primary when sibling is supplied.
+    writeFile(labs, "distribution/install.ps1", ps1Content);
+    const primaryResult = collect({ repoRoot: oss, mode: "primary", sibling: labs, requireSibling: true });
+    const primaryInstallerRow = primaryResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(primaryInstallerRow?.verdict).toBe("match");
+
+    const labsResult = collect({ repoRoot: labs, mode: "labs", sibling: oss, requireSibling: true });
+    const labsInstallerRow = labsResult.rows.find((r) => r.reader === "Sibling distribution/install.{sh,ps1}");
+    expect(labsInstallerRow?.verdict).toBe("match");
   });
 });

@@ -376,6 +376,7 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
+            store_health_cache: Mutex::new(None),
             source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
             source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -387,6 +388,8 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
@@ -618,6 +621,7 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
+            store_health_cache: Mutex::new(None),
             source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
             source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -629,6 +633,8 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1531,6 +1537,7 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
+            store_health_cache: Mutex::new(None),
             source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
             source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -1542,6 +1549,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })
@@ -1562,6 +1571,7 @@ impl Store {
             fts_reachable: Mutex::new(None),
             generation_analysis_status: Mutex::new(None),
             generation_checks: Mutex::new(GenerationChecks::default()),
+            store_health_cache: Mutex::new(None),
             source_freshness_cache: std::sync::Arc::new(Mutex::new(None)),
             source_freshness_watcher_live: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
                 false,
@@ -1573,6 +1583,8 @@ impl Store {
             full_text_damage: None,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
         })

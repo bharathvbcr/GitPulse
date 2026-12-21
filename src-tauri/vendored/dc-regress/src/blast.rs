@@ -331,9 +331,17 @@ pub struct AffectedTestFile {
     pub distance: u32,
 }
 
+fn default_index_state() -> String {
+    "ready".to_string()
+}
+
 /// The answer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BlastReport {
+    #[serde(default = "default_index_state")]
+    pub index_state: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<crate::RecoveryAction>,
     /// What was asked, as a revision range or an explicit location.
     pub change: String,
     /// Files the change touched, with their post-image ranges.
@@ -383,6 +391,8 @@ impl BlastReport {
     ) -> Self {
         let complete = unavailable.is_empty();
         Self {
+            index_state: default_index_state(),
+            recovery_action: None,
             change,
             changed_files,
             seeds,

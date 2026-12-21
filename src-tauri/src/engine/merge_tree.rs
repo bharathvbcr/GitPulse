@@ -601,31 +601,19 @@ pub(crate) fn verify_in_scratch_with_pool_capacity_and_alternates(
 }
 
 /// Checks `candidate` out in a numbered pooled scratch slot (`slot_index`) and
-/// runs `verify` against it.
+/// runs `verify` against it, optionally exposing a temporary quarantine object
+/// directory via `GIT_ALTERNATE_OBJECT_DIRECTORIES` so speculative train
+/// candidates can be verified before `pack_and_migrate()`.
 ///
 /// Slot `0` uses the default `pool.lock` / `worktree` path; speculative train
 /// slots (`slot_index >= 1`) use isolated `pool-slot-<n>.lock` /
 /// `worktree-slot-<n>` directories so trailing speculative batches can verify
 /// concurrently without evicting the front batch's pooled checkout. Still
 /// respects [`LOW_DISK_FLOOR`] and falls back to a detached temp checkout if
-/// the slot is busy or low on disk.
-pub(crate) fn verify_in_scratch_with_free_space_in_slot(
-    repo: &Path,
-    candidate: &str,
-    slot_index: usize,
-    verify: Option<&mut CandidateVerifier<'_>>,
-    gate: &mut dyn FnMut(&[&str]) -> Result<(), CommandError>,
-    free_space: FreeSpace,
-) -> Result<ScratchReport, IntegrateFailure> {
-    verify_in_scratch_with_free_space_in_slot_and_alternates(
-        repo, candidate, slot_index, verify, gate, free_space, None,
-    )
-}
-
-/// Like [`verify_in_scratch_with_free_space_in_slot`], but appends
-/// `alternate_objects` to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch
-/// worktree checkout commands so quarantined speculative candidates can be
-/// verified before CAS promotion.
+/// the slot is busy or low on disk. Appends `alternate_objects` (when present)
+/// to `GIT_ALTERNATE_OBJECT_DIRECTORIES` for the scratch worktree checkout
+/// commands so quarantined speculative candidates can be verified before CAS
+/// promotion.
 pub(crate) fn verify_in_scratch_with_free_space_in_slot_and_alternates(
     repo: &Path,
     candidate: &str,
@@ -796,12 +784,22 @@ fn verify_in_scratch_with_slot_mode(
     }
 
     let Some(verify) = verify else {
+        if alternate_objects.is_some() {
+            reset_pooled_head_to_repo_head(repo, &checkout_dir);
+        }
         return Ok(ScratchReport {
             fallback: None,
             verified: false,
         });
     };
-    match verify(&checkout_dir, candidate) {
+    let verdict = verify(&checkout_dir, candidate);
+    if alternate_objects.is_some() {
+        // Point the pooled worktree's detached HEAD back at a real commit in
+        // the main ODB so dropping the temporary quarantine directory never
+        // leaves a dangling HEAD reference.
+        reset_pooled_head_to_repo_head(repo, &checkout_dir);
+    }
+    match verdict {
         Ok(()) => {
             record_verified_candidate(repo, candidate);
             Ok(ScratchReport {
@@ -816,6 +814,15 @@ fn verify_in_scratch_with_slot_mode(
             ),
             candidate: candidate.to_string(),
         }),
+    }
+}
+
+fn reset_pooled_head_to_repo_head(repo: &Path, checkout_dir: &Path) {
+    if let Ok(repo_head) = git_text(repo, &["rev-parse", "--verify", "HEAD"]) {
+        let head = repo_head.trim();
+        if is_full_oid(head) {
+            let _ = git_text(checkout_dir, &["update-ref", "--no-deref", "HEAD", head]);
+        }
     }
 }
 

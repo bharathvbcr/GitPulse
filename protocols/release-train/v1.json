@@ -11,10 +11,10 @@
   "schemas": {
     "devmap_store_current": 45,
     "min_reader_schema_version": 30,
-    "extraction_schema_version": "143",
-    "dc_store_schema": 11,
-    "workbench_schema": 19,
-    "host_contract_version": 3,
+    "extraction_schema_version": "146",
+    "dc_store_schema": 12,
+    "workbench_schema": 20,
+    "host_contract_version": 4,
     "dc_verify_schema": 2
   },
   "repositories": {
@@ -39,10 +39,10 @@
       "required_schemas": {
         "devmap_store_current": 45,
         "min_reader_schema_version": 30,
-        "extraction_schema_version": "143",
-        "dc_store_schema": 11,
-        "workbench_schema": 19,
-        "host_contract_version": 3,
+        "extraction_schema_version": "146",
+        "dc_store_schema": 12,
+        "workbench_schema": 20,
+        "host_contract_version": 4,
         "dc_verify_schema": 2
       },
       "go_mod": {
@@ -73,7 +73,7 @@
         "min_reader_schema_version": 30,
         "dc_store_schema": 11,
         "workbench_schema": 19,
-        "host_contract_version": 3,
+        "host_contract_version": 4,
         "dc_verify_schema": 2
       },
       "go_mod": {
@@ -113,7 +113,7 @@
         "min_reader_schema_version": 30,
         "dc_store_schema": 11,
         "workbench_schema": 19,
-        "host_contract_version": 3
+        "host_contract_version": 4
       },
       "go_mod": null
     },
@@ -135,7 +135,7 @@
         "min_reader_schema_version": 30,
         "dc_store_schema": 11,
         "workbench_schema": 19,
-        "host_contract_version": 3
+        "host_contract_version": 4
       },
       "go_mod": {
         "path": "go.mod",

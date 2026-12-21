@@ -43,8 +43,13 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use url::Url;
 
-/// Upstream repository URL from `Cargo.toml`, so update endpoints cannot drift.
-pub const REPOSITORY_URL: &str = env!("CARGO_PKG_REPOSITORY");
+/// Dedicated public release repository hosting signed installers and the
+/// rolling `update-channels` manifests for all four Waylode channels
+/// (`oss-stable`, `oss-beta`, `labs-stable`, `labs-beta`).
+///
+/// Deliberately a literal rather than `CARGO_PKG_REPOSITORY` so binary
+/// distribution and release credentials stay isolated from source repos.
+pub const REPOSITORY_URL: &str = "https://github.com/bharathvbcr/waylode-releases";
 
 /// Version of the running build.
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -57,14 +62,77 @@ pub const WAYLODE_MANIFEST_SCHEMA: u32 = 1;
 
 /// Embedded production Ed25519 minisign public key matching
 /// `src-tauri/tauri.conf.json` (`plugins.updater.pubkey`).
-/// Key ID: `134CAE792A6B5409`: the owner's release key, whose private half is the
-/// `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
+/// Key ID: `134CAE792A6B5409`: the unified release key, whose private half is
+/// the `release-signing` environment's `TAURI_SIGNING_PRIVATE_KEY`.
 pub const EMBEDDED_UPDATER_PUBKEY: &str = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDEzNENBRTc5MkE2QjU0MDkKUldRSlZHc3FlYTVNRStGdXNYNWEvT29pTTR1cGs0ampKWHRrVzlYOFZ6QnM3UFR6bExqM3ZnL2gK";
 
-/// Optional next rotation minisign public key matching
-/// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`) when key rotation
-/// is in progress. `None` when only the active production key is configured.
-pub const EMBEDDED_UPDATER_NEXT_PUBKEY: Option<&str> = None;
+/// Peer edition / bridge rotation minisign public key matching
+/// `src-tauri/tauri.conf.json` (`plugins.updater.nextPubkey`).
+/// Key ID: `6B37F0E13B68AD97` (legacy Waylode Labs release key), enabling
+/// zero-downtime bridge rotation to unified key `134CAE792A6B5409` and in-place
+/// OSS-to-Labs upgrades without weakening signature verification.
+pub const EMBEDDED_UPDATER_NEXT_PUBKEY: Option<&str> = Some("dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDZCMzdGMEUxM0I2OEFEOTcKUldTWHJXZzc0ZkEzYTdBcHBOZUhRYjlRdTRpQ0R4MDB2MFZNT3hBd0M1QjZrc0Y1bDRnSWJxYkkK");
+
+/// Environment variable specifying the Waylode entitlement broker HTTPS origin
+/// used for authenticated Labs channel entitlement checks, manifests, and
+/// short-lived pre-signed downloads.
+pub const ENV_UPDATER_BROKER_URL: &str = "WAYLODE_UPDATER_BROKER_URL";
+
+/// Environment variable carrying the Waylode account session Bearer token when
+/// querying the entitlement broker from open-source Waylode.
+pub const ENV_ACCOUNT_SESSION_TOKEN: &str = "WAYLODE_ACCOUNT_SESSION_TOKEN";
+
+/// Configuration for querying the Waylode entitlement broker over HTTPS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdaterBrokerConfig {
+    pub base_url: String,
+    pub bearer_token: String,
+}
+
+impl UpdaterBrokerConfig {
+    /// Constructs a validated broker config, requiring an HTTPS origin and
+    /// non-empty Bearer token.
+    pub fn new(
+        base_url: impl Into<String>,
+        bearer_token: impl Into<String>,
+    ) -> Result<Self, UpdaterError> {
+        let validated = validate_https_url(base_url.into().trim())?;
+        let trimmed_origin = validated.trim_end_matches('/').to_string();
+        let token = bearer_token.into().trim().to_string();
+        if token.is_empty() || token.chars().any(|c| c.is_control() || c.is_whitespace()) {
+            return Err(UpdaterError::EntitlementRequired {
+                channel: ReleaseChannel::LabsStable,
+                reason: "invalid entitlement broker session token".to_string(),
+            });
+        }
+        Ok(Self {
+            base_url: trimmed_origin,
+            bearer_token: token,
+        })
+    }
+}
+
+/// Returns the validated HTTPS entitlement broker origin from
+/// [`ENV_UPDATER_BROKER_URL`], if configured.
+pub fn configured_broker_origin() -> Option<String> {
+    let raw = std::env::var(ENV_UPDATER_BROKER_URL).ok()?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    validate_https_url(trimmed)
+        .ok()
+        .map(|u| u.trim_end_matches('/').to_string())
+}
+
+/// Returns the configured [`UpdaterBrokerConfig`] from environment variables
+/// when both [`ENV_UPDATER_BROKER_URL`] and [`ENV_ACCOUNT_SESSION_TOKEN`] are
+/// present and valid.
+pub fn configured_broker_config() -> Option<UpdaterBrokerConfig> {
+    let base = configured_broker_origin()?;
+    let token = std::env::var(ENV_ACCOUNT_SESSION_TOKEN).ok()?;
+    UpdaterBrokerConfig::new(base, token).ok()
+}
 
 /// Production minisign keyring supporting zero-downtime key rotation with an
 /// `active` key and an optional `next` rotation key.
@@ -340,6 +408,287 @@ impl LabsEntitlementState {
     }
 }
 
+/// Filename under `~/.config/waylode/` storing an optional signed compact JWS
+/// Labs entitlement token for OSS-to-Labs in-place channel switching.
+pub const LABS_ENTITLEMENT_TOKEN_FILE: &str = "labs-entitlement.token";
+
+/// Maximum accepted byte length of a signed Labs entitlement token.
+pub const MAX_LABS_ENTITLEMENT_TOKEN_BYTES: usize = 8 * 1024;
+
+/// Maximum accepted lifetime (`exp - iat`) of a signed Labs entitlement token (30 days).
+pub const MAX_LABS_ENTITLEMENT_TOKEN_TTL_SECS: u64 = 30 * 86_400;
+
+/// Allowed clock skew when validating `iat` on a signed Labs entitlement token (5 minutes).
+const LABS_ENTITLEMENT_CLOCK_SKEW_SECS: u64 = 300;
+
+/// Claims carried inside a signed RFC 8037 EdDSA (`Ed25519`) compact JWS Labs
+/// entitlement token used by OSS builds to authorize switching to `labs-*`
+/// channels without bundling the full cloud account service.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LabsEntitlementTokenClaims {
+    pub sub: String,
+    pub labs: bool,
+    pub iat: u64,
+    pub exp: u64,
+    #[serde(default)]
+    pub revoked: bool,
+}
+
+#[derive(Debug, Deserialize)]
+struct LabsEntitlementJwsHeader {
+    alg: String,
+    #[serde(default)]
+    crit: Option<serde_json::Value>,
+}
+
+fn decode_hex_32(hex: &str) -> Option<[u8; 32]> {
+    let bytes = hex.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let hi = (bytes[i * 2] as char).to_digit(16)?;
+        let lo = (bytes[i * 2 + 1] as char).to_digit(16)?;
+        *slot = ((hi << 4) | lo) as u8;
+    }
+    if out == [0u8; 32] {
+        return None;
+    }
+    Some(out)
+}
+
+/// Returns the pinned Ed25519 verifying keys trusted for signed Labs
+/// entitlement tokens in OSS builds.
+///
+/// Uses `WAYLODE_RELAY_ROOT_PUBKEY_HEX` when injected at build time, plus the
+/// Ed25519 verifying keys from [`compiled_updater_keyring`].
+pub fn compiled_labs_entitlement_verifying_keys() -> Vec<VerifyingKey> {
+    let mut keys = Vec::new();
+    if let Some(hex) = option_env!("WAYLODE_RELAY_ROOT_PUBKEY_HEX") {
+        if let Some(raw) = decode_hex_32(hex) {
+            if let Ok(vk) = VerifyingKey::from_bytes(&raw) {
+                keys.push(vk);
+            }
+        }
+    }
+    if let Ok(keyring) = compiled_updater_keyring() {
+        for pubkey_b64 in keyring.keys() {
+            if let Ok((_, raw)) = parse_minisign_pubkey(pubkey_b64) {
+                if let Ok(vk) = VerifyingKey::from_bytes(&raw) {
+                    if !keys.contains(&vk) {
+                        keys.push(vk);
+                    }
+                }
+            }
+        }
+    }
+    keys
+}
+
+/// Verifies a compact RFC 8037 EdDSA (`Ed25519`) JWS Labs entitlement token
+/// (`header.payload.signature`) against `verifying_keys` at `now_unix`.
+///
+/// Always fails closed to [`LabsEntitlementState::NotEntitled`] on any
+/// structural, algorithm, signature, or lifetime error, and returns
+/// [`LabsEntitlementState::Revoked`] when a validly signed token carries
+/// `revoked: true`.
+pub fn verify_labs_entitlement_token_with_keys(
+    token: &str,
+    verifying_keys: &[VerifyingKey],
+    now_unix: u64,
+) -> LabsEntitlementState {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    }
+    if trimmed.len() > MAX_LABS_ENTITLEMENT_TOKEN_BYTES {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token exceeds maximum allowed size".to_string(),
+        };
+    }
+    if verifying_keys.is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "no trusted verifying keys configured for Labs entitlement tokens".to_string(),
+        };
+    }
+
+    let mut parts = trimmed.split('.');
+    let (Some(header_b64), Some(payload_b64), Some(sig_b64), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "malformed Labs entitlement token".to_string(),
+        };
+    };
+
+    let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    let decode_canonical = |segment: &str| -> Option<Vec<u8>> {
+        if segment.is_empty() || segment.contains('=') {
+            return None;
+        }
+        let decoded = b64.decode(segment).ok()?;
+        if b64.encode(&decoded) != segment {
+            return None;
+        }
+        Some(decoded)
+    };
+
+    let (Some(header_bytes), Some(payload_bytes), Some(sig_bytes)) = (
+        decode_canonical(header_b64),
+        decode_canonical(payload_b64),
+        decode_canonical(sig_b64),
+    ) else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "invalid base64url encoding in Labs entitlement token".to_string(),
+        };
+    };
+
+    let header: LabsEntitlementJwsHeader = match serde_json::from_slice(&header_bytes) {
+        Ok(h) => h,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Labs entitlement token header".to_string(),
+            }
+        }
+    };
+    if header.alg != "EdDSA" || header.crit.is_some() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "unsupported Labs entitlement token algorithm or critical header".to_string(),
+        };
+    }
+
+    let sig_array: [u8; 64] = match sig_bytes.try_into() {
+        Ok(arr) => arr,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Ed25519 signature length in Labs entitlement token".to_string(),
+            }
+        }
+    };
+    let signature = Signature::from_bytes(&sig_array);
+    let signing_input = format!("{header_b64}.{payload_b64}");
+
+    let verified = verifying_keys.iter().any(|vk| {
+        vk.verify_strict(signing_input.as_bytes(), &signature)
+            .is_ok()
+    });
+    if !verified {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token signature verification failed".to_string(),
+        };
+    }
+
+    let claims: LabsEntitlementTokenClaims = match serde_json::from_slice(&payload_bytes) {
+        Ok(c) => c,
+        Err(_) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "invalid Labs entitlement token claims".to_string(),
+            }
+        }
+    };
+
+    if claims.sub.trim().is_empty() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token missing subject".to_string(),
+        };
+    }
+    if claims.exp <= claims.iat
+        || claims.exp.saturating_sub(claims.iat) > MAX_LABS_ENTITLEMENT_TOKEN_TTL_SECS
+    {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token lifetime is invalid".to_string(),
+        };
+    }
+    if claims.iat > now_unix.saturating_add(LABS_ENTITLEMENT_CLOCK_SKEW_SECS) {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token is not yet valid".to_string(),
+        };
+    }
+    if claims.revoked {
+        return LabsEntitlementState::Revoked {
+            reason: "Waylode Labs account entitlement has been revoked".to_string(),
+        };
+    }
+    if claims.exp <= now_unix {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token has expired".to_string(),
+        };
+    }
+    if !claims.labs {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Current account does not have an active Labs entitlement".to_string(),
+        };
+    }
+
+    LabsEntitlementState::Entitled {
+        subject: Some(claims.sub),
+        expires_at_unix: Some(claims.exp),
+    }
+}
+
+/// Verifies a signed Labs entitlement token against the compiled-in verifying
+/// keys at the current wall-clock time.
+pub fn verify_labs_entitlement_token(token: &str) -> LabsEntitlementState {
+    let keys = compiled_labs_entitlement_verifying_keys();
+    verify_labs_entitlement_token_with_keys(token, &keys, now_unix_secs())
+}
+
+/// Loads and verifies `~/.config/waylode/labs-entitlement.token` from `dir`
+/// using symlink refusal (`O_NOFOLLOW`) and bounded reads.
+pub fn load_labs_entitlement_from_dir(
+    dir: &Path,
+    verifying_keys: &[VerifyingKey],
+    now_unix: u64,
+) -> LabsEntitlementState {
+    let path = dir.join(LABS_ENTITLEMENT_TOKEN_FILE);
+    if !path.exists() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    }
+    if refuse_if_symlink(&path).is_err() {
+        return LabsEntitlementState::NotEntitled {
+            reason: "refusing symlinked Labs entitlement token file".to_string(),
+        };
+    }
+    let bytes = match read_regular_file_bytes(&path) {
+        Ok(b) if b.len() <= MAX_LABS_ENTITLEMENT_TOKEN_BYTES => b,
+        _ => {
+            return LabsEntitlementState::NotEntitled {
+                reason: "unable to read Labs entitlement token file".to_string(),
+            }
+        }
+    };
+    let Ok(raw) = std::str::from_utf8(&bytes) else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs entitlement token file is not valid UTF-8".to_string(),
+        };
+    };
+    verify_labs_entitlement_token_with_keys(raw, verifying_keys, now_unix)
+}
+
+/// Resolves the Labs entitlement state for an OSS Waylode build from either an
+/// explicit signed token or `~/.config/waylode/labs-entitlement.token`.
+pub fn resolve_oss_labs_entitlement(explicit_token: Option<&str>) -> LabsEntitlementState {
+    let keys = compiled_labs_entitlement_verifying_keys();
+    let now = now_unix_secs();
+    if let Some(token) = explicit_token {
+        return verify_labs_entitlement_token_with_keys(token, &keys, now);
+    }
+    let Some(dir) = default_channel_path()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Labs channels require a verified Waylode Labs account entitlement".to_string(),
+        };
+    };
+    load_labs_entitlement_from_dir(&dir, &keys, now)
+}
+
 /// Enforces Labs entitlement gating before fetching, subscribing to, or staging
 /// a Labs channel (`labs-stable` or `labs-beta`).
 pub fn enforce_channel_entitlement(
@@ -402,6 +751,7 @@ pub enum InstallKind {
     WindowsNsis,
     WindowsMsi,
     LinuxAppImage,
+    LinuxHeadlessSuite,
     PackageManagedDeb,
     PackageManagedRpm,
     MacOsTranslocated,
@@ -415,6 +765,7 @@ impl InstallKind {
             Self::WindowsNsis => "windows_nsis",
             Self::WindowsMsi => "windows_msi",
             Self::LinuxAppImage => "linux_appimage",
+            Self::LinuxHeadlessSuite => "linux_headless_suite",
             Self::PackageManagedDeb => "linux_deb",
             Self::PackageManagedRpm => "linux_rpm",
             Self::MacOsTranslocated => "macos_translocated",
@@ -428,7 +779,11 @@ impl InstallKind {
     pub fn supports_self_swap(self) -> bool {
         matches!(
             self,
-            Self::MacOsAppBundle | Self::WindowsNsis | Self::WindowsMsi | Self::LinuxAppImage
+            Self::MacOsAppBundle
+                | Self::WindowsNsis
+                | Self::WindowsMsi
+                | Self::LinuxAppImage
+                | Self::LinuxHeadlessSuite
         )
     }
 
@@ -437,6 +792,7 @@ impl InstallKind {
             "macos_app" => Self::MacOsAppBundle,
             "macos_translocated" => Self::MacOsTranslocated,
             "linux_appimage" => Self::LinuxAppImage,
+            "linux_headless_suite" => Self::LinuxHeadlessSuite,
             "linux_deb" => Self::PackageManagedDeb,
             "linux_rpm" => Self::PackageManagedRpm,
             "windows_installer" | "windows_nsis" => Self::WindowsNsis,
@@ -692,6 +1048,14 @@ pub struct WindowsInstallerMetadata {
     pub silent_args: Vec<String>,
 }
 
+/// Per-binary swap record for multi-binary `LinuxHeadlessSuite` updates so
+/// automatic and manual rollback can restore every prior binary cleanly.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteSwappedBinary {
+    pub name: String,
+    pub had_previous: bool,
+}
+
 /// Journal entry persisted in `swap-state.json` to coordinate atomic swap and
 /// deterministic rollback on launch failure.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -708,6 +1072,8 @@ pub struct SwapJournal {
     pub gatekeeper_preserved: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub windows_metadata: Option<WindowsInstallerMetadata>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub suite_binaries: Vec<SuiteSwappedBinary>,
     pub updated_at_unix: u64,
 }
 
@@ -1290,7 +1656,8 @@ pub fn compiled_updater_keyring() -> Result<UpdaterKeyring, UpdaterError> {
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_string);
+        .map(str::to_string)
+        .or_else(|| EMBEDDED_UPDATER_NEXT_PUBKEY.map(str::to_string));
     UpdaterKeyring::new(pubkey, next_pubkey)
 }
 
@@ -1511,10 +1878,10 @@ pub fn updater_http_client(timeout: Duration) -> Result<reqwest::Client, Updater
 
 /// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
 /// against a production [`UpdaterKeyring`] (`active` + optional `next` rotation
-/// key), with explicit current channel, Labs entitlement gating, and
-/// track-aware downgrade policy.
+/// key), with explicit current channel, Labs entitlement gating, track-aware
+/// downgrade policy, and optional entitlement broker origin allowlist.
 #[allow(clippy::too_many_arguments)]
-pub fn evaluate_channel_manifest_with_keyring(
+pub fn evaluate_channel_manifest_with_keyring_and_broker(
     manifest_json: &str,
     current_version: &str,
     current_channel: ReleaseChannel,
@@ -1526,6 +1893,7 @@ pub fn evaluate_channel_manifest_with_keyring(
     outcome: &PolicyLoadOutcome,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
+    broker_origin: Option<&str>,
 ) -> Result<ChannelUpdateDecision, UpdaterError> {
     let mut effective_channel = subscribed_channel;
     let mut required_base_url: Option<&str> = None;
@@ -1648,8 +2016,14 @@ pub fn evaluate_channel_manifest_with_keyring(
     if sha256.len() != 64 || !sha256.chars().all(|c| c.is_ascii_hexdigit()) {
         return Err(UpdaterError::InvalidSha256(meta_platform.sha256.clone()));
     }
-    let url = validate_https_url(&platform_entry.url)?;
-    enforce_custom_base_url(&url, required_base_url)?;
+    let env_broker = configured_broker_origin();
+    let effective_broker = broker_origin.or(env_broker.as_deref());
+    let url = validate_updater_url(
+        &platform_entry.url,
+        effective_channel,
+        required_base_url,
+        effective_broker,
+    )?;
 
     verify_minisign_signature_box_with_keyring(
         keyring,
@@ -1691,6 +2065,40 @@ pub fn evaluate_channel_manifest_with_keyring(
             signature_verified: true,
         },
     })
+}
+
+/// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
+/// against a production [`UpdaterKeyring`] (`active` + optional `next` rotation
+/// key), with explicit current channel, Labs entitlement gating, and
+/// track-aware downgrade policy.
+#[allow(clippy::too_many_arguments)]
+pub fn evaluate_channel_manifest_with_keyring(
+    manifest_json: &str,
+    current_version: &str,
+    current_channel: ReleaseChannel,
+    subscribed_channel: ReleaseChannel,
+    target_platform: &str,
+    keyring: &UpdaterKeyring,
+    install_id: &str,
+    mode: ChannelCheckMode,
+    outcome: &PolicyLoadOutcome,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> Result<ChannelUpdateDecision, UpdaterError> {
+    evaluate_channel_manifest_with_keyring_and_broker(
+        manifest_json,
+        current_version,
+        current_channel,
+        subscribed_channel,
+        target_platform,
+        keyring,
+        install_id,
+        mode,
+        outcome,
+        entitlement,
+        downgrade_policy,
+        None,
+    )
 }
 
 /// Verifies and evaluates a signed `update-channels/<channel>.json` manifest
@@ -1757,43 +2165,247 @@ pub fn evaluate_channel_manifest(
     )
 }
 
+/// Cross-repo schema numbers committed inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockSchemas {
+    pub devmap_store_schema: u64,
+    pub dc_store_schema: u64,
+    pub workbench_schema: u64,
+}
+
+/// Per-component metadata inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockComponent {
+    pub repo: String,
+    #[serde(default)]
+    pub tag: Option<String>,
+    #[serde(default)]
+    pub rev: Option<String>,
+    pub schemas: SuiteLockSchemas,
+}
+
+/// Single downloadable suite asset entry inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockAsset {
+    pub name: String,
+    pub url: String,
+    pub sha256: String,
+    pub format: String,
+    pub binaries: Vec<String>,
+}
+
+/// Target-specific asset list inside `suite-lock.json`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockTarget {
+    pub assets: Vec<SuiteLockAsset>,
+}
+
+/// Signed `suite-lock.json` pinning cross-repo schemas and verified suite
+/// archive digests for headless Linux suite updates.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SuiteLockfile {
+    pub schema_version: u32,
+    pub suite_version: String,
+    pub repo: String,
+    pub schemas: SuiteLockSchemas,
+    pub components: BTreeMap<String, SuiteLockComponent>,
+    pub targets: BTreeMap<String, SuiteLockTarget>,
+}
+
+/// Parses and validates a `suite-lock.json` document: enforces `schema_version == 1`,
+/// cross-repo schema compatibility across `waylode`, `devcouncil`, and `manvi`,
+/// HTTPS-only asset URLs, safe asset names, and non-zero 64-hex SHA-256 digests.
+pub fn parse_and_validate_suite_lockfile(raw_json: &str) -> Result<SuiteLockfile, UpdaterError> {
+    let lock: SuiteLockfile = serde_json::from_str(raw_json)
+        .map_err(|e| UpdaterError::InvalidManifestJson(format!("invalid suite-lock.json: {e}")))?;
+    if lock.schema_version != 1 {
+        return Err(UpdaterError::InvalidManifestJson(format!(
+            "unsupported suite-lock.json schema_version {}",
+            lock.schema_version
+        )));
+    }
+    for required in ["waylode", "devcouncil", "manvi"] {
+        let comp = lock.components.get(required).ok_or_else(|| {
+            UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json missing required component '{required}'"
+            ))
+        })?;
+        if comp.schemas != lock.schemas {
+            return Err(UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json schema mismatch for component '{required}'"
+            )));
+        }
+    }
+    for (target, entry) in &lock.targets {
+        if entry.assets.is_empty() {
+            return Err(UpdaterError::InvalidManifestJson(format!(
+                "suite-lock.json target '{target}' has no assets"
+            )));
+        }
+        for asset in &entry.assets {
+            validate_https_url(&asset.url)?;
+            if asset.name.is_empty()
+                || asset.name.contains('/')
+                || asset.name.contains('\\')
+                || asset.name.contains("..")
+                || asset.name.contains('\0')
+            {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "unsafe asset name '{}' in suite-lock.json",
+                    asset.name
+                )));
+            }
+            let sha = asset.sha256.trim().to_ascii_lowercase();
+            if sha.len() != 64
+                || !sha.chars().all(|c| c.is_ascii_hexdigit())
+                || sha.chars().all(|c| c == '0')
+            {
+                return Err(UpdaterError::InvalidSha256(asset.sha256.clone()));
+            }
+            if asset.format != "tar.gz" && asset.format != "zip" && asset.format != "binary" {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "unsupported suite-lock.json asset format '{}'",
+                    asset.format
+                )));
+            }
+            if asset.binaries.is_empty() {
+                return Err(UpdaterError::InvalidManifestJson(format!(
+                    "suite-lock.json asset '{}' lists no binaries",
+                    asset.name
+                )));
+            }
+            for bin in &asset.binaries {
+                if bin.is_empty()
+                    || bin.contains('/')
+                    || bin.contains('\\')
+                    || bin.contains("..")
+                    || bin.contains('\0')
+                {
+                    return Err(UpdaterError::InvalidManifestJson(format!(
+                        "unsafe binary name '{bin}' in suite-lock.json"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(lock)
+}
+
+/// Candidate platform keys in a signed channel manifest for a headless Linux
+/// suite on `arch`, ordered from most specific to fallback target triples.
+pub fn headless_suite_platform_candidates(arch: &str) -> &'static [&'static str] {
+    match arch {
+        "x86_64" => &[
+            "linux-x86_64-headless-suite",
+            "linux-x86_64-suite",
+            "x86_64-unknown-linux-musl",
+            "x86_64-unknown-linux-gnu",
+        ],
+        "aarch64" => &[
+            "linux-aarch64-headless-suite",
+            "linux-aarch64-suite",
+            "aarch64-unknown-linux-musl",
+            "aarch64-unknown-linux-gnu",
+        ],
+        _ => &[],
+    }
+}
+
+/// Resolves the best headless Linux suite platform key present in `manifest`.
+pub fn resolve_headless_suite_target_key<'a>(
+    manifest: &'a ChannelManifest,
+    arch: &str,
+) -> Option<&'a str> {
+    headless_suite_platform_candidates(arch)
+        .iter()
+        .copied()
+        .find(|candidate| manifest.platforms.contains_key(*candidate))
+}
+
+/// Returns the installer-suffixed platform target key for `(os, arch, install_kind)`.
+pub fn updater_target_for(os: &str, arch: &str, install_kind: InstallKind) -> &'static str {
+    match (os, arch, install_kind) {
+        ("macos", "aarch64", _) => "darwin-aarch64-app",
+        ("macos", "x86_64", _) => "darwin-x86_64-app",
+        ("windows", "x86_64", _) => "windows-x86_64-nsis",
+        ("windows", "aarch64", _) => "windows-aarch64-nsis",
+        ("linux", "x86_64", InstallKind::LinuxHeadlessSuite) => "linux-x86_64-headless-suite",
+        ("linux", "aarch64", InstallKind::LinuxHeadlessSuite) => "linux-aarch64-headless-suite",
+        ("linux", "x86_64", _) => "linux-x86_64-appimage",
+        ("linux", "aarch64", _) => "linux-aarch64-appimage",
+        _ => "unknown",
+    }
+}
+
 /// Returns the installer-suffixed platform target key for this host.
 pub fn current_updater_target() -> &'static str {
-    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-    {
-        "darwin-aarch64-app"
+    updater_target_for(
+        std::env::consts::OS,
+        std::env::consts::ARCH,
+        InstallKind::from_install_method(detect_install_method()),
+    )
+}
+
+/// Pure, testable Linux install-method classifier.
+///
+/// Precedence:
+/// 1. `APPIMAGE` environment variable -> `"linux_appimage"`.
+/// 2. Debian package metadata (`/var/lib/dpkg/info/waylode.list`) -> `"linux_deb"`.
+/// 3. Verified Waylode RPM package ownership (`rpm_db_exists && rpm_owns_waylode`) -> `"linux_rpm"`.
+/// 4. Non-AppImage, non-package-managed binaries installed under `/usr/local/bin`,
+///    `$HOME/.local/bin`, or `/opt` -> `"linux_headless_suite"`.
+/// 5. Otherwise -> `"unknown"`.
+pub fn detect_linux_install_method_with(
+    appimage_env: Option<&str>,
+    deb_list_exists: bool,
+    rpm_db_exists: bool,
+    rpm_owns_waylode: bool,
+    exe_path: Option<&Path>,
+    home_dir: Option<&Path>,
+) -> &'static str {
+    if appimage_env.is_some_and(|v| !v.is_empty()) {
+        return "linux_appimage";
     }
-    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
-    {
-        "darwin-x86_64-app"
+    if deb_list_exists {
+        return "linux_deb";
     }
-    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
-    {
-        "windows-x86_64-nsis"
+    if rpm_db_exists && rpm_owns_waylode {
+        return "linux_rpm";
     }
-    #[cfg(all(target_os = "windows", target_arch = "aarch64"))]
-    {
-        "windows-aarch64-nsis"
+    if let Some(exe) = exe_path {
+        let in_usr_local_bin = exe.starts_with(Path::new("/usr/local/bin"));
+        let in_opt = exe.starts_with(Path::new("/opt"));
+        let in_home_local_bin = home_dir
+            .filter(|h| !h.as_os_str().is_empty())
+            .is_some_and(|h| exe.starts_with(h.join(".local").join("bin")));
+        if in_usr_local_bin || in_opt || in_home_local_bin {
+            return "linux_headless_suite";
+        }
     }
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
-    {
-        "linux-x86_64-appimage"
+    "unknown"
+}
+
+#[cfg(target_os = "linux")]
+fn rpm_owns_waylode_binary(exe_path: Option<&Path>) -> bool {
+    let Some(exe) = exe_path.and_then(|p| p.to_str()) else {
+        return false;
+    };
+    let Ok(out) = crate::engine::process::capture_command(
+        "rpm",
+        &["-qf", "--qf", "%{NAME}\n", exe],
+        None,
+        Duration::from_secs(2),
+        &[("LC_ALL", "C")],
+    ) else {
+        return false;
+    };
+    if !out.success {
+        return false;
     }
-    #[cfg(all(target_os = "linux", target_arch = "aarch64"))]
-    {
-        "linux-aarch64-appimage"
-    }
-    #[cfg(not(any(
-        all(target_os = "macos", target_arch = "aarch64"),
-        all(target_os = "macos", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "x86_64"),
-        all(target_os = "windows", target_arch = "aarch64"),
-        all(target_os = "linux", target_arch = "x86_64"),
-        all(target_os = "linux", target_arch = "aarch64"),
-    )))]
-    {
-        "unknown"
-    }
+    out.stdout_text().lines().any(|line| {
+        let pkg = line.trim().to_ascii_lowercase();
+        pkg == "waylode" || pkg.starts_with("waylode-")
+    })
 }
 
 /// Detects the current host installation method for UI guidance and swap gating.
@@ -1815,21 +2427,30 @@ pub fn detect_install_method() -> &'static str {
     }
     #[cfg(target_os = "linux")]
     {
-        if std::env::var_os("APPIMAGE").is_some_and(|v| !v.is_empty()) {
-            return "linux_appimage";
-        }
-        if Path::new("/var/lib/dpkg/info/waylode.list").exists() {
-            return "linux_deb";
-        }
-        if Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists() {
-            let system_path = std::env::current_exe()
-                .ok()
-                .is_some_and(|p| p.starts_with("/usr") || p.starts_with("/opt"));
-            if system_path {
-                return "linux_rpm";
-            }
-        }
-        "unknown"
+        let appimage_env = std::env::var("APPIMAGE").ok();
+        let deb_list_exists = Path::new("/var/lib/dpkg/info/waylode.list").exists();
+        let rpm_db_exists =
+            Path::new("/var/lib/rpm").exists() || Path::new("/usr/lib/sysimage/rpm").exists();
+        let exe_path = std::env::current_exe().ok();
+        let rpm_owns_waylode = if rpm_db_exists
+            && !deb_list_exists
+            && appimage_env.as_deref().is_none_or(str::is_empty)
+        {
+            rpm_owns_waylode_binary(exe_path.as_deref())
+        } else {
+            false
+        };
+        let home_dir = std::env::var_os("HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from);
+        detect_linux_install_method_with(
+            appimage_env.as_deref(),
+            deb_list_exists,
+            rpm_db_exists,
+            rpm_owns_waylode,
+            exe_path.as_deref(),
+            home_dir.as_deref(),
+        )
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
     {
@@ -1877,15 +2498,91 @@ fn decision_to_update_check(
     }
 }
 
-/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS
-/// without sending user tokens, repository paths, or hardware telemetry.
-/// Enforces Labs entitlement gating BEFORE making any network request.
-pub async fn check_channel_manifest_with_options_async(
+/// Queries the Waylode entitlement broker (`GET /v1/entitlement`) with the
+/// configured Bearer session token and maps the server-verified response to
+/// [`LabsEntitlementState`]. Fails closed to `NotEntitled` on transport or
+/// authentication errors and preserves explicit `Revoked` directives.
+pub async fn query_broker_entitlement(broker: &UpdaterBrokerConfig) -> LabsEntitlementState {
+    let endpoint = format!("{}/v1/entitlement", broker.base_url.trim_end_matches('/'));
+    if let Err(err) = validate_https_url(&endpoint) {
+        return LabsEntitlementState::NotEntitled {
+            reason: format!("invalid entitlement broker URL: {err}"),
+        };
+    }
+    let client = match updater_http_client(MANIFEST_FETCH_TIMEOUT) {
+        Ok(c) => c,
+        Err(err) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: format!("entitlement broker HTTP client unavailable: {err}"),
+            };
+        }
+    };
+    let response = match client
+        .get(&endpoint)
+        .bearer_auth(&broker.bearer_token)
+        .header("Accept", "application/json")
+        .send()
+        .await
+    {
+        Ok(resp) => resp,
+        Err(err) => {
+            return LabsEntitlementState::NotEntitled {
+                reason: format!("entitlement broker request failed: {err}"),
+            };
+        }
+    };
+    let status = response.status();
+    let header_revoked = response
+        .headers()
+        .get("X-Waylode-Entitlement")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|v| v.eq_ignore_ascii_case("revoked"));
+    let body = response.text().await.unwrap_or_default();
+    parse_broker_entitlement_response(status.as_u16(), header_revoked, &body)
+}
+
+/// Parses an entitlement broker HTTP response into [`LabsEntitlementState`].
+pub fn parse_broker_entitlement_response(
+    status_code: u16,
+    header_revoked: bool,
+    body: &str,
+) -> LabsEntitlementState {
+    if let Ok(parsed) = serde_json::from_str::<LabsEntitlementState>(body) {
+        match (&parsed, status_code) {
+            (LabsEntitlementState::Entitled { .. }, 200..=299) => return parsed,
+            (LabsEntitlementState::Revoked { .. }, _) => return parsed,
+            (LabsEntitlementState::NotEntitled { .. }, _) if !header_revoked => return parsed,
+            _ => {}
+        }
+    }
+    if header_revoked {
+        return LabsEntitlementState::Revoked {
+            reason: "Waylode Labs entitlement has been revoked".to_string(),
+        };
+    }
+    if status_code == 401 {
+        return LabsEntitlementState::NotEntitled {
+            reason: "Account session is invalid or expired".to_string(),
+        };
+    }
+    LabsEntitlementState::NotEntitled {
+        reason: format!("entitlement broker refused request with HTTP {status_code}"),
+    }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
+/// OSS channels (`oss-stable`, `oss-beta`) always query public
+/// `bharathvbcr/GitPulse` without auth headers. Labs channels (`labs-stable`,
+/// `labs-beta`) query the authenticated entitlement broker when configured,
+/// while still verifying the original CI-produced Ed25519 minisign signature
+/// and SHA-256 hash against the compiled dual-key keyring.
+pub async fn check_channel_manifest_with_broker_async(
     current_channel: ReleaseChannel,
     requested_channel: ReleaseChannel,
     manual: bool,
     entitlement: &LabsEntitlementState,
     downgrade_policy: DowngradePolicy,
+    broker: Option<&UpdaterBrokerConfig>,
 ) -> UpdateCheck {
     let policy_outcome = load_enterprise_policy();
     let custom_base = match &policy_outcome {
@@ -1929,8 +2626,25 @@ pub async fn check_channel_manifest_with_options_async(
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
-    let manifest_url = effective_channel.manifest_url(custom_base);
-    if let Err(err) = validate_https_url(&manifest_url) {
+    let use_broker = effective_channel.requires_labs_entitlement() && custom_base.is_none();
+    let broker_origin = broker.map(|b| b.base_url.as_str());
+    let manifest_url = if use_broker {
+        if let Some(cfg) = broker {
+            format!(
+                "{}/v1/updates/channels/{}.json",
+                cfg.base_url.trim_end_matches('/'),
+                effective_channel.as_str()
+            )
+        } else {
+            effective_channel.manifest_url(custom_base)
+        }
+    } else {
+        effective_channel.manifest_url(custom_base)
+    };
+
+    if let Err(err) =
+        validate_updater_url(&manifest_url, effective_channel, custom_base, broker_origin)
+    {
         return UpdateCheck::failed_on(effective_channel, err.to_string());
     }
 
@@ -1939,13 +2653,43 @@ pub async fn check_channel_manifest_with_options_async(
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
-    let response = match client.get(&manifest_url).send().await {
+    let mut request = client.get(&manifest_url);
+    if use_broker {
+        if let Some(cfg) = broker {
+            request = request.bearer_auth(&cfg.bearer_token);
+        }
+    }
+
+    let response = match request.send().await {
         Ok(resp) => resp,
         Err(err) => return UpdateCheck::failed_on(effective_channel, err.to_string()),
     };
 
     if response.status().as_u16() == 404 {
         return map_manifest_http_404(effective_channel);
+    }
+    if response.status().as_u16() == 403 && use_broker {
+        let header_revoked = response
+            .headers()
+            .get("X-Waylode-Entitlement")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.eq_ignore_ascii_case("revoked"));
+        let err_body = response.text().await.unwrap_or_default();
+        let state = parse_broker_entitlement_response(403, header_revoked, &err_body);
+        return UpdateCheck::failed_on(
+            effective_channel,
+            UpdaterError::EntitlementRequired {
+                channel: effective_channel,
+                reason: match state {
+                    LabsEntitlementState::Revoked { reason } => format!("revoked: {reason}"),
+                    LabsEntitlementState::NotEntitled { reason } => reason,
+                    LabsEntitlementState::Entitled { .. } => {
+                        "entitlement denied by broker".to_string()
+                    }
+                },
+            }
+            .to_string(),
+        );
     }
     if !response.status().is_success() {
         return UpdateCheck::failed_on(
@@ -1968,22 +2712,56 @@ pub async fn check_channel_manifest_with_options_async(
         ChannelCheckMode::Automatic
     };
     let install_id = local_install_id();
-    match evaluate_channel_manifest_with_keyring(
+    let target_platform = if InstallKind::from_install_method(detect_install_method())
+        == InstallKind::LinuxHeadlessSuite
+    {
+        serde_json::from_str::<ChannelManifest>(&body)
+            .ok()
+            .and_then(|m| {
+                resolve_headless_suite_target_key(&m, std::env::consts::ARCH).map(str::to_string)
+            })
+            .unwrap_or_else(|| current_updater_target().to_string())
+    } else {
+        current_updater_target().to_string()
+    };
+    match evaluate_channel_manifest_with_keyring_and_broker(
         &body,
         CURRENT_VERSION,
         current_channel,
         effective_channel,
-        current_updater_target(),
+        &target_platform,
         &keyring,
         &install_id,
         mode,
         &policy_outcome,
         entitlement,
         downgrade_policy,
+        broker_origin,
     ) {
         Ok(decision) => decision_to_update_check(effective_channel, decision),
         Err(err) => UpdateCheck::failed_on(effective_channel, err.to_string()),
     }
+}
+
+/// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS
+/// without sending user tokens, repository paths, or hardware telemetry.
+/// Enforces Labs entitlement gating BEFORE making any network request.
+pub async fn check_channel_manifest_with_options_async(
+    current_channel: ReleaseChannel,
+    requested_channel: ReleaseChannel,
+    manual: bool,
+    entitlement: &LabsEntitlementState,
+    downgrade_policy: DowngradePolicy,
+) -> UpdateCheck {
+    check_channel_manifest_with_broker_async(
+        current_channel,
+        requested_channel,
+        manual,
+        entitlement,
+        downgrade_policy,
+        None,
+    )
+    .await
 }
 
 /// Fetches and verifies the signed channel manifest over `rustls`-backed HTTPS.
@@ -2088,15 +2866,15 @@ pub fn check_disk_space(
     Ok(())
 }
 
-/// Verifies and privately stages an update payload (`0700` dir, `0600` files,
-/// `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign Ed25519 signature).
-/// Never writes a staged artifact if verification fails.
+/// Verifies and privately stages an update payload against `keyring` (`0700`
+/// dir, `0600` files, `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign
+/// Ed25519 signature). Never writes a staged artifact if verification fails.
 #[allow(clippy::too_many_arguments)]
-pub fn stage_verified_payload_with_space_check(
+pub fn stage_verified_payload_with_keyring_and_space_check(
     staging_dir: &Path,
     target: &VerifiedUpdaterTarget,
     payload_bytes: &[u8],
-    encoded_pubkey: &str,
+    keyring: &UpdaterKeyring,
     entitlement: &LabsEntitlementState,
     is_downgrade: bool,
     available_space_override: Option<u64>,
@@ -2127,9 +2905,9 @@ pub fn stage_verified_payload_with_space_check(
         });
     }
 
-    // 2. Verify minisign Ed25519 signature over the exact payload bytes.
-    verify_minisign_signature(
-        encoded_pubkey,
+    // 2. Verify minisign Ed25519 signature over the exact payload bytes against the keyring.
+    verify_minisign_signature_with_keyring(
+        keyring,
         &target.signature,
         payload_bytes,
         &target.file_name,
@@ -2168,6 +2946,31 @@ pub fn stage_verified_payload_with_space_check(
     write_private_atomic(&meta_path, format!("{meta_json}\n").as_bytes())?;
 
     Ok(staged)
+}
+
+/// Verifies and privately stages an update payload (`0700` dir, `0600` files,
+/// `O_NOFOLLOW`, disk-space pre-check, SHA-256 + minisign Ed25519 signature).
+/// Never writes a staged artifact if verification fails.
+#[allow(clippy::too_many_arguments)]
+pub fn stage_verified_payload_with_space_check(
+    staging_dir: &Path,
+    target: &VerifiedUpdaterTarget,
+    payload_bytes: &[u8],
+    encoded_pubkey: &str,
+    entitlement: &LabsEntitlementState,
+    is_downgrade: bool,
+    available_space_override: Option<u64>,
+) -> Result<StagedUpdate, UpdaterError> {
+    let keyring = UpdaterKeyring::from_verification_key(encoded_pubkey);
+    stage_verified_payload_with_keyring_and_space_check(
+        staging_dir,
+        target,
+        payload_bytes,
+        &keyring,
+        entitlement,
+        is_downgrade,
+        available_space_override,
+    )
 }
 
 /// Verifies and privately stages an update payload using live OS disk-space check.
@@ -2231,8 +3034,12 @@ pub async fn download_and_stage_update_with_keyring(
     };
 
     enforce_channel_entitlement(target.channel, entitlement, now_unix_secs())?;
-    let url = validate_https_url(&target.url)?;
-    enforce_custom_base_url(&url, required_base)?;
+    let url = validate_updater_url(
+        &target.url,
+        target.channel,
+        required_base,
+        configured_broker_origin().as_deref(),
+    )?;
 
     let client = updater_http_client(PAYLOAD_DOWNLOAD_TIMEOUT)?;
     let mut resp = client
@@ -2440,6 +3247,522 @@ fn rollback_filesystem_swap(install_target: &Path, backup_path: &Path) -> Result
     Ok(())
 }
 
+fn parse_tar_octal(field: &[u8]) -> Result<u64, UpdaterError> {
+    let trimmed = field
+        .iter()
+        .copied()
+        .take_while(|&b| b != 0)
+        .collect::<Vec<u8>>();
+    let s = std::str::from_utf8(&trimmed)
+        .map_err(|_| UpdaterError::StagingIo("non-UTF-8 octal field in tar header".to_string()))?
+        .trim();
+    if s.is_empty() {
+        return Ok(0);
+    }
+    u64::from_str_radix(s, 8)
+        .map_err(|e| UpdaterError::StagingIo(format!("invalid octal field '{s}' in tar: {e}")))
+}
+
+fn parse_tar_cstr(field: &[u8]) -> Result<String, UpdaterError> {
+    let bytes: Vec<u8> = field.iter().copied().take_while(|&b| b != 0).collect();
+    String::from_utf8(bytes)
+        .map_err(|_| UpdaterError::StagingIo("non-UTF-8 path in tar header".to_string()))
+}
+
+fn parse_pax_path(data: &[u8]) -> Option<String> {
+    let text = std::str::from_utf8(data).ok()?;
+    let mut rest = text;
+    while !rest.is_empty() {
+        let space_idx = rest.find(' ')?;
+        let len: usize = rest[..space_idx].parse().ok()?;
+        if len == 0 || len > rest.len() {
+            break;
+        }
+        let record = &rest[space_idx + 1..len];
+        let record = record.strip_suffix('\n').unwrap_or(record);
+        if let Some(path) = record.strip_prefix("path=") {
+            return Some(path.to_string());
+        }
+        rest = &rest[len..];
+    }
+    None
+}
+
+fn validate_suite_archive_entry_name(raw_path: &str) -> Result<String, UpdaterError> {
+    if raw_path.is_empty()
+        || raw_path.starts_with('/')
+        || raw_path.starts_with('\\')
+        || raw_path.contains('\\')
+        || raw_path.contains('\0')
+    {
+        return Err(UpdaterError::StagingIo(format!(
+            "refusing unsafe archive entry path '{raw_path}'"
+        )));
+    }
+    let mut clean_parts: Vec<&str> = Vec::new();
+    for part in raw_path.split('/') {
+        match part {
+            "" | "." => continue,
+            ".." => {
+                return Err(UpdaterError::StagingIo(format!(
+                    "refusing path traversal entry '{raw_path}' in suite archive"
+                )));
+            }
+            seg => clean_parts.push(seg),
+        }
+    }
+    let file_name = *clean_parts
+        .last()
+        .ok_or_else(|| UpdaterError::StagingIo(format!("empty archive entry path '{raw_path}'")))?;
+    if file_name.starts_with('.') {
+        return Err(UpdaterError::StagingIo(format!(
+            "refusing hidden archive entry '{raw_path}'"
+        )));
+    }
+    Ok(file_name.to_string())
+}
+
+/// Safely extracts a `.tar.gz` suite archive in pure Rust (zero external shell
+/// dependencies), rejecting path traversal (`..`), absolute paths, symlinks,
+/// hardlinks, device nodes, and duplicate binary names. Extracted binaries are
+/// written into `dest_dir` with `0755` permissions on Unix.
+pub fn extract_suite_tar_gz_safe(
+    archive_bytes: &[u8],
+    dest_dir: &Path,
+) -> Result<Vec<String>, UpdaterError> {
+    refuse_if_symlink(dest_dir)?;
+    std::fs::create_dir_all(dest_dir).map_err(|e| {
+        UpdaterError::SwapIo(format!(
+            "failed to create suite staging dir '{}': {e}",
+            dest_dir.display()
+        ))
+    })?;
+
+    let mut decoder = flate2::read::GzDecoder::new(archive_bytes);
+    let mut tar_bytes = Vec::new();
+    decoder
+        .by_ref()
+        .take(MAX_PAYLOAD_BYTES.saturating_add(1))
+        .read_to_end(&mut tar_bytes)
+        .map_err(|e| UpdaterError::StagingIo(format!("failed to decompress suite .tar.gz: {e}")))?;
+    if tar_bytes.len() as u64 > MAX_PAYLOAD_BYTES {
+        return Err(UpdaterError::PayloadTooLarge {
+            size: tar_bytes.len() as u64,
+            max: MAX_PAYLOAD_BYTES,
+        });
+    }
+
+    let mut offset = 0usize;
+    let mut pending_pax_path: Option<String> = None;
+    let mut pending_gnu_longname: Option<String> = None;
+    let mut extracted = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+
+    while offset + 512 <= tar_bytes.len() {
+        let header = &tar_bytes[offset..offset + 512];
+        offset += 512;
+        if header.iter().all(|&b| b == 0) {
+            break;
+        }
+
+        let size = parse_tar_octal(&header[124..136])? as usize;
+        let typeflag = header[156];
+        let padded_size = size.div_ceil(512).saturating_mul(512);
+        if offset.saturating_add(padded_size) > tar_bytes.len() {
+            return Err(UpdaterError::StagingIo(
+                "truncated tar entry in suite archive".to_string(),
+            ));
+        }
+        let data = &tar_bytes[offset..offset + size];
+        offset += padded_size;
+
+        match typeflag {
+            b'x' => {
+                pending_pax_path = parse_pax_path(data);
+                continue;
+            }
+            b'g' => {
+                continue;
+            }
+            b'L' => {
+                let name = parse_tar_cstr(data)?;
+                pending_gnu_longname = Some(name);
+                continue;
+            }
+            b'1' | b'2' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| parse_tar_cstr(&header[0..100]).unwrap_or_default());
+                return Err(UpdaterError::SymlinkRefused(format!(
+                    "suite archive contains link entry '{raw_name}'"
+                )));
+            }
+            b'5' => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                if raw_name.starts_with('/') || raw_name.split('/').any(|p| p == "..") {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "refusing unsafe directory entry '{raw_name}' in suite archive"
+                    )));
+                }
+                continue;
+            }
+            b'0' | 0 => {
+                let raw_name = pending_pax_path
+                    .take()
+                    .or_else(|| pending_gnu_longname.take())
+                    .unwrap_or_else(|| {
+                        let name = parse_tar_cstr(&header[0..100]).unwrap_or_default();
+                        let prefix = parse_tar_cstr(&header[345..500]).unwrap_or_default();
+                        if prefix.is_empty() {
+                            name
+                        } else {
+                            format!("{prefix}/{name}")
+                        }
+                    });
+                let bin_name = validate_suite_archive_entry_name(&raw_name)?;
+                if !seen.insert(bin_name.clone()) {
+                    return Err(UpdaterError::StagingIo(format!(
+                        "duplicate binary '{bin_name}' in suite archive"
+                    )));
+                }
+                let out_path = dest_dir.join(&bin_name);
+                refuse_if_symlink(&out_path)?;
+                std::fs::write(&out_path, data).map_err(|e| {
+                    UpdaterError::SwapIo(format!(
+                        "failed to stage suite binary '{}': {e}",
+                        out_path.display()
+                    ))
+                })?;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    std::fs::set_permissions(&out_path, std::fs::Permissions::from_mode(0o755))
+                        .map_err(|e| {
+                            UpdaterError::SwapIo(format!(
+                                "failed to chmod 0755 suite binary '{}': {e}",
+                                out_path.display()
+                            ))
+                        })?;
+                }
+                extracted.push(bin_name);
+            }
+            other => {
+                return Err(UpdaterError::StagingIo(format!(
+                    "refusing unsupported tar entry type '{}' in suite archive",
+                    other as char
+                )));
+            }
+        }
+    }
+
+    if extracted.is_empty() {
+        return Err(UpdaterError::StagingIo(
+            "suite archive contained no binaries".to_string(),
+        ));
+    }
+    Ok(extracted)
+}
+
+fn rollback_suite_binaries(
+    install_target: &Path,
+    backup_dir: &Path,
+    swapped: &[SuiteSwappedBinary],
+) -> Result<(), UpdaterError> {
+    refuse_if_symlink(install_target)?;
+    refuse_if_symlink(backup_dir)?;
+    for entry in swapped.iter().rev() {
+        let target_bin = install_target.join(&entry.name);
+        refuse_if_symlink(&target_bin)?;
+        if entry.had_previous {
+            let backup_bin = backup_dir.join(&entry.name);
+            refuse_if_symlink(&backup_bin)?;
+            if !backup_bin.exists() {
+                return Err(UpdaterError::SwapIo(format!(
+                    "rollback backup binary '{}' is missing",
+                    backup_bin.display()
+                )));
+            }
+            std::fs::rename(&backup_bin, &target_bin).map_err(|e| {
+                UpdaterError::SwapIo(format!(
+                    "failed to restore '{}' -> '{}': {e}",
+                    backup_bin.display(),
+                    target_bin.display()
+                ))
+            })?;
+        } else {
+            remove_path_if_exists(&target_bin)?;
+        }
+    }
+    let _ = std::fs::remove_dir(backup_dir);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn apply_linux_headless_suite_swap<F>(
+    staging_dir: &Path,
+    staged: &StagedUpdate,
+    staged_is_dir: bool,
+    install_target: &Path,
+    previous_version: &str,
+    launch_health_check: F,
+) -> Result<ApplySwapOutcome, UpdaterError>
+where
+    F: FnOnce(&Path) -> Result<(), String>,
+{
+    if install_target.exists() {
+        let meta = std::fs::symlink_metadata(install_target).map_err(|e| {
+            UpdaterError::SwapIo(format!(
+                "cannot stat suite bin directory '{}': {e}",
+                install_target.display()
+            ))
+        })?;
+        if meta.file_type().is_symlink() {
+            return Err(UpdaterError::SymlinkRefused(
+                install_target.display().to_string(),
+            ));
+        }
+        if !meta.file_type().is_dir() {
+            return Err(UpdaterError::SwapIo(format!(
+                "suite install target '{}' must be a directory",
+                install_target.display()
+            )));
+        }
+    } else {
+        std::fs::create_dir_all(install_target).map_err(|e| {
+            if e.kind() == std::io::ErrorKind::PermissionDenied {
+                UpdaterError::SwapIo(format!(
+                    "permission denied creating '{}': current user cannot write to install directory (Waylode does not invoke sudo)",
+                    install_target.display()
+                ))
+            } else {
+                UpdaterError::SwapIo(format!(
+                    "failed to create suite bin directory '{}': {e}",
+                    install_target.display()
+                ))
+            }
+        })?;
+    }
+
+    let incoming_dir =
+        install_target.join(format!(".waylode-suite-incoming.{}", std::process::id()));
+    let backup_dir = install_target.join(".waylode-suite-rollback");
+    refuse_if_symlink(&incoming_dir)?;
+    refuse_if_symlink(&backup_dir)?;
+    remove_path_if_exists(&incoming_dir)?;
+
+    if let Err(e) = std::fs::create_dir_all(&incoming_dir) {
+        return Err(if e.kind() == std::io::ErrorKind::PermissionDenied {
+            UpdaterError::SwapIo(format!(
+                "permission denied writing to '{}': current user cannot update this directory (Waylode does not invoke sudo)",
+                install_target.display()
+            ))
+        } else {
+            UpdaterError::SwapIo(format!(
+                "failed to create temporary suite staging dir '{}': {e}",
+                incoming_dir.display()
+            ))
+        });
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&incoming_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let incoming_binaries: Vec<String> = if staged_is_dir {
+        let mut names = Vec::new();
+        for entry in std::fs::read_dir(&staged.staged_path).map_err(|e| {
+            let _ = remove_path_if_exists(&incoming_dir);
+            UpdaterError::SwapIo(format!(
+                "failed to read staged suite dir '{}': {e}",
+                staged.staged_path.display()
+            ))
+        })? {
+            let entry = entry.map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(e.to_string())
+            })?;
+            let path = entry.path();
+            let meta = std::fs::symlink_metadata(&path).map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(e.to_string())
+            })?;
+            if meta.file_type().is_symlink() {
+                let _ = remove_path_if_exists(&incoming_dir);
+                return Err(UpdaterError::SymlinkRefused(path.display().to_string()));
+            }
+            if !meta.file_type().is_file() {
+                continue;
+            }
+            let raw_name = entry.file_name().to_string_lossy().into_owned();
+            let bin_name = validate_suite_archive_entry_name(&raw_name).inspect_err(|_| {
+                let _ = remove_path_if_exists(&incoming_dir);
+            })?;
+            let dst = incoming_dir.join(&bin_name);
+            std::fs::copy(&path, &dst).map_err(|e| {
+                let _ = remove_path_if_exists(&incoming_dir);
+                UpdaterError::SwapIo(format!(
+                    "failed to copy staged suite binary '{}' -> '{}': {e}",
+                    path.display(),
+                    dst.display()
+                ))
+            })?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755)).map_err(
+                    |e| {
+                        let _ = remove_path_if_exists(&incoming_dir);
+                        UpdaterError::SwapIo(format!(
+                            "failed to chmod 0755 '{}': {e}",
+                            dst.display()
+                        ))
+                    },
+                )?;
+            }
+            names.push(bin_name);
+        }
+        names.sort();
+        if names.is_empty() {
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(UpdaterError::StagingIo(
+                "staged suite directory contained no binaries".to_string(),
+            ));
+        }
+        names
+    } else {
+        let archive_bytes = read_regular_file_bytes(&staged.staged_path).inspect_err(|_| {
+            let _ = remove_path_if_exists(&incoming_dir);
+        })?;
+        extract_suite_tar_gz_safe(&archive_bytes, &incoming_dir).inspect_err(|_| {
+            let _ = remove_path_if_exists(&incoming_dir);
+        })?
+    };
+
+    for bin_name in &incoming_binaries {
+        if let Err(err) = refuse_if_symlink(&install_target.join(bin_name)) {
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(err);
+        }
+    }
+
+    remove_path_if_exists(&backup_dir)?;
+    std::fs::create_dir_all(&backup_dir).map_err(|e| {
+        let _ = remove_path_if_exists(&incoming_dir);
+        UpdaterError::SwapIo(format!(
+            "failed to create suite backup dir '{}': {e}",
+            backup_dir.display()
+        ))
+    })?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&backup_dir, std::fs::Permissions::from_mode(0o700));
+    }
+
+    let mut swapped: Vec<SuiteSwappedBinary> = Vec::with_capacity(incoming_binaries.len());
+    for bin_name in &incoming_binaries {
+        let target_bin = install_target.join(bin_name);
+        let backup_bin = backup_dir.join(bin_name);
+        let incoming_bin = incoming_dir.join(bin_name);
+        let had_previous = target_bin.exists();
+
+        if had_previous {
+            if let Err(err) = std::fs::rename(&target_bin, &backup_bin) {
+                let _ = rollback_suite_binaries(install_target, &backup_dir, &swapped);
+                let _ = remove_path_if_exists(&incoming_dir);
+                return Err(UpdaterError::SwapIo(format!(
+                    "failed to back up '{}' -> '{}': {err}",
+                    target_bin.display(),
+                    backup_bin.display()
+                )));
+            }
+        }
+
+        if let Err(err) = std::fs::rename(&incoming_bin, &target_bin) {
+            if had_previous {
+                let _ = std::fs::rename(&backup_bin, &target_bin);
+            }
+            let _ = rollback_suite_binaries(install_target, &backup_dir, &swapped);
+            let _ = remove_path_if_exists(&incoming_dir);
+            return Err(UpdaterError::SwapIo(format!(
+                "atomic swap rename '{}' -> '{}' failed: {err}",
+                incoming_bin.display(),
+                target_bin.display()
+            )));
+        }
+
+        swapped.push(SuiteSwappedBinary {
+            name: bin_name.clone(),
+            had_previous,
+        });
+    }
+    let _ = remove_path_if_exists(&incoming_dir);
+
+    let mut journal = SwapJournal {
+        schema_version: 1,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind: InstallKind::LinuxHeadlessSuite,
+        install_target: install_target.to_path_buf(),
+        backup_path: backup_dir.clone(),
+        staged_path: staged.staged_path.clone(),
+        state: "swapped".to_string(),
+        gatekeeper_preserved: false,
+        windows_metadata: None,
+        suite_binaries: swapped.clone(),
+        updated_at_unix: now_unix_secs(),
+    };
+    write_swap_journal(staging_dir, &journal)?;
+
+    if let Err(reason) = launch_health_check(install_target) {
+        let rollback_succeeded =
+            rollback_suite_binaries(install_target, &backup_dir, &swapped).is_ok();
+        journal.state = if rollback_succeeded {
+            "rolled_back".to_string()
+        } else {
+            "rollback_failed".to_string()
+        };
+        journal.updated_at_unix = now_unix_secs();
+        let _ = write_swap_journal(staging_dir, &journal);
+        return Err(UpdaterError::SwapRolledBack {
+            reason,
+            rollback_succeeded,
+        });
+    }
+
+    journal.state = "verified".to_string();
+    journal.updated_at_unix = now_unix_secs();
+    write_swap_journal(staging_dir, &journal)?;
+
+    Ok(ApplySwapOutcome {
+        applied: true,
+        rolled_back: false,
+        version: staged.version.clone(),
+        previous_version: previous_version.to_string(),
+        channel: staged.channel,
+        install_kind: InstallKind::LinuxHeadlessSuite,
+        install_target: install_target.to_string_lossy().into_owned(),
+        backup_path: backup_dir.to_string_lossy().into_owned(),
+        gatekeeper_preserved: false,
+        windows_metadata: None,
+        ptyd_preserves_terminals: true,
+    })
+}
+
 /// Applies a verified staged update using platform-specific atomic swap semantics
 /// and automatically rolls back to the previous version if `launch_health_check`
 /// fails.
@@ -2463,7 +3786,7 @@ pub fn apply_staged_update_with_health_check<F>(
     install_kind: InstallKind,
     install_target: &Path,
     previous_version: &str,
-    encoded_pubkey: &str,
+    keyring: &UpdaterKeyring,
     workload: &BusyWorkloadSnapshot,
     outcome: &PolicyLoadOutcome,
     launch_health_check: F,
@@ -2520,13 +3843,24 @@ where
                 actual: actual_sha,
             });
         }
-        verify_minisign_signature(
-            encoded_pubkey,
+        verify_minisign_signature_with_keyring(
+            keyring,
             &staged.signature,
             &payload_bytes,
             &staged.file_name,
             &staged.version,
         )?;
+    }
+
+    if install_kind == InstallKind::LinuxHeadlessSuite {
+        return apply_linux_headless_suite_swap(
+            staging_dir,
+            staged,
+            staged_is_dir,
+            install_target,
+            previous_version,
+            launch_health_check,
+        );
     }
 
     let parent = install_target.parent().ok_or_else(|| {
@@ -2656,6 +3990,7 @@ where
         state: "swapped".to_string(),
         gatekeeper_preserved,
         windows_metadata: windows_metadata.clone(),
+        suite_binaries: Vec::new(),
         updated_at_unix: now_unix_secs(),
     };
     write_swap_journal(staging_dir, &journal)?;
@@ -2703,7 +4038,15 @@ where
 pub fn rollback_last_swap(staging_dir: &Path) -> Result<RollbackOutcome, UpdaterError> {
     let mut journal = load_swap_journal(staging_dir)?
         .ok_or_else(|| UpdaterError::SwapIo("no swap journal found to roll back".to_string()))?;
-    rollback_filesystem_swap(&journal.install_target, &journal.backup_path)?;
+    if journal.install_kind == InstallKind::LinuxHeadlessSuite {
+        rollback_suite_binaries(
+            &journal.install_target,
+            &journal.backup_path,
+            &journal.suite_binaries,
+        )?;
+    } else {
+        rollback_filesystem_swap(&journal.install_target, &journal.backup_path)?;
+    }
     journal.state = "rolled_back".to_string();
     journal.updated_at_unix = now_unix_secs();
     write_swap_journal(staging_dir, &journal)?;
@@ -2835,6 +4178,60 @@ pub fn validate_https_url(raw: &str) -> Result<String, UpdaterError> {
         return Err(UpdaterError::InsecureUrl("empty host".to_string()));
     }
     Ok(parsed.to_string())
+}
+
+/// Validates an updater manifest or download URL against the strict host and
+/// path allowlist:
+/// - Enterprise `custom_base_url` pins URLs to the policy-specified HTTPS base.
+/// - Public OSS channels (`oss-stable`, `oss-beta`) permit downloads from
+///   `https://github.com/bharathvbcr/waylode-releases/releases/download/...`
+///   and legacy bridge downloads from
+///   `https://github.com/bharathvbcr/GitPulse/releases/download/...`.
+/// - Labs channels (`labs-stable`, `labs-beta`) permit the configured HTTPS
+///   entitlement broker origin (`/v1/updates/channels/labs-...` and
+///   `/v1/updates/download/...`) as well as public `bharathvbcr/waylode-releases`
+///   and legacy `bharathvbcr/GitPulse` release downloads, while refusing
+///   arbitrary third-party hosts.
+pub fn validate_updater_url(
+    raw: &str,
+    channel: ReleaseChannel,
+    custom_base_url: Option<&str>,
+    broker_origin: Option<&str>,
+) -> Result<String, UpdaterError> {
+    let url = validate_https_url(raw)?;
+    if custom_base_url.is_some() {
+        enforce_custom_base_url(&url, custom_base_url)?;
+        return Ok(url);
+    }
+
+    let public_releases_prefix = format!(
+        "{}/releases/download/",
+        REPOSITORY_URL
+            .trim_end_matches(".git")
+            .trim_end_matches('/')
+    );
+    const LEGACY_PUBLIC_RELEASES_PREFIX: &str =
+        "https://github.com/bharathvbcr/GitPulse/releases/download/";
+    if url.starts_with(&public_releases_prefix) || url.starts_with(LEGACY_PUBLIC_RELEASES_PREFIX) {
+        return Ok(url);
+    }
+
+    if channel.requires_labs_entitlement() {
+        if let Some(origin) = broker_origin {
+            let valid_origin = validate_https_url(origin)?;
+            let normalized = valid_origin.trim_end_matches('/');
+            let manifests_prefix = format!("{normalized}/v1/updates/channels/labs-");
+            let downloads_prefix = format!("{normalized}/v1/updates/download/");
+            if url.starts_with(&manifests_prefix) || url.starts_with(&downloads_prefix) {
+                return Ok(url);
+            }
+        }
+    }
+
+    Err(UpdaterError::InsecureUrl(format!(
+        "URL is not on an allowlisted updater origin for channel '{}': {url}",
+        channel.as_str()
+    )))
 }
 
 /// Canonical byte payload signed by the Waylode release signing key (legacy format).
@@ -4062,11 +5459,208 @@ mod tests {
     fn compiled_updater_endpoints_and_keyring_are_valid_https() {
         let keyring = compiled_updater_keyring().expect("compiled keyring must be valid");
         assert_eq!(keyring.active, EMBEDDED_UPDATER_PUBKEY);
+        assert_eq!(
+            keyring.next.as_deref(),
+            EMBEDDED_UPDATER_NEXT_PUBKEY,
+            "bridge keyring must expose EMBEDDED_UPDATER_NEXT_PUBKEY"
+        );
+        let next_key = keyring
+            .next
+            .as_deref()
+            .expect("peer Labs public key must be configured in nextPubkey");
+        let (labs_key_id, _) = parse_minisign_pubkey(next_key).expect("peer Labs pubkey parses");
+        assert_eq!(u64::from_le_bytes(labs_key_id), 0x6B37_F0E1_3B68_AD97);
         let endpoints = compiled_updater_endpoints().expect("compiled endpoints must be valid");
         assert_eq!(endpoints.len(), 4);
         for url in &endpoints {
-            assert!(url.starts_with("https://"), "endpoint must be HTTPS: {url}");
+            assert!(
+                url.starts_with("https://github.com/bharathvbcr/waylode-releases/releases/download/update-channels/"),
+                "endpoint must target dedicated release repository: {url}"
+            );
         }
+    }
+
+    #[test]
+    fn labs_entitlement_token_verifier_validates_signatures_expiry_and_revocation() {
+        use ed25519_dalek::{Signer, SigningKey};
+
+        let signing_key = SigningKey::from_bytes(&[0x33; 32]);
+        let verifying_key = signing_key.verifying_key();
+        let wrong_key = SigningKey::from_bytes(&[0x44; 32]).verifying_key();
+        let b64 = base64::engine::general_purpose::URL_SAFE_NO_PAD;
+
+        let make_token = |alg: &str, claims: &LabsEntitlementTokenClaims, sk: &SigningKey| {
+            let header = b64.encode(format!(r#"{{"alg":"{alg}","typ":"JWT"}}"#).as_bytes());
+            let payload = b64.encode(serde_json::to_vec(claims).unwrap());
+            let signing_input = format!("{header}.{payload}");
+            let sig = sk.sign(signing_input.as_bytes());
+            format!("{signing_input}.{}", b64.encode(sig.to_bytes()))
+        };
+
+        let now = 1_760_000_000u64;
+        let valid_claims = LabsEntitlementTokenClaims {
+            sub: "acct_1234567890abcdef".to_string(),
+            labs: true,
+            iat: now - 60,
+            exp: now + 3600,
+            revoked: false,
+        };
+        let valid_token = make_token("EdDSA", &valid_claims, &signing_key);
+        assert_eq!(
+            verify_labs_entitlement_token_with_keys(&valid_token, &[verifying_key], now),
+            LabsEntitlementState::Entitled {
+                subject: Some("acct_1234567890abcdef".to_string()),
+                expires_at_unix: Some(now + 3600),
+            }
+        );
+
+        // Wrong key fails closed.
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&valid_token, &[wrong_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // alg=none fails closed.
+        let none_token = make_token("none", &valid_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&none_token, &[verifying_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // Expired token fails closed.
+        let expired_claims = LabsEntitlementTokenClaims {
+            exp: now - 1,
+            iat: now - 3600,
+            ..valid_claims.clone()
+        };
+        let expired_token = make_token("EdDSA", &expired_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&expired_token, &[verifying_key], now),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+
+        // Revoked token returns Revoked so Labs->OSS downgrade can trigger.
+        let revoked_claims = LabsEntitlementTokenClaims {
+            revoked: true,
+            ..valid_claims
+        };
+        let revoked_token = make_token("EdDSA", &revoked_claims, &signing_key);
+        assert!(matches!(
+            verify_labs_entitlement_token_with_keys(&revoked_token, &[verifying_key], now),
+            LabsEntitlementState::Revoked { .. }
+        ));
+
+        // File loader reads regular token files and refuses symlinks.
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join(LABS_ENTITLEMENT_TOKEN_FILE);
+        std::fs::write(&token_path, format!("{valid_token}\n")).unwrap();
+        assert!(matches!(
+            load_labs_entitlement_from_dir(dir.path(), &[verifying_key], now),
+            LabsEntitlementState::Entitled { .. }
+        ));
+
+        #[cfg(unix)]
+        {
+            let link_dir = tempfile::tempdir().unwrap();
+            let link_path = link_dir.path().join(LABS_ENTITLEMENT_TOKEN_FILE);
+            std::os::unix::fs::symlink(&token_path, &link_path).unwrap();
+            assert!(matches!(
+                load_labs_entitlement_from_dir(link_dir.path(), &[verifying_key], now),
+                LabsEntitlementState::NotEntitled { .. }
+            ));
+        }
+    }
+
+    #[test]
+    fn updater_url_allowlist_permits_broker_for_labs_and_refuses_third_party_hosts() {
+        let broker = Some("https://broker.example.test");
+        assert!(validate_updater_url(
+            "https://github.com/bharathvbcr/waylode-releases/releases/download/v0.3.0/Waylode.AppImage",
+            ReleaseChannel::OssStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/Waylode.AppImage",
+            ReleaseChannel::OssStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://broker.example.test/v1/updates/channels/labs-stable.json",
+            ReleaseChannel::LabsStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        assert!(validate_updater_url(
+            "https://broker.example.test/v1/updates/download/labs-0.3.0-labs.1/Waylode.AppImage?exp=9999999999&sub=u1&sig=abcd",
+            ReleaseChannel::LabsStable,
+            None,
+            broker,
+        )
+        .is_ok());
+        // OSS channel must not accept broker URLs or arbitrary third-party hosts.
+        assert!(matches!(
+            validate_updater_url(
+                "https://broker.example.test/v1/updates/download/v0.3.0/Waylode.AppImage",
+                ReleaseChannel::OssStable,
+                None,
+                broker,
+            ),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+        assert!(matches!(
+            validate_updater_url(
+                "https://evil.example/Waylode.AppImage",
+                ReleaseChannel::LabsStable,
+                None,
+                broker,
+            ),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+    }
+
+    #[test]
+    fn broker_entitlement_response_maps_entitled_revoked_and_not_entitled() {
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                200,
+                false,
+                r#"{"state":"entitled","subject":"acct-1"}"#
+            ),
+            LabsEntitlementState::Entitled {
+                subject: Some(ref s),
+                ..
+            } if s == "acct-1"
+        ));
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                403,
+                true,
+                r#"{"state":"revoked","reason":"revoked by policy"}"#
+            ),
+            LabsEntitlementState::Revoked { .. }
+        ));
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                403,
+                false,
+                r#"{"state":"not_entitled","reason":"no labs"}"#
+            ),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
+        // 401 always fails closed to NotEntitled even if body were forged.
+        assert!(matches!(
+            parse_broker_entitlement_response(
+                401,
+                false,
+                r#"{"state":"entitled","subject":"forged"}"#
+            ),
+            LabsEntitlementState::NotEntitled { .. }
+        ));
     }
 
     #[test]
@@ -4126,5 +5720,247 @@ mod tests {
         .expect("explicit manual Labs-to-OSS downgrade must succeed");
         assert!(decision.is_downgrade);
         assert!(decision.offer_update);
+    }
+
+    #[test]
+    fn install_kind_linux_headless_suite_supports_self_swap() {
+        assert_eq!(
+            InstallKind::LinuxHeadlessSuite.as_str(),
+            "linux_headless_suite"
+        );
+        assert!(InstallKind::LinuxHeadlessSuite.supports_self_swap());
+        assert_eq!(
+            InstallKind::from_install_method("linux_headless_suite"),
+            InstallKind::LinuxHeadlessSuite
+        );
+        assert!(!InstallKind::PackageManagedRpm.supports_self_swap());
+        assert!(!InstallKind::PackageManagedDeb.supports_self_swap());
+    }
+
+    #[test]
+    fn detect_linux_install_method_classifies_headless_prefixes_and_verified_rpm_only() {
+        let home = Path::new("/home/operator");
+        // RPM-based host with no Waylode RPM package: /usr/local/bin, /opt, $HOME/.local/bin -> linux_headless_suite
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/usr/local/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/opt/waylode/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/home/operator/.local/bin/wl")),
+                Some(home),
+            ),
+            "linux_headless_suite"
+        );
+        // RPM-based host WITH verified Waylode RPM ownership -> linux_rpm
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                true,
+                Some(Path::new("/usr/bin/waylode")),
+                Some(home),
+            ),
+            "linux_rpm"
+        );
+        // AppImage and deb precedence preserved
+        assert_eq!(
+            detect_linux_install_method_with(
+                Some("/tmp/Waylode.AppImage"),
+                false,
+                true,
+                true,
+                Some(Path::new("/usr/local/bin/wl")),
+                Some(home),
+            ),
+            "linux_appimage"
+        );
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                true,
+                false,
+                false,
+                Some(Path::new("/usr/bin/waylode")),
+                Some(home),
+            ),
+            "linux_deb"
+        );
+        // Arbitrary dev build path -> unknown
+        assert_eq!(
+            detect_linux_install_method_with(
+                None,
+                false,
+                true,
+                false,
+                Some(Path::new("/workspace/target/debug/wl")),
+                Some(home),
+            ),
+            "unknown"
+        );
+    }
+
+    #[test]
+    fn updater_target_for_selects_headless_linux_suite_targets() {
+        assert_eq!(
+            updater_target_for("linux", "x86_64", InstallKind::LinuxHeadlessSuite),
+            "linux-x86_64-headless-suite"
+        );
+        assert_eq!(
+            updater_target_for("linux", "aarch64", InstallKind::LinuxHeadlessSuite),
+            "linux-aarch64-headless-suite"
+        );
+        assert_eq!(
+            updater_target_for("linux", "x86_64", InstallKind::LinuxAppImage),
+            "linux-x86_64-appimage"
+        );
+        assert_eq!(
+            updater_target_for("linux", "aarch64", InstallKind::LinuxAppImage),
+            "linux-aarch64-appimage"
+        );
+    }
+
+    fn build_test_tar_gz(entries: &[(&str, u8, &[u8])]) -> Vec<u8> {
+        let mut tar = Vec::new();
+        for (name, typeflag, data) in entries {
+            let mut header = [0u8; 512];
+            let name_bytes = name.as_bytes();
+            header[..name_bytes.len()].copy_from_slice(name_bytes);
+            header[100..107].copy_from_slice(b"0000755");
+            header[108..115].copy_from_slice(b"0000000");
+            header[116..123].copy_from_slice(b"0000000");
+            let size_oct = format!("{:011o}", data.len());
+            header[124..135].copy_from_slice(size_oct.as_bytes());
+            header[136..147].copy_from_slice(b"00000000000");
+            header[148..156].fill(b' ');
+            header[156] = *typeflag;
+            header[257..263].copy_from_slice(b"ustar\0");
+            header[263..265].copy_from_slice(b"00");
+            let cksum: u32 = header.iter().map(|&b| u32::from(b)).sum();
+            let cksum_str = format!("{cksum:06o}\0 ");
+            header[148..156].copy_from_slice(cksum_str.as_bytes());
+            tar.extend_from_slice(&header);
+            tar.extend_from_slice(data);
+            let rem = data.len() % 512;
+            if rem != 0 {
+                tar.resize(tar.len() + (512 - rem), 0);
+            }
+        }
+        tar.resize(tar.len() + 1024, 0);
+        let mut enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        enc.write_all(&tar).unwrap();
+        enc.finish().unwrap()
+    }
+
+    #[test]
+    fn extract_suite_tar_gz_safe_rejects_traversal_and_symlinks() {
+        let dir = tempfile::tempdir().unwrap();
+
+        let traversal = build_test_tar_gz(&[("../evil", b'0', b"nope")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&traversal, dir.path()),
+            Err(UpdaterError::StagingIo(_))
+        ));
+
+        let abs = build_test_tar_gz(&[("/etc/passwd", b'0', b"nope")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&abs, dir.path()),
+            Err(UpdaterError::StagingIo(_))
+        ));
+
+        let symlink = build_test_tar_gz(&[("bin/wl", b'2', b"")]);
+        assert!(matches!(
+            extract_suite_tar_gz_safe(&symlink, dir.path()),
+            Err(UpdaterError::SymlinkRefused(_))
+        ));
+
+        let valid = build_test_tar_gz(&[
+            (
+                "waylode-headless-v0.3.0/wl",
+                b'0',
+                b"#!/bin/sh\necho v0.3.0\n",
+            ),
+            (
+                "waylode-headless-v0.3.0/wayloded",
+                b'0',
+                b"#!/bin/sh\necho d\n",
+            ),
+        ]);
+        let names = extract_suite_tar_gz_safe(&valid, dir.path()).expect("valid tar.gz extracts");
+        assert_eq!(names, vec!["wl".to_string(), "wayloded".to_string()]);
+        assert!(dir.path().join("wl").is_file());
+        assert!(dir.path().join("wayloded").is_file());
+    }
+
+    #[test]
+    fn parse_and_validate_suite_lockfile_enforces_https_and_schema_parity() {
+        let good_sha = "a1b2c3d4e5f60718293a4b5c6d7e8f90123456789abcdef0123456789abcdef0";
+        let valid_json = serde_json::json!({
+            "schema_version": 1,
+            "suite_version": "v0.3.0",
+            "repo": "bharathvbcr/GitPulse",
+            "schemas": {
+                "devmap_store_schema": 45,
+                "dc_store_schema": 1,
+                "workbench_schema": 1
+            },
+            "components": {
+                "waylode": { "repo": "bharathvbcr/GitPulse", "tag": "v0.3.0", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "devcouncil": { "repo": "bharathvbcr/DevCouncil", "rev": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } },
+                "manvi": { "repo": "bharathvbcr/Manvi", "rev": "5260fa88a6c67c52204b2b6436bb780f1164a9aa", "schemas": { "devmap_store_schema": 45, "dc_store_schema": 1, "workbench_schema": 1 } }
+            },
+            "targets": {
+                "x86_64-unknown-linux-musl": {
+                    "assets": [{
+                        "name": "waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "url": "https://github.com/bharathvbcr/GitPulse/releases/download/v0.3.0/waylode-suite-0.3.0-x86_64-unknown-linux-musl.tar.gz",
+                        "sha256": good_sha,
+                        "format": "tar.gz",
+                        "binaries": ["wl", "wayloded"]
+                    }]
+                }
+            }
+        });
+        let parsed = parse_and_validate_suite_lockfile(&valid_json.to_string())
+            .expect("valid suite-lock.json must parse");
+        assert_eq!(parsed.suite_version, "v0.3.0");
+
+        let mut http_bad = valid_json.clone();
+        http_bad["targets"]["x86_64-unknown-linux-musl"]["assets"][0]["url"] =
+            serde_json::json!("http://example.com/archive.tar.gz");
+        assert!(matches!(
+            parse_and_validate_suite_lockfile(&http_bad.to_string()),
+            Err(UpdaterError::InsecureUrl(_))
+        ));
+
+        let mut schema_bad = valid_json;
+        schema_bad["components"]["manvi"]["schemas"]["workbench_schema"] = serde_json::json!(99);
+        assert!(matches!(
+            parse_and_validate_suite_lockfile(&schema_bad.to_string()),
+            Err(UpdaterError::InvalidManifestJson(_))
+        ));
     }
 }

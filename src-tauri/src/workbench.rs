@@ -10,7 +10,7 @@ use dc_store::Store;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 #[cfg(feature = "gui")]
@@ -30,6 +30,7 @@ pub mod external_changes;
 #[cfg(not(feature = "gui"))]
 #[path = "workbench/external_changes_headless.rs"]
 pub mod external_changes;
+#[cfg(feature = "github-sync")]
 mod github_sync;
 mod in_flight;
 pub(crate) mod intake;
@@ -42,7 +43,6 @@ pub(crate) mod notifications;
 pub(crate) mod notifications;
 mod organize;
 pub(crate) mod process_birth;
-mod queue_driver;
 pub(crate) mod rate_governor;
 mod receipts;
 mod reconcile;
@@ -68,6 +68,10 @@ const MAX_QUEUED: usize = 32;
 /// that burst, where refusing on the spot showed "Task storage is busy".
 const ADMIT_WAIT: Duration = Duration::from_secs(3);
 const MAX_INPUT: usize = 1024 * 1024;
+/// Maximum number of idle read-only `Store` handles retained in
+/// [`WorkbenchState`]'s pool for read-only IPC polls (`verifications.board`,
+/// `items.lineage`, `verifications.status`).
+const MAX_READONLY_POOL: usize = 4;
 const MAX_MODEL_BASE_URL: usize = 512;
 const MAX_MODEL_ID: usize = 128;
 
@@ -124,9 +128,68 @@ impl From<dc_store::workbench::Error> for WorkbenchError {
     }
 }
 
+/// A pooled read-only `Store` handle tagged with the path and file identity it
+/// was opened against so stale handles are evicted if the profile file is
+/// replaced or moved.
+struct PooledReadonlyStore {
+    store: Store,
+    path: PathBuf,
+    file_id: Option<store_probe::FileId>,
+}
+
+/// RAII checkout guard for a pooled read-only `Store` handle.
+///
+/// Returns the handle to [`WorkbenchState`]'s bounded pool on drop only if the
+/// host is still open, the connection is in autocommit mode (never holding an
+/// open read transaction that could block WAL checkpointing), and the pool has
+/// capacity.
+pub(crate) struct ReadonlyStoreGuard {
+    inner: Arc<Inner>,
+    entry: Option<PooledReadonlyStore>,
+}
+
+impl std::ops::Deref for ReadonlyStoreGuard {
+    type Target = Store;
+
+    fn deref(&self) -> &Store {
+        &self
+            .entry
+            .as_ref()
+            .expect("ReadonlyStoreGuard accessed after drop")
+            .store
+    }
+}
+
+impl Drop for ReadonlyStoreGuard {
+    fn drop(&mut self) {
+        let Some(entry) = self.entry.take() else {
+            return;
+        };
+        if self.inner.closed.load(Ordering::Acquire) {
+            return;
+        }
+        if !entry.store.connection().is_autocommit() {
+            return;
+        }
+        let mut pool = crate::supervisor::lock_or_recover(&self.inner.readonly_pool);
+        if !self.inner.closed.load(Ordering::Acquire) && pool.len() < MAX_READONLY_POOL {
+            pool.push(entry);
+        }
+    }
+}
+
 #[derive(Default)]
 struct Inner {
     store: Mutex<Option<Store>>,
+    /// Set once the single backed-up schema upgrade gate in `with_store` has
+    /// succeeded, allowing `ensure_existing_profile_upgraded` to skip locking
+    /// `&self.0.store` on subsequent read-only polls.
+    profile_upgraded: AtomicBool,
+    /// Bounded pool of read-only `Store` handles (capped at
+    /// [`MAX_READONLY_POOL`]) reused across read-only workbench IPC polls.
+    readonly_pool: Mutex<Vec<PooledReadonlyStore>>,
+    /// Count of fresh `Store::open_readonly` calls made by the pool.
+    readonly_opens: AtomicU64,
     closed: AtomicBool,
     admission: Mutex<Admission>,
     /// Signalled when a slot frees, and on shutdown.
@@ -310,8 +373,8 @@ impl WorkbenchState {
         // Startup only, not every capacity sweep: each candidate costs an
         // open-file scan, and a launch must not wait on that.
         reconcile::reclaim_expired(self);
+        #[cfg(feature = "github-sync")]
         github_sync::sweep_delivering_on_startup(self);
-        queue_driver::sweep_expired_queues(self);
         released
     }
 
@@ -434,6 +497,11 @@ impl WorkbenchState {
 
     pub(crate) fn shutdown(&self) {
         let repeat = self.0.closed.swap(true, Ordering::AcqRel);
+        self.0.profile_upgraded.store(false, Ordering::Release);
+        {
+            let mut pool = crate::supervisor::lock_or_recover(&self.0.readonly_pool);
+            pool.clear();
+        }
         // The external-changes loop may be waiting out a hidden window.
         external_changes::wake();
         // Waiting requests are refused now rather than at their deadline.
@@ -582,6 +650,7 @@ impl WorkbenchState {
             // until it is fixed rather than leaving reads against an old schema.
             upgrade_owned_profile(&store, &path)?;
             *guard = Some(store);
+            self.0.profile_upgraded.store(true, Ordering::Release);
         }
         body(
             guard
@@ -594,6 +663,9 @@ impl WorkbenchState {
     /// profile already exists on disk. Never creates a new profile file.
     pub(crate) fn ensure_existing_profile_upgraded(&self) -> Result<bool, WorkbenchError> {
         self.check_open()?;
+        if self.0.profile_upgraded.load(Ordering::Acquire) {
+            return Ok(true);
+        }
         let path = self.profile_path()?;
         if !path.exists() {
             return Ok(false);
@@ -618,14 +690,54 @@ impl WorkbenchState {
         Ok(Some(store))
     }
 
-    /// Opens an independent read-only handle after running the upgrade gate if
-    /// the profile already exists, preventing first-launch `schema_upgrade_required`
-    /// races on read-only IPC surfaces (`verifications.board`, `items.lineage`,
-    /// `verifications.status`).
-    pub(crate) fn open_readonly_upgraded(&self) -> Result<Store, WorkbenchError> {
+    /// Checks out a read-only `Store` handle from the bounded pool (opening a
+    /// fresh one on miss or when the underlying file inode/path changed) after
+    /// ensuring the single backed-up upgrade gate has run.
+    pub(crate) fn checkout_readonly_upgraded(&self) -> Result<ReadonlyStoreGuard, WorkbenchError> {
         self.ensure_existing_profile_upgraded()?;
         let path = self.profile_path()?;
-        Store::open_readonly(&path).map_err(|e| WorkbenchError::new("store_error", e.to_string()))
+        let current_file_id = store_probe::FileId::at(&path);
+        {
+            let mut pool = crate::supervisor::lock_or_recover(&self.0.readonly_pool);
+            while let Some(entry) = pool.pop() {
+                let same_path = entry.path == path;
+                let replaced = match (entry.file_id, current_file_id) {
+                    (Some(old), Some(now)) => old.replaced_by(&now),
+                    (Some(_), None) => true,
+                    _ => false,
+                };
+                if same_path && !replaced && entry.store.connection().is_autocommit() {
+                    return Ok(ReadonlyStoreGuard {
+                        inner: Arc::clone(&self.0),
+                        entry: Some(entry),
+                    });
+                }
+            }
+        }
+        let store = Store::open_readonly(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        self.0.readonly_opens.fetch_add(1, Ordering::Relaxed);
+        let opened_file_id = store_probe::FileId::at(&path).or(current_file_id);
+        Ok(ReadonlyStoreGuard {
+            inner: Arc::clone(&self.0),
+            entry: Some(PooledReadonlyStore {
+                store,
+                path,
+                file_id: opened_file_id,
+            }),
+        })
+    }
+
+    /// Number of fresh `Store::open_readonly` calls made by the read-only pool.
+    #[doc(hidden)]
+    pub fn readonly_open_count(&self) -> u64 {
+        self.0.readonly_opens.load(Ordering::Relaxed)
+    }
+
+    /// Current number of idle handles parked in the read-only pool.
+    #[cfg(test)]
+    pub(crate) fn readonly_pool_len(&self) -> usize {
+        crate::supervisor::lock_or_recover(&self.0.readonly_pool).len()
     }
 
     /// Opens an independent writable handle after running the single backed-up
@@ -654,19 +766,31 @@ impl WorkbenchState {
         body(store)
     }
 
-    /// Best-effort, non-blocking idle trim of the already-open workbench SQLite
-    /// connection (`PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);`).
+    /// Best-effort, non-blocking idle trim of the workbench SQLite connections:
+    /// drains idle pooled read-only handles so they cannot pin WAL frames or
+    /// hold page cache while idle, then runs `PRAGMA shrink_memory; PRAGMA
+    /// wal_checkpoint(PASSIVE);` on the already-open write store.
     pub(crate) fn trim_idle(&self) -> bool {
+        let mut trimmed_pool = false;
+        if let Ok(mut pool) = self.0.readonly_pool.try_lock() {
+            if !pool.is_empty() {
+                let drained = std::mem::take(&mut *pool);
+                drop(pool);
+                drop(drained);
+                trimmed_pool = true;
+            }
+        }
         let Ok(guard) = self.0.store.try_lock() else {
-            return false;
+            return trimmed_pool;
         };
         let Some(store) = guard.as_ref() else {
-            return false;
+            return trimmed_pool;
         };
-        store
+        let trimmed_main = store
             .connection()
             .execute_batch("PRAGMA shrink_memory; PRAGMA wal_checkpoint(PASSIVE);")
-            .is_ok()
+            .is_ok();
+        trimmed_pool || trimmed_main
     }
 
     pub(crate) fn request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
@@ -728,15 +852,11 @@ impl WorkbenchState {
         if method == "runs.prepare_terminal" {
             return terminal_launch::prepare(self, input);
         }
-        if method == "queue.enqueue_host" {
-            return queue_driver::enqueue_host(self, input);
-        }
-        if method == "queue.verify_combined" {
-            return queue_driver::verify_combined(self, input);
-        }
+        #[cfg(feature = "github-sync")]
         if method == "github_sync.poll" {
             return github_sync::poll(self, input);
         }
+        #[cfg(feature = "github-sync")]
         if method == "outbox.deliver" {
             return github_sync::deliver(self, input);
         }
@@ -806,7 +926,7 @@ impl WorkbenchState {
             // Read-only: a view the board takes on every refresh runs no DDL
             // and can never contend for the profile's write lock, after the
             // single backed-up upgrade gate has run if the profile exists.
-            let store = self.open_readonly_upgraded()?;
+            let store = self.checkout_readonly_upgraded()?;
             return verification_driver::status_batch(
                 &store,
                 &verification_driver::HostBackend(self.clone()),
@@ -818,7 +938,7 @@ impl WorkbenchState {
         // opens read-only, so a view the board takes on every refresh commits
         // nothing and cannot contend for the profile's write lock.
         if method == "items.lineage" {
-            let store = self.open_readonly_upgraded()?;
+            let store = self.checkout_readonly_upgraded()?;
             return lineage::read(&store, input);
         }
         if method == "verifications.status" || method == "verifications.run" {
@@ -834,15 +954,12 @@ impl WorkbenchState {
             // The status read is polled while a verification runs. A
             // read-write open commits (it re-applies the schema), and each
             // commit woke every open surface as a change, so it reads only.
-            let store = if method == "verifications.status" {
-                self.open_readonly_upgraded()?
-            } else {
-                self.open_writable_upgraded()?
-            };
             let backend = verification_driver::HostBackend(self.clone());
             return if method == "verifications.status" {
+                let store = self.checkout_readonly_upgraded()?;
                 verification_driver::status(&store, &backend, id)
             } else {
+                let store = self.open_writable_upgraded()?;
                 let base = match &parsed["base"] {
                     Value::Null => None,
                     Value::String(base) => Some(base.as_str()),
@@ -1240,6 +1357,135 @@ impl WorkbenchState {
         self.with_store(|store| {
             intake::relink(store, &local, repository_id, expected_revision, request_id)
         })
+    }
+
+    /// Benchmark-only constructor targeting an explicit profile path.
+    #[doc(hidden)]
+    pub fn bench_for_profile(path: &std::path::Path) -> Self {
+        Self(Arc::new(Inner {
+            path: Some(path.to_path_buf()),
+            ..Inner::default()
+        }))
+    }
+
+    /// Benchmark-only entry point for executing a workbench IPC method.
+    #[doc(hidden)]
+    pub fn bench_request(&self, method: &str, input: &str) -> Result<Value, WorkbenchError> {
+        self.request(method, input)
+    }
+
+    /// Benchmark-only baseline helper executing a read-only poll by acquiring
+    /// the store mutex for the upgrade check and opening a fresh
+    /// `Store::open_readonly` handle per call (pre-fix behaviour).
+    #[doc(hidden)]
+    pub fn bench_readonly_poll_uncached(
+        &self,
+        method: &str,
+        input: &str,
+    ) -> Result<Value, WorkbenchError> {
+        self.check_open()?;
+        let path = self.profile_path()?;
+        if path.exists() {
+            self.with_store(|_| Ok(()))?;
+        }
+        let store = Store::open_readonly(&path)
+            .map_err(|e| WorkbenchError::new("store_error", e.to_string()))?;
+        match method {
+            "verifications.board" => {
+                let parsed: Value = serde_json::from_str(input)
+                    .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+                let ids: Vec<String> = parsed["ids"]
+                    .as_array()
+                    .ok_or_else(|| WorkbenchError::new("invalid_input", "ids is required."))?
+                    .iter()
+                    .map(|id| id.as_str().map(str::to_owned))
+                    .collect::<Option<_>>()
+                    .ok_or_else(|| WorkbenchError::new("invalid_input", "ids are strings."))?;
+                verification_driver::status_batch(
+                    &store,
+                    &verification_driver::HostBackend(self.clone()),
+                    &ids,
+                )
+            }
+            "items.lineage" => lineage::read(&store, input),
+            "verifications.status" => {
+                let parsed: Value = serde_json::from_str(input)
+                    .map_err(|e| WorkbenchError::new("invalid_input", e.to_string()))?;
+                let id = parsed["id"].as_str().unwrap_or_default();
+                verification_driver::status(
+                    &store,
+                    &verification_driver::HostBackend(self.clone()),
+                    id,
+                )
+            }
+            other => Err(WorkbenchError::new(
+                "invalid_input",
+                format!("unsupported readonly poll method {other}"),
+            )),
+        }
+    }
+
+    /// Benchmark-only helper that acquires `&self.0.store` for a no-op read.
+    #[doc(hidden)]
+    pub fn bench_with_store_noop(&self) -> Result<(), WorkbenchError> {
+        self.with_store(|_| Ok(()))
+    }
+
+    /// Benchmark-only baseline helper that simulates holding `&self.0.store`
+    /// across `terminal_launch::checkout` (pre-fix `queue_driver` behaviour).
+    #[doc(hidden)]
+    pub fn bench_hold_store_during_checkout(
+        &self,
+        repo_path: &str,
+    ) -> Result<Option<String>, WorkbenchError> {
+        self.with_store(|_store| {
+            let observed = terminal_launch::checkout(repo_path)?;
+            Ok(observed.head_oid)
+        })
+    }
+
+    /// Benchmark-only fixed helper that reads `runs.get` under `&self.0.store`,
+    /// releases the mutex, and runs `terminal_launch::checkout` outside the lock.
+    #[doc(hidden)]
+    pub fn bench_release_store_before_checkout(
+        &self,
+        repo_path: &str,
+    ) -> Result<Option<String>, WorkbenchError> {
+        let cwd = self.with_store(|_store| Ok(repo_path.to_owned()))?;
+        let observed = terminal_launch::checkout(&cwd)?;
+        Ok(observed.head_oid)
+    }
+
+    /// Reads the profile's muted repository IDs for notification routing.
+    ///
+    /// Used by `cmd_boot_snapshot` so `MaviBridge` receives muted repository
+    /// settings in the coalesced boot payload without issuing a separate
+    /// `notifications.settings.get` IPC.
+    pub fn read_muted_repository_ids(&self) -> Result<Vec<String>, String> {
+        let result = self
+            .with_store(|store| query(store, "notifications.settings.get", r#"{"id":"profile"}"#))
+            .map_err(|err| err.message)?;
+        let raw = result
+            .get("item")
+            .and_then(|item| item.get("muted_repository_ids"))
+            .ok_or_else(|| "notification settings missing muted_repository_ids".to_string())?;
+        serde_json::from_value::<Vec<String>>(raw.clone())
+            .map_err(|err| format!("invalid muted_repository_ids: {err}"))
+    }
+
+    /// Benchmark-only idle trim trigger.
+    #[doc(hidden)]
+    pub fn bench_trim_idle(&self) -> bool {
+        self.trim_idle()
+    }
+
+    /// Integration-test constructor targeting an explicit profile database path.
+    #[doc(hidden)]
+    pub fn for_profile_path(path: &std::path::Path) -> Self {
+        Self(Arc::new(Inner {
+            path: Some(path.to_path_buf()),
+            ..Inner::default()
+        }))
     }
 }
 
@@ -2842,5 +3088,115 @@ done
             .register(reclone.to_str().unwrap(), "unused", "register-2")
             .unwrap();
         assert_eq!(again["repository"]["id"], "repo-1");
+    }
+
+    #[test]
+    fn readonly_polls_reuse_bounded_pool_skip_store_lock_and_match_uncached_parity() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("profile.sqlite");
+        let host = state(&path);
+
+        let repo = dir.path().join("repo");
+        let output = std::process::Command::new("git")
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .args(["init", repo.to_str().unwrap()])
+            .output_locked()
+            .unwrap();
+        assert!(output.status.success());
+        crate::test_support::trust_repo(&repo);
+        host.register(repo.to_str().unwrap(), "repo-1", "reg-pool-1")
+            .unwrap();
+        host.request(
+            "items.put",
+            &json!({
+                "request_id": "put-task-pool-1",
+                "id": "task-pool-1",
+                "expected_revision": 0,
+                "title": "Pooled read parity",
+                "repository_ids": ["repo-1"],
+                "primary_repository_id": "repo-1"
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+        let board_in = json!({ "ids": ["task-pool-1"] }).to_string();
+        let lineage_in = json!({ "ids": ["task-pool-1"] }).to_string();
+        let status_in = json!({ "id": "task-pool-1" }).to_string();
+
+        // 100 sequential read-only polls across all three methods must reuse 1 pooled handle.
+        let opens_before = host.readonly_open_count();
+        for i in 0..100 {
+            let (method, input) = match i % 3 {
+                0 => ("verifications.board", board_in.as_str()),
+                1 => ("items.lineage", lineage_in.as_str()),
+                _ => ("verifications.status", status_in.as_str()),
+            };
+            host.request(method, input).unwrap();
+        }
+        let opens_after = host.readonly_open_count() - opens_before;
+        assert_eq!(
+            opens_after, 1,
+            "100 sequential read-only polls should open SQLite once, opened {opens_after}"
+        );
+        assert_eq!(host.readonly_pool_len(), 1);
+
+        // Parity check: pooled responses must match fresh uncached read-only responses identically.
+        for (method, input) in [
+            ("verifications.board", board_in.as_str()),
+            ("items.lineage", lineage_in.as_str()),
+            ("verifications.status", status_in.as_str()),
+        ] {
+            let pooled = host.request(method, input).unwrap();
+            let uncached = host.bench_readonly_poll_uncached(method, input).unwrap();
+            assert_eq!(pooled, uncached, "parity mismatch for {method}");
+        }
+
+        // Atomic upgrade-complete fast path: holding `&host.0.store` must NOT block
+        // `ensure_existing_profile_upgraded` or pooled read-only polls.
+        {
+            let _write_lock = host.0.store.lock().unwrap();
+            assert!(host.ensure_existing_profile_upgraded().unwrap());
+            host.request("items.lineage", &lineage_in).unwrap();
+            host.request("verifications.board", &board_in).unwrap();
+            host.request("verifications.status", &status_in).unwrap();
+        }
+
+        // Pool cap: 6 concurrent checkouts must cap retained idle handles at MAX_READONLY_POOL (4).
+        let guards: Vec<_> = (0..6)
+            .map(|_| host.checkout_readonly_upgraded().unwrap())
+            .collect();
+        drop(guards);
+        assert_eq!(host.readonly_pool_len(), super::MAX_READONLY_POOL);
+
+        // `trim_idle` drains pooled handles cleanly.
+        assert!(host.trim_idle());
+        assert_eq!(host.readonly_pool_len(), 0);
+
+        // Repopulate pool, then replace the underlying SQLite file (new inode on Unix)
+        // and confirm stale pooled handles are evicted and reopened.
+        host.request("items.lineage", &lineage_in).unwrap();
+        assert_eq!(host.readonly_pool_len(), 1);
+        #[cfg(unix)]
+        {
+            let opens_before_replace = host.readonly_open_count();
+            let copy_path = dir.path().join("profile-replacement.sqlite");
+            std::fs::copy(&path, &copy_path).unwrap();
+            std::fs::rename(&copy_path, &path).unwrap();
+            host.request("items.lineage", &lineage_in).unwrap();
+            assert_eq!(
+                host.readonly_open_count() - opens_before_replace,
+                1,
+                "replacing workbench.sqlite inode must evict stale pooled handle and reopen"
+            );
+        }
+
+        // `shutdown` clears pooled handles and resets the upgrade flag.
+        host.shutdown();
+        assert_eq!(host.readonly_pool_len(), 0);
+        assert!(!host
+            .0
+            .profile_upgraded
+            .load(std::sync::atomic::Ordering::Acquire));
     }
 }

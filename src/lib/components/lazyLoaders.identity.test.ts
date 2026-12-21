@@ -3,10 +3,14 @@
 
 import { describe, expect, it } from "vitest";
 import {
+  loadAgentCommitMenu,
   loadBlastRadiusPanel,
+  loadCommitComposer,
+  loadHarnessBadge,
   loadHostLoadSegment,
   loadInterruptedAgentsNotice,
   loadLanguageSegment,
+  loadMaviBridge,
   loadMergeBranchDialog,
   loadNativeNotificationBridge,
   loadProductTour,
@@ -33,6 +37,10 @@ const CASES = [
   ["LanguageSegment", loadLanguageSegment, () => import("./LanguageSegment.svelte")],
   ["SlotHost", loadSlotHost, () => import("./mods/SlotHost.svelte")],
   ["WorkspacePresetPicker", loadWorkspacePresetPicker, () => import("./onboarding/WorkspacePresetPicker.svelte")],
+  ["HarnessBadge", loadHarnessBadge, () => import("./HarnessBadge.svelte")],
+  ["AgentCommitMenu", loadAgentCommitMenu, () => import("./AgentCommitMenu.svelte")],
+  ["CommitComposer", loadCommitComposer, () => import("./CommitComposer.svelte")],
+  ["MaviBridge", loadMaviBridge, () => import("./mavi/MaviBridge.svelte")],
 ] as const;
 
 describe("deferred component loaders", () => {

@@ -8,13 +8,13 @@
     "extraction_schema_version": "146",
     "code_graph_schema_version": 2,
     "resolution_reuse_epoch": "39",
-    "stack_lease_format": 2,
+    "stack_lease_format": 3,
     "host_contract_version": 4,
     "csr_graph_version": 2
   },
   "dc_store": {
-    "schema_version": 11,
-    "workbench_schema": 19
+    "schema_version": 12,
+    "workbench_schema": 20
   },
   "dc_verify": {
     "schema_version": 2,

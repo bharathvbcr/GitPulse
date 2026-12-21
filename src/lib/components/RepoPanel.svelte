@@ -464,7 +464,7 @@
         </p>
       {/if}
       {#if remotesError}
-        <p class="text-meta text-danger">{remotesError}</p>
+        <p role="alert" class="text-meta text-danger">{remotesError}</p>
       {:else if remotes.length === 0}
         {#if remotesLoaded}
           <EmptyState icon={Cloud} title="Nothing to fetch from or push to" hint="Add a remote to sync this repository." compact />
@@ -673,7 +673,7 @@
                   </button>
                 </form>
                 {#if renameError}
-                  <p class="mt-1 text-meta text-danger">{renameError}</p>
+                  <p role="alert" class="mt-1 text-meta text-danger">{renameError}</p>
                 {:else if renameTo.trim() && renameTo.trim() !== remote.name}
                   <p class="mt-1 text-meta leading-relaxed text-textMuted">
                     {remoteChangeConsequence({ kind: "rename", name: remote.name, new_name: renameTo.trim() })}
@@ -717,7 +717,7 @@
           </button>
         </div>
         {#if addError}
-          <p class="text-meta text-danger">{addError}</p>
+          <p role="alert" class="text-meta text-danger">{addError}</p>
         {/if}
       </form>
     </section>
@@ -767,7 +767,7 @@
         </p>
       {/if}
       {#if submodulesError}
-        <p class="text-meta text-danger">{submodulesError}</p>
+        <p role="alert" class="text-meta text-danger">{submodulesError}</p>
       {:else if submodules.length === 0}
         {#if submodulesLoaded}
           <p class="text-meta text-textMuted">Nothing is embedded in this repository.</p>

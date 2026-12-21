@@ -59,7 +59,8 @@ describe("FleetView hidden cost", () => {
 
   it("takes the active prop and gates the store-derived grid inputs on it", () => {
     expect(source).toMatch(/active = true/);
-    const gated = source.match(/recomputeWhileActive\(\s*\(\) => active/g) ?? [];
+    expect(source).toMatch(/createSurfaceActivity\(\(\) => active\)/);
+    const gated = source.match(/surface\.derive\(/g) ?? [];
     expect(gated).toHaveLength(3);
   });
 });

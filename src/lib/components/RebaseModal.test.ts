@@ -82,3 +82,23 @@ describe("RebaseModal range loading and modal states", () => {
     expect(body).toContain("No commits in");
   });
 });
+
+describe("RebaseModal autosquash and update-refs controls", () => {
+  it("wires the Autosquash button to autosquashRebasePlan and passes updateRefs to repoStore.rebaseInteractive", () => {
+    expect(source).toContain("autosquashRebasePlan");
+    expect(source).toContain('data-testid="rebase-autosquash-btn"');
+    expect(source).toContain("onclick={applyAutosquash}");
+    expect(source).toContain("autosquashRebasePlan(items)");
+    expect(source).toContain('label="Update stacked branch refs"');
+    expect(source).toContain('testId="rebase-update-refs"');
+    expect(source).toContain("repoStore.rebaseInteractive(targetOnto, steps, updateRefs)");
+  });
+
+  it("renders the Autosquash button and Update stacked branch refs checkbox when open", () => {
+    const { body } = render(RebaseModal, { props: { isOpen: true } });
+    expect(body).toContain('data-testid="rebase-autosquash-btn"');
+    expect(body).toContain("Autosquash");
+    expect(body).toContain('data-testid="rebase-update-refs"');
+    expect(body).toContain("Update stacked branch refs");
+  });
+});

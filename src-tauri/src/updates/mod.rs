@@ -14,29 +14,38 @@
 
 pub use crate::desktop::updater::{
     apply_staged_update_with_health_check, assert_not_placeholder_pubkey, channel_status,
-    check_channel_manifest_async, check_channel_manifest_with_options_async,
-    check_for_update_with_options, compiled_updater_endpoints, compiled_updater_keyring,
-    compiled_updater_pubkey, current_updater_target, default_channel_path, default_staging_dir,
-    detect_install_method, download_and_stage_update, download_and_stage_update_with_keyring,
-    evaluate_channel_manifest, evaluate_channel_manifest_with_keyring,
+    check_channel_manifest_async, check_channel_manifest_with_broker_async,
+    check_channel_manifest_with_options_async, check_for_update_with_options,
+    compiled_updater_endpoints, compiled_updater_keyring, compiled_updater_pubkey,
+    configured_broker_config, configured_broker_origin, current_updater_target,
+    default_channel_path, default_staging_dir, detect_install_method,
+    detect_linux_install_method_with, download_and_stage_update,
+    download_and_stage_update_with_keyring, evaluate_channel_manifest,
+    evaluate_channel_manifest_with_keyring, evaluate_channel_manifest_with_keyring_and_broker,
     evaluate_channel_manifest_with_options, evaluate_update_readiness,
-    evaluate_update_readiness_with_policy, load_channel, load_channel_from,
-    load_channel_with_policy, load_staged_update, local_install_id, map_manifest_http_404,
-    parse_minisign_pubkey, preflight_verify_channel_manifest,
-    preflight_verify_channel_manifest_with_options, rollback_last_swap, rollout_bucket,
-    save_channel, save_channel_to, save_channel_with_policy, stage_verified_payload,
-    validate_https_url, validate_manifest, validate_manifest_json, validate_manifest_with_policy,
-    verify_dual_layer_update, verify_minisign_signature, verify_minisign_signature_box,
+    evaluate_update_readiness_with_policy, extract_suite_tar_gz_safe,
+    headless_suite_platform_candidates, load_channel, load_channel_from, load_channel_with_policy,
+    load_staged_update, load_swap_journal, local_install_id, map_manifest_http_404,
+    parse_and_validate_suite_lockfile, parse_broker_entitlement_response, parse_minisign_pubkey,
+    preflight_verify_channel_manifest, preflight_verify_channel_manifest_with_options,
+    query_broker_entitlement, resolve_headless_suite_target_key, rollback_last_swap,
+    rollout_bucket, save_channel, save_channel_to, save_channel_with_policy,
+    stage_verified_payload, stage_verified_payload_with_keyring_and_space_check,
+    updater_target_for, validate_https_url, validate_manifest, validate_manifest_json,
+    validate_manifest_with_policy, validate_updater_url, verify_dual_layer_update,
+    verify_minisign_signature, verify_minisign_signature_box,
     verify_minisign_signature_box_with_keyring, verify_minisign_signature_with_keyring,
     ApplySwapOutcome, BusyWorkloadSnapshot, ChannelCheckMode, ChannelManifest,
     ChannelPlatformEntry, ChannelUpdateDecision, DowngradePolicy, DowngradeReason, DualLayerError,
     InstallKind, LabsEntitlementState, PlatformTarget, PreflightDecision, ReleaseChannel,
     ReleaseTrack, RollbackOutcome, RolloutConfig, SignedMetaPlatform, SignedPlatformHash,
-    SignedUpdateMeta, StagedUpdate, UpdateCheck, UpdateManifest, UpdateReadiness,
-    UpdaterChannelStatus, UpdaterError, UpdaterKeyring, ValidatedUpdate, VerifiedUpdaterTarget,
-    WaylodeExtension, WaylodeManifestBlock, WaylodeRollout, CURRENT_VERSION,
-    EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY, KEYCHAIN_PRESERVED_SERVICES,
-    REPOSITORY_URL, UPDATE_CHANNELS_TAG, WAYLODE_MANIFEST_SCHEMA,
+    SignedUpdateMeta, StagedUpdate, SuiteLockAsset, SuiteLockComponent, SuiteLockSchemas,
+    SuiteLockTarget, SuiteLockfile, SuiteSwappedBinary, SwapJournal, UpdateCheck, UpdateManifest,
+    UpdateReadiness, UpdaterBrokerConfig, UpdaterChannelStatus, UpdaterError, UpdaterKeyring,
+    ValidatedUpdate, VerifiedUpdaterTarget, WaylodeExtension, WaylodeManifestBlock, WaylodeRollout,
+    CURRENT_VERSION, EMBEDDED_UPDATER_NEXT_PUBKEY, EMBEDDED_UPDATER_PUBKEY,
+    ENV_ACCOUNT_SESSION_TOKEN, ENV_UPDATER_BROKER_URL, KEYCHAIN_PRESERVED_SERVICES, REPOSITORY_URL,
+    UPDATE_CHANNELS_TAG, WAYLODE_MANIFEST_SCHEMA,
 };
 
 /// Alias for [`ReleaseChannel`] kept for call-site compatibility.
@@ -89,25 +98,35 @@ pub fn check_readonly_fallback_from_manifest(
     encoded_pubkey: &str,
     policy: &crate::enterprise_policy::PolicyLoadOutcome,
 ) -> UpdateCheck {
-    let preferred_key = match (os, arch) {
-        ("macos", "aarch64") => "darwin-aarch64-app",
-        ("macos", "x86_64") => "darwin-x86_64-app",
-        ("linux", "x86_64") => "linux-x86_64-appimage",
-        ("linux", "aarch64") => "linux-aarch64-appimage",
-        ("windows", "x86_64") => "windows-x86_64-nsis",
-        ("windows", "aarch64") => "windows-aarch64-nsis",
-        _ => "",
+    let preferred_keys: &[&str] = match (os, arch, install_method) {
+        ("macos", "aarch64", _) => &["darwin-aarch64-app"],
+        ("macos", "x86_64", _) => &["darwin-x86_64-app"],
+        ("linux", "x86_64", "linux_headless_suite") => headless_suite_platform_candidates("x86_64"),
+        ("linux", "aarch64", "linux_headless_suite") => {
+            headless_suite_platform_candidates("aarch64")
+        }
+        ("linux", "x86_64", _) => &["linux-x86_64-appimage"],
+        ("linux", "aarch64", _) => &["linux-aarch64-appimage"],
+        ("windows", "x86_64", _) => &["windows-x86_64-nsis"],
+        ("windows", "aarch64", _) => &["windows-aarch64-nsis"],
+        _ => &[],
     };
-    let platform_key = if manifest.platforms.contains_key(preferred_key) {
-        preferred_key
-    } else {
-        manifest
-            .platforms
-            .keys()
-            .next()
-            .map(String::as_str)
-            .unwrap_or(preferred_key)
-    };
+    let platform_key = preferred_keys
+        .iter()
+        .copied()
+        .find(|key| manifest.platforms.contains_key(*key))
+        .unwrap_or_else(|| {
+            if install_method == "linux_headless_suite" {
+                preferred_keys.first().copied().unwrap_or("")
+            } else {
+                manifest
+                    .platforms
+                    .keys()
+                    .next()
+                    .map(String::as_str)
+                    .unwrap_or(preferred_keys.first().copied().unwrap_or(""))
+            }
+        });
 
     match crate::desktop::updater::preflight_verify_channel_manifest(
         manifest,
@@ -132,6 +151,32 @@ pub fn check_readonly_fallback_from_manifest(
             } else {
                 match (os, arch, install_method) {
                     ("macos", _, _) => Some(format!("Waylode_{}_universal.dmg", target.version)),
+                    ("linux", "x86_64", "linux_headless_suite") => {
+                        if target.file_name == "suite-lock.json"
+                            || target.file_name.starts_with("waylode-headless-")
+                            || target.file_name.starts_with("waylode-suite-")
+                        {
+                            Some(target.file_name.clone())
+                        } else {
+                            Some(format!(
+                                "waylode-headless-v{}-x86_64-unknown-linux-gnu.tar.gz",
+                                target.version
+                            ))
+                        }
+                    }
+                    ("linux", "aarch64", "linux_headless_suite") => {
+                        if target.file_name == "suite-lock.json"
+                            || target.file_name.starts_with("waylode-headless-")
+                            || target.file_name.starts_with("waylode-suite-")
+                        {
+                            Some(target.file_name.clone())
+                        } else {
+                            Some(format!(
+                                "waylode-headless-v{}-aarch64-unknown-linux-gnu.tar.gz",
+                                target.version
+                            ))
+                        }
+                    }
                     ("linux", "x86_64", "linux_deb") => {
                         Some(format!("Waylode_{}_amd64.deb", target.version))
                     }
@@ -390,5 +435,171 @@ where
         install_method: detect_install_method().to_string(),
         recommended_asset: None,
         checksums_url: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::enterprise_policy::PolicyLoadOutcome;
+    use base64::Engine;
+    use ed25519_dalek::{Signer, SigningKey};
+    use sha2::{Digest, Sha256};
+    use std::collections::BTreeMap;
+
+    fn sha256_hex(bytes: &[u8]) -> String {
+        Sha256::digest(bytes)
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect()
+    }
+
+    fn test_keypair() -> (SigningKey, [u8; 8], String) {
+        let sk = SigningKey::from_bytes(&[0x33u8; 32]);
+        let key_id = *b"HEADLESS";
+        let mut raw_pub = Vec::with_capacity(42);
+        raw_pub.extend_from_slice(b"Ed");
+        raw_pub.extend_from_slice(&key_id);
+        raw_pub.extend_from_slice(sk.verifying_key().as_bytes());
+        let pub_body = base64::engine::general_purpose::STANDARD.encode(&raw_pub);
+        let pub_text = format!("untrusted comment: minisign public key: test\n{pub_body}\n");
+        let pub_b64 = base64::engine::general_purpose::STANDARD.encode(pub_text.as_bytes());
+        (sk, key_id, pub_b64)
+    }
+
+    fn sign_box(
+        sk: &SigningKey,
+        key_id: &[u8; 8],
+        file_name: &str,
+        version: &str,
+        data: &[u8],
+    ) -> String {
+        let sig = sk.sign(data);
+        let mut body = Vec::with_capacity(74);
+        body.extend_from_slice(b"Ed");
+        body.extend_from_slice(key_id);
+        body.extend_from_slice(&sig.to_bytes());
+        let body_b64 = base64::engine::general_purpose::STANDARD.encode(&body);
+        let trusted = format!("timestamp:1700000000\tfile:{file_name}\tversion:{version}");
+        let mut global_msg = Vec::with_capacity(64 + trusted.len());
+        global_msg.extend_from_slice(&sig.to_bytes());
+        global_msg.extend_from_slice(trusted.as_bytes());
+        let global_sig = sk.sign(&global_msg);
+        let global_b64 = base64::engine::general_purpose::STANDARD.encode(global_sig.to_bytes());
+        let text = format!(
+            "untrusted comment: test\n{body_b64}\ntrusted comment: {trusted}\n{global_b64}\n"
+        );
+        base64::engine::general_purpose::STANDARD.encode(text.as_bytes())
+    }
+
+    #[test]
+    fn check_readonly_fallback_resolves_headless_suite_asset_instead_of_rpm_or_appimage() {
+        let (sk, key_id, pub_b64) = test_keypair();
+        let version = "0.9.0";
+        let notes = "Headless suite release";
+        let suite_file = "waylode-headless-v0.9.0-x86_64-unknown-linux-gnu.tar.gz";
+        let appimage_file = "Waylode_0.9.0_amd64.AppImage";
+        let suite_payload = b"suite-archive-bytes";
+        let appimage_payload = b"appimage-bytes";
+
+        let mut meta_platforms = BTreeMap::new();
+        meta_platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            SignedPlatformHash {
+                file: appimage_file.to_string(),
+                sha256: sha256_hex(appimage_payload),
+            },
+        );
+        meta_platforms.insert(
+            "linux-x86_64-headless-suite".to_string(),
+            SignedPlatformHash {
+                file: suite_file.to_string(),
+                sha256: sha256_hex(suite_payload),
+            },
+        );
+        let meta = SignedUpdateMeta {
+            schema: 1,
+            version: version.to_string(),
+            channels: vec!["oss-stable".to_string()],
+            min_supported: None,
+            critical: false,
+            notes_sha256: sha256_hex(notes.as_bytes()),
+            platforms: meta_platforms,
+        };
+        let meta_json = serde_json::to_string(&meta).unwrap();
+        let meta_sig = sign_box(
+            &sk,
+            &key_id,
+            &format!("Waylode_{version}_update-meta.json"),
+            version,
+            meta_json.as_bytes(),
+        );
+
+        let mut platforms = BTreeMap::new();
+        platforms.insert(
+            "linux-x86_64-appimage".to_string(),
+            PlatformTarget {
+                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{appimage_file}"),
+                signature: sign_box(&sk, &key_id, appimage_file, version, appimage_payload),
+            },
+        );
+        platforms.insert(
+            "linux-x86_64-headless-suite".to_string(),
+            PlatformTarget {
+                url: format!("https://github.com/bharathvbcr/GitPulse/releases/download/v{version}/{suite_file}"),
+                signature: sign_box(&sk, &key_id, suite_file, version, suite_payload),
+            },
+        );
+        let manifest = ChannelManifest {
+            version: version.to_string(),
+            notes: notes.to_string(),
+            pub_date: "2026-12-20T00:00:00Z".to_string(),
+            platforms,
+            waylode: WaylodeManifestBlock {
+                schema: 1,
+                channel: "oss-stable".to_string(),
+                halted: false,
+                halt_reason: String::new(),
+                rollout: RolloutConfig { percent: 100 },
+                notes_url: format!(
+                    "https://github.com/bharathvbcr/GitPulse/releases/tag/v{version}"
+                ),
+                meta: base64::engine::general_purpose::STANDARD.encode(meta_json.as_bytes()),
+                meta_sig,
+            },
+        };
+
+        assert!(!is_readonly_fallback_install("linux_headless_suite"));
+        assert_eq!(
+            resolve_headless_suite_target_key(&manifest, "x86_64"),
+            Some("linux-x86_64-headless-suite")
+        );
+
+        let check = check_readonly_fallback_from_manifest(
+            &manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            "linux",
+            "x86_64",
+            "linux_headless_suite",
+            "install-1",
+            true,
+            &pub_b64,
+            &PolicyLoadOutcome::Absent,
+        );
+        assert!(check.checked);
+        assert!(check.update_available);
+        assert_eq!(check.install_method, "linux_headless_suite");
+        assert_eq!(check.recommended_asset.as_deref(), Some(suite_file));
+        assert!(!check
+            .recommended_asset
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(".rpm"));
+        assert!(!check
+            .recommended_asset
+            .as_deref()
+            .unwrap_or_default()
+            .ends_with(".AppImage"));
     }
 }

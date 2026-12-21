@@ -8,7 +8,6 @@ import { applyPlatformClass, isTauri } from "./lib/platform";
 import { installBrowseRequests } from "./lib/browser/browseRequests";
 import { installAgentKickoffRequests } from "./lib/terminal/launchRequests";
 import { installChildSpawnListener } from "./lib/terminal/agentEvents";
-import { loadHostPlatform } from "./lib/stores/platformStore";
 import { installNativeRendering } from "./lib/desktop/nativeRendering";
 import { installGlobalDiagnostics, diagnostics } from "./lib/diagnostics/diagnostics";
 import { installLogForwarding } from "./lib/diagnostics/forward";
@@ -21,6 +20,7 @@ import { configureReadCancellation, configureSharedReads, configureTransportInvo
 import { createTransportInvoke } from "./lib/ipc/gpuiBridge";
 import { cancelRead, CANCELLABLE_READ_COMMANDS, SHARED_READ_COMMANDS } from "./lib/ipc/sharedReads";
 import { registerBootListenersPromise } from "./lib/runtime/bootListeners";
+import { parseStage1BenchParams } from "./lib/terminal/stage1Bench";
 
 applyPlatformClass();
 
@@ -33,13 +33,8 @@ configureReadCancellation(CANCELLABLE_READ_COMMANDS, cancelRead);
 // so the status popover's import closure never pulls in `gpuiBridge.ts`.
 configureTransportInvoke(createTransportInvoke);
 
-// Ask the backend which host this is before anything platform-gated renders.
-// Fire-and-forget on purpose: the store starts at a conservative fallback that
-// claims no native capability, so a slow or failed answer hides a
-// platform-exclusive control rather than offering one that cannot work. Kicking
-// it off here rather than on first subscribe keeps a gated control from popping
-// into the settings page a moment after it opens.
-void loadHostPlatform();
+// Host platform profile is seeded by `BootCoordinator` from `cmd_boot_snapshot`
+// (falling back to `loadHostPlatform()` only if the snapshot section fails).
 
 // The two opt-in macOS rendering switches (Liquid Glass, 120 Hz). Both are off
 // by default, and with both off nothing is sent: the window already has its
@@ -102,13 +97,25 @@ import.meta.hot?.dispose(() => {
   navigation.stop();
 });
 
-const app = mount(App, {
-  target: document.getElementById("app")!,
-});
+const stage1Bench = parseStage1BenchParams(window.location.search);
+
+const app = stage1Bench
+  ? (() => {
+      void import("./lib/components/Stage1BenchPane.svelte").then(({ default: Stage1BenchPane }) => {
+        mount(Stage1BenchPane, {
+          target: document.getElementById("app")!,
+          props: { sessionId: stage1Bench.sessionId },
+        });
+      });
+      return null;
+    })()
+  : mount(App, {
+      target: document.getElementById("app")!,
+    });
 
 // Browser sessions an agent asks for (`gitpulse_browser_open`), heard from the
 // start so a request does not wait for a dock to be opened first.
-if (isTauri()) {
+if (isTauri() && !stage1Bench) {
   const stopBrowseRequests = installBrowseRequests().catch((error: unknown) => {
     console.warn("[browser] agent browser session requests are not being heard:", error);
     return null;

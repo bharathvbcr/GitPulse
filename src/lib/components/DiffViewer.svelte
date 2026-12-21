@@ -403,7 +403,7 @@
   import type { CodeintelRung, CodeintelRungHistogram } from "../codeintel/types";
   import BlastRadiusPanel from "./BlastRadiusPanel.svelte";
   import RungFilterControl from "./RungFilterControl.svelte";
-  import AgentCommitMenu from "./AgentCommitMenu.svelte";
+  import { loadAgentCommitMenu } from "./lazyLoaders";
   import { copyText } from "../desktop/clipboard";
   import { openInPreferredEditor, reportEditorFailure } from "../desktop/openInEditor";
   import { sendToAgentFromPage } from "../terminal/sendFromPage";
@@ -2828,7 +2828,7 @@
       {/if}
 
       {#if $repoStore.statuses.length > 0 && $repoStore.selectedCommitId === null}
-        <AgentCommitMenu align="right" />
+        <LazyMount load={loadAgentCommitMenu} name="Agent commit menu" props={{ align: "right" }} />
       {/if}
     </div>
   </div>
@@ -3384,7 +3384,7 @@
                       {lfsPullProgress.message}{formatTaskMetrics(lfsPullProgress) ? ` (${formatTaskMetrics(lfsPullProgress)})` : ""}
                     </span>
                   {:else if lfsPullError}
-                    <span class="text-micro text-danger">{lfsPullError}</span>
+                    <span role="alert" class="text-micro text-danger">{lfsPullError}</span>
                   {/if}
                 </div>
                 <div class="flex items-center gap-1.5 shrink-0">
