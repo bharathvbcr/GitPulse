@@ -148,14 +148,24 @@ fn write_with_timeout(
                 std::thread::sleep(Duration::from_millis(5))
             }
             Err(e) => {
-                return give_up(
-                    written,
+                // EIO from a pty master is the other side hanging up: the
+                // session ended under this write, and this thread can learn it
+                // before the reader has set `dead`. Either signal answers the
+                // way a closed session does, not as a dropped chunk of a live
+                // one.
+                let message = if dead.load(Ordering::Acquire) || e.raw_os_error() == Some(libc::EIO)
+                {
+                    format!(
+                        "Terminal closed after writing {written} of {} input bytes",
+                        data.len()
+                    )
+                } else {
                     format!(
                         "Terminal input failed after {written} of {} bytes: {e}",
                         data.len()
-                    ),
-                    &mut writer,
-                )
+                    )
+                };
+                return give_up(written, message, &mut writer);
             }
         }
     }
@@ -382,6 +392,60 @@ mod tests {
         }
         fn flush(&mut self) -> io::Result<()> {
             Ok(())
+        }
+    }
+
+    /// Accepts `remaining` bytes, then fails with `error`, after setting
+    /// `dead_on_error` when given (a closer that marked the session first).
+    struct PartialThenFails {
+        remaining: usize,
+        error: fn() -> io::Error,
+        dead_on_error: Option<Arc<AtomicBool>>,
+    }
+    impl Write for PartialThenFails {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if self.remaining == 0 {
+                if let Some(dead) = &self.dead_on_error {
+                    dead.store(true, Ordering::Release);
+                }
+                return Err((self.error)());
+            }
+            let accepted = self.remaining.min(bytes.len());
+            self.remaining -= accepted;
+            Ok(accepted)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The defect: a write that met the pty's hangup before `dead` was set had
+    /// its EIO answered "Terminal input failed", which the frontend
+    /// reads as a dropped chunk of a live session, though the session had
+    /// ended under the write. A failure of a live session still reads as one.
+    #[test]
+    fn a_write_cut_off_by_the_session_ending_is_answered_as_gone() {
+        let eio: fn() -> io::Error = || io::Error::from_raw_os_error(libc::EIO);
+        let other: fn() -> io::Error = || io::Error::other("disk on fire");
+        for (error, marked_dead, gone) in [
+            (eio, false, true),
+            (other, true, true),
+            (other, false, false),
+        ] {
+            let dead = Arc::new(AtomicBool::new(false));
+            let writer: Mutex<Box<dyn Write + Send>> = Mutex::new(Box::new(PartialThenFails {
+                remaining: 3,
+                error,
+                dead_on_error: marked_dead.then(|| dead.clone()),
+            }));
+            let message =
+                write_with_timeout(&writer, &dead, b"abcdef", Duration::from_secs(5)).unwrap_err();
+            assert_eq!(
+                crate::terminal::reads_as_session_gone(&message),
+                gone,
+                "{message}"
+            );
+            assert!(message.contains("3 of 6"), "{message}");
         }
     }
 
