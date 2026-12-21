@@ -41,7 +41,8 @@ describe("suite-lock.json contract and validator", () => {
   it("passes full structural, checksum, target, binary, pin, and schema-compatibility validation", () => {
     const lock = makeValidLock();
     expect(validateSuiteLock(lock)).toEqual([]);
-    expect(SUITE_BINARIES).toHaveLength(14);
+    expect(SUITE_BINARIES).toHaveLength(15);
+    expect(SUITE_BINARIES).toContain("dc-compat");
     expect(REQUIRED_TARGETS).toHaveLength(6);
     expect(lock.components.devcouncil.rev).toMatch(/^[0-9a-f]{40}$/);
     expect(lock.components.manvi.rev).toMatch(/^[0-9a-f]{40}$/);
@@ -52,6 +53,7 @@ describe("suite-lock.json contract and validator", () => {
     const result = checkRepositorySuiteLock(REPO_ROOT);
     expect(result.ok).toBe(true);
     expect(result.pins.devmap_rev).toMatch(/^[0-9a-f]{40}$/);
+    expect(result.pins.dc_compat_rev).toBe(result.pins.devmap_rev);
     expect(result.pins.manvi_rev).toMatch(/^[0-9a-f]{40}$/);
   });
 

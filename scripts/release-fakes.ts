@@ -43,14 +43,15 @@ export type FakeAsset = { id: number; name: string; state: string; bytes: string
 export type FakeRelease = { id: number; tag: string; draft: boolean; prerelease: boolean; body: string; published_at: string; assets: FakeAsset[] };
 
 /** An in-memory GitHub with the endpoints the publisher touches. `hook` may throw to simulate a crash mid-write. */
-export function fakeGitHub(options: { hook?: (method: string, endpoint: string) => void } = {}) {
+export function fakeGitHub(options: { hook?: (method: string, endpoint: string) => void; repo?: string } = {}) {
   let nextId = 1000;
+  const repo = options.repo ?? RELEASE_REPO;
   const releases = new Map<string, FakeRelease>();
   const calls: string[] = [];
   const ok = (body: unknown, status = 200) => ({ status, body: typeof body === "string" ? body : JSON.stringify(body) });
   const view = (r: FakeRelease) => ({
     id: r.id, tag_name: r.tag, draft: r.draft, prerelease: r.prerelease, body: r.body, published_at: r.published_at,
-    upload_url: `https://uploads.github.com/repos/${RELEASE_REPO}/releases/${r.id}/assets{?name,label}`,
+    upload_url: `https://uploads.github.com/repos/${repo}/releases/${r.id}/assets{?name,label}`,
   });
   const byId = (id: number) => [...releases.values()].find((r) => r.id === id);
   const state = { hook: options.hook };
