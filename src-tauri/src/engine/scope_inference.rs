@@ -11,8 +11,11 @@
 //! - Purely local and deterministic (no external LLM/network calls).
 //! - Every inferred file path is validated against the Git repository index
 //!   (`git ls-files -z`) so nonexistent or prose-like tokens are filtered out.
-//! - `git ls-files -z` is only invoked when explicit scope is empty and at
-//!   least one path-like token is present in the text.
+//! - `git ls-files -z` is only invoked when at least one path-like token is
+//!   present in the text.
+//! - Explicit scope never narrows what the text names: the inferred scope is
+//!   the union of every local signal, so a larger scope is checked, never a
+//!   smaller one.
 
 use crate::engine::git_cli::git_text;
 use crate::engine::git_reader::default_base;
@@ -35,14 +38,6 @@ pub struct ScopeInferenceInput<'a> {
     pub task_description: Option<&'a str>,
     pub extra_text: &'a [&'a str],
     pub target_branch: Option<&'a str>,
-}
-
-/// Resolved candidate scope ready for [`crate::engine::agent_bus::LaunchPreflightRequest`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InferredScope {
-    pub candidate_files: Vec<String>,
-    pub candidate_symbols: Vec<String>,
-    pub source: PreflightScopeSource,
 }
 
 /// Infers files changed on an existing local `target_branch` compared against
@@ -222,76 +217,6 @@ pub fn infer_launch_scope(input: &ScopeInferenceInput<'_>) -> InferredLaunchScop
         symbols: final_symbols,
         sources,
     }
-}
-
-/// Resolves launch scope from explicit caller lists or, when both are empty,
-/// infers repo-verified file paths and code symbols from `texts`.
-pub fn resolve_launch_scope(
-    repo_path: &str,
-    explicit_files: &[String],
-    explicit_symbols: &[String],
-    texts: &[&str],
-) -> InferredScope {
-    let norm_files = normalize_explicit_files(explicit_files);
-    let norm_symbols = normalize_explicit_symbols(explicit_symbols);
-    if !norm_files.is_empty() || !norm_symbols.is_empty() {
-        return InferredScope {
-            candidate_files: norm_files,
-            candidate_symbols: norm_symbols,
-            source: PreflightScopeSource::Explicit,
-        };
-    }
-
-    let combined: Vec<&str> = texts
-        .iter()
-        .copied()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if combined.is_empty() {
-        return InferredScope::default();
-    }
-
-    let raw_paths = extract_raw_path_candidates(&combined, repo_path);
-    let candidate_files = if raw_paths.is_empty() {
-        Vec::new()
-    } else {
-        filter_paths_against_repo_index(repo_path, &raw_paths)
-    };
-    let candidate_symbols = extract_symbol_candidates(&combined, &raw_paths, &candidate_files);
-
-    let source = if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
-        PreflightScopeSource::Inferred
-    } else {
-        PreflightScopeSource::Empty
-    };
-
-    InferredScope {
-        candidate_files,
-        candidate_symbols,
-        source,
-    }
-}
-
-fn normalize_explicit_files(files: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in files {
-        if let Some(norm) = normalize_rel_path(raw) {
-            set.insert(norm);
-        }
-    }
-    set.into_iter().take(MAX_INFERRED_FILES).collect()
-}
-
-fn normalize_explicit_symbols(symbols: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in symbols {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            set.insert(trimmed.to_string());
-        }
-    }
-    set.into_iter().take(MAX_INFERRED_SYMBOLS).collect()
 }
 
 fn normalize_rel_path(raw: &str) -> Option<String> {
@@ -674,18 +599,37 @@ mod tests {
         repo
     }
 
+    fn infer_from_text(
+        repo: &tempfile::TempDir,
+        explicit_files: &[String],
+        texts: &[&str],
+    ) -> InferredLaunchScope {
+        infer_launch_scope(&ScopeInferenceInput {
+            repo_path: repo.path().to_str().unwrap(),
+            explicit_files,
+            explicit_symbols: &[],
+            task_id: None,
+            task_title: None,
+            task_description: None,
+            extra_text: texts,
+            target_branch: None,
+        })
+    }
+
+    /// Explicit scope sets the source, and what the text names is still
+    /// checked: the scope is the union, never the explicit list alone.
     #[test]
-    fn explicit_scope_takes_precedence_and_records_explicit_source() {
+    fn explicit_scope_records_explicit_source_and_keeps_text_mentions() {
         let repo = seed_repo_with_files(&["src/a.rs", "src/b.rs"]);
-        let resolved = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
+        let resolved = infer_from_text(
+            &repo,
             &["./src/a.rs".to_string()],
-            &[],
             &["Also mentions src/b.rs and `evaluate_launch_preflight`"],
         );
         assert_eq!(resolved.source, PreflightScopeSource::Explicit);
-        assert_eq!(resolved.candidate_files, vec!["src/a.rs"]);
-        assert!(resolved.candidate_symbols.is_empty());
+        assert_eq!(resolved.files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(resolved.symbols, vec!["evaluate_launch_preflight"]);
+        assert_eq!(resolved.sources, vec!["explicit", "text_mentions"]);
     }
 
     #[test]
@@ -695,10 +639,10 @@ mod tests {
             "src/lib/workbench/taskHandoff.ts",
         ]);
         let prompt = "Update `src-tauri/src/engine/agent_bus.rs:L7808-L8230` and taskHandoff.ts, ignore nonexistent/fake_file.rs and https://example.com/foo.rs";
-        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        let resolved = infer_from_text(&repo, &[], &[prompt]);
         assert_eq!(resolved.source, PreflightScopeSource::Inferred);
         assert_eq!(
-            resolved.candidate_files,
+            resolved.files,
             vec![
                 "src-tauri/src/engine/agent_bus.rs",
                 "src/lib/workbench/taskHandoff.ts",
@@ -711,43 +655,39 @@ mod tests {
         let repo = seed_repo_with_files(&["src/main.rs"]);
         let prompt =
             "Fix `evaluate_launch_preflight` and OrchestrateCall::Spawn plus handoffGate logic";
-        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        let resolved = infer_from_text(&repo, &[], &[prompt]);
         assert_eq!(resolved.source, PreflightScopeSource::Inferred);
-        assert!(resolved.candidate_files.is_empty());
+        assert!(resolved.files.is_empty());
         assert!(resolved
-            .candidate_symbols
+            .symbols
             .contains(&"evaluate_launch_preflight".to_string()));
         assert!(resolved
-            .candidate_symbols
+            .symbols
             .contains(&"OrchestrateCall::Spawn".to_string()));
-        assert!(resolved
-            .candidate_symbols
-            .contains(&"handoffGate".to_string()));
+        assert!(resolved.symbols.contains(&"handoffGate".to_string()));
     }
 
     #[test]
     fn returns_empty_when_prompt_has_no_valid_paths_or_symbols() {
         let repo = seed_repo_with_files(&["src/main.rs"]);
-        let resolved = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
-            &[],
+        let resolved = infer_from_text(
+            &repo,
             &[],
             &["Please investigate why tests are slow today."],
         );
         assert_eq!(resolved.source, PreflightScopeSource::Empty);
-        assert!(resolved.candidate_files.is_empty());
-        assert!(resolved.candidate_symbols.is_empty());
+        assert!(resolved.files.is_empty());
+        assert!(resolved.symbols.is_empty());
 
-        // Nonexistent single filenames must not leak their stem into candidate_symbols.
-        let fake_only = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
-            &[],
+        // Nonexistent single filenames must not leak their stem into the symbols.
+        let fake_only = infer_from_text(
+            &repo,
             &[],
             &["Ignore nonexistent_file.rs and fake_module.ts"],
         );
         assert_eq!(fake_only.source, PreflightScopeSource::Empty);
-        assert!(fake_only.candidate_files.is_empty());
-        assert!(fake_only.candidate_symbols.is_empty());
+        assert!(fake_only.files.is_empty());
+        assert!(fake_only.symbols.is_empty());
     }
 
     #[test]
