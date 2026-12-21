@@ -1106,7 +1106,7 @@
       />
     </div>
   {:else if load && !load.available && mapFailureMode !== "other"}
-    <div class={["gp-notice shrink-0 space-y-1", !indexActivity && "gp-notice-warn"]}>
+    <div role={indexActivity ? "status" : "alert"} class={["gp-notice shrink-0 space-y-1", !indexActivity && "gp-notice-warn"]}>
       {#if indexActivity}
         <p class="text-xs text-textMuted" data-testid="map-index-activity">{indexActivity}</p>
       {:else}

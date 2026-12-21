@@ -133,6 +133,76 @@ fn zero_lane_moves_for_unaffected_segments_on_incremental_commit_and_new_branch(
     );
 }
 
+#[test]
+fn deferred_close_refinement_respects_lane_hints_with_zero_moves() {
+    // Same topology where `s` (`s0 -> s1 -> shared_a`) has an unallocated
+    // `close_into` target `t` (`t0 -> shared_a`) at birth. Without hints,
+    // refinement relocates `s` from col 1 to col 4 to avoid crossing `blocker`
+    // (col 2). When `s0` is hinted at col 1, refinement must leave `s` pinned at
+    // col 1 (0 lane moves for hinted segments).
+    let commits = vec![
+        make_commit("m0", vec!["m1"]),
+        make_commit("sl0", vec!["sl1"]),
+        make_commit("blocker0", vec!["blocker1"]),
+        make_commit("sr0", vec!["sr1"]),
+        make_commit("sr2", vec![]),
+        make_commit("sl1", vec![]),
+        make_commit("sr1", vec![]),
+        make_commit("s0", vec!["s1"]),
+        make_commit("t0", vec!["shared_a"]),
+        make_commit("s1", vec!["shared_a"]),
+        make_commit("shared_a", vec!["m1"]),
+        make_commit("blocker1", vec!["m1"]),
+        make_commit("m1", vec![]),
+    ];
+
+    let unhinted = LaneSolver::new(12).solve(commits.clone());
+    let s0_unhinted = unhinted.iter().find(|r| r.id == "s0").unwrap();
+    assert_eq!(
+        s0_unhinted.lane, 4,
+        "unhinted solve should refine s0 into col 4"
+    );
+
+    // Pin `s0` at col 1 via LaneHint: refinement must NOT move a hinted segment.
+    let mut pinned_hints = HashMap::new();
+    pinned_hints.insert(
+        "s0".to_string(),
+        LaneHint {
+            column: 1,
+            color: 3,
+        },
+    );
+    let hinted = LaneSolver::new(12).solve_with_hints(
+        commits.clone(),
+        &MainlineHint::default(),
+        &pinned_hints,
+    );
+    let s0_hinted = hinted.iter().find(|r| r.id == "s0").unwrap();
+    let s1_hinted = hinted.iter().find(|r| r.id == "s1").unwrap();
+    assert_eq!(
+        (s0_hinted.lane, s0_hinted.color_index),
+        (1, 3),
+        "refinement must keep hinted segment s0 pinned at its prior (column, color)"
+    );
+    assert_eq!(s1_hinted.lane, 1);
+
+    // Self-hinting the unhinted layout after prepending a new commit on main
+    // must keep 0 moves across every surviving commit.
+    let prior_hints = hints_from(&unhinted);
+    let mut with_new_main = vec![make_commit("m_new", vec!["m0"])];
+    with_new_main.extend(commits);
+    let mainline_next = MainlineHint {
+        branch_tips: vec!["m_new".to_string()],
+        fallback_tip: None,
+    };
+    let next = LaneSolver::new(12).solve_with_hints(with_new_main, &mainline_next, &prior_hints);
+    assert_eq!(
+        count_moved_nodes(&unhinted, &next),
+        0,
+        "prepending a commit on main with prior hints must move 0 surviving nodes"
+    );
+}
+
 fn git_with_date(cwd: &Path, args: &[&str], date: &str) {
     let out = std::process::Command::new("git")
         .args(args)

@@ -2690,15 +2690,15 @@ fn resolve_repo_build_cache_dir(repo: &std::path::Path) -> Option<std::path::Pat
 }
 
 /// Computes the shared build-cache environment variables to inject into an
-/// agent PTY shell, preserving any explicit overrides already present in
-/// `env_lookup`.
+/// agent PTY shell or non-PTY worktree command, preserving any explicit
+/// overrides already present in `env_lookup`.
 ///
 /// - Injects `RUSTC_WRAPPER`, `WAYLODE_BUILD_CACHE_DIR`,
 ///   `WAYLODE_WORKTREE_ROOT`, and `CARGO_INCREMENTAL=0` when `waylode_rustc`
 ///   is available and the user has not set explicit overrides.
 /// - Injects `PNPM_STORE_DIR` and `UV_CACHE_DIR` when resolved and not
 ///   already overridden by the user.
-fn agent_build_cache_env<'a>(
+pub fn agent_build_cache_env<'a>(
     env_lookup: impl Fn(&str) -> Option<String>,
     repo_root: &std::path::Path,
     waylode_rustc: Option<&std::path::Path>,
@@ -2755,27 +2755,49 @@ fn agent_build_cache_env<'a>(
     pairs
 }
 
-/// Applies shared build-cache environment variables to an agent PTY command
-/// without clobbering any explicit host or caller overrides.
-fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+/// Resolves the shared build-cache environment map for `worktree_root` using
+/// `env_lookup` to avoid clobbering any explicit host or caller overrides.
+///
+/// Shared by both interactive PTY spawns ([`inject_agent_build_cache_env`]) and
+/// non-PTY CLI / MCP worktree commands so both paths hit the same Rust, pnpm,
+/// and uv caches.
+pub fn resolve_shared_build_cache_env_with(
+    worktree_root: &std::path::Path,
+    env_lookup: impl Fn(&str) -> Option<String>,
+) -> Vec<(&'static str, String)> {
     let waylode_rustc = resolve_waylode_rustc_bin();
     let build_cache_dir = waylode_rustc
         .as_ref()
-        .and_then(|_| resolve_repo_build_cache_dir(repo));
+        .and_then(|_| resolve_repo_build_cache_dir(worktree_root));
     let pnpm_store_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("pnpm");
     let uv_cache_dir = crate::storage::hygiene::resolve_shared_tool_cache_dir("uv");
-    let pairs = agent_build_cache_env(
-        |key| {
-            cmd.get_env(key)
-                .map(|v| v.to_string_lossy().into_owned())
-                .or_else(|| std::env::var(key).ok())
-        },
-        repo,
+    agent_build_cache_env(
+        env_lookup,
+        worktree_root,
         waylode_rustc.as_deref(),
         build_cache_dir.as_deref(),
         pnpm_store_dir.as_deref(),
         uv_cache_dir.as_deref(),
-    );
+    )
+}
+
+/// Resolves the shared build-cache environment map for a non-PTY command in
+/// `worktree_root`, preserving any explicit overrides already set in the
+/// current process environment.
+pub fn resolve_shared_build_cache_env(
+    worktree_root: &std::path::Path,
+) -> Vec<(&'static str, String)> {
+    resolve_shared_build_cache_env_with(worktree_root, |key| std::env::var(key).ok())
+}
+
+/// Applies shared build-cache environment variables to an agent PTY command
+/// without clobbering any explicit host or caller overrides.
+fn inject_agent_build_cache_env(cmd: &mut CommandBuilder, repo: &std::path::Path) {
+    let pairs = resolve_shared_build_cache_env_with(repo, |key| {
+        cmd.get_env(key)
+            .map(|v| v.to_string_lossy().into_owned())
+            .or_else(|| std::env::var(key).ok())
+    });
     for (name, value) in pairs {
         cmd.env(name, value);
     }

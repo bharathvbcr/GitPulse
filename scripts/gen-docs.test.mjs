@@ -16,7 +16,7 @@ test("committed GitPulse docs match vendored stack manifest and preserve DevCoun
   const manifest = loadStackManifest(REPO_ROOT);
   assert.equal(manifest.schemas.workbench_schema, 19);
   assert.equal(manifest.schemas.min_reader_schema_version, 30);
-  assert.equal(manifest.schemas.host_contract_version, 3);
+  assert.equal(manifest.schemas.host_contract_version, 4);
 
   const res = renderStackDocsForRoot({ root: REPO_ROOT, repoName: "GitPulse" });
   assert.deepEqual(res.missingMarkers, []);

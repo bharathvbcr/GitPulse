@@ -17,7 +17,8 @@
 //! Compiles in both `gui` and `--no-default-features` headless builds.
 
 use crate::graph::{
-    CollapsedLinearRun, LaneConnection, RefDecoration, SupernodeMetadata, VisualCommitRow,
+    CollapsedLinearRun, CommitGraphSlice, CrossingEdge, LaneConnection, RefDecoration,
+    SolvedCommitRow, SolvedGraph, SupernodeMetadata, VisualCommitRow,
 };
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -63,6 +64,18 @@ pub struct GraphPayloadMeta {
     pub total_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_lane: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_active_lanes: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub boundary_active_lane_colors: Vec<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub crossing_edges: Vec<CrossingEdge>,
+}
+
+fn is_empty_slice<T>(slice: &[T]) -> bool {
+    slice.is_empty()
 }
 
 /// JSON tail serialized at the end of a `GPBG` frame (everything except the
@@ -82,6 +95,14 @@ struct MetaTail<'a> {
     total_rows: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     max_lane: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    start_row: Option<usize>,
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    boundary_active_lanes: &'a [u32],
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    boundary_active_lane_colors: &'a [u32],
+    #[serde(default, skip_serializing_if = "is_empty_slice")]
+    crossing_edges: &'a [CrossingEdge],
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     supernodes: Vec<(u32, &'a SupernodeMetadata)>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -110,6 +131,14 @@ struct OwnedMetaTail {
     total_rows: Option<usize>,
     #[serde(default)]
     max_lane: Option<u32>,
+    #[serde(default)]
+    start_row: Option<usize>,
+    #[serde(default)]
+    boundary_active_lanes: Vec<u32>,
+    #[serde(default)]
+    boundary_active_lane_colors: Vec<u32>,
+    #[serde(default)]
+    crossing_edges: Vec<CrossingEdge>,
     #[serde(default)]
     supernodes: Vec<(u32, SupernodeMetadata)>,
     #[serde(default)]
@@ -371,7 +400,7 @@ fn align_vec(buf: &mut Vec<u8>, align: usize) {
 /// Sweeps per-row `active_lanes` / `active_lane_colors` into minimal contiguous
 /// `(start_row, end_row_excl, column, color)` lifecycle segments sorted by
 /// `(start_row, column)`.
-fn extract_lane_segments(rows: &[VisualCommitRow], max_lane: u32) -> Vec<LaneSegment> {
+pub(crate) fn extract_lane_segments(rows: &[VisualCommitRow], max_lane: u32) -> Vec<LaneSegment> {
     let n = rows.len();
     if n == 0 {
         return Vec::new();
@@ -490,8 +519,168 @@ fn extract_lane_segments(rows: &[VisualCommitRow], max_lane: u32) -> Vec<LaneSeg
     segments
 }
 
+/// Common read-only row projection shared between dense [`VisualCommitRow`]
+/// and compact [`SolvedCommitRow`] so `encode_graph_binary` and
+/// `encode_solved_graph_binary` share one `GPBG` v1 encoder implementation.
+trait GraphRowFields {
+    fn id(&self) -> &str;
+    fn parent_ids(&self) -> &[String];
+    fn summary(&self) -> &str;
+    fn author_name(&self) -> &str;
+    fn author_email(&self) -> &str;
+    fn timestamp(&self) -> i64;
+    fn lane(&self) -> u32;
+    fn color_index(&self) -> u32;
+    fn connections(&self) -> &[LaneConnection];
+    fn is_merge(&self) -> bool;
+    fn is_root(&self) -> bool;
+    fn is_mainline(&self) -> bool;
+    fn collapsed_run(&self) -> Option<&CollapsedLinearRun>;
+    fn supernode(&self) -> Option<&SupernodeMetadata>;
+}
+
+impl GraphRowFields for VisualCommitRow {
+    #[inline]
+    fn id(&self) -> &str {
+        &self.id
+    }
+    #[inline]
+    fn parent_ids(&self) -> &[String] {
+        &self.parent_ids
+    }
+    #[inline]
+    fn summary(&self) -> &str {
+        &self.summary
+    }
+    #[inline]
+    fn author_name(&self) -> &str {
+        &self.author_name
+    }
+    #[inline]
+    fn author_email(&self) -> &str {
+        &self.author_email
+    }
+    #[inline]
+    fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+    #[inline]
+    fn lane(&self) -> u32 {
+        self.lane
+    }
+    #[inline]
+    fn color_index(&self) -> u32 {
+        self.color_index
+    }
+    #[inline]
+    fn connections(&self) -> &[LaneConnection] {
+        &self.connections
+    }
+    #[inline]
+    fn is_merge(&self) -> bool {
+        self.is_merge
+    }
+    #[inline]
+    fn is_root(&self) -> bool {
+        self.is_root
+    }
+    #[inline]
+    fn is_mainline(&self) -> bool {
+        self.is_mainline
+    }
+    #[inline]
+    fn collapsed_run(&self) -> Option<&CollapsedLinearRun> {
+        self.collapsed_run.as_ref()
+    }
+    #[inline]
+    fn supernode(&self) -> Option<&SupernodeMetadata> {
+        self.supernode.as_ref()
+    }
+}
+
+impl GraphRowFields for SolvedCommitRow {
+    #[inline]
+    fn id(&self) -> &str {
+        &self.id
+    }
+    #[inline]
+    fn parent_ids(&self) -> &[String] {
+        &self.parent_ids
+    }
+    #[inline]
+    fn summary(&self) -> &str {
+        &self.summary
+    }
+    #[inline]
+    fn author_name(&self) -> &str {
+        &self.author_name
+    }
+    #[inline]
+    fn author_email(&self) -> &str {
+        &self.author_email
+    }
+    #[inline]
+    fn timestamp(&self) -> i64 {
+        self.timestamp
+    }
+    #[inline]
+    fn lane(&self) -> u32 {
+        self.lane
+    }
+    #[inline]
+    fn color_index(&self) -> u32 {
+        self.color_index
+    }
+    #[inline]
+    fn connections(&self) -> &[LaneConnection] {
+        &self.connections
+    }
+    #[inline]
+    fn is_merge(&self) -> bool {
+        self.is_merge
+    }
+    #[inline]
+    fn is_root(&self) -> bool {
+        self.is_root
+    }
+    #[inline]
+    fn is_mainline(&self) -> bool {
+        self.is_mainline
+    }
+    #[inline]
+    fn collapsed_run(&self) -> Option<&CollapsedLinearRun> {
+        self.collapsed_run.as_ref()
+    }
+    #[inline]
+    fn supernode(&self) -> Option<&SupernodeMetadata> {
+        self.supernode.as_ref()
+    }
+}
+
 /// Encodes solved rows + metadata into the compact `GPBG` v1 binary format.
 pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) -> Vec<u8> {
+    let mut active_max_lane = 0u32;
+    for row in rows {
+        for &l in &row.active_lanes {
+            active_max_lane = active_max_lane.max(l);
+        }
+    }
+    let segments = extract_lane_segments(rows, active_max_lane);
+    encode_graph_binary_inner(rows, &segments, meta)
+}
+
+/// Encodes a compact [`SolvedGraph`] directly into `GPBG` v1 without calling
+/// `extract_lane_segments`, producing byte-for-byte identical output to
+/// [`encode_graph_binary`] on materialized rows.
+pub fn encode_solved_graph_binary(graph: &SolvedGraph, meta: &GraphPayloadMeta) -> Vec<u8> {
+    encode_graph_binary_inner(&graph.rows, &graph.segments, meta)
+}
+
+fn encode_graph_binary_inner<R: GraphRowFields>(
+    rows: &[R],
+    segments: &[LaneSegment],
+    meta: &GraphPayloadMeta,
+) -> Vec<u8> {
     let n = rows.len();
 
     let mut conn_count = 0usize;
@@ -504,28 +693,29 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     let mut separate_parent_starts = false;
     let mut summary_bytes_len = 0usize;
 
+    for seg in segments {
+        max_lane = max_lane.max(seg.column);
+        max_occupied_lane = max_occupied_lane.max(seg.column);
+        max_color = max_color.max(seg.color);
+    }
+
     for row in rows {
-        if raw_sha1_oids && !is_lowercase_sha1_hex(&row.id) {
+        if raw_sha1_oids && !is_lowercase_sha1_hex(row.id()) {
             raw_sha1_oids = false;
         }
-        max_lane = max_lane.max(row.lane);
-        max_color = max_color.max(row.color_index);
-        max_occupied_lane = max_occupied_lane.max(row.lane);
-        for &l in &row.active_lanes {
-            max_lane = max_lane.max(l);
-            max_occupied_lane = max_occupied_lane.max(l);
-        }
-        for &c in &row.active_lane_colors {
-            max_color = max_color.max(c);
-        }
-        if row.parent_ids.len() != row.connections.len() {
+        max_lane = max_lane.max(row.lane());
+        max_color = max_color.max(row.color_index());
+        max_occupied_lane = max_occupied_lane.max(row.lane());
+        let parent_ids = row.parent_ids();
+        let connections = row.connections();
+        if parent_ids.len() != connections.len() {
             separate_parent_starts = true;
         }
-        conn_count += row.connections.len();
-        parent_count += row.parent_ids.len();
-        summary_bytes_len += row.summary.len();
-        for conn in &row.connections {
-            if conn.from_lane != row.lane {
+        conn_count += connections.len();
+        parent_count += parent_ids.len();
+        summary_bytes_len += row.summary().len();
+        for conn in connections {
+            if conn.from_lane != row.lane() {
                 separate_from_lane = true;
             }
             max_lane = max_lane.max(conn.from_lane).max(conn.to_lane);
@@ -545,7 +735,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     let mut row_author_idx: Vec<u32> = Vec::with_capacity(n);
     let mut author_bytes_len = 0usize;
     for row in rows {
-        let key = (row.author_name.as_str(), row.author_email.as_str());
+        let key = (row.author_name(), row.author_email());
         let idx = if let Some(&existing) = author_map.get(&key) {
             existing
         } else {
@@ -566,16 +756,17 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     let mut override_parent_bytes_len = 0usize;
     let mut flat_parent_idx = 0u32;
     for (i, row) in rows.iter().enumerate() {
-        for (k, parent_id) in row.parent_ids.iter().enumerate() {
+        let connections = row.connections();
+        for (k, parent_id) in row.parent_ids().iter().enumerate() {
             let needs_override = if separate_parent_starts {
                 true
             } else {
-                let conn = &row.connections[k];
+                let conn = &connections[k];
                 if conn.is_dangling {
                     true
                 } else {
                     let target = i.saturating_add(conn.to_row_offset as usize);
-                    target >= n || rows[target].id != *parent_id
+                    target >= n || rows[target].id() != parent_id.as_str()
                 }
             };
             if needs_override {
@@ -587,22 +778,21 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         }
     }
 
-    let segments = extract_lane_segments(rows, max_lane);
     let id_bytes_len = if raw_sha1_oids {
         n * 20
     } else {
-        rows.iter().map(|r| r.id.len()).sum()
+        rows.iter().map(|r| r.id().len()).sum()
     };
 
     let supernodes: Vec<(u32, &SupernodeMetadata)> = rows
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| r.supernode.as_ref().map(|meta| (i as u32, meta)))
+        .filter_map(|(i, r)| r.supernode().map(|meta| (i as u32, meta)))
         .collect();
     let collapsed_runs: Vec<(u32, &CollapsedLinearRun)> = rows
         .iter()
         .enumerate()
-        .filter_map(|(i, r)| r.collapsed_run.as_ref().map(|meta| (i as u32, meta)))
+        .filter_map(|(i, r)| r.collapsed_run().map(|meta| (i as u32, meta)))
         .collect();
     let meta_tail = MetaTail {
         head_id: meta.head_id.as_deref(),
@@ -615,6 +805,10 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         handle: meta.handle.as_deref(),
         total_rows: meta.total_rows,
         max_lane: meta.max_lane,
+        start_row: meta.start_row,
+        boundary_active_lanes: &meta.boundary_active_lanes,
+        boundary_active_lane_colors: &meta.boundary_active_lane_colors,
+        crossing_edges: &meta.crossing_edges,
         supernodes,
         collapsed_runs,
     };
@@ -685,7 +879,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     // 1. Timestamps (8-byte aligned; offset 64 is already aligned)
     align_vec(&mut out, 8);
     for row in rows {
-        out.extend_from_slice(&row.timestamp.to_le_bytes());
+        out.extend_from_slice(&row.timestamp().to_le_bytes());
     }
 
     // 2. Row lane / color / flags
@@ -693,35 +887,36 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     if !wide_lanes {
         for row in rows {
             let mut rflags = 0u32;
-            if row.is_merge {
+            if row.is_merge() {
                 rflags |= u32::from(ROW_FLAG_IS_MERGE);
             }
-            if row.is_root {
+            if row.is_root() {
                 rflags |= u32::from(ROW_FLAG_IS_ROOT);
             }
-            if row.is_mainline {
+            if row.is_mainline() {
                 rflags |= u32::from(ROW_FLAG_IS_MAINLINE);
             }
-            let packed = (row.lane & 0xFFFF) | ((row.color_index & 0xFF) << 16) | (rflags << 24);
+            let packed =
+                (row.lane() & 0xFFFF) | ((row.color_index() & 0xFF) << 16) | (rflags << 24);
             out.extend_from_slice(&packed.to_le_bytes());
         }
     } else {
         for row in rows {
-            out.extend_from_slice(&row.lane.to_le_bytes());
+            out.extend_from_slice(&row.lane().to_le_bytes());
         }
         for row in rows {
-            out.extend_from_slice(&row.color_index.to_le_bytes());
+            out.extend_from_slice(&row.color_index().to_le_bytes());
         }
         align_vec(&mut out, 4);
         for row in rows {
             let mut rflags = 0u8;
-            if row.is_merge {
+            if row.is_merge() {
                 rflags |= ROW_FLAG_IS_MERGE;
             }
-            if row.is_root {
+            if row.is_root() {
                 rflags |= ROW_FLAG_IS_ROOT;
             }
-            if row.is_mainline {
+            if row.is_mainline() {
                 rflags |= ROW_FLAG_IS_MAINLINE;
             }
             out.push(rflags);
@@ -746,7 +941,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         let mut cursor = 0u32;
         out.extend_from_slice(&cursor.to_le_bytes());
         for row in rows {
-            cursor += row.connections.len() as u32;
+            cursor += row.connections().len() as u32;
             out.extend_from_slice(&cursor.to_le_bytes());
         }
     }
@@ -754,7 +949,7 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     // 5. Connections
     align_vec(&mut out, 4);
     for row in rows {
-        for conn in &row.connections {
+        for conn in row.connections() {
             let mut v = conn.to_row_offset & CONN_OFFSET_MASK;
             if conn.is_merge {
                 v |= CONN_FLAG_IS_MERGE;
@@ -767,26 +962,26 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     }
     if !wide_lanes {
         for row in rows {
-            for conn in &row.connections {
+            for conn in row.connections() {
                 let v = (conn.to_lane & 0xFFFF) | ((conn.color_index & 0xFF) << 16);
                 out.extend_from_slice(&v.to_le_bytes());
             }
         }
     } else {
         for row in rows {
-            for conn in &row.connections {
+            for conn in row.connections() {
                 out.extend_from_slice(&conn.to_lane.to_le_bytes());
             }
         }
         for row in rows {
-            for conn in &row.connections {
+            for conn in row.connections() {
                 out.extend_from_slice(&conn.color_index.to_le_bytes());
             }
         }
     }
     if separate_from_lane {
         for row in rows {
-            for conn in &row.connections {
+            for conn in row.connections() {
                 out.extend_from_slice(&conn.from_lane.to_le_bytes());
             }
         }
@@ -798,23 +993,23 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         let mut cursor = 0u32;
         out.extend_from_slice(&cursor.to_le_bytes());
         for row in rows {
-            cursor += row.parent_ids.len() as u32;
+            cursor += row.parent_ids().len() as u32;
             out.extend_from_slice(&cursor.to_le_bytes());
         }
     }
 
     // 7. Lane-lifecycle segments
     align_vec(&mut out, 4);
-    for seg in &segments {
+    for seg in segments {
         out.extend_from_slice(&seg.start_row.to_le_bytes());
     }
-    for seg in &segments {
+    for seg in segments {
         out.extend_from_slice(&seg.end_row_excl.to_le_bytes());
     }
-    for seg in &segments {
+    for seg in segments {
         out.extend_from_slice(&seg.column.to_le_bytes());
     }
-    for seg in &segments {
+    for seg in segments {
         out.extend_from_slice(&seg.color.to_le_bytes());
     }
 
@@ -822,17 +1017,17 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     align_vec(&mut out, 4);
     if raw_sha1_oids {
         for row in rows {
-            write_hex_oid_raw(&row.id, &mut out);
+            write_hex_oid_raw(row.id(), &mut out);
         }
     } else if n > 0 {
         let mut cursor = 0u32;
         out.extend_from_slice(&cursor.to_le_bytes());
         for row in rows {
-            cursor += row.id.len() as u32;
+            cursor += row.id().len() as u32;
             out.extend_from_slice(&cursor.to_le_bytes());
         }
         for row in rows {
-            out.extend_from_slice(row.id.as_bytes());
+            out.extend_from_slice(row.id().as_bytes());
         }
     }
 
@@ -842,11 +1037,11 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
         let mut cursor = 0u32;
         out.extend_from_slice(&cursor.to_le_bytes());
         for row in rows {
-            cursor += row.summary.len() as u32;
+            cursor += row.summary().len() as u32;
             out.extend_from_slice(&cursor.to_le_bytes());
         }
         for row in rows {
-            out.extend_from_slice(row.summary.as_bytes());
+            out.extend_from_slice(row.summary().as_bytes());
         }
     }
 
@@ -889,6 +1084,39 @@ pub fn encode_graph_binary(rows: &[VisualCommitRow], meta: &GraphPayloadMeta) ->
     out.extend_from_slice(&meta_json);
 
     out
+}
+
+/// Encodes a viewport [`CommitGraphSlice`] into the compact `GPBG` v1 binary format,
+/// carrying `start_row`, boundary active lanes, and crossing edges in the optional
+/// JSON metadata tail while encoding rows and lane-lifecycle segments in columnar blocks.
+pub fn encode_commit_graph_slice(slice: &CommitGraphSlice) -> Vec<u8> {
+    let meta = GraphPayloadMeta {
+        handle: Some(slice.handle.clone()),
+        start_row: Some(slice.start_row),
+        total_rows: Some(slice.total_rows),
+        max_lane: Some(slice.max_lane),
+        boundary_active_lanes: slice.boundary_active_lanes.clone(),
+        boundary_active_lane_colors: slice.boundary_active_lane_colors.clone(),
+        crossing_edges: slice.crossing_edges.clone(),
+        ..Default::default()
+    };
+    encode_graph_binary(&slice.rows, &meta)
+}
+
+/// Decodes a `GPBG` v1 binary viewport slice frame back into a [`CommitGraphSlice`].
+pub fn decode_commit_graph_slice(bytes: &[u8]) -> Result<CommitGraphSlice, BinaryGraphError> {
+    let decoded = decode_graph_binary(bytes)?;
+    let rows = decoded.materialize_rows()?;
+    Ok(CommitGraphSlice {
+        handle: decoded.meta.handle.unwrap_or_default(),
+        start_row: decoded.meta.start_row.unwrap_or(0),
+        total_rows: decoded.meta.total_rows.unwrap_or(rows.len()),
+        max_lane: decoded.meta.max_lane.unwrap_or(decoded.max_occupied_lane),
+        rows,
+        boundary_active_lanes: decoded.meta.boundary_active_lanes,
+        boundary_active_lane_colors: decoded.meta.boundary_active_lane_colors,
+        crossing_edges: decoded.meta.crossing_edges,
+    })
 }
 
 struct Cursor<'a> {
@@ -1276,6 +1504,10 @@ pub fn decode_graph_binary(bytes: &[u8]) -> Result<DecodedCommitGraph, BinaryGra
             handle: tail.handle,
             total_rows: tail.total_rows,
             max_lane: tail.max_lane,
+            start_row: tail.start_row,
+            boundary_active_lanes: tail.boundary_active_lanes,
+            boundary_active_lane_colors: tail.boundary_active_lane_colors,
+            crossing_edges: tail.crossing_edges,
         },
         row_count,
         conn_count,
@@ -1528,6 +1760,18 @@ mod tests {
         };
         let window_unchanged_bytes = encode_graph_binary(&[], &window_unchanged_meta);
 
+        let slice_session = crate::graph::SolvedGraphSession::new(
+            "gh-parity-slice".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/parity".to_string(),
+                view_key: 7,
+                graph_token: Some("tok-parity-1".to_string()),
+            },
+            multi_rows.clone(),
+        );
+        let viewport_slice = slice_session.slice(2, 3);
+        let viewport_slice_bytes = encode_commit_graph_slice(&viewport_slice);
+
         let fixture = serde_json::json!({
             "multi_branch": {
                 "expected": fixture_payload_json(&multi_rows, &multi_meta),
@@ -1544,6 +1788,10 @@ mod tests {
             "window_unchanged": {
                 "expected": fixture_payload_json(&[], &window_unchanged_meta),
                 "binary_hex": bytes_to_hex(&window_unchanged_bytes),
+            },
+            "viewport_slice": {
+                "expected": serde_json::to_value(&viewport_slice).expect("serialize viewport slice fixture"),
+                "binary_hex": bytes_to_hex(&viewport_slice_bytes),
             },
         });
 
@@ -1601,5 +1849,110 @@ mod tests {
         assert!(materialized[0].supernode.is_none());
         assert_eq!(materialized[1].supernode, rows[1].supernode);
         assert!(materialized[2].supernode.is_none());
+    }
+
+    #[test]
+    fn encode_solved_graph_binary_matches_dense_byte_for_byte() {
+        let commits = vec![
+            commit(
+                sha(10),
+                vec![sha(9), sha(6)],
+                "merge feature into main",
+                "Ada",
+            ),
+            commit(sha(9), vec![sha(8)], "main work", "Ada"),
+            commit(sha(6), vec![sha(5)], "feature tip", "Grace"),
+            commit(sha(5), vec![sha(4)], "feature base", "Grace"),
+            commit(sha(8), vec![sha(7), sha(3)], "merge hotfix", "Ada"),
+            commit(sha(3), vec![sha(2)], "hotfix", "Linus"),
+            commit(sha(7), vec![sha(4)], "main pre-merge", "Ada"),
+            commit(sha(4), vec![sha(2)], "shared base", "Ada"),
+            commit(sha(2), vec![sha(1)], "older", "Grace"),
+            commit(
+                sha(1),
+                vec!["missing-parent".to_string()],
+                "window tail",
+                "Grace",
+            ),
+        ];
+        let mut solved = LaneSolver::new(12).solve_sparse(commits.clone());
+        solved.rows[2].supernode = Some(SupernodeMetadata {
+            span_id: "span:lin:0123456789abcdef".to_string(),
+            commit_count: 3,
+            head_commit_id: sha(6),
+            tail_commit_id: sha(5),
+            kind: crate::graph::SupernodeKind::LinearRun,
+        });
+        let dense = solved.to_visual_rows();
+        let meta = GraphPayloadMeta {
+            head_id: Some(sha(10)),
+            has_more: true,
+            graph_token: Some("tok-sparse-parity".to_string()),
+            ..Default::default()
+        };
+
+        let sparse_bytes = encode_solved_graph_binary(&solved, &meta);
+        let dense_bytes = encode_graph_binary(&dense, &meta);
+        assert_eq!(
+            sparse_bytes, dense_bytes,
+            "direct sparse GPBG v1 encoding must match dense encoding byte-for-byte"
+        );
+
+        let decoded = decode_graph_binary(&sparse_bytes).expect("decode sparse binary");
+        assert_eq!(decoded.materialize_rows().expect("materialize"), dense);
+    }
+
+    #[test]
+    fn round_trips_scrolled_viewport_slice_with_crossing_edges_and_boundary_lanes() {
+        let commits = vec![
+            commit(sha(10), vec![sha(8), sha(9)], "Merge feat into main", "Ada"),
+            commit(sha(9), vec![sha(7)], "feat: second commit", "Grace"),
+            commit(sha(8), vec![sha(6)], "main: advance", "Ada"),
+            commit(sha(7), vec![sha(6)], "feat: first commit", "Grace"),
+            commit(
+                sha(6),
+                vec![sha(5), sha(999)],
+                "Merge with dangling parent",
+                "Ada",
+            ),
+            commit(sha(5), vec![sha(4)], "middle commit", "Ada"),
+            commit(sha(4), vec![], "root commit", "Linus"),
+        ];
+        let hint = MainlineHint {
+            branch_tips: vec![sha(10)],
+            fallback_tip: Some(sha(10)),
+        };
+        let rows = LaneSolver::new(12).solve_with_mainline(commits, &hint);
+        let session = crate::graph::SolvedGraphSession::new(
+            "gh-slice-1".to_string(),
+            crate::graph::SessionKey {
+                repo_path: "/tmp/repo".to_string(),
+                view_key: 42,
+                graph_token: Some("tok-slice".to_string()),
+            },
+            rows,
+        );
+        let slice = session.slice(2, 3);
+        assert_eq!(slice.start_row, 2);
+        assert_eq!(slice.rows.len(), 3);
+        assert!(!slice.boundary_active_lanes.is_empty());
+        assert!(!slice.crossing_edges.is_empty());
+
+        let bytes = encode_commit_graph_slice(&slice);
+        let decoded_raw = decode_graph_binary(&bytes).expect("decode raw binary slice");
+        assert!(!decoded_raw.segments.is_empty());
+        assert_eq!(decoded_raw.meta.start_row, Some(2));
+        assert_eq!(
+            decoded_raw.meta.boundary_active_lanes,
+            slice.boundary_active_lanes
+        );
+        assert_eq!(
+            decoded_raw.meta.boundary_active_lane_colors,
+            slice.boundary_active_lane_colors
+        );
+        assert_eq!(decoded_raw.meta.crossing_edges, slice.crossing_edges);
+
+        let round_tripped = decode_commit_graph_slice(&bytes).expect("decode commit graph slice");
+        assert_eq!(round_tripped, slice);
     }
 }

@@ -909,6 +909,7 @@
 
   {#if collisionError}
     <div
+      role="alert"
       class="gp-notice mb-3 w-full text-meta"
       data-tone="unknown"
     >

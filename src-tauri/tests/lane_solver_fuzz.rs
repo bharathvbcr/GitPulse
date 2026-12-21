@@ -66,8 +66,9 @@ mod hermetic_env;
 
 use std::collections::{HashMap, HashSet};
 use waylode_lib::graph::{
-    collapse_linear_runs, mainline_chain_ids, simplify_history, LaneSolver,
-    LinearRunCollapseOptions, MainlineHint, RawCommitNode, VisualCommitRow, MAINLINE_COLOR,
+    collapse_linear_runs, encode_graph_binary, encode_solved_graph_binary, mainline_chain_ids,
+    simplify_history, GraphPayloadMeta, LaneHint, LaneSolver, LinearRunCollapseOptions,
+    MainlineHint, RawCommitNode, SessionKey, SolvedGraphSession, VisualCommitRow, MAINLINE_COLOR,
     MAINLINE_COLUMN, MAX_REWRITTEN_PARENTS,
 };
 
@@ -1181,6 +1182,245 @@ fn linear_run_collapsing_preserves_invariants_and_round_trips_on_expansion() {
         assert_eq!(
             expanded_rows, baseline_rows,
             "seed={seed}: expanding all collapsed runs did not round-trip to exact uncollapsed layout"
+        );
+    }
+}
+
+fn count_horizontal_crossings(rows: &[VisualCommitRow]) -> usize {
+    let mut crossings = 0usize;
+    for (i, row) in rows.iter().enumerate() {
+        for conn in &row.connections {
+            if conn.is_dangling || conn.from_lane == conn.to_lane {
+                continue;
+            }
+            let lo = conn.from_lane.min(conn.to_lane);
+            let hi = conn.from_lane.max(conn.to_lane);
+            let check_row = if conn.is_merge {
+                i
+            } else {
+                (i + conn.to_row_offset as usize).min(rows.len() - 1)
+            };
+            crossings += rows[check_row]
+                .active_lanes
+                .iter()
+                .filter(|&&col| col > lo && col < hi)
+                .count();
+        }
+    }
+    crossings
+}
+
+/// Fuzz `solve_with_hints` stability: prepending a new mainline commit or a new
+/// side branch above an already-solved randomized DAG must move 0 unaffected
+/// nodes while preserving every structural invariant.
+#[test]
+fn fuzz_solve_with_hints_zero_moves_on_unaffected_segments() {
+    const SEEDS: u64 = 120;
+    for seed in 120_000..120_000 + SEEDS {
+        let history = generate_history_sized(seed, 100);
+        let commits = &history.commits;
+        if commits.is_empty() {
+            continue;
+        }
+        let palette = 1 + (seed % 16) as u32;
+        let mainline = MainlineHint {
+            branch_tips: vec![commits[0].id.clone()],
+            fallback_tip: None,
+        };
+        let initial = LaneSolver::new(palette).solve_with_mainline(commits.clone(), &mainline);
+        let hints: HashMap<String, LaneHint> = initial
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    LaneHint {
+                        column: r.lane,
+                        color: r.color_index,
+                    },
+                )
+            })
+            .collect();
+
+        // 1. Prepend a new commit onto the mainline tip.
+        let mut with_main = Vec::with_capacity(commits.len() + 1);
+        with_main.push(make_node(
+            "new_main".to_string(),
+            vec![commits[0].id.clone()],
+            2_000,
+        ));
+        with_main.extend(commits.iter().cloned());
+        let next_mainline = MainlineHint {
+            branch_tips: vec!["new_main".to_string()],
+            fallback_tip: None,
+        };
+        let solved_main =
+            LaneSolver::new(palette).solve_with_hints(with_main.clone(), &next_mainline, &hints);
+        let main_history = GeneratedHistory {
+            commits: with_main,
+            max_columns: history.max_columns + 1,
+        };
+        check_all_invariants(
+            &main_history,
+            palette,
+            false,
+            seed,
+            "hint_main",
+            &solved_main,
+        );
+        for (orig, after) in initial.iter().zip(solved_main.iter().skip(1)) {
+            assert_eq!(
+                (after.lane, after.color_index),
+                (orig.lane, orig.color_index),
+                "seed={seed}: prepending new_main moved unaffected node {}",
+                orig.id
+            );
+        }
+
+        // 2. Prepend a brand new side branch forked from a commit on the
+        // mainline chain (pre-reserved in Pass 1 so no existing segment's
+        // membership changes): EVERY original commit must have 0 lane moves.
+        let mainline_indices: Vec<usize> = initial
+            .iter()
+            .enumerate()
+            .filter(|(_, r)| r.is_mainline)
+            .map(|(idx, _)| idx)
+            .collect();
+        if !mainline_indices.is_empty() {
+            let mut rng = Lcg(seed ^ 0x51DE_B2A4_0000_0001);
+            let fork_idx = mainline_indices[rng.below(mainline_indices.len() as u64) as usize];
+            let mut with_side = Vec::with_capacity(commits.len() + 1);
+            with_side.push(make_node(
+                "new_side".to_string(),
+                vec![commits[fork_idx].id.clone()],
+                2_001,
+            ));
+            with_side.extend(commits.iter().cloned());
+            let solved_side =
+                LaneSolver::new(palette).solve_with_hints(with_side.clone(), &mainline, &hints);
+            let side_history = GeneratedHistory {
+                commits: with_side,
+                max_columns: history.max_columns + 1,
+            };
+            check_all_invariants(
+                &side_history,
+                palette,
+                false,
+                seed,
+                "hint_side",
+                &solved_side,
+            );
+            for (orig, after) in initial.iter().zip(solved_side.iter().skip(1)) {
+                assert_eq!(
+                    (after.lane, after.color_index),
+                    (orig.lane, orig.color_index),
+                    "seed={seed}: prepending new_side moved unaffected node {}",
+                    orig.id
+                );
+            }
+        }
+    }
+}
+
+/// Fuzz exact parity between sparse solve + direct GPBG v1 binary encoding +
+/// compact `SolvedGraphSession` slicing versus the dense `VisualCommitRow` path.
+#[test]
+fn fuzz_sparse_binary_and_session_cache_parity() {
+    const SEEDS: u64 = 120;
+    for seed in 150_000..150_000 + SEEDS {
+        let history = if seed % 3 == 0 {
+            generate_history_with_ghost_parents(seed)
+        } else {
+            generate_history_sized(seed, 120)
+        };
+        let commits = &history.commits;
+        let palette = 1 + (seed % 20) as u32;
+        let mainline = MainlineHint {
+            branch_tips: commits.first().map(|c| c.id.clone()).into_iter().collect(),
+            fallback_tip: None,
+        };
+        let hints = HashMap::new();
+
+        let dense = LaneSolver::new(palette).solve_with_hints(commits.clone(), &mainline, &hints);
+        let sparse =
+            LaneSolver::new(palette).solve_sparse_with_hints(commits.clone(), &mainline, &hints);
+
+        // 1. Sparse -> VisualCommitRow materialization matches dense solve exactly.
+        assert_eq!(
+            sparse.to_visual_rows(),
+            dense,
+            "seed={seed}: sparse to_visual_rows diverged from dense solve"
+        );
+
+        // 2. Direct sparse GPBG v1 binary encoding is byte-for-byte identical.
+        let meta = GraphPayloadMeta {
+            head_id: commits.first().map(|c| c.id.clone()),
+            graph_token: Some(format!("tok-{seed}")),
+            ..Default::default()
+        };
+        let dense_bytes = encode_graph_binary(&dense, &meta);
+        let sparse_bytes = encode_solved_graph_binary(&sparse, &meta);
+        assert_eq!(
+            sparse_bytes, dense_bytes,
+            "seed={seed}: encode_solved_graph_binary diverged byte-for-byte from encode_graph_binary"
+        );
+
+        // 3. Compact SolvedGraphSession::from_solved_graph slices match SolvedGraphSession::new.
+        let key = SessionKey {
+            repo_path: format!("/fuzz/{seed}"),
+            view_key: seed,
+            graph_token: Some(format!("tok-{seed}")),
+        };
+        let dense_session =
+            SolvedGraphSession::new("h-fuzz".to_string(), key.clone(), dense.clone());
+        let sparse_session =
+            SolvedGraphSession::from_solved_graph("h-fuzz".to_string(), key, sparse);
+        assert_eq!(
+            sparse_session.max_lane, dense_session.max_lane,
+            "seed={seed}: session max_lane mismatch"
+        );
+        let n = dense.len();
+        for start in [0, n / 3, n / 2, n.saturating_sub(1)] {
+            assert_eq!(
+                sparse_session.slice(start, 24),
+                dense_session.slice(start, 24),
+                "seed={seed}: session slice mismatch at start={start}"
+            );
+        }
+
+        // 4. Crossing-count sanity & self-hinted determinism.
+        let crossings = count_horizontal_crossings(&dense);
+        let width = dense
+            .iter()
+            .flat_map(|r| r.active_lanes.iter().copied())
+            .max()
+            .map_or(0, |m| m as usize + 1);
+        let non_vertical_edges: usize = dense
+            .iter()
+            .flat_map(|r| r.connections.iter())
+            .filter(|c| !c.is_dangling && c.from_lane != c.to_lane)
+            .count();
+        assert!(
+            crossings <= non_vertical_edges.saturating_mul(width),
+            "seed={seed}: crossing count {crossings} exceeded upper bound"
+        );
+        let self_hints: HashMap<String, LaneHint> = dense
+            .iter()
+            .map(|r| {
+                (
+                    r.id.clone(),
+                    LaneHint {
+                        column: r.lane,
+                        color: r.color_index,
+                    },
+                )
+            })
+            .collect();
+        let re_solved =
+            LaneSolver::new(palette).solve_with_hints(commits.clone(), &mainline, &self_hints);
+        assert_eq!(
+            count_horizontal_crossings(&re_solved),
+            crossings,
+            "seed={seed}: self-hinted re-solve changed crossing count"
         );
     }
 }

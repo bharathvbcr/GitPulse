@@ -212,7 +212,7 @@
   {/if}
   {#if find}
     <button type="button" class="gp-seg-btn shrink-0 px-1.5! text-micro" data-active={find.caseSensitive()} aria-pressed={find.caseSensitive()} onclick={() => find.setCaseSensitive(!find.caseSensitive())} title="Match case">Aa</button>
-    <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={find.regex()} aria-pressed={find.regex()} onclick={() => find.setRegex(!find.regex())} title="Regular expression">.*</button>
+    <button type="button" class="gp-seg-btn shrink-0 px-1.5! font-mono text-micro" data-active={find.regex()} aria-pressed={find.regex()} onclick={() => find.setRegex(!find.regex())} title="Regular expression" aria-label="Regular expression">.*</button>
     <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(-1)} title="Previous match (Shift+Enter)" aria-label="Previous match"><ChevronUp size={13} /></button>
     <button type="button" class="gp-icon-btn shrink-0" disabled={!find.status().hasMatches} onclick={() => find.step(1)} title="Next match (Enter)" aria-label="Next match"><ChevronDown size={13} /></button>
   {/if}

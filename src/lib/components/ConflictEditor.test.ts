@@ -524,4 +524,55 @@ describe("ConflictEditor ODB proposal discovery and handoff", () => {
     expect(source).toContain("void inspectProposal(refName);");
     expect(source).toContain('bind:open={proposalPanelOpen}');
   });
+
+  it("scopes ODB proposal state resets to repository switches via repoScope rather than reviewedRepository refreshes", () => {
+    const repoScopeStart = source.indexOf("repoScope(() => $currentRepoPath,");
+    const reviewedEffectStart = source.indexOf("void reviewedRepository;");
+    const handoffEffectStart = source.indexOf("const requestedRef = $conflictsProposalRequest;");
+    expect(repoScopeStart).toBeGreaterThan(-1);
+    expect(reviewedEffectStart).toBeGreaterThan(repoScopeStart);
+    expect(handoffEffectStart).toBeGreaterThan(reviewedEffectStart);
+
+    const repoScopeBlock = source.slice(repoScopeStart, reviewedEffectStart);
+    expect(repoScopeBlock).toContain("proposalLoadGuard?.cancel()");
+    expect(repoScopeBlock).toContain("proposalListGuard?.cancel()");
+    expect(repoScopeBlock).toContain("proposalLoading = false");
+    expect(repoScopeBlock).toContain("proposalItems = []");
+    expect(repoScopeBlock).toContain('selectedProposalRef = ""');
+    expect(repoScopeBlock).toContain("proposalSnapshot = null");
+    expect(repoScopeBlock).toContain('proposalTargetBranch = ""');
+    expect(repoScopeBlock).toContain("proposalChoices = {}");
+    expect(repoScopeBlock).toContain("proposalError = null");
+    expect(repoScopeBlock).toContain("resolvedProposalTree = null");
+    expect(repoScopeBlock).toContain("landedProposal = null");
+
+    const reviewedEffectBlock = source.slice(reviewedEffectStart, handoffEffectStart);
+    expect(reviewedEffectBlock).toContain("reviewGuard?.cancel()");
+    expect(reviewedEffectBlock).toContain("recoveryFile = null");
+    expect(reviewedEffectBlock).toContain("void refreshProposalRefs(false)");
+    expect(reviewedEffectBlock).not.toContain("proposalLoadGuard");
+    expect(reviewedEffectBlock).not.toContain("proposalLoading");
+    expect(reviewedEffectBlock).not.toContain("proposalItems");
+    expect(reviewedEffectBlock).not.toContain("selectedProposalRef");
+    expect(reviewedEffectBlock).not.toContain("proposalSnapshot");
+    expect(reviewedEffectBlock).not.toContain("proposalTargetBranch");
+    expect(reviewedEffectBlock).not.toContain("proposalChoices");
+    expect(reviewedEffectBlock).not.toContain("proposalError");
+    expect(reviewedEffectBlock).not.toContain("resolvedProposalTree");
+    expect(reviewedEffectBlock).not.toContain("landedProposal");
+  });
+
+  it("guards refreshProposalRefs with a dedicated AsyncGuard to drop out-of-order listings", () => {
+    const refreshStart = source.indexOf("async function refreshProposalRefs");
+    const inspectStart = source.indexOf("async function inspectProposal");
+    expect(refreshStart).toBeGreaterThan(-1);
+    expect(inspectStart).toBeGreaterThan(refreshStart);
+
+    const refreshFn = source.slice(refreshStart, inspectStart);
+    expect(refreshFn).toContain("proposalListGuard?.cancel()");
+    expect(refreshFn).toContain("const guard = createAsyncGuard()");
+    expect(refreshFn).toContain("proposalListGuard = guard");
+    expect(refreshFn).toContain("if (!guard.isLive() || $currentRepoPath !== repo) return;");
+    expect(refreshFn).toContain("guard.isLive() && $currentRepoPath === repo");
+  });
 });

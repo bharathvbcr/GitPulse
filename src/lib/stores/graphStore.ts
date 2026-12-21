@@ -13,6 +13,7 @@ import {
 } from "./graphLimits";
 import { normalizeGraphQuery } from "../graph/graphFetchScheduler";
 import {
+  decodeBinaryCommitGraphSlice,
   decodeCommitGraphBinary,
   getBinaryRowsSignature,
   isBinaryCommitGraph,
@@ -1561,7 +1562,7 @@ export function createGraphStore(
       prevSlice?.abort();
 
       try {
-        const slice = await invokeFn<CommitGraphSlice>(
+        const rawSlice = await invokeFn<CommitGraphSlice | ArrayBuffer | Uint8Array>(
           "cmd_get_commit_graph_slice",
           {
             handle: cached.graphHandle,
@@ -1572,6 +1573,9 @@ export function createGraphStore(
         );
         if (controller.signal.aborted) return;
         if (!isCurrent(path, token) || sliceSeqs.get(path) !== seq) return;
+        const slice = isBinaryCommitGraph(rawSlice)
+          ? decodeBinaryCommitGraphSlice(rawSlice)
+          : rawSlice;
         const current = cache.get(path);
         if (!current) return;
 
@@ -1597,7 +1601,7 @@ export function createGraphStore(
             maxLane: current.maxLane,
             sliceStart: current.sliceStart,
             crossingEdges: current.crossingEdges,
-            rowWindow: new Map(current.rowWindow),
+            rowWindow: current.rowWindow,
           }));
         }
       } catch (err: unknown) {

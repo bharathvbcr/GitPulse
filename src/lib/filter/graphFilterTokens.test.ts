@@ -8,6 +8,7 @@ import {
   parseGraphFilterTokens,
   setFilterTokenValue,
   setPickaxeFilter,
+  stripInertGrepFlags,
   toggleFilterFlag,
 } from "./graphFilterTokens";
 
@@ -79,5 +80,29 @@ describe("graphFilterTokens", () => {
   it("replaces short S:/G: aliases cleanly when updating pickaxe", () => {
     const next = setPickaxeFilter("author:alice S:old_needle", "regex", "new_pat");
     expect(next).toBe("author:alice -G:new_pat");
+  });
+
+  it("strips standalone grep mode flags when no free text, grep:, or author: is present", () => {
+    expect(stripInertGrepFlags("")).toBe("");
+    expect(stripInertGrepFlags("   ")).toBe("");
+    expect(stripInertGrepFlags("grep-regex")).toBe("");
+    expect(stripInertGrepFlags("grep-case")).toBe("");
+    expect(stripInertGrepFlags("invert-grep")).toBe("");
+    expect(stripInertGrepFlags("grep-regex grep-case invert-grep")).toBe("");
+    expect(stripInertGrepFlags("no-merges grep-case path:src/ feat: -S:needle")).toBe(
+      "no-merges path:src/ feat: -S:needle",
+    );
+    expect(stripInertGrepFlags("grep: author: grep-regex")).toBe("grep: author:");
+  });
+
+  it("preserves grep mode flags when free text, grep:, or author: is present", () => {
+    expect(stripInertGrepFlags("OAuth grep-case")).toBe("OAuth grep-case");
+    expect(stripInertGrepFlags("oauth grep-regex invert-grep")).toBe(
+      "oauth grep-regex invert-grep",
+    );
+    expect(stripInertGrepFlags('grep:"auth token" grep-regex')).toBe(
+      'grep:"auth token" grep-regex',
+    );
+    expect(stripInertGrepFlags("author:Alice grep-case")).toBe("author:Alice grep-case");
   });
 });

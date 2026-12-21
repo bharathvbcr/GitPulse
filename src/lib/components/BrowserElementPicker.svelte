@@ -1349,6 +1349,7 @@
       data-size="sm"
       aria-pressed={searchOpen}
       title="Search elements (/)"
+      aria-label="Search elements"
       data-testid="browser-pick-search-toggle"
       onclick={() => (searchOpen ? closeSearch() : void openSearch())}
     >
