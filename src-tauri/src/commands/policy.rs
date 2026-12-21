@@ -218,7 +218,7 @@ pub async fn cmd_claude_key_status() -> Result<ClaudeCredentialStatus, IpcError>
             Detection::Found { account, .. } => (Some(account), None),
             Detection::Broken(why) => (None, Some(why)),
         };
-        let key_saved = crate::harness::claude_key::Keychain::system()?.present()?;
+        let key_saved = crate::harness::claude_key::Keychain::system()?.item_exists()?;
         Ok(ClaudeCredentialStatus {
             key_saved,
             account,

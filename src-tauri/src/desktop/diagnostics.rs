@@ -511,13 +511,12 @@ pub fn scrub_diagnostics_text(input: &str, ctx: &RedactionContext) -> (String, u
     });
     let auth_header_re = AUTH_HEADER_RE.get_or_init(|| {
         Regex::new(
-            r"(?i)\b(x-api-key|x-auth-token|x-access-token|authorization)\s*([:=])\s*[^\s,;]+",
+            r"(?i)\b(x-api-key|x-auth-token|x-access-token|private-token|authorization)\s*([:=])\s*[^\s,;]+",
         )
         .expect("valid header regex")
     });
     let url_cred_re = URL_CRED_RE.get_or_init(|| {
-        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s:@]+):([^/\s@]+)@")
-            .expect("valid url cred regex")
+        Regex::new(r"(?i)([a-z][a-z0-9+.-]*://)([^/\s@]+)@").expect("valid url cred regex")
     });
     let query_secret_re = QUERY_SECRET_RE.get_or_init(|| {
         Regex::new(r"(?i)([?&](?:token|api_key|apikey|access_token|secret|password|auth)=)[^&#\s]+")
@@ -967,5 +966,45 @@ mod tests {
             &RedactionContext::default(),
         );
         assert!(export_bundle_with_target(&bundle, Some("../escape.json")).is_err());
+    }
+
+    #[test]
+    fn scrub_diagnostics_text_redacts_private_token_and_single_token_url_without_corrupting_emails()
+    {
+        let ctx = RedactionContext::default();
+        let input = concat!(
+            "PRIVATE-TOKEN: glpat-superSecret123456\n",
+            "private-token=glpat-anotherSecret789\n",
+            "clone https://glpat-urlTokenOnly999@gitlab.com/org/repo.git failed\n",
+            "clone https://bob:mySecretPass42@github.com/org/repo.git failed\n",
+            "contact maintainer@example.com for support\n",
+        );
+        let (scrubbed, count, kinds) = scrub_diagnostics_text(input, &ctx);
+        assert!(count >= 4, "expected at least 4 redactions, got {count}");
+        assert!(kinds.contains(&"auth_header".to_owned()));
+        assert!(kinds.contains(&"url_credentials".to_owned()));
+        for secret in [
+            "glpat-superSecret123456",
+            "glpat-anotherSecret789",
+            "glpat-urlTokenOnly999",
+            "mySecretPass42",
+        ] {
+            assert!(
+                !scrubbed.contains(secret),
+                "leaked secret `{secret}` in:\n{scrubbed}"
+            );
+        }
+        assert!(
+            scrubbed.contains("https://[REDACTED]@gitlab.com/org/repo.git"),
+            "single-token URL userinfo must be redacted:\n{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("https://[REDACTED]@github.com/org/repo.git"),
+            "user:pass URL credentials must be redacted:\n{scrubbed}"
+        );
+        assert!(
+            scrubbed.contains("contact maintainer@example.com for support"),
+            "plain email address must not be corrupted:\n{scrubbed}"
+        );
     }
 }
