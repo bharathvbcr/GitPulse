@@ -897,6 +897,9 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
     let target = parts.next().unwrap_or_default().to_owned();
     let version = parts.next().unwrap_or("HTTP/1.1").to_owned();
 
+    // What arrived in the same read as the head: the start of a request body, or of
+    // a tunnel's traffic. It is no longer in the socket, so it is forwarded by hand.
+    let early = reader.buffer().to_vec();
     let mut client = reader.into_inner();
 
     if !check_proxy_authorization(&head_lines, auth_token.as_deref().map(String::as_str)) {
@@ -985,6 +988,10 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
             .await
             .map_err(|e| format!("failed to write 200 Connection Established: {e}"))?;
         let mut upstream = upstream;
+        upstream
+            .write_all(&early)
+            .await
+            .map_err(|e| format!("upstream write error: {e}"))?;
         let _ = tokio::io::copy_bidirectional(&mut client, &mut upstream).await;
         return Ok(());
     }
@@ -1113,6 +1120,10 @@ async fn handle_client<S: AsyncRead + AsyncWrite + Unpin>(
 
     upstream
         .write_all(outbound_req.as_bytes())
+        .await
+        .map_err(|e| format!("upstream write error: {e}"))?;
+    upstream
+        .write_all(&early)
         .await
         .map_err(|e| format!("upstream write error: {e}"))?;
 
@@ -1537,6 +1548,51 @@ mod tests {
         );
 
         let _ = echo_task.await;
+        proxy.shutdown();
+    }
+
+    /// A small POST arrives in one read, so its body sat in the head reader's
+    /// buffer and was dropped: the upstream waited for bytes that never came.
+    #[tokio::test]
+    async fn a_body_sent_with_the_request_head_reaches_the_upstream() {
+        let upstream_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_port = upstream_listener.local_addr().unwrap().port();
+        let received = tokio::spawn(async move {
+            let (mut sock, _) = upstream_listener.accept().await.unwrap();
+            let mut got = Vec::new();
+            let mut buf = [0u8; 4096];
+            let _ = tokio::time::timeout(Duration::from_secs(10), async {
+                while !got.ends_with(b"hello body") {
+                    match sock.read(&mut buf).await {
+                        Ok(n) if n > 0 => got.extend_from_slice(&buf[..n]),
+                        _ => break,
+                    }
+                }
+            })
+            .await;
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                .await;
+            String::from_utf8_lossy(&got).into_owned()
+        });
+        let policy = EgressPolicy {
+            mode: EgressMode::Allowlist,
+            allowed_domains: vec!["127.0.0.1".into()],
+            deny_raw_ips: true,
+            ..Default::default()
+        };
+        let proxy = start_egress_proxy_for_test(policy, ProxySecretStore::default(), None)
+            .await
+            .unwrap();
+        let mut client = TcpStream::connect(proxy.addr).await.unwrap();
+        let request = format!(
+            "POST http://127.0.0.1:{upstream_port}/ HTTP/1.1\r\nHost: 127.0.0.1:{upstream_port}\r\nContent-Length: 10\r\n\r\nhello body"
+        );
+        client.write_all(request.as_bytes()).await.unwrap();
+
+        let got = received.await.unwrap();
+        assert!(got.ends_with("\r\n\r\nhello body"), "{got}");
+        assert_eq!(got.matches("hello body").count(), 1, "{got}");
         proxy.shutdown();
     }
 }
