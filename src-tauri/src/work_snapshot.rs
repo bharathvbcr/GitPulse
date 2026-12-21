@@ -78,7 +78,7 @@ impl<T> FacetResult<T> {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct OperationsFacet {
     /// Probed worktree path -> parked operation (or `None` when idle).
-    /// Worktrees whose probe failed or exceeded [`MAX_OPERATION_PROBES`] are
+    /// Worktrees whose probe failed or exceeded the configured `max_snapshot_worktrees` probe limit are
     /// omitted so the projection can distinguish "idle" from "unchecked".
     pub by_path: HashMap<String, Option<RepoOperation>>,
     pub failed: usize,

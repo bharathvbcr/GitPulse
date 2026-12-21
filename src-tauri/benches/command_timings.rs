@@ -797,10 +797,10 @@ fn main() {
         use std::collections::{HashMap, HashSet};
         use waylode_lib::engine::git_cli::{git_text, validate_repo};
         use waylode_lib::engine::repo_op;
-        use waylode_lib::work_snapshot::{
-            build_work_snapshot, LEDGER_WINDOW, MAX_BINDING_LOOKUPS, MAX_OPERATION_PROBES,
-            MAX_TITLE_LOOKUPS,
-        };
+        use waylode_lib::work_snapshot::{build_work_snapshot, LEDGER_WINDOW};
+        // The snapshot bounds probes, binding lookups and title lookups by the
+        // configured fleet limit (#2299); the baseline uses the same bound.
+        let snapshot_worktrees = waylode_lib::tool_config::fleet_limits().max_snapshot_worktrees;
 
         let ws_repo = build_repo(&temp.path().join("work-snapshot-50wt"), &WORK_SNAPSHOT_SPEC);
         let ws_path = ws_repo.path().to_string();
@@ -844,7 +844,7 @@ fn main() {
         // Legacy multi-command sequence mirroring pre-consolidation `loadWork`:
         // separate repo/anchor validation per handler, per-worktree `repo_op::detect`,
         // per-worktree `ledger::bindings::resolve`, and `tasks::scopes`.
-        let run_baseline = |repo_path: &str| -> (usize, usize, usize) {
+        let run_baseline = move |repo_path: &str| -> (usize, usize, usize) {
             let v1 = validate_repo(repo_path).expect("validate tasks");
             let a1 = waylode_lib::ledger::bindings::repository_address(&v1.to_string_lossy())
                 .expect("addr tasks");
@@ -862,11 +862,11 @@ fn main() {
 
             let grants = waylode_lib::grants::view(repo_path);
 
-            let mut ops = HashMap::with_capacity(MAX_OPERATION_PROBES);
+            let mut ops = HashMap::with_capacity(snapshot_worktrees);
             for wt in worktrees
                 .iter()
                 .filter(|w| !w.is_bare)
-                .take(MAX_OPERATION_PROBES)
+                .take(snapshot_worktrees)
             {
                 let v = validate_repo(&wt.path).expect("validate wt op");
                 let op = repo_op::detect(&v).expect("detect op");
@@ -874,7 +874,7 @@ fn main() {
             }
 
             let mut bindings = HashMap::new();
-            for wt in worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+            for wt in worktrees.iter().take(snapshot_worktrees) {
                 if let Some(task_id) = waylode_lib::ledger::bindings::resolve(repo_path, &wt.path)
                     .expect("resolve binding")
                 {
@@ -891,14 +891,14 @@ fn main() {
                     }
                 }
             }
-            for wt in worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+            for wt in worktrees.iter().take(snapshot_worktrees) {
                 if let Some(task_id) = bindings.get(&wt.path) {
                     if seen.insert(task_id.clone()) {
                         task_ids.push(task_id.clone());
                     }
                 }
             }
-            task_ids.truncate(MAX_TITLE_LOOKUPS);
+            task_ids.truncate(snapshot_worktrees);
             let v3 = validate_repo(repo_path).expect("validate scopes");
             let a3 = waylode_lib::ledger::bindings::repository_address(&v3.to_string_lossy())
                 .expect("addr scopes");

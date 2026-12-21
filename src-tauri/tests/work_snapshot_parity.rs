@@ -14,9 +14,7 @@ use waylode_lib::engine::repo_op::{self, OperationKind};
 use waylode_lib::engine::worktree::{list_worktrees_scanned, ScanDepth};
 use waylode_lib::engine::RepoOperation;
 use waylode_lib::procguard::LockedSpawn;
-use waylode_lib::work_snapshot::{
-    build_work_snapshot, LEDGER_WINDOW, MAX_BINDING_LOOKUPS, MAX_OPERATION_PROBES,
-};
+use waylode_lib::work_snapshot::{build_work_snapshot, LEDGER_WINDOW};
 
 fn git_in(dir: &Path, args: &[&str]) {
     let out = Command::new("git")
@@ -123,12 +121,15 @@ fn work_snapshot_parity_with_individual_commands() {
     let ind_ledger =
         waylode_lib::ledger::tail(&address.anchor, 0, LEDGER_WINDOW).expect("ledger::tail");
     let ind_grants = waylode_lib::grants::view(&repo_str);
+    // The snapshot bounds its operation probes and binding lookups by the
+    // configured fleet limit (#2299), so the independent reads use the same one.
+    let snapshot_worktrees = waylode_lib::tool_config::fleet_limits().max_snapshot_worktrees;
 
     let mut ind_operations: HashMap<String, Option<RepoOperation>> = HashMap::new();
     for wt in ind_worktrees
         .iter()
         .filter(|w| !w.is_bare)
-        .take(MAX_OPERATION_PROBES)
+        .take(snapshot_worktrees)
     {
         let wt_repo = validate_repo(&wt.path).expect("validate wt");
         let op = repo_op::detect(&wt_repo).expect("repo_op::detect");
@@ -136,7 +137,7 @@ fn work_snapshot_parity_with_individual_commands() {
     }
 
     let mut ind_bindings: HashMap<String, String> = HashMap::new();
-    for wt in ind_worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+    for wt in ind_worktrees.iter().take(snapshot_worktrees) {
         if let Some(task_id) =
             waylode_lib::ledger::bindings::resolve(&repo_str, &wt.path).expect("resolve binding")
         {
@@ -153,7 +154,7 @@ fn work_snapshot_parity_with_individual_commands() {
             }
         }
     }
-    for wt in ind_worktrees.iter().take(MAX_BINDING_LOOKUPS) {
+    for wt in ind_worktrees.iter().take(snapshot_worktrees) {
         if let Some(task_id) = ind_bindings.get(&wt.path) {
             if seen.insert(task_id.clone()) {
                 ind_task_ids.push(task_id.clone());
