@@ -162,6 +162,74 @@ export function parseGraphFilterTokens(query: string): ParsedGraphFilterTokens {
   return parsed;
 }
 
+const GREP_MODE_FLAG_SET = new Set<string>(["grep-regex", "grep-case", "invert-grep"]);
+
+const STANDALONE_FLAG_SET = new Set<string>(["no-merges", "first-parent"]);
+
+const COMMIT_TYPE_SHORTHANDS = new Set<string>([
+  "feat",
+  "fix",
+  "chore",
+  "docs",
+  "refactor",
+  "perf",
+  "test",
+  "build",
+  "ci",
+]);
+
+const NON_GREP_VALUE_PREFIXES = [
+  "path:",
+  "sha:",
+  "type:",
+  "date:",
+  "since:",
+  "until:",
+  "-S:",
+  "S:",
+  "-G:",
+  "G:",
+];
+
+function isGrepTargetToken(value: string): boolean {
+  if (GREP_MODE_FLAG_SET.has(value) || STANDALONE_FLAG_SET.has(value)) {
+    return false;
+  }
+  if (value.startsWith("grep:")) {
+    return value.length > "grep:".length;
+  }
+  if (value.startsWith("author:")) {
+    return value.length > "author:".length;
+  }
+  if (NON_GREP_VALUE_PREFIXES.some((prefix) => value.startsWith(prefix))) {
+    return false;
+  }
+  if (value.endsWith(":")) {
+    const kind = value.slice(0, -1).toLowerCase();
+    if (COMMIT_TYPE_SHORTHANDS.has(kind)) {
+      return false;
+    }
+  }
+  return value.length > 0;
+}
+
+/**
+ * Strips inert grep mode flags (`grep-regex`, `grep-case`, `invert-grep`) when
+ * `query` has no target free text, `grep:`, or `author:` token.
+ *
+ * Keeps toggling grep mode buttons on an empty query from triggering redundant
+ * graph reloads or displaying bogus standing filter chips.
+ */
+export function stripInertGrepFlags(query: string): string {
+  const tokens = tokenizeFilterQuery(query);
+  if (tokens.length === 0) return "";
+  const hasTarget = tokens.some((t) => isGrepTargetToken(t.value));
+  const kept = hasTarget
+    ? tokens
+    : tokens.filter((t) => !GREP_MODE_FLAG_SET.has(t.value));
+  return kept.map((t) => t.raw).join(" ");
+}
+
 /**
  * Toggles (or explicitly sets) a boolean flag token in `query` while leaving
  * all other tokens untouched.

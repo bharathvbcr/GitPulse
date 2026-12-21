@@ -2391,7 +2391,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
         let sources = defaults.claude_setting_sources_arg();
         let hook = crate::workbench::claude_hook::for_launch(provider);
         let collision_hook = crate::workbench::claude_hook::for_collision_guard(provider);
-        let _ = crate::workbench::terminal_command::apply_provider_collision_gate(
+        let collision_env = crate::workbench::terminal_command::apply_provider_collision_gate(
             provider,
             &wt_path,
             collision_hook.binary(),
@@ -2443,6 +2443,7 @@ impl CandidateLauncher for TerminalCandidateLauncher {
             launcher_kind,
             provider.to_owned(),
             args,
+            crate::workbench::terminal_command::merge_env_overrides(None, collision_env),
             crate::terminal::OutputSink::from_fn(|_, _| Ok(())),
             observer,
             None,

@@ -23,6 +23,7 @@ SUBCOMMANDS:\n\
     update apply [--yes] [--json]            Atomically apply verified headless suite updates\n\
     open <path>                              Open a repository in the Waylode desktop app\n\
     worktree <args...>                       Delegate to the waylode-worktree engine\n\
+    pr <sync|list|cluster|plan|execute>      Orchestrate PR refs, AST dedup, dry-run plans, and landing\n\
     daemon --serve-stdio [--repo <path>]     Run Waylode as a headless workspace daemon over stdio\n\
 \n\
 OPTIONS:\n\

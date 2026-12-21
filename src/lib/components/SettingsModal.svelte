@@ -1109,6 +1109,7 @@
             data-size="sm"
             aria-pressed={peekPreview}
             title="Peek workspace & wallpaper behind Settings"
+            aria-label="Peek workspace and wallpaper behind Settings"
             onclick={() => (peekPreview = !peekPreview)}
           >
             {#if peekPreview}<EyeOff size={14} />{:else}<Eye size={14} />{/if}
@@ -1658,7 +1659,7 @@
                     />
                     <p class="text-textMuted text-micro mt-1.5">
                       In repositories with many worktrees or branches, bounding the walked
-                      refs keeps lane width readable while always keeping HEAD, the default
+                      refs keeps graph column width readable while always keeping HEAD, the default
                       mainline branch, and pinned refs.
                     </p>
                   </div>
@@ -2074,6 +2075,7 @@
                     </p>
                     {#if mcpError}
                       <div
+                        role="alert"
                         class="flex items-start gap-1.5 text-warn text-micro mb-2"
                       >
                         <AlertTriangle size={12} class="shrink-0 mt-px" />
@@ -2120,7 +2122,7 @@
                               {#if mcpInfo.plugin_found}
                                 Plugin: {mcpInfo.plugin_path}
                                 {#if mcpInfo.plugin_error.trim()}
-                                  <span class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
+                                  <span role="alert" class="text-warn break-all" data-testid="plugin-error">{mcpInfo.plugin_error.trim()}</span>
                                 {/if}
                               {:else}
                                 {mcpInfo.plugin_error}

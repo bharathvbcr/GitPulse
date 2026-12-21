@@ -21,7 +21,7 @@ use waylode_lib::updates::{
     parse_and_validate_suite_lockfile, rollback_last_swap, stage_verified_payload,
     updater_target_for, BusyWorkloadSnapshot, ChannelManifest, InstallKind, LabsEntitlementState,
     PlatformTarget, ReleaseChannel, RolloutConfig, SignedPlatformHash, SignedUpdateMeta,
-    UpdaterError, VerifiedUpdaterTarget, WaylodeManifestBlock,
+    UpdaterError, UpdaterKeyring, VerifiedUpdaterTarget, WaylodeManifestBlock,
 };
 
 fn sha256_hex(bytes: &[u8]) -> String {
@@ -501,6 +501,8 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
     )
     .expect("stage suite archive");
 
+    let keyring = UpdaterKeyring::new(pubkey.clone(), None).expect("valid test keyring");
+
     // Failed health check rolls back automatically.
     let err = apply_staged_update_with_health_check(
         &staging_dir,
@@ -508,7 +510,7 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
         InstallKind::LinuxHeadlessSuite,
         &bin_dir,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |_| Err("simulated health check failure".to_string()),
@@ -534,7 +536,7 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
         InstallKind::LinuxHeadlessSuite,
         &bin_dir,
         "0.2.0",
-        &pubkey,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &PolicyLoadOutcome::Absent,
         |dir| {
@@ -792,13 +794,14 @@ fn archive_extraction_and_suite_lockfile_reject_unsafe_inputs() {
             false,
         )
         .unwrap();
+        let keyring = UpdaterKeyring::new(pubkey.clone(), None).expect("valid test keyring");
         let swap_err = apply_staged_update_with_health_check(
             &staging_dir,
             &staged,
             InstallKind::LinuxHeadlessSuite,
             &bin_dir,
             "0.2.0",
-            &pubkey,
+            &keyring,
             &BusyWorkloadSnapshot::default(),
             &PolicyLoadOutcome::Absent,
             |_| Ok(()),

@@ -695,8 +695,42 @@ pub struct PreviewCaller {
 /// as removed and every caller as breaking — the most alarming possible output,
 /// produced by a typo. `delta_available` is the gate, and `parse_status` says
 /// why when it is false.
+/// Top-level envelope for `devmap neighbors` / `devmap_neighbors` carrying
+/// typed index health alongside per-target neighbor entries.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct NeighborsReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
+    pub neighbors: Vec<Neighbors>,
+}
+
+impl NeighborsReport {
+    pub fn from_entries(neighbors: Vec<Neighbors>) -> Self {
+        let (index_state, recovery_action) = neighbors
+            .first()
+            .map(|entry| {
+                (
+                    entry.callers.index_state,
+                    entry.callers.recovery_action.clone(),
+                )
+            })
+            .unwrap_or((IndexState::Ready, None));
+        Self {
+            index_state,
+            recovery_action,
+            neighbors,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PreviewReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub file_path: String,
     /// `Clean`, `Partial`, `Fallback` or `Failed`, from the buffer's parse.
     pub parse_status: String,
@@ -755,6 +789,10 @@ pub struct PreviewReport {
 /// how signing works.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CloneReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub groups: Response<devmap_analyze::CloneGroup>,
     /// Symbols that carried a body signature.
     pub signed_symbols: usize,
@@ -780,6 +818,10 @@ pub struct CloneReport {
 /// as clean.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BloatReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub oversized_symbols: Response<devmap_analyze::OversizedSymbol>,
     pub god_files: Response<devmap_analyze::GodFile>,
     pub total_symbols: usize,
@@ -805,6 +847,10 @@ pub enum GraphIntelKind {
 /// churn hotspots, each in a budgeted envelope with explicit provenance.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GraphIntelReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub god_nodes: Response<devmap_analyze::GodNode>,
     pub circular_imports: Response<devmap_analyze::ImportCycle>,
     pub hotspots: Response<devmap_analyze::Hotspot>,
@@ -869,6 +915,10 @@ pub struct DiagnosticsGraphIntel {
 /// generation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiagnosticsReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub schema_version: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub generation_id: Option<u32>,
@@ -1165,6 +1215,10 @@ pub struct ExploreBudget {
 /// Definitions matching a query, their neighbourhoods, and their blast radius.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExploreReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub query: String,
     /// Ranked before truncation, and `total` is the measured match count for
     /// the whole index — not the size of the page the budget could show.
@@ -1242,6 +1296,10 @@ pub struct AffectedTest {
 /// Test files reachable through the inbound blast radius of some targets.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AffectedTestsReport {
+    #[serde(default)]
+    pub index_state: IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<RecoveryAction>,
     pub targets: Vec<String>,
     /// Ranked nearest-first, then by path, before truncation.
     pub tests: Response<AffectedTest>,

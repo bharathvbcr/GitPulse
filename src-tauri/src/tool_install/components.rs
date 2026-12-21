@@ -313,15 +313,18 @@ fn locate(spec: &Spec<'_>) -> Option<String> {
 }
 
 /// Where the Manvi host finds `id`: the path its override variable names, as
-/// given, or a bare name there or `id` itself looked up — the same rule
-/// Manvi's own resolution follows, so the binary probed is the one it runs.
+/// given, or a bare name there or `id` itself looked up through the shared
+/// read-only companion resolver (`WAYLODE_BIN_DIR` -> `current_exe().parent()`
+/// -> `app_bin_dir_path()` -> `PATH` + GUI fallbacks).
 fn host_located(id: &str, host_choice: Option<&std::ffi::OsStr>) -> Option<String> {
     match host_choice {
         Some(choice) if std::path::Path::new(choice).components().count() > 1 => {
             Some(choice.to_string_lossy().into_owned())
         }
-        Some(choice) => process::find_external_tool(&choice.to_string_lossy()),
-        None => process::find_external_tool(id),
+        Some(choice) => {
+            super::companion::resolve_passive_or_path(&choice.to_string_lossy()).map(|r| r.path)
+        }
+        None => super::companion::resolve_passive_or_path(id).map(|r| r.path),
     }
 }
 

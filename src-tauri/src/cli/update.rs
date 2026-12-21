@@ -1292,14 +1292,13 @@ fn run_apply(
         }
     }
 
-    let swap_key = keyring.active.as_str();
     match apply_staged_update_with_health_check(
         &staging_dir,
         &staged,
         InstallKind::LinuxHeadlessSuite,
         &bin_dir,
         CURRENT_VERSION,
-        swap_key,
+        &keyring,
         &BusyWorkloadSnapshot::default(),
         &policy,
         verify_swapped_suite_health,

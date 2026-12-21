@@ -9,7 +9,7 @@
     "code_graph_schema_version": 2,
     "resolution_reuse_epoch": "33",
     "stack_lease_format": 2,
-    "host_contract_version": 3,
+    "host_contract_version": 4,
     "csr_graph_version": 2
   },
   "dc_store": {

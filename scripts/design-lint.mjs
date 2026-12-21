@@ -5,7 +5,7 @@
 /**
  * design-lint: the mechanical half of docs/design/UI_RULES.md section 1.
  *
- * It implements rules 1-20. Rule 14 (banned copy terms) reads the list owned
+ * It implements rules 1-23. Rule 14 (banned copy terms) reads the list owned
  * by the vocabulary (`BANNED_UI_TERMS` in src/lib/ui/copy/vocabulary.ts); it is
  * one entry in the flat `RULES` registry below. That list is a .ts file, which
  * node loads by type stripping (node 22.18+ / 24+; the repo runs node 26).
@@ -265,7 +265,7 @@ export const APP_CSS = "src/app.css";
  * @typedef {{ type: "text" | "expr", start: number, end: number }} Seg
  * @typedef {{ tag: number, tagName: string, name: string, nameStart: number, segs: Seg[] }} Attr
  * @typedef {{ text: string, start: number, css: boolean }} ColorRegion
- * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[] }} Model
+ * @typedef {{ file: string, kind: "svelte" | "ts" | "css", src: string, clean: string, classSources: ClassSource[], decls: Decl[], cssRules: CssRule[], userStrings: Lit[], copyStrings: Lit[], labels: Lit[], colorRegions: ColorRegion[], codeRegions: [number, number][], styleRanges: [number, number][], tagNames?: string[], tagParents?: number[], tagStarts?: number[], attrs?: Attr[], texts?: { start: number, end: number, parent: number }[], exprs?: { start: number, end: number, parent: number }[] }} Model
  * @typedef {{ rule: number, file: string, line: number, col: number, message: string, term?: string }} Violation
  * @typedef {(offset: number, message: string, term?: string) => void} Report
  * @typedef {(file: string, offset: number, message: string, term?: string) => void} RepoReport
@@ -824,6 +824,8 @@ export function buildModel(file, src) {
   m.tagParents = p.parents;
   m.tagStarts = p.tagStarts;
   m.attrs = p.attrs;
+  m.texts = p.texts;
+  m.exprs = p.exprs;
   const scriptJs = newJsOut();
   /** @type {[number, number][]} */
   const comments = [...p.htmlComments, ...p.markupJs.comments];
@@ -1080,8 +1082,8 @@ function isCodeShapedSnake(text, at, word) {
  * @param {string} src @param {number} offset
  */
 function inErrorCall(src, offset) {
-  const lineStart = src.lastIndexOf("\n", offset - 1) + 1;
-  return /\bError\([^;]*$/.test(src.slice(lineStart, offset));
+  const windowStart = Math.max(0, offset - 120);
+  return /\bError\([^;]*$/.test(src.slice(windowStart, offset));
 }
 
 /** `onTools={() => ...}`, `onclick={...}`: a handler is code (and `only` is not one). */
@@ -2003,6 +2005,167 @@ export const RULES = [
       }
     },
   },
+  {
+    id: 21,
+    name: "icon-button-label",
+    summary: "icon-only or symbol-only <button> without aria-label or aria-labelledby",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const names = m.tagNames ?? [];
+      const parents = m.tagParents ?? [];
+      const starts = m.tagStarts ?? [];
+      /** @type {Map<number, Attr[]>} */
+      const attrsByTag = new Map();
+      for (const a of m.attrs ?? []) {
+        const list = attrsByTag.get(a.tag);
+        if (list) list.push(a);
+        else attrsByTag.set(a.tag, [a]);
+      }
+      /** @type {Set<number>} */
+      const hasReadable = new Set();
+      /** @param {number} tag */
+      const markAncestors = (tag) => {
+        for (let cur = tag; cur >= 0 && !hasReadable.has(cur); cur = parents[cur] ?? -1) hasReadable.add(cur);
+      };
+      for (const t of m.texts ?? []) {
+        if (t.parent >= 0 && /[A-Za-z0-9]/.test(m.clean.slice(t.start, t.end))) markAncestors(t.parent);
+      }
+      for (const e of m.exprs ?? []) {
+        if (e.parent >= 0 && !/^\s*[#:/]/.test(m.clean.slice(e.start, e.end))) markAncestors(e.parent);
+      }
+      for (const a of m.attrs ?? []) {
+        if ((a.name === "alt" || a.name === "aria-label" || a.name === "aria-labelledby") && a.segs.some((s) => m.clean.slice(s.start, s.end).trim() !== "")) {
+          markAncestors(a.tag);
+        }
+      }
+      for (let i = 0; i < names.length; i++) {
+        if (names[i] !== "button") continue;
+        const attrs = attrsByTag.get(i) ?? [];
+        if (attrs.some((a) => a.name === "aria-label" || a.name === "aria-labelledby" || a.name === "{}")) continue;
+        if (hasReadable.has(i)) continue;
+        report(starts[i] ?? 0, "<button> with only icons or symbols must declare aria-label or aria-labelledby");
+      }
+    },
+  },
+  {
+    id: 22,
+    name: "clickable-table-row",
+    summary: "clickable <tr> with onclick missing tabindex or onkeydown",
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const names = m.tagNames ?? [];
+      const parents = m.tagParents ?? [];
+      const starts = m.tagStarts ?? [];
+      /** @type {Map<number, Attr[]>} */
+      const attrsByTag = new Map();
+      for (const a of m.attrs ?? []) {
+        const list = attrsByTag.get(a.tag);
+        if (list) list.push(a);
+        else attrsByTag.set(a.tag, [a]);
+      }
+      /** @type {Set<number>} */
+      const hasInteractiveChild = new Set();
+      for (let i = 0; i < names.length; i++) {
+        if (names[i] === "button" || names[i] === "a") {
+          for (let cur = parents[i] ?? -1; cur >= 0; cur = parents[cur] ?? -1) {
+            if (names[cur] === "tr") hasInteractiveChild.add(cur);
+          }
+        }
+      }
+      for (let i = 0; i < names.length; i++) {
+        if (names[i] !== "tr") continue;
+        const attrs = attrsByTag.get(i) ?? [];
+        if (!attrs.some((a) => a.name === "onclick" || a.name === "on:click")) continue;
+        if (attrs.some((a) => a.name === "{}")) continue;
+        if (hasInteractiveChild.has(i)) continue;
+        const hasTabindex = attrs.some((a) => a.name === "tabindex");
+        const hasKeydown = attrs.some((a) => a.name === "onkeydown" || a.name === "on:keydown");
+        if (!hasTabindex || !hasKeydown) {
+          const missing = [!hasTabindex ? "tabindex" : "", !hasKeydown ? "onkeydown" : ""].filter(Boolean).join(" and ");
+          report(starts[i] ?? 0, `clickable <tr> with onclick is missing ${missing}: add tabindex="0" and onkeydown for Enter/Space, or place a <button> in a cell`);
+        }
+      }
+    },
+  },
+  {
+    id: 23,
+    name: "error-banner-role",
+    summary: 'inline error banner missing role="alert", role="status", or aria-live',
+    svelte: true,
+    ts: false,
+    css: false,
+    run(m, report) {
+      const names = m.tagNames ?? [];
+      const parents = m.tagParents ?? [];
+      const starts = m.tagStarts ?? [];
+      /** @type {Map<number, Attr[]>} */
+      const attrsByTag = new Map();
+      for (const a of m.attrs ?? []) {
+        const list = attrsByTag.get(a.tag);
+        if (list) list.push(a);
+        else attrsByTag.set(a.tag, [a]);
+      }
+      /** @type {Map<number, Set<string>>} */
+      const classesByTag = new Map();
+      for (const cs of m.classSources) {
+        if (cs.tag < 0) continue;
+        let set = classesByTag.get(cs.tag);
+        if (!set) {
+          set = new Set();
+          classesByTag.set(cs.tag, set);
+        }
+        for (const t of cs.tokens) set.add(t.util);
+      }
+      /** @param {number} tag */
+      const hasLiveSemantics = (tag) => {
+        for (let cur = tag; cur >= 0; cur = parents[cur] ?? -1) {
+          const attrs = attrsByTag.get(cur) ?? [];
+          for (const a of attrs) {
+            if (a.name === "aria-live" || a.name === "{}") return true;
+            if (a.name === "role") {
+              const val = a.segs.map((s) => m.clean.slice(s.start, s.end)).join("");
+              if (/\b(?:alert|status)\b/.test(val)) return true;
+            }
+          }
+        }
+        return false;
+      };
+      const exprs = m.exprs ?? [];
+      const BLOCK_BANNER_TAG = /^(?:div|p|section|aside|ul)$/;
+      const DANGER_WARN_UTIL = new Set(["gp-notice", "gp-notice-danger", "gp-notice-warn", "bg-danger", "border-danger", "text-danger", "bg-warn", "border-warn", "text-warn"]);
+      let exprIdx = 0;
+      for (let i = 0; i < names.length; i++) {
+        const tagStart = starts[i] ?? 0;
+        while (exprIdx + 1 < exprs.length && exprs[exprIdx + 1].end < tagStart) exprIdx++;
+        const attrs = attrsByTag.get(i) ?? [];
+        const classes = classesByTag.get(i) ?? new Set();
+        const toneAttr = attrs.find((a) => a.name === "data-tone");
+        const toneVal = toneAttr ? toneAttr.segs.map((s) => m.clean.slice(s.start, s.end)).join("") : "";
+        const isDangerNotice = classes.has("gp-notice") && (/\bdanger\b/.test(toneVal) || classes.has("gp-notice-danger"));
+
+        let isErrorCondBanner = false;
+        if (BLOCK_BANNER_TAG.test(names[i]) && [...classes].some((c) => DANGER_WARN_UTIL.has(c))) {
+          const prevExpr = exprs[exprIdx];
+          if (prevExpr && prevExpr.end < tagStart && /^\s*$/.test(m.clean.slice(prevExpr.end + 1, tagStart))) {
+            const condMatch = /^(?:#if|:else\s+if)\s+([\s\S]+)$/.exec(m.clean.slice(prevExpr.start, prevExpr.end).trim());
+            if (condMatch) {
+              const cleanedCond = condMatch[1].replace(/\b(?:stderr\w*|[\w]*[Ee]rror[Cc]ount)\b/g, "");
+              if (/\b(?:err|[\w$.]*(?:[Ee]rror\w*|[Ff]ailure\w*))\b/.test(cleanedCond)) {
+                isErrorCondBanner = true;
+              }
+            }
+          }
+        }
+        if ((isDangerNotice || isErrorCondBanner) && !hasLiveSemantics(i)) {
+          report(tagStart, 'inline error banner must declare role="alert", role="status", or aria-live (use aria-live="off" if a toast already announces it)');
+        }
+      }
+    },
+  },
 ];
 
 // ---------------------------------------------------------------------------
@@ -2572,7 +2735,7 @@ function git(root, args) {
 export function usage() {
   return formatUsage({
     name: "design-lint",
-    summary: "Check UI_RULES section 1 (rules 1-20) against a per-rule, per-file baseline that may only go down.",
+    summary: "Check UI_RULES section 1 and accessibility rules (rules 1-23) against a per-rule, per-file baseline that may only go down.",
     flags: [
       { flag: "--baseline", description: "write scripts/design-lint.baseline.json from the current tree and HEAD" },
       { flag: "--allow-dirty", description: "with --baseline: accept uncommitted changes under src/" },
