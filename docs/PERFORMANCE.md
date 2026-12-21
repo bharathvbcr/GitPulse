@@ -1225,13 +1225,20 @@ only where a row lists `git_processes`.
 <!-- perf-table:start committed-baselines -->
 | Runner class | OS / Arch | Benches | Total rows | Sample commit(s) | Smoke? |
 | --- | --- | ---: | ---: | --- | --- |
-| `linux-x86_64` | `linux/x86_64` | 21 | 205 | `20ffb148` | smoke (N=3) |
+| `dedicated-macos-aarch64` | `macos/aarch64` | 33 | 290 | `011ac9a2`, `62bb6e0b`, `20ffb148`, `c462eda6`, … | full |
+| `linux-x86_64` | `linux/x86_64` | 32 | 279 | `20ffb148`, `62bb6e0b` | smoke (N=3) |
 | `local-linux-x86_64` | `linux/x86_64` | 1 | 6 | `a3153b26` | smoke (N=3) |
 | `local-macos-aarch64` | `macos/aarch64` | 14 | 103 | `011ac9a2`, `c462eda6`, `43f54d7f`, `920c25c3` | full |
-| `macos-latest` | `macos/aarch64` | 6 | 87 | `20ffb148` | smoke (N=3), counter-only |
+| `macos-latest` | `macos/aarch64` | 33 | 290 | `20ffb148`, `62bb6e0b` | smoke (N=3), counter-only |
 
 | Host class | Mode | Commit | Bench | Row | min-of-N | Counters |
 | --- | --- | --- | --- | --- | ---: | --- |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_diff` | `lane_solver linear 100k` | 34.51 ms | connections=99999, merges=0, rows=100000, width=1 |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_diff` | `lane_solver merge-heavy 100k` | 22.94 ms | connections=83000, merges=16600, rows=99601, width=4 |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `assemble 100k` | 57.94 ms | connections=108332, rows=100000 |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `serialize 100k` | 28.20 ms | payload_bytes=52395766, rows=100000 |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `graph_window` | `decode 100k` | 137.45 ms | payload_bytes=52395766 |
+| `dedicated-macos-aarch64` | full (N=7) | `43f54d7f` | `commit_graph_history` | `window 100k graph-on shipped: one cold walk (read and parse)` | 606.00 ms | rows=100001 |
 | `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_diff` | `lane_solver linear 100k` | 203.55 ms | connections=99999, merges=0, rows=100000, width=1 |
 | `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_diff` | `lane_solver merge-heavy 100k` | 184.51 ms | connections=83000, merges=16600, rows=99601, width=4 |
 | `linux-x86_64` | smoke (N=3) | `20ffb148` | `graph_window` | `assemble 100k` | 237.83 ms | connections=108332, rows=100000 |

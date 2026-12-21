@@ -85,7 +85,7 @@
   // changed; this says which conversation changed it, and whether it is
   // still at it, so a file is not discarded or committed from under an agent.
   onMount(() => {
-    void maviStore.init().catch(() => {});
+    void maviStore.initMetadata().catch(() => {});
   });
   let agentEdits = $derived($currentRepoPath ? maviStore.touchedIn($currentRepoPath) : []);
   let agentThreads = $derived.by(() => {

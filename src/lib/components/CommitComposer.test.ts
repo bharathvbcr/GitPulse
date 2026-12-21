@@ -4,9 +4,13 @@
 import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { describe, expect, it } from "vitest";
+import { beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import CommitComposer from "./CommitComposer.svelte";
+import { preloadMountForTests } from "./LazyMount.svelte";
+import { loadAgentCommitMenu } from "./lazyLoaders";
+
+beforeAll(() => preloadMountForTests(loadAgentCommitMenu));
 
 const source = readFileSync(
   join(dirname(fileURLToPath(import.meta.url)), "CommitComposer.svelte"),
@@ -203,7 +207,8 @@ describe("CommitComposer", () => {
 
     const footer = source.slice(source.indexOf("<!-- The two toggles"));
     expect(footer).toContain("void handleCommit()");
-    expect(footer).toMatch(/<AgentCommitMenu segment\b/);
+    expect(footer).toContain("load={loadAgentCommitMenu}");
+    expect(footer).toMatch(/props=\{\{[^}]*segment:\s*true/);
     expect(footer).not.toContain("compact={true}");
 
     const menuSource = readFileSync(
@@ -269,13 +274,23 @@ describe("CommitComposer", () => {
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
 
-  it("allows empty messages when amending and guards trailer-only amend drafts", () => {
-    expect(source).toContain("(!commitMessage.trim() && !isAmending)");
-    expect(source).toContain("if (!message && !isAmending) return;");
+  it("allows empty messages when amending or targeting fixup/squash and guards trailer-only amend drafts", () => {
+    expect(source).toContain("(!commitMessage.trim() && !isAmending && commitTarget === null)");
+    expect(source).toContain("if (!message && !isAmending && activeTarget === null) return;");
     expect(source).toContain("isTrailerOnlyAmend");
     expect(source).toContain("Keep existing message (--no-edit), or type a new message");
     expect(source).toContain('data-testid="amend-no-edit-hint"');
     expect(source).toContain('data-testid="amend-trailer-only-warning"');
+  });
+
+  it("renders a dismissible fixup/squash target banner, disables Amend and Include unstaged while active, and clears on commit or tab switch", () => {
+    expect(source).toContain('data-testid="commit-target-banner"');
+    expect(source).toContain('data-testid="commit-target-dismiss"');
+    expect(source).toContain("disabled={commitTarget !== null}");
+    expect(source).toContain("disabled={isAmending || commitTarget !== null}");
+    expect(source).toContain("repoStore.setCommitTarget(null)");
+    expect(source).toContain("{ fixupTarget: activeTarget.commitId }");
+    expect(source).toContain("{ squashTarget: activeTarget.commitId }");
   });
 
   it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {

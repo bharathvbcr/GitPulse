@@ -27,6 +27,107 @@ export function seedRebasePlan(commits: readonly RebaseRangeCommit[]): PlannerIt
   return commits.map((c) => ({ id: c.id, action: "Pick", summary: c.summary }));
 }
 
+interface ParsedAutosquashPrefix {
+  action: "Fixup" | "Squash";
+  /** Candidate target texts from most-stripped (base subject) to immediate remainder. */
+  targets: string[];
+}
+
+const AUTOSQUASH_PREFIX_RE = /^\s*(fixup|squash)!\s+/i;
+const HEX_OID_PREFIX_RE = /^[0-9a-f]{4,40}$/i;
+
+function parseAutosquashPrefix(summary: string): ParsedAutosquashPrefix | null {
+  const firstMatch = AUTOSQUASH_PREFIX_RE.exec(summary);
+  if (!firstMatch) return null;
+
+  const action: "Fixup" | "Squash" =
+    firstMatch[1].toLowerCase() === "fixup" ? "Fixup" : "Squash";
+
+  const remainders: string[] = [];
+  let rest = summary.slice(firstMatch[0].length);
+  while (rest.length > 0) {
+    const trimmed = rest.trimStart();
+    if (!trimmed) break;
+    remainders.push(trimmed);
+    const nested = AUTOSQUASH_PREFIX_RE.exec(trimmed);
+    if (!nested) break;
+    rest = trimmed.slice(nested[0].length);
+  }
+
+  if (remainders.length === 0) return null;
+  // Prefer the most-stripped target (base subject) first, falling back to
+  // intermediate chained remainders if an earlier unmatched prefixed commit is the target.
+  remainders.reverse();
+  return { action, targets: remainders };
+}
+
+function matchesTarget(candidate: PlannerItem, target: string): boolean {
+  if (candidate.summary === target || candidate.summary.startsWith(target)) {
+    return true;
+  }
+  if (HEX_OID_PREFIX_RE.test(target) && candidate.id.toLowerCase().startsWith(target.toLowerCase())) {
+    return true;
+  }
+  return false;
+}
+
+/**
+ * Reorders `fixup!` and `squash!` commits directly after their matching target
+ * commit (and any earlier folded commits for that target) and marks their
+ * action as `Fixup` or `Squash`. Supports chained prefixes (e.g.
+ * `fixup! fixup! subject` or `squash! fixup! subject`) and OID prefix targets.
+ * Unmatched prefixed commits remain in place as `Pick` so `rebasePlanProblem`
+ * stays valid.
+ */
+export function autosquashRebasePlan(items: readonly PlannerItem[]): PlannerItem[] {
+  const roots: PlannerItem[] = [];
+  const foldedByRoot = new Map<string, PlannerItem[]>();
+
+  for (const item of items) {
+    const parsed = parseAutosquashPrefix(item.summary);
+    if (!parsed) {
+      roots.push({ ...item });
+      continue;
+    }
+
+    let matchedRoot: PlannerItem | undefined;
+    for (const target of parsed.targets) {
+      for (let i = 0; i < roots.length; i++) {
+        if (matchesTarget(roots[i], target)) {
+          matchedRoot = roots[i];
+          break;
+        }
+      }
+      if (matchedRoot) break;
+    }
+
+    if (!matchedRoot) {
+      roots.push({ ...item, action: "Pick" });
+      continue;
+    }
+
+    let bucket = foldedByRoot.get(matchedRoot.id);
+    if (!bucket) {
+      bucket = [];
+      foldedByRoot.set(matchedRoot.id, bucket);
+    }
+    bucket.push({ ...item, action: parsed.action });
+  }
+
+  const result: PlannerItem[] = [];
+  for (const root of roots) {
+    result.push(root);
+    const folded = foldedByRoot.get(root.id);
+    if (folded) {
+      for (const child of folded) {
+        result.push(child);
+      }
+    }
+  }
+
+  return result;
+}
+
 /**
  * Why a plan cannot run, or null when it can. A squash or fixup folds into the
  * nearest kept commit before it; a dropped commit is not one. With only drops

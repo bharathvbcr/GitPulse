@@ -118,7 +118,7 @@ describe("shell widget readiness gating before cmd_main_ready", () => {
     expect(budgetPos).toBeGreaterThan(gatePos);
   });
 
-  it("gates MaviBridge loadSessionAlerts, getNotificationSettings, and childTabs.start behind deferUntilMainReadyIdle", () => {
+  it("gates MaviBridge bootCoordinator.ensureNotificationConfig, maviStore.initMetadata, and childTabs.start behind deferUntilMainReadyIdle", () => {
     const src = read("src", "lib", "components", "mavi", "MaviBridge.svelte");
     const { warnings } = compile(src, { generate: "client", filename: "MaviBridge.svelte" });
     expect(warnings.filter((w) => w.code !== "css-unused-selector")).toEqual([]);
@@ -129,9 +129,11 @@ describe("shell widget readiness gating before cmd_main_ready", () => {
     const firstMount = src.slice(firstMountStart, firstMountEnd);
     const gate1 = firstMount.indexOf("deferUntilMainReadyIdle(");
     expect(gate1).toBeGreaterThan(-1);
-    expect(firstMount.indexOf("loadSessionAlerts()")).toBeGreaterThan(gate1);
-    expect(firstMount.indexOf("getNotificationSettings()")).toBeGreaterThan(gate1);
-    expect(firstMount.indexOf("maviStore")).toBeGreaterThan(gate1);
+    expect(firstMount.indexOf("bootCoordinator")).toBeGreaterThan(gate1);
+    expect(firstMount.indexOf("ensureNotificationConfig()")).toBeGreaterThan(gate1);
+    expect(firstMount.indexOf("initMetadata()")).toBeGreaterThan(gate1);
+    expect(firstMount).not.toContain("loadSessionAlerts()");
+    expect(firstMount).not.toContain("getNotificationSettings()");
 
     const childMountStart = src.indexOf("// A terminal tab the agent started");
     const childMountEnd = src.indexOf("function onScreen", childMountStart);

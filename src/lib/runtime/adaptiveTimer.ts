@@ -10,8 +10,8 @@ import {
   addForegroundListener,
   readBackgroundDocument,
   removeForegroundListener,
-} from "./foreground";
-import { decideCadence, readEventLoopDelay } from "./loadCadence";
+} from "./foreground.ts";
+import { decideCadence, readEventLoopDelay } from "./loadCadence.ts";
 
 export interface AdaptiveHost {
   setTimeout(handler: () => void, ms: number): unknown;

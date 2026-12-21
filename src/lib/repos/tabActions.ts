@@ -118,7 +118,13 @@ export interface TabActionsDeps {
   hydration: Pick<
     ReturnType<typeof createHydrationController>,
     "resolvePath" | "resolvedFields" | "snapshotIsFresh" | "hydrate"
-  > & Partial<Pick<ReturnType<typeof createHydrationController>, "cancelStatus" | "fetchBranchStats">>;
+  > &
+    Partial<
+      Pick<
+        ReturnType<typeof createHydrationController>,
+        "cancelStatus" | "fetchBranchStats" | "resolvePathsBatch"
+      >
+    >;
   statusPoller: Pick<
     ReturnType<typeof createStatusPoller>,
     "ensure" | "stop" | "rearm" | "resetDuration"
@@ -549,6 +555,7 @@ export function createTabActions(deps: TabActionsDeps) {
               extras.restore?.selectedBranch ?? carriedSession?.selectedBranch,
             terminalOpen: extras.restore?.terminalOpen ?? carriedSession?.terminalOpen,
             isAmending: carriedSession?.isAmending ?? false,
+            commitTarget: carriedSession?.commitTarget ?? null,
             isLoading: Boolean(resolved),
             error: resolved || extras.deferResolve
               ? null
@@ -1173,10 +1180,14 @@ export function createTabActions(deps: TabActionsDeps) {
     /**
      * Hydrates non-active tabs queued by `restoreWorkspace` (and finishes
      * active-tab secondary metadata when booted with `deferBackground: true`)
-     * after `cmd_main_ready` resolves, using bounded concurrency (`DEFAULT_FAN_OUT`).
-     * Each entry checks for tab close, active-tab promotion, or a newer workspace
-     * restore before resolving, acquiring a watch, or hydrating so promoted/closed
-     * tabs never issue duplicate IPCs.
+     * after `cmd_main_ready` resolves.
+     *
+     * Deferred background tabs are resolved first in one batched Rust IPC call
+     * (`cmd_resolve_repo_paths_batch`) so worktree family grouping is restored
+     * in a single store publish and untrusted/failed tabs are skipped before
+     * watch acquisition and bounded-concurrency (`DEFAULT_FAN_OUT`) status
+     * hydration. Each entry checks for tab close, active-tab promotion, or a
+     * newer workspace restore before resolving, acquiring a watch, or hydrating.
      */
     hydrateBackgroundTabs: async () => {
       const run = deferredHydrationRun;
@@ -1201,9 +1212,15 @@ export function createTabActions(deps: TabActionsDeps) {
       if (run !== deferredHydrationRun) return;
       const ids = [...deferredBackgroundQueue];
       deferredBackgroundQueue.clear();
-      if (ids.length === 0) return;
-      await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
-        if (run !== deferredHydrationRun) return;
+
+      // Batch-resolve all remaining deferred background tabs (including parked
+      // tabs outside the watch pool) in one Rust IPC call so worktree grouping
+      // is restored in one publish and first tab clicks never stall on resolve.
+      const toBatchResolve: Array<{ id: string; path: string; generation: number }> = [];
+      const seenResolve = new Set<string>();
+      for (const id of [...ids, ...deferredResolveIds]) {
+        if (seenResolve.has(id) || !deferredResolveIds.has(id)) continue;
+        seenResolve.add(id);
         const session = deps.getInternal().sessions[id];
         if (
           !session ||
@@ -1212,53 +1229,69 @@ export function createTabActions(deps: TabActionsDeps) {
           session.error ||
           session.trustRequired
         ) {
-          return;
+          continue;
         }
-        const { path, generation } = session;
-        await watchCoordinator.acquireWatch(id, path, false);
-        if (run !== deferredHydrationRun) return;
-        const live = deps.getInternal().sessions[id];
-        if (
-          !live ||
-          deps.getInternal().workspace.activeId === id ||
-          live.generation !== generation ||
-          live.hasHydrated ||
-          live.error ||
-          live.trustRequired
-        ) {
-          return;
-        }
-        if (watchCoordinator.hasWatch(id)) {
-          await hydration.hydrate(id, path, generation, "status");
-        } else {
-          deps.applyToSession(id, generation, { isLoading: false });
-        }
-      });
-      statusPoller.ensure();
-    },
-    hydrateDeferredTabs: async () => {
-      const run = deferredHydrationRun;
-      const secondaryId = deferredSecondaryTabId;
-      deferredSecondaryTabId = null;
-      if (secondaryId) {
-        const activeSession = deps.getInternal().sessions[secondaryId];
-        if (activeSession && !activeSession.error && !activeSession.trustRequired) {
-          await hydration.hydrate(
-            secondaryId,
-            activeSession.path,
-            activeSession.generation,
-            "metadata",
+        toBatchResolve.push({ id, path: session.path, generation: session.generation });
+      }
+
+      if (toBatchResolve.length > 0 && hydration.resolvePathsBatch) {
+        try {
+          const results = await hydration.resolvePathsBatch(
+            toBatchResolve.map((entry) => entry.path),
           );
-          void hydration.fetchBranchStats?.(
-            secondaryId,
-            activeSession.path,
-            activeSession.generation,
-          );
+          if (run !== deferredHydrationRun) return;
+          if (Array.isArray(results)) {
+            const releaseBatch = deps.holdPublish();
+            try {
+              for (let i = 0; i < toBatchResolve.length; i += 1) {
+                const entry = toBatchResolve[i]!;
+                const item = results[i];
+                if (!item || !deferredResolveIds.has(entry.id)) continue;
+                const live = deps.getInternal().sessions[entry.id];
+                if (!live || live.generation !== entry.generation) continue;
+                deferredResolveIds.delete(entry.id);
+                if (item.ok && item.resolved) {
+                  const fields = hydration.resolvedFields(entry.id, item.resolved);
+                  deps.applyToSession(entry.id, live.generation, {
+                    ...fields,
+                    error: null,
+                    trustRequired: false,
+                  });
+                  const tab = deps
+                    .getInternal()
+                    .workspace.tabs.find((t) => t.id === entry.id);
+                  placeBesideFamily(
+                    entry.id,
+                    item.resolved.common_dir,
+                    Boolean(tab?.group),
+                    false,
+                  );
+                } else {
+                  const refused = item.errorKind === "repository_trust_required";
+                  const message = item.error
+                    ? describeError(
+                        { kind: item.errorKind ?? "unclassified", message: item.error },
+                        "repo",
+                      )
+                    : "Repository is unavailable";
+                  deps.applyToSession(entry.id, live.generation, {
+                    isLoading: false,
+                    error: message,
+                    trustRequired: refused,
+                  });
+                }
+              }
+            } finally {
+              releaseBatch();
+            }
+          }
+        } catch {
+          // Leave unresolved ids in `deferredResolveIds` so tab activation or a
+          // later pass can still resolve them individually.
         }
       }
+
       if (run !== deferredHydrationRun) return;
-      const ids = [...deferredBackgroundQueue];
-      deferredBackgroundQueue.clear();
       if (ids.length === 0) return;
       await mapItems(ids, DEFAULT_FAN_OUT, async (id) => {
         if (run !== deferredHydrationRun) return;

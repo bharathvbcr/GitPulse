@@ -46,20 +46,25 @@ pub use csr::{
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
     AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
-    DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts,
-    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
-    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness,
-    ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus,
-    StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
-    StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
-    StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
-    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
-    WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    DeadFilter, DeadPage, DeltaGenerationPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
+    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
+    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
+    PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
+    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
+    SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
+    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
+    StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
+    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
+    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};
+#[cfg(feature = "parse")]
+pub use db::{
+    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
+    serialize_delta_usage_json,
+};
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
@@ -69,8 +74,8 @@ pub use edge_index::{
 #[cfg(feature = "parse")]
 pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
-    extract_selective_for_generation, extract_tree_cached, extract_tree_cached_with_report,
-    load_cached_extractions_by_hash,
+    extract_selective_for_generation, extract_selective_from_sources, extract_tree_cached,
+    extract_tree_cached_with_report, load_cached_extractions_by_hash,
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;

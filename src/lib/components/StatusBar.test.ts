@@ -8,7 +8,7 @@ import { afterEach, beforeAll, describe, expect, it } from "vitest";
 import { render } from "svelte/server";
 import StatusBar from "./StatusBar.svelte";
 import { preloadMountForTests } from "./LazyMount.svelte";
-import { loadHostLoadSegment } from "./lazyLoaders";
+import { loadHarnessBadge, loadHostLoadSegment } from "./lazyLoaders";
 import { interfaceStore } from "../stores/interfaceStore";
 import { hostLoadStatusFixture } from "../../../harness/hostLoadFixture";
 import {
@@ -29,10 +29,15 @@ const badgeSource = readFileSync(
 
 const bar = () => render(StatusBar).body;
 
-// The host-load strip is loaded, not imported (it is kept out of the entry
-// chunk), and a server render never runs the effect that loads it. Preloading
-// puts the bar in the state the app reaches once the chunk lands.
-beforeAll(() => preloadMountForTests(loadHostLoadSegment));
+// The host-load strip and Manvi badge are loaded, not imported (kept out of the
+// entry chunk), and a server render never runs the effect that loads them.
+// Preloading puts the bar in the state the app reaches once the chunks land.
+beforeAll(async () => {
+  await Promise.all([
+    preloadMountForTests(loadHostLoadSegment),
+    preloadMountForTests(loadHarnessBadge),
+  ]);
+});
 
 describe("StatusBar", () => {
   it("loads the host-load strip through LazyMount, only on the repository surface", () => {
@@ -76,7 +81,8 @@ describe("StatusBar", () => {
       expect(body, mode).toContain('data-variant="full"');
       expect(body, mode).toContain("data-manvi-chip");
     }
-    expect(source).toContain('<HarnessBadge variant="full" />');
+    expect(source).toContain('load={loadHarnessBadge}');
+    expect(source).toContain('props={{ variant: "full" }}');
     expect(badgeSource).toContain('place: variant === "full" ? ("above" as const)');
   });
 

@@ -194,14 +194,27 @@ fn innermost<'a, 'b>(candidates: &[&'b LineSpan<'a>]) -> Vec<&'b LineSpan<'a>> {
         .collect()
 }
 
-/// Intersects `--unified=0` diff hunks with innermost indexed symbol line spans.
-/// Returns `None` when any hunk lies outside indexed symbol spans (such as top-level
-/// imports or unparsed headers), signalling the caller to fall back to file-wide marking.
-pub fn resolve_hunk_touched_symbols<'a>(
+/// Structured result of intersecting `--unified=0` diff hunks with indexed symbol spans.
+///
+/// Distinguishes unparsed diff headers (`has_unparsed`, requiring fail-closed file-wide
+/// fallback) from hunks that fall partially or completely outside indexed symbol spans
+/// (`has_outside_span`, such as imports or newly added top-level symbols) while still
+/// returning all innermost symbols overlapped by any hunk in `matched`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct HunkSymbolResolution<'a> {
+    pub matched: Vec<&'a StoredSymbol>,
+    pub has_outside_span: bool,
+    pub has_unparsed: bool,
+}
+
+/// Intersects `--unified=0` diff hunks with innermost indexed symbol line spans,
+/// returning matched symbols alongside flags for outside-span and unparsed hunks.
+pub fn resolve_hunk_touched_symbols_detailed<'a>(
     base_source: &str,
     symbols: &'a [StoredSymbol],
     hunks: &[OldSideHunk],
-) -> Option<Vec<&'a StoredSymbol>> {
+) -> HunkSymbolResolution<'a> {
+    let has_unparsed = hunks.iter().any(|h| matches!(h, OldSideHunk::Unparsed));
     let spans: Vec<LineSpan<'a>> = symbols
         .iter()
         .filter(|s| !s.kind.eq_ignore_ascii_case("file"))
@@ -223,7 +236,11 @@ pub fn resolve_hunk_touched_symbols<'a>(
         .collect();
 
     if spans.is_empty() {
-        return None;
+        return HunkSymbolResolution {
+            matched: Vec::new(),
+            has_outside_span: true,
+            has_unparsed,
+        };
     }
 
     let mut bounds: Vec<u32> = spans
@@ -251,6 +268,7 @@ pub fn resolve_hunk_touched_symbols<'a>(
         .map(|(i, s)| (s as *const StoredSymbol, i))
         .collect();
 
+    let mut has_outside_span = false;
     for hunk in hunks {
         match *hunk {
             OldSideHunk::Modified(range) => {
@@ -264,7 +282,7 @@ pub fn resolve_hunk_touched_symbols<'a>(
                     touched.extend(owners.iter().copied());
                 }
                 if covered != u64::from(range.end - range.start) + 1 {
-                    return None;
+                    has_outside_span = true;
                 }
                 for s in touched {
                     if let Some(&idx) = ptr_to_idx.get(&(s.symbol as *const StoredSymbol)) {
@@ -279,83 +297,158 @@ pub fn resolve_hunk_touched_symbols<'a>(
                     .collect();
                 let owners = innermost(&candidates);
                 if owners.is_empty() {
-                    return None;
-                }
-                for s in owners {
-                    if let Some(&idx) = ptr_to_idx.get(&(s.symbol as *const StoredSymbol)) {
-                        touched_indices.insert(idx);
+                    has_outside_span = true;
+                } else {
+                    for s in owners {
+                        if let Some(&idx) = ptr_to_idx.get(&(s.symbol as *const StoredSymbol)) {
+                            touched_indices.insert(idx);
+                        }
                     }
                 }
             }
-            OldSideHunk::Unparsed => return None,
+            OldSideHunk::Unparsed => {}
         }
     }
 
-    Some(touched_indices.into_iter().map(|i| &symbols[i]).collect())
+    HunkSymbolResolution {
+        matched: touched_indices.into_iter().map(|i| &symbols[i]).collect(),
+        has_outside_span,
+        has_unparsed,
+    }
 }
 
-/// Filters hunk-touched symbols by comparing base and target AST `declaration_hash`
-/// and `BodySignature.exact` (`nodes >= MIN_SIGNATURE_NODES`).
-///
-/// A symbol is excluded from the dirty set ONLY when:
-/// - both `base_source` and `target_source` parse cleanly with a tree-sitter grammar,
-/// - the symbol resolves uniquely in both extractions,
-/// - both sides carry a `declaration_hash` and they match, and
-/// - both sides carry a `BodySignature` with `nodes >= MIN_SIGNATURE_NODES` and
-///   identical `exact` hashes.
-///
-/// Symbols below `MIN_SIGNATURE_NODES`, unparsed/partial files, or ambiguous
-/// matches are never suppressed (fail closed).
-#[cfg(feature = "parse")]
-pub fn filter_semantically_unchanged_symbols<'a>(
-    rel_path: &str,
+/// Intersects `--unified=0` diff hunks with innermost indexed symbol line spans.
+/// Returns `None` when any hunk lies outside indexed symbol spans (such as top-level
+/// imports or unparsed headers), signalling the caller to fall back to file-wide marking.
+pub fn resolve_hunk_touched_symbols<'a>(
     base_source: &str,
-    target_source: &str,
+    symbols: &'a [StoredSymbol],
+    hunks: &[OldSideHunk],
+) -> Option<Vec<&'a StoredSymbol>> {
+    let resolution = resolve_hunk_touched_symbols_detailed(base_source, symbols, hunks);
+    if resolution.has_unparsed || resolution.has_outside_span {
+        None
+    } else {
+        Some(resolution.matched)
+    }
+}
+
+#[cfg(feature = "parse")]
+pub(crate) fn is_clean_tree_sitter_pair(base_ext: &Extraction, target_ext: &Extraction) -> bool {
+    use devmap_extract::model::{ExtractionEngine, ParseOutcome};
+    matches!(base_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(target_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
+        && matches!(target_ext.engine, ExtractionEngine::TreeSitter { .. })
+}
+
+/// Returns `true` when `target_ext` removed an import (or a named binding from an import)
+/// that was present in `base_ext`.
+///
+/// Removing a file-scope import alters the lexical resolution environment for every symbol
+/// in the file, so a concurrent PR editing any symbol in that file can introduce a reference
+/// to the removed import. Callers fail closed to file-wide dirty marking when this is `true`.
+#[cfg(feature = "parse")]
+pub(crate) fn has_removed_import(base_ext: &Extraction, target_ext: &Extraction) -> bool {
+    if base_ext.imports.is_empty() {
+        return false;
+    }
+    let target_specs: HashSet<&str> = target_ext
+        .imports
+        .iter()
+        .map(|i| i.module_specifier.as_str())
+        .collect();
+    if base_ext.imports.iter().any(|i| {
+        !i.module_specifier.is_empty() && !target_specs.contains(i.module_specifier.as_str())
+    }) {
+        return true;
+    }
+    let mut target_names: HashSet<(&str, &str)> = HashSet::new();
+    for imp in &target_ext.imports {
+        for name in &imp.imported_names {
+            target_names.insert((imp.module_specifier.as_str(), name.as_str()));
+        }
+    }
+    base_ext.imports.iter().any(|imp| {
+        !imp.module_specifier.is_empty()
+            && imp
+                .imported_names
+                .iter()
+                .any(|name| !target_names.contains(&(imp.module_specifier.as_str(), name.as_str())))
+    })
+}
+
+#[cfg(feature = "parse")]
+pub(crate) fn index_unique_extracted_symbols<'a>(
+    symbols: &'a [devmap_extract::model::ExtractedSymbol],
+) -> HashMap<&'a str, Option<&'a devmap_extract::model::ExtractedSymbol>> {
+    use devmap_extract::model::SymbolKind;
+    let mut map: HashMap<&'a str, Option<&'a devmap_extract::model::ExtractedSymbol>> =
+        HashMap::new();
+    for sym in symbols.iter().filter(|s| s.kind != SymbolKind::File) {
+        let key = if sym.qualified_name.is_empty() {
+            sym.name.as_str()
+        } else {
+            sym.qualified_name.as_str()
+        };
+        map.entry(key)
+            .and_modify(|slot| *slot = None)
+            .or_insert(Some(sym));
+    }
+    map
+}
+
+#[cfg(feature = "parse")]
+fn stored_symbol_key(row: &StoredSymbol) -> &str {
+    if row.qualified_name.is_empty() {
+        row.name.as_str()
+    } else {
+        row.qualified_name.as_str()
+    }
+}
+
+/// Returns `true` when `row`'s declaration changed between `base_map` and `target_map`,
+/// when either side has `declaration_hash == None`, when the symbol was deleted, or when
+/// the symbol key is missing or ambiguous (fail closed).
+#[cfg(feature = "parse")]
+pub(crate) fn symbol_declaration_changed(
+    row: &StoredSymbol,
+    base_map: &HashMap<&str, Option<&devmap_extract::model::ExtractedSymbol>>,
+    target_map: &HashMap<&str, Option<&devmap_extract::model::ExtractedSymbol>>,
+) -> bool {
+    let key = stored_symbol_key(row);
+    let Some(Some(b_sym)) = base_map.get(key) else {
+        return true;
+    };
+    let Some(Some(t_sym)) = target_map.get(key) else {
+        return true;
+    };
+    match (b_sym.declaration_hash, t_sym.declaration_hash) {
+        (Some(bd), Some(td)) => bd != td,
+        _ => true,
+    }
+}
+
+/// Filters hunk-touched symbols using pre-computed base and target [`Extraction`]s.
+#[cfg(feature = "parse")]
+pub(crate) fn filter_semantically_unchanged_symbols_from_extractions<'a>(
+    base_ext: &Extraction,
+    target_ext: &Extraction,
     touched: Vec<&'a StoredSymbol>,
 ) -> Vec<&'a StoredSymbol> {
     use devmap_extract::clonesig::MIN_SIGNATURE_NODES;
-    use devmap_extract::model::{ExtractedSymbol, ExtractionEngine, ParseOutcome, SymbolKind};
 
-    if touched.is_empty() || !devmap_extract::is_indexable_source(rel_path) {
+    if touched.is_empty() || !is_clean_tree_sitter_pair(base_ext, target_ext) {
         return touched;
     }
 
-    let base_ext = devmap_extract::extract_file(rel_path, base_source);
-    let target_ext = devmap_extract::extract_file(rel_path, target_source);
-    let both_clean = matches!(base_ext.parse_outcome, ParseOutcome::Clean)
-        && matches!(target_ext.parse_outcome, ParseOutcome::Clean)
-        && matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
-        && matches!(target_ext.engine, ExtractionEngine::TreeSitter { .. });
-    if !both_clean {
-        return touched;
-    }
-
-    fn index_unique(symbols: &[ExtractedSymbol]) -> HashMap<String, Option<&ExtractedSymbol>> {
-        let mut map: HashMap<String, Option<&ExtractedSymbol>> = HashMap::new();
-        for sym in symbols.iter().filter(|s| s.kind != SymbolKind::File) {
-            let key = if sym.qualified_name.is_empty() {
-                sym.name.clone()
-            } else {
-                sym.qualified_name.clone()
-            };
-            map.entry(key)
-                .and_modify(|slot| *slot = None)
-                .or_insert(Some(sym));
-        }
-        map
-    }
-
-    let base_map = index_unique(&base_ext.symbols);
-    let target_map = index_unique(&target_ext.symbols);
+    let base_map = index_unique_extracted_symbols(&base_ext.symbols);
+    let target_map = index_unique_extracted_symbols(&target_ext.symbols);
 
     touched
         .into_iter()
         .filter(|row| {
-            let key = if row.qualified_name.is_empty() {
-                row.name.as_str()
-            } else {
-                row.qualified_name.as_str()
-            };
+            let key = stored_symbol_key(row);
             let Some(Some(b_sym)) = base_map.get(key) else {
                 return true;
             };
@@ -377,6 +470,150 @@ pub fn filter_semantically_unchanged_symbols<'a>(
             !(decl_matches && body_matches)
         })
         .collect()
+}
+
+/// Resolves dirty symbols when at least one diff hunk fell outside indexed symbol spans
+/// (e.g. imports or newly added top-level symbols) and both sides parsed cleanly with
+/// tree-sitter.
+///
+/// Marks only symbols whose `declaration_hash` or `body_signature` changed, symbols
+/// removed in the target, or hunk-matched symbols that are not proven semantically
+/// unchanged (preserving fail-closed behavior for small functions touched by a hunk).
+#[cfg(feature = "parse")]
+pub(crate) fn resolve_outside_span_dirty_symbols<'a>(
+    base_source: &str,
+    target_source: &str,
+    base_ext: &Extraction,
+    target_ext: &Extraction,
+    rows: &'a [StoredSymbol],
+    hunk_matched: &[&'a StoredSymbol],
+) -> Vec<&'a StoredSymbol> {
+    use devmap_extract::clonesig::MIN_SIGNATURE_NODES;
+    use devmap_extract::model::SymbolKind;
+
+    let base_map = index_unique_extracted_symbols(&base_ext.symbols);
+    let target_map = index_unique_extracted_symbols(&target_ext.symbols);
+
+    let mut base_counts: HashMap<&str, usize> = HashMap::new();
+    for sym in base_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind != SymbolKind::File)
+    {
+        let key = if sym.qualified_name.is_empty() {
+            sym.name.as_str()
+        } else {
+            sym.qualified_name.as_str()
+        };
+        *base_counts.entry(key).or_insert(0) += 1;
+    }
+    let mut target_counts: HashMap<&str, usize> = HashMap::new();
+    for sym in target_ext
+        .symbols
+        .iter()
+        .filter(|s| s.kind != SymbolKind::File)
+    {
+        let key = if sym.qualified_name.is_empty() {
+            sym.name.as_str()
+        } else {
+            sym.qualified_name.as_str()
+        };
+        *target_counts.entry(key).or_insert(0) += 1;
+    }
+
+    let matched_ptrs: HashSet<*const StoredSymbol> = hunk_matched
+        .iter()
+        .map(|&s| s as *const StoredSymbol)
+        .collect();
+
+    rows.iter()
+        .filter(|row| !row.kind.eq_ignore_ascii_case("file"))
+        .filter(|row| {
+            let key = stored_symbol_key(row);
+            let is_hunk_matched = matched_ptrs.contains(&(*row as *const StoredSymbol));
+
+            let Some(base_slot) = base_map.get(key) else {
+                // Not in base extraction: only keep dirty if directly overlapped by a hunk.
+                return is_hunk_matched;
+            };
+            let Some(b_sym) = base_slot else {
+                // Ambiguous duplicate key in base: dirty if hunk-matched or count changed.
+                return is_hunk_matched
+                    || base_counts.get(key).copied().unwrap_or(0)
+                        != target_counts.get(key).copied().unwrap_or(0);
+            };
+            let Some(target_slot) = target_map.get(key) else {
+                // Removed in target.
+                return true;
+            };
+            let Some(t_sym) = target_slot else {
+                // Became ambiguous in target (fail closed).
+                return true;
+            };
+
+            if is_hunk_matched {
+                // Same fail-closed rule as `filter_semantically_unchanged_symbols`:
+                // only suppress when both declaration_hash and BodySignature (>= MIN_SIGNATURE_NODES) match.
+                let decl_matches = match (b_sym.declaration_hash, t_sym.declaration_hash) {
+                    (Some(bd), Some(td)) => bd == td,
+                    _ => false,
+                };
+                let body_matches = match (b_sym.body_signature, t_sym.body_signature) {
+                    (Some(bb), Some(tb))
+                        if bb.nodes >= MIN_SIGNATURE_NODES && tb.nodes >= MIN_SIGNATURE_NODES =>
+                    {
+                        bb.exact == tb.exact
+                    }
+                    _ => false,
+                };
+                return !(decl_matches && body_matches);
+            }
+
+            // Not directly overlapped by any old-side hunk: check AST declaration/body drift.
+            if b_sym.declaration_hash != t_sym.declaration_hash {
+                return true;
+            }
+            if b_sym.body_signature != t_sym.body_signature {
+                return true;
+            }
+            if b_sym.declaration_hash.is_none() || b_sym.body_signature.is_none() {
+                let b_slice = base_source.get(b_sym.span.start_byte..b_sym.span.end_byte);
+                let t_slice = target_source.get(t_sym.span.start_byte..t_sym.span.end_byte);
+                if b_slice != t_slice {
+                    return true;
+                }
+            }
+            false
+        })
+        .collect()
+}
+
+/// Filters hunk-touched symbols by comparing base and target AST `declaration_hash`
+/// and `BodySignature.exact` (`nodes >= MIN_SIGNATURE_NODES`).
+///
+/// A symbol is excluded from the dirty set ONLY when:
+/// - both `base_source` and `target_source` parse cleanly with a tree-sitter grammar,
+/// - the symbol resolves uniquely in both extractions,
+/// - both sides carry a `declaration_hash` and they match, and
+/// - both sides carry a `BodySignature` with `nodes >= MIN_SIGNATURE_NODES` and
+///   identical `exact` hashes.
+///
+/// Symbols below `MIN_SIGNATURE_NODES`, unparsed/partial files, or ambiguous
+/// matches are never suppressed (fail closed).
+#[cfg(feature = "parse")]
+pub fn filter_semantically_unchanged_symbols<'a>(
+    rel_path: &str,
+    base_source: &str,
+    target_source: &str,
+    touched: Vec<&'a StoredSymbol>,
+) -> Vec<&'a StoredSymbol> {
+    if touched.is_empty() || !devmap_extract::is_indexable_source(rel_path) {
+        return touched;
+    }
+
+    let base_ext = devmap_extract::extract_file(rel_path, base_source);
+    let target_ext = devmap_extract::extract_file(rel_path, target_source);
+    filter_semantically_unchanged_symbols_from_extractions(&base_ext, &target_ext, touched)
 }
 
 /// Without the `parse` feature, conservatively keep all hunk-touched symbols dirty.
@@ -461,11 +698,11 @@ impl<'a> CsrDigestLookup<'a> {
     }
 }
 
-fn symbol_leaf_name(name: &str) -> &str {
+pub(crate) fn symbol_leaf_name(name: &str) -> &str {
     name.rsplit(['.', ':']).next().unwrap_or(name)
 }
 
-fn delta_target_matches_symbol(callee_target: &str, sym: &SemanticSymbolRef) -> bool {
+pub(crate) fn delta_target_matches_symbol(callee_target: &str, sym: &SemanticSymbolRef) -> bool {
     if sym.qualified_name.is_empty() || sym.qualified_name == sym.file_path {
         return false;
     }
@@ -1534,5 +1771,89 @@ pub fn tiny_fn(x: i64) -> i64 {
             vec![big_sym],
         );
         assert_eq!(filtered_broken.len(), 1);
+    }
+
+    #[test]
+    fn resolve_hunk_touched_symbols_detailed_distinguishes_outside_span_and_unparsed() {
+        let base_src = "use std::fmt;\n\npub fn alpha() -> i32 {\n    1\n}\n\npub fn beta() -> i32 {\n    2\n}\n";
+        let alpha_start = base_src.find("pub fn alpha").unwrap();
+        let alpha_end = base_src[alpha_start..].find('}').unwrap() + alpha_start + 1;
+        let beta_start = base_src.find("pub fn beta").unwrap();
+        let beta_end = base_src[beta_start..].find('}').unwrap() + beta_start + 1;
+
+        let symbols = vec![
+            StoredSymbol {
+                name: "alpha".to_string(),
+                qualified_name: "alpha".to_string(),
+                kind: "Function".to_string(),
+                path: "src/lib.rs".to_string(),
+                span_start: alpha_start,
+                span_end: alpha_end,
+                is_exported: true,
+                content_hash: 0,
+            },
+            StoredSymbol {
+                name: "beta".to_string(),
+                qualified_name: "beta".to_string(),
+                kind: "Function".to_string(),
+                path: "src/lib.rs".to_string(),
+                span_start: beta_start,
+                span_end: beta_end,
+                is_exported: true,
+                content_hash: 0,
+            },
+        ];
+
+        // 1. Partial-span modified hunk (covers line 1 import + line 3 alpha header):
+        //    returns matched=[alpha], has_outside_span=true, has_unparsed=false.
+        let partial = resolve_hunk_touched_symbols_detailed(
+            base_src,
+            &symbols,
+            &[OldSideHunk::Modified(OldLineRange { start: 1, end: 3 })],
+        );
+        assert_eq!(partial.matched.len(), 1);
+        assert_eq!(partial.matched[0].name, "alpha");
+        assert!(partial.has_outside_span);
+        assert!(!partial.has_unparsed);
+        assert!(resolve_hunk_touched_symbols(
+            base_src,
+            &symbols,
+            &[OldSideHunk::Modified(OldLineRange { start: 1, end: 3 })],
+        )
+        .is_none());
+
+        // 2. Outside-span insertion (after line 1 import, plus inside beta):
+        //    returns matched=[beta], has_outside_span=true, has_unparsed=false.
+        let outside_insert = resolve_hunk_touched_symbols_detailed(
+            base_src,
+            &symbols,
+            &[
+                OldSideHunk::Insertion { after: 1 },
+                OldSideHunk::Modified(OldLineRange { start: 8, end: 8 }),
+            ],
+        );
+        assert_eq!(outside_insert.matched.len(), 1);
+        assert_eq!(outside_insert.matched[0].name, "beta");
+        assert!(outside_insert.has_outside_span);
+        assert!(!outside_insert.has_unparsed);
+
+        // 3. Pure outside-span insertion at top of file (after line 0):
+        //    returns matched=[], has_outside_span=true, has_unparsed=false.
+        let top_insert = resolve_hunk_touched_symbols_detailed(
+            base_src,
+            &symbols,
+            &[OldSideHunk::Insertion { after: 0 }],
+        );
+        assert!(top_insert.matched.is_empty());
+        assert!(top_insert.has_outside_span);
+        assert!(!top_insert.has_unparsed);
+
+        // 4. Unparsed hunk sets has_unparsed=true.
+        let unparsed =
+            resolve_hunk_touched_symbols_detailed(base_src, &symbols, &[OldSideHunk::Unparsed]);
+        assert!(unparsed.has_unparsed);
+        assert!(
+            resolve_hunk_touched_symbols(base_src, &symbols, &[OldSideHunk::Unparsed]).is_none()
+        );
     }
 }

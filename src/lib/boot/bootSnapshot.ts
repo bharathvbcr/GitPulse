@@ -38,6 +38,7 @@ export interface BootUserConfigSnapshot {
   sessionAlerts: SessionAlertSettings;
   desktopChrome: DesktopChromeSettings;
   notifications: NotificationPreferences;
+  mutedRepositoryIds: string[];
 }
 
 export interface BootSafeModeSection {

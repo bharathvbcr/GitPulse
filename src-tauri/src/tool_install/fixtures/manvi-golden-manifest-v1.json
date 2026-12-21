@@ -3,9 +3,9 @@
   "tool": "manvi",
   "version": "v0.1.0",
   "devmap_store_schema": 45,
-  "dc_store_schema": 11,
-  "workbench_schema": 19,
-  "signature": "HInyLVvbh79fwW5EZ4Lnk9t2uUJ9CPB8BJ4q63ezvJ52ydhkY+y4yWMCeJ8dlslFFR9DAm/D+YRBR2Mg/n3oCw==",
+  "dc_store_schema": 12,
+  "workbench_schema": 20,
+  "signature": "l8PyfvTBshO+j8fXIMxCVR9dGj90QyZPYjcQVA426wOjFog4oF4JO5SbhPDNLeTER2tE0yxNjU5S99Ibdm8PDg==",
   "assets": [
     {
       "target": "aarch64-apple-darwin",
