@@ -11,6 +11,7 @@
   import { popover, popoverExit } from "../ui/popover";
   import { copyText } from "../desktop/clipboard";
   import { askConfirm, askText } from "../stores/modalStore";
+  import { confirmCloseGroup, promptRenameGroup } from "../repos/groupPrompts";
   import {
     normalizeGroupName,
     type GroupHeaderItem,
@@ -246,33 +247,6 @@
     });
     if (next !== null && normalizeGroupName(next) !== null) {
       repoStore.setTabGroup(tabId, next);
-    }
-  }
-
-  async function promptRenameGroup(group: string) {
-    closeGroupMenu();
-    const next = await askText({
-      title: `Rename group "${group}"`,
-      message: "Enter a new name for this tab group:",
-      placeholder: group,
-      initialValue: group,
-      confirmLabel: "Rename",
-    });
-    if (next !== null) {
-      repoStore.renameGroup(group, next);
-    }
-  }
-
-  async function confirmCloseGroup(group: string, count: number) {
-    closeGroupMenu();
-    const confirmed = await askConfirm({
-      title: `Close group "${group}"`,
-      message: `Close all ${count} repository ${count === 1 ? "tab" : "tabs"} in "${group}"?`,
-      confirmLabel: "Close group tabs",
-      destructive: true,
-    });
-    if (confirmed) {
-      repoStore.closeGroup(group);
     }
   }
 
@@ -641,6 +615,7 @@
         onclick={() => {
           const g = groupHeader.group;
           closeGroupMenu();
+          closeGroupMenu();
           void promptRenameGroup(g);
         }}
       >
@@ -690,6 +665,7 @@
         onclick={() => {
           const g = groupHeader.group;
           const count = groupHeader.tabCount;
+          closeGroupMenu();
           closeGroupMenu();
           void confirmCloseGroup(g, count);
         }}

@@ -879,16 +879,16 @@
     if (!nextRow) return false;
     clearMultiSelection();
     repoStore.selectHistoryCommit(nextRow.id);
-    if (scrollEl) {
+    if (container) {
       const nextScrollTop = scrollTopForSteppedCommit({
         sliceStart,
         nextIndex,
         rowHeight,
-        scrollTop: scrollEl.scrollTop,
+        scrollTop: container.scrollTop,
         containerHeight,
       });
       if (nextScrollTop !== null) {
-        scrollEl.scrollTop = nextScrollTop;
+        container.scrollTop = nextScrollTop;
       }
     }
     return true;
@@ -897,7 +897,7 @@
   $effect(() => {
     if (typeof window === "undefined") return;
     const onKeymapAction = (rawEvent: Event) => {
-      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      if (rawEvent.defaultPrevented || !isSurfaceShortcutVisible(container)) return;
       const action = (rawEvent as CustomEvent<{ action?: string }>).detail?.action;
       if (action === "git.graph_next" && stepCommitSelection(1)) {
         rawEvent.preventDefault();
@@ -906,7 +906,7 @@
       }
     };
     const onKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || !isSurfaceShortcutVisible(scrollEl)) return;
+      if (event.defaultPrevented || !isSurfaceShortcutVisible(container)) return;
       const macos = isMacOS();
       if (keymapStore.getState().leaderActive || keymapStore.isLeaderTrigger(event, macos)) return;
       const target = event.target as HTMLElement | null;
