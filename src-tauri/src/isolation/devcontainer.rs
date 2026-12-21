@@ -258,9 +258,30 @@ fn has_path_traversal(source: &str) -> bool {
         .any(|segment| segment.trim() == "..")
 }
 
+/// The host path a local volume mounts through its driver options
+/// (`volume-opt=type=none,volume-opt=o=bind,volume-opt=device=/path`). Docker
+/// reads the fields as CSV, so one may be quoted; the last `device` wins there.
+fn volume_opt_device<'a>(fields: impl Iterator<Item = &'a str>) -> Option<String> {
+    let unquoted = |s: &str| s.trim().trim_matches('"').trim().to_owned();
+    fields
+        .filter_map(|field| {
+            let (key, option) = field.split_once('=')?;
+            let (name, device) = option.split_once('=')?;
+            (unquoted(key).eq_ignore_ascii_case("volume-opt")
+                && unquoted(name).eq_ignore_ascii_case("device"))
+            .then(|| unquoted(device))
+        })
+        .filter(|device| !device.is_empty())
+        .last()
+}
+
 fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
     match mount {
         MountSpec::Str(s) => {
+            // A volume with a device is a bind mount of that device by another name.
+            if let Some(device) = volume_opt_device(s.split(',')) {
+                return Some((device, Some("bind".to_owned())));
+            }
             let mut source = None;
             let mut mtype = None;
             for part in s.split(',') {
@@ -294,6 +315,21 @@ fn extract_mount_source(mount: &MountSpec) -> Option<(String, Option<String>)> {
             source.map(|src| (src, mtype))
         }
         MountSpec::Obj(map) => {
+            let options: Vec<String> = match map.get("volume-opt") {
+                Some(Value::String(option)) => option.split(',').map(str::to_owned).collect(),
+                Some(Value::Array(options)) => options
+                    .iter()
+                    .filter_map(|option| option.as_str().map(str::to_owned))
+                    .collect(),
+                _ => Vec::new(),
+            };
+            let options: Vec<String> = options
+                .iter()
+                .map(|option| format!("volume-opt={option}"))
+                .collect();
+            if let Some(device) = volume_opt_device(options.iter().map(String::as_str)) {
+                return Some((device, Some("bind".to_owned())));
+            }
             let src = map
                 .get("source")
                 .or_else(|| map.get("src"))
@@ -1188,6 +1224,48 @@ mod tests {
                 audit.findings
             );
         }
+    }
+
+    /// A local volume whose driver options name a device mounts that host path, so
+    /// it gets the answer a bind mount of the path gets.
+    #[test]
+    fn a_volume_that_binds_a_host_path_is_judged_as_that_bind_mount() {
+        let volume = |device: &str| {
+            format!(
+                "type=volume,target=/host,volume-opt=type=none,volume-opt=o=bind,volume-opt=device={device}"
+            )
+        };
+        let audits = |mount: &str, strict: bool| {
+            let quoted = serde_json::to_string(mount).unwrap();
+            [
+                format!(r#"{{ "image": "u", "runArgs": ["--mount={}"] }}"#, &quoted[1..quoted.len() - 1]),
+                format!(r#"{{ "image": "u", "runArgs": ["--mount", {quoted}] }}"#),
+                format!(r#"{{ "image": "u", "mounts": [{quoted}] }}"#),
+                format!(r#"{{ "image": "u", "workspaceMount": {quoted} }}"#),
+            ]
+            .map(|raw| evaluate_devcontainer(&parse_devcontainer_jsonc(&raw).unwrap(), strict))
+        };
+        for device in ["/", "/etc", "/var/run/docker.sock", "/home/me/.ssh"] {
+            for audit in audits(&volume(device), false) {
+                assert!(!audit.admitted, "{device}: {:?}", audit.findings);
+            }
+        }
+        let quoted_csv =
+            r#"type=volume,target=/host,"volume-opt=o=bind,ro","volume-opt=device=/etc""#;
+        for audit in audits(quoted_csv, false) {
+            assert!(!audit.admitted, "{:?}", audit.findings);
+        }
+        // An ordinary host path: a warning, or a refusal when strict, like `-v`.
+        for audit in audits(&volume("/srv/data"), false) {
+            assert!(audit.admitted && !audit.findings.is_empty(), "{:?}", audit.findings);
+        }
+        for audit in audits(&volume("/srv/data"), true) {
+            assert!(!audit.admitted, "{:?}", audit.findings);
+        }
+        let object = r#"{ "image": "u", "mounts": [{ "type": "volume", "target": "/host",
+            "volume-opt": ["type=none", "o=bind", "device=/etc"] }] }"#;
+        let audit = evaluate_devcontainer(&parse_devcontainer_jsonc(object).unwrap(), false);
+        assert!(!audit.admitted, "{:?}", audit.findings);
     }
 
     #[test]
