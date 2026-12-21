@@ -32,7 +32,7 @@ mod real_ssh_tests;
 mod runner_tests;
 
 pub use error::{Code, RunnerError, RunnerRefusal};
-pub use provision::BudgetCapConfig;
+pub use provision::{BudgetCapConfig, RunnerTransport};
 pub use registry::{Origin, Runner, Session, SessionState, SshRef};
 pub use service::{
     start_tick, AddPins, AttemptLink, RunnerService, StartRequest, TabSpec, TabTransport,

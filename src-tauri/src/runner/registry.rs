@@ -21,6 +21,7 @@
 
 use super::bundle::is_hex_oid;
 use super::provision::BudgetCapConfig;
+pub use super::provision::RunnerTransport;
 use super::ssh::{is_recorded_path, is_remote_text};
 use super::types::RunnerProbe;
 use serde::{Deserialize, Serialize};
@@ -69,7 +70,7 @@ impl Default for RunnersFile {
 pub use super::types::{Origin, SessionState};
 
 /// How ssh finds its configuration for this runner.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SshRef {
     /// `"user"`: the person's own `~/.ssh/config`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -88,6 +89,11 @@ impl SshRef {
             config_file: None,
             known_hosts_file: None,
         }
+    }
+
+    /// Empty SSH reference used by exec-backed local OCI runners.
+    pub fn none() -> Self {
+        Self::default()
     }
 }
 
@@ -218,8 +224,12 @@ pub struct Runner {
     pub label: String,
     pub added_at: i64,
     pub origin: Origin,
+    #[serde(default, skip_serializing_if = "RunnerTransport::is_ssh")]
+    pub transport: RunnerTransport,
+    #[serde(default)]
     pub ssh: SshRef,
-    /// `user@host:port` as `ssh -G` resolved it when the runner was added.
+    /// `user@host:port` as `ssh -G` resolved it when the runner was added (or
+    /// `<runtime>://<container>` for local OCI exec runners).
     pub target: String,
     #[serde(default)]
     pub provisioner: Option<ProvisionerRecord>,
@@ -422,7 +432,41 @@ fn validate(file: &RunnersFile) -> Result<(), Unusable> {
                 }
             }
         }
-        validate_ssh(&runner.ssh)?;
+        match &runner.transport {
+            RunnerTransport::Ssh => validate_ssh(&runner.ssh)?,
+            RunnerTransport::OciExec { .. } => {
+                runner
+                    .transport
+                    .container_via()
+                    .map_err(|_| unusable("a runner has an invalid OCI exec transport"))?;
+            }
+            RunnerTransport::OciRemoteExec { container, .. } => {
+                // Only a complete GitPulse-owned pin: the host must never be
+                // reached through the person's own config or known_hosts.
+                match (
+                    &runner.ssh.config,
+                    &runner.ssh.config_file,
+                    &runner.ssh.known_hosts_file,
+                ) {
+                    (None, Some(config), Some(known))
+                        if is_recorded_path(config) && is_recorded_path(known) => {}
+                    _ => {
+                        return Err(unusable(
+                            "a remote container runner has no GitPulse-owned ssh pin",
+                        ))
+                    }
+                }
+                if !super::ssh::is_container_id(container) {
+                    return Err(unusable(
+                        "a remote container runner is not pinned by its full container ID",
+                    ));
+                }
+                runner
+                    .transport
+                    .container_via()
+                    .map_err(|_| unusable("a runner has an invalid OCI exec transport"))?;
+            }
+        }
         if let Some(tools) = &runner.tools {
             for path in [&tools.git, &tools.git_receive_pack, &tools.git_upload_pack]
                 .into_iter()
@@ -605,6 +649,7 @@ mod tests {
                 label: "Mac mini".into(),
                 added_at: 1_800_000_000_000,
                 origin: Origin::User,
+                transport: RunnerTransport::Ssh,
                 ssh: SshRef::user(),
                 target: "me@192.168.1.5:22".into(),
                 provisioner: Some(ProvisionerRecord {
@@ -907,5 +952,32 @@ mod tests {
                 assert!(!key.contains(forbidden), "{key}");
             }
         }
+    }
+
+    #[test]
+    fn legacy_runners_json_without_transport_defaults_to_ssh_and_oci_exec_validates_without_ssh_refs(
+    ) {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(FILE_NAME);
+        let legacy_json = serde_json::to_value(sample()).unwrap();
+        // Ensure legacy JSON has no `transport` field.
+        assert!(legacy_json["runners"][0].get("transport").is_none());
+        std::fs::write(&path, serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        let loaded = load(Some(&path)).unwrap();
+        assert_eq!(loaded.runners[0].transport, RunnerTransport::Ssh);
+
+        // An OciExec runner validates and round-trips without ssh config/known_hosts paths.
+        let mut oci_file = sample();
+        oci_file.runners[0].ssh = SshRef::none();
+        oci_file.runners[0].transport = RunnerTransport::OciExec {
+            runtime: "podman".into(),
+            container: "waylode-devbox".into(),
+            user: Some("waylode".into()),
+            workdir: Some("/home/waylode/workspace".into()),
+        };
+        save(Some(&path), &oci_file).unwrap();
+        let reloaded = load(Some(&path)).unwrap();
+        assert_eq!(reloaded.runners[0].transport, oci_file.runners[0].transport);
+        assert_eq!(reloaded.runners[0].ssh, SshRef::none());
     }
 }
