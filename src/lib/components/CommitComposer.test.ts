@@ -269,13 +269,23 @@ describe("CommitComposer", () => {
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
   });
 
-  it("allows empty messages when amending and guards trailer-only amend drafts", () => {
-    expect(source).toContain("(!commitMessage.trim() && !isAmending)");
-    expect(source).toContain("if (!message && !isAmending) return;");
+  it("allows empty messages when amending or targeting fixup/squash and guards trailer-only amend drafts", () => {
+    expect(source).toContain("(!commitMessage.trim() && !isAmending && commitTarget === null)");
+    expect(source).toContain("if (!message && !isAmending && activeTarget === null) return;");
     expect(source).toContain("isTrailerOnlyAmend");
     expect(source).toContain("Keep existing message (--no-edit), or type a new message");
     expect(source).toContain('data-testid="amend-no-edit-hint"');
     expect(source).toContain('data-testid="amend-trailer-only-warning"');
+  });
+
+  it("renders a dismissible fixup/squash target banner, disables Amend and Include unstaged while active, and clears on commit or tab switch", () => {
+    expect(source).toContain('data-testid="commit-target-banner"');
+    expect(source).toContain('data-testid="commit-target-dismiss"');
+    expect(source).toContain("disabled={commitTarget !== null}");
+    expect(source).toContain("disabled={isAmending || commitTarget !== null}");
+    expect(source).toContain("repoStore.setCommitTarget(null)");
+    expect(source).toContain("{ fixupTarget: activeTarget.commitId }");
+    expect(source).toContain("{ squashTarget: activeTarget.commitId }");
   });
 
   it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {
