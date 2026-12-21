@@ -236,18 +236,46 @@ class MaviStore {
   #init: Promise<void> | null = null;
 
   /**
-   * Starts listening and reads what the host already runs. Idempotent; a
-   * failed start can be tried again, and every caller sees its error.
+   * Starts listening and reads host session metadata without replaying pane
+   * timelines. Idempotent; a failed start can be tried again, and every caller
+   * sees its error.
+   *
+   * Used by `MaviBridge` and background surfaces so cold launch issues zero
+   * `cmd_mavi_events` IPCs while Mavi is closed. If `viewing` is already true
+   * when metadata finishes loading, restored panes are hydrated immediately.
    */
-  init(): Promise<void> {
-    this.#init ??= this.#start().catch((error) => {
+  initMetadata(): Promise<void> {
+    this.#init ??= this.#startMetadata().catch((error) => {
       this.#init = null;
       throw error;
     });
     return this.#init;
   }
 
-  async #start(): Promise<void> {
+  /**
+   * Replays timelines for all currently restored panes on demand. Called when
+   * `MaviView` becomes visible (`setViewing(true)`) so cold start never pays
+   * for event log replay while Mavi is closed.
+   */
+  hydrateVisiblePanes(): Promise<void> {
+    const loads: Promise<void>[] = [];
+    for (const pane of this.panes) {
+      const record = pane.key ? this.record(pane.key) : undefined;
+      if (record) loads.push(this.#ensureLoaded(record));
+    }
+    return Promise.all(loads).then(() => undefined);
+  }
+
+  /**
+   * Starts metadata and replays restored panes. Kept for callers/tests that
+   * expect both steps together; passive boot callers should use `initMetadata()`.
+   */
+  async init(): Promise<void> {
+    await this.initMetadata();
+    void this.hydrateVisiblePanes();
+  }
+
+  async #startMetadata(): Promise<void> {
     if (!this.#started) {
       this.records = readThreadRecords(storage());
       const known = new Set(this.records.map((r) => r.key));
@@ -272,10 +300,9 @@ class MaviStore {
     }
     for (const summary of live) this.#onSummary(summary);
     this.#persist();
-    // Restored panes replay their threads; a load that fails says so in its pane.
-    for (const pane of this.panes) {
-      const record = pane.key ? this.record(pane.key) : undefined;
-      if (record) void this.#ensureLoaded(record);
+    // If Mavi is already on screen when metadata finishes, replay visible panes now.
+    if (this.viewing) {
+      void this.hydrateVisiblePanes();
     }
   }
 
@@ -1055,6 +1082,7 @@ class MaviStore {
       }
     }
     if (changed) this.#persist();
+    void this.hydrateVisiblePanes();
   }
 
   requestCompose(message: string, options: { newWorktree?: boolean } = {}): void {

@@ -1456,10 +1456,36 @@ impl WorkbenchState {
         Ok(observed.head_oid)
     }
 
+    /// Reads the profile's muted repository IDs for notification routing.
+    ///
+    /// Used by `cmd_boot_snapshot` so `MaviBridge` receives muted repository
+    /// settings in the coalesced boot payload without issuing a separate
+    /// `notifications.settings.get` IPC.
+    pub fn read_muted_repository_ids(&self) -> Result<Vec<String>, String> {
+        let result = self
+            .with_store(|store| query(store, "notifications.settings.get", r#"{"id":"profile"}"#))
+            .map_err(|err| err.message)?;
+        let raw = result
+            .get("item")
+            .and_then(|item| item.get("muted_repository_ids"))
+            .ok_or_else(|| "notification settings missing muted_repository_ids".to_string())?;
+        serde_json::from_value::<Vec<String>>(raw.clone())
+            .map_err(|err| format!("invalid muted_repository_ids: {err}"))
+    }
+
     /// Benchmark-only idle trim trigger.
     #[doc(hidden)]
     pub fn bench_trim_idle(&self) -> bool {
         self.trim_idle()
+    }
+
+    /// Integration-test constructor targeting an explicit profile database path.
+    #[doc(hidden)]
+    pub fn for_profile_path(path: &std::path::Path) -> Self {
+        Self(Arc::new(Inner {
+            path: Some(path.to_path_buf()),
+            ..Inner::default()
+        }))
     }
 }
 
