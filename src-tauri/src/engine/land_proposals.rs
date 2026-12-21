@@ -1065,6 +1065,11 @@ fn read_exact_proposal_ref(
     ref_name: &str,
 ) -> Result<Option<(String, i64)>, CommandError> {
     validate_proposal_ref(ref_name)?;
+    if let Ok(Some(gix_repo)) = crate::engine::gix_pool::open_repo(repo, "gix proposal ref") {
+        if matches!(gix_repo.try_find_reference(ref_name), Ok(None)) {
+            return Ok(None);
+        }
+    }
     let raw = git_text(
         repo,
         &[

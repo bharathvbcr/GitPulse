@@ -37,7 +37,8 @@ use crate::engine::git_cli::{
     git_captured, git_spawn_quarantined_streaming, resolve_git_common_dir, without_lazy_fetch,
 };
 use crate::engine::git_writer::{
-    apply_provenance_trailers, is_full_oid, repo_mutation_lock, CommitSessionContext, GitWriter,
+    apply_provenance_trailers_with_enabled, is_full_oid, provenance_trailers_enabled,
+    repo_mutation_lock, CommitSessionContext, GitWriter,
 };
 use crate::engine::land_proposals::{
     decide_land, inspect_merge_conflicts_in_quarantine, materialize_resolved_tree_in_quarantine,
@@ -55,7 +56,9 @@ use crate::engine::object_quarantine::{
     MAX_STREAM_RESPAWNS,
 };
 use crate::engine::process::{StreamingChild, DEFAULT_TIMEOUT};
-use crate::engine::provenance::{read_session_note, write_session_note};
+use crate::engine::provenance::{
+    read_session_note, write_session_note, SessionEpisodeNote, SESSION_NOTES_REF,
+};
 use crate::engine::sqlite_wal::{enter_wal, LEDGER_WAL_PATIENCE};
 use crate::ipc_error::CommandError;
 use crate::ledger::land_identity::{
@@ -2356,6 +2359,14 @@ impl LandQueueRegistry {
             return;
         }
         let repo = batch[0].req.repo.clone();
+        #[cfg(test)]
+        let has_test_scorer = self.devmap_scorer.is_some();
+        #[cfg(not(test))]
+        let has_test_scorer = false;
+        if !has_test_scorer && !crate::codeintel::devmap_db_path(&repo.to_string_lossy()).is_file()
+        {
+            return;
+        }
         let Ok(tip) = read_target_tip(&repo, &key.target_branch) else {
             return;
         };
@@ -4774,6 +4785,9 @@ impl LandQueueRegistry {
         let mut quarantine = QuarantineSession::open(repo, Instant::now() + DEFAULT_TIMEOUT)?;
         let mut cur = tip.to_string();
         let mut cur_tree_oid: Option<String> = None;
+        let mut identity_checked: Option<Result<(), String>> = None;
+        let mut active_hooks_checked: Option<Result<Vec<String>, String>> = None;
+        let mut trailers_enabled: Option<bool> = None;
         let mut members: Vec<usize> = Vec::new();
         let mut member_count_before: HashMap<usize, usize> = HashMap::new();
         let mut landed_as: HashMap<String, String> = HashMap::new();
@@ -4853,12 +4867,15 @@ impl LandQueueRegistry {
 
             let fast_forward = quarantine.is_ancestor(&cur, &req.source_oid)?;
             if req.squash || !fast_forward {
-                if let Err(err) = GitWriter::require_commit_identity(repo) {
+                let id_res = identity_checked.get_or_insert_with(|| {
+                    GitWriter::require_commit_identity(repo).map_err(|e| e.into_message())
+                });
+                if let Err(message) = id_res {
                     steps.push((
                         orig_idx,
                         StepResult::Fail {
                             err: LandError::PermissionDenied {
-                                message: err.into_message(),
+                                message: message.clone(),
                             },
                             tip_independent: true,
                         },
@@ -4972,8 +4989,15 @@ impl LandQueueRegistry {
                 }
             };
 
-            let effective_session = resolve_request_session(repo, req);
-            let cur_tree = quarantine.tree_of(&cur)?;
+            let effective_session = resolve_request_session_in_quarantine(repo, &quarantine, req);
+            let cur_tree = match &cur_tree_oid {
+                Some(tree) => tree.clone(),
+                None => {
+                    let tree = quarantine.tree_of(&cur)?;
+                    cur_tree_oid = Some(tree.clone());
+                    tree
+                }
+            };
             let next_cur = if !req.squash && fast_forward && step_auto_verdicts.is_empty() {
                 req.source_oid.clone()
             } else if req.squash && merged_tree == cur_tree {
@@ -4986,16 +5010,25 @@ impl LandQueueRegistry {
                 ));
                 continue;
             } else {
-                let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
-                let hooks =
-                    active_commit_hooks(repo, &mut gate).map_err(|e| LandError::Failed {
-                        message: e.into_message(),
-                    })?;
+                let hooks_res = active_hooks_checked.get_or_insert_with(|| {
+                    let mut gate = |args: &[&str]| harness_policy_gate(repo, args);
+                    active_commit_hooks(repo, &mut gate).map_err(|e| e.into_message())
+                });
+                let hooks = match hooks_res {
+                    Ok(hooks) => hooks,
+                    Err(message) => {
+                        return Err(LandError::Failed {
+                            message: message.clone(),
+                        });
+                    }
+                };
                 if !hooks.is_empty() {
                     steps.push((
                         orig_idx,
                         StepResult::Fail {
-                            err: LandError::CommitHooks { hooks },
+                            err: LandError::CommitHooks {
+                                hooks: hooks.clone(),
+                            },
                             tip_independent: false,
                         },
                     ));
@@ -5010,8 +5043,13 @@ impl LandQueueRegistry {
                     None if req.squash => format!("Merge branch '{}' (squashed)", req.branch),
                     None => format!("Merge branch '{}' into {target_branch}", req.branch),
                 };
-                let message =
-                    apply_provenance_trailers(repo, &raw_message, effective_session.as_ref());
+                let enabled = *trailers_enabled
+                    .get_or_insert_with(|| quarantine.provenance_trailers_enabled());
+                let message = apply_provenance_trailers_with_enabled(
+                    enabled,
+                    &raw_message,
+                    effective_session.as_ref(),
+                );
                 let second = if req.squash {
                     None
                 } else {
@@ -5185,11 +5223,44 @@ impl LandQueueRegistry {
     }
 }
 
+fn resolve_request_session_in_quarantine(
+    repo: &Path,
+    quarantine: &QuarantineSession,
+    req: &LandRequest,
+) -> Option<CommitSessionContext> {
+    if let Some(ref ctx) = req.session {
+        if !ctx.session_id.trim().is_empty() {
+            return Some(ctx.clone());
+        }
+    }
+    let note = match quarantine.read_session_note(&req.source_oid) {
+        Some(opt) => opt,
+        None => {
+            let repo_str = repo.to_string_lossy();
+            read_session_note(&repo_str, &req.source_oid).ok().flatten()
+        }
+    };
+    note.and_then(|note| {
+        let sid = note.session_id.trim();
+        if sid.is_empty() {
+            None
+        } else {
+            Some(CommitSessionContext {
+                session_id: sid.to_string(),
+                actor_kind: note.actor_kind,
+                transcript_path: note.transcript_path,
+                summary: note.summary,
+            })
+        }
+    })
+}
+
 /// Resolves the effective session provenance for a landing request:
 /// prefers explicit `req.session` when non-blank, otherwise falls back to a
 /// recorded `SessionEpisodeNote` on `req.source_oid` so commits authored via
 /// `waylode_worktree_commit` retain deterministic attribution across merge and
 /// squash landings (never copying `VerificationNote` per owner decision 10).
+#[allow(dead_code)]
 fn resolve_request_session(repo: &Path, req: &LandRequest) -> Option<CommitSessionContext> {
     if let Some(ref ctx) = req.session {
         if !ctx.session_id.trim().is_empty() {
@@ -6531,6 +6602,530 @@ fn map_integrate_failure(failure: IntegrateFailure) -> LandError {
     }
 }
 
+/// Upper bound on commits traversed during in-process `QuarantineSession::is_ancestor`
+/// before falling back to `git merge-base --is-ancestor` (matches `gix_pool`).
+const MAX_QUARANTINE_ANCESTOR_WALK: usize = 50_000;
+
+static LOOSE_OBJ_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug)]
+struct ResolvedCommitIdent {
+    author_name: String,
+    author_email: String,
+    committer_name: String,
+    committer_email: String,
+}
+
+/// Quarantine-aware in-process `gix` handle reading both `quarantine.path()`
+/// and `<common>/objects`, caching parsed commit headers across the batch, and
+/// writing canonical loose commit objects into `quarantine.path()`.
+struct QuarantineGix {
+    repo: gix::Repository,
+    quarantine_odb: gix::odb::Handle,
+    quarantine_dir: PathBuf,
+    commits: HashMap<gix::ObjectId, (gix::ObjectId, Vec<gix::ObjectId>)>,
+    can_write_commits: bool,
+    ident: Option<ResolvedCommitIdent>,
+    provenance_trailers: bool,
+    session_notes_tree: Option<gix::ObjectId>,
+}
+
+impl QuarantineGix {
+    fn try_open(
+        repo_path: &Path,
+        quarantine_dir: &Path,
+        common_dir: &Path,
+    ) -> Result<Option<Self>, LandError> {
+        let Some(repo) =
+            crate::engine::gix_pool::open_repo(repo_path, "gix quarantine").map_err(|e| {
+                LandError::Failed {
+                    message: e.into_message(),
+                }
+            })?
+        else {
+            return Ok(None);
+        };
+        if has_quarantine_gix_blockers(&repo, common_dir) {
+            return Ok(None);
+        }
+        let Ok(quarantine_odb) = gix::odb::at(quarantine_dir, gix::hash::Kind::Sha1) else {
+            return Ok(None);
+        };
+
+        let snapshot = repo.config_snapshot();
+        // Fail closed on any truthy or unparseable `commit.gpgsign` setting so
+        // signed repositories always fall back to `git commit-tree`.
+        let gpgsign_active = snapshot.string("commit.gpgsign").is_some()
+            && snapshot.boolean("commit.gpgsign") != Some(false);
+        let encoding_ok = match snapshot.string("i18n.commitEncoding") {
+            Some(enc) => {
+                let s = String::from_utf8_lossy(enc.as_ref());
+                let trimmed = s.trim();
+                trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("utf-8")
+                    || trimmed.eq_ignore_ascii_case("utf8")
+            }
+            None => true,
+        };
+        let ident = if !gpgsign_active && encoding_ok {
+            resolve_commit_ident_in_process(&snapshot)
+        } else {
+            None
+        };
+        let can_write_commits = !gpgsign_active && encoding_ok && ident.is_some();
+        let provenance_trailers = snapshot
+            .boolean("waylode.provenanceTrailers")
+            .unwrap_or(false);
+        let session_notes_tree = repo
+            .try_find_reference(SESSION_NOTES_REF)
+            .ok()
+            .flatten()
+            .and_then(|mut r| r.peel_to_commit().ok())
+            .and_then(|c| c.tree_id().ok().map(|id| id.detach()));
+
+        Ok(Some(Self {
+            repo,
+            quarantine_odb,
+            quarantine_dir: quarantine_dir.to_path_buf(),
+            commits: HashMap::new(),
+            can_write_commits,
+            ident,
+            provenance_trailers,
+            session_notes_tree,
+        }))
+    }
+
+    fn load_commit_meta(
+        &mut self,
+        oid: gix::ObjectId,
+    ) -> Option<(gix::ObjectId, Vec<gix::ObjectId>)> {
+        if let Some(meta) = self.commits.get(&oid) {
+            return Some(meta.clone());
+        }
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Ok(Some(data)) = self.quarantine_odb.try_find(&oid, &mut buf) {
+            if data.kind == gix::object::Kind::Commit {
+                let commit =
+                    gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1).ok()?;
+                let tree = commit.tree();
+                let parents: Vec<gix::ObjectId> = commit.parents().collect();
+                let meta = (tree, parents);
+                self.commits.insert(oid, meta.clone());
+                return Some(meta);
+            }
+            return None;
+        }
+        if let Ok(Some(obj)) = self.repo.try_find_object(oid) {
+            if obj.kind == gix::object::Kind::Commit {
+                let commit = obj.try_into_commit().ok()?;
+                let tree = commit.tree_id().ok()?.detach();
+                let parents: Vec<gix::ObjectId> =
+                    commit.parent_ids().map(|id| id.detach()).collect();
+                let meta = (tree, parents);
+                self.commits.insert(oid, meta.clone());
+                return Some(meta);
+            }
+        }
+        None
+    }
+
+    fn commit_exists(&mut self, oid_hex: &str) -> Option<bool> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("rev-parse") {
+            return None;
+        }
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        if self.commits.contains_key(&oid) {
+            return Some(true);
+        }
+        use gix::objs::Find;
+        let mut buf = Vec::new();
+        if let Ok(Some(data)) = self.quarantine_odb.try_find(&oid, &mut buf) {
+            return match data.kind {
+                gix::object::Kind::Commit => {
+                    if let Ok(commit) =
+                        gix::objs::CommitRef::from_bytes(data.data, gix::hash::Kind::Sha1)
+                    {
+                        let tree = commit.tree();
+                        let parents: Vec<gix::ObjectId> = commit.parents().collect();
+                        self.commits.insert(oid, (tree, parents));
+                    }
+                    Some(true)
+                }
+                gix::object::Kind::Tag => None,
+                _ => Some(false),
+            };
+        }
+        match self.repo.try_find_object(oid) {
+            Ok(Some(obj)) => match obj.kind {
+                gix::object::Kind::Commit => {
+                    if let Ok(commit) = obj.try_into_commit() {
+                        if let Ok(tree) = commit.tree_id() {
+                            let parents: Vec<gix::ObjectId> =
+                                commit.parent_ids().map(|id| id.detach()).collect();
+                            self.commits.insert(oid, (tree.detach(), parents));
+                        }
+                    }
+                    Some(true)
+                }
+                gix::object::Kind::Tag => None,
+                _ => Some(false),
+            },
+            Ok(None) => Some(false),
+            Err(_) => None,
+        }
+    }
+
+    fn tree_of(&mut self, oid_hex: &str) -> Option<String> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("rev-parse") {
+            return None;
+        }
+        let oid = gix::ObjectId::from_hex(oid_hex.as_bytes()).ok()?;
+        let (tree, _) = self.load_commit_meta(oid)?;
+        Some(tree.to_hex().to_string())
+    }
+
+    fn is_ancestor(&mut self, ancestor_hex: &str, descendant_hex: &str) -> Option<bool> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("merge-base") {
+            return None;
+        }
+        let ancestor = gix::ObjectId::from_hex(ancestor_hex.as_bytes()).ok()?;
+        let descendant = gix::ObjectId::from_hex(descendant_hex.as_bytes()).ok()?;
+        self.load_commit_meta(ancestor)?;
+        self.load_commit_meta(descendant)?;
+        if ancestor == descendant {
+            return Some(true);
+        }
+        let mut visited = HashSet::new();
+        let mut queue = VecDeque::new();
+        visited.insert(descendant);
+        queue.push_back(descendant);
+        while let Some(current) = queue.pop_front() {
+            let (_, parents) = self.load_commit_meta(current)?;
+            for parent in parents {
+                if parent == ancestor {
+                    return Some(true);
+                }
+                if visited.insert(parent) {
+                    if visited.len() > MAX_QUARANTINE_ANCESTOR_WALK {
+                        return None;
+                    }
+                    queue.push_back(parent);
+                }
+            }
+        }
+        Some(false)
+    }
+
+    fn commit_tree(
+        &mut self,
+        tree: &str,
+        first_parent: &str,
+        second_parent: Option<&str>,
+        message: &str,
+    ) -> Result<Option<String>, LandError> {
+        #[cfg(test)]
+        if crate::engine::process::forced_failure_matches_arg("commit-tree") {
+            return Ok(None);
+        }
+        if !self.can_write_commits {
+            return Ok(None);
+        }
+        let Some(ident) = self.ident.clone() else {
+            return Ok(None);
+        };
+        let Ok(tree_oid) = gix::ObjectId::from_hex(tree.as_bytes()) else {
+            return Ok(None);
+        };
+        let Ok(p1_oid) = gix::ObjectId::from_hex(first_parent.as_bytes()) else {
+            return Ok(None);
+        };
+        let p2_oid = match second_parent {
+            Some(s) => match gix::ObjectId::from_hex(s.as_bytes()) {
+                Ok(oid) => Some(oid),
+                Err(_) => return Ok(None),
+            },
+            None => None,
+        };
+        let now = gix::date::Time::now_local_or_utc();
+        let Some(author_time) = resolve_env_git_time("GIT_AUTHOR_DATE", now) else {
+            return Ok(None);
+        };
+        let Some(committer_time) = resolve_env_git_time("GIT_COMMITTER_DATE", now) else {
+            return Ok(None);
+        };
+
+        let mut body = Vec::with_capacity(256 + message.len());
+        let _ = writeln!(body, "tree {tree}");
+        let _ = writeln!(body, "parent {first_parent}");
+        if let Some(second) = second_parent {
+            let _ = writeln!(body, "parent {second}");
+        }
+        let _ = writeln!(
+            body,
+            "author {} <{}> {}",
+            ident.author_name,
+            ident.author_email,
+            format_git_time(author_time)
+        );
+        let _ = writeln!(
+            body,
+            "committer {} <{}> {}",
+            ident.committer_name,
+            ident.committer_email,
+            format_git_time(committer_time)
+        );
+        body.push(b'\n');
+        body.extend_from_slice(message.as_bytes());
+        if !message.is_empty() && !message.ends_with('\n') {
+            body.push(b'\n');
+        }
+
+        let header = format!("commit {}\0", body.len());
+        let mut hasher = gix::hash::hasher(gix::hash::Kind::Sha1);
+        hasher.update(header.as_bytes());
+        hasher.update(&body);
+        let oid = hasher.try_finalize().map_err(|e| LandError::Failed {
+            message: format!("commit SHA-1 hash failed: {e}"),
+        })?;
+        let oid_hex = oid.to_hex().to_string();
+
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        encoder
+            .write_all(header.as_bytes())
+            .and_then(|()| encoder.write_all(&body))
+            .map_err(|e| LandError::Failed {
+                message: format!("commit zlib compression failed: {e}"),
+            })?;
+        let compressed = encoder.finish().map_err(|e| LandError::Failed {
+            message: format!("commit zlib finish failed: {e}"),
+        })?;
+
+        write_loose_object_atomic(&self.quarantine_dir, &oid_hex, &compressed)?;
+
+        let mut parents = Vec::with_capacity(if p2_oid.is_some() { 2 } else { 1 });
+        parents.push(p1_oid);
+        if let Some(p2) = p2_oid {
+            parents.push(p2);
+        }
+        self.commits.insert(oid, (tree_oid, parents));
+        Ok(Some(oid_hex))
+    }
+
+    fn read_session_note(&self, commit_oid: &str) -> Option<Option<SessionEpisodeNote>> {
+        let Some(tree_oid) = self.session_notes_tree else {
+            return Some(None);
+        };
+        if commit_oid.len() != 40 {
+            return None;
+        }
+        let tree = self.repo.find_tree(tree_oid).ok()?;
+        let candidates = [
+            commit_oid.to_string(),
+            format!("{}/{}", &commit_oid[..2], &commit_oid[2..]),
+            format!(
+                "{}/{}/{}",
+                &commit_oid[..2],
+                &commit_oid[2..4],
+                &commit_oid[4..]
+            ),
+            format!(
+                "{}/{}/{}/{}",
+                &commit_oid[..2],
+                &commit_oid[2..4],
+                &commit_oid[4..6],
+                &commit_oid[6..]
+            ),
+        ];
+        for rel in &candidates {
+            if let Ok(Some(entry)) = tree.lookup_entry_by_path(Path::new(rel)) {
+                let obj = entry.object().ok()?;
+                let note = serde_json::from_slice::<SessionEpisodeNote>(&obj.data).ok();
+                return Some(note);
+            }
+        }
+        Some(None)
+    }
+}
+
+fn has_quarantine_gix_blockers(repo: &gix::Repository, common_dir: &Path) -> bool {
+    if repo.object_hash() != gix::hash::Kind::Sha1 {
+        return true;
+    }
+    if common_dir.join("shallow").exists() || common_dir.join("info").join("grafts").exists() {
+        return true;
+    }
+    if std::fs::read_dir(common_dir.join("refs").join("replace"))
+        .is_ok_and(|mut entries| entries.next().is_some())
+    {
+        return true;
+    }
+    if let Ok(refs) = repo.references() {
+        if let Ok(mut iter) = refs.prefixed("refs/replace/") {
+            if iter.next().is_some() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_clean_git_ident_part(s: &str) -> bool {
+    if s.is_empty() {
+        return false;
+    }
+    if s.bytes()
+        .any(|b| matches!(b, b'<' | b'>' | b'\n' | b'\r' | b'\0'))
+    {
+        return false;
+    }
+    let is_crud = |b: u8| {
+        b <= 0x20
+            || matches!(
+                b,
+                b'.' | b',' | b':' | b';' | b'<' | b'>' | b'"' | b'\\' | b'\''
+            )
+    };
+    let bytes = s.as_bytes();
+    !is_crud(bytes[0]) && !is_crud(bytes[bytes.len() - 1])
+}
+
+fn resolve_ident_field(
+    env_key: &str,
+    primary_cfg: &str,
+    fallback_cfg: &str,
+    email_env_fallback: Option<&str>,
+    snapshot: &gix::config::Snapshot<'_>,
+) -> Option<String> {
+    if let Ok(val) = std::env::var(env_key) {
+        let trimmed = val.trim();
+        return if is_clean_git_ident_part(trimmed) {
+            Some(trimmed.to_string())
+        } else {
+            None
+        };
+    }
+    let cfg_str = |key: &str| {
+        snapshot
+            .string(key)
+            .map(|v| String::from_utf8_lossy(v.as_ref()).trim().to_string())
+    };
+    if let Some(v) = cfg_str(primary_cfg).filter(|v| !v.is_empty()) {
+        return is_clean_git_ident_part(&v).then_some(v);
+    }
+    match cfg_str(fallback_cfg) {
+        Some(v) => is_clean_git_ident_part(&v).then_some(v),
+        None => email_env_fallback
+            .and_then(|k| std::env::var(k).ok())
+            .map(|v| v.trim().to_string())
+            .filter(|v| is_clean_git_ident_part(v)),
+    }
+}
+
+fn resolve_commit_ident_in_process(
+    snapshot: &gix::config::Snapshot<'_>,
+) -> Option<ResolvedCommitIdent> {
+    let author_name = resolve_ident_field(
+        "GIT_AUTHOR_NAME",
+        "author.name",
+        "user.name",
+        None,
+        snapshot,
+    )?;
+    let author_email = resolve_ident_field(
+        "GIT_AUTHOR_EMAIL",
+        "author.email",
+        "user.email",
+        Some("EMAIL"),
+        snapshot,
+    )?;
+    let committer_name = resolve_ident_field(
+        "GIT_COMMITTER_NAME",
+        "committer.name",
+        "user.name",
+        None,
+        snapshot,
+    )?;
+    let committer_email = resolve_ident_field(
+        "GIT_COMMITTER_EMAIL",
+        "committer.email",
+        "user.email",
+        Some("EMAIL"),
+        snapshot,
+    )?;
+    Some(ResolvedCommitIdent {
+        author_name,
+        author_email,
+        committer_name,
+        committer_email,
+    })
+}
+
+fn resolve_env_git_time(env_key: &str, default_now: gix::date::Time) -> Option<gix::date::Time> {
+    match std::env::var(env_key) {
+        Ok(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                gix::date::parse(trimmed, None).ok()
+            }
+        }
+        Err(std::env::VarError::NotPresent) => Some(default_now),
+        Err(std::env::VarError::NotUnicode(_)) => None,
+    }
+}
+
+fn format_git_time(time: gix::date::Time) -> String {
+    let sign = if time.offset < 0 { '-' } else { '+' };
+    let abs_mins = (time.offset / 60).unsigned_abs();
+    let hours = abs_mins / 60;
+    let mins = abs_mins % 60;
+    format!("{} {sign}{hours:02}{mins:02}", time.seconds)
+}
+
+fn write_loose_object_atomic(
+    quarantine_dir: &Path,
+    oid_hex: &str,
+    compressed: &[u8],
+) -> Result<(), LandError> {
+    let fanout_dir = quarantine_dir.join(&oid_hex[..2]);
+    std::fs::create_dir_all(&fanout_dir).map_err(|e| LandError::Failed {
+        message: format!("failed creating quarantine fanout dir: {e}"),
+    })?;
+    let final_path = fanout_dir.join(&oid_hex[2..]);
+    if final_path.exists() {
+        return Ok(());
+    }
+    let seq = LOOSE_OBJ_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp_path = fanout_dir.join(format!("tmp_obj_{}_{seq}", std::process::id()));
+    {
+        let mut file = std::fs::File::create(&tmp_path).map_err(|e| LandError::Failed {
+            message: format!("failed creating quarantine loose object temp file: {e}"),
+        })?;
+        file.write_all(compressed).map_err(|e| LandError::Failed {
+            message: format!("failed writing quarantine loose object: {e}"),
+        })?;
+    }
+    match std::fs::rename(&tmp_path, &final_path) {
+        Ok(()) => Ok(()),
+        Err(err) => {
+            let _ = std::fs::remove_file(&tmp_path);
+            if final_path.exists() {
+                Ok(())
+            } else {
+                Err(LandError::Failed {
+                    message: format!("failed installing quarantine loose object: {err}"),
+                })
+            }
+        }
+    }
+}
+
 /// Single `ObjectQuarantine` + batch-scoped `git merge-tree --stdin` stream
 /// used for one batch rebuild attempt, packing newly written objects once.
 struct QuarantineSession {
@@ -6542,6 +7137,7 @@ struct QuarantineSession {
     stream: Option<QuarantinedMergeStream>,
     respawns: usize,
     single_shot: bool,
+    gix: Option<QuarantineGix>,
 }
 
 struct QuarantinedMergeStream {
@@ -6560,11 +7156,10 @@ impl Drop for QuarantinedMergeStream {
 
 impl QuarantineSession {
     fn open(repo: &Path, deadline: Instant) -> Result<Self, LandError> {
-        let common_objects = resolve_git_common_dir(repo)
-            .map_err(|e| LandError::Failed {
-                message: e.into_message(),
-            })?
-            .join("objects");
+        let common_dir = resolve_git_common_dir(repo).map_err(|e| LandError::Failed {
+            message: e.into_message(),
+        })?;
+        let common_objects = common_dir.join("objects");
         let alternates =
             std::env::join_paths([&common_objects]).map_err(|e| LandError::Failed {
                 message: format!("alternates: {e}"),
@@ -6572,6 +7167,7 @@ impl QuarantineSession {
         let quarantine = ObjectQuarantine::new(repo).map_err(|e| LandError::Failed {
             message: e.to_string(),
         })?;
+        let gix = QuarantineGix::try_open(repo, quarantine.path(), &common_dir)?;
         Ok(Self {
             repo: repo.to_path_buf(),
             quarantine,
@@ -6581,7 +7177,31 @@ impl QuarantineSession {
             stream: None,
             respawns: 0,
             single_shot: false,
+            gix,
         })
+    }
+
+    #[cfg(test)]
+    fn uses_gix_reads(&self) -> bool {
+        self.gix.is_some()
+    }
+
+    #[cfg(test)]
+    fn uses_gix_commit_write(&self) -> bool {
+        self.gix.as_ref().is_some_and(|g| g.can_write_commits)
+    }
+
+    fn provenance_trailers_enabled(&self) -> bool {
+        match &self.gix {
+            Some(gix) => gix.provenance_trailers,
+            None => provenance_trailers_enabled(&self.repo),
+        }
+    }
+
+    fn read_session_note(&self, commit_oid: &str) -> Option<Option<SessionEpisodeNote>> {
+        self.gix
+            .as_ref()
+            .and_then(|gix| gix.read_session_note(commit_oid))
     }
 
     fn path(&self) -> &Path {
@@ -6623,7 +7243,12 @@ impl QuarantineSession {
             .collect())
     }
 
-    fn commit_exists(&self, oid: &str) -> Result<bool, LandError> {
+    fn commit_exists(&mut self, oid: &str) -> Result<bool, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(exists) = gix.commit_exists(oid) {
+                return Ok(exists);
+            }
+        }
         let spec = format!("{oid}^{{commit}}");
         let run = self
             .quarantine
@@ -6638,9 +7263,14 @@ impl QuarantineSession {
         Ok(run.success)
     }
 
-    fn is_ancestor(&self, ancestor: &str, descendant: &str) -> Result<bool, LandError> {
+    fn is_ancestor(&mut self, ancestor: &str, descendant: &str) -> Result<bool, LandError> {
         if ancestor == descendant {
             return Ok(true);
+        }
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(ans) = gix.is_ancestor(ancestor, descendant) {
+                return Ok(ans);
+            }
         }
         let run = self
             .quarantine
@@ -6664,7 +7294,12 @@ impl QuarantineSession {
         }
     }
 
-    fn tree_of(&self, oid: &str) -> Result<String, LandError> {
+    fn tree_of(&mut self, oid: &str) -> Result<String, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(tree) = gix.tree_of(oid) {
+                return Ok(tree);
+            }
+        }
         let spec = format!("{oid}^{{tree}}");
         let run = self
             .quarantine
@@ -6690,12 +7325,17 @@ impl QuarantineSession {
     }
 
     fn commit_tree(
-        &self,
+        &mut self,
         tree: &str,
         first_parent: &str,
         second_parent: Option<&str>,
         message: &str,
     ) -> Result<String, LandError> {
+        if let Some(gix) = self.gix.as_mut() {
+            if let Some(oid) = gix.commit_tree(tree, first_parent, second_parent, message)? {
+                return Ok(oid);
+            }
+        }
         let mut owned = vec![
             "commit-tree".to_string(),
             tree.to_string(),
@@ -14150,6 +14790,228 @@ qa = "require_full_suite"
                 !check.success,
                 "discarded speculative train commit {spec_oid} leaked into main ODB"
             );
+        }
+    }
+
+    #[test]
+    fn in_process_commit_tree_matches_git_and_passes_fsck_strict() {
+        let _env_guard = crate::test_support::env::env_serial();
+        let dir = init_repo();
+        let repo = dir.path();
+        let base = git(repo, &["rev-parse", "refs/heads/main"]);
+        let b1 = make_branch_commit(repo, "feat-a", "a.txt", "alpha\n", &base);
+        let b2 = make_branch_commit(repo, "feat-b", "b.txt", "beta\n", &base);
+        let merged_tree = git(repo, &["merge-tree", "--write-tree", &b1, &b2]);
+
+        let prev_author_date = std::env::var_os("GIT_AUTHOR_DATE");
+        let prev_committer_date = std::env::var_os("GIT_COMMITTER_DATE");
+        let prev_author_name = std::env::var_os("GIT_AUTHOR_NAME");
+        let prev_author_email = std::env::var_os("GIT_AUTHOR_EMAIL");
+        let prev_committer_name = std::env::var_os("GIT_COMMITTER_NAME");
+        let prev_committer_email = std::env::var_os("GIT_COMMITTER_EMAIL");
+
+        let fixed_ts = "1700000000 +0000";
+        unsafe {
+            std::env::set_var("GIT_AUTHOR_DATE", fixed_ts);
+            std::env::set_var("GIT_COMMITTER_DATE", fixed_ts);
+            std::env::set_var("GIT_AUTHOR_NAME", "Waylode Tester");
+            std::env::set_var("GIT_AUTHOR_EMAIL", "tester@waylode.dev");
+            std::env::set_var("GIT_COMMITTER_NAME", "Waylode Tester");
+            std::env::set_var("GIT_COMMITTER_EMAIL", "tester@waylode.dev");
+        }
+
+        let _restore = std::mem::DropGuard::new((), move |()| {
+            let restore_var = |k: &str, v: Option<std::ffi::OsString>| unsafe {
+                match v {
+                    Some(val) => std::env::set_var(k, val),
+                    None => std::env::remove_var(k),
+                }
+            };
+            restore_var("GIT_AUTHOR_DATE", prev_author_date);
+            restore_var("GIT_COMMITTER_DATE", prev_committer_date);
+            restore_var("GIT_AUTHOR_NAME", prev_author_name);
+            restore_var("GIT_AUTHOR_EMAIL", prev_author_email);
+            restore_var("GIT_COMMITTER_NAME", prev_committer_name);
+            restore_var("GIT_COMMITTER_EMAIL", prev_committer_email);
+        });
+
+        let merge_msg =
+            "Merge branch 'feat-b' into main\n\nWaylode-Session: sess-1\nWaylode-Actor: agent";
+        let squash_msg = "Merge branch 'feat-a' (squashed)";
+
+        // Reference commits from real `git commit-tree` (in the main ODB, before quarantine).
+        let expected_merge_oid = git(
+            repo,
+            &[
+                "commit-tree",
+                &merged_tree,
+                "-p",
+                &b1,
+                "-p",
+                &b2,
+                "-m",
+                merge_msg,
+            ],
+        );
+        let expected_merge_raw = git_captured(repo, &["cat-file", "commit", &expected_merge_oid])
+            .unwrap()
+            .stdout;
+
+        let expected_squash_oid = git(
+            repo,
+            &["commit-tree", &merged_tree, "-p", &b1, "-m", squash_msg],
+        );
+        let expected_squash_raw = git_captured(repo, &["cat-file", "commit", &expected_squash_oid])
+            .unwrap()
+            .stdout;
+
+        // Now write identical commits in-process into a fresh quarantine, migrate via pack_and_migrate,
+        // and verify OID parity, raw byte parity, and `git fsck --strict`.
+        let mut session =
+            QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+        assert!(session.uses_gix_reads());
+        assert!(session.uses_gix_commit_write());
+
+        let spawns_before = crate::engine::process::spawn_log::spawns_in(repo).len();
+        assert!(session.commit_exists(&b1).unwrap());
+        assert!(session.commit_exists(&b2).unwrap());
+        assert!(session.is_ancestor(&base, &b1).unwrap());
+        assert!(!session.is_ancestor(&b1, &b2).unwrap());
+        let actual_merge_oid = session
+            .commit_tree(&merged_tree, &b1, Some(&b2), merge_msg)
+            .unwrap();
+        let actual_squash_oid = session
+            .commit_tree(&merged_tree, &b1, None, squash_msg)
+            .unwrap();
+        // Verify ancestry and tree_of work immediately against in-process quarantine commits.
+        assert!(session.is_ancestor(&b1, &actual_merge_oid).unwrap());
+        assert!(session.is_ancestor(&b2, &actual_merge_oid).unwrap());
+        assert_eq!(session.tree_of(&actual_merge_oid).unwrap(), merged_tree);
+        let spawns_after = crate::engine::process::spawn_log::spawns_in(repo).len();
+        assert_eq!(
+            spawns_after, spawns_before,
+            "in-process quarantine reads and commit_tree must spawn zero git processes"
+        );
+
+        assert_eq!(
+            actual_merge_oid, expected_merge_oid,
+            "in-process merge commit OID must match git commit-tree"
+        );
+        assert_eq!(
+            actual_squash_oid, expected_squash_oid,
+            "in-process squash commit OID must match git commit-tree"
+        );
+
+        session.pack_and_migrate().unwrap();
+        drop(session);
+
+        let migrated_merge_raw = git_captured(repo, &["cat-file", "commit", &actual_merge_oid])
+            .unwrap()
+            .stdout;
+        assert_eq!(migrated_merge_raw, expected_merge_raw);
+        let migrated_squash_raw = git_captured(repo, &["cat-file", "commit", &actual_squash_oid])
+            .unwrap()
+            .stdout;
+        assert_eq!(migrated_squash_raw, expected_squash_raw);
+
+        let fsck = git_captured(repo, &["fsck", "--strict"]).unwrap();
+        assert!(
+            fsck.success,
+            "git fsck --strict failed: {}",
+            String::from_utf8_lossy(&fsck.stderr)
+        );
+    }
+
+    #[test]
+    fn quarantine_gix_falls_back_cleanly_for_shallow_replace_and_gpgsign() {
+        // 1. Shallow repository (`.git/shallow` present) falls back to git_cli cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "sh-1", "s1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "sh-2", "s2.txt", "two\n", &base);
+            std::fs::write(repo.join(".git/shallow"), format!("{base}\n")).unwrap();
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_reads(),
+                "shallow repository must fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "sh-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "sh-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
+        }
+
+        // 2. Repository with `refs/replace/` entry falls back to git_cli cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "rp-1", "r1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "rp-2", "r2.txt", "two\n", &base);
+            git(repo, &["replace", &b1, &b1]);
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_reads(),
+                "refs/replace/ repository must fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "rp-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "rp-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
+        }
+
+        // 3. Repository with `commit.gpgsign = true` falls back to git commit-tree cleanly.
+        {
+            let dir = init_repo();
+            let repo = dir.path();
+            let base = git(repo, &["rev-parse", "refs/heads/main"]);
+            git(repo, &["update-ref", "refs/heads/integration", &base]);
+            let b1 = make_branch_commit(repo, "gp-1", "g1.txt", "one\n", &base);
+            let b2 = make_branch_commit(repo, "gp-2", "g2.txt", "two\n", &base);
+            git(repo, &["config", "commit.gpgsign", "true"]);
+
+            let session =
+                QuarantineSession::open(repo, Instant::now() + Duration::from_secs(30)).unwrap();
+            assert!(
+                !session.uses_gix_commit_write(),
+                "commit.gpgsign=true must disable in-process commit writing and fall back to git_cli"
+            );
+            drop(session);
+
+            let registry = Arc::new(LandQueueRegistry::new(LandQueueConfig {
+                window: Duration::from_millis(5),
+                ..LandQueueConfig::default()
+            }));
+            let mut r1 = LandRequest::new(repo, "gp-1", "integration", &b1);
+            r1.verify_in_scratch = false;
+            let mut r2 = LandRequest::new(repo, "gp-2", "integration", &b2);
+            r2.verify_in_scratch = false;
+            let outcomes = registry.submit_batch(vec![r1, r2]);
+            assert!(outcomes.iter().all(|o| o.is_ok()), "{outcomes:?}");
         }
     }
 }
