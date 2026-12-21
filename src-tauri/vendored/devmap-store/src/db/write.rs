@@ -1320,6 +1320,7 @@ impl Store {
         };
         let gen_id = tx_result?;
         restored?;
+        Self::record_fts_watermark(&conn, self.db_path.as_deref(), gen_id, true)?;
         if let Ok(mut cache) = self.docstrings_cache.lock() {
             *cache = None;
         }
@@ -1442,6 +1443,26 @@ impl Store {
         let gen_id = u32::try_from(tx.last_insert_rowid()).map_err(|_| {
             refusal("generation ID space exhausted; cannot represent another generation")
         })?;
+        {
+            let status_json = serde_json::to_string(&analysis.status).map_err(|error| {
+                refusal(format!("analysis status serialization failed: {error}"))
+            })?;
+            let resolution_rate_json =
+                serde_json::to_string(&analysis.resolution_rate).map_err(|error| {
+                    refusal(format!("resolution_rate serialization failed: {error}"))
+                })?;
+            tx.execute(
+                "INSERT INTO generation_analysis_meta
+                    (generation_id, status_json, resolver_epoch, resolution_rate_json)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    gen_id,
+                    status_json,
+                    devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+                    resolution_rate_json,
+                ],
+            )?;
+        }
         Self::clear_seed_rebind_and_normalize_generations(&tx, repo_root.as_deref())?;
 
         let prev_gen: Option<u32> = tx

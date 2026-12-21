@@ -1188,22 +1188,24 @@ fn load_fresh_devmap_top_level_spans(
 ) -> Option<Vec<TopLevelSymbol>> {
     let base_hash = devmap_extract::source_identity(base_text);
 
-    if let Some(store) = repo
-        .to_str()
-        .and_then(|repo_str| crate::codeintel::open_repo_map(repo_str).ok())
-    {
-        // Fast path: latest DevMap generation matches `base_text` exactly.
-        if let Ok(Some(page)) = store.latest_symbols_for_file(rel_path) {
-            if let Some(symbols) = build_top_level_symbols(&page.rows, base_text, base_hash) {
-                return Some(symbols);
+    if let Some(repo_str) = repo.to_str() {
+        if let Ok(store) = crate::codeintel::open_repo_map(repo_str) {
+            // Fast path: latest DevMap generation matches `base_text` exactly.
+            if let Ok(Some(page)) = store.latest_symbols_for_file(rel_path) {
+                if let Some(symbols) = build_top_level_symbols(&page.rows, base_text, base_hash) {
+                    return Some(symbols);
+                }
             }
-        }
 
-        // Historical cache path: `HEAD` moved on and DevMap re-indexed, but the
-        // merge-base payload is still retained in `file_payloads`.
-        if let Ok(Some(rows)) = store.symbols_for_file_by_content_hash(rel_path, base_hash) {
-            if let Some(symbols) = build_top_level_symbols(&rows, base_text, base_hash) {
-                return Some(symbols);
+            // Historical cache path: `HEAD` moved on and DevMap re-indexed, but the
+            // merge-base payload is still retained in `file_payloads`.
+            let db_path = crate::codeintel::devmap_db_path(repo_str);
+            if let Ok(Some(rows)) = crate::devmap::cli::query_symbols_for_file_by_content_hash(
+                &db_path, rel_path, base_hash,
+            ) {
+                if let Some(symbols) = build_top_level_symbols(&rows, base_text, base_hash) {
+                    return Some(symbols);
+                }
             }
         }
     }

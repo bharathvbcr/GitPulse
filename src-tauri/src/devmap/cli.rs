@@ -1308,14 +1308,13 @@ pub(crate) fn extract_file_symbols_in_dir(
     if !db_path.is_file() {
         return Err("devmap build did not produce a local store in the isolated directory".into());
     }
-    let store = devmap_store::Store::open(&db_path)
-        .map_err(|e| format!("failed to open isolated devmap store: {e}"))?;
-    if let Some(rows) = store
-        .symbols_for_file_by_content_hash(rel_path, content_hash)
+    if let Some(rows) = query_symbols_for_file_by_content_hash(&db_path, rel_path, content_hash)
         .map_err(|e| format!("failed to query isolated devmap symbols by hash: {e}"))?
     {
         return Ok(rows);
     }
+    let store = devmap_store::Store::open(&db_path)
+        .map_err(|e| format!("failed to open isolated devmap store: {e}"))?;
     if let Some(page) = store
         .latest_symbols_for_file(rel_path)
         .map_err(|e| format!("failed to query isolated devmap latest symbols: {e}"))?
@@ -1323,6 +1322,84 @@ pub(crate) fn extract_file_symbols_in_dir(
         return Ok(page.rows);
     }
     Ok(Vec::new())
+}
+
+/// Symbols extracted for `(path, content_hash)` from retained historical
+/// `file_payloads` and `payload_nodes` rows in a DevMap SQLite store, even when
+/// a newer generation has since indexed a different version of `path`.
+///
+/// Kept local to Waylode (read-only over `rusqlite`) so vendored `devmap-store`
+/// stays byte-identical to upstream `DevCouncil`.
+pub(crate) fn query_symbols_for_file_by_content_hash(
+    db_path: &Path,
+    path: &str,
+    content_hash: u64,
+) -> Result<Option<Vec<devmap_store::StoredSymbol>>, String> {
+    use rusqlite::{OpenFlags, OptionalExtension};
+
+    if !db_path.is_file() {
+        return Ok(None);
+    }
+    let conn = rusqlite::Connection::open_with_flags(
+        db_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .map_err(|e| e.to_string())?;
+    let payload_id: Option<i64> = conn
+        .query_row(
+            "SELECT f.payload_id
+             FROM file_payloads f
+             JOIN paths p ON p.id = f.file_id
+             WHERE p.path = ?1 AND f.content_hash = ?2
+             ORDER BY f.payload_id DESC
+             LIMIT 1",
+            rusqlite::params![path, content_hash as i64],
+            |row| row.get(0),
+        )
+        .optional()
+        .map_err(|e| e.to_string())?;
+    let Some(payload_id) = payload_id else {
+        return Ok(None);
+    };
+    let mut stmt = conn
+        .prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM payload_nodes n
+             JOIN file_payloads f ON f.payload_id = n.payload_id
+             JOIN paths p ON p.id = f.file_id
+             WHERE n.payload_id = ?1
+             ORDER BY n.span_start, n.ord_in_file",
+        )
+        .map_err(|e| e.to_string())?;
+    let rows = stmt
+        .query_map(rusqlite::params![payload_id], |row| {
+            let name: String = row.get(0)?;
+            let sym_path: String = row.get(3)?;
+            let start_i64: i64 = row.get(4)?;
+            let end_i64: i64 = row.get(5)?;
+            let span_start = usize::try_from(start_i64)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(4, start_i64))?;
+            let span_end = usize::try_from(end_i64)
+                .map_err(|_| rusqlite::Error::IntegralValueOutOfRange(5, end_i64))?;
+            if span_end < span_start {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(5, end_i64));
+            }
+            Ok(devmap_store::StoredSymbol {
+                name,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path: sym_path,
+                span_start,
+                span_end,
+                is_exported: row.get::<_, i64>(6)? != 0,
+                content_hash: row.get::<_, i64>(7)? as u64,
+            })
+        })
+        .map_err(|e| e.to_string())?
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| e.to_string())?;
+    Ok(Some(rows))
 }
 
 /// Installation health `devmap doctor --json` already measures and GitPulse

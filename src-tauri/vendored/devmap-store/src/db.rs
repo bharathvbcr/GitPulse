@@ -1085,6 +1085,12 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    /// Number of deep [`Store::check_full_text_index_integrity`] scans run on
+    /// this handle (incremented only when the FTS5 watermark is absent or stale).
+    fts_deep_check_calls: std::sync::atomic::AtomicU64,
+    /// Number of uncached [`Store::store_health`] probes performed on this
+    /// handle (cache misses that inspected SQLite tables).
+    store_health_probe_calls: std::sync::atomic::AtomicU64,
     /// Diagnostics from the most recent `save_generation_*` call recording
     /// which incremental persistence fast paths were taken.
     last_persist_stats: Mutex<Option<PersistFastPathStats>>,
@@ -1197,6 +1203,10 @@ pub struct Store {
     /// it is one `String` and one `u64` per indexed file (about 0.4 MB at
     /// 3,320 files) and lives as long as the `Store`.
     generation_checks: Mutex<GenerationChecks>,
+    /// Cached read-only store health verdict for hot-path query and MCP
+    /// surfaces, keyed by `(generation_id, pending_count, ConnectionStamp)`
+    /// and bounded in age by [`GENERATION_CHECK_MAX_AGE`].
+    store_health_cache: Mutex<Option<CachedStoreHealth>>,
     /// Last whole-tree source-freshness verdict from [`Store::status`].
     ///
     /// Query envelopes read this rather than re-walking the tree: status is the
@@ -1490,6 +1500,56 @@ struct CachedSourceFreshness {
     reason: Option<String>,
 }
 
+/// Read-only store health verdict for hot-path query and MCP surfaces.
+///
+/// Inspects generation presence, full-text search index readability (without a
+/// whole-symbol-count scan), extraction payload currency, resolver stamp state,
+/// quarantined pending paths, and the latest generation's analysis status —
+/// without walking the working tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoreHealthSummary {
+    /// Latest persisted generation id, or `None` when the store is unbuilt.
+    pub generation_id: Option<u32>,
+    /// Number of queued paths in `pending_paths`.
+    pub pending_count: usize,
+    /// Number of quarantined paths (`attempts >= MAX_PENDING_ATTEMPTS`).
+    pub quarantined_count: usize,
+    /// Why the full-text search index is unreadable (hot-path check), if any.
+    pub search_index_damage: Option<String>,
+    /// Whether the latest generation's extraction payloads are obsolete.
+    pub extraction_obsolete: bool,
+    /// Combined degraded reason across search damage, obsolete extraction,
+    /// resolver stamp mismatch, quarantined paths, partial/timeout analysis, or
+    /// unreadable health checks; `None` when healthy.
+    pub degraded_reason: Option<String>,
+}
+
+impl StoreHealthSummary {
+    /// Whether any degraded condition is active on this store.
+    pub fn is_degraded(&self) -> bool {
+        self.search_index_damage.is_some()
+            || self.extraction_obsolete
+            || self.degraded_reason.is_some()
+    }
+
+    /// Whether the store requires a rebuild (`search_index_damage` or obsolete
+    /// extraction payloads).
+    pub fn rebuild_required(&self) -> bool {
+        self.search_index_damage.is_some() || self.extraction_obsolete
+    }
+}
+
+/// Cached [`StoreHealthSummary`] keyed by generation id, pending queue count,
+/// and [`ConnectionStamp`], bounded in age by [`GENERATION_CHECK_MAX_AGE`].
+#[derive(Debug, Clone)]
+struct CachedStoreHealth {
+    generation_id: u32,
+    pending_count: usize,
+    stamp: ConnectionStamp,
+    held_at: std::time::Instant,
+    summary: StoreHealthSummary,
+}
+
 /// A held cross-process writer lock on one store (K13).
 ///
 /// Released when dropped — and, because it is an `flock`, also when the holding
@@ -1688,6 +1748,10 @@ pub struct StoreStatus {
     /// Whether the recorded policy rule-set stamp matches the current
     /// `DEVMAP_INDEX_EXCLUDES` policy. `None` when no generation or no stamp.
     pub policy_stamp_current: Option<bool>,
+    /// Whether the full-text search index was found damaged during the status
+    /// snapshot (`fts_health_locked` returned `Some(_)`). Reused by CLI and
+    /// MCP status handlers so status runs at most one FTS5 health check per call.
+    pub search_index_damaged: bool,
 }
 
 impl StoreStatus {
@@ -3349,7 +3413,12 @@ struct StoredPayload<'a> {
 /// Only the relation gate's test reads this list, so it exists only in test
 /// builds; a release build would otherwise warn that it is never used.
 #[cfg(test)]
-pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
+pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
+    "reader_compat",
+    "seed_rebind",
+    "fts_integrity_watermark",
+    "generation_analysis_meta",
+];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
@@ -4019,6 +4088,11 @@ mod git_head_tests;
 #[cfg(feature = "parse")]
 #[path = "db/tests/delta_bucket_tests.rs"]
 mod delta_bucket_tests;
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+#[path = "db/tests/fts_watermark_tests.rs"]
+mod fts_watermark_tests;
 
 #[cfg(test)]
 #[cfg(feature = "parse")]

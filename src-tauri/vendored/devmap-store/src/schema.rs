@@ -2314,6 +2314,54 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 );
 "#;
 
+/// Generation-scoped FTS5 integrity verification watermark.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// following [`READER_COMPAT_TABLE`] and [`SEED_REBIND_TABLE`]: pre-existing stores
+/// lack the table until opened by a writer, and absence falls back to full deep
+/// FTS5 verification.
+///
+/// Records the verified `generation_id`, SQLite main-database header counters
+/// (`file_change_counter`, `db_page_count`), and WAL state snapshot
+/// (`wal_checkpoint_seq`, `wal_salt1`, `wal_salt2`, `wal_mx_frame`, `wal_len`)
+/// alongside a `watermark_token` paired with a tiny companion `.fts-watermark`
+/// sidecar in WAL mode so external SQLite writes (including clean WAL close
+/// checkpoints that do not advance `file_change_counter`) invalidate the
+/// watermark automatically. Silent raw-disk bit rot (in-place storage
+/// corruption without file-header, WAL, or metadata changes) still requires
+/// `devmap doctor` or `devmap repair`.
+pub const FTS_INTEGRITY_WATERMARK_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS fts_integrity_watermark (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    file_change_counter INTEGER NOT NULL,
+    db_page_count INTEGER NOT NULL,
+    wal_checkpoint_seq INTEGER NOT NULL,
+    wal_salt1 INTEGER NOT NULL,
+    wal_salt2 INTEGER NOT NULL,
+    wal_mx_frame INTEGER NOT NULL,
+    wal_len INTEGER NOT NULL,
+    whole_verified INTEGER NOT NULL CHECK (whole_verified IN (0, 1)),
+    watermark_token INTEGER NOT NULL
+);
+"#;
+
+/// Small additive metadata relation persisting per-generation serialized
+/// `AnalysisStatus`, `resolver_epoch`, and optional `ResolutionRate` outside the
+/// multi-megabyte `generations.analysis_json` column.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`).
+/// Readers fall back cleanly to `generations.analysis_json` on pre-existing stores
+/// that lack this table or row.
+pub const GENERATION_ANALYSIS_META_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_analysis_meta (
+    generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
+    status_json TEXT NOT NULL,
+    resolver_epoch TEXT NOT NULL,
+    resolution_rate_json TEXT
+);
+"#;
+
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
 /// this kernel never wrote and cannot read. Named once, here, so the store's
 /// refusal and the CLI's `status` report the same number for the same file
@@ -2402,6 +2450,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
+    FTS_INTEGRITY_WATERMARK_TABLE,
+    GENERATION_ANALYSIS_META_TABLE,
 ];
 
 /// The name in the body of a `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ...`

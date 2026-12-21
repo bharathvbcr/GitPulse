@@ -90,7 +90,8 @@ pub(super) const DEAD_SYMBOL_TOKENS: u32 = 30;
 
 /// Node ids listed per blast-radius band. The band's exact size travels in
 /// `node_count` regardless, so this trims the listing, never the count.
-pub(super) const BLAST_LAYER_NODE_SAMPLE: usize = 50;
+/// Nodes listed per depth band when no cursor `page_limit` is specified.
+pub const BLAST_LAYER_NODE_SAMPLE: usize = 50;
 
 /// Reached symbols listed per affected test file; `reached_symbols` stays exact.
 pub(super) const AFFECTED_SYMBOL_SAMPLE: usize = 8;
@@ -993,60 +994,10 @@ impl BlastWalk {
         self.honesty_summary().legacy_walk_incomplete()
     }
 
-    /// Sample each band and pack the bands into `token_budget`.
-    ///
-    /// The two trims are reported separately and neither touches a count:
-    /// `nodes_omitted` per band, `hidden`/`truncated` for the band list.
+    /// Test convenience wrapper around [`Self::into_radius_paginated`] with no cursor.
+    #[cfg(test)]
     pub(super) fn into_radius(self, token_budget: u32) -> BlastRadius {
-        let honesty = self.honesty_summary();
-        let layers: Vec<BlastLayer> = self
-            .bands
-            .into_iter()
-            .map(|band| {
-                let nodes: Vec<String> = band
-                    .members
-                    .iter()
-                    .take(BLAST_LAYER_NODE_SAMPLE)
-                    .map(|(symbol, _)| symbol.clone())
-                    .collect();
-                let node_confidences: BTreeMap<String, f32> = nodes
-                    .iter()
-                    .filter_map(|sym| {
-                        band.node_confidences
-                            .get(sym)
-                            .copied()
-                            .map(|c| (sym.clone(), c))
-                    })
-                    .collect();
-                BlastLayer {
-                    depth: band.depth,
-                    nodes_omitted: band
-                        .node_count
-                        .saturating_sub(u32::try_from(nodes.len()).unwrap_or(u32::MAX)),
-                    nodes,
-                    node_count: band.node_count,
-                    lowest_confidence: band.lowest_confidence,
-                    node_confidences,
-                    direct: Vec::new(),
-                    dispatch: Vec::new(),
-                }
-            })
-            .collect();
-        let seeds = self.seeds.into_iter().map(|(symbol, _)| symbol).collect();
-        let mut radius = pack_radius(
-            seeds,
-            self.unmatched,
-            layers,
-            self.total_impacted,
-            token_budget,
-        );
-        if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            };
-        }
-        radius.layers.merge_honesty(honesty);
-        radius
+        self.into_radius_paginated(token_budget, None, None)
     }
 
     /// Paginate the walk's bands deterministically under `token_budget`,
@@ -1124,92 +1075,16 @@ impl BlastWalk {
         }
 
         let seeds: Vec<String> = self.seeds.into_iter().map(|(symbol, _)| symbol).collect();
-        let seeds_total = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
-        let share = token_budget / BLAST_SEED_BUDGET_SHARE;
-        let mut spent = 0u32;
-        let listed: Vec<String> = seeds
-            .into_iter()
-            .take(BLAST_SEED_SAMPLE)
-            .take_while(|seed| {
-                let cost = seed_tokens(seed);
-                let fits = cost <= share.saturating_sub(spent);
-                if fits {
-                    spent += cost;
-                }
-                fits
-            })
-            .collect();
-        let band_budget = token_budget.saturating_sub(spent);
-
-        let candidate_meta: Vec<(usize, u32)> = candidate_layers
-            .iter()
-            .map(|layer| {
-                let eligible = u32::try_from(layer.nodes.len())
-                    .unwrap_or(u32::MAX)
-                    .saturating_add(layer.nodes_omitted);
-                (layer.depth, eligible)
-            })
-            .collect();
-
-        let fitted_len = fit_bands_paginated(&mut candidate_layers, band_budget);
-        let mut overflow_bands: Vec<(usize, u32)> = candidate_meta[fitted_len..].to_vec();
-        overflow_bands.extend(deferred_bands);
-        candidate_layers.truncate(fitted_len);
-
-        let mut layers_resp = budget_take(candidate_layers, band_budget, blast_layer_tokens);
-        let emitted_len = layers_resp.items.len();
-        if emitted_len < fitted_len {
-            let mut withheld = candidate_meta[emitted_len..fitted_len].to_vec();
-            withheld.extend(overflow_bands);
-            overflow_bands = withheld;
-        }
-
-        let emitted_nodes: usize = layers_resp.items.iter().map(|l| l.nodes.len()).sum();
-        let omitted_in_emitted: u32 = layers_resp
-            .items
-            .iter()
-            .fold(0u32, |acc, l| acc.saturating_add(l.nodes_omitted));
-        let omitted_in_overflow: u32 = overflow_bands
-            .iter()
-            .fold(0u32, |acc, (_, count)| acc.saturating_add(*count));
-        let total_omitted = omitted_in_emitted.saturating_add(omitted_in_overflow);
-
-        let next_cursor = if total_omitted == 0 {
-            None
-        } else if emitted_nodes == 0 {
-            // Budget could not fit even a single symbol: fail closed without
-            // emitting a cursor that would repeat the exact same position.
-            layers_resp.truncated = true;
-            None
-        } else if let Some(last_layer) = layers_resp.items.last().filter(|l| l.nodes_omitted > 0) {
-            Some(BlastBandCursor {
-                depth: last_layer.depth,
-                after_symbol: last_layer.nodes.last().cloned(),
-                page_limit: Some(effective_page_limit),
-                generation_id,
-            })
-        } else if let Some((next_depth, _)) = overflow_bands.first() {
-            Some(BlastBandCursor {
-                depth: *next_depth,
-                after_symbol: None,
-                page_limit: Some(effective_page_limit),
-                generation_id,
-            })
-        } else {
-            None
-        };
-
-        let mut radius = BlastRadius {
-            seeds_omitted: seeds_total
-                .saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
-            seeds: listed,
-            seeds_total,
-            unmatched_targets: self.unmatched,
-            layers: layers_resp,
-            total_impacted: self.total_impacted,
-            nodes_omitted: total_omitted,
-            next_cursor,
-        };
+        let mut radius = pack_radius_paginated(
+            seeds,
+            self.unmatched,
+            candidate_layers,
+            deferred_bands,
+            self.total_impacted,
+            token_budget,
+            effective_page_limit,
+            generation_id,
+        );
         if self.unresolved_seeds {
             radius.layers.resolution = ResolutionAvailability::Unavailable {
                 reason: NO_TARGET_MATCHED_REASON.to_string(),
@@ -1217,6 +1092,113 @@ impl BlastWalk {
         }
         radius.layers.merge_honesty(honesty);
         radius
+    }
+}
+
+/// Shared paginated packing helper for [`BlastWalk::into_radius_paginated`] and
+/// [`blast_radius_from_edges_paginated`].
+#[allow(clippy::too_many_arguments)]
+fn pack_radius_paginated(
+    seeds: Vec<String>,
+    unmatched_targets: Vec<String>,
+    mut candidate_layers: Vec<BlastLayer>,
+    deferred_bands: Vec<(usize, u32)>,
+    total_impacted: u32,
+    token_budget: u32,
+    effective_page_limit: usize,
+    generation_id: Option<u32>,
+) -> BlastRadius {
+    let seeds_total = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
+    let share = token_budget / BLAST_SEED_BUDGET_SHARE;
+    let mut spent = 0u32;
+    let listed: Vec<String> = seeds
+        .into_iter()
+        .take(BLAST_SEED_SAMPLE)
+        .take_while(|seed| {
+            let cost = seed_tokens(seed);
+            let fits = cost <= share.saturating_sub(spent);
+            if fits {
+                spent += cost;
+            }
+            fits
+        })
+        .collect();
+    let band_budget = token_budget.saturating_sub(spent);
+
+    let candidate_meta: Vec<(usize, u32)> = candidate_layers
+        .iter()
+        .map(|layer| {
+            let eligible = u32::try_from(layer.nodes.len())
+                .unwrap_or(u32::MAX)
+                .saturating_add(layer.nodes_omitted);
+            (layer.depth, eligible)
+        })
+        .collect();
+
+    let fitted_len = fit_bands_paginated(&mut candidate_layers, band_budget);
+    let mut overflow_bands: Vec<(usize, u32)> = candidate_meta[fitted_len..].to_vec();
+    overflow_bands.extend(deferred_bands);
+    let overflow_before_take = overflow_bands.len();
+    candidate_layers.truncate(fitted_len);
+
+    let mut layers_resp = budget_take(candidate_layers, band_budget, blast_layer_tokens);
+    if overflow_before_take > 0 {
+        let extra = u32::try_from(overflow_before_take).unwrap_or(u32::MAX);
+        layers_resp.total = layers_resp.total.saturating_add(extra);
+        layers_resp.hidden = layers_resp.hidden.saturating_add(extra);
+        layers_resp.truncated = true;
+    }
+    let emitted_len = layers_resp.items.len();
+    if emitted_len < fitted_len {
+        let mut withheld = candidate_meta[emitted_len..fitted_len].to_vec();
+        withheld.extend(overflow_bands);
+        overflow_bands = withheld;
+    }
+
+    let emitted_nodes: usize = layers_resp.items.iter().map(|l| l.nodes.len()).sum();
+    let omitted_in_emitted: u32 = layers_resp
+        .items
+        .iter()
+        .fold(0u32, |acc, l| acc.saturating_add(l.nodes_omitted));
+    let omitted_in_overflow: u32 = overflow_bands
+        .iter()
+        .fold(0u32, |acc, (_, count)| acc.saturating_add(*count));
+    let total_omitted = omitted_in_emitted.saturating_add(omitted_in_overflow);
+
+    let next_cursor = if total_omitted == 0 {
+        None
+    } else if emitted_nodes == 0 {
+        // Budget could not fit even a single symbol: fail closed without
+        // emitting a cursor that would repeat the exact same position.
+        layers_resp.truncated = true;
+        None
+    } else if let Some(last_layer) = layers_resp.items.last().filter(|l| l.nodes_omitted > 0) {
+        Some(BlastBandCursor {
+            depth: last_layer.depth,
+            after_symbol: last_layer.nodes.last().cloned(),
+            page_limit: Some(effective_page_limit),
+            generation_id,
+        })
+    } else if let Some((next_depth, _)) = overflow_bands.first() {
+        Some(BlastBandCursor {
+            depth: *next_depth,
+            after_symbol: None,
+            page_limit: Some(effective_page_limit),
+            generation_id,
+        })
+    } else {
+        None
+    };
+
+    BlastRadius {
+        seeds_omitted: seeds_total.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
+        seeds: listed,
+        seeds_total,
+        unmatched_targets,
+        layers: layers_resp,
+        total_impacted,
+        nodes_omitted: total_omitted,
+        next_cursor,
     }
 }
 
@@ -1236,15 +1218,7 @@ fn seed_tokens(seed: &str) -> u32 {
         .saturating_add(1)
 }
 
-/// Shrink each band's `nodes` to what the budget left it, in order.
-///
-/// [`budget_take`] withholds the first band that does not fit and every band
-/// after it, and a band's cost is almost entirely its listed nodes, so a budget
-/// one node short of the 50-node sample showed no bands at all: the nearest
-/// callers, the most useful band, were the ones dropped. A band is trimmed
-/// instead, and the nodes it no longer lists are added to `nodes_omitted` —
-/// `node_count` is untouched. A band whose header alone does not fit is left as
-/// it is for [`budget_take`] to withhold, and so is every band after it.
+#[cfg(test)]
 fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
     let mut remaining = token_budget;
     for layer in layers {
@@ -1273,9 +1247,9 @@ fn fit_bands(layers: &mut [BlastLayer], token_budget: u32) {
     }
 }
 
-/// Paginated variant of [`fit_bands`]: returns the number of leading layers
-/// that fit with at least one node, stopping immediately after the first
-/// budget-trimmed layer so subsequent bands remain untouched for later pages.
+/// Paginated band fitting: returns the number of leading layers that fit with
+/// at least one node, stopping immediately after the first budget-trimmed
+/// layer so subsequent bands remain untouched for later pages.
 fn fit_bands_paginated(layers: &mut [BlastLayer], token_budget: u32) -> usize {
     let mut remaining = token_budget;
     for (idx, layer) in layers.iter_mut().enumerate() {
@@ -1304,60 +1278,6 @@ fn fit_bands_paginated(layers: &mut [BlastLayer], token_budget: u32) -> usize {
         remaining -= blast_layer_tokens(layer);
     }
     layers.len()
-}
-
-/// A radius in the form it is presented: a sampled seed list, bands trimmed to
-/// fit, and both charged to `token_budget`.
-///
-/// The one place a radius is packed, for the walk-based producer
-/// ([`BlastWalk::into_radius`]) and the edge-based one
-/// ([`blast_radius_from_edges`]), so the two cannot disagree about what a
-/// budget buys. The seed list is listed first at its capped cost and the bands
-/// get what is left, so seeds plus bands never exceed `token_budget`.
-fn pack_radius(
-    seeds: Vec<String>,
-    unmatched_targets: Vec<String>,
-    mut layers: Vec<BlastLayer>,
-    total_impacted: u32,
-    token_budget: u32,
-) -> BlastRadius {
-    let seeds_total = u32::try_from(seeds.len()).unwrap_or(u32::MAX);
-    let share = token_budget / BLAST_SEED_BUDGET_SHARE;
-    let mut spent = 0u32;
-    let listed: Vec<String> = seeds
-        .into_iter()
-        .take(BLAST_SEED_SAMPLE)
-        .take_while(|seed| {
-            let cost = seed_tokens(seed);
-            let fits = cost <= share.saturating_sub(spent);
-            if fits {
-                spent += cost;
-            }
-            fits
-        })
-        .collect();
-    let band_budget = token_budget.saturating_sub(spent);
-    fit_bands(&mut layers, band_budget);
-    let layer_counts: Vec<u32> = layers.iter().map(|l| l.node_count).collect();
-    let packed_layers = budget_take(layers, band_budget, blast_layer_tokens);
-    let omitted_in_shown: u32 = packed_layers
-        .items
-        .iter()
-        .fold(0u32, |acc, l| acc.saturating_add(l.nodes_omitted));
-    let omitted_in_hidden: u32 = layer_counts
-        .into_iter()
-        .skip(packed_layers.items.len())
-        .fold(0u32, u32::saturating_add);
-    BlastRadius {
-        seeds_omitted: seeds_total.saturating_sub(u32::try_from(listed.len()).unwrap_or(u32::MAX)),
-        seeds: listed,
-        seeds_total,
-        unmatched_targets,
-        layers: packed_layers,
-        total_impacted,
-        nodes_omitted: omitted_in_shown.saturating_add(omitted_in_hidden),
-        next_cursor: None,
-    }
 }
 
 /// Band the endpoints of one traversal's edges by the hop that reached them.
@@ -1389,6 +1309,32 @@ pub(super) fn blast_radius_from_edges(
     depth_cap: usize,
     token_budget: u32,
     walk_incomplete: Option<String>,
+) -> BlastRadius {
+    blast_radius_from_edges_paginated(
+        seeds,
+        edges,
+        reverse,
+        depth_cap,
+        token_budget,
+        walk_incomplete,
+        None,
+        None,
+    )
+}
+
+/// Paginated variant of [`blast_radius_from_edges`], resuming from `cursor`
+/// (if any) in `(depth ASC, symbol ASC)` order and binding `next_cursor` to
+/// `generation_id`.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn blast_radius_from_edges_paginated(
+    seeds: &[String],
+    edges: &[ResolvedEdge],
+    reverse: bool,
+    depth_cap: usize,
+    token_budget: u32,
+    walk_incomplete: Option<String>,
+    cursor: Option<&BlastBandCursor>,
+    generation_id: Option<u32>,
 ) -> BlastRadius {
     // Borrowed keys and a B-tree for the same reasons `AdjacencyIndex` uses
     // them: the edges outlive this call, and a deterministic iteration order is
@@ -1460,55 +1406,89 @@ pub(super) fn blast_radius_from_edges(
     let separates = bands
         .iter()
         .any(|(_, members, _)| members.values().any(|(_, dispatch)| *dispatch));
-    let layers: Vec<BlastLayer> = bands
-        .into_iter()
-        .map(|(depth, members, lowest)| {
-            let node_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
-            let sampled: Vec<_> = members.iter().take(BLAST_LAYER_NODE_SAMPLE).collect();
-            let nodes: Vec<String> = sampled
-                .iter()
-                .map(|(symbol, _)| (*symbol).to_string())
-                .collect();
-            let (direct, dispatch) = if separates {
-                (
-                    sampled
-                        .iter()
-                        .filter(|(_, (direct, _))| *direct)
-                        .map(|(symbol, _)| (*symbol).to_string())
-                        .collect(),
-                    sampled
-                        .iter()
-                        .filter(|(_, (_, dispatch))| *dispatch)
-                        .map(|(symbol, _)| (*symbol).to_string())
-                        .collect(),
-                )
-            } else {
-                (Vec::new(), Vec::new())
-            };
-            BlastLayer {
-                depth,
-                nodes_omitted: node_count
-                    .saturating_sub(u32::try_from(nodes.len()).unwrap_or(u32::MAX)),
-                nodes,
-                node_count,
-                lowest_confidence: lowest,
-                node_confidences: BTreeMap::new(),
-                direct,
-                dispatch,
-            }
-        })
-        .collect();
+    let effective_page_limit = cursor
+        .and_then(|c| c.page_limit)
+        .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
+    let start_depth = cursor.map(|c| c.depth).unwrap_or(1).max(1);
+    let after_symbol = cursor.and_then(|c| c.after_symbol.as_deref());
+
+    let mut candidate_layers: Vec<BlastLayer> = Vec::new();
+    let mut deferred_bands: Vec<(usize, u32)> = Vec::new();
+    let mut hit_band_limit = false;
+
+    for (depth, members, lowest) in bands {
+        let node_count = u32::try_from(members.len()).unwrap_or(u32::MAX);
+        if depth < start_depth {
+            continue;
+        }
+        if hit_band_limit {
+            deferred_bands.push((depth, node_count));
+            continue;
+        }
+        let eligible: Vec<(&str, (bool, bool))> = members
+            .into_iter()
+            .filter(|(sym, _)| {
+                if depth == start_depth {
+                    after_symbol.is_none_or(|after| *sym > after)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        let take_count = eligible.len().min(effective_page_limit);
+        let remaining_in_band = eligible.len().saturating_sub(take_count);
+        let sampled = &eligible[..take_count];
+        let nodes: Vec<String> = sampled
+            .iter()
+            .map(|(symbol, _)| (*symbol).to_string())
+            .collect();
+        let (direct, dispatch) = if separates {
+            (
+                sampled
+                    .iter()
+                    .filter(|(_, (direct, _))| *direct)
+                    .map(|(symbol, _)| (*symbol).to_string())
+                    .collect(),
+                sampled
+                    .iter()
+                    .filter(|(_, (_, dispatch))| *dispatch)
+                    .map(|(symbol, _)| (*symbol).to_string())
+                    .collect(),
+            )
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        candidate_layers.push(BlastLayer {
+            depth,
+            nodes_omitted: u32::try_from(remaining_in_band).unwrap_or(u32::MAX),
+            nodes,
+            node_count,
+            lowest_confidence: lowest,
+            node_confidences: BTreeMap::new(),
+            direct,
+            dispatch,
+        });
+        if remaining_in_band > 0 {
+            hit_band_limit = true;
+        }
+    }
 
     // Every seed here came from `indexed_traversal_starts` and therefore
     // matched. The unmatched case never reaches this function — it returns an
     // `Unavailable` radius one level up, where the caller's own text is still
     // in hand to name.
-    let mut radius = pack_radius(
+    let mut radius = pack_radius_paginated(
         seed_set.into_iter().map(str::to_string).collect(),
         Vec::new(),
-        layers,
+        candidate_layers,
+        deferred_bands,
         total_impacted,
         token_budget,
+        effective_page_limit,
+        generation_id,
     );
     radius.layers.walk_incomplete = walk_incomplete;
     radius

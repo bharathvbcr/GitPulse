@@ -1134,8 +1134,8 @@ pub struct Resolver {
     /// Deterministic fingerprint of the manifests indexed via
     /// [`Self::index_project_manifests`], verified on snapshot load.
     manifests_fingerprint: u64,
-    /// Per-file contribution metadata for file-scoped delta updates.
-    file_index_meta: BTreeMap<String, snapshot::FileIndexMeta>,
+    /// Lightweight per-file pre-flight validation digests for file-scoped delta updates.
+    file_surface_digests: BTreeMap<String, snapshot::FileSurfaceDigest>,
 }
 
 impl Default for Resolver {
@@ -1386,7 +1386,7 @@ impl Resolver {
             workspace_binaries: Vec::new(),
             asset_bundles: Vec::new(),
             manifests_fingerprint: 0,
-            file_index_meta: BTreeMap::new(),
+            file_surface_digests: BTreeMap::new(),
         }
     }
 
@@ -1702,9 +1702,11 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, DeltaResolutionPatch, ResolutionBudgetUsage,
-    ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
-    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, ChunkFileOutput, DeltaResolutionPatch, ResolutionBudgetUsage,
+    ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot,
+    ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution, StreamedResolutionError,
+    StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE, RESOLUTION_REUSE_EPOCH,
+    RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;

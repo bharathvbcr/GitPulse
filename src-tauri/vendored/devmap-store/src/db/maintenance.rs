@@ -719,6 +719,12 @@ impl Store {
         if let Ok(mut cache) = self.generation_analysis_status.lock() {
             *cache = None;
         }
+        if let Ok(mut cache) = self.store_health_cache.lock() {
+            *cache = None;
+        }
+        if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
+            Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true)?;
+        }
         Ok(())
     }
 

@@ -17,10 +17,10 @@
     "@bharathvbcr/devcouncil-contracts": {
       "owner": "DevCouncil",
       "version": "0.2.5",
-      "commit": "16e0926224bb537b1d18ffaee1f6bcc63293dc6a",
+      "commit": "08f71b0533bced84a242fdc4167f9bdcbd6b3eb1",
       "tarball": "devcouncil-contracts-0.2.5.tgz",
-      "tarball_sha256": "af50df10c02f0f05d36510db99099c63153466a5df05758481314b60d4e39a7f",
-      "checksums_sha256": "b4f5bd0c73d0701f87bd2e2c4c9e1db42a2ff71b2508288c7a6b0ea7dc30074a",
+      "tarball_sha256": "e1c5bc1d8bd1e1b0e071086d8a92cb82ef8cf25487dbb247c3a0d80fe3422ad2",
+      "checksums_sha256": "e43bf866c1094697b66c24181902e7dae8fc2f1705ab5863dd96c662f79fc862",
       "files": {
         "contracts/README.md": {
           "sha256": "f15ee514463a4c7a59ec1d82a4ed57d06d280b8b114754a2ff663f89874a9c8a",
@@ -31,11 +31,11 @@
           "consumer_path": "contracts/dcgrep.schema.json"
         },
         "contracts/devmap.mcp.schema.json": {
-          "sha256": "608fcf8a3abba1c568dee55e5a159ee673b8f08b364ad6cc17f27ac5e9a398ba",
+          "sha256": "355f89e1d572095ae3b4849c36a7334240ced24df09451c3e35511a952847049",
           "consumer_path": "contracts/devmap.mcp.schema.json"
         },
         "contracts/lease.schema.md": {
-          "sha256": "c243da4ec95be0dd5813d729517c08777b39cf3d2d881dc3f46364e69cae1b0c"
+          "sha256": "2a213818d1c06abb1b802eddf4e2c4246985551f4cef26fed209522261ef966e"
         },
         "contracts/verdict.cases.json": {
           "sha256": "b542c0a5fc422e095e42d150264913b79c10d20ba536ac8e67a21fd5d6e283bf",
@@ -45,9 +45,27 @@
           "sha256": "b35f4471c7708b3e665a5a193be16def45ec45a24814f792ed8286917faa9ab6",
           "consumer_path": "contracts/verdict.schema.json"
         },
+        "protocols/code-extensions/v1.json": {
+          "sha256": "43e9afe474de962faa37c26402e0ee91cfd10bdcaa1cc0e5c51e4d628b657dd9"
+        },
+        "protocols/dcverify/stdio.v2.json": {
+          "sha256": "85940beda1e5c5b4eb13cf578e0d9a8c0e7363983c948d715383cc61e6003ecd"
+        },
+        "protocols/dcverify/v2.schema.json": {
+          "sha256": "f738a61e70f9930a45fb5bdb7a0a6626be3c983945082ffb6d55f66dfbbcf8b0"
+        },
+        "protocols/devmap/tools.v1.json": {
+          "sha256": "a88abd5d17bfd991f071b292da99c6ced031da91ce95e16857a298b847144313"
+        },
         "protocols/isolation/v1.schema.json": {
           "sha256": "d3647c3df14aa319f5513ddded979343475459ebd701b47f294b25a156b6b430",
           "consumer_path": "src-tauri/src/isolation/v1.schema.json"
+        },
+        "protocols/research-ledger/v1.schema.json": {
+          "sha256": "a6a9033977b609036e996ffd50e8d215c9b0f9a9f53ecac7cf69c90fd1cc70ed"
+        },
+        "protocols/schema-versions/v1.json": {
+          "sha256": "cd6e46d707f1d7dce2eb4f4466c2f3fb12fe158f452af1169433e85da3878548"
         },
         "protocols/test-paths/v1.json": {
           "sha256": "68a4385dec0dca6ff4c59727173a20b7339a2428970ce43c2b31b98a32964716",

@@ -18,10 +18,6 @@ use crate::overlay::{
     SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
     MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
-use crate::semantic_conflict::{
-    analyze_pair_semantic_interference, collect_target_semantic_summary, semantic_conflict_mode,
-    SemanticConflictMode, SemanticInterferenceFinding, TargetSemanticSummary,
-};
 use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
@@ -137,10 +133,6 @@ pub struct MergeQueueConflictEdge {
     /// Optional 1-hop dependency direction (`"a_calls_b"`, `"b_calls_a"`, or `"bidirectional"`).
     #[serde(default)]
     pub dependency_direction: Option<String>,
-    /// Experimental static interference findings when `DEVMAP_EXP_SEMANTIC_CONFLICT` is enabled.
-    /// Omitted when the flag is unset or no static interference findings were recorded.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub semantic_interference_findings: Vec<SemanticInterferenceFinding>,
 }
 
 /// Per-target merge risk breakdown and placement in the recommended queue.
@@ -204,11 +196,6 @@ pub struct MergeQueuePlanReport {
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
     #[serde(default)]
     pub compatible_batches: Vec<CompatibleBatch>,
-    /// Experimental static semantic-conflict analyzer status when `DEVMAP_EXP_SEMANTIC_CONFLICT`
-    /// is enabled (`"active:hybrid"`, `"active:callgraph"`, `"active:alias"`, or
-    /// `"degraded_timeout"`). Omitted when the flag is unset.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub experimental_semantic_conflict_status: Option<String>,
 }
 
 impl MergeQueuePlanReport {
@@ -236,7 +223,6 @@ impl MergeQueuePlanReport {
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
             compatible_batches: Vec::new(),
-            experimental_semantic_conflict_status: None,
         }
     }
 }
@@ -555,73 +541,15 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
         Some(notes.join("; "))
     };
 
-    let sem_mode = semantic_conflict_mode();
-    let mut sem_timed_out = false;
-    let mut sem_files_capped = false;
-    let mut sem_bytes_capped = false;
-    let mut sem_skipped_files: usize = 0;
-    let mut sem_parse_unavailable = false;
-    let semantic_summaries: Option<Vec<TargetSemanticSummary>> = if sem_mode.is_enabled() {
-        let mut sums = Vec::with_capacity(precollected.len());
-        for t in &precollected {
-            let sum = collect_target_semantic_summary(repo_root, t, deadline);
-            if sum.timed_out {
-                sem_timed_out = true;
-                truncated = true;
-            }
-            if sum.files_capped {
-                sem_files_capped = true;
-            }
-            if sum.bytes_capped {
-                sem_bytes_capped = true;
-            }
-            sem_skipped_files = sem_skipped_files.saturating_add(sum.skipped_files.len());
-            if sum.parse_unavailable {
-                sem_parse_unavailable = true;
-            }
-            sums.push(sum);
-        }
-        Some(sums)
-    } else {
-        None
-    };
-
-    let mut report = plan_merge_queue_from_targets_with_experiments(
+    let mut report = plan_merge_queue_from_targets(
         &precollected,
         &csr_reader,
         Some(base_sha),
         &merged_opts,
         diagnostic_note,
-        sem_mode,
-        semantic_summaries.as_deref(),
-        Some(deadline),
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
-    if !sem_mode.is_enabled() {
-        report.experimental_semantic_conflict_status = Some("off".to_string());
-    } else if sem_parse_unavailable {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_no_parse".to_string());
-        report.degraded_reason = Some(
-            "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
-                .to_string(),
-        );
-    } else if sem_timed_out {
-        report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
-    } else if sem_files_capped || sem_bytes_capped {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_capped".to_string());
-        report.degraded_reason = Some(format_semantic_cap_reason(
-            sem_files_capped,
-            sem_bytes_capped,
-            sem_skipped_files,
-        ));
-    }
     if report.truncated && report.degraded_reason.is_none() {
         // Fail-closed: a truncated plan cannot claim full verification.
         report.status = "degraded".to_string();
@@ -892,32 +820,6 @@ pub fn plan_merge_queue_from_targets(
     opts: &MergeQueuePlanOptions,
     diagnostic_note: Option<String>,
 ) -> MergeQueuePlanReport {
-    plan_merge_queue_from_targets_with_experiments(
-        targets,
-        csr,
-        base_head_sha,
-        opts,
-        diagnostic_note,
-        SemanticConflictMode::Off,
-        None,
-        None,
-    )
-}
-
-/// Pure N-by-N merge-queue planner with the optional static semantic-conflict
-/// experiment (`DEVMAP_EXP_SEMANTIC_CONFLICT`). When the experiment is disabled,
-/// output is byte-identical to [`plan_merge_queue_from_targets`].
-#[allow(clippy::too_many_arguments)]
-pub fn plan_merge_queue_from_targets_with_experiments(
-    targets: &[PrecollectedMergeTarget],
-    csr: &CsrGraphReader,
-    base_head_sha: Option<String>,
-    opts: &MergeQueuePlanOptions,
-    diagnostic_note: Option<String>,
-    semantic_mode: SemanticConflictMode,
-    semantic_summaries: Option<&[TargetSemanticSummary]>,
-    deadline: Option<Instant>,
-) -> MergeQueuePlanReport {
     let n = targets.len();
     let cap = opts.limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
 
@@ -970,9 +872,6 @@ pub fn plan_merge_queue_from_targets_with_experiments(
     // Directed edges: `prereq -> dependent` (callee lands before caller).
     let mut topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut any_truncated = targets.iter().any(|t| t.truncated);
-    let mut sem_timed_out = false;
-    let effective_deadline = deadline
-        .unwrap_or_else(|| Instant::now() + Duration::from_millis(DEFAULT_MERGE_QUEUE_BUDGET_MS));
 
     for i in 0..n {
         for j in (i + 1)..n {
@@ -1011,40 +910,10 @@ pub fn plan_merge_queue_from_targets_with_experiments(
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
 
-            let semantic_interference_findings = if semantic_mode.is_enabled() {
-                if let Some(sums) = semantic_summaries {
-                    if let (Some(sum_a), Some(sum_b)) = (sums.get(i), sums.get(j)) {
-                        let pair_sem = analyze_pair_semantic_interference(
-                            a,
-                            sum_a,
-                            b,
-                            sum_b,
-                            csr,
-                            semantic_mode,
-                            cap,
-                            effective_deadline,
-                        );
-                        if pair_sem.timed_out {
-                            sem_timed_out = true;
-                            any_truncated = true;
-                        }
-                        pair_sem.findings
-                    } else {
-                        Vec::new()
-                    }
-                } else {
-                    Vec::new()
-                }
-            } else {
-                Vec::new()
-            };
-            let has_semantic_interference = !semantic_interference_findings.is_empty();
-
             if direct_symbol_count == 0
                 && path_add_add_count == 0
                 && caller_callee_count == 0
                 && !has_merge_tree_conflict
-                && !has_semantic_interference
             {
                 continue;
             }
@@ -1068,10 +937,8 @@ pub fn plan_merge_queue_from_targets_with_experiments(
                 "path_add_add_collision"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
-            } else if has_merge_tree_conflict {
-                "git_merge_tree"
             } else {
-                "semantic_interference"
+                "git_merge_tree"
             };
 
             conflict_adj[i].insert(j);
@@ -1100,7 +967,6 @@ pub fn plan_merge_queue_from_targets_with_experiments(
                 caller_callee_edges: pair_report.caller_callee_links,
                 merge_tree_paths,
                 dependency_direction: direction,
-                semantic_interference_findings,
             });
             if pair_report.truncated {
                 any_truncated = true;
@@ -1272,84 +1138,20 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         })
         .collect();
 
-    let any_parse_unavailable = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.parse_unavailable));
-    let any_files_capped = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.files_capped));
-    let any_bytes_capped = semantic_mode.is_enabled()
-        && semantic_summaries.is_some_and(|sums| sums.iter().any(|s| s.bytes_capped));
-    let total_skipped_files: usize = semantic_summaries
-        .map(|sums| sums.iter().map(|s| s.skipped_files.len()).sum())
-        .unwrap_or(0);
-
     let has_conflicts = !conflict_matrix.is_empty();
-    let (
-        status,
-        verified,
-        reported_has_conflicts,
-        degraded_reason,
-        experimental_semantic_conflict_status,
-    ) = if !semantic_mode.is_enabled() {
-        (
-            if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-            true,
-            Some(has_conflicts),
-            None,
-            None,
-        )
-    } else if any_parse_unavailable {
-        (
-                "degraded".to_string(),
-                false,
-                None,
-                Some(
-                    "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
-                        .to_string(),
-                ),
-                Some("degraded_no_parse".to_string()),
-            )
-    } else if sem_timed_out {
-        (
-            "degraded".to_string(),
-            false,
-            None,
-            Some("semantic interference analysis exceeded wall-clock budget".to_string()),
-            Some("degraded_timeout".to_string()),
-        )
-    } else if any_files_capped || any_bytes_capped {
-        (
-            "degraded".to_string(),
-            false,
-            None,
-            Some(format_semantic_cap_reason(
-                any_files_capped,
-                any_bytes_capped,
-                total_skipped_files,
-            )),
-            Some("degraded_capped".to_string()),
-        )
-    } else {
-        (
-            if has_conflicts { "conflicts" } else { "clean" }.to_string(),
-            true,
-            Some(has_conflicts),
-            None,
-            Some(format!("active:{}", semantic_mode.as_str())),
-        )
-    };
 
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
         recovery_action: None,
         source_freshness: SourceFreshness::default(),
-        status,
-        verified,
+        status: if has_conflicts { "conflicts" } else { "clean" }.to_string(),
+        verified: true,
         csr_graph_available: true,
         csr_generation: Some(csr.generation()),
         base_head_sha,
-        degraded_reason,
+        degraded_reason: None,
         diagnostic_note,
-        has_conflicts: reported_has_conflicts,
+        has_conflicts: Some(has_conflicts),
         targets_requested: n,
         targets_analyzed: n,
         truncated: any_truncated,
@@ -1357,33 +1159,7 @@ pub fn plan_merge_queue_from_targets_with_experiments(
         recommended_order,
         conflict_matrix,
         compatible_batches,
-        experimental_semantic_conflict_status,
     }
-}
-
-fn format_semantic_cap_reason(
-    files_capped: bool,
-    bytes_capped: bool,
-    skipped_files: usize,
-) -> String {
-    let mut caps = Vec::new();
-    if files_capped {
-        caps.push(format!(
-            "MAX_SEMANTIC_FILES_PER_TARGET ({})",
-            crate::semantic_conflict::MAX_SEMANTIC_FILES_PER_TARGET
-        ));
-    }
-    if bytes_capped {
-        caps.push(format!(
-            "MAX_SEMANTIC_FILE_BYTES ({} bytes)",
-            crate::semantic_conflict::MAX_SEMANTIC_FILE_BYTES
-        ));
-    }
-    format!(
-        "semantic conflict analysis capped by {} ({} file(s) skipped; fail-closed)",
-        caps.join(" and "),
-        skipped_files
-    )
 }
 
 fn detect_1hop_direction(
@@ -2131,219 +1907,6 @@ pub fn beta() -> i32 {
     }
 
     #[test]
-    fn semantic_conflict_off_is_byte_identical_to_default_planner() {
-        let csr = build_csr(4, &[(0, 1), (1, 2)]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[2], &["src/b.rs"], &[], 1),
-        ];
-        let opts = MergeQueuePlanOptions::default();
-        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
-        let with_off = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Off,
-            None,
-            None,
-        );
-        assert_eq!(
-            serde_json::to_string(&baseline).unwrap(),
-            serde_json::to_string(&with_off).unwrap()
-        );
-        assert!(with_off.experimental_semantic_conflict_status.is_none());
-        assert_eq!(with_off.status, "clean");
-    }
-
-    #[test]
-    fn semantic_conflict_hybrid_detects_2hop_and_fails_closed_on_expired_deadline() {
-        let csr = build_csr(4, &[(0, 1), (1, 2)]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[2], &["src/b.rs"], &[], 1),
-        ];
-        let sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let opts = MergeQueuePlanOptions::default();
-
-        let hybrid = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(hybrid.status, "conflicts");
-        assert_eq!(
-            hybrid.experimental_semantic_conflict_status.as_deref(),
-            Some("active:hybrid")
-        );
-        assert_eq!(hybrid.conflict_matrix.len(), 1);
-        assert_eq!(hybrid.conflict_matrix[0].relation, "semantic_interference");
-        assert!(!hybrid.conflict_matrix[0]
-            .semantic_interference_findings
-            .is_empty());
-
-        // Expired deadline marks truncated + degraded_timeout so caller fails closed.
-        let expired = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&sums),
-            Some(Instant::now() - Duration::from_millis(1)),
-        );
-        assert!(expired.truncated);
-        assert_eq!(
-            expired.experimental_semantic_conflict_status.as_deref(),
-            Some("degraded_timeout")
-        );
-    }
-
-    #[test]
-    fn semantic_conflict_caps_and_no_parse_fail_closed_with_degraded_reason() {
-        let csr = build_csr(2, &[]);
-        let targets = vec![
-            make_target("left", &[0], &["src/a.rs"], &[], 1),
-            make_target("right", &[1], &["src/b.rs"], &[], 1),
-        ];
-        let opts = MergeQueuePlanOptions::default();
-
-        // 1. Files cap exceeded
-        let files_capped_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                files_capped: true,
-                skipped_files: vec!["src/f65.rs".to_string()],
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let files_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&files_capped_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(files_res.status, "degraded");
-        assert!(!files_res.verified);
-        assert_eq!(files_res.has_conflicts, None);
-        assert_eq!(
-            files_res.experimental_semantic_conflict_status.as_deref(),
-            Some("degraded_capped")
-        );
-        assert!(
-            files_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("MAX_SEMANTIC_FILES_PER_TARGET"),
-            "degraded_reason must name MAX_SEMANTIC_FILES_PER_TARGET: {:?}",
-            files_res.degraded_reason
-        );
-
-        // 2. Bytes cap exceeded
-        let bytes_capped_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                bytes_capped: true,
-                skipped_files: vec!["src/generated.rs".to_string()],
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                ..Default::default()
-            },
-        ];
-        let bytes_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&bytes_capped_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(bytes_res.status, "degraded");
-        assert!(!bytes_res.verified);
-        assert_eq!(bytes_res.has_conflicts, None);
-        assert!(
-            bytes_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("MAX_SEMANTIC_FILE_BYTES"),
-            "degraded_reason must name MAX_SEMANTIC_FILE_BYTES: {:?}",
-            bytes_res.degraded_reason
-        );
-
-        // 3. Built without `parse` feature
-        let no_parse_sums = vec![
-            TargetSemanticSummary {
-                target: "left".to_string(),
-                parse_unavailable: true,
-                ..Default::default()
-            },
-            TargetSemanticSummary {
-                target: "right".to_string(),
-                parse_unavailable: true,
-                ..Default::default()
-            },
-        ];
-        let no_parse_res = plan_merge_queue_from_targets_with_experiments(
-            &targets,
-            &csr,
-            None,
-            &opts,
-            None,
-            SemanticConflictMode::Hybrid,
-            Some(&no_parse_sums),
-            Some(Instant::now() + Duration::from_secs(5)),
-        );
-        assert_eq!(no_parse_res.status, "degraded");
-        assert!(!no_parse_res.verified);
-        assert_eq!(no_parse_res.has_conflicts, None);
-        assert_eq!(
-            no_parse_res
-                .experimental_semantic_conflict_status
-                .as_deref(),
-            Some("degraded_no_parse")
-        );
-        assert!(
-            no_parse_res
-                .degraded_reason
-                .as_deref()
-                .unwrap_or("")
-                .contains("parse"),
-            "degraded_reason must explain missing parse feature: {:?}",
-            no_parse_res.degraded_reason
-        );
-    }
-
-    #[test]
     fn parse_merge_tree_stdin_output_handles_clean_conflict_and_errors() {
         let tree_a = "1111111111111111111111111111111111111111";
         let tree_b = "2222222222222222222222222222222222222222";
@@ -2359,121 +1922,6 @@ pub fn beta() -> i32 {
         assert!(parse_merge_tree_stdin_output(payload.as_bytes(), 3).is_err());
         assert!(parse_merge_tree_stdin_output(payload.as_bytes(), 1).is_err());
         assert!(parse_merge_tree_stdin_output(b"1\0not-a-sha\0\0", 1).is_err());
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
-    fn plan_merge_queue_detects_signature_drift_by_default_across_languages() {
-        let fixtures: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
-            (
-                "py",
-                "pkg/tax.py",
-                "def compute_tax(amount: int) -> int:\n    return amount // 10\n",
-                "def compute_tax(amount: int, rate_bps: int) -> int:\n    return amount * rate_bps // 10000\n",
-                "pkg/checkout.py",
-                "from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total\n",
-                "from pkg.tax import compute_tax\n\ndef checkout(total: int) -> int:\n    return total + compute_tax(total)\n",
-            ),
-            (
-                "java",
-                "src/billing/Tax.java",
-                "package billing;\npublic class Tax {\n    public static int computeTax(int amount) {\n        return amount / 10;\n    }\n}\n",
-                "package billing;\npublic class Tax {\n    public static int computeTax(int amount, int rateBps) {\n        return amount * rateBps / 10000;\n    }\n}\n",
-                "src/billing/Checkout.java",
-                "package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt;\n    }\n}\n",
-                "package billing;\npublic class Checkout {\n    public int total(int amt) {\n        return amt + Tax.computeTax(amt);\n    }\n}\n",
-            ),
-            (
-                "rs",
-                "src/tax.rs",
-                "pub fn compute_tax(amount: i64) -> i64 {\n    amount / 10\n}\n",
-                "pub fn compute_tax(amount: i64, rate_bps: i64) -> i64 {\n    amount * rate_bps / 10000\n}\n",
-                "src/checkout.rs",
-                "pub fn checkout(total: i64) -> i64 {\n    total\n}\n",
-                "pub fn checkout(total: i64) -> i64 {\n    total + compute_tax(total)\n}\n",
-            ),
-            (
-                "go",
-                "pkg/billing/tax.go",
-                "package billing\nfunc ComputeTax(amount int) int {\n    return amount / 10\n}\n",
-                "package billing\nfunc ComputeTax(amount int, rateBps int) int {\n    return amount * rateBps / 10000\n}\n",
-                "pkg/billing/checkout.go",
-                "package billing\nfunc Checkout(total int) int {\n    return total\n}\n",
-                "package billing\nfunc Checkout(total int) int {\n    return total + ComputeTax(total)\n}\n",
-            ),
-            (
-                "ts",
-                "src/billing/tax.ts",
-                "export function computeTax(amount: number): number {\n  return amount / 10;\n}\n",
-                "export function computeTax(amount: number, rateBps: number): number {\n  return (amount * rateBps) / 10000;\n}\n",
-                "src/billing/checkout.ts",
-                "import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total;\n}\n",
-                "import { computeTax } from './tax';\nexport function checkout(total: number): number {\n  return total + computeTax(total);\n}\n",
-            ),
-        ];
-
-        for &(label, lib_path, base_lib, drifted_lib, caller_path, base_caller, new_caller) in
-            fixtures
-        {
-            let repo = scratch_path(&format!("mq-default-ast-{label}"));
-            std::fs::create_dir_all(repo.join(lib_path).parent().unwrap()).unwrap();
-            std::fs::create_dir_all(repo.join(caller_path).parent().unwrap()).unwrap();
-            std::fs::write(repo.join(lib_path), base_lib).unwrap();
-            std::fs::write(repo.join(caller_path), base_caller).unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &[lib_path, caller_path]);
-
-            run_git_ok(&repo, &["checkout", "-b", "branch-drift"]);
-            std::fs::write(repo.join(lib_path), drifted_lib).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "drift"]);
-            let drift_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "branch-caller"]);
-            std::fs::write(repo.join(caller_path), new_caller).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "caller"]);
-            let caller_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[drift_sha.clone(), caller_sha.clone()],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha.clone()),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert!(
-                report.verified,
-                "[{label}] expected verified report: {report:?}"
-            );
-            assert_eq!(
-                report.status, "conflicts",
-                "[{label}] expected conflicts: {report:?}"
-            );
-            assert_eq!(
-                report.compatible_batches.len(),
-                2,
-                "[{label}] incompatible branches must be separated into 2 batches: {:?}",
-                report.compatible_batches
-            );
-            assert!(
-                report.conflict_matrix.iter().any(|edge| {
-                    edge.semantic_interference_findings.iter().any(|f| {
-                        f.kind == crate::semantic_conflict::SemanticInterferenceKind::SignatureContractDrift
-                    })
-                }),
-                "[{label}] expected SignatureContractDrift finding: {:?}",
-                report.conflict_matrix
-            );
-        }
     }
 
     #[cfg(feature = "parse")]
@@ -2599,120 +2047,6 @@ pub fn beta() -> i32 {
             "expected diagnostic_note recording merge-tree disabled: {:?}",
             no_mt.diagnostic_note
         );
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
-    fn plan_merge_queue_degrades_when_branch_exceeds_file_or_byte_cap() {
-        // 1. Exceed MAX_SEMANTIC_FILE_BYTES (256 KiB)
-        {
-            let repo = scratch_path("mq-bytes-cap");
-            std::fs::create_dir_all(repo.join("src")).unwrap();
-            std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
-            std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/a.rs", "src/b.rs"]);
-
-            run_git_ok(&repo, &["checkout", "-b", "big-file"]);
-            let big = format!(
-                "pub fn a() -> i32 {{ 10 }}\n// {}\n",
-                "x".repeat(crate::semantic_conflict::MAX_SEMANTIC_FILE_BYTES + 1024)
-            );
-            std::fs::write(repo.join("src/a.rs"), big).unwrap();
-            run_git_ok(&repo, &["commit", "-am", "big"]);
-            let big_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "small-file"]);
-            std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
-            run_git_ok(&repo, &["commit", "-am", "small"]);
-            let small_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[big_sha, small_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert_eq!(report.status, "degraded");
-            assert!(!report.verified);
-            assert_eq!(report.has_conflicts, None);
-            assert!(
-                report
-                    .degraded_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("MAX_SEMANTIC_FILE_BYTES"),
-                "expected MAX_SEMANTIC_FILE_BYTES in degraded_reason: {:?}",
-                report.degraded_reason
-            );
-        }
-
-        // 2. Exceed MAX_SEMANTIC_FILES_PER_TARGET (64)
-        {
-            let repo = scratch_path("mq-files-cap");
-            std::fs::create_dir_all(repo.join("src")).unwrap();
-            std::fs::write(repo.join("src/base.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
-            run_git_ok(&repo, &["init", "-b", "main"]);
-            run_git_ok(&repo, &["add", "."]);
-            run_git_ok(&repo, &["commit", "-m", "base"]);
-            let (db_path, base_sha) = index_git_tree_at_head(&repo, &["src/base.rs"]);
-
-            run_git_ok(&repo, &["checkout", "-b", "many-files"]);
-            for i in 0..=crate::semantic_conflict::MAX_SEMANTIC_FILES_PER_TARGET {
-                std::fs::write(
-                    repo.join(format!("src/f{i:03}.rs")),
-                    format!("pub fn f{i}() -> i32 {{ {i} }}\n"),
-                )
-                .unwrap();
-            }
-            run_git_ok(&repo, &["add", "src"]);
-            run_git_ok(&repo, &["commit", "-m", "many"]);
-            let many_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            run_git_ok(&repo, &["checkout", "-b", "one-file"]);
-            std::fs::write(repo.join("src/base.rs"), "pub fn base() -> i32 { 2 }\n").unwrap();
-            run_git_ok(&repo, &["commit", "-am", "one"]);
-            let one_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
-
-            run_git_ok(&repo, &["checkout", &base_sha]);
-            let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
-                &repo,
-                &store,
-                &[many_sha, one_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
-            )
-            .expect("plan_merge_queue");
-            let _ = std::fs::remove_dir_all(&repo);
-
-            assert_eq!(report.status, "degraded");
-            assert!(!report.verified);
-            assert_eq!(report.has_conflicts, None);
-            assert!(
-                report
-                    .degraded_reason
-                    .as_deref()
-                    .unwrap_or("")
-                    .contains("MAX_SEMANTIC_FILES_PER_TARGET"),
-                "expected MAX_SEMANTIC_FILES_PER_TARGET in degraded_reason: {:?}",
-                report.degraded_reason
-            );
-        }
     }
 
     #[cfg(feature = "parse")]

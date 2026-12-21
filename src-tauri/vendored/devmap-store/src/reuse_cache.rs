@@ -19,11 +19,13 @@ use devmap_resolve::lsp::{
     LspSiteKey, LSP_SERVERS,
 };
 use devmap_resolve::resolver::{
-    resolution_reuse_dir_name, ResolutionBudgetUsage, ResolutionEdgesSnapshot,
-    ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt,
-    ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
+    resolution_reuse_dir_name, ChunkFileOutput, ResolutionBudgetUsage, ResolutionChunkSink,
+    ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
+    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
 };
-use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver};
+use devmap_resolve::{
+    LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver, UnresolvedReference,
+};
 use rayon::prelude::*;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -207,6 +209,396 @@ fn open_sidecar_zst_reader(
     let file = std::fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
     zstd::stream::Decoder::new(file)
         .map_err(|e| format!("zstd decoder init for {}: {e}", path.display()))
+}
+
+static STREAM_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+type ZstdFileEncoder = zstd::stream::Encoder<'static, std::io::BufWriter<std::fs::File>>;
+
+fn create_temp_zst_encoder(path: &Path) -> Result<ZstdFileEncoder, String> {
+    let file = std::fs::File::create(path)
+        .map_err(|e| format!("create temp sidecar {}: {e}", path.display()))?;
+    let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+    let mut encoder = zstd::stream::Encoder::new(buf, SIDECAR_ZSTD_LEVEL)
+        .map_err(|e| format!("zstd encoder init for {}: {e}", path.display()))?;
+    encoder
+        .include_checksum(true)
+        .map_err(|e| format!("zstd checksum enable for {}: {e}", path.display()))?;
+    Ok(encoder)
+}
+
+fn write_framed_chunk<T: Serialize>(
+    encoder: &mut ZstdFileEncoder,
+    scratch: &mut Vec<u8>,
+    value: &T,
+) -> Result<(), String> {
+    use std::io::Write;
+    scratch.clear();
+    devmap_resolve::resolver::bincodec::to_writer(&mut *scratch, value)
+        .map_err(|e| format!("encode streamed chunk frame: {e}"))?;
+    let len = u32::try_from(scratch.len()).map_err(|_| {
+        format!(
+            "streamed chunk frame exceeds u32 length ({} bytes)",
+            scratch.len()
+        )
+    })?;
+    if len == 0 {
+        return Ok(());
+    }
+    encoder
+        .write_all(&len.to_le_bytes())
+        .map_err(|e| format!("write streamed chunk length: {e}"))?;
+    encoder
+        .write_all(scratch)
+        .map_err(|e| format!("write streamed chunk payload: {e}"))?;
+    Ok(())
+}
+
+fn finish_framed_zst_encoder(mut encoder: ZstdFileEncoder, path: &Path) -> Result<(), String> {
+    use std::io::Write;
+    encoder
+        .write_all(&0u32.to_le_bytes())
+        .map_err(|e| format!("write EOF sentinel to {}: {e}", path.display()))?;
+    let mut buf = encoder
+        .finish()
+        .map_err(|e| format!("finish zstd stream {}: {e}", path.display()))?;
+    buf.flush()
+        .map_err(|e| format!("flush {}: {e}", path.display()))?;
+    Ok(())
+}
+
+fn read_framed_zst_chunks<T, F>(path: &Path, mut on_chunk: F) -> Result<(), String>
+where
+    T: serde::de::DeserializeOwned,
+    F: FnMut(T),
+{
+    use std::io::Read;
+    let mut decoder = open_sidecar_zst_reader(path)?;
+    let mut len_buf = [0u8; 4];
+    let mut payload = Vec::new();
+    loop {
+        decoder
+            .read_exact(&mut len_buf)
+            .map_err(|e| format!("read frame length from {}: {e}", path.display()))?;
+        let len = u32::from_le_bytes(len_buf) as usize;
+        if len == 0 {
+            break;
+        }
+        payload.resize(len, 0);
+        decoder
+            .read_exact(&mut payload)
+            .map_err(|e| format!("read frame payload from {}: {e}", path.display()))?;
+        let decoded: T = devmap_resolve::resolver::bincodec::from_bytes(&payload)
+            .map_err(|e| format!("decode frame from {}: {e}", path.display()))?;
+        on_chunk(decoded);
+    }
+    Ok(())
+}
+
+/// Metadata captured during chunked streaming resolution so `build.rs` can
+/// finalize the per-file reuse cache after `save_generation` without keeping
+/// `produced: BTreeMap<String, ReusedFileResolution>` in memory.
+#[derive(Debug, Default)]
+pub struct StreamedReuseMetadata {
+    pub written_digests: BTreeMap<String, String>,
+    pub produced_paths: Vec<String>,
+    pub lsp_index_deps: BTreeMap<String, Vec<(u64, u64)>>,
+    pub reuse_blob_error: Option<String>,
+    pub reset_count: usize,
+}
+
+/// Completed temporary zstd sidecar files produced by
+/// [`DiskResolutionChunkSink::finish`].
+///
+/// Implements [`Drop`] to delete all temporary files even on early return or
+/// panic, so no partial sidecar files are ever left behind on disk.
+pub struct StreamedSidecarFiles {
+    edges_path: Option<PathBuf>,
+    unresolved_path: Option<PathBuf>,
+    deps_path: Option<PathBuf>,
+    pub reuse_meta: StreamedReuseMetadata,
+}
+
+impl StreamedSidecarFiles {
+    /// Read `file_index_deps` from its temporary zstd sidecar and immediately
+    /// unlink the temporary file.
+    pub fn read_file_index_deps(&mut self) -> Result<BTreeMap<String, Vec<u64>>, String> {
+        let Some(path) = self.deps_path.take() else {
+            return Ok(BTreeMap::new());
+        };
+        let mut deps = BTreeMap::new();
+        let res = read_framed_zst_chunks::<Vec<(String, Vec<u64>)>, _>(&path, |chunk| {
+            for (file_path, buckets) in chunk {
+                deps.insert(file_path, buckets);
+            }
+        });
+        let _ = std::fs::remove_file(&path);
+        res?;
+        Ok(deps)
+    }
+
+    /// Read streamed per-file `edges` and `unresolved` from their temporary
+    /// zstd sidecars (pre-allocating exact capacities) and unlink all remaining
+    /// temporary files.
+    pub fn read_edges_and_unresolved(
+        mut self,
+        total_edges: usize,
+        total_unresolved: usize,
+    ) -> Result<
+        (
+            Vec<ResolvedEdge>,
+            Vec<UnresolvedReference>,
+            StreamedReuseMetadata,
+        ),
+        String,
+    > {
+        let mut edges = Vec::with_capacity(total_edges);
+        if let Some(path) = self.edges_path.take() {
+            let res = read_framed_zst_chunks::<Vec<ResolvedEdge>, _>(&path, |chunk| {
+                edges.extend(chunk);
+            });
+            let _ = std::fs::remove_file(&path);
+            res?;
+        }
+        let mut unresolved = Vec::with_capacity(total_unresolved);
+        if let Some(path) = self.unresolved_path.take() {
+            let res = read_framed_zst_chunks::<Vec<UnresolvedReference>, _>(&path, |chunk| {
+                unresolved.extend(chunk);
+            });
+            let _ = std::fs::remove_file(&path);
+            res?;
+        }
+        if let Some(path) = self.deps_path.take() {
+            let _ = std::fs::remove_file(&path);
+        }
+        let meta = std::mem::take(&mut self.reuse_meta);
+        Ok((edges, unresolved, meta))
+    }
+}
+
+impl Drop for StreamedSidecarFiles {
+    fn drop(&mut self) {
+        for slot in [
+            &mut self.edges_path,
+            &mut self.unresolved_path,
+            &mut self.deps_path,
+        ] {
+            if let Some(path) = slot.take() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+}
+
+/// Disk-backed [`ResolutionChunkSink`] that streams each Stage 2 chunk's
+/// `edges`, `unresolved`, and `file_index_deps` into temporary checksummed
+/// zstd sidecars and (when enabled) writes per-file `.json.zst` reuse blobs
+/// incrementally per chunk without accumulating `produced` in memory.
+pub struct DiskResolutionChunkSink {
+    reuse_dir: PathBuf,
+    write_reuse_blobs: bool,
+    retain_lsp_index_deps: bool,
+    edges_path: Option<PathBuf>,
+    unresolved_path: Option<PathBuf>,
+    deps_path: Option<PathBuf>,
+    edges_enc: Option<ZstdFileEncoder>,
+    unresolved_enc: Option<ZstdFileEncoder>,
+    deps_enc: Option<ZstdFileEncoder>,
+    scratch: Vec<u8>,
+    reuse_meta: StreamedReuseMetadata,
+}
+
+impl DiskResolutionChunkSink {
+    pub fn new(
+        repo: &Path,
+        write_reuse_blobs: bool,
+        retain_lsp_index_deps: bool,
+    ) -> Result<Self, String> {
+        let delta_dir = delta_reuse_dir(repo);
+        std::fs::create_dir_all(&delta_dir)
+            .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
+        let rdir = reuse_dir(repo);
+        if write_reuse_blobs {
+            std::fs::create_dir_all(&rdir)
+                .map_err(|e| format!("could not create {}: {e}", rdir.display()))?;
+        }
+        let pid = std::process::id();
+        let seq = STREAM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let edges_path = delta_dir.join(format!(".stage2-edges.{pid}.{seq}.bin.zst.tmp"));
+        let unresolved_path = delta_dir.join(format!(".stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
+        let deps_path = delta_dir.join(format!(".stage2-deps.{pid}.{seq}.bin.zst.tmp"));
+
+        let mut sink = Self {
+            reuse_dir: rdir,
+            write_reuse_blobs,
+            retain_lsp_index_deps,
+            edges_path: Some(edges_path),
+            unresolved_path: Some(unresolved_path),
+            deps_path: Some(deps_path),
+            edges_enc: None,
+            unresolved_enc: None,
+            deps_enc: None,
+            scratch: Vec::with_capacity(256 * 1024),
+            reuse_meta: StreamedReuseMetadata::default(),
+        };
+        sink.open_encoders()?;
+        Ok(sink)
+    }
+
+    fn open_encoders(&mut self) -> Result<(), String> {
+        // Drop any previous encoders first so file handles are closed before
+        // truncating/recreating on retry.
+        self.edges_enc = None;
+        self.unresolved_enc = None;
+        self.deps_enc = None;
+        let edges_path = self
+            .edges_path
+            .as_ref()
+            .ok_or_else(|| "temp edges path missing".to_string())?;
+        let unresolved_path = self
+            .unresolved_path
+            .as_ref()
+            .ok_or_else(|| "temp unresolved path missing".to_string())?;
+        let deps_path = self
+            .deps_path
+            .as_ref()
+            .ok_or_else(|| "temp deps path missing".to_string())?;
+        self.edges_enc = Some(create_temp_zst_encoder(edges_path)?);
+        self.unresolved_enc = Some(create_temp_zst_encoder(unresolved_path)?);
+        self.deps_enc = Some(create_temp_zst_encoder(deps_path)?);
+        Ok(())
+    }
+
+    /// Flush and close all temporary zstd streams, returning a
+    /// [`StreamedSidecarFiles`] handle for post-drop reads.
+    pub fn finish(mut self) -> Result<StreamedSidecarFiles, String> {
+        if let (Some(enc), Some(path)) = (self.edges_enc.take(), self.edges_path.as_ref()) {
+            finish_framed_zst_encoder(enc, path)?;
+        }
+        if let (Some(enc), Some(path)) = (self.unresolved_enc.take(), self.unresolved_path.as_ref())
+        {
+            finish_framed_zst_encoder(enc, path)?;
+        }
+        if let (Some(enc), Some(path)) = (self.deps_enc.take(), self.deps_path.as_ref()) {
+            finish_framed_zst_encoder(enc, path)?;
+        }
+        Ok(StreamedSidecarFiles {
+            edges_path: self.edges_path.take(),
+            unresolved_path: self.unresolved_path.take(),
+            deps_path: self.deps_path.take(),
+            reuse_meta: std::mem::take(&mut self.reuse_meta),
+        })
+    }
+}
+
+impl ResolutionChunkSink for DiskResolutionChunkSink {
+    fn reset_for_retry(&mut self) -> Result<(), String> {
+        self.reuse_meta.reset_count += 1;
+        self.reuse_meta.written_digests.clear();
+        self.reuse_meta.produced_paths.clear();
+        self.reuse_meta.lsp_index_deps.clear();
+        self.reuse_meta.reuse_blob_error = None;
+        self.open_encoders()
+    }
+
+    fn accept_chunk(&mut self, chunk: Vec<ChunkFileOutput<'_>>) -> Result<(), String> {
+        if self.write_reuse_blobs && self.reuse_meta.reuse_blob_error.is_none() {
+            let rdir = &self.reuse_dir;
+            let write_outcomes: Vec<(&str, Result<String, String>)> = chunk
+                .par_iter()
+                .filter(|file| !file.reused)
+                .map(|file| {
+                    (
+                        file.file_path,
+                        write_reuse_blob_borrowed(
+                            rdir,
+                            file.file_path,
+                            file.content_hash,
+                            &file.edges,
+                            &file.unresolved,
+                            &file.package_groups,
+                            &file.index_deps,
+                        ),
+                    )
+                })
+                .collect();
+            let mut failures = Vec::new();
+            for (file_path, outcome) in write_outcomes {
+                match outcome {
+                    Ok(hex) => {
+                        self.reuse_meta
+                            .written_digests
+                            .insert(file_path.to_string(), hex);
+                    }
+                    Err(err) => failures.push(err),
+                }
+            }
+            if !failures.is_empty() {
+                self.reuse_meta.reuse_blob_error = Some(failures.join("; "));
+            }
+        }
+
+        let mut chunk_edges: Vec<ResolvedEdge> = Vec::new();
+        let mut chunk_unresolved: Vec<UnresolvedReference> = Vec::new();
+        let mut chunk_deps: Vec<(String, Vec<u64>)> = Vec::with_capacity(chunk.len());
+
+        for file in chunk {
+            let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
+            chunk_deps.push((file.file_path.to_string(), bucket_ids));
+            if !file.reused {
+                self.reuse_meta
+                    .produced_paths
+                    .push(file.file_path.to_string());
+                if self.retain_lsp_index_deps {
+                    self.reuse_meta
+                        .lsp_index_deps
+                        .insert(file.file_path.to_string(), file.index_deps);
+                }
+            }
+            chunk_edges.extend(file.edges);
+            chunk_unresolved.extend(file.unresolved);
+        }
+
+        if !chunk_edges.is_empty() {
+            let enc = self
+                .edges_enc
+                .as_mut()
+                .ok_or_else(|| "temp edges encoder not open".to_string())?;
+            write_framed_chunk(enc, &mut self.scratch, &chunk_edges)?;
+        }
+        if !chunk_unresolved.is_empty() {
+            let enc = self
+                .unresolved_enc
+                .as_mut()
+                .ok_or_else(|| "temp unresolved encoder not open".to_string())?;
+            write_framed_chunk(enc, &mut self.scratch, &chunk_unresolved)?;
+        }
+        if !chunk_deps.is_empty() {
+            let enc = self
+                .deps_enc
+                .as_mut()
+                .ok_or_else(|| "temp deps encoder not open".to_string())?;
+            write_framed_chunk(enc, &mut self.scratch, &chunk_deps)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for DiskResolutionChunkSink {
+    fn drop(&mut self) {
+        self.edges_enc = None;
+        self.unresolved_enc = None;
+        self.deps_enc = None;
+        for slot in [
+            &mut self.edges_path,
+            &mut self.unresolved_path,
+            &mut self.deps_path,
+        ] {
+            if let Some(path) = slot.take() {
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
 }
 
 /// Check whether the persisted delta sidecars (`resolver-index.bin.zst`,
@@ -1105,12 +1497,12 @@ pub fn apply_reused_lsp_blobs(
     }
 }
 
-/// Persist freshly computed per-file LSP enrichment blobs and prune blobs for
-/// removed files.
-pub fn persist_lsp_reuse(
+/// Persist freshly computed per-file LSP enrichment blobs using pre-extracted
+/// `index_deps` (without retaining `produced: BTreeMap<String, ReusedFileResolution>`).
+pub fn persist_lsp_reuse_with_deps(
     repo: &Path,
     extractions: &[Extraction],
-    produced: &BTreeMap<String, ReusedFileResolution>,
+    produced_index_deps: &BTreeMap<String, Vec<(u64, u64)>>,
     file_enrichments: &BTreeMap<String, LspFileEnrichment>,
 ) -> Result<(), String> {
     let dir = lsp_reuse_dir(repo);
@@ -1129,7 +1521,7 @@ pub fn persist_lsp_reuse(
         let Some(&content_hash) = extraction_hashes.get(file_path.as_str()) else {
             continue;
         };
-        let Some(reused_syntax) = produced.get(file_path) else {
+        let Some(index_deps) = produced_index_deps.get(file_path) else {
             continue;
         };
         let binary_sha256 = match binary_hashes.get(enrichment.binary_path.as_path()) {
@@ -1154,7 +1546,7 @@ pub fn persist_lsp_reuse(
                 server_binary: enrichment.server_binary.clone(),
                 server_version: enrichment.server_version.clone(),
                 binary_sha256,
-                index_deps: reused_syntax.index_deps.clone(),
+                index_deps: index_deps.clone(),
                 target_file_hashes,
                 edges: enrichment.edges.clone(),
                 resolved_site_keys: enrichment.resolved_site_keys.clone(),
@@ -1176,6 +1568,21 @@ pub fn persist_lsp_reuse(
         )
     })?;
     Ok(())
+}
+
+/// Persist freshly computed per-file LSP enrichment blobs and prune blobs for
+/// removed files.
+pub fn persist_lsp_reuse(
+    repo: &Path,
+    extractions: &[Extraction],
+    produced: &BTreeMap<String, ReusedFileResolution>,
+    file_enrichments: &BTreeMap<String, LspFileEnrichment>,
+) -> Result<(), String> {
+    let deps: BTreeMap<String, Vec<(u64, u64)>> = produced
+        .iter()
+        .map(|(k, v)| (k.clone(), v.index_deps.clone()))
+        .collect();
+    persist_lsp_reuse_with_deps(repo, extractions, &deps, file_enrichments)
 }
 
 fn write_lsp_reuse_blob(
@@ -1219,10 +1626,11 @@ fn remove_old_lsp_reuse_epochs(repo: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-pub fn reuse_must_fall_back(
+pub fn reuse_must_fall_back_streamed(
     reused_any: bool,
     saved: Option<&ResolutionBudgetUsage>,
-    outcome: &ResolveReuse,
+    has_budget_gaps: bool,
+    budget: ResolutionBudgetUsage,
     limits: &ResolutionLimits,
 ) -> bool {
     if !reused_any {
@@ -1234,18 +1642,96 @@ pub fn reuse_must_fall_back(
     let Some(saved) = saved else {
         return true;
     };
-    if !outcome.result.budget_gaps().is_empty() {
+    if has_budget_gaps {
         return true;
     }
-    saved.visits.saturating_add(outcome.budget.visits) > limits.candidate_visits
-        || saved
-            .retained_bytes
-            .saturating_add(outcome.budget.retained_bytes)
+    saved.visits.saturating_add(budget.visits) > limits.candidate_visits
+        || saved.retained_bytes.saturating_add(budget.retained_bytes)
             > limits.retained_candidate_bytes
-        || saved
-            .evidence_bytes
-            .saturating_add(outcome.budget.evidence_bytes)
+        || saved.evidence_bytes.saturating_add(budget.evidence_bytes)
             > limits.ambiguity_evidence_bytes
+}
+
+pub fn reuse_must_fall_back(
+    reused_any: bool,
+    saved: Option<&ResolutionBudgetUsage>,
+    outcome: &ResolveReuse,
+    limits: &ResolutionLimits,
+) -> bool {
+    reuse_must_fall_back_streamed(
+        reused_any,
+        saved,
+        !outcome.result.budget_gaps().is_empty(),
+        outcome.budget,
+        limits,
+    )
+}
+
+/// Snapshot the prior `blob_sha256` manifest from `reuse_dir(repo)` before
+/// unbinding so unchanged files can carry forward their digests when freshly
+/// resolved blobs are streamed chunk-by-chunk during Stage 2.
+pub fn read_prior_reuse_digests(repo: &Path) -> BTreeMap<String, String> {
+    read_binding_blob_digests(&reuse_dir(repo))
+}
+
+/// Finalize the reuse cache after `save_generation` when per-file `.json.zst`
+/// blobs were already written chunk-by-chunk during Stage 2 by
+/// [`DiskResolutionChunkSink`].
+#[allow(clippy::too_many_arguments)]
+pub fn persist_resolution_reuse_prewritten(
+    repo: &Path,
+    store: &Store,
+    generation_id: u32,
+    extractions: &[Extraction],
+    prior_digests: &BTreeMap<String, String>,
+    written_digests: &BTreeMap<String, String>,
+    reuse_blob_error: Option<&str>,
+    full_resolve: bool,
+    limits: &ResolutionLimits,
+    usage: ResolutionBudgetUsage,
+) -> Result<(), String> {
+    if let Some(err) = reuse_blob_error {
+        return Err(err.to_string());
+    }
+    let dir = reuse_dir(repo);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    match std::fs::remove_file(reuse_binding_path(&dir)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("could not unbind the reuse cache: {error}")),
+    }
+    if full_resolve {
+        let receipt = ReuseBudgetReceipt {
+            candidate_visits: limits.candidate_visits,
+            retained_candidate_bytes: limits.retained_candidate_bytes,
+            ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
+            degraded_candidates: limits.degraded_candidates,
+            refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
+            usage,
+        };
+        let bytes = serde_json::to_vec(&receipt)
+            .map_err(|error| format!("could not encode the budget receipt: {error}"))?;
+        write_atomic(&dir.join("budget.json"), &bytes)
+            .map_err(|error| format!("could not write the budget receipt: {error}"))?;
+    }
+    prune_reuse_blobs(&dir, extractions)
+        .map_err(|error| format!("could not prune stale reuse blobs: {error}"))?;
+    let mut blob_sha256: BTreeMap<String, String> = BTreeMap::new();
+    for ext in extractions {
+        if let Some(hex) = written_digests.get(&ext.file_path) {
+            blob_sha256.insert(ext.file_path.clone(), hex.clone());
+        } else if let Some(hex) = prior_digests.get(&ext.file_path) {
+            blob_sha256.insert(ext.file_path.clone(), hex.clone());
+        }
+    }
+    bind_reuse_cache_with_digests(&dir, store, generation_id, Some(&blob_sha256))?;
+    remove_old_reuse_epochs(repo).map_err(|error| {
+        format!(
+            "the current reuse cache was written, but an older epoch could not be removed: {error}"
+        )
+    })?;
+    Ok(())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1330,12 +1816,31 @@ pub fn persist_resolution_reuse(
     Ok(())
 }
 
-fn write_reuse_blob(
+fn write_reuse_blob_borrowed(
     dir: &Path,
     file_path: &str,
-    file: &ReusedFileResolution,
+    content_hash: u64,
+    edges: &[ResolvedEdge],
+    unresolved: &[UnresolvedReference],
+    package_groups: &BTreeMap<String, BTreeSet<String>>,
+    index_deps: &[(u64, u64)],
 ) -> Result<String, String> {
-    let json = serde_json::to_string(file)
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        content_hash: u64,
+        edges: &'a [ResolvedEdge],
+        unresolved: &'a [UnresolvedReference],
+        package_groups: &'a BTreeMap<String, BTreeSet<String>>,
+        index_deps: &'a [(u64, u64)],
+    }
+    let borrowed = Borrowed {
+        content_hash,
+        edges,
+        unresolved,
+        package_groups,
+        index_deps,
+    };
+    let json = serde_json::to_string(&borrowed)
         .map_err(|error| format!("{file_path}: could not encode the resolution: {error}"))?;
     // The cap is on the JSON, the size a reader will allocate, not the frame.
     if json.len() as u64 > REUSE_BLOB_MAX_BYTES {
@@ -1351,6 +1856,22 @@ fn write_reuse_blob(
     write_atomic(&reuse_blob_path(dir, file_path), &frame)
         .map_err(|error| format!("{file_path}: {error}"))?;
     Ok(hex)
+}
+
+fn write_reuse_blob(
+    dir: &Path,
+    file_path: &str,
+    file: &ReusedFileResolution,
+) -> Result<String, String> {
+    write_reuse_blob_borrowed(
+        dir,
+        file_path,
+        file.content_hash,
+        &file.edges,
+        &file.unresolved,
+        &file.package_groups,
+        &file.index_deps,
+    )
 }
 
 /// Write `bytes` to `dest` by renaming a sibling temp file over it.
@@ -1513,19 +2034,59 @@ pub fn changed_file_state(
 /// Compute [`ChangedFileState`] directly from a [`devmap_extract::ScannedTree`]
 /// without deserializing cached extractions from SQLite.
 ///
-/// Also returns `(current_hashes, deleted_paths)` so the delta path can look up
-/// invalidated files by content hash even after `scanned.sources` is dropped.
+/// Also returns `(current_hashes, previous_changed_hashes, deleted_paths)` so
+/// the delta path can look up both invalidated files (by current content hash)
+/// and changed files' prior cached extractions (by previous content hash) even
+/// after `scanned.sources` is dropped.
+#[allow(clippy::type_complexity)]
 pub fn changed_file_state_from_scanned(
     store: &Store,
     scanned: &devmap_extract::ScannedTree,
-) -> anyhow::Result<(ChangedFileState, BTreeMap<String, u64>, Vec<String>)> {
-    let previous_hashes = store.latest_file_hashes()?;
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
     let hashed: Vec<(String, u64)> = scanned
         .sources
         .par_iter()
         .map(|(path, src)| (path.clone(), devmap_extract::source_identity(src)))
         .collect();
     let current_hashes: BTreeMap<String, u64> = hashed.into_iter().collect();
+    changed_file_state_from_hash_map(store, current_hashes)
+}
+
+/// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
+/// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
+/// bytes in memory.
+pub fn changed_file_state_from_hashes(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTreeHashes,
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
+    let current_hashes: BTreeMap<String, u64> = scanned
+        .hashes
+        .iter()
+        .map(|(path, hash)| (path.clone(), *hash))
+        .collect();
+    changed_file_state_from_hash_map(store, current_hashes)
+}
+
+fn changed_file_state_from_hash_map(
+    store: &Store,
+    current_hashes: BTreeMap<String, u64>,
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
+    let previous_hashes = store.latest_file_hashes()?;
 
     if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {
         return Ok((
@@ -1535,6 +2096,7 @@ pub fn changed_file_state_from_scanned(
                 can_narrow_write: false,
             },
             current_hashes,
+            BTreeMap::new(),
             Vec::new(),
         ));
     }
@@ -1567,6 +2129,11 @@ pub fn changed_file_state_from_scanned(
         }
     }
 
+    let previous_changed_hashes: BTreeMap<String, u64> = changed
+        .iter()
+        .filter_map(|path| previous_hashes.get(path).map(|&h| (path.clone(), h)))
+        .collect();
+
     Ok((
         ChangedFileState {
             changed,
@@ -1574,6 +2141,7 @@ pub fn changed_file_state_from_scanned(
             can_narrow_write: same_file_set,
         },
         current_hashes,
+        previous_changed_hashes,
         deleted_paths,
     ))
 }

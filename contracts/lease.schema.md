@@ -41,6 +41,7 @@ an optional, validated `scope` object:
 | `scope` field | Meaning |
 |---|---|
 | `planned_files` | paths, or `{path, allowed_change?, reason?}`; `allowed_change` is one of `create`, `modify`, `delete`, `read_only` |
+| `planned_symbols` | structured symbol scopes `{file_path, symbol_name, symbol_kind?, allowed_change?, reason?}` |
 | `forbidden_changes` | globs the task must not touch |
 | `allowed_commands` | commands the task may run |
 | `expected_tests` | commands that prove the task |
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS task_scope_appends (
     planned_files_json VARCHAR NOT NULL DEFAULT '[]',
     allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
     expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+    planned_symbols_json VARCHAR NOT NULL DEFAULT '[]',
     PRIMARY KEY (task_id)
 );
 ```

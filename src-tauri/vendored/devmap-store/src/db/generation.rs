@@ -1,9 +1,9 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
-    validate_head_sha, BuildHistoryRow, CachedSourceFreshness, ConnectionStamp, FileSymbolsPage,
-    Keyed, LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta, Store,
-    StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL,
-    MAX_PENDING_ATTEMPTS,
+    validate_head_sha, BuildHistoryRow, CachedSourceFreshness, CachedStoreHealth, ConnectionStamp,
+    FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta,
+    Store, StoreHealthSummary, StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName,
+    FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1069,6 +1069,22 @@ impl Store {
         self.refuse_if_read_only()?;
         validate_head_sha(head_sha)?;
         let mut conn = lock_conn(&self.conn)?;
+        let current_head: Option<String> = conn
+            .query_row(
+                "SELECT head_sha FROM generations ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_head) = current_head else {
+            return Err(refusal(
+                "no generation to restamp: nothing has been indexed yet — run `devmap build`",
+            ));
+        };
+        let needs_rebind_clear = normalize_seed_rebind && Self::seed_rebind_row(&conn)?.is_some();
+        if current_head == head_sha && !needs_rebind_clear {
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
         let changed = tx.execute(
             "UPDATE generations SET head_sha = ?1
@@ -1159,7 +1175,7 @@ impl Store {
                 return Ok(*current);
             }
         }
-        let current = Self::payload_is_current_locked(&conn)?;
+        let current = self.payload_is_current_locked(&conn)?;
         if let (Some(generation), Ok(mut checks)) = (generation, self.generation_checks.lock()) {
             checks.payload_current = Some(Keyed::new(generation, stamp, current));
         }
@@ -1171,19 +1187,64 @@ impl Store {
     /// that wrote its edges are both the ones running now. The cache above may
     /// key it by generation: the resolver stamp is read from that generation's
     /// row and the epoch it is compared with is compiled in.
-    fn payload_is_current_locked(conn: &rusqlite::Connection) -> Result<bool> {
+    fn payload_is_current_locked(&self, conn: &rusqlite::Connection) -> Result<bool> {
         Ok(Self::extraction_is_current_on(conn)?
-            && Self::resolver_stamp_on(conn)? == ResolverStamp::Current)
+            && self.resolver_stamp_on(conn)? == ResolverStamp::Current)
     }
 
     /// How the resolver stamp in the latest generation relates to this
     /// binary's `RESOLUTION_REUSE_EPOCH`. Read-only; see [`ResolverStamp`].
     pub fn latest_generation_resolver_stamp(&self) -> Result<ResolverStamp> {
         let conn = lock_conn(&self.conn)?;
-        Self::resolver_stamp_on(&conn)
+        self.resolver_stamp_on(&conn)
     }
 
-    fn resolver_stamp_on(conn: &rusqlite::Connection) -> Result<ResolverStamp> {
+    /// Whether `generation_analysis_meta` can be trusted for `generation` without
+    /// re-parsing `generations.analysis_json`.
+    ///
+    /// Returns `true` only for file-backed stores whose FTS5 integrity watermark
+    /// still matches `generation` and the current on-disk file/WAL state (proving
+    /// no external SQLite write has mutated `generations.analysis_json` since the
+    /// last verified commit). In-memory stores have no file/WAL watermark to
+    /// detect direct SQL mutations and fall back to `generations.analysis_json`.
+    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+        if self.db_path.is_none() {
+            return Ok(false);
+        }
+        Self::fts_watermark_matches(conn, self.db_path.as_deref(), generation, false)
+    }
+
+    fn classify_resolver_epoch(stored: &str) -> ResolverStamp {
+        let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+        if stored == current {
+            ResolverStamp::Current
+        } else {
+            match (unsigned_epoch(stored), unsigned_epoch(current)) {
+                (Some(stored), Some(current)) if stored < current => ResolverStamp::Older,
+                (Some(stored), Some(current)) if stored > current => ResolverStamp::Newer,
+                _ => ResolverStamp::Different,
+            }
+        }
+    }
+
+    fn resolver_stamp_on(&self, conn: &rusqlite::Connection) -> Result<ResolverStamp> {
+        if Self::relation_is_table(conn, "generation_analysis_meta")? {
+            if let Some(generation) = Self::latest_generation_id_locked(conn)? {
+                if self.analysis_meta_trusted(conn, generation)? {
+                    let meta_epoch: Option<String> = conn
+                        .query_row(
+                            "SELECT resolver_epoch FROM generation_analysis_meta
+                              WHERE generation_id = ?1",
+                            params![generation],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(stored) = meta_epoch {
+                        return Ok(Self::classify_resolver_epoch(&stored));
+                    }
+                }
+            }
+        }
         // `json_each` lists a duplicated key once per occurrence, so the count
         // sees what `json_extract` would silently resolve. Only a bounded prefix
         // of a text stamp is fetched: a hostile stamp must cost no more to read
@@ -1421,64 +1482,6 @@ impl Store {
         }))
     }
 
-    /// Symbols extracted for `(path, content_hash)` from retained historical
-    /// `file_payloads` and `payload_nodes` rows, even when a newer generation
-    /// has since indexed a different version of `path`.
-    ///
-    /// Returns `Ok(None)` when no retained payload matches `(path, content_hash)`.
-    /// When multiple payloads match the same `(file_id, content_hash)`, selects
-    /// the newest `payload_id` so one consistent extraction is returned.
-    pub fn symbols_for_file_by_content_hash(
-        &self,
-        path: &str,
-        content_hash: u64,
-    ) -> Result<Option<Vec<StoredSymbol>>> {
-        let conn = lock_conn(&self.conn)?;
-        let snapshot = conn.unchecked_transaction()?;
-        let payload_id: Option<i64> = snapshot
-            .query_row(
-                "SELECT f.payload_id
-                 FROM file_payloads f
-                 JOIN paths p ON p.id = f.file_id
-                 WHERE p.path = ?1 AND f.content_hash = ?2
-                 ORDER BY f.payload_id DESC
-                 LIMIT 1",
-                params![path, content_hash as i64],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(payload_id) = payload_id else {
-            return Ok(None);
-        };
-        let mut stmt = snapshot.prepare(
-            "SELECT n.name, n.qualified_name, n.kind, p.path,
-                    n.span_start, n.span_end, n.is_exported, f.content_hash
-             FROM payload_nodes n
-             JOIN file_payloads f ON f.payload_id = n.payload_id
-             JOIN paths p ON p.id = f.file_id
-             WHERE n.payload_id = ?1
-             ORDER BY n.span_start, n.ord_in_file",
-        )?;
-        let rows = stmt
-            .query_map(params![payload_id], |row| {
-                let name: String = row.get(0)?;
-                let path: String = row.get(3)?;
-                let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
-                Ok(StoredSymbol {
-                    name,
-                    qualified_name: row.get(1)?,
-                    kind: row.get(2)?,
-                    path,
-                    span_start,
-                    span_end,
-                    is_exported: row.get::<_, i64>(6)? != 0,
-                    content_hash: row.get::<_, i64>(7)? as u64,
-                })
-            })?
-            .collect::<Result<Vec<_>>>()?;
-        Ok(Some(rows))
-    }
-
     /// Symbols declared across a batch of `paths` in the latest generation.
     ///
     /// `None` when the store holds no generation. An empty `rows_by_path` with
@@ -1713,15 +1716,18 @@ impl Store {
         generation: u32,
         node_count: usize,
         whole: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, bool)> {
         if node_count == 0 {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let unreadable = |error: rusqlite::Error| -> Result<Option<String>> {
+        let unreadable = |error: rusqlite::Error| -> Result<(Option<String>, bool)> {
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
-                Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index (`nodes_fts`) could not be read: {error}"
-                ))))
+                Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index (`nodes_fts`) could not be read: {error}"
+                    ))),
+                    false,
+                ))
             } else {
                 Err(error)
             }
@@ -1763,28 +1769,48 @@ impl Store {
             None => None,
         };
 
-        // The whole check walks every symbol of the generation through the
-        // index, which on a large store is the bulk of a no-change build's work,
-        // so a caller on a hot path (`build`) opts out of it and leaves the
-        // partial-loss count to `status`.
-        // The MATCH above reads only one symbol's postings. Run the deeper
-        // targeted FTS5 integrity check across all five shadow tables (B-tree,
-        // cell payloads, overflow pages) and every `nodes_fts_data` segment
-        // block, and the same over `ask_fts` when the schema has it, so
-        // `status`, `build`, and `fts_verdict` never disagree about shadow page
-        // or non-structure block damage.
-        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
-            ))));
+        // Fast path: when the generation-scoped FTS5 integrity watermark
+        // matches the current SQLite file header + WAL/file state, skip the
+        // 15-table PRAGMA integrity_check and 3-index fts5vocab deep scan (and
+        // the whole-generation reachable count when `whole_verified` is set),
+        // relying on the O(1) MATCH readability probe above.
+        if Self::fts_watermark_matches(snapshot, self.db_path.as_deref(), generation, whole)? {
+            return match (&probe, probe_hits) {
+                (Some(name), Some(0)) => Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index holds generation {generation}'s rows but finds none \
+                         of them: a search for its symbol {name:?} matched nothing"
+                    ))),
+                    false,
+                )),
+                _ => Ok((None, false)),
+            };
         }
+
+        // Watermark absent or invalidated: run the full deep targeted FTS5
+        // integrity check across all shadow tables (B-tree, cell payloads,
+        // overflow pages) and every segment block via `fts5vocab`.
+        self.fts_deep_check_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+                ))),
+                false,
+            ));
+        }
+        let can_refresh_watermark = !self.read_only && self.db_path.is_some();
         if !whole {
             return match (&probe, probe_hits) {
-                (Some(name), Some(0)) => Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index holds generation {generation}'s rows but finds none \
-                     of them: a search for its symbol {name:?} matched nothing"
-                )))),
-                _ => Ok(None),
+                (Some(name), Some(0)) => Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index holds generation {generation}'s rows but finds none \
+                         of them: a search for its symbol {name:?} matched nothing"
+                    ))),
+                    false,
+                )),
+                _ => Ok((None, can_refresh_watermark)),
             };
         }
         let memo = self
@@ -1819,19 +1845,25 @@ impl Store {
             }
         };
         if reachable < node_count {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index reaches {reachable} of {node_count} symbols of \
-                 generation {generation}, so searches answer with a subset and report it \
-                 as the whole"
-            ))));
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index reaches {reachable} of {node_count} symbols of \
+                     generation {generation}, so searches answer with a subset and report it \
+                     as the whole"
+                ))),
+                false,
+            ));
         }
         if let (Some(name), Some(0)) = (&probe, probe_hits) {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index holds generation {generation}'s rows but finds none \
-                 of them: a search for its symbol {name:?} matched nothing"
-            ))));
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index holds generation {generation}'s rows but finds none \
+                     of them: a search for its symbol {name:?} matched nothing"
+                ))),
+                false,
+            ));
         }
-        Ok(None)
+        Ok((None, can_refresh_watermark))
     }
 
     /// Why the latest generation's search index cannot be trusted, if it cannot:
@@ -1861,25 +1893,196 @@ impl Store {
         self.search_index_damage_at(false)
     }
 
-    fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
+    /// Number of uncached [`Self::store_health`] probes performed on this handle.
+    pub fn store_health_probe_calls(&self) -> u64 {
+        self.store_health_probe_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Shared read-only store health probe for hot-path query and MCP surfaces.
+    ///
+    /// Inspects generation presence, full-text search index readability (using
+    /// the hot-path probe behind [`Self::search_index_unreadable`], never a
+    /// whole-symbol-count scan), extraction payload currency, resolver stamp
+    /// state, quarantined pending paths, and the latest generation's analysis
+    /// status — without walking the working tree.
+    ///
+    /// Results are cached per `(generation_id, pending_count, ConnectionStamp)`
+    /// and bounded in age by [`crate::db::GENERATION_CHECK_MAX_AGE`], so
+    /// repeated queries against an unchanged generation reuse the cached
+    /// verdict while any generation commit, pending-queue change, or external
+    /// write invalidates it immediately.
+    pub fn store_health(&self) -> Result<StoreHealthSummary> {
         let conn = lock_conn(&self.conn)?;
+        let stamp = Self::connection_stamp(&conn)?;
         let snapshot = conn.unchecked_transaction()?;
-        let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
-            return Ok(None);
+        let latest = Self::latest_generation_id_locked(&snapshot)?;
+        let pending_count: usize =
+            snapshot.query_row("SELECT COUNT(*) FROM pending_paths", [], |row| {
+                row.get::<_, i64>(0).map(|n| n as usize)
+            })?;
+        let Some(generation) = latest else {
+            return Ok(StoreHealthSummary {
+                generation_id: None,
+                pending_count,
+                quarantined_count: 0,
+                search_index_damage: None,
+                extraction_obsolete: false,
+                degraded_reason: None,
+            });
         };
-        // The whole check compares against the symbol count; the readable probe
-        // only needs to know whether there is a symbol to look for, which a
-        // single index probe answers without counting every row.
-        let node_count = if whole {
-            self.generation_counts_locked(&snapshot, generation)?.0
+        if let Ok(cache) = self.store_health_cache.lock() {
+            if let Some(cached) = cache.as_ref() {
+                if cached.generation_id == generation
+                    && cached.pending_count == pending_count
+                    && cached.stamp == stamp
+                    && crate::db::memo_now().saturating_duration_since(cached.held_at)
+                        < crate::db::GENERATION_CHECK_MAX_AGE
+                {
+                    return Ok(cached.summary.clone());
+                }
+            }
+        }
+        self.store_health_probe_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        let search_index_damage = if let Some(damage) = &self.full_text_damage {
+            Some(damage.clone())
         } else {
-            snapshot.query_row(
+            let has_nodes: usize = snapshot.query_row(
                 "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
                 params![generation],
                 |row| row.get::<_, i64>(0).map(|found| found as usize),
-            )?
+            )?;
+            match self.fts_health_locked(&snapshot, generation, has_nodes, false) {
+                Ok((reason, _needs_refresh)) => reason,
+                Err(error) => Some(fts_damage_reason(&format!(
+                    "the full-text index (`nodes_fts`) could not be read: {error}"
+                ))),
+            }
         };
-        self.fts_health_locked(&snapshot, generation, node_count, whole)
+
+        let (extraction_obsolete, extraction_reason) =
+            match Self::extraction_is_current_on(&snapshot) {
+                Ok(true) => (false, None),
+                Ok(false) => (
+                    true,
+                    Some(
+                        "stored extraction payload is obsolete; rebuild with the current analyzer"
+                            .to_string(),
+                    ),
+                ),
+                Err(error) => (
+                    false,
+                    Some(format!("extraction currency unverified: {error}")),
+                ),
+            };
+
+        let (resolver_reason, analysis_reason) =
+            match self.read_analysis_meta_locked(&snapshot, generation, stamp) {
+                Ok((resolver_stamp, analysis_status)) => {
+                    let resolver = match resolver_stamp {
+                        ResolverStamp::Current => None,
+                        other => Some(other.reason().to_string()),
+                    };
+                    let analysis = match analysis_status {
+                        Some(AnalysisStatus::Ok) | None => None,
+                        Some(AnalysisStatus::Partial { reason }) => Some(if reason.is_empty() {
+                            "partial".to_string()
+                        } else {
+                            format!("partial: {reason}")
+                        }),
+                        Some(AnalysisStatus::Timeout { reason }) => Some(if reason.is_empty() {
+                            "timeout".to_string()
+                        } else {
+                            format!("timeout: {reason}")
+                        }),
+                    };
+                    (resolver, analysis)
+                }
+                Err(error) => (Some(format!("resolver epoch unverified: {error}")), None),
+            };
+
+        let quarantined_count: usize = if pending_count > 0 {
+            snapshot.query_row(
+                "SELECT COUNT(*) FROM pending_paths WHERE attempts >= ?1",
+                params![MAX_PENDING_ATTEMPTS],
+                |row| row.get::<_, i64>(0).map(|count| count as usize),
+            )?
+        } else {
+            0
+        };
+        let quarantine_reason = (quarantined_count > 0).then(|| {
+            format!(
+                "{quarantined_count} path(s) exceeded the retry threshold \
+                 (attempts >= {MAX_PENDING_ATTEMPTS}) — `devmap repair --pending` drops them"
+            )
+        });
+
+        let degraded_reason = devmap_analyze::combine_reasons(
+            devmap_analyze::combine_reasons(
+                devmap_analyze::combine_reasons(
+                    devmap_analyze::combine_reasons(search_index_damage.clone(), extraction_reason),
+                    resolver_reason,
+                ),
+                quarantine_reason,
+            ),
+            analysis_reason,
+        );
+
+        let summary = StoreHealthSummary {
+            generation_id: Some(generation),
+            pending_count,
+            quarantined_count,
+            search_index_damage,
+            extraction_obsolete,
+            degraded_reason,
+        };
+        if let Ok(mut cache) = self.store_health_cache.lock() {
+            *cache = Some(CachedStoreHealth {
+                generation_id: generation,
+                pending_count,
+                stamp,
+                held_at: crate::db::memo_now(),
+                summary: summary.clone(),
+            });
+        }
+        Ok(summary)
+    }
+
+    fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let (generation, result, needs_refresh) = {
+            let snapshot = conn.unchecked_transaction()?;
+            let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
+                return Ok(None);
+            };
+            // The whole check compares against the symbol count; the readable probe
+            // only needs to know whether there is a symbol to look for, which a
+            // single index probe answers without counting every row.
+            let node_count = if whole {
+                self.generation_counts_locked(&snapshot, generation)?.0
+            } else {
+                snapshot.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|found| found as usize),
+                )?
+            };
+            let (result, needs_refresh) =
+                self.fts_health_locked(&snapshot, generation, node_count, whole)?;
+            (generation, result, needs_refresh)
+        };
+        if needs_refresh && !self.read_only {
+            if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
+                let _ = conn.execute(
+                    "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                    params![generation],
+                );
+            }
+            let _ = Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, whole);
+        }
+        Ok(result)
     }
 
     /// The latest generation's analysis **status**, without its summary.
@@ -1924,15 +2127,35 @@ impl Store {
                 }
             }
         }
-        let raw: Option<Option<String>> = snapshot
-            .query_row(
-                "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(Some(json)) = raw else {
-            return Ok(None);
+        let meta_json: Option<String> =
+            if Self::relation_is_table(&snapshot, "generation_analysis_meta")?
+                && self.analysis_meta_trusted(&snapshot, generation)?
+            {
+                snapshot
+                    .query_row(
+                        "SELECT status_json FROM generation_analysis_meta WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let json = match meta_json {
+            Some(json) => json,
+            None => {
+                let raw: Option<Option<String>> = snapshot
+                    .query_row(
+                        "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(Some(json)) = raw else {
+                    return Ok(None);
+                };
+                json
+            }
         };
         let status: AnalysisStatus = serde_json::from_str(&json).map_err(|error| {
             refusal(format!(
@@ -2560,7 +2783,7 @@ generation {latest}; run `devmap status` to re-verify",
                     .to_string(),
             ));
         }
-        Ok(Some(Self::resolver_stamp_on(&conn)?.reason().to_string()))
+        Ok(Some(self.resolver_stamp_on(&conn)?.reason().to_string()))
     }
 
     pub(super) fn clear_source_freshness_cache(&self) {
@@ -2865,10 +3088,11 @@ generation {latest}; run `devmap status` to re-verify",
             None => CoverageGaps::default(),
         };
         // Inside the same snapshot as the node count it is compared against.
-        let fts_reason = match latest {
+        let (fts_reason, fts_needs_watermark_refresh) = match latest {
             Some(generation) => self.fts_health_locked(&snapshot, generation, node_count, true)?,
-            None => None,
+            None => (None, false),
         };
+        let search_index_damaged = fts_reason.is_some();
         let quarantine_reason = if quarantined_count > 0 {
             // Name the paths. See `StoreStatus::quarantined_paths`: the
             // count alone made a permanently degraded store undiagnosable
@@ -2948,7 +3172,7 @@ generation {latest}; run `devmap status` to re-verify",
         let policy_stamp_current = policy_rule_set
             .as_deref()
             .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
-        Ok(StoreStatus {
+        let status = StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
             pending_count,
@@ -2973,7 +3197,22 @@ generation {latest}; run `devmap status` to re-verify",
             resolver_stamp,
             policy_rule_set,
             policy_stamp_current,
-        })
+            search_index_damaged,
+        };
+        drop(snapshot);
+        if fts_needs_watermark_refresh && !self.read_only {
+            if let Some(generation) = latest {
+                if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
+                    let _ = conn.execute(
+                        "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                        params![generation],
+                    );
+                }
+                let _ =
+                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true);
+            }
+        }
+        Ok(status)
     }
 
     /// [`Self::payload_encoding_reason_locked`], with a clean answer held.
@@ -3045,6 +3284,52 @@ generation {latest}; run `devmap status` to re-verify",
         generation: u32,
         stamp: ConnectionStamp,
     ) -> Result<ResolverStamp> {
+        self.read_analysis_meta_locked(snapshot, generation, stamp)
+            .map(|(resolver_stamp, _)| resolver_stamp)
+    }
+
+    fn read_analysis_meta_locked(
+        &self,
+        snapshot: &rusqlite::Transaction<'_>,
+        generation: u32,
+        stamp: ConnectionStamp,
+    ) -> Result<(ResolverStamp, Option<AnalysisStatus>)> {
+        if Self::relation_is_table(snapshot, "generation_analysis_meta")?
+            && self.analysis_meta_trusted(snapshot, generation)?
+        {
+            let meta_row: Option<(String, String, Option<String>)> = snapshot
+                .query_row(
+                    "SELECT status_json, resolver_epoch, resolution_rate_json
+                       FROM generation_analysis_meta
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((status_json, resolver_epoch, rate_json)) = meta_row {
+                let analysis_status = serde_json::from_str::<AnalysisStatus>(&status_json).ok();
+                if let Some(status) = &analysis_status {
+                    if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                        *cache = Some((generation, status.clone()));
+                    }
+                }
+                let rate = match rate_json {
+                    None => Ok(None),
+                    Some(raw) => {
+                        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw).map(Some)
+                    }
+                };
+                if let Ok(rate) = rate {
+                    if let Ok(mut checks) = self.generation_checks.lock() {
+                        checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
+                    }
+                }
+                return Ok((
+                    Self::classify_resolver_epoch(&resolver_epoch),
+                    analysis_status,
+                ));
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT analysis_json FROM generations WHERE id = ?1",
@@ -3053,12 +3338,12 @@ generation {latest}; run `devmap status` to re-verify",
             )
             .optional()?;
         let Some(raw) = raw else {
-            return Ok(ResolverStamp::Current);
+            return Ok((ResolverStamp::Current, None));
         };
         let parsed = parse_analysis_status_fields(&raw);
-        if let Some(status) = parsed.analysis_status {
+        if let Some(status) = &parsed.analysis_status {
             if let Ok(mut cache) = self.generation_analysis_status.lock() {
-                *cache = Some((generation, status));
+                *cache = Some((generation, status.clone()));
             }
         }
         if let Some(rate) = parsed.resolution_rate {
@@ -3066,7 +3351,7 @@ generation {latest}; run `devmap status` to re-verify",
                 checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
             }
         }
-        Ok(parsed.resolver_stamp)
+        Ok((parsed.resolver_stamp, parsed.analysis_status))
     }
 
     /// This connection's [`ConnectionStamp`] now.
@@ -3583,15 +3868,33 @@ generation {latest}; run `devmap status` to re-verify",
                 return Ok(rate.clone());
             }
         }
-        let raw: Option<String> = snapshot
-            .query_row(
-                "SELECT json_extract(analysis_json, '$.resolution_rate')
-                 FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+        let meta_row: Option<Option<String>> =
+            if Self::relation_is_table(&snapshot, "generation_analysis_meta")?
+                && self.analysis_meta_trusted(&snapshot, generation)?
+            {
+                snapshot
+                    .query_row(
+                        "SELECT resolution_rate_json FROM generation_analysis_meta
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let raw: Option<String> = match meta_row {
+            Some(rate_json) => rate_json,
+            None => snapshot
+                .query_row(
+                    "SELECT json_extract(analysis_json, '$.resolution_rate')
+                     FROM generations WHERE id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+        };
         let rate = match raw {
             None => None,
             Some(raw) => serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
@@ -5746,5 +6049,136 @@ mod status_cancellable_lock_cancel {
                 if inner.is::<devmap_extract::BuildCancelled>()
         );
         assert!(is_cancelled, "expected BuildCancelled, got: {error:?}");
+    }
+
+    #[test]
+    fn store_health_reports_unbuilt_without_probing() {
+        let store = Store::open_in_memory().unwrap();
+        let health = store.store_health().unwrap();
+        assert_eq!(health.generation_id, None);
+        assert_eq!(health.pending_count, 0);
+        assert_eq!(health.quarantined_count, 0);
+        assert!(!health.is_degraded());
+        assert_eq!(store.store_health_probe_calls(), 0);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn store_health_caches_per_generation_and_detects_all_degraded_conditions() {
+        let store = Store::open_in_memory().unwrap();
+        let exts = vec![devmap_extract::extract_file(
+            "src/lib.rs",
+            "pub fn alpha() -> i32 { 1 }\n",
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        let gen1 = store.save_generation(&exts, &res, &analysis).unwrap();
+
+        // First call probes; second call on unchanged generation hits cache.
+        let h1 = store.store_health().unwrap();
+        assert_eq!(h1.generation_id, Some(gen1));
+        assert!(!h1.is_degraded());
+        assert_eq!(store.store_health_probe_calls(), 1);
+
+        let h2 = store.store_health().unwrap();
+        assert_eq!(h2, h1);
+        assert_eq!(
+            store.store_health_probe_calls(),
+            1,
+            "unchanged generation must reuse cached store health verdict"
+        );
+
+        // Pending queue change invalidates cache; quarantined paths report degraded.
+        store
+            .enqueue_pending_paths(&["src/lib.rs".to_string()])
+            .unwrap();
+        let h_pending = store.store_health().unwrap();
+        assert_eq!(h_pending.pending_count, 1);
+        assert_eq!(h_pending.quarantined_count, 0);
+        assert!(!h_pending.is_degraded());
+        assert_eq!(store.store_health_probe_calls(), 2);
+
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute(
+                "UPDATE pending_paths SET attempts = ?1",
+                params![MAX_PENDING_ATTEMPTS],
+            )
+            .unwrap();
+        }
+        let h_quarantined = store.store_health().unwrap();
+        assert_eq!(h_quarantined.quarantined_count, 1);
+        assert!(h_quarantined.is_degraded());
+        assert_eq!(store.store_health_probe_calls(), 3);
+
+        // Clear pending and commit a new generation -> invalidates cache and restores healthy.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute("DELETE FROM pending_paths", []).unwrap();
+        }
+        let gen2 = store.save_generation(&exts, &res, &analysis).unwrap();
+        assert!(gen2 > gen1);
+        let h_gen2 = store.store_health().unwrap();
+        assert_eq!(h_gen2.generation_id, Some(gen2));
+        assert!(!h_gen2.is_degraded());
+        assert_eq!(store.store_health_probe_calls(), 4);
+
+        // Partial analysis status reports degraded.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute(
+                "UPDATE generations SET analysis_json = json_set(analysis_json, '$.status', json('{\"Partial\":{\"reason\":\"parse budget\"}}')) WHERE id = ?1",
+                params![gen2],
+            )
+            .unwrap();
+        }
+        let h_partial = store.store_health().unwrap();
+        assert!(h_partial.is_degraded());
+        assert!(h_partial
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("partial: parse budget")));
+
+        // Resolver stamp mismatch reports degraded.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute(
+                "UPDATE generations SET analysis_json = json_set(analysis_json, '$.status', '\"Ok\"', '$.resolver_epoch', '0') WHERE id = ?1",
+                params![gen2],
+            )
+            .unwrap();
+        }
+        let h_resolver = store.store_health().unwrap();
+        assert!(h_resolver.is_degraded());
+        assert!(h_resolver
+            .degraded_reason
+            .as_deref()
+            .is_some_and(|r| r.contains("older resolver epoch")));
+
+        // Obsolete extraction payload reports degraded + rebuild_required.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute(
+                "UPDATE file_payloads SET grammar_version = 'obsolete-0'",
+                [],
+            )
+            .unwrap();
+        }
+        let h_obsolete = store.store_health().unwrap();
+        assert!(h_obsolete.extraction_obsolete);
+        assert!(h_obsolete.rebuild_required());
+        assert!(h_obsolete.is_degraded());
+
+        // Damaged FTS search index reports search_index_damage + rebuild_required.
+        {
+            let conn = lock_conn(&store.conn).unwrap();
+            conn.execute("DELETE FROM nodes_fts", []).unwrap();
+        }
+        let h_fts = store.store_health().unwrap();
+        assert!(h_fts.search_index_damage.is_some());
+        assert!(h_fts.rebuild_required());
+        assert!(h_fts.is_degraded());
     }
 }
