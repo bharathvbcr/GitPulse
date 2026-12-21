@@ -744,6 +744,10 @@ pub(super) fn record_pr_outcome_gated<'a>(
 ///
 /// Consumes the pending entry even when recording is off so a later opt-in
 /// cannot pair a future action with a stale triage decision.
+///
+/// Test-only: production records outcomes through `record_pr_triage_outcome`,
+/// which reaches `observe_pr_observed_action` behind the recording gate.
+#[cfg(test)]
 pub(super) fn observe_pr_action(
     store: Option<&Store>,
     pending: &PendingIndex,

@@ -1296,7 +1296,7 @@ mod tests {
         assert_eq!(fresh.take("/repo#42", 1_020).expect("consume once"), None);
 
         // Capacity >= 256 with FIFO eviction.
-        assert!(PendingIndex::CAP >= 256);
+        const { assert!(PendingIndex::CAP >= 256) };
         let batch: Vec<(String, String)> = (0..(PendingIndex::CAP + 10))
             .map(|i| (format!("/repo#{i}"), format!("{i:032x}")))
             .collect();
