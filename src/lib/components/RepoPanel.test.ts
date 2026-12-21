@@ -149,3 +149,37 @@ describe("RepoPanel submodules", () => {
     expect(source).not.toContain('import CodeViewer from "./files/CodeViewer.svelte"');
   });
 });
+
+describe("RepoPanel repository config and local exclude", () => {
+  it("renders both the Repository Config and Local Exclude cards", () => {
+    const { body } = render(RepoPanel);
+    expect(body).toContain("Repository Config");
+    expect(body).toContain("Local Exclude");
+  });
+
+  it("loads config and exclude independently inside load() and invokes all five store methods", () => {
+    const loadBlock = source.slice(source.indexOf("await Promise.all(["));
+    const parallel = loadBlock.slice(0, loadBlock.indexOf("]);"));
+    expect(parallel).toContain("repoStore.listRepoConfig()");
+    expect(parallel).toContain("repoStore.readGitExclude()");
+    expect(source).toContain("repoStore.setRepoConfig");
+    expect(source).toContain("repoStore.unsetRepoConfig");
+    expect(source).toContain("repoStore.writeGitExclude");
+  });
+
+  it("refreshes pullRebaseConfig after saving or unsetting pull.rebase", () => {
+    expect(source).toContain('if (outcome.ok && key === "pull.rebase")');
+    expect(source).toContain("await refreshPullRebaseConfig();");
+    expect(source).toContain("pullRebaseConfig = await repoStore.pullRebaseConfig();");
+  });
+
+  it("includes error arms before loaded flags for config and exclude headers", () => {
+    for (const name of ["config", "exclude"]) {
+      const at = source.indexOf(`{${name}Error ? "Couldn't read ${name}"`);
+      expect(at, `${name} header has no error arm`).toBeGreaterThan(-1);
+      const span = source.slice(source.lastIndexOf("<span", at), source.indexOf("</span>", at));
+      expect(span.indexOf(`${name}Error ?`)).toBeLessThan(span.indexOf(`${name}Loaded ?`));
+      expect(span).toContain("text-danger");
+    }
+  });
+});

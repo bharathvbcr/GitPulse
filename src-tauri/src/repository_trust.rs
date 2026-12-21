@@ -71,6 +71,10 @@ use crate::ledger::ids::fnv1a64;
 pub mod always_ask;
 pub mod folder;
 mod inert;
+/// The inert config allowlist, for writers that must never make a repository
+/// non-inert by what they write (tests assert it against their own tables).
+#[cfg(all(test, unix))]
+pub(crate) use inert::allowed as inert_config_allowed;
 pub(crate) use inert::{url_shape, UrlShape};
 
 #[cfg(all(test, unix))]

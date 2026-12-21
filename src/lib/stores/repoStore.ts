@@ -78,6 +78,8 @@ import { shallowRecordListEqual } from "../repos/statusPoll";
 import { readBackgroundDocument } from "../runtime/foreground";
 import { decideCadence } from "../runtime/loadCadence";
 import { parseRemoteList, type RemoteChange, type RemoteInfo } from "../repos/remotes";
+import { parseConfigEntries, type ConfigEntry, type ConfigScope } from "../repos/repoConfig";
+export type { ConfigEntry, ConfigScope };
 import { parseSubmoduleList, type SubmoduleChange, type SubmoduleInfo } from "../repos/submodules";
 import {
   runAcrossRepos,
@@ -1461,6 +1463,42 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       });
       return typeof value === "string" ? value : null;
     },
+    listRepoConfig: async (): Promise<ConfigEntry[]> => {
+      const session = activeSession();
+      if (!session) return [];
+      const raw = await invokeFn<unknown>("cmd_list_repo_config", {
+        repoPath: session.path,
+      });
+      return parseConfigEntries(raw);
+    },
+    setRepoConfig: async (key: string, value: string) =>
+      runMutating(
+        "config-set",
+        key,
+        (path) => invokeFn("cmd_set_repo_config", { repoPath: path, key, value }),
+        { skipRefresh: true },
+      ),
+    unsetRepoConfig: async (key: string) =>
+      runMutating(
+        "config-unset",
+        key,
+        (path) => invokeFn("cmd_unset_repo_config", { repoPath: path, key }),
+        { skipRefresh: true },
+      ),
+    readGitExclude: async (): Promise<string> => {
+      const session = activeSession();
+      if (!session) return "";
+      const raw = await invokeFn<unknown>("cmd_read_git_exclude", {
+        repoPath: session.path,
+      });
+      return typeof raw === "string" ? raw : "";
+    },
+    writeGitExclude: async (content: string) =>
+      runMutating(
+        "git-exclude",
+        ".git/info/exclude",
+        (path) => invokeFn("cmd_write_git_exclude", { repoPath: path, content }),
+      ),
     cancelHooks: async (): Promise<number> => {
       const session = activeSession();
       if (!session) return 0;
