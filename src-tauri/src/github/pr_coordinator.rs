@@ -396,11 +396,21 @@ pub fn evaluate_preflight_gate(
 
     blockers.extend(structural_blockers);
 
-    // 6. Fail-closed catch-all for "unknown" or "blocked" preflight verdicts.
-    if report.verdict == "unknown" && blockers.is_empty() {
-        blockers.push("preflight verdict is 'unknown'; refusing fail-closed".to_string());
-    } else if report.verdict == "blocked" && blockers.is_empty() && !downgraded_to_advisory {
-        blockers.push("preflight verdict is 'blocked'; refusing fail-closed".to_string());
+    // 6. Fail-closed catch-all on the overall verdict. Only `ready` and `warn`
+    // pass on their own; `blocked` passes only when this policy itself made
+    // what blocked it advisory; `unknown` and any verdict this build does not
+    // know refuse.
+    if blockers.is_empty() {
+        match report.verdict.as_str() {
+            "ready" | "warn" => {}
+            "blocked" if downgraded_to_advisory => {}
+            "blocked" => {
+                blockers.push("preflight verdict is 'blocked'; refusing fail-closed".to_string())
+            }
+            other => blockers.push(format!(
+                "preflight verdict is '{other}' (must be 'ready' or 'warn'); refusing fail-closed"
+            )),
+        }
     }
 
     let clean_reason = sanitize_override_reason(override_reason);
@@ -408,7 +418,7 @@ pub fn evaluate_preflight_gate(
         PrGateAction::Create { base_ref, .. } => format!("PR creation into {base_ref}"),
         PrGateAction::Merge { number, .. } => format!("merge for PR #{number}"),
     };
-    let refusal_code = if report.verdict == "unknown"
+    let refusal_code = if !matches!(report.verdict.as_str(), "ready" | "warn" | "blocked")
         || report.mergeability.state != "clean" && report.mergeability.state != "conflict"
     {
         "preflight_unknown"
@@ -1537,6 +1547,89 @@ mod tests {
                 .unwrap()
                 .allowed
         );
+    }
+
+    /// The overall verdict is an allowlist: `ready` and `warn` pass, `blocked`
+    /// passes only when this policy made its cause advisory, and `unknown`,
+    /// an empty verdict or one this build does not know all refuse.
+    #[test]
+    fn gate_verdict_is_an_allowlist_with_only_the_policy_advisory_carve_out() {
+        let policy = PrGatePolicy::default();
+        let head = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+        let merge = PrGateAction::Merge {
+            number: 42,
+            expected_head_oid: head.into(),
+        };
+
+        assert!(
+            evaluate_preflight_gate(&sample_preflight(), &policy, &merge, false, None)
+                .unwrap()
+                .allowed
+        );
+        let mut warn = sample_preflight();
+        warn.verdict = "warn".into();
+        warn.warnings.push("1 check run(s) still pending".into());
+        assert!(evaluate_preflight_gate(&warn, &policy, &merge, false, None).is_ok());
+
+        for bad in ["blocked", "unknown", "", "Ready", "mergeable"] {
+            let mut report = sample_preflight();
+            report.verdict = bad.into();
+            let err = evaluate_preflight_gate(&report, &policy, &merge, false, None)
+                .expect_err(bad)
+                .into_message();
+            assert!(err.contains(&format!("'{bad}'")), "{bad}: {err}");
+        }
+
+        let mut unknown_merge = sample_preflight();
+        unknown_merge.mergeability.state = "unknown".into();
+        unknown_merge.mergeability.reason = Some("merge-tree timed out after 10s budget".into());
+        let err = evaluate_preflight_gate(&unknown_merge, &policy, &merge, false, None)
+            .unwrap_err()
+            .into_message();
+        assert!(err.contains("'unknown'"), "{err}");
+        assert!(err.contains("10s budget"), "{err}");
+
+        let mut draft = sample_preflight();
+        draft.verdict = "blocked".into();
+        draft
+            .blockers
+            .push("Pull request is still marked as draft".into());
+        assert!(evaluate_preflight_gate(&draft, &policy, &merge, false, None).is_err());
+
+        // A failing check the policy makes advisory leaves the verdict
+        // `blocked`; that, and only that, passes the catch-all.
+        let mut failing = sample_preflight();
+        failing.verdict = "blocked".into();
+        failing
+            .failing_checks
+            .push(crate::github::PullRequestCheckRun {
+                name: "clippy".into(),
+                status: "COMPLETED".into(),
+                conclusion: "FAILURE".into(),
+                check_run_id: Some(12),
+                details_url: String::new(),
+                workflow_name: "CI".into(),
+                bucket: "fail".into(),
+            });
+        assert!(evaluate_preflight_gate(&failing, &policy, &merge, false, None).is_err());
+        let advisory = PrGatePolicy {
+            block_on_failing_checks: false,
+            ..PrGatePolicy::default()
+        };
+        let eval = evaluate_preflight_gate(&failing, &advisory, &merge, false, None).unwrap();
+        assert!(eval.allowed && !eval.overridden);
+        assert!(eval
+            .warnings
+            .iter()
+            .any(|w| w.starts_with("Advisory CI failure")));
+
+        // An explicit, recorded override still admits a refused verdict.
+        let mut unknown = sample_preflight();
+        unknown.verdict = "unknown".into();
+        let eval =
+            evaluate_preflight_gate(&unknown, &policy, &merge, true, Some("verified by hand"))
+                .unwrap();
+        assert!(eval.allowed && eval.overridden);
     }
 
     #[test]
