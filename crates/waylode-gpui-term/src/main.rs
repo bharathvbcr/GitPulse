@@ -414,19 +414,23 @@ fn main() {
         let pty_write = Arc::clone(&pty_write);
         let pty_resize = Arc::clone(&pty_resize);
         let repaint_signal = Arc::clone(&repaint_signal);
-        drop(
-            cx.open_window(WindowOptions::default(), move |_window, cx| {
-                cx.new(|cx| {
-                    TerminalPaneView::with_resize_and_repaint_signal(
-                        state,
-                        pty_write,
-                        pty_resize,
-                        Some(repaint_signal),
-                        exit_on_session_end,
-                        cx,
-                    )
-                })
-            }),
-        );
+        let open_task = cx.open_window(WindowOptions::default(), move |_window, cx| {
+            cx.new(|cx| {
+                TerminalPaneView::with_resize_and_repaint_signal(
+                    state,
+                    pty_write,
+                    pty_resize,
+                    Some(repaint_signal),
+                    exit_on_session_end,
+                    cx,
+                )
+            })
+        });
+        cx.spawn(async move |_cx| {
+            if let Err(err) = open_task.await {
+                eprintln!("waylode-gpui-term: open_window failed: {err:#}");
+            }
+        })
+        .detach();
     });
 }
