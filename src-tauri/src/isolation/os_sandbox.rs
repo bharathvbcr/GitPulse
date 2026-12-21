@@ -761,19 +761,13 @@ where
         "/tmp".to_owned(),
     ];
 
-    if let Some(repo) = &spec.repo_root {
+    let repo_toplevel = spec.repo_root.as_deref().map(|repo| {
         let toplevel = resolve_git_toplevel(Path::new(repo)).unwrap_or_else(|| PathBuf::from(repo));
-        let canon = canonicalize_for_sandbox(&toplevel);
+        canonicalize_for_sandbox(&toplevel)
+    });
+    if let Some(canon) = &repo_toplevel {
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
-            bwrap.extend(["--bind".to_owned(), s.clone(), s]);
-        }
-        // The read-only binds below protect paths inside `.git`. Bound onto itself
-        // it is a mount point, which cannot be renamed, so it cannot be moved aside
-        // for a new one with hooks of its own. It stays writable: commits need it.
-        let git_dir = canon.join(".git");
-        if std::fs::symlink_metadata(&git_dir).is_ok_and(|meta| meta.is_dir()) {
-            let s = git_dir.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
         }
     }
@@ -781,6 +775,17 @@ where
         let canon = canonicalize_for_sandbox(Path::new(extra));
         if canon.exists() {
             let s = canon.to_string_lossy().into_owned();
+            bwrap.extend(["--bind".to_owned(), s.clone(), s]);
+        }
+    }
+    // The read-only binds below protect paths inside `.git`. Bound onto itself it is
+    // a mount point, which cannot be renamed, so it cannot be moved aside for a new
+    // one with hooks of its own. It stays writable: commits need it. After every
+    // writable root, because `allow_write` names the repository again and a later
+    // bind of the root, or of a directory above it, covers this one.
+    if let Some(git_dir) = repo_toplevel.map(|canon| canon.join(".git")) {
+        if std::fs::symlink_metadata(&git_dir).is_ok_and(|meta| meta.is_dir()) {
+            let s = git_dir.to_string_lossy().into_owned();
             bwrap.extend(["--bind".to_owned(), s.clone(), s]);
         }
     }
@@ -2521,29 +2526,54 @@ mod tests {
     }
 
     /// Only `.git/hooks` and `.git/config` were mounted, so `mv .git old && git
-    /// init` left the sandbox writing hooks the host would later run.
+    /// init` left the sandbox writing hooks the host would later run. The writable
+    /// roots are the ones a launch really gets: the repository again, a directory
+    /// inside it, and one above it.
     #[test]
     fn bwrap_pins_the_git_directory_before_protecting_what_is_inside_it() {
         let tmp = tempfile::tempdir().unwrap();
-        let repo = tmp.path().join("repo");
+        let parent = canonicalize_for_sandbox(tmp.path());
+        let repo = parent.join("repo");
         std::fs::create_dir_all(repo.join(".git").join("hooks")).unwrap();
-        let spec = sample_spec(&repo, &repo.join(".git"), &tmp.path().join("ssh"));
+        std::fs::create_dir_all(repo.join("nested")).unwrap();
+        let policy = crate::isolation::policy::IsolationPolicy {
+            writable_roots: vec![
+                repo.join("nested").to_string_lossy().into_owned(),
+                parent.to_string_lossy().into_owned(),
+            ],
+            ..Default::default()
+        };
+        let mut spec = sample_spec(&repo, &repo.join(".git"), &parent.join("ssh"));
+        spec.allow_write =
+            crate::isolation::provider_sandbox::collect_allow_write(&repo, &policy);
 
         let args = build_linux_bwrap_args("/bin/sh", &[], &spec).unwrap();
-        let canon = canonicalize_for_sandbox(&repo);
-        let bind = |flag: &str, path: &Path| {
-            let path = path.to_string_lossy().into_owned();
+        let git = repo.join(".git");
+        let binds = |flag: &str| {
             args.windows(3)
-                .position(|w| w == [flag, path.as_str(), path.as_str()])
-                .unwrap_or_else(|| panic!("no {flag} of {path}: {args:?}"))
+                .enumerate()
+                .filter(|(_, w)| w[0] == flag && w[1] == w[2])
+                .map(|(at, w)| (at, PathBuf::from(&w[1])))
+                .collect::<Vec<_>>()
         };
-        let root = bind("--bind", &canon);
-        let git = bind("--bind", &canon.join(".git"));
-        let hooks = bind("--ro-bind", &canon.join(".git").join("hooks"));
-        assert!(
-            root < git && git < hooks,
-            "a later bind covers an earlier one"
-        );
+        let writable = binds("--bind");
+        let pin = writable
+            .iter()
+            .rposition(|(_, path)| *path == git)
+            .unwrap_or_else(|| panic!("no --bind of {git:?}: {args:?}"));
+        let covering: Vec<_> = writable
+            .iter()
+            .filter(|(_, path)| *path != git && git.starts_with(path))
+            .collect();
+        assert_eq!(covering.len(), 3, "root, root again, and above it: {args:?}");
+        for (at, path) in covering {
+            assert!(*at < writable[pin].0, "{path:?} covers the .git mount: {args:?}");
+        }
+        let hooks = binds("--ro-bind")
+            .into_iter()
+            .find(|(_, path)| *path == git.join("hooks"))
+            .expect("hooks are read-only");
+        assert!(writable[pin].0 < hooks.0, "the .git mount covers hooks: {args:?}");
     }
 
     #[test]

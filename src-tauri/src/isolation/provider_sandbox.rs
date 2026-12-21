@@ -102,7 +102,7 @@ fn collect_deny_write(
     deny_write
 }
 
-fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
+pub(crate) fn collect_allow_write(repo_root: &Path, policy: &IsolationPolicy) -> Vec<String> {
     let mut allow_write = vec![repo_root.to_string_lossy().into_owned()];
     allow_write.extend(policy.writable_roots.iter().cloned());
     dedup_strings(&mut allow_write);
