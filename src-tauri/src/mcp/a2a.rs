@@ -1720,9 +1720,9 @@ fn refuse_spoofed_sender(
         .then(|| from_uuid.to_ascii_lowercase());
     let proven_sid = proven_caller_session(caller, reconciled);
 
-    for claimed_sender in reconciled.iter().filter(|p| {
+    // One peer's own name, against a role that several may hold.
+    let named = |p: &agent_bus::ReconciledPeer| {
         p.record.peer_id == from_clean
-            || p.record.role.as_deref() == Some(from_clean)
             || p.record
                 .provider_session_id
                 .as_deref()
@@ -1735,7 +1735,20 @@ fn refuse_spoofed_sender(
                     == from_uuid)
             || p.record.terminal_session_id.as_deref() == Some(from_clean)
             || p.record.run_id.as_deref() == Some(from_clean)
-    }) {
+    };
+    let in_role = |p: &agent_bus::ReconciledPeer| p.record.role.as_deref() == Some(from_clean);
+    // A caller proven to hold the role acts in it; the others who hold it do not make that
+    // false. A name stays one peer's, whoever holds it as a role.
+    let caller_in_role = reconciled.iter().any(|p| {
+        in_role(p)
+            && ((p.liveness == "live" && caller_is_peer_process(caller, p))
+                || (proven_sid.is_some() && p.record.provider_session_id == proven_sid))
+    });
+
+    for claimed_sender in reconciled
+        .iter()
+        .filter(|p| named(p) || (in_role(p) && !caller_in_role))
+    {
         let Some(ref bound_sid) = claimed_sender.record.provider_session_id else {
             continue;
         };
@@ -4312,6 +4325,41 @@ mod unit_tests {
         })
         .expect("unbound peer may deregister");
         assert_eq!(res["removed"], true);
+    }
+
+    #[test]
+    fn a_role_two_live_peers_hold_is_open_to_both_and_to_nobody_else() {
+        const SECOND_SID: &str = "99999999-9999-4999-8999-999999999902";
+        let holder = |id: &str, sid: &str, pid: u32| {
+            let mut peer = live_peer(id, Some(sid), Some(pid), "live");
+            peer.record.role = Some("reviewer".into());
+            peer
+        };
+        let as_process = |pid: u32| CallerIdentity {
+            anc_pid: Some(pid),
+            ..anonymous_caller()
+        };
+        let mut peers = vec![
+            holder("claude:one", READER_SID, 101),
+            holder("claude:two", SECOND_SID, 102),
+            live_peer("claude:three", Some("99999999-9999-4999-8999-999999999903"), Some(103), "live"),
+        ];
+        for pid in [101, 102] {
+            refuse_spoofed_sender(&as_process(pid), &peers, "reviewer")
+                .expect("a proven holder of the role acts in it");
+        }
+        for caller in [as_process(103), as_process(104), anonymous_caller()] {
+            let err = refuse_spoofed_sender(&caller, &peers, "reviewer")
+                .expect_err("only a holder of the role acts in it");
+            assert!(err.contains("sender_spoof_refused"), "{err}");
+        }
+        // Sharing a role does not open the other holder's own names.
+        for name in ["claude:two", SECOND_SID] {
+            assert!(refuse_spoofed_sender(&as_process(101), &peers, name).is_err(), "{name}");
+        }
+        // A peer called what the role is called keeps its name.
+        peers.push(live_peer("reviewer", Some("99999999-9999-4999-8999-999999999904"), Some(105), "live"));
+        assert!(refuse_spoofed_sender(&as_process(101), &peers, "reviewer").is_err());
     }
 
     #[test]
