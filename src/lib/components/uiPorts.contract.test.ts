@@ -68,3 +68,12 @@ describe("open file after HEAD moves", () => {
     expect(effect).toContain("${head}");
   });
 });
+
+describe("detached windows", () => {
+  it("mounts the prompt, toast and tooltip hosts their panels rely on", () => {
+    const shell = read("PopoutShell.svelte");
+    for (const host of ["<PromptModal />", "<ToastContainer />", "<Tooltip />"]) {
+      expect(shell).toContain(host);
+    }
+  });
+});
