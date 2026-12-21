@@ -19,6 +19,10 @@ import ConflictEditor, {
   clearCustomDraftsForDocument,
   conflictDraftKey,
   createInitialProposalFileState,
+  describeProposedFile,
+  proposalSeedText,
+  proposalSeedUnavailable,
+  restoreLineEndings,
   evaluateProposalFileResolution,
   flushCustomDrafts,
   hasConflictMarkers,
@@ -592,7 +596,10 @@ function makeProposalFile(overrides: {
   file_path?: string;
   proposed_marker_free?: boolean;
   proposed_text?: string | null;
+  proposed_state?: ProposalSessionFile["proposed_state"];
   document?: ConflictDocument | null;
+  stages?: ProposalSessionFile["snapshot"]["stages"];
+  worktree_mode?: string;
 }): ProposalSessionFile {
   const filePath = overrides.file_path ?? "src/app.ts";
   const defaultDoc: ConflictDocument = {
@@ -621,6 +628,8 @@ function makeProposalFile(overrides: {
     proposed_mode: "100644",
     proposed_oid: "dddddddddddddddddddddddddddddddddddddddd",
     proposed_marker_free: overrides.proposed_marker_free ?? false,
+    proposed_state: overrides.proposed_state ??
+      (overrides.proposed_marker_free ? "Resolved" : overrides.proposed_text === null ? "NotShown" : "HasMarkers"),
     proposed_text:
       overrides.proposed_text === undefined
         ? "<<<<<<< HEAD\nours 0\n=======\ntheirs 0\n>>>>>>> feature\n"
@@ -630,9 +639,9 @@ function makeProposalFile(overrides: {
       revision: `rev-${filePath}`,
       operation: "merge",
       document: doc,
-      stages: [],
+      stages: overrides.stages ?? [],
       reason: null,
-      worktree_mode: "100644",
+      worktree_mode: overrides.worktree_mode ?? "100644",
     },
   };
 }
@@ -749,6 +758,67 @@ describe("ConflictEditor unified Pure-ODB proposal workspace", () => {
     expect(evaluateProposalFileResolution(shown, emptied).choice).toEqual({ SessionChoice: { Content: "" } });
   });
 
+  it("preselects only text somebody resolved and the user can read", () => {
+    const sideText = makeProposalFile({
+      // Modify/delete: Git left the surviving side in place, without markers.
+      file_path: "src/kept.ts",
+      proposed_marker_free: true,
+      proposed_state: "LeftByGit",
+      proposed_text: "kept\n",
+      document: null,
+    });
+    const binary = makeProposalFile({ file_path: "logo.png", proposed_text: null, proposed_state: "LeftByGit", document: null });
+    const large = makeProposalFile({ file_path: "big.lock", proposed_marker_free: true, proposed_text: null, proposed_state: "NotShown", document: null });
+    const link = makeProposalFile({ file_path: "link", proposed_text: null, proposed_state: "NotShown", document: null, worktree_mode: "120000" });
+    for (const file of [sideText, binary, large, link]) {
+      const opened = createInitialProposalFileState(file);
+      expect(evaluateProposalFileResolution(file, opened), file.file_path).toMatchObject({ resolved: false, choice: null });
+      expect(buildProposalResolutionsPayload(makeProposalSnapshot([file]), { [file.file_path]: opened })).toBeNull();
+      // The user's own click still accepts it.
+      expect(evaluateProposalFileResolution(file, { ...opened, mode: "accept_proposal" }).choice).toBe("AcceptProposal");
+      expect(describeProposedFile(file)).not.toMatch(/pre-resolved|resolved this file without/);
+    }
+    const absent = makeProposalFile({ file_path: "gone", proposed_text: null, proposed_state: "Absent", document: null });
+    expect(evaluateProposalFileResolution(absent, { ...createInitialProposalFileState(absent), mode: "accept_proposal" }).resolved).toBe(false);
+  });
+
+  it("says which side Git kept, so accepting it is an informed choice", () => {
+    const file = makeProposalFile({ file_path: "logo.png", proposed_text: null, proposed_state: "LeftByGit", document: null });
+    expect(describeProposedFile({ ...file, proposed_oid: file.key.ours_oid })).toMatch(/drops the incoming change/);
+    expect(describeProposedFile({ ...file, proposed_oid: file.key.theirs_oid })).toMatch(/drops the current change/);
+  });
+
+  it("offers no text for a deleted, unshown or non-regular side", () => {
+    const stage = (number: number, text: string | null, mode = "100644") => ({ stage: number, mode, oid: `o${number}`, size: 1, text });
+    const file = makeProposalFile({ stages: [stage(1, "base\n"), stage(3, null)] });
+    expect(proposalSeedText(file, "ours")).toBeNull();
+    expect(proposalSeedUnavailable(file, "ours")).toMatch(/deleted/);
+    expect(proposalSeedText(file, "theirs")).toBeNull();
+    expect(proposalSeedUnavailable(file, "theirs")).toMatch(/cannot be shown/);
+    expect(proposalSeedText(makeProposalFile({ stages: [stage(2, "")] }), "ours")).toBe("");
+
+    for (const mode of ["160000", "120000"]) {
+      const special = makeProposalFile({ stages: [stage(2, "target", mode), stage(3, "text\n")] });
+      expect(proposalSeedText(special, "ours"), mode).toBeNull();
+      const typed = { ...createInitialProposalFileState(special), mode: "content" as const, fullText: "typed\n" };
+      expect(evaluateProposalFileResolution(special, typed), mode).toMatchObject({ resolved: false, choice: null });
+    }
+  });
+
+  it("restores the line endings a textarea drops", () => {
+    const edit = (before: string, after: string, crlf = false) => restoreLineEndings(before, after, crlf);
+    expect(edit("a\r\nb\r\n", "a\nx\nb\n")).toBe("a\r\nx\r\nb\r\n");
+    expect(edit("a\r\nb", "a\nb\nc")).toBe("a\r\nb\r\nc");
+    // Mixed files keep every untouched line as it was.
+    expect(edit("a\nb\r\nc\nd\r\n", "a\nb\nC\nd\n")).toBe("a\nb\r\nC\nd\r\n");
+    expect(edit("a\nb\n", "a\nz\nb\n", true)).toBe("a\nz\nb\n");
+    // Emptied, then typed again one key at a time.
+    expect(edit("a\r\n", "")).toBe("");
+    expect(edit(edit("", "a", true), "a\n", true)).toBe("a\r\n");
+    expect(edit("", "a\nb", false)).toBe("a\nb");
+    expect(edit("a\r\na\r\na\r\n", "a\na\n")).toBe("a\r\na\r\n");
+  });
+
   it("builds typed ConflictFileResolution payloads and blocks when any file is unresolved, has markers, or exceeds limits", () => {
     const cleanFile = makeProposalFile({
       file_path: "a.json",
@@ -841,5 +911,7 @@ describe("ConflictEditor unified Pure-ODB proposal workspace", () => {
     expect(source).toContain("proposalFileStates");
     expect(source).toContain("resetProposalWorkspaceState()");
     expect(source).toContain('invoke<string>("cmd_preview_conflict", { document: doc })');
+    // A `$state` proxy makes structuredClone throw; harness/conflicts.html mounts the real thing.
+    expect(source).not.toMatch(/structuredClone\(/);
   });
 });

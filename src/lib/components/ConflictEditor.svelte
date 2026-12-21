@@ -23,13 +23,20 @@
   const MAX_PROPOSAL_HISTORY = 50;
   const utf8Encoder = new TextEncoder();
 
-  export type ProposalFileMode = "accept_proposal" | "chunks" | "content" | "ours" | "theirs";
+  /** `undecided` is a file nobody resolved whose text can be shown: opening it must not pick a side. */
+  export type ProposalFileMode = "undecided" | "accept_proposal" | "chunks" | "content" | "ours" | "theirs";
 
   export interface ProposalFileSnapshotState {
     mode: ProposalFileMode;
     choices: ConflictResolutionChoice[];
     custom: Record<string, string>;
     fullText: string;
+    /**
+     * Real file text has been in the full-text box. Until then an empty box
+     * means "never shown", not "empty this file". Kept in the snapshot so undo,
+     * redo and mode changes carry it with the text it describes.
+     */
+    textSeen: boolean;
   }
 
   export interface ProposalFileEditState extends ProposalFileSnapshotState {
@@ -62,43 +69,149 @@
     return false;
   }
 
-  /** Initializes a proposal file as AcceptProposal when marker-free, or unresolved otherwise. */
+  const REGULAR_MODES = ["100644", "100755"];
+
+  /**
+   * Text can only replace a regular file. Mirrors `text_resolution_mode` in
+   * conflict_session.rs, which refuses a submodule or symbolic link on either side.
+   */
+  export function proposalTextEditable(file: ProposalSessionFile): boolean {
+    return REGULAR_MODES.includes(file.snapshot.worktree_mode) &&
+      file.snapshot.stages.every((stage) => stage.stage === 1 || REGULAR_MODES.includes(stage.mode));
+  }
+
+  /** The text "Load …" can put in the full-text box, or null when there is none to show. */
+  export function proposalSeedText(
+    file: ProposalSessionFile,
+    source: "ours" | "theirs" | "proposed",
+  ): string | null {
+    if (!proposalTextEditable(file)) return null;
+    if (source === "proposed") return file.proposed_text ?? null;
+    const stageNum = source === "ours" ? 2 : 3;
+    return file.snapshot.stages.find((stage) => stage.stage === stageNum)?.text ?? null;
+  }
+
+  export function proposalSeedUnavailable(file: ProposalSessionFile, source: "ours" | "theirs" | "proposed"): string {
+    if (source !== "proposed" && !file.snapshot.stages.some((stage) => stage.stage === (source === "ours" ? 2 : 3))) {
+      return "This side deleted the file, so there is no text to load";
+    }
+    return "This version cannot be shown as text here";
+  }
+
+  /** Whether the proposed version may be accepted at all; an unshown one still needs the user's own click. */
+  export function canAcceptProposal(file: ProposalSessionFile): boolean {
+    return file.proposed_state !== "HasMarkers" && file.proposed_state !== "Absent";
+  }
+
+  /** What accepting the proposed version means, in words the user can act on. */
+  export function describeProposedFile(file: ProposalSessionFile): string {
+    switch (file.proposed_state) {
+      case "Resolved":
+        return "The proposal resolved this file without conflict markers. You can inspect the result on the right, or switch to another choice above.";
+      case "LeftByGit": {
+        const kept = file.proposed_oid !== null && file.proposed_oid === file.key.ours_oid
+          ? " It is the current (ours) version, so accepting it drops the incoming change."
+          : file.proposed_oid !== null && file.proposed_oid === file.key.theirs_oid
+            ? " It is the incoming (theirs) version, so accepting it drops the current change."
+            : "";
+        return `Nobody resolved this file: Git could not merge it and left this version in place.${kept}`;
+      }
+      case "NotShown":
+        return "This proposed version is binary, a link, or too large to show here, so check it another way before accepting it.";
+      case "HasMarkers":
+        return "The proposed file still contains conflict markers.";
+      case "Absent":
+        return "The proposal has no version of this file.";
+    }
+  }
+
+  /**
+   * Restores the line endings a textarea drops. Its value always uses LF, so
+   * unchanged lines at the start and end keep the terminators they had and the
+   * edited lines between them take the one beside them.
+   */
+  export function restoreLineEndings(previous: string, edited: string, fallbackCrlf: boolean): string {
+    if (!previous.includes("\r") && (previous.includes("\n") || !fallbackCrlf)) return edited;
+    const oldLines = previous.split(/\r\n|\r|\n/);
+    const oldEnds = previous.match(/\r\n|\r|\n/g) ?? [];
+    const lines = edited.split("\n");
+    const ends = lines.length - 1;
+    const same = (a: number, b: number) => oldLines[a] === lines[b];
+    let head = 0;
+    while (head < Math.min(oldEnds.length, ends) && same(head, head)) head += 1;
+    let tail = 0;
+    while (
+      tail < Math.min(oldEnds.length, ends) - head &&
+      same(oldLines.length - 1 - tail, lines.length - 1 - tail)
+    ) tail += 1;
+    const beside = oldEnds[head - 1] ?? oldEnds[head] ?? (fallbackCrlf ? "\r\n" : "\n");
+    let out = "";
+    for (let i = 0; i < lines.length; i += 1) {
+      out += lines[i];
+      if (i >= ends) break;
+      if (i < head) out += oldEnds[i];
+      else if (i >= ends - tail) out += oldEnds[oldEnds.length - (ends - i)];
+      else out += beside;
+    }
+    return out;
+  }
+
+  /** Whether this file uses CRLF, for text typed into a box that holds no line ending yet. */
+  export function proposalUsesCrlf(file: ProposalSessionFile): boolean {
+    return file.snapshot.document?.crlf ??
+      [file.proposed_text, ...file.snapshot.stages.map((stage) => stage.text)].some((text) => text?.includes("\r\n"));
+  }
+
+  /** Starts a file as AcceptProposal only when its resolved text can be read; everything else waits for a choice. */
   export function createInitialProposalFileState(file: ProposalSessionFile): ProposalFileEditState {
     const doc = file.snapshot.document;
     const choices: ConflictResolutionChoice[] = doc
       ? doc.segments.flatMap((segment) => (segment.Conflict ? ["Unresolved" as const] : []))
       : [];
     const canEditChunks = Boolean(doc && doc.diagnostics.length === 0 && doc.total_conflicts > 0);
-    const mode: ProposalFileMode = file.proposed_marker_free
+    const textSeen = proposalSeedText(file, "proposed") !== null;
+    const mode: ProposalFileMode = file.proposed_state === "Resolved"
       ? "accept_proposal"
       : canEditChunks
         ? "chunks"
-        : "content";
+        : textSeen && file.proposed_state === "LeftByGit"
+          ? "undecided"
+          : "content";
     return {
       mode,
       choices,
       custom: {},
-      fullText: file.proposed_text ?? "",
+      fullText: proposalSeedText(file, "proposed") ?? "",
+      textSeen,
       undo: [],
       redo: [],
     };
   }
 
-  /** Clones a proposal file's parsed ConflictDocument with the current in-memory chunk choices applied. */
+  function copyChoice(choice: ConflictResolutionChoice): ConflictResolutionChoice {
+    return typeof choice === "object" ? { Custom: choice.Custom } : choice;
+  }
+
+  /** Copies a proposal file's parsed ConflictDocument with the current in-memory chunk choices applied. */
   export function materializeProposalDocument(
     file: ProposalSessionFile,
     state: ProposalFileEditState | undefined,
   ): ConflictDocument | null {
     const doc = file.snapshot.document;
     if (!doc) return null;
-    const cloned = structuredClone(doc);
-    for (const segment of cloned.segments) {
-      if (segment.Conflict) {
-        const choice = state?.choices[segment.Conflict.chunk_index] ?? "Unresolved";
-        segment.Conflict.resolution = structuredClone(choice);
-      }
-    }
-    return cloned;
+    // Copied by hand: structuredClone throws DataCloneError on a `$state` proxy.
+    return {
+      ...doc,
+      segments: doc.segments.map((segment) => segment.Conflict
+        ? {
+            ...segment,
+            Conflict: {
+              ...segment.Conflict,
+              resolution: copyChoice(state?.choices[segment.Conflict.chunk_index] ?? "Unresolved"),
+            },
+          }
+        : segment),
+    };
   }
 
   /** Evaluates whether a proposal file has a complete, marker-free resolution and builds its IPC choice. */
@@ -118,13 +231,21 @@
     }
 
     switch (state.mode) {
+      case "undecided":
+        return {
+          resolved: false,
+          choice: null,
+          badge: "Choose a version",
+          reason: "Git could not merge this file and nobody resolved it; choose Accept proposal, Custom text, Ours, or Theirs",
+        };
       case "accept_proposal":
-        if (!file.proposed_marker_free) {
+        if (!canAcceptProposal(file)) {
+          const absent = file.proposed_state === "Absent";
           return {
             resolved: false,
             choice: null,
-            badge: "Contains markers",
-            reason: "Proposed file still contains conflict markers",
+            badge: absent ? "Not in proposal" : "Contains markers",
+            reason: absent ? "The proposal has no version of this file" : "Proposed file still contains conflict markers",
           };
         }
         return {
@@ -148,10 +269,18 @@
           reason: null,
         };
       case "content": {
-        // No text came with this file (binary, not UTF-8, or over the snapshot
-        // limit), so an empty box is something nobody chose: landing it would
-        // erase a file the user never saw.
-        if (file.proposed_text == null && state.fullText === "") {
+        if (!proposalTextEditable(file)) {
+          return {
+            resolved: false,
+            choice: null,
+            badge: "Choose a side",
+            reason: "A submodule or symbolic link cannot be replaced with text; choose Ours or Theirs",
+          };
+        }
+        // No text of this file was ever in the box (binary, not UTF-8, over the
+        // snapshot limit, or deleted), so an empty box is something nobody
+        // chose: landing it would erase a file the user never saw.
+        if (!state.textSeen && state.fullText === "") {
           return {
             resolved: false,
             choice: null,
@@ -245,7 +374,7 @@
         }
         return {
           resolved: true,
-          choice: { SessionChoice: { Chunks: structuredClone(state.choices) } },
+          choice: { SessionChoice: { Chunks: state.choices.map(copyChoice) } },
           badge: `${resolvedCount}/${doc.total_conflicts}`,
           reason: null,
         };
@@ -706,7 +835,7 @@
   });
   $effect(() => () => {
     loadGuard?.cancel(); previewGuard?.cancel(); saveGuard?.cancel(); reviewGuard?.cancel(); mergetoolGuard?.cancel();
-    proposalLoadGuard?.cancel(); proposalListGuard?.cancel(); proposalPreviewGuard?.cancel();
+    proposalLoadGuard?.cancel(); proposalListGuard?.cancel(); proposalPreviewGuard?.cancel(); proposalBuildGuard?.cancel();
     for (const timer of customTimers.values()) clearTimeout(timer);
     for (const timer of proposalCustomTimers.values()) clearTimeout(timer);
     conflictSessions.flush();
@@ -1024,10 +1153,12 @@
   let proposalItems = $state<ProposalSummary[]>([]);
   let proposalPanelOpen = $state(false);
   let selectedProposalRef = $state("");
-  let proposalSnapshot = $state<ProposalSessionSnapshot | null>(null);
+  // Raw: a loaded proposal is only ever replaced, never edited in place.
+  let proposalSnapshot = $state.raw<ProposalSessionSnapshot | null>(null);
   let proposalTargetBranch = $state("");
   let proposalChoices = $state<Record<string, ProposalResolutionChoiceInput>>({});
-  let proposalFileStates = $state<Record<string, ProposalFileEditState>>({});
+  // Raw: every edit commits a new record (see `commitProposalState`).
+  let proposalFileStates = $state.raw<Record<string, ProposalFileEditState>>({});
   let proposalSelectedFile = $state<string | null>(null);
   let proposalFileFilter = $state("");
   let proposalCustomDrafts = $state<ConflictCustomDrafts>({});
@@ -1047,6 +1178,7 @@
   let proposalLoadGuard: AsyncGuard | null = null;
   let proposalListGuard: AsyncGuard | null = null;
   let proposalPreviewGuard: AsyncGuard | null = null;
+  let proposalBuildGuard: AsyncGuard | null = null;
   const proposalCustomTimers = new Map<string, ReturnType<typeof setTimeout>>();
 
   let inProposalMode = $derived(proposalSnapshot !== null);
@@ -1096,7 +1228,43 @@
     proposalCustomTimers.clear();
   }
 
+  /**
+   * A built tree belongs to one proposal and one set of choices. Anything that
+   * changes either drops it, including a build that has not returned yet.
+   */
+  function invalidateProposalTree() {
+    proposalBuildGuard?.cancel();
+    proposalBuildGuard = null;
+    proposalBuilding = false;
+    resolvedProposalTree = null;
+    landedProposal = null;
+  }
+
+  let proposalHasEdits = $derived(
+    landedProposal === null &&
+      Object.values(proposalFileStates).some((state) => state.undo.length > 0 || state.redo.length > 0),
+  );
+
+  /** Proposal edits live only in memory, so replacing them asks first. */
+  async function confirmDiscardProposalEdits(): Promise<boolean> {
+    if (!proposalHasEdits) return true;
+    const repo = $currentRepoPath;
+    const snap = proposalSnapshot;
+    const confirmed = await askConfirm({
+      title: "Discard proposal edits?",
+      message: "Your choices and custom text for this proposal are kept only in memory and will be lost. Files on disk are unchanged.",
+      confirmLabel: "Discard edits",
+      cancelLabel: "Keep editing",
+    });
+    return confirmed && $currentRepoPath === repo && proposalSnapshot === snap;
+  }
+
+  async function exitProposalMode() {
+    if (await confirmDiscardProposalEdits()) resetProposalWorkspaceState();
+  }
+
   function resetProposalWorkspaceState() {
+    invalidateProposalTree();
     proposalLoadGuard?.cancel();
     proposalPreviewGuard?.cancel();
     clearProposalTimers();
@@ -1115,8 +1283,6 @@
     proposalBlockPage = 0;
     proposalPreviewExpanded = false;
     proposalError = null;
-    resolvedProposalTree = null;
-    landedProposal = null;
   }
 
   function proposalDraftKey(file: string, chunkIndex: number): string {
@@ -1134,9 +1300,10 @@
   function snapshotOfProposalState(state: ProposalFileEditState): ProposalFileSnapshotState {
     return {
       mode: state.mode,
-      choices: structuredClone($state.snapshot(state.choices)),
-      custom: { ...$state.snapshot(state.custom) },
+      choices: state.choices.map(copyChoice),
+      custom: { ...state.custom },
       fullText: state.fullText,
+      textSeen: state.textSeen,
     };
   }
 
@@ -1156,8 +1323,7 @@
     };
     proposalFileStates = { ...proposalFileStates, [file.file_path]: nextState };
     syncProposalChoiceRecord(file, nextState);
-    resolvedProposalTree = null;
-    landedProposal = null;
+    invalidateProposalTree();
     return nextState;
   }
 
@@ -1170,10 +1336,10 @@
       return;
     }
     proposalPreviewGuard?.cancel();
-    if (state.mode === "accept_proposal") {
+    if (state.mode === "accept_proposal" || state.mode === "undecided") {
       proposalPreviewing = false;
       proposalPreviewError = null;
-      proposalPreview = file.proposed_text ?? "(Binary or large proposed blob)";
+      proposalPreview = file.proposed_text ?? "(Binary, linked or large proposed blob: not shown)";
       return;
     }
     if (state.mode === "content") {
@@ -1232,15 +1398,13 @@
 
   function setProposalMode(file: ProposalSessionFile, mode: ProposalFileMode) {
     if (proposalBusy) return;
-    if (mode === "accept_proposal" && !file.proposed_marker_free) return;
+    if (mode === "accept_proposal" && !canAcceptProposal(file)) return;
+    if (mode === "content" && !proposalTextEditable(file)) return;
     const nextState = commitProposalState(file, (prev) => {
-      if (mode === "content" && prev.mode !== "content") {
-        const seeded =
-          prev.fullText ||
-          (prev.mode === "chunks" && proposalPreview !== null ? proposalPreview : null) ||
-          file.proposed_text ||
-          "";
-        return { ...prev, mode, fullText: seeded };
+      // The box keeps whatever it held, including a deliberate empty. Only a
+      // box that never held real text takes the hunk preview on screen.
+      if (mode === "content" && prev.mode === "chunks" && !prev.textSeen && prev.fullText === "" && proposalPreview !== null && !proposalPreviewing) {
+        return { ...prev, mode, fullText: proposalPreview, textSeen: true };
       }
       return { ...prev, mode };
     });
@@ -1323,24 +1487,20 @@
     const nextState = commitProposalState(file, (prev) => ({
       ...prev,
       mode: "content",
-      fullText: value,
+      fullText: restoreLineEndings(prev.fullText, value, proposalUsesCrlf(file)),
     }));
     void updateProposalPreview(file, nextState);
   }
 
   function seedProposalFullText(file: ProposalSessionFile, source: "ours" | "theirs" | "proposed") {
     if (proposalBusy) return;
-    let text = "";
-    if (source === "proposed") {
-      text = file.proposed_text ?? "";
-    } else {
-      const stageNum = source === "ours" ? 2 : 3;
-      text = file.snapshot.stages.find((s) => s.stage === stageNum)?.text ?? "";
-    }
+    const text = proposalSeedText(file, source);
+    if (text === null) return;
     const nextState = commitProposalState(file, (prev) => ({
       ...prev,
       mode: "content",
       fullText: text,
+      textSeen: true,
     }));
     void updateProposalPreview(file, nextState);
   }
@@ -1362,8 +1522,7 @@
     };
     proposalFileStates = { ...proposalFileStates, [file.file_path]: nextState };
     syncProposalChoiceRecord(file, nextState);
-    resolvedProposalTree = null;
-    landedProposal = null;
+    invalidateProposalTree();
     void updateProposalPreview(file, nextState);
   }
 
@@ -1413,15 +1572,20 @@
     const repo = $currentRepoPath;
     const targetRef = (refOverride ?? selectedProposalRef).trim();
     if (!repo || !targetRef) return;
+    if (proposalLanding) {
+      proposalError = "This proposal is still landing. Load another one when it finishes.";
+      return;
+    }
+    if (!await confirmDiscardProposalEdits()) return;
+    if ($currentRepoPath !== repo || proposalLanding) return;
     proposalLoadGuard?.cancel();
     proposalPreviewGuard?.cancel();
     clearProposalTimers();
+    invalidateProposalTree();
     const guard = createAsyncGuard();
     proposalLoadGuard = guard;
     proposalLoading = true;
     proposalError = null;
-    resolvedProposalTree = null;
-    landedProposal = null;
     try {
       const snap = await loadConflictProposal(repo, targetRef);
       if (!guard.isLive() || $currentRepoPath !== repo) return;
@@ -1439,7 +1603,7 @@
       }
       proposalFileStates = nextStates;
       proposalChoices = nextChoices;
-      const firstUnresolved = snap.files.find((f) => !f.proposed_marker_free);
+      const firstUnresolved = snap.files.find((f) => !evaluateProposalFileResolution(f, nextStates[f.file_path]).resolved);
       const initialFile = firstUnresolved ?? snap.files[0] ?? null;
       proposalSelectedFile = initialFile?.file_path ?? null;
       if (initialFile) {
@@ -1465,21 +1629,25 @@
       proposalError = "Resolve every file without conflict markers before building the ODB tree.";
       return;
     }
+    invalidateProposalTree();
+    const guard = createAsyncGuard();
+    proposalBuildGuard = guard;
     proposalBuilding = true;
     proposalError = null;
-    landedProposal = null;
     try {
-      resolvedProposalTree = await buildResolvedProposalTree(repo, {
+      const built = await buildResolvedProposalTree(repo, {
         proposal_ref: snap.proposal_ref,
         expected_proposal_commit_oid: snap.proposal_commit_oid,
         target_tip_oid: snap.tip_oid,
         resolutions,
       });
+      if (guard.isLive()) resolvedProposalTree = built;
     } catch (e) {
+      if (!guard.isLive()) return;
       proposalError = formatError(e);
       reportPanelError("conflict", e);
     } finally {
-      proposalBuilding = false;
+      if (guard.isLive()) proposalBuilding = false;
     }
   }
 
@@ -1508,10 +1676,10 @@
         requested_by: snap.requested_by || null,
         commit_message: null,
       });
-      landedProposal = outcome;
+      if (proposalSnapshot === snap) landedProposal = outcome;
       await Promise.all([refreshProposalRefs(false), repoStore.refresh(repo)]);
     } catch (e) {
-      proposalError = formatError(e);
+      if (proposalSnapshot === snap) proposalError = formatError(e);
       reportPanelError("conflict", e);
     } finally {
       proposalLanding = false;
@@ -1522,8 +1690,10 @@
     proposalLoadGuard?.cancel();
     proposalListGuard?.cancel();
     proposalPreviewGuard?.cancel();
+    proposalBuildGuard?.cancel();
     clearProposalTimers();
     proposalLoading = false;
+    proposalBuilding = false;
     proposalItems = [];
     selectedProposalRef = "";
     proposalSnapshot = null;
@@ -1621,7 +1791,7 @@
           data-size="sm"
           data-variant="primary"
           data-testid="proposal-load-btn"
-          disabled={!selectedProposalRef.trim() || proposalLoading}
+          disabled={!selectedProposalRef.trim() || proposalLoading || proposalLanding}
           onclick={() => void inspectProposal()}
         >{proposalLoading ? "Loading…" : "Load proposal"}</button>
       </div>
@@ -1674,7 +1844,7 @@
               data-size="sm"
               data-testid="proposal-exit-btn"
               disabled={proposalBusy}
-              onclick={resetProposalWorkspaceState}
+              onclick={() => void exitProposalMode()}
             >Exit proposal mode</button>
           </div>
         </div>
@@ -2033,9 +2203,9 @@
                 class="gp-btn"
                 data-size="sm"
                 data-testid="proposal-choice-accept"
-                disabled={proposalBusy || !activeProposalFile.proposed_marker_free}
+                disabled={proposalBusy || !canAcceptProposal(activeProposalFile)}
                 aria-pressed={activeProposalState.mode === "accept_proposal"}
-                title={activeProposalFile.proposed_marker_free ? "Use the pre-resolved proposal blob" : "Proposed file still contains conflict markers"}
+                title={describeProposedFile(activeProposalFile)}
                 onclick={() => setProposalMode(activeProposalFile, "accept_proposal")}
               >Accept proposal</button>
               <button
@@ -2053,9 +2223,9 @@
                 class="gp-btn"
                 data-size="sm"
                 data-testid="proposal-choice-content"
-                disabled={proposalBusy}
+                disabled={proposalBusy || !proposalTextEditable(activeProposalFile)}
                 aria-pressed={activeProposalState.mode === "content"}
-                title="Edit the full file text directly and submit ConflictFileChoice::Content"
+                title={proposalTextEditable(activeProposalFile) ? "Edit the full file text directly and submit ConflictFileChoice::Content" : "A submodule or symbolic link cannot be replaced with text"}
                 onclick={() => setProposalMode(activeProposalFile, "content")}
               >Custom text</button>
               <button
@@ -2177,9 +2347,9 @@
             <div class="resolution-toolbar">
               <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy || activeProposalState.undo.length === 0} onclick={() => travelProposal("undo")}>Undo</button>
               <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy || activeProposalState.redo.length === 0} onclick={() => travelProposal("redo")}>Redo</button>
-              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy} onclick={() => seedProposalFullText(activeProposalFile, "proposed")}>Load proposed</button>
-              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy} onclick={() => seedProposalFullText(activeProposalFile, "ours")}>Load ours</button>
-              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy} onclick={() => seedProposalFullText(activeProposalFile, "theirs")}>Load theirs</button>
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy || proposalSeedText(activeProposalFile, "proposed") === null} title={proposalSeedText(activeProposalFile, "proposed") === null ? proposalSeedUnavailable(activeProposalFile, "proposed") : undefined} onclick={() => seedProposalFullText(activeProposalFile, "proposed")}>Load proposed</button>
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy || proposalSeedText(activeProposalFile, "ours") === null} title={proposalSeedText(activeProposalFile, "ours") === null ? proposalSeedUnavailable(activeProposalFile, "ours") : undefined} onclick={() => seedProposalFullText(activeProposalFile, "ours")}>Load ours</button>
+              <button type="button" class="gp-btn" data-variant="ghost" data-size="sm" disabled={proposalBusy || proposalSeedText(activeProposalFile, "theirs") === null} title={proposalSeedText(activeProposalFile, "theirs") === null ? proposalSeedUnavailable(activeProposalFile, "theirs") : undefined} onclick={() => seedProposalFullText(activeProposalFile, "theirs")}>Load theirs</button>
               <span class="choice-status" class:resolved={activeProposalStatus.resolved}>{activeProposalStatus.resolved ? "Marker-free · submits Content" : activeProposalStatus.reason}</span>
             </div>
             <div class="editor-panes" class:preview-expanded={proposalPreviewExpanded}>
@@ -2207,9 +2377,9 @@
             <div class="editor-panes" class:preview-expanded={proposalPreviewExpanded}>
               <div class="conflict-inspector">
                 <div class="whole-file-actions rounded-md border border-edgeSoft">
-                  {#if activeProposalState.mode === "accept_proposal"}
-                    <strong>Accepting pre-resolved proposal blob</strong>
-                    <p>This file was deterministically pre-resolved without conflict markers. You can inspect the result on the right, or switch to Hunk editor, Custom text, Ours, or Theirs above.</p>
+                  {#if activeProposalState.mode === "accept_proposal" || activeProposalState.mode === "undecided"}
+                    <strong>{activeProposalState.mode === "undecided" ? "Choose a version for this file" : "Accepting the proposed version"}</strong>
+                    <p data-testid="proposal-accept-explanation">{describeProposedFile(activeProposalFile)}</p>
                   {:else}
                     <strong>Using whole-file {activeProposalState.mode === "ours" ? "current (ours)" : "incoming (theirs)"} stage</strong>
                     <p>{selectedStage ? `Git object ${selectedStage.oid.slice(0, 12)} · mode ${selectedStage.mode} · ${selectedStage.size.toLocaleString()} bytes.` : "This side deleted the file; landing will keep the deletion."}</p>
