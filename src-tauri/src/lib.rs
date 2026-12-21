@@ -1034,6 +1034,7 @@ pub fn run_with_extension<E: core_extension::DesktopExtensionHook>(extension: &E
             cmd_ledger_sync,
             cmd_task_view,
             cmd_task_scopes,
+            cmd_set_task_planned_symbols,
             cmd_bind_worktree_task,
             cmd_unbind_worktree_task,
             cmd_worktree_task,

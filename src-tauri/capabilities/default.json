@@ -417,6 +417,7 @@
     "allow-cmd-system-permissions-status",
     "allow-cmd-tag-cleanup-plan",
     "allow-cmd-take-pending-open",
+    "allow-cmd-set-task-planned-symbols",
     "allow-cmd-task-scopes",
     "allow-cmd-task-view",
     "allow-cmd-terminal-ack",

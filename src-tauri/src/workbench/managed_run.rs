@@ -261,7 +261,10 @@ fn release_unclaimed(state: &WorkbenchState, id: &str, error: WorkbenchError) ->
         "expected_revision": revision,
     });
     match state.with_store(|store| query(store, "runs.cancel", &cancel.to_string())) {
-        Ok(_) => error,
+        Ok(_) => {
+            terminal_launch::release_declared_lane_claim(&row["item"]);
+            error
+        }
         // The attempt is still real and still holds the slot. Saying so beats
         // a clean-looking error that leaves the reader wondering why the next
         // launch is refused as "repository busy".
@@ -542,6 +545,7 @@ pub(super) fn stop(state: &WorkbenchState, input: &str) -> Result<Value, Workben
         ));
     }
     let res = state.worker_call_current("work.runs.managed.stop", json!({"id":id}))?;
+    terminal_launch::release_declared_lane_claim(&row["item"]);
     if let Some(cwd) = row["item"]["cwd"].as_str().filter(|s| !s.is_empty()) {
         let _ = crate::engine::agent_bus::deregister_peer(cwd, &id);
     }

@@ -7,6 +7,37 @@ import type { TaskScope } from "./types";
 export const MAX_SCOPE_IDS = 64;
 
 type ScopeCall = <T>(command: string, args: { repoPath: string; taskIds: string[] }) => Promise<T>;
+type SetSymbolsCall = <T>(
+  command: string,
+  args: { repoPath: string; taskId: string; plannedSymbols: string[] },
+) => Promise<T>;
+
+export interface SetPlannedSymbolsResult {
+  persisted: boolean;
+  store_available: boolean;
+  task_found: boolean;
+  task_id: string;
+  planned_symbols: string[];
+  agent_appended_symbols: string[];
+  message: string;
+}
+
+/**
+ * Persists structured `planned_symbols` for a task into the repository's
+ * `dc-store` database without modifying `agent_appended_symbols`.
+ */
+export async function setTaskPlannedSymbols(
+  invokeFn: SetSymbolsCall,
+  repoPath: string,
+  taskId: string,
+  plannedSymbols: readonly string[],
+): Promise<SetPlannedSymbolsResult> {
+  return invokeFn<SetPlannedSymbolsResult>("cmd_set_task_planned_symbols", {
+    repoPath,
+    taskId,
+    plannedSymbols: [...plannedSymbols],
+  });
+}
 
 /**
  * The scopes of `taskIds`, keyed by id. A task the store does not hold is

@@ -25,7 +25,7 @@
   import { getLaunchPreflight } from "../insights/client";
   import type { LaunchPreflightVerdict } from "../insights/preflightTypes";
   import { isCaseInsensitiveFs } from "../repos/paths";
-  import { loadTaskScopes } from "../tasks/scopes";
+  import { loadTaskScopes, setTaskPlannedSymbols } from "../tasks/scopes";
   import { PERMISSION_LABELS } from "../terminal/agentDefaults";
   import { admitAnyway, HOST_PRESSURE_REFUSAL } from "../stores/hostLoadStore";
   import { startPreparedAttempt } from "../workbench/taskTerminal";
@@ -462,9 +462,29 @@
         if (disposed) return;
         const model = launchModelOverride(settings, modelOverride);
         if (!model.ok) throw new Error(model.reason);
+        let symbolPersistNotice = "";
+        if (symbolScopeTouched) {
+          const editedPlanned = parseSymbolList(symbolScopeInput);
+          const savedSymbols = await bounded(
+            setTaskPlannedSymbols(invoke, path, latest.id, editedPlanned),
+          );
+          if (disposed) return;
+          if (savedSymbols.persisted) {
+            loadedPlannedSymbols = savedSymbols.planned_symbols;
+            loadedAppendedSymbols = savedSymbols.agent_appended_symbols;
+            symbolScopeTouched = false;
+          } else if (savedSymbols.message) {
+            symbolPersistNotice = savedSymbols.message;
+          }
+        }
         // The host makes the worktree, inside the same step that prepares the
         // attempt, and removes it again if the attempt is refused.
-        if (useWorktree) note = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+        if (useWorktree) {
+          const wtNote = "Creating a worktree and running this repository's setup. A dependency install can take several minutes; the run appears here when it is ready.";
+          note = symbolPersistNotice ? `${symbolPersistNotice} ${wtNote}` : wtNote;
+        } else if (symbolPersistNotice) {
+          note = symbolPersistNotice;
+        }
         const prepared: RunPreparation = {
           kind: settings.kind,
           id: newID(),
