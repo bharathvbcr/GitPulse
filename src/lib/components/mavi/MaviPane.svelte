@@ -745,6 +745,7 @@
     {:else if record && thread}
       {#key record.key}
         <MaviTimeline
+          {focused}
           {thread}
           {root}
           {working}

@@ -1,0 +1,34 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+/**
+ * Source contracts for UI fixes carried onto the public line. Components run in
+ * the browser harnesses, not under vitest (node, no DOM), so each case pins the
+ * guard that closes its defect.
+ */
+import { readFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { describe, expect, it } from "vitest";
+
+const here = dirname(fileURLToPath(import.meta.url));
+const read = (name: string): string => readFileSync(join(here, name), "utf8");
+const between = (source: string, from: string, to: string): string => {
+  const start = source.indexOf(from);
+  const end = source.indexOf(to, start + from.length);
+  expect(start, from).toBeGreaterThanOrEqual(0);
+  expect(end, to).toBeGreaterThan(start);
+  return source.slice(start, end);
+};
+
+describe("Mavi approval shortcuts", () => {
+  it("answers only from the focused, uncovered pane", () => {
+    const card = read("mavi/MaviApproval.svelte");
+    const handler = between(card, "function onKeymapAction(", "$effect(");
+    expect(handler).toContain("!focused");
+    expect(handler).toContain('closest("[inert]")');
+    expect(card).toContain("bind:this={sectionEl}");
+    expect(read("mavi/MaviTimeline.svelte")).toMatch(/<MaviApproval[\s\S]*?\{focused\}[\s\S]*?\/>/);
+    expect(read("mavi/MaviPane.svelte")).toMatch(/<MaviTimeline\s+\{focused\}/);
+  });
+});

@@ -74,6 +74,7 @@
     onOpenAttachment,
     onRegenerateSummary,
     onDismissSummary,
+    focused = true,
   }: {
     thread: ThreadState;
     root: string | null;
@@ -93,6 +94,8 @@
     onOpenAttachment?: (relPath: string) => void;
     onRegenerateSummary?: () => void;
     onDismissSummary?: () => void;
+    /** Whether this pane is the focused one. */
+    focused?: boolean;
   } = $props();
 
   let scroller: HTMLDivElement | undefined = $state();
@@ -343,6 +346,7 @@
                 tool={row.tool}
                 {root}
                 bypass={thread.permissionMode === "bypassPermissions" || thread.permissionMode === "bypass"}
+                {focused}
                 onAnswer={(decision, message) => onAnswer(row.tool.approval!.requestId, decision, message)}
               />
             {/if}
