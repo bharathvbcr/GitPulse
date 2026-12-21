@@ -4856,7 +4856,11 @@ fn close_child_internal(
 /// wrap-up (`waylode_terminal_close(allow_repo_session: true)` or
 /// `waylode_session_teardown`). Never closes the caller itself, respects
 /// protected sessions (`KillOutcome::SkippedProtected`), and refuses busy
-/// non-child sessions unless `force_busy` is `true`.
+/// sessions unless `force_busy` is `true`.
+///
+/// `caller_session_id` is what the caller said, not proof: it labels the record and
+/// spares that session, and never makes a busy session the caller's own. A parent
+/// closes its busy child with [`OrchestrateCall::Close`], which checks its token.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn close_repo_session(
     state: &TerminalSessions,
@@ -4888,9 +4892,7 @@ pub(crate) fn close_repo_session(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         let ended = rec.ended || tel.ended;
-        let owned =
-            caller_session_id.is_some() && rec.parent_session_id.as_deref() == caller_session_id;
-        let busy = !ended && !owned && tel.command_running;
+        let busy = !ended && tel.command_running;
         (
             ended,
             busy,
@@ -4902,7 +4904,7 @@ pub(crate) fn close_repo_session(
     };
     if is_busy && !force_busy {
         return Err(format!(
-            "terminal session {target_session_id} has a command currently running; pass force_busy: true to terminate it anyway"
+            "terminal session {target_session_id} has a command currently running; its parent can close it with waylode_terminal_close without allow_repo_session, or pass force_busy: true to terminate it anyway"
         ));
     }
     if !already_ended {
@@ -7113,6 +7115,55 @@ pub(crate) mod tests {
         );
 
         let _ = crate::terminal::kill_session(&state, &child, KillOrigin::Unspecified);
+    }
+
+    /// The parent's id is no secret, so naming it must not close a busy child.
+    #[test]
+    fn naming_the_parent_does_not_close_a_busy_child_without_force() {
+        let state = TerminalSessions::default();
+        let ui = TestUiSink::default();
+        let (_guard, repo) = init_trusted_repo();
+        let parent = "term-100-a";
+        state
+            .orchestration
+            .register_test_parent(parent, Path::new(&repo));
+        let child = "term-100-b";
+        let telemetry = crate::terminal::new_shared_telemetry();
+        telemetry.0.lock().unwrap().command_running = true;
+        state
+            .orchestration
+            .register_session(
+                child,
+                &mint_session_token().unwrap(),
+                Path::new(&repo),
+                Path::new(&repo),
+                "shell",
+                24,
+                80,
+                telemetry.clone(),
+                Some(ChildSpawnMeta {
+                    parent_session_id: parent.into(),
+                    launcher: "shell".into(),
+                    title: None,
+                    name: None,
+                    labels: BTreeMap::new(),
+                    outlive_parent: false,
+                    pool_id: None,
+                    pool_token_hash: None,
+                }),
+            )
+            .unwrap();
+        for caller in [Some(parent), Some("term-100-c"), None] {
+            let err = close_repo_session(&state, &ui, &repo, child, caller, false)
+                .expect_err("a busy child needs its parent's token or force");
+            assert!(err.contains("command currently running"), "{caller:?}: {err}");
+        }
+        assert!(!state.orchestration.lock().sessions[child].ended);
+        assert!(ui.closed.lock().unwrap().is_empty());
+
+        // Ended, it is nobody's running work.
+        telemetry.0.lock().unwrap().ended = true;
+        close_repo_session(&state, &ui, &repo, child, None, false).expect("an ended child closes");
     }
 
     #[test]
