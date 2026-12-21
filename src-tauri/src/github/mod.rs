@@ -862,9 +862,10 @@ fn check_state_is_pending(state: &str) -> bool {
 
 /// The terminal states that do not block. `SKIPPED` and `NEUTRAL` are
 /// non-blocking by GitHub's own rules; a state in none of the three lists is
-/// one we do not know and must never read as passing.
+/// one we do not know and must never read as passing. `COMPLETED` is such a one:
+/// it is a status, read only when the check has no conclusion.
 fn check_state_is_passing(state: &str) -> bool {
-    matches!(state, "SUCCESS" | "COMPLETED" | "NEUTRAL" | "SKIPPED")
+    matches!(state, "SUCCESS" | "NEUTRAL" | "SKIPPED")
 }
 
 /// A string property of a check entry, with `null` and `""` read as absent: a
@@ -4968,6 +4969,13 @@ mod tests {
         assert_eq!(summarize_checks(&requested), "pending");
         let all_null = Some(serde_json::json!([{"status": null, "conclusion": null}]));
         assert_eq!(summarize_checks(&all_null), "unknown");
+        for conclusion in [serde_json::Value::Null, serde_json::json!("")] {
+            let ended = Some(serde_json::json!([
+                {"status": "COMPLETED", "conclusion": conclusion},
+                {"status": "COMPLETED", "conclusion": "SUCCESS"}
+            ]));
+            assert_eq!(summarize_checks(&ended), "unknown", "{conclusion}");
+        }
         let skipped_neutral = Some(serde_json::json!([
             {"status": "COMPLETED", "conclusion": "SKIPPED"},
             {"status": "COMPLETED", "conclusion": "NEUTRAL"},
