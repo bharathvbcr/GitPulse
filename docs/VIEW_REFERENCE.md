@@ -817,7 +817,8 @@ alone. Each is an accelerator for something that also has a visible control.
 | **Refresh Repository** | `⌘ R` | `Ctrl+R` |
 | **Fetch from Remote** | `⌘ ⇧ K` | `Ctrl+Shift+K` |
 | **Pull from Remote** | `⌘ ⇧ P` | `Ctrl+Shift+P` |
-| **Push to Remote** | `⌘ ⇧ U` | `Ctrl+Shift+U` |
+| **Push to Remote** | `⌘ ⇧ U` or `⌘ ⇧ G` | `Ctrl+Shift+G` |
+| **Next Urgent Agent** | `⌘ ⇧ J` | `Ctrl+Shift+J` |
 | **Quick Commit (Composer)** | `⌘ Enter` | `Ctrl+Enter` |
 | **Dismiss Modal / Overlay** | `Esc` | `Esc` |
 | **Navigate List Items** | `↑` / `↓` | `↑` / `↓` |
