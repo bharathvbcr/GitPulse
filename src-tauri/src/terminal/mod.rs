@@ -5231,20 +5231,32 @@ pub(in crate::terminal) fn engine_attach_tracked_session(
     cols: u16,
     output: OutputSink,
 ) -> Option<TerminalSpawned> {
-    let takeover = engine
+    let (takeover, session_id, entry_rows, entry_cols) = engine
         .lock_sessions()
         .values()
         .find(|s| s.tracked_run.as_deref() == Some(run_id) && !s.dead.load(Ordering::Acquire))
-        .map(Takeover::of)?;
+        .map(|s| {
+            (
+                Takeover::of(s),
+                s.spawned.id.clone(),
+                s.rows.clone(),
+                s.cols.clone(),
+            )
+        })?;
     // The caller brings its own channel, so even a session a view still holds
     // is taken over: the channel the lost launch response went with belongs to
     // a call that never learned this session's id, and what it was sent will
     // never be shown or repaid. A fresh window, the ring and a repaint are what
     // a view that starts here needs.
-    takeover
+    let spawned = takeover
         .hand_to(output, rows, cols, true, engine.output_stall())
         .inspect_err(|error| log::warn!(target: "terminal", "a task terminal could not be taken over: {error}"))
-        .ok()
+        .ok()?;
+    let size = bounded_pty_size(rows, cols);
+    entry_rows.store(size.rows, Ordering::Release);
+    entry_cols.store(size.cols, Ordering::Release);
+    engine.orchestration.resize(&session_id, rows, cols);
+    Some(spawned)
 }
 
 /// Has the program redraw at the size it already has: what a view that
@@ -12384,6 +12396,34 @@ mod tests {
                 .expect_err("an allowed keyword must not bless a different executable/task");
             assert!(err.contains("allowlist"), "{argv:?}: {err}");
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn engine_attach_tracked_session_syncs_recorded_dimensions() {
+        let dir = tempfile::tempdir().unwrap();
+        let state = TerminalSessions::default();
+        let spawned = spawn_script(&state, dir.path(), "sleep 300".into());
+        let (entry_rows, entry_cols) = {
+            let mut sessions = state.test_engine.lock_sessions();
+            let entry = sessions.get_mut(&spawned.id).unwrap();
+            entry.tracked_run = Some("run-tracked-size".into());
+            (entry.rows.clone(), entry.cols.clone())
+        };
+        let reattached = super::engine_attach_tracked_session(
+            &state.test_engine,
+            "run-tracked-size",
+            40,
+            120,
+            discard(),
+        );
+        assert_eq!(
+            reattached.as_ref().map(|s| s.id.as_str()),
+            Some(spawned.id.as_str())
+        );
+        assert_eq!(entry_rows.load(Ordering::Acquire), 40);
+        assert_eq!(entry_cols.load(Ordering::Acquire), 120);
+        kill_session(&state, &spawned.id, KillOrigin::Unspecified).unwrap();
     }
 
     /// The virtualenv interpreter is the one program GitPulse executes that
