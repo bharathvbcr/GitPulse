@@ -102,8 +102,6 @@
     dismissFirstRun,
     onboardingStore,
     openSetupWizard,
-    refreshToolConfig,
-    seedToolConfig,
   } from "./lib/tools/onboardingStore";
 
   const showFirstRunCard = onboardingStore.showFirstRunCard;
@@ -194,13 +192,10 @@
     GRAPH_FETCH_DEBOUNCE_MS,
     createGraphFetchScheduler,
   } from "./lib/graph/graphFetchScheduler";
-  import {
-    runBootSequence,
-    type NativeShellHandlers,
-  } from "./lib/boot/bootSequence";
+  import type { NativeShellHandlers } from "./lib/boot/bootSequence";
+  import { bootCoordinator } from "./lib/boot/bootCoordinator";
   import { fetchBootSnapshot, type BootSnapshot } from "./lib/boot/bootSnapshot";
   import { markMainReady } from "./lib/boot/bootReady";
-  import { seedHostPlatform } from "./lib/stores/platformStore";
   import {
     ensureHarnessProbed,
     ensureToolsStatusProbed,
@@ -214,7 +209,6 @@
   import { applyAccent } from "./lib/ui/accents";
   import { applyTabWidth } from "./lib/ui/codeDisplay";
   import { applyReduceMotion } from "./lib/motion/motionPreference";
-  import { installTransparencyPreference } from "./lib/ui/transparencyPreference";
   import { askChoice, askConfirm, isPromptOpen } from "./lib/stores/modalStore";
   import { sessionByNativeId, terminalSessions } from "./lib/terminal/sessionRegistry";
   import { focusTerminalSession } from "./lib/terminal/sessionFocus";
@@ -1377,24 +1371,10 @@
         routeRepoChange(repo, polled, blocked, { ...fileDerivedTargets, repoState: () => {} });
       }),
     );
-    let featuresSeededFromSnapshot = false;
-    let toolConfigSeededFromSnapshot = false;
     const applyBootSnapshot = (snapshot: BootSnapshot) => {
-      if (snapshot.features.ok && snapshot.features.data) {
-        featureStore.hydrate(snapshot.features.data);
-        featuresSeededFromSnapshot = true;
-      } else if (snapshot.features.error) {
-        featureStore.recordError(snapshot.features.error);
-      }
-      if (snapshot.toolConfig.ok && snapshot.toolConfig.data) {
-        seedToolConfig(snapshot.toolConfig.data);
-        toolConfigSeededFromSnapshot = true;
-      }
-      if (snapshot.windowState.ok && snapshot.windowState.data) {
-        seedHostPlatform(snapshot.windowState.data.hostPlatform);
-      }
+      bootCoordinator.applyBootSnapshot(snapshot);
     };
-    const bootPromise = runBootSequence(
+    const bootPromise = bootCoordinator.runReadyGate(
       {
         subscribeNativeShell,
         bootSnapshot: isTauri() ? fetchBootSnapshot : undefined,
@@ -1483,10 +1463,9 @@
     const schedulePostReadyWork = () => {
       if (listeners.disposed) return;
       markMainReady();
+      bootCoordinator.enterPostReadyIdle();
       void repoStore.hydrateBackgroundTabs();
       runDeferredGitPreflight();
-      if (!toolConfigSeededFromSnapshot) void refreshToolConfig();
-      if (!featuresSeededFromSnapshot) void featureStore.load();
       if (isTauri()) {
         loadModsBoot()
           .then((boot) => {
@@ -1541,6 +1520,7 @@
     }
 
     return () => {
+      bootCoordinator.dispose();
       listeners.dispose();
       if (dropHideTimer !== null) {
         clearTimeout(dropHideTimer);
@@ -1625,7 +1605,6 @@
     applyAccent($interfaceStore.accent, $themeStore);
   });
 
-  void installTransparencyPreference();
   $effect(() => {
     applyReduceMotion($interfaceStore.reduceMotion);
   });

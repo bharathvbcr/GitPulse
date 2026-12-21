@@ -848,6 +848,21 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
       switch (cmd) {
         case "cmd_resolve_repo":
           return { path: repoPath, name: repoPath.split("/").pop() ?? "repo", is_bare: false, common_dir: `${repoPath}/.git` };
+        case "cmd_resolve_repo_paths_batch": {
+          const repoPaths = Array.isArray(args?.repoPaths) ? (args.repoPaths as string[]) : [];
+          return repoPaths.map((p) => ({
+            inputPath: p,
+            ok: true,
+            resolved: {
+              path: p,
+              name: p.split("/").pop() ?? "repo",
+              is_bare: false,
+              common_dir: `${p}/.git`,
+            },
+            error: null,
+            errorKind: null,
+          }));
+        }
         case "cmd_watch_repo":
           return repoPath;
         case "cmd_get_status":
@@ -897,8 +912,11 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     // Exclude any secondary metadata IPCs for the active tab (paths[0]).
     const bgCalls = ipcLog.filter((entry) => entry.repoPath !== paths[0]);
     const bgCommands = new Set(bgCalls.map((entry) => entry.cmd));
-    expect(bgCommands).toEqual(new Set(["cmd_watch_repo", "cmd_get_status"]));
-    expect(bgCalls.length).toBeLessThanOrEqual(48);
+    expect(bgCommands).toEqual(
+      new Set(["cmd_resolve_repo_paths_batch", "cmd_watch_repo", "cmd_get_status"]),
+    );
+    expect(bgCalls.filter((e) => e.cmd === "cmd_resolve_repo_paths_batch")).toHaveLength(1);
+    expect(bgCalls.length).toBeLessThanOrEqual(49);
     expect(bgCalls.filter((e) => e.cmd === "cmd_list_branches")).toHaveLength(0);
     expect(bgCalls.filter((e) => e.cmd === "cmd_list_tags")).toHaveLength(0);
     expect(bgCalls.filter((e) => e.cmd === "cmd_stash_list")).toHaveLength(0);
@@ -990,5 +1008,156 @@ describe("deferred background-tab hydration on restoreWorkspace", () => {
     const active = state.openTabs.find((t) => t.id === untrustedTab.id)!;
     expect(active.trustRequired).toBe(true);
     expect(state.trustRequired).toBe(true);
+  });
+
+  it("batch-resolves deferred background tabs, restores worktree grouping, and skips untrusted or closed tabs", async () => {
+    const { get, writable } = await import("svelte/store");
+    const { createRepoStore } = await import("../stores/repoStore");
+    const { memoryStorage, savePersistedWorkspace, WORKSPACE_VERSION } = await import("./persist");
+
+    const paths = [
+      "/workspace/main-wt",
+      "/workspace/other",
+      "/workspace/feature-wt",
+      "/workspace/untrusted",
+      "/workspace/closing",
+    ];
+    const storage = memoryStorage();
+    savePersistedWorkspace(storage, {
+      version: WORKSPACE_VERSION,
+      activePath: paths[0],
+      tabs: paths.map((path) => ({
+        path,
+        pinned: false,
+        viewTab: "work" as const,
+        terminalOpen: false,
+        searchQuery: "",
+        selectedBranch: null,
+      })),
+      recents: paths,
+      lastClosed: [],
+    });
+
+    let markBatchStarted!: () => void;
+    const batchStarted = new Promise<void>((resolve) => {
+      markBatchStarted = resolve;
+    });
+    let releaseBatch!: () => void;
+    const batchReady = new Promise<void>((resolve) => {
+      releaseBatch = resolve;
+    });
+    const ipcCalls: Array<{ cmd: string; repoPath?: string; count?: number }> = [];
+    const invoke = async (cmd: string, args?: Record<string, unknown>) => {
+      const repoPath = typeof args?.repoPath === "string" ? args.repoPath : undefined;
+      ipcCalls.push({
+        cmd,
+        repoPath,
+        count: Array.isArray(args?.repoPaths) ? args.repoPaths.length : undefined,
+      });
+      switch (cmd) {
+        case "cmd_resolve_repo":
+          return {
+            path: repoPath ?? "",
+            name: (repoPath ?? "").split("/").pop() ?? "repo",
+            is_bare: false,
+            common_dir:
+              repoPath === "/workspace/main-wt" || repoPath === "/workspace/feature-wt"
+                ? "/workspace/main-wt/.git"
+                : `${repoPath ?? ""}/.git`,
+          };
+        case "cmd_resolve_repo_paths_batch": {
+          markBatchStarted();
+          await batchReady;
+          const repoPaths = Array.isArray(args?.repoPaths) ? (args.repoPaths as string[]) : [];
+          return repoPaths.map((p) => {
+            if (p === "/workspace/untrusted") {
+              return {
+                inputPath: p,
+                ok: false,
+                resolved: null,
+                error: "Repository requires approval",
+                errorKind: "repository_trust_required",
+              };
+            }
+            return {
+              inputPath: p,
+              ok: true,
+              resolved: {
+                path: p,
+                name: p.split("/").pop() ?? "repo",
+                is_bare: false,
+                common_dir:
+                  p === "/workspace/feature-wt" ? "/workspace/main-wt/.git" : `${p}/.git`,
+              },
+              error: null,
+              errorKind: null,
+            };
+          });
+        }
+        case "cmd_watch_repo":
+          return repoPath ?? "";
+        case "cmd_get_status":
+          return [];
+        case "cmd_list_branches":
+          return [];
+        case "cmd_list_tags":
+          return { tags: [], truncated: false };
+        case "cmd_repo_operation":
+          return null;
+        case "cmd_stash_list":
+          return { entries: [], truncated: false };
+        case "cmd_branch_stats":
+          return { compared_to: null, updates: [], computed: 0, cached: 0, capped: false };
+        default:
+          return null;
+      }
+    };
+
+    const store = createRepoStore({
+      invoke: invoke as never,
+      storage,
+      caseInsensitive: false,
+      graph: { showRepo: () => {}, loadGraph: async () => {}, evict: () => {} },
+      filter: {
+        subscribe: writable({ searchQuery: "", selectedBranch: null }).subscribe,
+        setSearch: () => {},
+        selectBranch: () => {},
+        clear: () => {},
+      },
+    });
+
+    await store.restoreWorkspace({ deferBackground: true });
+    ipcCalls.length = 0;
+
+    const hydrationPromise = store.hydrateBackgroundTabs();
+    await batchStarted;
+    // Close `/workspace/closing` while the batch resolution is in flight.
+    const closingTab = get(store).openTabs.find((t) => t.path === "/workspace/closing")!;
+    await store.closeTab(closingTab.id);
+    releaseBatch();
+    await hydrationPromise;
+
+    // Exactly one batched resolve IPC for all 4 deferred background tabs.
+    const batchCalls = ipcCalls.filter((c) => c.cmd === "cmd_resolve_repo_paths_batch");
+    expect(batchCalls).toHaveLength(1);
+    expect(batchCalls[0]?.count).toBe(4);
+    expect(ipcCalls.filter((c) => c.cmd === "cmd_resolve_repo")).toHaveLength(0);
+
+    // Worktree family grouping restored: feature-wt is placed beside main-wt.
+    const tabPaths = get(store).openTabs.map((t) => t.path);
+    expect(tabPaths.indexOf("/workspace/feature-wt")).toBe(tabPaths.indexOf("/workspace/main-wt") + 1);
+
+    // Untrusted tab is marked trustRequired and never watched or hydrated.
+    const untrusted = get(store).openTabs.find((t) => t.path === "/workspace/untrusted")!;
+    expect(untrusted.trustRequired).toBe(true);
+    expect(
+      ipcCalls.filter((c) => c.repoPath === "/workspace/untrusted" && (c.cmd === "cmd_watch_repo" || c.cmd === "cmd_get_status")),
+    ).toHaveLength(0);
+
+    // Closed tab was never watched or hydrated.
+    expect(get(store).openTabs.find((t) => t.path === "/workspace/closing")).toBeUndefined();
+    expect(
+      ipcCalls.filter((c) => c.repoPath === "/workspace/closing" && (c.cmd === "cmd_watch_repo" || c.cmd === "cmd_get_status")),
+    ).toHaveLength(0);
   });
 });
