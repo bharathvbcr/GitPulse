@@ -11,105 +11,212 @@
 //! - Purely local and deterministic (no external LLM/network calls).
 //! - Every inferred file path is validated against the Git repository index
 //!   (`git ls-files -z`) so nonexistent or prose-like tokens are filtered out.
-//! - `git ls-files -z` is only invoked when explicit scope is empty and at
-//!   least one path-like token is present in the text.
+//! - `git ls-files -z` is only invoked when at least one path-like token is
+//!   present in the text.
+//! - Explicit scope never narrows what the text names: the inferred scope is
+//!   the union of every local signal, so a larger scope is checked, never a
+//!   smaller one.
 
-use serde::{Deserialize, Serialize};
+use crate::engine::git_cli::git_text;
+use crate::engine::git_reader::default_base;
+use crate::preflight_policy::InferredLaunchScope;
+pub use crate::preflight_policy::PreflightScopeSource;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 const MAX_INFERRED_FILES: usize = 64;
 const MAX_INFERRED_SYMBOLS: usize = 32;
 
-/// Provenance of the candidate file/symbol scope evaluated by preflight.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
-#[serde(rename_all = "snake_case")]
-pub enum PreflightScopeSource {
-    /// Caller supplied explicit `claimed_files` / `claimed_symbols` or structured task scope.
-    Explicit,
-    /// Scope was inferred deterministically from prompt, task description, or instructions.
-    Inferred,
-    /// Neither explicit nor inferred scope produced any candidate files or symbols.
-    #[default]
-    Empty,
+/// Local inputs used to deterministically infer launch scope for [`infer_launch_scope`].
+#[derive(Debug, Clone, Default)]
+pub struct ScopeInferenceInput<'a> {
+    pub repo_path: &'a str,
+    pub explicit_files: &'a [String],
+    pub explicit_symbols: &'a [String],
+    pub task_id: Option<&'a str>,
+    pub task_title: Option<&'a str>,
+    pub task_description: Option<&'a str>,
+    pub extra_text: &'a [&'a str],
+    pub target_branch: Option<&'a str>,
 }
 
-/// Resolved candidate scope ready for [`crate::engine::agent_bus::LaunchPreflightRequest`].
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct InferredScope {
-    pub candidate_files: Vec<String>,
-    pub candidate_symbols: Vec<String>,
-    pub source: PreflightScopeSource,
-}
-
-/// Resolves launch scope from explicit caller lists or, when both are empty,
-/// infers repo-verified file paths and code symbols from `texts`.
-pub fn resolve_launch_scope(
-    repo_path: &str,
-    explicit_files: &[String],
-    explicit_symbols: &[String],
-    texts: &[&str],
-) -> InferredScope {
-    let norm_files = normalize_explicit_files(explicit_files);
-    let norm_symbols = normalize_explicit_symbols(explicit_symbols);
-    if !norm_files.is_empty() || !norm_symbols.is_empty() {
-        return InferredScope {
-            candidate_files: norm_files,
-            candidate_symbols: norm_symbols,
-            source: PreflightScopeSource::Explicit,
-        };
+/// Infers files changed on an existing local `target_branch` compared against
+/// the repository's base branch, without touching the working tree or network.
+fn infer_files_from_local_branch_diff(repo: &Path, target_branch: &str) -> Vec<String> {
+    let tb = target_branch.trim();
+    if tb.is_empty() {
+        return Vec::new();
+    }
+    let target_ref = format!("refs/heads/{tb}");
+    if git_text(repo, &["show-ref", "--verify", "--quiet", &target_ref]).is_err() {
+        return Vec::new();
     }
 
-    let combined: Vec<&str> = texts
-        .iter()
-        .copied()
-        .map(str::trim)
-        .filter(|t| !t.is_empty())
-        .collect();
-    if combined.is_empty() {
-        return InferredScope::default();
-    }
+    let base_branch = default_base(repo)
+        .base
+        .map(|(name, _)| name)
+        .or_else(|| {
+            git_text(repo, &["symbolic-ref", "--quiet", "--short", "HEAD"])
+                .ok()
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+        })
+        .unwrap_or_else(|| "HEAD".to_string());
 
-    let raw_paths = extract_raw_path_candidates(&combined, repo_path);
-    let candidate_files = if raw_paths.is_empty() {
-        Vec::new()
+    if base_branch == tb {
+        return Vec::new();
+    }
+    let base_ref = if base_branch == "HEAD" {
+        "HEAD".to_string()
+    } else if git_text(
+        repo,
+        &[
+            "show-ref",
+            "--verify",
+            "--quiet",
+            &format!("refs/heads/{base_branch}"),
+        ],
+    )
+    .is_ok()
+    {
+        format!("refs/heads/{base_branch}")
     } else {
-        filter_paths_against_repo_index(repo_path, &raw_paths)
+        "HEAD".to_string()
     };
-    let candidate_symbols = extract_symbol_candidates(&combined, &raw_paths, &candidate_files);
 
-    let source = if !candidate_files.is_empty() || !candidate_symbols.is_empty() {
+    let range = format!("{base_ref}...{target_ref}");
+    let Ok(diff_out) = git_text(repo, &["diff", "--name-only", &range]) else {
+        return Vec::new();
+    };
+    let mut files = BTreeSet::new();
+    for line in diff_out.lines() {
+        if let Some(norm) = normalize_rel_path(line) {
+            files.insert(norm);
+            if files.len() >= MAX_INFERRED_FILES {
+                break;
+            }
+        }
+    }
+    files.into_iter().collect()
+}
+
+/// Deterministically infers candidate files and symbols from local repository
+/// metadata, task records, text hints, and local branch diffs.
+pub fn infer_launch_scope(input: &ScopeInferenceInput<'_>) -> InferredLaunchScope {
+    let mut files = BTreeSet::new();
+    let mut symbols = BTreeSet::new();
+    let mut sources: Vec<String> = Vec::new();
+
+    // 1. Explicit caller-provided scope.
+    let mut had_explicit = false;
+    for raw in input.explicit_files {
+        if let Some(norm) = normalize_rel_path(raw) {
+            files.insert(norm);
+            had_explicit = true;
+        }
+    }
+    for raw in input.explicit_symbols {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty() {
+            symbols.insert(trimmed.to_string());
+            had_explicit = true;
+        }
+    }
+    if had_explicit {
+        sources.push("explicit".to_string());
+    }
+
+    // 2. Task metadata via workbench::intake::declared_paths / declared_symbols.
+    if let Some(task_id) = input.task_id.map(str::trim).filter(|s| !s.is_empty()) {
+        let desc = input.task_description.unwrap_or_default();
+        let mut added_task = false;
+        for path in crate::workbench::intake::declared_paths(input.repo_path, task_id, desc) {
+            if let Some(norm) = normalize_rel_path(&path) {
+                if files.insert(norm) {
+                    added_task = true;
+                }
+            }
+        }
+        for sym in crate::workbench::intake::declared_symbols(input.repo_path, task_id) {
+            let trimmed = sym.trim();
+            if !trimmed.is_empty() && symbols.insert(trimmed.to_string()) {
+                added_task = true;
+            }
+        }
+        if added_task {
+            sources.push("task_metadata".to_string());
+        }
+    }
+
+    // 3. Deterministic text extraction (validated against tracked git files for paths).
+    let mut text_slices: Vec<&str> = Vec::new();
+    if let Some(title) = input.task_title.filter(|s| !s.trim().is_empty()) {
+        text_slices.push(title);
+    }
+    if let Some(desc) = input.task_description.filter(|s| !s.trim().is_empty()) {
+        text_slices.push(desc);
+    }
+    for extra in input.extra_text {
+        if !extra.trim().is_empty() {
+            text_slices.push(extra);
+        }
+    }
+
+    if !text_slices.is_empty() {
+        let mut added_text = false;
+        let raw_paths = extract_raw_path_candidates(&text_slices, input.repo_path);
+        let matched_files = if raw_paths.is_empty() {
+            Vec::new()
+        } else {
+            filter_paths_against_repo_index(input.repo_path, &raw_paths)
+        };
+        for f in &matched_files {
+            if files.insert(f.clone()) {
+                added_text = true;
+            }
+        }
+        for sym in extract_symbol_candidates(&text_slices, &raw_paths, &matched_files) {
+            if symbols.insert(sym) {
+                added_text = true;
+            }
+        }
+        if added_text {
+            sources.push("text_mentions".to_string());
+        }
+    }
+
+    // 4. Local target-branch diff against base branch.
+    if let Some(target_branch) = input.target_branch.map(str::trim).filter(|s| !s.is_empty()) {
+        let repo = Path::new(input.repo_path);
+        let branch_files = infer_files_from_local_branch_diff(repo, target_branch);
+        let mut added_branch = false;
+        for f in branch_files {
+            if files.insert(f) {
+                added_branch = true;
+            }
+        }
+        if added_branch {
+            sources.push("branch_diff".to_string());
+        }
+    }
+
+    let final_files: Vec<String> = files.into_iter().take(MAX_INFERRED_FILES).collect();
+    let final_symbols: Vec<String> = symbols.into_iter().take(MAX_INFERRED_SYMBOLS).collect();
+
+    let source = if had_explicit {
+        PreflightScopeSource::Explicit
+    } else if !final_files.is_empty() || !final_symbols.is_empty() {
         PreflightScopeSource::Inferred
     } else {
         PreflightScopeSource::Empty
     };
 
-    InferredScope {
-        candidate_files,
-        candidate_symbols,
+    InferredLaunchScope {
         source,
+        files: final_files,
+        symbols: final_symbols,
+        sources,
     }
-}
-
-fn normalize_explicit_files(files: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in files {
-        if let Some(norm) = normalize_rel_path(raw) {
-            set.insert(norm);
-        }
-    }
-    set.into_iter().take(MAX_INFERRED_FILES).collect()
-}
-
-fn normalize_explicit_symbols(symbols: &[String]) -> Vec<String> {
-    let mut set = BTreeSet::new();
-    for raw in symbols {
-        let trimmed = raw.trim();
-        if !trimmed.is_empty() {
-            set.insert(trimmed.to_string());
-        }
-    }
-    set.into_iter().take(MAX_INFERRED_SYMBOLS).collect()
 }
 
 fn normalize_rel_path(raw: &str) -> Option<String> {
@@ -492,18 +599,37 @@ mod tests {
         repo
     }
 
+    fn infer_from_text(
+        repo: &tempfile::TempDir,
+        explicit_files: &[String],
+        texts: &[&str],
+    ) -> InferredLaunchScope {
+        infer_launch_scope(&ScopeInferenceInput {
+            repo_path: repo.path().to_str().unwrap(),
+            explicit_files,
+            explicit_symbols: &[],
+            task_id: None,
+            task_title: None,
+            task_description: None,
+            extra_text: texts,
+            target_branch: None,
+        })
+    }
+
+    /// Explicit scope sets the source, and what the text names is still
+    /// checked: the scope is the union, never the explicit list alone.
     #[test]
-    fn explicit_scope_takes_precedence_and_records_explicit_source() {
+    fn explicit_scope_records_explicit_source_and_keeps_text_mentions() {
         let repo = seed_repo_with_files(&["src/a.rs", "src/b.rs"]);
-        let resolved = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
+        let resolved = infer_from_text(
+            &repo,
             &["./src/a.rs".to_string()],
-            &[],
             &["Also mentions src/b.rs and `evaluate_launch_preflight`"],
         );
         assert_eq!(resolved.source, PreflightScopeSource::Explicit);
-        assert_eq!(resolved.candidate_files, vec!["src/a.rs"]);
-        assert!(resolved.candidate_symbols.is_empty());
+        assert_eq!(resolved.files, vec!["src/a.rs", "src/b.rs"]);
+        assert_eq!(resolved.symbols, vec!["evaluate_launch_preflight"]);
+        assert_eq!(resolved.sources, vec!["explicit", "text_mentions"]);
     }
 
     #[test]
@@ -513,10 +639,10 @@ mod tests {
             "src/lib/workbench/taskHandoff.ts",
         ]);
         let prompt = "Update `src-tauri/src/engine/agent_bus.rs:L7808-L8230` and taskHandoff.ts, ignore nonexistent/fake_file.rs and https://example.com/foo.rs";
-        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        let resolved = infer_from_text(&repo, &[], &[prompt]);
         assert_eq!(resolved.source, PreflightScopeSource::Inferred);
         assert_eq!(
-            resolved.candidate_files,
+            resolved.files,
             vec![
                 "src-tauri/src/engine/agent_bus.rs",
                 "src/lib/workbench/taskHandoff.ts",
@@ -529,42 +655,122 @@ mod tests {
         let repo = seed_repo_with_files(&["src/main.rs"]);
         let prompt =
             "Fix `evaluate_launch_preflight` and OrchestrateCall::Spawn plus handoffGate logic";
-        let resolved = resolve_launch_scope(repo.path().to_str().unwrap(), &[], &[], &[prompt]);
+        let resolved = infer_from_text(&repo, &[], &[prompt]);
         assert_eq!(resolved.source, PreflightScopeSource::Inferred);
-        assert!(resolved.candidate_files.is_empty());
+        assert!(resolved.files.is_empty());
         assert!(resolved
-            .candidate_symbols
+            .symbols
             .contains(&"evaluate_launch_preflight".to_string()));
         assert!(resolved
-            .candidate_symbols
+            .symbols
             .contains(&"OrchestrateCall::Spawn".to_string()));
-        assert!(resolved
-            .candidate_symbols
-            .contains(&"handoffGate".to_string()));
+        assert!(resolved.symbols.contains(&"handoffGate".to_string()));
     }
 
     #[test]
     fn returns_empty_when_prompt_has_no_valid_paths_or_symbols() {
         let repo = seed_repo_with_files(&["src/main.rs"]);
-        let resolved = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
-            &[],
+        let resolved = infer_from_text(
+            &repo,
             &[],
             &["Please investigate why tests are slow today."],
         );
         assert_eq!(resolved.source, PreflightScopeSource::Empty);
-        assert!(resolved.candidate_files.is_empty());
-        assert!(resolved.candidate_symbols.is_empty());
+        assert!(resolved.files.is_empty());
+        assert!(resolved.symbols.is_empty());
 
-        // Nonexistent single filenames must not leak their stem into candidate_symbols.
-        let fake_only = resolve_launch_scope(
-            repo.path().to_str().unwrap(),
-            &[],
+        // Nonexistent single filenames must not leak their stem into the symbols.
+        let fake_only = infer_from_text(
+            &repo,
             &[],
             &["Ignore nonexistent_file.rs and fake_module.ts"],
         );
         assert_eq!(fake_only.source, PreflightScopeSource::Empty);
-        assert!(fake_only.candidate_files.is_empty());
-        assert!(fake_only.candidate_symbols.is_empty());
+        assert!(fake_only.files.is_empty());
+        assert!(fake_only.symbols.is_empty());
+    }
+
+    #[test]
+    fn infers_repo_verified_paths_and_symbols_from_text() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/auth.rs"), "pub fn verify_token() {}\n").unwrap();
+        crate::test_support::git_in(root, &["add", "src/auth.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "add auth"]);
+
+        let scope = infer_launch_scope(&ScopeInferenceInput {
+            repo_path: root.to_str().unwrap(),
+            explicit_files: &[],
+            explicit_symbols: &[],
+            task_id: None,
+            task_title: Some("Fix token check in src/auth.rs:12"),
+            task_description: Some(
+                "Update `verify_token` and `auth::TokenGuard` while ignoring src/nonexistent.rs",
+            ),
+            extra_text: &[],
+            target_branch: None,
+        });
+
+        assert_eq!(scope.source, PreflightScopeSource::Inferred);
+        assert_eq!(scope.files, vec!["src/auth.rs".to_string()]);
+        assert!(scope.symbols.contains(&"verify_token".to_string()));
+        assert!(scope.symbols.contains(&"auth::TokenGuard".to_string()));
+        assert!(scope.sources.contains(&"text_mentions".to_string()));
+    }
+
+    #[test]
+    fn infers_files_from_local_target_branch_diff_against_base() {
+        let dir = crate::test_support::git_repo();
+        let root = dir.path();
+        fs::create_dir_all(root.join("src")).unwrap();
+        fs::write(root.join("src/base.rs"), "pub fn base() {}\n").unwrap();
+        crate::test_support::git_in(root, &["add", "src/base.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "base"]);
+
+        let base_branch = git_text(root, &["rev-parse", "--abbrev-ref", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+
+        crate::test_support::git_in(root, &["checkout", "-b", "feat/branch-scope"]);
+        fs::write(root.join("src/feature.rs"), "pub fn feat() {}\n").unwrap();
+        crate::test_support::git_in(root, &["add", "src/feature.rs"]);
+        crate::test_support::git_in(root, &["commit", "-m", "feat"]);
+        crate::test_support::git_in(root, &["checkout", &base_branch]);
+
+        let scope = infer_launch_scope(&ScopeInferenceInput {
+            repo_path: root.to_str().unwrap(),
+            explicit_files: &[],
+            explicit_symbols: &[],
+            task_id: None,
+            task_title: Some("Continue work"),
+            task_description: None,
+            extra_text: &[],
+            target_branch: Some("feat/branch-scope"),
+        });
+
+        assert_eq!(scope.source, PreflightScopeSource::Inferred);
+        assert_eq!(scope.files, vec!["src/feature.rs".to_string()]);
+        assert!(scope.sources.contains(&"branch_diff".to_string()));
+    }
+
+    #[test]
+    fn returns_empty_scope_when_no_local_signals_match() {
+        let dir = crate::test_support::git_repo();
+        let scope = infer_launch_scope(&ScopeInferenceInput {
+            repo_path: dir.path().to_str().unwrap(),
+            explicit_files: &[],
+            explicit_symbols: &[],
+            task_id: None,
+            task_title: Some("Investigate issue"),
+            task_description: Some("Look into general performance"),
+            extra_text: &[],
+            target_branch: Some("feat/not-created-yet"),
+        });
+
+        assert_eq!(scope.source, PreflightScopeSource::Empty);
+        assert!(scope.files.is_empty());
+        assert!(scope.symbols.is_empty());
     }
 }
