@@ -243,6 +243,47 @@ pub async fn cmd_research_runtime_status(
     .await
 }
 
+/// The study a soak trial record belongs to: its id and the cargo feature that
+/// compiles it in.
+#[cfg(any(
+    feature = "research-patch-fusion",
+    feature = "research-watchdog",
+    feature = "research-semantic-collision",
+    feature = "research-speculative-train",
+    feature = "research-task-routing"
+))]
+#[derive(Clone, Copy)]
+struct TrialStudy {
+    id: &'static str,
+    feature: &'static str,
+}
+
+#[cfg(feature = "research-patch-fusion")]
+const STUDY_PATCH_FUSION: TrialStudy = TrialStudy {
+    id: "007",
+    feature: "research-patch-fusion",
+};
+#[cfg(feature = "research-watchdog")]
+const STUDY_WATCHDOG: TrialStudy = TrialStudy {
+    id: "008",
+    feature: "research-watchdog",
+};
+#[cfg(feature = "research-semantic-collision")]
+const STUDY_SEMANTIC_COLLISION: TrialStudy = TrialStudy {
+    id: "009a",
+    feature: "research-semantic-collision",
+};
+#[cfg(feature = "research-speculative-train")]
+const STUDY_SPECULATIVE_TRAIN: TrialStudy = TrialStudy {
+    id: "009b",
+    feature: "research-speculative-train",
+};
+#[cfg(feature = "research-task-routing")]
+const STUDY_TASK_ROUTING: TrialStudy = TrialStudy {
+    id: "010",
+    feature: "research-task-routing",
+};
+
 #[cfg(any(
     feature = "research-patch-fusion",
     feature = "research-watchdog",
@@ -252,8 +293,7 @@ pub async fn cmd_research_runtime_status(
 ))]
 fn record_trial(
     repo_path: &Path,
-    study_id: &str,
-    feature: &str,
+    study: TrialStudy,
     hook: &str,
     outcome: &str,
     latency_ms: u64,
@@ -263,8 +303,8 @@ fn record_trial(
     let record = SoakTrialRecord {
         schema_version: SOAK_LEDGER_SCHEMA_VERSION,
         ts_ms: soak_ledger::now_epoch_ms(),
-        study_id: study_id.to_string(),
-        feature: feature.to_string(),
+        study_id: study.id.to_string(),
+        feature: study.feature.to_string(),
         hook: hook.to_string(),
         outcome: outcome.to_string(),
         latency_ms,
@@ -337,8 +377,7 @@ pub fn select_best_of_n_candidates(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "010",
-                    "research-task-routing",
+                    STUDY_TASK_ROUTING,
                     "best_of_n.start",
                     outcome,
                     elapsed_ms,
@@ -352,8 +391,7 @@ pub fn select_best_of_n_candidates(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "010",
-                    "research-task-routing",
+                    STUDY_TASK_ROUTING,
                     "best_of_n.start",
                     "fallback",
                     elapsed_ms,
@@ -418,8 +456,7 @@ pub fn on_best_of_n_compare(coord: &BestOfNCoordinator, race: &BestOfNRace) {
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "007",
-                    "research-patch-fusion",
+                    STUDY_PATCH_FUSION,
                     "best_of_n.compare",
                     if is_fallback { "fallback" } else { "applied" },
                     elapsed_ms,
@@ -432,8 +469,7 @@ pub fn on_best_of_n_compare(coord: &BestOfNCoordinator, race: &BestOfNRace) {
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "007",
-                    "research-patch-fusion",
+                    STUDY_PATCH_FUSION,
                     "best_of_n.compare",
                     "fallback",
                     elapsed_ms,
@@ -510,8 +546,7 @@ pub fn select_campaign_ready_nodes(
                 detail.insert("selected".to_string(), serde_json::json!(result.len()));
                 record_trial(
                     repo_path,
-                    "010",
-                    "research-task-routing",
+                    STUDY_TASK_ROUTING,
                     "campaign.ready_nodes",
                     outcome,
                     elapsed_ms,
@@ -525,8 +560,7 @@ pub fn select_campaign_ready_nodes(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "010",
-                    "research-task-routing",
+                    STUDY_TASK_ROUTING,
                     "campaign.ready_nodes",
                     "fallback",
                     elapsed_ms,
@@ -580,8 +614,7 @@ pub fn on_campaign_node_started(sup: &mut CampaignDagSupervisor, node_id: &str, 
                 );
                 record_trial(
                     &repo_path,
-                    "008",
-                    "research-watchdog",
+                    STUDY_WATCHDOG,
                     "campaign.node_started",
                     "applied",
                     elapsed_ms,
@@ -593,8 +626,7 @@ pub fn on_campaign_node_started(sup: &mut CampaignDagSupervisor, node_id: &str, 
                 detail.insert("error".to_string(), serde_json::json!(err.to_string()));
                 record_trial(
                     &repo_path,
-                    "008",
-                    "research-watchdog",
+                    STUDY_WATCHDOG,
                     "campaign.node_started",
                     "fallback",
                     elapsed_ms,
@@ -639,8 +671,7 @@ pub fn on_campaign_supervisor_tick(sup: &mut CampaignDagSupervisor, now_ms: u64)
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     &repo_path,
-                    "008",
-                    "research-watchdog",
+                    STUDY_WATCHDOG,
                     "campaign.supervisor_tick",
                     "applied",
                     elapsed_ms,
@@ -653,8 +684,7 @@ pub fn on_campaign_supervisor_tick(sup: &mut CampaignDagSupervisor, now_ms: u64)
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     &repo_path,
-                    "008",
-                    "research-watchdog",
+                    STUDY_WATCHDOG,
                     "campaign.supervisor_tick",
                     "fallback",
                     elapsed_ms,
@@ -695,8 +725,7 @@ pub fn on_daemon_cycle(repo_anchor: &str) -> Option<DaemonWatchdogSummary> {
         let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
         record_trial(
             repo_path,
-            "008",
-            "research-watchdog",
+            STUDY_WATCHDOG,
             "daemon.cycle",
             "fallback",
             elapsed_ms,
@@ -775,8 +804,7 @@ pub fn on_daemon_cycle(repo_anchor: &str) -> Option<DaemonWatchdogSummary> {
     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
     record_trial(
         repo_path,
-        "008",
-        "research-watchdog",
+        STUDY_WATCHDOG,
         "daemon.cycle",
         if error.is_empty() {
             "applied"
@@ -830,8 +858,7 @@ pub fn on_worktree_radar_semantic_scan(
             let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
             record_trial(
                 repo_path,
-                "009a",
-                "research-semantic-collision",
+                STUDY_SEMANTIC_COLLISION,
                 "agent_bus.radar",
                 "fallback",
                 elapsed_ms,
@@ -864,8 +891,7 @@ pub fn on_worktree_radar_semantic_scan(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "009a",
-                    "research-semantic-collision",
+                    STUDY_SEMANTIC_COLLISION,
                     "agent_bus.radar",
                     "applied",
                     elapsed_ms,
@@ -878,8 +904,7 @@ pub fn on_worktree_radar_semantic_scan(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "009a",
-                    "research-semantic-collision",
+                    STUDY_SEMANTIC_COLLISION,
                     "agent_bus.radar",
                     "fallback",
                     elapsed_ms,
@@ -950,8 +975,7 @@ pub fn on_worktree_preflight_semantic_scan(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "009a",
-                    "research-semantic-collision",
+                    STUDY_SEMANTIC_COLLISION,
                     "agent_bus.preflight",
                     "applied",
                     elapsed_ms,
@@ -964,8 +988,7 @@ pub fn on_worktree_preflight_semantic_scan(
                 let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                 record_trial(
                     repo_path,
-                    "009a",
-                    "research-semantic-collision",
+                    STUDY_SEMANTIC_COLLISION,
                     "agent_bus.preflight",
                     "fallback",
                     elapsed_ms,
@@ -1034,8 +1057,7 @@ pub fn resolve_a2a_provider_class(
                     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                     record_trial(
                         repo,
-                        "010",
-                        "research-task-routing",
+                        STUDY_TASK_ROUTING,
                         "a2a.provider_class",
                         "applied",
                         elapsed_ms,
@@ -1049,8 +1071,7 @@ pub fn resolve_a2a_provider_class(
                     let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(0);
                     record_trial(
                         repo,
-                        "010",
-                        "research-task-routing",
+                        STUDY_TASK_ROUTING,
                         "a2a.provider_class",
                         "fallback",
                         elapsed_ms,
@@ -1089,8 +1110,7 @@ pub fn on_land_queue_speculative_event(
         }
         record_trial(
             repo_path,
-            "009b",
-            "research-speculative-train",
+            STUDY_SPECULATIVE_TRAIN,
             hook,
             outcome,
             latency_ms,

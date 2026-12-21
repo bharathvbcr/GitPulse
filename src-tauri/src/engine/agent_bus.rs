@@ -15437,10 +15437,11 @@ mod tests {
         let root = dir.path().join("repo");
         fs::create_dir_all(&root).unwrap();
         let git_in = |args: &[&str]| {
+            use crate::procguard::LockedSpawn;
             let status = std::process::Command::new("git")
                 .args(args)
                 .current_dir(&root)
-                .status()
+                .status_locked()
                 .expect("spawn git");
             assert!(status.success(), "git {args:?} failed");
         };

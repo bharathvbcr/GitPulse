@@ -1198,7 +1198,7 @@ pub fn sidecar_manifest_url(tool: ExternalTool) -> String {
     )
 }
 
-fn release_urls_in(manifest: &DistManifest, tool: ExternalTool) -> ReleaseAvailability {
+pub(super) fn release_urls_in(manifest: &DistManifest, tool: ExternalTool) -> ReleaseAvailability {
     release_urls_in_for_target(manifest, tool, platform_target())
 }
 
@@ -1225,10 +1225,6 @@ fn release_urls_in_for_target(
             ),
         },
     }
-}
-
-pub fn release_urls(tool: ExternalTool) -> ReleaseAvailability {
-    release_urls_in(embedded_dist_manifest(), tool)
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
