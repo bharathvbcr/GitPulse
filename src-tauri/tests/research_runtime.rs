@@ -9,6 +9,26 @@
 //! compatibility) and `--features research-all` builds (verifying all five
 //! studies 007, 008, 009a, 009b, and 010 execute through production callers
 //! and emit valid JSONL soak records).
+//!
+//! Those are its only two configurations. A partial set (one study's feature
+//! alone, such as `--features research-speculative-train`) has no case here,
+//! so the target compiles empty instead of carrying unused helpers.
+#![cfg(any(
+    not(any(
+        feature = "research-patch-fusion",
+        feature = "research-watchdog",
+        feature = "research-semantic-collision",
+        feature = "research-speculative-train",
+        feature = "research-task-routing"
+    )),
+    all(
+        feature = "research-patch-fusion",
+        feature = "research-watchdog",
+        feature = "research-semantic-collision",
+        feature = "research-speculative-train",
+        feature = "research-task-routing"
+    )
+))]
 
 mod common;
 

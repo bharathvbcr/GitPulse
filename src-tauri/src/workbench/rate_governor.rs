@@ -219,16 +219,6 @@ impl RateGovernor {
         state.config.default_max_concurrent.max(1)
     }
 
-    pub fn effective_cap(&self, provider: &str) -> usize {
-        let key = Self::canonical_provider(provider);
-        let guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        Self::cap_for(&guard, &key)
-    }
-
     #[cfg_attr(not(test), allow(dead_code))]
     pub fn set_provider_cap(&self, provider: &str, max_concurrent: usize) {
         let key = Self::canonical_provider(provider);
@@ -420,21 +410,6 @@ impl RateGovernor {
         }
         drop(guard);
         self.inner.changed.notify_all();
-    }
-
-    pub fn backoff_remaining(&self, provider: &str) -> Option<Duration> {
-        let key = Self::canonical_provider(provider);
-        let now = Instant::now();
-        let guard = self
-            .inner
-            .state
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        guard
-            .providers
-            .get(&key)
-            .and_then(|entry| entry.blocked_until)
-            .and_then(|until| (until > now).then(|| until.saturating_duration_since(now)))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
