@@ -101,7 +101,73 @@ pub struct UpdateApplyReport {
     pub error: Option<String>,
 }
 
+/// Whether `--manifest`, `--pubkey` and `--payload` may be honoured. Together
+/// they let a caller verify a suite update against a key it supplies itself,
+/// bypassing the compiled-in updater trust root, so they exist only for the
+/// integration tests that drive the `wl` binary end to end. Those tests run the
+/// binary cargo builds for them, which `cfg(test)` never reaches; this is the
+/// same `debug_assertions` seam `insights::live_sessions` uses for its session
+/// fixture. A release build refuses the flags rather than ignoring them.
+const TEST_OVERRIDES_ENABLED: bool = cfg!(debug_assertions);
+
+/// The test-only override flags `cmd` carries, by their command-line name.
+fn test_overrides_in(cmd: &UpdateCommand) -> Vec<&'static str> {
+    let (manifest, pubkey, payload) = match cmd {
+        UpdateCommand::Check {
+            manifest, pubkey, ..
+        } => (manifest, pubkey, &None),
+        UpdateCommand::Apply {
+            manifest,
+            pubkey,
+            payload,
+            ..
+        } => (manifest, pubkey, payload),
+        UpdateCommand::Help(_) => return Vec::new(),
+    };
+    [
+        ("--manifest", manifest.is_some()),
+        ("--pubkey", pubkey.is_some()),
+        ("--payload", payload.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(flag, set)| set.then_some(flag))
+    .collect()
+}
+
+fn test_override_refusal(flags: &[&str]) -> String {
+    format!(
+        "{} {} test-only override{} and {} refused in release builds: `wl update` verifies \
+         updates only against the built-in updater trust root",
+        flags.join(", "),
+        if flags.len() == 1 { "is a" } else { "are" },
+        if flags.len() == 1 { "" } else { "s" },
+        if flags.len() == 1 { "is" } else { "are" },
+    )
+}
+
+/// Refuses `cmd` when it carries a test-only override and `enabled` is false.
+/// Takes the build mode as a parameter so a debug-build test can exercise the
+/// release branch.
+fn gate_test_overrides(cmd: &UpdateCommand, enabled: bool) -> Result<(), String> {
+    let flags = test_overrides_in(cmd);
+    if enabled || flags.is_empty() {
+        Ok(())
+    } else {
+        Err(test_override_refusal(&flags))
+    }
+}
+
 pub fn parse(args: &[OsString]) -> Result<UpdateCommand, String> {
+    parse_with(args, TEST_OVERRIDES_ENABLED)
+}
+
+fn parse_with(args: &[OsString], test_overrides_enabled: bool) -> Result<UpdateCommand, String> {
+    let cmd = parse_unchecked(args)?;
+    gate_test_overrides(&cmd, test_overrides_enabled)?;
+    Ok(cmd)
+}
+
+fn parse_unchecked(args: &[OsString]) -> Result<UpdateCommand, String> {
     let Some(first) = args.first() else {
         return Ok(UpdateCommand::Help(UPDATE_USAGE));
     };
@@ -333,7 +399,10 @@ fn resolve_channel(raw: Option<&str>) -> Result<ReleaseChannel, String> {
 
 fn resolve_keyring(pubkey_override: Option<&str>) -> Result<UpdaterKeyring, String> {
     match pubkey_override {
-        Some(pk) => UpdaterKeyring::single(pk).map_err(|e| format!("invalid --pubkey value: {e}")),
+        Some(pk) if TEST_OVERRIDES_ENABLED => {
+            UpdaterKeyring::single(pk).map_err(|e| format!("invalid --pubkey value: {e}"))
+        }
+        Some(_) => Err(test_override_refusal(&["--pubkey"])),
         None => compiled_updater_keyring().map_err(|e| e.to_string()),
     }
 }
@@ -1363,6 +1432,11 @@ fn run_apply(
 }
 
 pub fn run(cmd: UpdateCommand) -> i32 {
+    // `parse` already refuses these; this covers a command built any other way.
+    if let Err(err) = gate_test_overrides(&cmd, TEST_OVERRIDES_ENABLED) {
+        let _ = writeln!(std::io::stderr().lock(), "wl: {err}");
+        return 2;
+    }
     match cmd {
         UpdateCommand::Help(text) => {
             let mut out = std::io::stdout().lock();
@@ -1444,5 +1518,95 @@ mod tests {
         assert!(parse(&os(&["bogus"])).is_err());
         assert!(parse(&os(&["check", "--unknown"])).is_err());
         assert!(parse(&os(&["apply", "--unknown"])).is_err());
+    }
+
+    /// Every spelling of every test-only override, on each subcommand that has it.
+    const OVERRIDE_FORMS: [&[&str]; 10] = [
+        &["check", "--manifest", "m.json"],
+        &["check", "--manifest=m.json"],
+        &["check", "--pubkey", "KEY"],
+        &["check", "--pubkey=KEY"],
+        &["apply", "--manifest", "m.json"],
+        &["apply", "--manifest=m.json"],
+        &["apply", "--pubkey", "KEY"],
+        &["apply", "--pubkey=KEY"],
+        &["apply", "--payload", "p.tar.gz"],
+        &["apply", "--payload=p.tar.gz"],
+    ];
+
+    /// A release build must refuse, with a reason, every override that would
+    /// let a caller verify an update against a key of its own choosing.
+    #[test]
+    fn release_build_refuses_every_test_only_override_flag() {
+        for form in OVERRIDE_FORMS {
+            let Err(err) = parse_with(&os(form), false) else {
+                panic!("release build accepted {form:?}");
+            };
+            let flag = form[1].split('=').next().unwrap();
+            assert!(
+                err.contains(flag) && err.contains("test-only") && err.contains("trust root"),
+                "{form:?}: {err}"
+            );
+        }
+        let all = parse_with(
+            &os(&[
+                "apply",
+                "--manifest",
+                "m.json",
+                "--pubkey",
+                "KEY",
+                "--payload",
+                "p.tar.gz",
+            ]),
+            false,
+        )
+        .unwrap_err();
+        assert!(
+            all.starts_with("--manifest, --pubkey, --payload are test-only overrides"),
+            "{all}"
+        );
+        // The release path still accepts every flag that is not an override.
+        assert!(parse_with(
+            &os(&[
+                "apply",
+                "--yes",
+                "--json",
+                "--channel",
+                "oss-beta",
+                "--bin-dir=/opt/waylode/bin"
+            ]),
+            false
+        )
+        .is_ok());
+    }
+
+    /// `run` refuses an override however the command was built, and the key
+    /// override never reaches the keyring in a release build.
+    #[test]
+    fn release_gate_covers_commands_not_built_by_parse() {
+        let cmd = UpdateCommand::Check {
+            json: true,
+            channel: None,
+            manifest: None,
+            pubkey: Some("KEY".into()),
+        };
+        assert!(gate_test_overrides(&cmd, false).is_err());
+        assert!(gate_test_overrides(&cmd, true).is_ok());
+        assert!(gate_test_overrides(&UpdateCommand::Help(UPDATE_USAGE), false).is_ok());
+        if !TEST_OVERRIDES_ENABLED {
+            assert!(resolve_keyring(Some("KEY"))
+                .unwrap_err()
+                .contains("test-only"));
+        }
+    }
+
+    /// The overrides follow the build mode: on in a debug build (the
+    /// integration tests need them), refused in a release build.
+    #[test]
+    fn test_overrides_follow_the_build_mode() {
+        assert_eq!(TEST_OVERRIDES_ENABLED, cfg!(debug_assertions));
+        for form in OVERRIDE_FORMS {
+            assert_eq!(parse(&os(form)).is_ok(), cfg!(debug_assertions), "{form:?}");
+        }
     }
 }

@@ -103,14 +103,17 @@ fn build_tar_gz(entries: &[(&str, &[u8])]) -> Vec<u8> {
     enc.finish().unwrap()
 }
 
+/// A signed channel manifest whose one platform is `linux-{arch}-headless-suite`.
+/// Tests that run the `wl` binary pass the host's `std::env::consts::ARCH`,
+/// because `wl` resolves its target from the host.
 fn build_headless_manifest(
+    arch: &str,
     signing: &SigningKey,
     key_id: &[u8; 8],
     version: &str,
     archive_name: &str,
     archive_bytes: &[u8],
 ) -> (ChannelManifest, String) {
-    let arch = std::env::consts::ARCH;
     let platform_key = format!("linux-{arch}-headless-suite");
     let notes = format!("Waylode headless suite {version}");
     let archive_sha = sha256_hex(archive_bytes);
@@ -208,6 +211,48 @@ fn wl_help_status_and_doctor_document_update_and_report_install_method() {
     assert_ne!(doctor_json["install_method"], "linux_rpm");
 }
 
+/// Every spelling of each test-only `wl update` override (`--manifest`,
+/// `--pubkey`, `--payload`), which only a debug build of `wl` honours.
+#[cfg(not(debug_assertions))]
+const OVERRIDE_FORMS: [&[&str]; 10] = [
+    &["check", "--manifest", "m.json"],
+    &["check", "--manifest=m.json"],
+    &["check", "--pubkey", "KEY"],
+    &["check", "--pubkey=KEY"],
+    &["apply", "--manifest", "m.json"],
+    &["apply", "--manifest=m.json"],
+    &["apply", "--pubkey", "KEY"],
+    &["apply", "--pubkey=KEY"],
+    &["apply", "--payload", "p.tar.gz"],
+    &["apply", "--payload=p.tar.gz"],
+];
+
+/// A release `wl` refuses every test-only override before it reads a file or
+/// a key: verification stays pinned to the compiled-in updater trust root.
+#[cfg(not(debug_assertions))]
+#[test]
+fn release_wl_update_refuses_test_only_overrides_fail_closed() {
+    let wl_bin = env!("CARGO_BIN_EXE_wl");
+    for form in OVERRIDE_FORMS {
+        let out = Command::new(wl_bin)
+            .arg("update")
+            .args(form)
+            .arg("--json")
+            .output_locked()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(2), "{form:?}: stderr={stderr}");
+        let flag = form[1].split('=').next().unwrap();
+        assert!(
+            stderr.contains(flag) && stderr.contains("test-only") && stderr.contains("trust root"),
+            "{form:?}: stderr={stderr}"
+        );
+        assert!(out.stdout.is_empty(), "{form:?} printed a report");
+    }
+}
+
+/// Drives `wl update check` with a test key through the debug-only overrides.
+#[cfg(debug_assertions)]
 #[test]
 fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
     let wl_bin = env!("CARGO_BIN_EXE_wl");
@@ -215,8 +260,14 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
     let (sk, key_id, pubkey) = test_minisign_keypair();
     let archive_name = "waylode-headless-v9.9.0-x86_64-unknown-linux-gnu.tar.gz";
     let archive_bytes = build_tar_gz(&[("bin/wl", b"#!/bin/sh\necho wl 9.9.0\n")]);
-    let (manifest, _) =
-        build_headless_manifest(&sk, &key_id, "9.9.0", archive_name, &archive_bytes);
+    let (manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.0",
+        archive_name,
+        &archive_bytes,
+    );
 
     let manifest_path = tmp.path().join("oss-stable.json");
     std::fs::write(
@@ -311,7 +362,9 @@ fn wl_update_check_verifies_signed_manifest_and_rejects_tampered_fail_closed() {
     assert_eq!(unsigned_json["ok"], false);
 }
 
-#[cfg(unix)]
+/// Drives `wl update apply` with a test key and local payload through the
+/// debug-only overrides.
+#[cfg(all(unix, debug_assertions))]
 #[test]
 fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure() {
     use std::os::unix::fs::PermissionsExt;
@@ -349,8 +402,14 @@ fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure
             b"#!/bin/sh\necho mcp\n",
         ),
     ]);
-    let (bad_manifest, _) =
-        build_headless_manifest(&sk, &key_id, "9.9.1", bad_archive_name, &bad_archive);
+    let (bad_manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.1",
+        bad_archive_name,
+        &bad_archive,
+    );
     let bad_manifest_path = tmp.path().join("bad-manifest.json");
     let bad_archive_path = tmp.path().join(bad_archive_name);
     std::fs::write(
@@ -407,8 +466,14 @@ fn wl_update_apply_atomically_swaps_suite_and_rolls_back_on_health_check_failure
         ("waylode-headless-v9.9.2/wayloded", new_wayloded.as_slice()),
         ("waylode-headless-v9.9.2/waylode-mcp", new_mcp.as_slice()),
     ]);
-    let (good_manifest, _) =
-        build_headless_manifest(&sk, &key_id, "9.9.2", good_archive_name, &good_archive);
+    let (good_manifest, _) = build_headless_manifest(
+        std::env::consts::ARCH,
+        &sk,
+        &key_id,
+        "9.9.2",
+        good_archive_name,
+        &good_archive,
+    );
     let good_manifest_path = tmp.path().join("good-manifest.json");
     let good_archive_path = tmp.path().join(good_archive_name);
     std::fs::write(
@@ -474,7 +539,14 @@ fn api_headless_suite_swap_and_manual_rollback_restore_previous_binaries() {
         ("bin/wayloded", b"new-wayloded"),
         ("bin/waylode-hook", b"new-hook"),
     ]);
-    let (_, sig) = build_headless_manifest(&sk, &key_id, "1.0.0", archive_name, &archive_bytes);
+    let (_, sig) = build_headless_manifest(
+        "x86_64",
+        &sk,
+        &key_id,
+        "1.0.0",
+        archive_name,
+        &archive_bytes,
+    );
     let target = VerifiedUpdaterTarget {
         version: "1.0.0".to_string(),
         channel: ReleaseChannel::OssStable,
@@ -675,26 +747,34 @@ fn install_method_detection_and_manifest_target_resolution_matrix() {
         updater_target_for("linux", "aarch64", InstallKind::LinuxHeadlessSuite),
         "linux-aarch64-headless-suite"
     );
+    // Each architecture resolves its own suite archive from a manifest labelled
+    // for that architecture, whatever the host running the test is.
     let (sk, key_id, pubkey) = test_minisign_keypair();
-    let archive_name = "waylode-headless-v9.9.0-x86_64-unknown-linux-gnu.tar.gz";
-    let archive_bytes = build_tar_gz(&[("bin/wl", b"#!/bin/sh\necho 9.9.0\n")]);
-    let (manifest, _) =
-        build_headless_manifest(&sk, &key_id, "9.9.0", archive_name, &archive_bytes);
-    let check = check_readonly_fallback_from_manifest(
-        &manifest,
-        "0.2.0",
-        ReleaseChannel::OssStable,
-        "linux",
-        "x86_64",
-        "linux_headless_suite",
-        "install-test-1",
-        true,
-        &pubkey,
-        &PolicyLoadOutcome::Absent,
-    );
-    assert!(check.update_available);
-    assert_eq!(check.install_method, "linux_headless_suite");
-    assert_eq!(check.recommended_asset.as_deref(), Some(archive_name));
+    for arch in ["x86_64", "aarch64"] {
+        let archive_name = format!("waylode-headless-v9.9.0-{arch}-unknown-linux-gnu.tar.gz");
+        let archive_bytes = build_tar_gz(&[("bin/wl", b"#!/bin/sh\necho 9.9.0\n")]);
+        let (manifest, _) =
+            build_headless_manifest(arch, &sk, &key_id, "9.9.0", &archive_name, &archive_bytes);
+        let check = check_readonly_fallback_from_manifest(
+            &manifest,
+            "0.2.0",
+            ReleaseChannel::OssStable,
+            "linux",
+            arch,
+            "linux_headless_suite",
+            "install-test-1",
+            true,
+            &pubkey,
+            &PolicyLoadOutcome::Absent,
+        );
+        assert!(check.update_available, "{arch}: {check:?}");
+        assert_eq!(check.install_method, "linux_headless_suite", "{arch}");
+        assert_eq!(
+            check.recommended_asset.as_deref(),
+            Some(archive_name.as_str()),
+            "{arch}"
+        );
+    }
 }
 
 #[test]
