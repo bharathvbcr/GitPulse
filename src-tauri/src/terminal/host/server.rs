@@ -865,6 +865,11 @@ pub(in crate::terminal) fn serve_for_unit_test(config: ServeConfig, engine: Engi
     serve_with(config, engine, false)
 }
 
+#[cfg(test)]
+pub(crate) fn serve_default_for_unit_test(config: ServeConfig) -> i32 {
+    serve_with(config, Engine::default(), false)
+}
+
 fn serve_with(config: ServeConfig, engine: Engine, install_shutdown_hook: bool) -> i32 {
     if let Err(error) = crate::local_socket::private_dir(&config.dir) {
         eprintln!("waylode-ptyd: {error}");
