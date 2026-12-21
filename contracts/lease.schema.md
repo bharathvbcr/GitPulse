@@ -41,6 +41,7 @@ an optional, validated `scope` object:
 | `scope` field | Meaning |
 |---|---|
 | `planned_files` | paths, or `{path, allowed_change?, reason?}`; `allowed_change` is one of `create`, `modify`, `delete`, `read_only` |
+| `planned_symbols` | structured symbol scopes `{file_path, symbol_name, symbol_kind?, allowed_change?, reason?}` |
 | `forbidden_changes` | globs the task must not touch |
 | `allowed_commands` | commands the task may run |
 | `expected_tests` | commands that prove the task |
@@ -66,6 +67,7 @@ CREATE TABLE IF NOT EXISTS task_scope_appends (
     planned_files_json VARCHAR NOT NULL DEFAULT '[]',
     allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
     expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+    planned_symbols_json VARCHAR NOT NULL DEFAULT '[]',
     PRIMARY KEY (task_id)
 );
 ```
@@ -198,8 +200,8 @@ Migrations are owned by `dc-store`. New columns land in `schema.rs` first.
 
 <!-- BEGIN GENERATED: lease-workbench-schema -->
 The workbench profile database (`work_meta.version`, distinct from the
-repository lease store above; currently at `WORKBENCH_SCHEMA = 19` in
-`rust/dc-store/src/workbench/mod.rs`, `dc-store` schema `11`, `MIN_READER_SCHEMA_VERSION = 30`, host contract `4`) reached schema 12 with refinement proposals.
+repository lease store above; currently at `WORKBENCH_SCHEMA = 20` in
+`rust/dc-store/src/workbench/mod.rs`, `dc-store` schema `12`, `MIN_READER_SCHEMA_VERSION = 30`, host contract `4`) reached schema 12 with refinement proposals.
 <!-- END GENERATED: lease-workbench-schema -->
 It changes no table. It changes what a host must understand, so it is a hard
 fence: a build that knows only schema 11 compares the stored version with `!=`
