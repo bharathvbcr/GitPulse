@@ -50,3 +50,12 @@ describe("task board card reads", () => {
     expect(board).toContain("const ticket = ++cardTicket;");
   });
 });
+
+describe("runner panel reads", () => {
+  it("does not draw a previous repository's sessions after a newer read", () => {
+    const panel = read("runners/RunnersPanel.svelte");
+    const refresh = between(panel, "async function refreshAll()", "async function handleAddRunner");
+    expect(refresh.match(/ticket !== refreshTicket\) return;/g)).toHaveLength(2);
+    expect(refresh).toContain("if (ticket === refreshTicket) loading = false;");
+  });
+});
