@@ -624,6 +624,7 @@ fn start_inner(
                         });
                     Some(session::ReconnectPolicy {
                         delays: ssh::SSH_RECONNECT_DELAYS.to_vec(),
+                        stable_after: ssh::SSH_RECONNECT_STABLE_AFTER,
                         factory,
                     })
                 }
