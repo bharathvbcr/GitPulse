@@ -4352,7 +4352,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
             }
             Err(BoundedRead::TooLarge | BoundedRead::Grew) => {
                 return Err(format!(
-                    "{} exceeds {} byte limit; edit it outside GitPulse to avoid truncation",
+                    "{} exceeds {} byte limit; edit it outside Waylode to avoid truncation",
                     exclude.display(),
                     Self::GIT_EXCLUDE_CAP
                 )
@@ -4370,7 +4370,7 @@ Unset the local override with `git config --local --unset-all user.name` and \
         };
         String::from_utf8(buf).map_err(|_| {
             CommandError::from(format!(
-                "{} is not valid UTF-8; edit it outside GitPulse to avoid corrupting it",
+                "{} is not valid UTF-8; edit it outside Waylode to avoid corrupting it",
                 exclude.display()
             ))
         })
@@ -6264,10 +6264,15 @@ impl GitWriter {
     /// Records one pre-operation undo snapshot before mutating any file, handles delete/modify
     /// conflicts via stage inspection (`git rm -f` when the chosen side deleted the path), and
     /// collects per-file successes and failures without aborting valid paths.
-    pub fn bulk_resolve_conflicts(
+    ///
+    /// The caller has judged the checkout line. `gate` judges the add and removal lines, which
+    /// depend on the index, for the whole selection before the first write, so a refusal leaves
+    /// the index, the files and the op log as they were.
+    pub(crate) fn bulk_resolve_conflicts_with_gate(
         repo_path: &str,
         paths: &[String],
         side: BulkResolveSide,
+        gate: crate::engine::worktree::GitWriteGate<'_>,
     ) -> Result<BulkResolveConflictsOutcome, CommandError> {
         let repo = validate_repo(repo_path)?;
         let literal = literal_paths(&repo, paths)?;
@@ -6283,20 +6288,18 @@ impl GitWriter {
             BulkResolveSide::Theirs => ("--theirs", 3u8, "theirs"),
         };
 
-        let op_snapshot = Self::record_op_snapshot(
-            repo_path,
-            &format!("bulk-resolve-conflicts ({side_label})"),
-            None,
-            None,
-            &OpAsk::default(),
-        )?;
-
         let ls_raw = git_text(&repo, &["ls-files", "-u", "-z"])?;
         let stages_by_path = parse_unmerged_stages(&ls_raw);
 
-        let mut resolved = Vec::new();
         let mut failed = Vec::new();
-
+        // A side that has the path is checked out and staged; a side that
+        // deleted it removes the file. Which one runs is known only from the
+        // index, so it is decided here, under the lock, before anything is
+        // judged: a removal must never pass the gate as a checkout.
+        let mut keep: Vec<String> = Vec::new();
+        let mut remove: Vec<String> = Vec::new();
+        // (literal path, whether the chosen side has it), in the order asked for.
+        let mut plan: Vec<(&str, bool)> = Vec::new();
         for literal_path in &literal {
             let raw_path = literal_path
                 .strip_prefix(":(literal)")
@@ -6309,11 +6312,58 @@ impl GitWriter {
                 continue;
             };
 
-            let step_result = if stages.contains(&target_stage) {
-                git_text(&repo, &["checkout", side_flag, "--", literal_path])
-                    .and_then(|_| git_text(&repo, &["add", "--", literal_path]))
+            let kept = stages.contains(&target_stage);
+            plan.push((literal_path, kept));
+            if kept { &mut keep } else { &mut remove }.push(raw_path.to_string());
+        }
+        if plan.is_empty() {
+            return Err("None of the selected files is in a conflicted (unmerged) state".into());
+        }
+
+        let checkout = ["checkout", side_flag, "--"];
+        let add = ["add", "--"];
+        let rm = ["rm", "-f", "--"];
+        // git runs once per path, so one path's failure is that path's alone.
+        // The gate judges the same subcommand and flags over the same files,
+        // in bounded lines, and every line before the first write. It is given
+        // plain paths, as the checkout line is: it reads a removal's operand as
+        // a file name and refuses the colon in `:(literal)`. The prefix only
+        // stops git from reading `*` as a pattern, so git never touches more
+        // than the line that was judged.
+        for (verb, selected) in [(&add[..], &keep), (&rm[..], &remove)] {
+            if selected.is_empty() {
+                continue;
+            }
+            let prefix: Vec<String> = std::iter::once("git")
+                .chain(verb.iter().copied())
+                .map(String::from)
+                .collect();
+            for line in index_chunks(&prefix, selected) {
+                gate(&Self::argv_refs(&line))?;
+            }
+        }
+
+        let op_snapshot = Self::record_op_snapshot(
+            repo_path,
+            &format!("bulk-resolve-conflicts ({side_label})"),
+            None,
+            None,
+            &OpAsk::default(),
+        )?;
+
+        let run = |verb: &[&str], path: &str| {
+            let args: Vec<&str> = verb.iter().copied().chain(std::iter::once(path)).collect();
+            git_text(&repo, &args)
+        };
+        let mut resolved = Vec::new();
+        for (literal_path, kept) in plan {
+            let raw_path = literal_path
+                .strip_prefix(":(literal)")
+                .unwrap_or(literal_path);
+            let step_result = if kept {
+                run(&checkout, literal_path).and_then(|_| run(&add, literal_path))
             } else {
-                git_text(&repo, &["rm", "-f", "--", literal_path])
+                run(&rm, literal_path)
             };
 
             match step_result {
