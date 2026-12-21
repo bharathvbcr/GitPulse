@@ -1037,9 +1037,9 @@ export function createRepoStore(deps: RepoStoreDeps = {}) {
       if (!session) throw new Error("No repository is open.");
       return invokeFn<DiffPayload>("cmd_stash_show", { repoPath: session.path, oid });
     },
-    cherryPick: async (commits: string[], noCommit = false) =>
+    cherryPick: async (commits: string[], noCommit = false, recordOrigin = false) =>
       runMutating("cherry-pick", commits.join(", "), (path) =>
-        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit }),
+        invokeFn("cmd_cherry_pick", { repoPath: path, commits, noCommit, recordOrigin }),
       ),
     revertCommits: async (commits: string[], noCommit = false) =>
       runMutating("revert", commits.join(", "), (path) =>
