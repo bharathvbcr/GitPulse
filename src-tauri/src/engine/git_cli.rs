@@ -1052,6 +1052,22 @@ pub fn git_text(repo: &Path, args: &[&str]) -> Result<String, CommandError> {
     Ok(text_from_bytes(bytes))
 }
 
+/// Spawns `git` in `repo` non-blocking with null stdio using the resolved `git`
+/// binary and extended `PATH`, returning the child PID immediately.
+pub fn git_spawn_detached(repo: &Path, args: &[&str]) -> Result<u32, CommandError> {
+    let mut cmd = git_command(Some(repo), args);
+    cmd.stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = crate::procguard::LockedSpawn::spawn_locked(&mut cmd).map_err(|e| {
+        CommandError::from(format!(
+            "Failed to launch git {}: {e}",
+            args.first().copied().unwrap_or("")
+        ))
+    })?;
+    Ok(child.id())
+}
+
 /// Like [`git_text`], but an over-cap stream is data rather than an error:
 /// returns what arrived plus the truncation flag. For callers whose input
 /// tolerates a prefix (coverage family detection), where failing the whole
@@ -1545,6 +1561,35 @@ pub(crate) fn git_spawn_quarantined_streaming(
     command.env("GIT_OBJECT_DIRECTORY", object_dir);
     command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternates);
     super::process::spawn_streaming(&mut command, &label, timeout)
+}
+
+/// Runs `git` in `repo` with a temporary `GIT_ALTERNATE_OBJECT_DIRECTORIES`
+/// entry (e.g. a quarantine object directory) so scratch worktrees can check
+/// out speculative commits without migrating objects into `<common>/objects`.
+pub(crate) fn git_text_with_alternates(
+    repo: &Path,
+    args: &[&str],
+    alternate_objects: &Path,
+) -> Result<String, CommandError> {
+    crate::repository_trust::require_git_safe(repo)?;
+    let sub = subcommand(args);
+    let label = format!("git {sub}");
+    let mut command = git_command(Some(repo), args);
+    command.env("GIT_ALTERNATE_OBJECT_DIRECTORIES", alternate_objects);
+    let run = run_bounded_capped(command, &label, DEFAULT_TIMEOUT, None, MAX_OUTPUT_BYTES)?;
+    if let Some(reason) = run.incomplete {
+        return Err(incomplete_is_failure(sub, reason).into());
+    }
+    if !run.success {
+        let stderr = text_from_bytes(run.stderr);
+        let msg = stderr.trim();
+        return Err(if msg.is_empty() {
+            format!("{label} failed (exit {})", run.status_code).into()
+        } else {
+            format!("{label} failed: {msg}").into()
+        });
+    }
+    Ok(text_from_bytes(run.stdout))
 }
 
 /// Runs `git` in `repo` with an explicit deadline instead of

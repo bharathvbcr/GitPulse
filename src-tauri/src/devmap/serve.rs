@@ -45,11 +45,11 @@
 use super::cli::resolve_binary;
 use crate::engine::git_cli::validate_repo;
 use crate::ipc_error::CommandError;
-use crate::procguard::LockedSpawn;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 /// The protocol version every request carries. The daemon rejects anything
 /// else outright, so a bump here is a wire break, not a negotiation.
@@ -361,6 +361,592 @@ const MCP_MAX_STDOUT_BYTES: usize = 8 * 1024 * 1024;
 /// JSON-RPC request ID used for the `tools/call` frame in one-shot MCP delegation.
 const MCP_TOOL_CALL_ID: u64 = 2;
 
+/// Idle time after which an unused pooled `devmap mcp` client is evicted and reaped.
+const MCP_POOL_IDLE_TTL: Duration = Duration::from_secs(120);
+
+/// Maximum number of concurrent pooled `devmap mcp` clients across repositories.
+const MCP_POOL_MAX_CLIENTS: usize = 8;
+
+/// Pool key: canonical repository root plus resolved `devmap` binary path.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct McpPoolKey {
+    repo_root: PathBuf,
+    binary_path: String,
+}
+
+enum StdoutFrame {
+    Line(Vec<u8>),
+    Eof,
+    CapExceeded,
+    IoError(String),
+}
+
+enum McpCallFailure {
+    /// Broken pipe or immediate EOF on a warm client: safe to respawn once.
+    TransportRetryable(CommandError),
+    /// Timeout, cap exceeded, or framing/ID desync: kill & evict client without retrying.
+    Poisoned(CommandError),
+    /// Well-framed JSON-RPC or MCP tool error: client framing remains healthy.
+    ToolError(CommandError),
+}
+
+impl McpCallFailure {
+    fn into_error(self) -> CommandError {
+        match self {
+            Self::TransportRetryable(e) | Self::Poisoned(e) | Self::ToolError(e) => e,
+        }
+    }
+}
+
+fn read_line_bounded<R: std::io::BufRead>(reader: &mut R, max_bytes: usize) -> StdoutFrame {
+    let mut out = Vec::new();
+    loop {
+        let buf = match reader.fill_buf() {
+            Ok(b) => b,
+            Err(e) => {
+                return StdoutFrame::IoError(format!("failed reading devmap mcp stdout: {e}"))
+            }
+        };
+        if buf.is_empty() {
+            if out.is_empty() {
+                return StdoutFrame::Eof;
+            }
+            return StdoutFrame::Line(out);
+        }
+        if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+            let take = pos + 1;
+            if out.len() + take > max_bytes {
+                reader.consume(take);
+                return StdoutFrame::CapExceeded;
+            }
+            out.extend_from_slice(&buf[..take]);
+            reader.consume(take);
+            return StdoutFrame::Line(out);
+        }
+        let n = buf.len();
+        if out.len() + n > max_bytes {
+            reader.consume(n);
+            return StdoutFrame::CapExceeded;
+        }
+        out.extend_from_slice(buf);
+        reader.consume(n);
+    }
+}
+
+fn parse_mcp_tool_call_value(msg: &serde_json::Value) -> Result<serde_json::Value, McpCallFailure> {
+    if let Some(err) = msg.get("error") {
+        let detail = err
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown JSON-RPC error");
+        return Err(McpCallFailure::ToolError(
+            format!("devmap-serve MCP error: {detail}").into(),
+        ));
+    }
+    let result = msg.get("result").ok_or_else(|| {
+        McpCallFailure::Poisoned(CommandError::from(
+            "devmap-serve MCP response missing result",
+        ))
+    })?;
+    if result
+        .get("isError")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+    {
+        let detail = result
+            .get("content")
+            .and_then(serde_json::Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|item| item.get("text"))
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("MCP tool returned isError=true");
+        return Err(McpCallFailure::ToolError(
+            format!("devmap-serve MCP tool error: {detail}").into(),
+        ));
+    }
+    if let Some(structured) = result.get("structuredContent") {
+        if !structured.is_null() {
+            return Ok(structured.clone());
+        }
+    }
+    if let Some(text_payload) = result
+        .get("content")
+        .and_then(serde_json::Value::as_array)
+        .and_then(|arr| arr.first())
+        .and_then(|item| item.get("text"))
+        .and_then(serde_json::Value::as_str)
+    {
+        let parsed: serde_json::Value = serde_json::from_str(text_payload).map_err(|e| {
+            McpCallFailure::ToolError(CommandError::from(format!(
+                "devmap-serve MCP text content is not valid JSON: {e}"
+            )))
+        })?;
+        return Ok(parsed);
+    }
+    Err(McpCallFailure::ToolError(
+        "devmap-serve MCP response contained neither structuredContent nor JSON content".into(),
+    ))
+}
+
+struct PooledMcpClient {
+    child: std::process::Child,
+    registration: crate::procguard::Registration,
+    stdin: Option<std::process::ChildStdin>,
+    stdout_rx: std::sync::mpsc::Receiver<StdoutFrame>,
+    next_id: u64,
+}
+
+impl Drop for PooledMcpClient {
+    fn drop(&mut self) {
+        let _ = self.stdin.take();
+        let _ = self
+            .registration
+            .stop_and_reap(&mut self.child, Duration::ZERO);
+    }
+}
+
+impl PooledMcpClient {
+    fn spawn(repo_root: &Path, binary_path: &str, timeout: Duration) -> Result<Self, CommandError> {
+        use std::io::{BufReader, Write};
+        use std::process::{Command, Stdio};
+
+        let mut cmd = Command::new(binary_path);
+        cmd.current_dir(repo_root)
+            .args([
+                "--root",
+                &repo_root.to_string_lossy(),
+                "mcp",
+                "--tools",
+                "all",
+            ])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+
+        let (mut child, registration) =
+            crate::procguard::spawn(&mut cmd, "devmap mcp", crate::procguard::Ownership::Owned)
+                .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
+
+        let stdin = match child.stdin.take() {
+            Some(s) => s,
+            None => {
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+                return Err(CommandError::from("devmap mcp stdin pipe unavailable"));
+            }
+        };
+        let stdout_pipe = match child.stdout.take() {
+            Some(s) => s,
+            None => {
+                drop(stdin);
+                let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+                return Err(CommandError::from("devmap mcp stdout pipe unavailable"));
+            }
+        };
+
+        let (tx, stdout_rx) = std::sync::mpsc::channel::<StdoutFrame>();
+        let _ = std::thread::Builder::new()
+            .name("devmap-mcp-stdout".into())
+            .spawn(move || {
+                let mut reader = BufReader::new(stdout_pipe);
+                loop {
+                    let frame = read_line_bounded(&mut reader, MCP_MAX_STDOUT_BYTES);
+                    let done = !matches!(frame, StdoutFrame::Line(_));
+                    if tx.send(frame).is_err() || done {
+                        break;
+                    }
+                }
+            });
+
+        let mut client = Self {
+            child,
+            registration,
+            stdin: Some(stdin),
+            stdout_rx,
+            next_id: MCP_TOOL_CALL_ID,
+        };
+
+        // Perform the one-time `initialize` -> `notifications/initialized` handshake.
+        let init = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {},
+                "clientInfo": {
+                    "name": "waylode",
+                    "version": env!("CARGO_PKG_VERSION"),
+                }
+            }
+        });
+        let initialized = serde_json::json!({
+            "jsonrpc": "2.0",
+            "method": "notifications/initialized",
+            "params": {}
+        });
+
+        let init_frame = encode_mcp_frame(&init)?;
+        let initialized_frame = encode_mcp_frame(&initialized)?;
+
+        {
+            let stdin = client
+                .stdin
+                .as_mut()
+                .ok_or_else(|| CommandError::from("devmap mcp stdin pipe unavailable"))?;
+            stdin
+                .write_all(&init_frame)
+                .and_then(|()| stdin.flush())
+                .map_err(|e| {
+                    CommandError::from(format!("failed to write devmap mcp initialize: {e}"))
+                })?;
+        }
+
+        let effective_timeout = timeout.max(Duration::from_millis(50));
+        let init_reply = client
+            .read_response_for_id(1, "initialize", effective_timeout)
+            .map_err(McpCallFailure::into_error)?;
+        if let Some(err) = init_reply.get("error") {
+            let detail = err
+                .get("message")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("unknown JSON-RPC error");
+            return Err(format!("devmap-serve MCP initialize error: {detail}").into());
+        }
+
+        {
+            let stdin = client
+                .stdin
+                .as_mut()
+                .ok_or_else(|| CommandError::from("devmap mcp stdin pipe unavailable"))?;
+            stdin
+                .write_all(&initialized_frame)
+                .and_then(|()| stdin.flush())
+                .map_err(|e| {
+                    CommandError::from(format!(
+                        "failed to write devmap mcp notifications/initialized: {e}"
+                    ))
+                })?;
+        }
+
+        Ok(client)
+    }
+
+    fn call_tool(
+        &mut self,
+        tool_name: &str,
+        arguments: &serde_json::Value,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, McpCallFailure> {
+        use std::io::Write;
+
+        let id = self.next_id;
+        self.next_id = self.next_id.saturating_add(1);
+
+        let call = serde_json::json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": arguments,
+            }
+        });
+        let frame = encode_mcp_frame(&call).map_err(McpCallFailure::ToolError)?;
+
+        let stdin = self.stdin.as_mut().ok_or_else(|| {
+            McpCallFailure::TransportRetryable(CommandError::from(
+                "devmap mcp stdin pipe unavailable",
+            ))
+        })?;
+        if let Err(e) = stdin.write_all(&frame).and_then(|()| stdin.flush()) {
+            return Err(McpCallFailure::TransportRetryable(CommandError::from(
+                format!("failed to write to devmap mcp stdin: {e}"),
+            )));
+        }
+
+        let effective_timeout = timeout.max(Duration::from_millis(50));
+        let msg = self.read_response_for_id(id, tool_name, effective_timeout)?;
+        parse_mcp_tool_call_value(&msg)
+    }
+
+    fn read_response_for_id(
+        &self,
+        expected_id: u64,
+        label: &str,
+        timeout: Duration,
+    ) -> Result<serde_json::Value, McpCallFailure> {
+        let deadline = Instant::now() + timeout;
+        let mut total_bytes: usize = 0;
+        let mut lines_read: usize = 0;
+
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return Err(McpCallFailure::Poisoned(
+                    format!(
+                        "devmap mcp call '{label}' timed out after {}ms",
+                        timeout.as_millis()
+                    )
+                    .into(),
+                ));
+            }
+
+            let frame = match self.stdout_rx.recv_timeout(remaining) {
+                Ok(frame) => frame,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    return Err(McpCallFailure::Poisoned(
+                        format!(
+                            "devmap mcp call '{label}' timed out after {}ms",
+                            timeout.as_millis()
+                        )
+                        .into(),
+                    ));
+                }
+                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => StdoutFrame::Eof,
+            };
+
+            match frame {
+                StdoutFrame::Eof => {
+                    let err = CommandError::from(format!(
+                        "devmap-serve MCP closed without a response for request id {expected_id}"
+                    ));
+                    if lines_read == 0 {
+                        return Err(McpCallFailure::TransportRetryable(err));
+                    }
+                    return Err(McpCallFailure::Poisoned(err));
+                }
+                StdoutFrame::CapExceeded => {
+                    return Err(McpCallFailure::Poisoned(
+                        format!(
+                            "devmap mcp call '{label}' exceeded {MCP_MAX_STDOUT_BYTES}-byte stdout cap"
+                        )
+                        .into(),
+                    ));
+                }
+                StdoutFrame::IoError(msg) => {
+                    return Err(McpCallFailure::Poisoned(msg.into()));
+                }
+                StdoutFrame::Line(raw_line) => {
+                    total_bytes = total_bytes.saturating_add(raw_line.len());
+                    if total_bytes > MCP_MAX_STDOUT_BYTES {
+                        return Err(McpCallFailure::Poisoned(
+                            format!(
+                                "devmap mcp call '{label}' exceeded {MCP_MAX_STDOUT_BYTES}-byte stdout cap"
+                            )
+                            .into(),
+                        ));
+                    }
+                    lines_read += 1;
+                    let text = std::str::from_utf8(&raw_line).map_err(|_| {
+                        McpCallFailure::Poisoned(CommandError::from(
+                            "devmap-serve MCP replied with invalid UTF-8",
+                        ))
+                    })?;
+                    let trimmed = text.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let msg: serde_json::Value = serde_json::from_str(trimmed).map_err(|e| {
+                        McpCallFailure::Poisoned(CommandError::from(format!(
+                            "devmap-serve MCP replied with malformed JSON: {e}"
+                        )))
+                    })?;
+                    match msg.get("id") {
+                        // Server-initiated notification: ignore and keep reading.
+                        None | Some(serde_json::Value::Null) => continue,
+                        Some(id_val) if id_val.as_u64() == Some(expected_id) => return Ok(msg),
+                        Some(other) => {
+                            return Err(McpCallFailure::Poisoned(CommandError::from(format!(
+                                "devmap-serve MCP response id mismatch: expected {expected_id}, got {other}"
+                            ))));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn encode_mcp_frame(frame: &serde_json::Value) -> Result<Vec<u8>, CommandError> {
+    let mut buf = Vec::with_capacity(256);
+    serde_json::to_writer(&mut buf, frame)
+        .map_err(|e| CommandError::from(format!("failed to encode MCP frame: {e}")))?;
+    buf.push(b'\n');
+    Ok(buf)
+}
+
+struct McpPoolEntry {
+    slot: Arc<Mutex<Option<PooledMcpClient>>>,
+    last_used: Instant,
+    access_seq: u64,
+}
+
+struct McpClientPool {
+    entries: HashMap<McpPoolKey, McpPoolEntry>,
+    next_seq: u64,
+}
+
+impl McpClientPool {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            next_seq: 0,
+        }
+    }
+
+    fn evict_idle(&mut self, ttl: Duration) -> Vec<PooledMcpClient> {
+        let now = Instant::now();
+        let mut evicted = Vec::new();
+        let expired_keys: Vec<McpPoolKey> = self
+            .entries
+            .iter()
+            .filter_map(|(k, entry)| {
+                if now.saturating_duration_since(entry.last_used) >= ttl {
+                    Some(k.clone())
+                } else {
+                    None
+                }
+            })
+            .collect();
+        for key in expired_keys {
+            let should_remove = if let Some(entry) = self.entries.get(&key) {
+                if let Ok(mut guard) = entry.slot.try_lock() {
+                    if let Some(client) = guard.take() {
+                        evicted.push(client);
+                    }
+                    true
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+            if should_remove {
+                self.entries.remove(&key);
+            }
+        }
+        evicted
+    }
+
+    fn acquire(
+        &mut self,
+        key: McpPoolKey,
+    ) -> (Arc<Mutex<Option<PooledMcpClient>>>, Vec<PooledMcpClient>) {
+        let mut evicted = self.evict_idle(MCP_POOL_IDLE_TTL);
+        let now = Instant::now();
+        self.next_seq = self.next_seq.saturating_add(1);
+        let seq = self.next_seq;
+
+        if let Some(entry) = self.entries.get_mut(&key) {
+            entry.last_used = now;
+            entry.access_seq = seq;
+            return (Arc::clone(&entry.slot), evicted);
+        }
+
+        while self.entries.len() >= MCP_POOL_MAX_CLIENTS {
+            // Prefer evicting the least-recently-used idle entry; fall back to
+            // the overall LRU entry if all slots are currently busy.
+            let candidate = self
+                .entries
+                .iter()
+                .filter(|(_, e)| e.slot.try_lock().is_ok())
+                .min_by_key(|(_, e)| e.access_seq)
+                .map(|(k, _)| k.clone())
+                .or_else(|| {
+                    self.entries
+                        .iter()
+                        .min_by_key(|(_, e)| e.access_seq)
+                        .map(|(k, _)| k.clone())
+                });
+            let Some(victim_key) = candidate else {
+                break;
+            };
+            if let Some(victim) = self.entries.remove(&victim_key) {
+                if let Ok(mut guard) = victim.slot.try_lock() {
+                    if let Some(client) = guard.take() {
+                        evicted.push(client);
+                    }
+                }
+            }
+        }
+
+        let slot = Arc::new(Mutex::new(None));
+        self.entries.insert(
+            key,
+            McpPoolEntry {
+                slot: Arc::clone(&slot),
+                last_used: now,
+                access_seq: seq,
+            },
+        );
+        (slot, evicted)
+    }
+
+    fn touch(&mut self, key: &McpPoolKey) {
+        if let Some(entry) = self.entries.get_mut(key) {
+            self.next_seq = self.next_seq.saturating_add(1);
+            entry.last_used = Instant::now();
+            entry.access_seq = self.next_seq;
+        }
+    }
+
+    fn remove_if_empty(&mut self, key: &McpPoolKey) {
+        let should_remove = self
+            .entries
+            .get(key)
+            .and_then(|entry| entry.slot.try_lock().ok().map(|g| g.is_none()))
+            .unwrap_or(false);
+        if should_remove {
+            self.entries.remove(key);
+        }
+    }
+
+    fn clear(&mut self) -> Vec<PooledMcpClient> {
+        let mut evicted = Vec::new();
+        for (_, entry) in self.entries.drain() {
+            if let Ok(mut guard) = entry.slot.lock() {
+                if let Some(client) = guard.take() {
+                    evicted.push(client);
+                }
+            }
+        }
+        evicted
+    }
+}
+
+static MCP_CLIENT_POOL: LazyLock<Mutex<McpClientPool>> =
+    LazyLock::new(|| Mutex::new(McpClientPool::new()));
+
+/// Evicts and reaps pooled `devmap mcp` clients that have been idle longer than
+/// `MCP_POOL_IDLE_TTL`. Returns the number of clients reaped.
+pub fn evict_idle_mcp_clients() -> usize {
+    evict_idle_mcp_clients_with_ttl(MCP_POOL_IDLE_TTL)
+}
+
+/// Evicts and reaps pooled `devmap mcp` clients idle for at least `ttl`.
+/// Exposed for deterministic tests and idle-trim hooks.
+pub fn evict_idle_mcp_clients_with_ttl(ttl: Duration) -> usize {
+    let evicted = MCP_CLIENT_POOL
+        .lock()
+        .map(|mut pool| pool.evict_idle(ttl))
+        .unwrap_or_default();
+    let count = evicted.len();
+    drop(evicted);
+    count
+}
+
+/// Terminates and reaps every pooled `devmap mcp` client immediately.
+/// Exposed for tests, benchmarks, and shutdown hooks.
+pub fn clear_mcp_client_pool() -> usize {
+    let evicted = MCP_CLIENT_POOL
+        .lock()
+        .map(|mut pool| pool.clear())
+        .unwrap_or_default();
+    let count = evicted.len();
+    drop(evicted);
+    count
+}
+
 /// Build the newline-delimited JSON-RPC 2.0 stdin payload for a one-shot
 /// `devmap mcp` tool invocation (`initialize` -> `notifications/initialized` -> `tools/call`).
 pub fn build_mcp_tool_call_stdin(
@@ -475,12 +1061,108 @@ pub fn parse_mcp_tool_call_response(
 
 /// Delegate an AST-backed analysis tool (`devmap_merge_queue_plan`,
 /// `devmap_semantic_conflicts`, `devmap_diff_check`, `devmap_breaking_check`,
-/// etc.) to the external `devmap` binary over stdio MCP JSON-RPC 2.0.
+/// etc.) to the external `devmap` binary over stdio MCP JSON-RPC 2.0 using a
+/// persistent per-repository client pool.
 ///
 /// Waylode links `devmap-*` with `default-features = false` so the desktop
 /// binary never embeds the 32 tree-sitter C grammars; when full AST analysis
 /// is required, callers delegate through this bounded helper.
 pub fn call_mcp_tool(
+    repo: &Path,
+    tool_name: &str,
+    arguments: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, CommandError> {
+    let resolved = resolve_binary()?;
+    let canonical_repo = std::fs::canonicalize(repo).unwrap_or_else(|_| repo.to_path_buf());
+    let key = McpPoolKey {
+        repo_root: canonical_repo.clone(),
+        binary_path: resolved.path.clone(),
+    };
+
+    let (slot, evicted) = MCP_CLIENT_POOL
+        .lock()
+        .map_err(|_| CommandError::from("devmap mcp client pool lock poisoned"))?
+        .acquire(key.clone());
+    // Reap evicted idle/LRU clients outside the pool mutex.
+    drop(evicted);
+
+    let mut guard = slot
+        .lock()
+        .map_err(|_| CommandError::from("devmap mcp client slot lock poisoned"))?;
+
+    let mut was_warm = guard.is_some();
+    if guard.is_none() {
+        *guard = Some(PooledMcpClient::spawn(
+            &canonical_repo,
+            &resolved.path,
+            timeout,
+        )?);
+    }
+
+    let first_attempt = guard
+        .as_mut()
+        .expect("pooled client initialized")
+        .call_tool(tool_name, &arguments, timeout);
+
+    let result = match first_attempt {
+        Ok(value) => Ok(value),
+        Err(McpCallFailure::ToolError(err)) => Err(err),
+        Err(McpCallFailure::Poisoned(err)) => {
+            // Kill & evict the poisoned client immediately so subsequent calls
+            // never see desynchronized request IDs or partial stdout frames.
+            let _ = guard.take();
+            Err(err)
+        }
+        Err(McpCallFailure::TransportRetryable(err)) => {
+            // Drop the dead client before attempting a single transparent respawn
+            // when the failure occurred on a previously warm pooled child.
+            let _ = guard.take();
+            if !was_warm {
+                Err(err)
+            } else {
+                was_warm = false;
+                let _ = was_warm;
+                let mut respawned =
+                    PooledMcpClient::spawn(&canonical_repo, &resolved.path, timeout)?;
+                let retry = respawned.call_tool(tool_name, &arguments, timeout);
+                match retry {
+                    Ok(value) => {
+                        *guard = Some(respawned);
+                        Ok(value)
+                    }
+                    Err(McpCallFailure::ToolError(e)) => {
+                        *guard = Some(respawned);
+                        Err(e)
+                    }
+                    Err(other) => {
+                        drop(respawned);
+                        Err(other.into_error())
+                    }
+                }
+            }
+        }
+    };
+
+    let still_alive = guard.is_some();
+    drop(guard);
+
+    if let Ok(mut pool) = MCP_CLIENT_POOL.lock() {
+        if still_alive {
+            pool.touch(&key);
+        } else {
+            pool.remove_if_empty(&key);
+        }
+    }
+
+    result
+}
+
+/// Stateless spawn-per-call MCP tool delegation (legacy baseline).
+///
+/// Exposed for interleaved A/B benchmarks comparing against the pooled
+/// [`call_mcp_tool`] implementation.
+pub fn call_mcp_tool_uncached(
     repo: &Path,
     tool_name: &str,
     arguments: serde_json::Value,
@@ -492,29 +1174,32 @@ pub fn call_mcp_tool(
     let resolved = resolve_binary()?;
     let stdin_bytes = build_mcp_tool_call_stdin(tool_name, &arguments)?;
 
-    let mut child = Command::new(&resolved.path)
-        .current_dir(repo)
+    let mut cmd = Command::new(&resolved.path);
+    cmd.current_dir(repo)
         .args(["--root", &repo.to_string_lossy(), "mcp", "--tools", "all"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn_locked()
-        .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
+        .stderr(Stdio::null());
+
+    let (mut child, registration) =
+        crate::procguard::spawn(&mut cmd, "devmap mcp", crate::procguard::Ownership::Owned)
+            .map_err(|e| CommandError::from(format!("failed to spawn devmap mcp: {e}")))?;
 
     if let Some(mut stdin) = child.stdin.take() {
         if let Err(e) = stdin.write_all(&stdin_bytes) {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
             return Err(format!("failed to write to devmap mcp stdin: {e}").into());
         }
         let _ = stdin.flush();
-        // Drop stdin so `devmap mcp` sees EOF after completing the request.
     }
 
-    let stdout_pipe = child
-        .stdout
-        .take()
-        .ok_or_else(|| CommandError::from("devmap mcp stdout pipe unavailable"))?;
+    let stdout_pipe = match child.stdout.take() {
+        Some(p) => p,
+        None => {
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
+            return Err(CommandError::from("devmap mcp stdout pipe unavailable"));
+        }
+    };
 
     let (tx, rx) = std::sync::mpsc::channel::<Result<Vec<u8>, String>>();
     std::thread::spawn(move || {
@@ -534,13 +1219,11 @@ pub fn call_mcp_tool(
             bytes
         }
         Ok(Err(err)) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
             return Err(err.into());
         }
         Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
+            let _ = registration.stop_and_reap(&mut child, Duration::ZERO);
             return Err(format!(
                 "devmap mcp call '{tool_name}' timed out after {}ms",
                 effective_timeout.as_millis()
@@ -806,5 +1489,131 @@ mod tests {
             held < PROBE_TIMEOUT + Duration::from_secs(2),
             "the probe ran {held:?} against a {PROBE_TIMEOUT:?} deadline"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn call_mcp_tool_pools_per_repo_increments_ids_respawns_on_death_and_evicts_idle() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let serial = crate::test_support::env::env_serial();
+        clear_mcp_client_pool();
+
+        let dir = tempfile::TempDir::new().expect("tempdir");
+        let repo = dir.path().join("repo");
+        std::fs::create_dir_all(&repo).expect("repo dir");
+        let spawn_log = dir.path().join("spawns.log");
+        let mock_bin = dir.path().join("mock-devmap");
+
+        // Mock MCP stdio server using sh + awk/sed-free line parsing:
+        // handles initialize (id=1), ignores notifications/initialized, and
+        // responds to tools/call with structuredContent containing pid + id.
+        let script = format!(
+            r#"#!/bin/sh
+printf '%s\n' "$$" >> "{log}"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*)
+      printf '{{"jsonrpc":"2.0","id":1,"result":{{"protocolVersion":"2025-11-25"}}}}\n'
+      ;;
+    *'"method":"notifications/initialized"'*)
+      ;;
+    *'"method":"tools/call"'*)
+      id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+      printf '{{"jsonrpc":"2.0","id":%s,"result":{{"structuredContent":{{"pid":%s,"request_id":%s}}}}}}\n' "$id" "$$" "$id"
+      ;;
+  esac
+done
+"#,
+            log = spawn_log.display()
+        );
+        std::fs::write(&mock_bin, script).expect("write mock devmap");
+        let mut perms = std::fs::metadata(&mock_bin).expect("meta").permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&mock_bin, perms).expect("chmod");
+
+        let mock_str = mock_bin.to_str().expect("utf8").to_string();
+        let _bind =
+            crate::test_support::env::bind_env(&serial).set("WAYLODE_DEVMAP_BIN", &mock_str);
+
+        let read_spawns = || -> usize {
+            std::fs::read_to_string(&spawn_log)
+                .map(|s| s.lines().count())
+                .unwrap_or(0)
+        };
+
+        // Two consecutive calls on the same repo must share 1 process and increment request IDs.
+        let first = call_mcp_tool(
+            &repo,
+            "devmap_merge_queue_plan",
+            serde_json::json!({ "step": 1 }),
+            Duration::from_secs(5),
+        )
+        .expect("first pooled call");
+        let second = call_mcp_tool(
+            &repo,
+            "devmap_merge_queue_plan",
+            serde_json::json!({ "step": 2 }),
+            Duration::from_secs(5),
+        )
+        .expect("second pooled call");
+
+        assert_eq!(
+            read_spawns(),
+            1,
+            "consecutive calls on the same repo must reuse one pooled devmap mcp process"
+        );
+        assert_eq!(first["request_id"], 2);
+        assert_eq!(second["request_id"], 3);
+        let first_pid = first["pid"].as_u64().expect("pid");
+        assert_eq!(second["pid"].as_u64(), Some(first_pid));
+
+        // Kill the pooled child directly (leaving the dead handle in the pool)
+        // and verify transparent single respawn on broken pipe / EOF.
+        {
+            let pool = MCP_CLIENT_POOL.lock().expect("pool lock");
+            let canonical_repo = std::fs::canonicalize(&repo).unwrap_or_else(|_| repo.clone());
+            let key = McpPoolKey {
+                repo_root: canonical_repo,
+                binary_path: mock_str.clone(),
+            };
+            let entry = pool.entries.get(&key).expect("pooled entry");
+            let mut slot = entry.slot.lock().expect("slot lock");
+            let client = slot.as_mut().expect("live client");
+            let _ = client.child.kill();
+            let _ = client.child.wait();
+        }
+        let third = call_mcp_tool(
+            &repo,
+            "devmap_merge_queue_plan",
+            serde_json::json!({ "step": 3 }),
+            Duration::from_secs(5),
+        )
+        .expect("respawned call after kill");
+        assert_eq!(
+            read_spawns(),
+            2,
+            "dead pooled child must trigger one transparent respawn"
+        );
+        let respawned_pid = third["pid"].as_u64().expect("respawned pid");
+        assert_ne!(respawned_pid, first_pid);
+        assert_eq!(third["request_id"], 2);
+
+        // Idle expiry evicts and reaps the pooled client cleanly.
+        let evicted = evict_idle_mcp_clients_with_ttl(Duration::ZERO);
+        assert_eq!(evicted, 1, "idle expiry must evict the pooled client");
+
+        // Subsequent call after eviction spawns a fresh client.
+        let fourth = call_mcp_tool(
+            &repo,
+            "devmap_merge_queue_plan",
+            serde_json::json!({ "step": 4 }),
+            Duration::from_secs(5),
+        )
+        .expect("call after idle eviction");
+        assert_eq!(read_spawns(), 3);
+        assert_eq!(fourth["request_id"], 2);
+
+        clear_mcp_client_pool();
     }
 }

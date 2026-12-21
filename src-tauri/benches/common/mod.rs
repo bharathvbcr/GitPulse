@@ -298,6 +298,173 @@ pub fn measure(case: Case<'_>, rounds: usize, warmup: usize) -> Row {
         .expect("one case, one row")
 }
 
+/// Measures an interleaved A/A null noise floor (in nanoseconds) by executing
+/// `work` in alternating `(A, B)` and `(B, A)` pairs across `rounds` rounds
+/// (after `warmup` untimed pairs) and returning `|min_A - min_B|`.
+///
+/// Mirrors the null A/A methodology in `scripts/bench-competitor-parity.mjs`.
+pub fn measure_null_aa_noise_floor_ns<F: FnMut()>(
+    mut work: F,
+    rounds: usize,
+    warmup: usize,
+) -> f64 {
+    let rounds = rounds.max(1);
+    for _ in 0..warmup {
+        work();
+        work();
+    }
+    let mut min_a = u128::MAX;
+    let mut min_b = u128::MAX;
+    for r in 0..rounds {
+        if r % 2 == 0 {
+            let ta = Instant::now();
+            work();
+            min_a = min_a.min(ta.elapsed().as_nanos());
+
+            let tb = Instant::now();
+            work();
+            min_b = min_b.min(tb.elapsed().as_nanos());
+        } else {
+            let tb = Instant::now();
+            work();
+            min_b = min_b.min(tb.elapsed().as_nanos());
+
+            let ta = Instant::now();
+            work();
+            min_a = min_a.min(ta.elapsed().as_nanos());
+        }
+    }
+    min_a.abs_diff(min_b) as f64
+}
+
+// ---------------------------------------------------------------------------
+// Cross-platform process + child resource telemetry
+
+/// Cumulative CPU time (user + system) for the benchmark process and all
+/// reaped child processes (such as `git`).
+#[derive(Debug, Clone, Copy, Default)]
+pub struct CpuSnapshot {
+    pub self_cpu: Duration,
+    pub children_cpu: Duration,
+}
+
+impl CpuSnapshot {
+    pub fn total(self) -> Duration {
+        self.self_cpu.saturating_add(self.children_cpu)
+    }
+}
+
+#[cfg(unix)]
+fn rusage_cpu(who: libc::c_int) -> Duration {
+    // SAFETY: `libc::rusage` is a plain C struct; zero-initialization is valid
+    // and `getrusage` only writes into `usage`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(who, &mut usage) };
+    if rc != 0 {
+        return Duration::ZERO;
+    }
+    let tv = |t: libc::timeval| {
+        let secs = u64::try_from(t.tv_sec).unwrap_or(0);
+        let micros = u32::try_from(t.tv_usec).unwrap_or(0);
+        Duration::new(secs, micros.saturating_mul(1_000))
+    };
+    tv(usage.ru_utime).saturating_add(tv(usage.ru_stime))
+}
+
+#[cfg(unix)]
+fn rusage_maxrss_kib(who: libc::c_int) -> f64 {
+    // SAFETY: `libc::rusage` is a plain C struct; zero-initialization is valid
+    // and `getrusage` only writes into `usage`.
+    let mut usage: libc::rusage = unsafe { std::mem::zeroed() };
+    let rc = unsafe { libc::getrusage(who, &mut usage) };
+    if rc != 0 || usage.ru_maxrss <= 0 {
+        return 0.0;
+    }
+    // macOS reports `ru_maxrss` in bytes; Linux reports KiB.
+    #[cfg(target_os = "macos")]
+    {
+        usage.ru_maxrss as f64 / 1024.0
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        usage.ru_maxrss as f64
+    }
+}
+
+/// Captures cumulative self + reaped-child CPU time via `libc::getrusage`.
+pub fn cpu_snapshot() -> CpuSnapshot {
+    #[cfg(unix)]
+    {
+        CpuSnapshot {
+            self_cpu: rusage_cpu(libc::RUSAGE_SELF),
+            children_cpu: rusage_cpu(libc::RUSAGE_CHILDREN),
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        CpuSnapshot::default()
+    }
+}
+
+/// Returns total (self + child) CPU milliseconds elapsed between `before` and `after`.
+pub fn cpu_delta_ms(before: CpuSnapshot, after: CpuSnapshot) -> f64 {
+    after.total().saturating_sub(before.total()).as_secs_f64() * 1_000.0
+}
+
+/// Current process RSS plus peak reaped-child RSS in KiB.
+///
+/// - macOS: `libc::proc_pidinfo(PROC_PIDTASKINFO)` (`pti_resident_size` in bytes
+///   converted to KiB) plus `RUSAGE_CHILDREN` `ru_maxrss` (converted to KiB).
+/// - Linux: `/proc/self/status` `VmRSS` (KiB) plus `RUSAGE_CHILDREN` `ru_maxrss` (KiB).
+pub fn process_rss_kib() -> f64 {
+    #[cfg(target_os = "macos")]
+    {
+        // SAFETY: `libc::proc_taskinfo` is a plain C struct; zero-init is valid.
+        let mut info: libc::proc_taskinfo = unsafe { std::mem::zeroed() };
+        let size = std::mem::size_of::<libc::proc_taskinfo>() as libc::c_int;
+        // SAFETY: `info` is live and `size` matches its exact byte size.
+        let written = unsafe {
+            libc::proc_pidinfo(
+                libc::getpid(),
+                libc::PROC_PIDTASKINFO,
+                0,
+                (&mut info as *mut libc::proc_taskinfo).cast(),
+                size,
+            )
+        };
+        let self_kib = if written == size {
+            info.pti_resident_size as f64 / 1024.0
+        } else {
+            rusage_maxrss_kib(libc::RUSAGE_SELF)
+        };
+        self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut self_kib = 0.0;
+        if let Ok(status) = std::fs::read_to_string("/proc/self/status") {
+            for line in status.lines() {
+                if let Some(rest) = line.strip_prefix("VmRSS:") {
+                    if let Some(val) = rest.split_whitespace().next() {
+                        if let Ok(kib) = val.parse::<f64>() {
+                            self_kib = kib;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if self_kib <= 0.0 {
+            self_kib = rusage_maxrss_kib(libc::RUSAGE_SELF);
+        }
+        self_kib + rusage_maxrss_kib(libc::RUSAGE_CHILDREN)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    {
+        0.0
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Degraded answers
 

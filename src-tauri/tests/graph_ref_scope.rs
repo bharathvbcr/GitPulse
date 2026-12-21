@@ -24,7 +24,7 @@ use std::process::Command;
 use tempfile::TempDir;
 use waylode_lib::analyzer::CommitFilter;
 use waylode_lib::commands::{assemble_commit_graph, GraphNotes};
-use waylode_lib::engine::GitReader;
+use waylode_lib::engine::{GitReader, HistoryWalkFilter};
 use waylode_lib::graph::{
     hidden_ref_warning, list_ref_decorations, list_ref_decorations_with_bounds,
     probe_hidden_history, RefKind, RefScope, RefScopeBounds,
@@ -397,7 +397,7 @@ fn solve_bounded(
         0,
         500,
         None,
-        None,
+        &HistoryWalkFilter::default(),
         RefScope::Named,
         listing.walk_refs.as_deref(),
     )

@@ -126,6 +126,13 @@ impl ExternalTool {
             Self::Manvi => PUBLIC_MANVI_GIT,
         }
     }
+
+    fn pinned_rev(self) -> &'static str {
+        match self {
+            Self::Devmap => env!("WAYLODE_DEVMAP_REV"),
+            Self::Manvi => env!("WAYLODE_MANVI_REV"),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -2948,8 +2955,18 @@ fn verify_manvi() -> VerifyReport {
     }
 }
 
-/// Clone the public source repo into `parent_dir/<Name>` and persist source_root.
+/// Clone the public source repo into `parent_dir/<Name>`, check out the pinned
+/// commit detached, and persist `source_root`.
 pub fn clone_source(tool: ExternalTool, parent_dir: &str) -> CloneSourceOutcome {
+    clone_source_from(tool, tool.public_git(), tool.pinned_rev(), parent_dir)
+}
+
+fn clone_source_from(
+    tool: ExternalTool,
+    url: &str,
+    pinned_rev: &str,
+    parent_dir: &str,
+) -> CloneSourceOutcome {
     let parent = PathBuf::from(parent_dir);
     if !parent.is_dir() {
         return CloneSourceOutcome {
@@ -2959,10 +2976,28 @@ pub fn clone_source(tool: ExternalTool, parent_dir: &str) -> CloneSourceOutcome 
             reason: Some(format!("{parent_dir} is not a directory")),
         };
     }
-    let url = tool.public_git();
+    if pinned_rev.is_empty() || pinned_rev.starts_with('-') {
+        return CloneSourceOutcome {
+            tool,
+            ok: false,
+            path: None,
+            reason: Some(format!("invalid pinned revision {pinned_rev:?}")),
+        };
+    }
     match crate::engine::git_writer::GitWriter::clone_repo(url, parent_dir) {
         Ok(cloned) => {
             let dest = PathBuf::from(&cloned);
+            if let Err(error) = git_cli::git_text(&dest, &["checkout", "--detach", pinned_rev]) {
+                return CloneSourceOutcome {
+                    tool,
+                    ok: false,
+                    path: Some(cloned),
+                    reason: Some(format!(
+                        "cloned repository, but failed to check out pinned commit {pinned_rev}: {}",
+                        error.into_message()
+                    )),
+                };
+            }
             match install_target(tool, &dest) {
                 Ok(_) => match tool_config::set_source_root(tool, &cloned) {
                     Ok(()) => CloneSourceOutcome {
@@ -4195,5 +4230,117 @@ printf '{{"ok":true,"protocol_version":{},"manifest_digest":"{}","results":[{{"n
         assert_eq!(devmap, DevcouncilInstallPreset::Devmap);
         assert_eq!(analysis, DevcouncilInstallPreset::Analysis);
         assert_eq!(serde_json::to_string(&analysis).unwrap(), "\"analysis\"");
+    }
+
+    fn init_two_commit_devcouncil_repo(origin: &Path) -> (String, String) {
+        fs::create_dir_all(origin.join("rust/devmap-cli")).unwrap();
+        fs::write(
+            origin.join("rust/devmap-cli/Cargo.toml"),
+            "[package]\nname = \"devmap-cli\"\nversion = \"0.2.5\"\n",
+        )
+        .unwrap();
+        let run_git = |args: &[&str]| -> String {
+            // Fully qualified: the module's `LockedSpawn` import is unix-only,
+            // and this fixture runs on every platform.
+            let out = crate::procguard::LockedSpawn::output_locked(
+                Command::new("git").args(args).current_dir(origin),
+            )
+            .expect("run git in fixture");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init"]);
+        run_git(&["config", "user.name", "Waylode Test"]);
+        run_git(&["config", "user.email", "test@waylode.local"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "pinned commit"]);
+        let pinned_sha = run_git(&["rev-parse", "HEAD"]);
+
+        fs::write(origin.join("floating-head.txt"), "ahead of pin\n").unwrap();
+        run_git(&["add", "floating-head.txt"]);
+        run_git(&["commit", "-m", "floating head"]);
+        let head_sha = run_git(&["rev-parse", "HEAD"]);
+        assert_ne!(pinned_sha, head_sha);
+        (pinned_sha, head_sha)
+    }
+
+    #[test]
+    fn clone_source_checks_out_pinned_commit_detached() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("origin/DevCouncil");
+        let (pinned_sha, _head_sha) = init_two_commit_devcouncil_repo(&origin);
+
+        let dest_parent = tmp.path().join("workspace");
+        fs::create_dir_all(&dest_parent).unwrap();
+        let cfg_path = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let outcome = clone_source_from(
+            ExternalTool::Devmap,
+            origin.to_str().unwrap(),
+            &pinned_sha,
+            dest_parent.to_str().unwrap(),
+        );
+        assert!(outcome.ok, "expected pinned clone to succeed: {outcome:?}");
+        let cloned_path = PathBuf::from(outcome.path.as_deref().expect("cloned path"));
+        let checked_out = git_cli::git_text(&cloned_path, &["rev-parse", "HEAD"])
+            .unwrap()
+            .trim()
+            .to_string();
+        assert_eq!(checked_out, pinned_sha);
+        assert!(
+            git_cli::git_text(&cloned_path, &["symbolic-ref", "-q", "HEAD"]).is_err(),
+            "HEAD must be detached at the pinned commit"
+        );
+        assert_eq!(
+            tool_config::saved_source_root(ExternalTool::Devmap).as_deref(),
+            Some(cloned_path.as_path())
+        );
+    }
+
+    #[test]
+    fn clone_source_fails_without_saving_source_root_when_pinned_commit_missing() {
+        let _lock = crate::harness::sidecar::test_serial();
+        let _cfg_env = crate::test_support::env::env_serial();
+        let tmp = TempDir::new().unwrap();
+        let origin = tmp.path().join("origin/DevCouncil");
+        let _ = init_two_commit_devcouncil_repo(&origin);
+
+        let dest_parent = tmp.path().join("workspace");
+        fs::create_dir_all(&dest_parent).unwrap();
+        let cfg_path = tmp.path().join("tools.json");
+        let _env = crate::test_support::env::bind_env(&_cfg_env)
+            .set(crate::tool_config::TOOL_CONFIG_ENV, &cfg_path)
+            .invalidating(crate::tool_config::invalidate_cache);
+
+        let missing_sha = "0".repeat(40);
+        let outcome = clone_source_from(
+            ExternalTool::Devmap,
+            origin.to_str().unwrap(),
+            &missing_sha,
+            dest_parent.to_str().unwrap(),
+        );
+        assert!(!outcome.ok, "missing pinned commit must fail: {outcome:?}");
+        assert!(
+            outcome
+                .reason
+                .as_deref()
+                .is_some_and(|r| r.contains(&missing_sha)),
+            "error should name the missing commit: {outcome:?}"
+        );
+        assert_eq!(
+            tool_config::saved_source_root(ExternalTool::Devmap),
+            None,
+            "failed checkout must not persist an unpinned source_root"
+        );
     }
 }

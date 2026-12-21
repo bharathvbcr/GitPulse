@@ -226,6 +226,31 @@ pub async fn cmd_github_pr_check_annotations(
     })
 }
 
+/// Fetches cached, bounded Actions job logs and extracted failed step headers
+/// for a GitHub Check Run via `PrCoordinator`. Read-only and ungated, with
+/// explicit `available: false` unavailable states.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_check_logs(
+    repo_path: String,
+    check_run_id: u64,
+    head_oid: String,
+) -> crate::github::CheckRunLogsReport {
+    let fallback_head = head_oid.clone();
+    off_thread(move || {
+        Ok::<_, String>(crate::github::fetch_check_run_logs_cached(
+            &repo_path,
+            check_run_id,
+            &head_oid,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| {
+        crate::github::CheckRunLogsReport::unavailable(check_run_id, fallback_head, e)
+    })
+}
+
 /// Local-first pull request preflight verification: checks working-tree
 /// cleanliness, `ci_local` git-native verification note, quarantined
 /// `git merge-tree` dry run against base, and failing GitHub checks.
@@ -256,25 +281,41 @@ pub async fn cmd_github_pr_order(
 
 /// Deterministic local-first PR and worktree triage (zero network calls).
 ///
-/// Combines local Git diff scope, cross-worktree collision risk, and DevMap
-/// blast radius, optionally consulting the local `qd` Unix socket when the
-/// user enabled `ask_on_pr_triage` in Lappi settings.
+/// Combines local Git diff scope, cross-worktree collision risk, local cross-PR
+/// stack overlap, and DevMap blast radius, optionally consulting the local `qd`
+/// Unix socket when the user enabled `ask_on_pr_triage` in Lappi settings.
 #[tauri::command(async)]
 pub async fn cmd_lappi_pr_triage(
     repo_path: String,
+    pr_number: Option<u64>,
     base_ref: Option<String>,
     head_ref: Option<String>,
+    head_oid: Option<String>,
     paths: Option<Vec<String>>,
 ) -> Result<crate::lappi::pr_triage::PrTriageReport, IpcError> {
     off_thread(move || {
         let req = crate::lappi::pr_triage::PrTriageRequest {
+            pr_number,
             base_ref: base_ref.as_deref(),
             head_ref: head_ref.as_deref(),
+            head_oid: head_oid.as_deref(),
             paths: paths.as_deref(),
         };
         crate::lappi::pr_triage::triage_pr(&repo_path, &req)
     })
     .await
+}
+
+/// Budgeted local-first batch PR triage for the pull request list (zero network calls).
+///
+/// Inspects only locally present refs and cached metadata, capping wall-clock
+/// duration and DevMap impact queries per call so the UI list never stalls.
+#[tauri::command(async)]
+pub async fn cmd_lappi_pr_triage_batch(
+    repo_path: String,
+    prs: Vec<crate::lappi::pr_triage::PrTriageBatchItemInput>,
+) -> Result<crate::lappi::pr_triage::PrTriageBatchReport, IpcError> {
+    off_thread(move || crate::lappi::pr_triage::triage_pr_batch(&repo_path, &prs)).await
 }
 
 /// Creates, reviews or merges a pull request through gh. Each is published
@@ -293,20 +334,44 @@ pub async fn cmd_github_pr_action(
             _ => None,
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
-        if let crate::github::PrAction::Merge {
-            number,
-            ref head_oid,
-            override_preflight,
-            ..
-        } = action
-        {
-            if !override_preflight {
-                crate::github::pr_preflight::verify_merge_preflight(&repo_path, number, head_oid)?;
+        let coordinator = crate::github::PrCoordinator::for_repo(&repo_path);
+        match action {
+            crate::github::PrAction::Create {
+                ref base,
+                draft,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_create_gate(
+                    &repo_path,
+                    base,
+                    draft,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
             }
+            crate::github::PrAction::Merge {
+                number,
+                ref head_oid,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_merge_gate(
+                    &repo_path,
+                    number,
+                    head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
+            }
+            crate::github::PrAction::Review { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;
         let output = crate::github::run_pr_action(&repo_path, &argv)?;
+        crate::lappi::pr_triage::record_pr_triage_outcome(&repo_path, &action);
         Ok(Guarded { policy, output })
     })
     .await

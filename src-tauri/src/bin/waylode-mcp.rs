@@ -1319,6 +1319,15 @@ fn main() {
         exit_reaping(run_one_shot(&args));
     }
 
+    #[cfg(feature = "research-watchdog")]
+    if waylode_lib::engine::research_watchdog::is_runtime_flag_enabled() {
+        log::info!(
+            target: "mcp",
+            "Study 008 opt-in research-watchdog active (collision_push={})",
+            waylode_lib::engine::research_watchdog::is_collision_push_enabled()
+        );
+    }
+
     let wire = Arc::new(Wire::new());
     let code = match serve(Arc::clone(&wire)) {
         Stop::EndOfInput => {

@@ -123,12 +123,25 @@ impl Drop for WatchSession {
     }
 }
 
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct WatcherState {
     /// Shared with each watch thread so it can reap its own session when the
     /// repository vanishes under it (audit D1). An Arc keeps that handoff
     /// cheap while every other caller keeps using `&WatcherState`.
     sessions: std::sync::Arc<Mutex<HashMap<String, WatchSession>>>,
+    /// Shared multiplexed watcher hub routing tab watches (and background scan
+    /// watches installed via [`scan_watch::install`]) onto 1 native stream per
+    /// shared parent directory.
+    mux: Arc<multiplexer::WorktreeWatchMultiplexer>,
+}
+
+impl Default for WatcherState {
+    fn default() -> Self {
+        Self {
+            sessions: std::sync::Arc::new(Mutex::new(HashMap::new())),
+            mux: multiplexer::WorktreeWatchMultiplexer::new(),
+        }
+    }
 }
 
 /// Diagnostic snapshot for one active repository watch session.
@@ -321,6 +334,18 @@ impl WatcherState {
     fn filter_for(&self, key: &str) -> Option<Arc<filter::EventFilter>> {
         let guard = self.lock_sessions().ok()?;
         guard.get(key)?.filter.clone()
+    }
+
+    /// Shared [`multiplexer::WorktreeWatchMultiplexer`] backing tab watches in
+    /// this state (and shared with background scan watches).
+    pub(crate) fn multiplexer(&self) -> Arc<multiplexer::WorktreeWatchMultiplexer> {
+        Arc::clone(&self.mux)
+    }
+
+    /// Number of active multiplexed native stream groups used by tab watches
+    /// in this state.
+    pub(crate) fn stream_count(&self) -> usize {
+        self.mux.tab_group_count()
     }
 
     /// Canonical paths of repositories currently watched in this app instance.
@@ -1768,7 +1793,8 @@ where
     };
     #[cfg(test)]
     eprintln!("watch setup {repo_path}: register native backend");
-    let mut watcher = RepoFileWatcher::watch_repo_scoped_with_priority(
+    let mut watcher = RepoFileWatcher::watch_repo_multiplexed(
+        &state.mux,
         &git_dir,
         worktree_root.as_deref(),
         common_dir.as_deref(),
@@ -7196,5 +7222,35 @@ mod tests {
             }
             assert_eq!(reads_of(reads), 4);
         });
+    }
+
+    #[test]
+    fn thirty_two_tab_watches_share_one_multiplexed_stream_leaving_scan_headroom() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let parent = temp.path().canonicalize().unwrap();
+        let state = WatcherState::default();
+
+        for i in 0..MAX_WATCHES {
+            let wt = parent.join(format!("tab-{i:02}"));
+            std::fs::create_dir_all(&wt).unwrap();
+            git_init(&wt, false);
+            start_watch_observed(&state, wt.to_string_lossy().into_owned(), |_| {}, |_| {})
+                .expect("start tab watch");
+        }
+
+        assert_eq!(state.watched_roots().len(), MAX_WATCHES);
+        assert_eq!(
+            state.stream_count(),
+            1,
+            "32 sibling tab watches must multiplex onto 1 native stream group"
+        );
+        assert!(
+            scan_watch::effective_cap(state.stream_count(), scan_watch::DEFAULT_COMBINED_WATCH_CAP)
+                > 0,
+            "scan-watch headroom must stay non-zero with 32 multiplexed tabs"
+        );
+
+        unwatch_all(&state).expect("unwatch all");
+        assert_eq!(state.stream_count(), 0);
     }
 }

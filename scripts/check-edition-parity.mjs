@@ -23,6 +23,7 @@
  *      with no stale entries.
  *   6. Every differing shared `src/**\/*.svelte` component is in `contracts/svelte-parity-allowlist.json`
  *      with no stale allowlist entries.
+ *   7. Sibling `distribution/install.sh` and `distribution/install.ps1` are byte-for-byte identical.
  *
  * Pass `--require-sibling` in CI so a missing sibling checkout fails closed
  * (`unverifiable`, exit 1) instead of reporting `absent` and exiting 0.
@@ -68,6 +69,10 @@ export const DC_STORE_WORKBENCH_REL = path.join(
   "workbench",
   "mod.rs",
 );
+export const INSTALLER_PARITY_RELS = Object.freeze([
+  path.join("distribution", "install.sh"),
+  path.join("distribution", "install.ps1"),
+]);
 
 /** @typedef {"match" | "stale" | "unverifiable" | "absent"} Verdict */
 /** @typedef {"primary" | "labs"} Mode */
@@ -652,9 +657,52 @@ export function checkLicenseBoundary(repoRoot, mode) {
 }
 
 /**
+ * Source namespaces where Labs-only consolidation under `labs/` is complete.
+ * Any Labs-only source file or directory left in these paths fails closed even
+ * if listed in `contracts/public-boundary-denylist.json`, preventing unbounded
+ * per-file denylist growth.
+ */
+export const LABS_ISOLATED_SOURCE_PREFIXES = Object.freeze([
+  "src-tauri/src/remote/",
+  "src-tauri/src/commands/",
+]);
+
+const LABS_SOURCE_EXTENSIONS = new Set([".rs", ".ts", ".tsx", ".mts", ".js", ".mjs", ".svelte"]);
+const ALLOWED_TOP_LEVEL_SRC_TAURI_DIRS = new Set(["primary_stubs"]);
+
+/**
+ * Returns true if a Labs-only path (from `computeLabsOnlyPaths`) violates the
+ * `labs/` namespace boundary by introducing proprietary source code or crates
+ * outside `labs/`.
+ * @param {string} rel
+ * @returns {boolean}
+ */
+export function isForbiddenLabsPathOutsideNamespace(rel) {
+  if (rel === "labs" || rel.startsWith("labs/")) return false;
+  if (LABS_ISOLATED_SOURCE_PREFIXES.some((prefix) => rel.startsWith(prefix))) {
+    const ext = path.extname(rel);
+    return ext === "" || LABS_SOURCE_EXTENSIONS.has(ext);
+  }
+  // Any Labs-only top-level crate under `crates/<name>` must live under `labs/crates/`.
+  if (/^crates\/[^/]+$/.test(rel)) return true;
+  // Any Labs-only top-level module directory under `src-tauri/src/<name>` (other than
+  // `primary_stubs`) or `src/lib/<name>` must live under `labs/`.
+  const rustDirMatch = /^src-tauri\/src\/([^/]+)$/.exec(rel);
+  if (rustDirMatch && path.extname(rustDirMatch[1]) === "" && !ALLOWED_TOP_LEVEL_SRC_TAURI_DIRS.has(rustDirMatch[1])) {
+    return true;
+  }
+  const tsDirMatch = /^src\/lib\/([^/]+)$/.exec(rel);
+  if (tsDirMatch && path.extname(tsDirMatch[1]) === "") {
+    return true;
+  }
+  return false;
+}
+
+/**
  * Verifies in `--mode labs` that every Labs-only path in `repoRoot` (relative to
- * `siblingRoot`) is covered by `contracts/public-boundary-denylist.json` and that
- * the denylist contains no stale (nonexistent in Labs or present in Primary) entries.
+ * `siblingRoot`) is covered by `contracts/public-boundary-denylist.json`, that
+ * no Labs-only source files or crates escape outside `labs/` in consolidated
+ * namespaces, and that the denylist contains no stale entries.
  * @param {string} repoRoot
  * @param {string | null} siblingRoot
  * @param {{ requireSibling?: boolean }} [opts]
@@ -692,8 +740,10 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
   }
 
   const expected = computeLabsOnlyPaths(repoRoot, siblingRoot);
+  const outsideLabs = expected.filter((rel) => isForbiddenLabsPathOutsideNamespace(rel));
+  const outsideLabsSet = new Set(outsideLabs);
   const uncovered = expected.filter(
-    (rel) => !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
+    (rel) => !outsideLabsSet.has(rel) && !denied.some((entry) => rel === entry || rel.startsWith(`${entry}/`)),
   );
   /** @type {string[]} */
   const stale = [];
@@ -711,9 +761,14 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
     }
   }
 
-  if (uncovered.length > 0 || stale.length > 0) {
+  if (outsideLabs.length > 0 || uncovered.length > 0 || stale.length > 0) {
     /** @type {string[]} */
     const parts = [];
+    if (outsideLabs.length > 0) {
+      parts.push(
+        `Labs-only source files outside labs/ (${outsideLabs.length}; move under labs/ instead of growing denylist): ${outsideLabs.slice(0, 5).join(", ")}`,
+      );
+    }
     if (uncovered.length > 0) {
       parts.push(`unlisted Labs-only paths (${uncovered.length}): ${uncovered.slice(0, 5).join(", ")}`);
     }
@@ -725,7 +780,7 @@ export function checkLabsDenylistCoverage(repoRoot, siblingRoot, opts = {}) {
   return {
     reader,
     verdict: "match",
-    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 stale)`,
+    detail: `${denied.length} denylisted paths cover all ${expected.length} Labs-only paths (0 outside labs/, 0 stale)`,
   };
 }
 
@@ -971,6 +1026,70 @@ export function checkSiblingContractParity(repoRoot, siblingRoot, opts = {}) {
     };
   }
   return { reader, verdict: "match", detail: `identical to ${theirs}` };
+}
+
+/**
+ * Checks sibling repo `distribution/install.sh` and `distribution/install.ps1`
+ * byte-for-byte parity so channel-resolution or security updates cannot drift
+ * between `GitPulse` and `GitPulse-labs`.
+ * @param {string} repoRoot
+ * @param {string | null} siblingRoot
+ * @param {{ requireSibling?: boolean }} [opts]
+ * @returns {Row}
+ */
+export function checkSiblingInstallerParity(repoRoot, siblingRoot, opts = {}) {
+  const reader = "Sibling distribution/install.{sh,ps1}";
+  if (siblingRoot === null) {
+    if (opts.requireSibling) {
+      return {
+        reader,
+        verdict: "unverifiable",
+        detail: "sibling repository checkout required (--require-sibling) but not found",
+      };
+    }
+    return { reader, verdict: "absent", detail: "sibling repository checkout not present" };
+  }
+  /** @type {string[]} */
+  const missing = [];
+  /** @type {string[]} */
+  const diffs = [];
+  for (const rel of INSTALLER_PARITY_RELS) {
+    const posixRel = rel.replace(/\\/g, "/");
+    const ours = path.join(repoRoot, rel);
+    const theirs = path.join(siblingRoot, rel);
+    if (!existsSync(ours)) {
+      missing.push(`${posixRel} (local)`);
+      continue;
+    }
+    if (!existsSync(theirs)) {
+      missing.push(`${posixRel} (sibling)`);
+      continue;
+    }
+    const ourBytes = readFileSync(ours);
+    const theirBytes = readFileSync(theirs);
+    if (!ourBytes.equals(theirBytes)) {
+      diffs.push(`${posixRel} (${sha256Hex(ourBytes).slice(0, 12)} vs ${sha256Hex(theirBytes).slice(0, 12)})`);
+    }
+  }
+  if (missing.length > 0) {
+    return {
+      reader,
+      verdict: "unverifiable",
+      detail: `missing installer file(s): ${missing.join(", ")}`,
+    };
+  }
+  if (diffs.length > 0) {
+    return {
+      reader,
+      verdict: "stale",
+      detail: `differs from ${siblingRoot}: ${diffs.join("; ")}`,
+    };
+  }
+  return {
+    reader,
+    verdict: "match",
+    detail: `${INSTALLER_PARITY_RELS.length} installer scripts identical to ${siblingRoot}`,
+  };
 }
 
 /**
@@ -1257,6 +1376,7 @@ export function collect(opts = {}) {
     if (explicitSibling || requireSibling) {
       rows.push(checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }));
       rows.push(checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }));
+      rows.push(checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }));
     }
     return { mode, requireSibling, repoRoot, siblingRoot, rows };
   }
@@ -1270,6 +1390,7 @@ export function collect(opts = {}) {
     checkSiblingContractParity(repoRoot, siblingRoot, { requireSibling }),
     checkLabsDenylistCoverage(repoRoot, siblingRoot, { requireSibling }),
     checkSiblingDcStoreParity(repoRoot, siblingRoot, { requireSibling }),
+    checkSiblingInstallerParity(repoRoot, siblingRoot, { requireSibling }),
     checkSharedSvelteParity(repoRoot, siblingRoot, { requireSibling }),
   ];
   return { mode, requireSibling, repoRoot, siblingRoot, rows };

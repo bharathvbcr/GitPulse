@@ -40,14 +40,28 @@ const GITHUB = {
 
 function answers(github: unknown) {
   return {
-    cmd_task_view: { available: true, store_path: "", error: "", leases: [] },
-    cmd_list_worktrees: [],
+    cmd_work_snapshot: {
+      tasks: { ok: true, value: { available: true, store_path: "", error: "", leases: [] }, error: null },
+      worktrees: { ok: true, value: [], error: null },
+      operations: { ok: true, value: { by_path: {}, failed: 0, first_error: null, total_candidates: 0, probed: 0, truncated: false }, error: null },
+      bindings: { ok: true, value: { by_path: {}, failed: 0, first_error: null, total_worktrees: 0, looked_up: 0, truncated: false }, error: null },
+      scopes: { ok: true, value: { items: [], total_task_ids: 0, requested: 0, truncated: false }, error: null },
+      ledger: { ok: true, value: [], error: null },
+      grants: { ok: true, value: { available: true, path: "", grants: [], error: "" }, error: null },
+      truncation: {
+        operations_truncated: false,
+        operations_probed: 0,
+        operations_total: 0,
+        bindings_truncated: false,
+        bindings_looked_up: 0,
+        bindings_total: 0,
+        titles_truncated: false,
+        titles_loaded: 0,
+        titles_total: 0,
+        ledger_limit: 500,
+      },
+    },
     cmd_github_context: github,
-    cmd_ledger_tail: [],
-    cmd_grants_view: { available: true, path: "", grants: [], error: "" },
-    cmd_worktree_task: null,
-    cmd_repo_operation: null,
-    cmd_task_scopes: [],
   };
 }
 

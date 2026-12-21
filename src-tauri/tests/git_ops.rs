@@ -3329,8 +3329,9 @@ fn a_tag_and_a_branch_survive_a_create_then_delete_round_trip() {
     let head = git_lines(repo.dir.path(), &["rev-parse", "HEAD"]).remove(0);
     let path = repo.path_str();
 
-    GitWriter::create_tag(&path, "light", Some(&head), None).expect("lightweight tag");
-    GitWriter::create_tag(&path, "noted", None, Some("a message")).expect("annotated tag");
+    GitWriter::create_tag(&path, "light", Some(&head), None, false, None).expect("lightweight tag");
+    GitWriter::create_tag(&path, "noted", None, Some("a message"), false, None)
+        .expect("annotated tag");
     GitWriter::create_branch(&path, "topic", Some("HEAD")).expect("branch");
     assert_eq!(tags_of(repo.dir.path()), ["light", "noted"]);
     assert_eq!(
@@ -3353,7 +3354,8 @@ fn a_tag_and_a_branch_survive_a_create_then_delete_round_trip() {
     );
 
     // The names are free again.
-    GitWriter::create_tag(&path, "light", Some(&head), None).expect("recreate the tag");
+    GitWriter::create_tag(&path, "light", Some(&head), None, false, None)
+        .expect("recreate the tag");
     assert_eq!(tags_of(repo.dir.path()), ["light"]);
 }
 

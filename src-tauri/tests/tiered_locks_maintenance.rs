@@ -117,6 +117,7 @@ fn linked_worktrees_stage_and_commit_concurrently_while_common_lock_is_held() {
                 &format!("agent {i} commit"),
                 false,
                 SecretPolicy::Enforce,
+                false,
             )
             .expect("commit while common lock is held");
         }));

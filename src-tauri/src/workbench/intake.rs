@@ -514,6 +514,41 @@ pub(crate) fn declared_paths(repo_path: &str, task_id: &str, description: &str) 
     planned_paths(description)
 }
 
+/// The symbols a run declares claims for: `TaskScope.planned_symbols` and
+/// `TaskScope.agent_appended_symbols` when DevCouncil's store has them.
+/// Deduplicated and capped at 64 entries.
+pub(crate) fn declared_symbols(repo_path: &str, task_id: &str) -> Vec<String> {
+    let scope = crate::ledger::bindings::repository_address(repo_path)
+        .map_err(|error| error.to_string())
+        .and_then(|address| crate::tasks::scopes(&address.anchor, &[task_id.to_string()]));
+    match scope {
+        Ok(found) => {
+            let mut symbols = Vec::new();
+            for scope in found {
+                for raw in scope
+                    .planned_symbols
+                    .iter()
+                    .chain(&scope.agent_appended_symbols)
+                {
+                    let trimmed = raw.trim();
+                    if !trimmed.is_empty() && !symbols.iter().any(|existing| existing == trimmed) {
+                        symbols.push(trimmed.to_string());
+                    }
+                }
+            }
+            symbols.truncate(64);
+            symbols
+        }
+        Err(error) => {
+            log::warn!(
+                target: "workbench",
+                "the structured symbol scope of {task_id} could not be read ({error}); proceeding without declared symbols"
+            );
+            Vec::new()
+        }
+    }
+}
+
 /// `YYYY-MM-DD` (placed at 12:00 UTC, which is that calendar day in every
 /// time zone from UTC−11 to UTC+11), or Unix seconds.
 pub(crate) fn parse_due(raw: Option<&str>) -> Result<Option<i64>, String> {

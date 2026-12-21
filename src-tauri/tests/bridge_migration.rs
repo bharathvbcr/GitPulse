@@ -4,10 +4,13 @@
 mod common;
 
 use std::fs;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use waylode_lib::desktop::bridge_migration::{
-    classify_codesign_authority, write_bridge_receipt, KeychainProbeOutcome, MIGRATION_STATE_FILE,
-    UNIFIED_WAYLODE_DOWNLOAD_URL,
+    classify_codesign_authority, run_bridge_handoff_in, write_bridge_receipt, KeychainProbeOutcome,
+    KNOWN_KEYCHAIN_SERVICES, MIGRATION_STATE_FILE, UNIFIED_WAYLODE_DOWNLOAD_URL,
 };
+use waylode_lib::startup::{run_deferred_startup, PreWebViewCounters, StartupPhases};
 
 #[test]
 fn bridge_receipt_writes_0600_preserves_config_is_replay_safe_and_refuses_symlinks() {
@@ -103,4 +106,105 @@ fn classifies_codesign_authority_for_adhoc_vs_developer_id() {
         "developer-id"
     );
     assert_eq!(classify_codesign_authority(""), "unknown");
+}
+
+#[test]
+fn warm_launch_skips_detect_signing_mode_when_receipt_exists() {
+    let dir = tempfile::tempdir().unwrap();
+    let config_dir = dir.path();
+    fs::write(config_dir.join("ui.json"), r#"{"theme":"midnight"}"#).unwrap();
+
+    let signing_calls = AtomicUsize::new(0);
+    let probe_calls = AtomicUsize::new(0);
+
+    let first = run_bridge_handoff_in(
+        config_dir,
+        "0.2.0-beta.2",
+        || {
+            signing_calls.fetch_add(1, Ordering::SeqCst);
+            "ad-hoc"
+        },
+        &|_| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            KeychainProbeOutcome::NotFound
+        },
+    )
+    .expect("first-launch handoff should succeed");
+
+    assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        KNOWN_KEYCHAIN_SERVICES.len()
+    );
+
+    let warm = run_bridge_handoff_in(
+        config_dir,
+        "0.2.0-beta.2",
+        || {
+            signing_calls.fetch_add(1, Ordering::SeqCst);
+            "developer-id"
+        },
+        &|_| {
+            probe_calls.fetch_add(1, Ordering::SeqCst);
+            KeychainProbeOutcome::Readable
+        },
+    )
+    .expect("warm-launch handoff should succeed");
+
+    assert_eq!(signing_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        probe_calls.load(Ordering::SeqCst),
+        KNOWN_KEYCHAIN_SERVICES.len()
+    );
+    assert_eq!(warm, first);
+}
+
+#[test]
+fn deferred_startup_defers_bridge_handoff_after_window_creation() {
+    let bridge_ran = Arc::new(AtomicUsize::new(0));
+    let window_built = Arc::new(AtomicBool::new(false));
+    let done = Arc::new((Mutex::new(0usize), Condvar::new()));
+
+    let mark_done = |done: &Arc<(Mutex<usize>, Condvar)>| {
+        let (lock, cvar) = &**done;
+        let mut count = lock.lock().unwrap();
+        *count += 1;
+        cvar.notify_all();
+    };
+
+    let b_c = Arc::clone(&bridge_ran);
+    let win_c = Arc::clone(&window_built);
+    let d1 = Arc::clone(&done);
+    let d2 = Arc::clone(&done);
+    let d3 = Arc::clone(&done);
+    let d4 = Arc::clone(&done);
+    let d5 = Arc::clone(&done);
+
+    let mut observed = PreWebViewCounters::default();
+    let pre = run_deferred_startup(StartupPhases {
+        load_mods: move || mark_done(&d1),
+        arm_trust_barrier: || {},
+        migrate_trust: move || mark_done(&d2),
+        apply_agy_plugin: move || mark_done(&d3),
+        start_mod_watcher: move || mark_done(&d4),
+        run_bridge_handoff: move || {
+            b_c.fetch_add(1, Ordering::SeqCst);
+            mark_done(&d5);
+        },
+        build_main_window: || {
+            observed.bridge_handoff_sync = bridge_ran.load(Ordering::SeqCst);
+            win_c.store(true, Ordering::SeqCst);
+        },
+    });
+
+    assert!(window_built.load(Ordering::SeqCst));
+    assert_eq!(pre.bridge_handoff_sync, 0);
+    assert_eq!(observed.bridge_handoff_sync, 0);
+
+    let (lock, cvar) = &*done;
+    let mut count = lock.lock().unwrap();
+    while *count < 5 {
+        count = cvar.wait(count).unwrap();
+    }
+    assert_eq!(bridge_ran.load(Ordering::SeqCst), 1);
 }

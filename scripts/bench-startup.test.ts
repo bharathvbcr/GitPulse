@@ -29,8 +29,12 @@ describe("bench-startup", () => {
     expect(report.schema).toBe(1);
     expect(report.methodology.interleaved_ab).toBe(true);
     expect(report.methodology.noise_floor_ns).toBe(50_000);
+    expect(report.methodology.min_delta_ns).toBe(10_000_000);
+    expect(report.methodology.warm_speedup_pct).toBe(40);
     expect(report.rows["startup cold"].spread_ns).toBe(6_000_000);
     expect(report.rows["startup warm"].metrics.noise_floor_ns).toBe(50_000);
+    expect(report.rows["startup warm"].metrics.min_delta_ns).toBe(10_000_000);
+    expect(report.rows["startup warm"].metrics.warm_speedup_pct).toBe(40);
   });
 
   it("parses --smoke and --mode flags", () => {

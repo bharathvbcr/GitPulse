@@ -70,9 +70,9 @@ describe("CommitComposer", () => {
   // commits the staged files without amending; Shift adds the unstaged files
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
-  it("passes the amend choice through the staged-only commit", () => {
+  it("passes the amend and skip-hooks choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets)");
+    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -88,7 +88,7 @@ describe("CommitComposer", () => {
     expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets)");
+    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");
@@ -267,5 +267,55 @@ describe("CommitComposer", () => {
       expect(effect).not.toContain("$repoStore");
     }
     expect(effects[1]).toContain("getImpactLayeredMany(repo");
+  });
+
+  it("allows empty messages when amending and guards trailer-only amend drafts", () => {
+    expect(source).toContain("(!commitMessage.trim() && !isAmending)");
+    expect(source).toContain("if (!message && !isAmending) return;");
+    expect(source).toContain("isTrailerOnlyAmend");
+    expect(source).toContain("Keep existing message (--no-edit), or type a new message");
+    expect(source).toContain('data-testid="amend-no-edit-hint"');
+    expect(source).toContain('data-testid="amend-trailer-only-warning"');
+  });
+
+  it("renders a non-sticky Skip hooks toggle with a --no-verify warning badge and resets on success or repo switch", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain("Skip hooks");
+    expect(body).toContain('aria-label="Skip Git hooks (--no-verify)"');
+    expect(body).not.toContain('data-testid="skip-hooks-badge"');
+
+    expect(source).toContain("let skipHooks = $state(false);");
+    expect(source).toContain('data-testid="skip-hooks-badge"');
+    expect(source).toContain("text-warn");
+
+    const tabScopeBlock = source.slice(
+      source.indexOf("const tabScope = repoScope("),
+      source.indexOf("async function generateMessage()"),
+    );
+    expect(tabScopeBlock).toContain("skipHooks = false;");
+
+    const finishCommitBlock = source.slice(
+      source.indexOf("async function finishCommit("),
+      source.indexOf("async function handleCommit("),
+    );
+    const errorBranchEnd = finishCommitBlock.indexOf("return;");
+    expect(finishCommitBlock.indexOf("skipHooks = false;")).toBeGreaterThan(errorBranchEnd);
+  });
+
+  it("renders a Co-authors picker trigger backed by recent repository authors and validated custom input", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain("Co-authors");
+    expect(body).toContain('data-testid="co-authors-toggle"');
+    expect(source).toContain("loadCoAuthorsPopover");
+
+    const popoverSource = readFileSync(
+      join(dirname(fileURLToPath(import.meta.url)), "CoAuthorsPopover.svelte"),
+      "utf8",
+    );
+    expect(popoverSource).toContain("extractRecentCoAuthors($graphStore.commits)");
+    expect(popoverSource).toContain("parseCoAuthorInput(customCoAuthor)");
+    expect(popoverSource).toContain("appendCoAuthorTrailer(");
+    expect(popoverSource).toContain('data-testid="co-authors-popover"');
+    expect(popoverSource).toContain('data-testid="co-author-custom-input"');
   });
 });

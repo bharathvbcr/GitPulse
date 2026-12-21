@@ -414,6 +414,7 @@ export interface WorktreeMergeBatchOutcome {
   held_reason: HeldReason | null;
   plan_batch_index?: number | null;
   plan_degraded_reason?: string | null;
+  proposal_ref?: string | null;
 }
 
 export interface WorktreeMergeBatchResult {
@@ -424,6 +425,59 @@ export interface WorktreeMergeBatchResult {
   plan_applied?: boolean;
   plan_degraded_reason?: string | null;
   outcomes: WorktreeMergeBatchOutcome[];
+}
+
+export interface MergeQueueCompatibleBatch {
+  batch_index: number;
+  targets: string[];
+  max_risk_score: number;
+  total_risk_score: number;
+}
+
+export interface MergeQueueTargetRisk {
+  target: string;
+  merge_base: string | null;
+  risk_score: number;
+  risk_tier: string;
+  blast_radius: number;
+  conflict_degree: number;
+  touched_symbols: number;
+  hot_file_overlap: number;
+  batch_index: number;
+  rank: number;
+}
+
+export interface MergeQueuePlanReport {
+  status: string;
+  verified: boolean;
+  csr_graph_available: boolean;
+  csr_generation: number | null;
+  base_head_sha: string | null;
+  degraded_reason: string | null;
+  diagnostic_note?: string | null;
+  has_conflicts: boolean | null;
+  targets_requested: number;
+  targets_analyzed: number;
+  truncated?: boolean;
+  targets: MergeQueueTargetRisk[];
+  recommended_order: string[];
+  compatible_batches: MergeQueueCompatibleBatch[];
+  experimental_semantic_conflict_status?: string | null;
+}
+
+/** Previews compatible merge batches and recommended landing order without mutating refs. */
+export async function planWorktreeMergeQueue(
+  repoPath: string,
+  targetBranch: string | null,
+  targets: string[],
+  budgetMs?: number | null,
+): Promise<MergeQueuePlanReport> {
+  return invoke<MergeQueuePlanReport>("cmd_worktree_merge_queue_plan", {
+    repoPath,
+    targetBranch,
+    targets,
+    budgetMs: budgetMs ?? null,
+  });
 }
 
 export type VerifiedBatchLaneInput = { run: AttemptRef; expectedHead: string; taskId?: string };

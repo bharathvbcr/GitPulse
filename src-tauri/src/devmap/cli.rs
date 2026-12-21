@@ -447,6 +447,32 @@ pub(crate) fn bind_test_binary(path: impl Into<String>) -> TestBinaryBinding {
     TestBinaryBinding(serial)
 }
 
+/// Guard that installs a test devmap binary override without holding
+/// `env_serial()`, for tests that dispatch to background worker threads (such
+/// as the Land Queue worker) which themselves acquire `env_serial()` via the
+/// policy sidecar.
+#[cfg(test)]
+pub(crate) struct TestBinaryOverrideGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+#[cfg(test)]
+impl Drop for TestBinaryOverrideGuard {
+    fn drop(&mut self) {
+        set_test_binary(None);
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn bind_test_binary_for_worker(path: impl Into<String>) -> TestBinaryOverrideGuard {
+    static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let lock = LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    set_test_binary(Some(path.into()));
+    TestBinaryOverrideGuard { _lock: lock }
+}
+
 /// Binds the devmap binary the product itself resolves, for tests that need a
 /// real index build. It resolves with the serial already held: no other test
 /// can have a stub bound then, so the answer is never another test's fake, and
@@ -1246,6 +1272,57 @@ pub fn refresh(repo_path: &str) -> Result<BuildOutcome, String> {
 /// `delta.sqlite` (`devmap seed --sync-delta --json`) using real Tree-sitter.
 pub fn sync_stacked_delta(repo_path: &str) -> Result<BuildOutcome, String> {
     spawn_build(repo_path, SYNC_DELTA_ARGS)
+}
+
+/// Extract symbols for a single file inside an already-isolated temporary
+/// directory by running the local `devmap` CLI (`devmap build --json`) under a
+/// strict `deadline`.
+///
+/// The caller owns and cleans up `isolated_dir`. This helper never touches any
+/// repository's `.git`, working tree, or `.devmap` store.
+pub(crate) fn extract_file_symbols_in_dir(
+    isolated_dir: &Path,
+    rel_path: &str,
+    content_hash: u64,
+    deadline: Duration,
+) -> Result<Vec<devmap_store::StoredSymbol>, String> {
+    let binary = resolve_binary()?;
+    let run = run_devmap(
+        &binary,
+        isolated_dir,
+        INCREMENTAL_BUILD_ARGS,
+        None,
+        deadline,
+    )
+    .map_err(|e| e.into_message())?;
+    if !run.success {
+        let stdout = bytes_to_string(run.stdout);
+        let stderr = bytes_to_string(run.stderr);
+        return Err(failure_detail(
+            &stdout,
+            &stderr,
+            format!("devmap build exited {}", run.status_code),
+        ));
+    }
+    let db_path = devmap_extract::paths::store_path(isolated_dir);
+    if !db_path.is_file() {
+        return Err("devmap build did not produce a local store in the isolated directory".into());
+    }
+    let store = devmap_store::Store::open(&db_path)
+        .map_err(|e| format!("failed to open isolated devmap store: {e}"))?;
+    if let Some(rows) = store
+        .symbols_for_file_by_content_hash(rel_path, content_hash)
+        .map_err(|e| format!("failed to query isolated devmap symbols by hash: {e}"))?
+    {
+        return Ok(rows);
+    }
+    if let Some(page) = store
+        .latest_symbols_for_file(rel_path)
+        .map_err(|e| format!("failed to query isolated devmap latest symbols: {e}"))?
+    {
+        return Ok(page.rows);
+    }
+    Ok(Vec::new())
 }
 
 /// Installation health `devmap doctor --json` already measures and GitPulse

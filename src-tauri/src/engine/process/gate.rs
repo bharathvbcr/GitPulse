@@ -640,6 +640,14 @@ pub(crate) fn load_warning() -> Option<String> {
     })
 }
 
+/// Returns `true` when the host load governor is shedding either `Background`
+/// or `Reactive` work, reading through [`pressure_refusal`] so `sysload::shed`
+/// stays single-owned in the spawn gate.
+pub(crate) fn is_shedding() -> bool {
+    pressure_refusal(Admission::Background).is_some()
+        || pressure_refusal(Admission::Reactive).is_some()
+}
+
 /// Why a background spawn made now, under the disk remedy's relief, would be
 /// refused for pressure (the end of a sentence), or `None` when it would not.
 /// For a caller that must decide before it starts work: it asks the gate's own

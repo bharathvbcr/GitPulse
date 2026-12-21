@@ -53,6 +53,183 @@ impl Resolver {
             .unwrap_or_default()
     }
 
+    /// Whether `prefix` is a plausible domain-qualified Go module path: at
+    /// least two non-empty path segments, no whitespace or traversal segments,
+    /// and a dot in the first segment (excluding stdlib packages like `fmt` or
+    /// `net/http`).
+    fn is_domain_qualified_go_prefix(prefix: &str) -> bool {
+        let mut count = 0usize;
+        for (idx, seg) in prefix.split('/').enumerate() {
+            if seg.is_empty() || seg == "." || seg == ".." || seg.chars().any(char::is_whitespace) {
+                return false;
+            }
+            if idx == 0 && (!seg.contains('.') || seg.starts_with('.') || seg.ends_with('.')) {
+                return false;
+            }
+            count += 1;
+        }
+        count >= 2
+    }
+
+    /// The package identifier implied by the trailing segment of a Go import
+    /// path, ignoring a major-version suffix such as `/v2`.
+    fn go_import_trailing_package(spec: &str) -> Option<&str> {
+        let mut parts = spec.rsplit('/').filter(|part| !part.is_empty());
+        let last = parts.next()?;
+        if last.len() > 1 && last.starts_with('v') && last[1..].chars().all(|c| c.is_ascii_digit())
+        {
+            parts.next().or(Some(last))
+        } else {
+            Some(last)
+        }
+    }
+
+    /// The single importable (non-`main`) Go package name declared by `dir`.
+    fn go_dir_package_name(&self, dir: &str) -> Option<String> {
+        let mut package: Option<&str> = None;
+        for file in self.go_files_in_dir(dir) {
+            let pkg = self.go_package_by_file.get(&file)?;
+            if pkg.is_empty() || pkg == "main" {
+                return None;
+            }
+            match package {
+                None => package = Some(pkg.as_str()),
+                Some(existing) if existing == pkg => {}
+                Some(_) => return None,
+            }
+        }
+        package.map(str::to_string)
+    }
+
+    /// Synthesize a root `GoModule` when no `go.mod` was supplied, using shared
+    /// intra-repository import prefixes derived exclusively from persisted
+    /// extraction data (`imports`, `file_path`, `language`, and `go_package`).
+    ///
+    /// Never reads `Extraction.source_code` (which durable persistence strips),
+    /// so cold builds and warm builds over reused extractions always infer the
+    /// exact same module. Skipped completely whenever `self.go_modules` is
+    /// non-empty so `go.mod` remains the single source of truth.
+    pub(super) fn infer_synthetic_go_module(&self, extractions: &[Extraction]) -> Option<GoModule> {
+        if !self.go_modules.is_empty() {
+            return None;
+        }
+        let mut valid_dirs: BTreeMap<String, String> = BTreeMap::new();
+        for dir in self.go_package_dirs() {
+            if dir == "vendor" || dir.starts_with("vendor/") {
+                continue;
+            }
+            if let Some(pkg) = self.go_dir_package_name(&dir) {
+                valid_dirs.insert(dir, pkg);
+            }
+        }
+        if valid_dirs.is_empty() {
+            return None;
+        }
+
+        // Shared intra-repository import prefixes whose suffixes uniquely match
+        // local Go package directories (root or subpackages).
+        let root_pkg = valid_dirs.get(".").map(String::as_str);
+        #[derive(Default)]
+        struct PrefixVotes {
+            importing_files: BTreeSet<String>,
+            matched_dirs: BTreeSet<String>,
+            has_deep_match: bool,
+        }
+        let mut candidates: BTreeMap<String, PrefixVotes> = BTreeMap::new();
+        for ext in extractions {
+            if ext.language != "go" {
+                continue;
+            }
+            for imp in &ext.imports {
+                let spec = imp.module_specifier.trim_matches('"').trim();
+                if spec.is_empty()
+                    || spec == "C"
+                    || !Self::is_domain_qualified_go_prefix(spec)
+                    || !self.go_files_in_dir(&format!("vendor/{spec}")).is_empty()
+                {
+                    continue;
+                }
+                let mut best_len: Option<usize> = None;
+                let mut best_matches: Vec<(&str, String)> = Vec::new();
+                for (dir, pkg) in &valid_dirs {
+                    let matched = if dir == "." {
+                        (Self::go_import_trailing_package(spec) == Some(pkg.as_str()))
+                            .then(|| (0usize, spec.to_string()))
+                    } else if let Some(prefix) = spec.strip_suffix(&format!("/{dir}")) {
+                        (Self::is_domain_qualified_go_prefix(prefix)
+                            && Self::go_import_trailing_package(spec) == Some(pkg.as_str()))
+                        .then(|| (dir.len(), prefix.to_string()))
+                    } else {
+                        None
+                    };
+                    let Some((match_len, prefix)) = matched else {
+                        continue;
+                    };
+                    match best_len {
+                        None => {
+                            best_len = Some(match_len);
+                            best_matches.push((dir.as_str(), prefix));
+                        }
+                        Some(current) if match_len > current => {
+                            best_len = Some(match_len);
+                            best_matches.clear();
+                            best_matches.push((dir.as_str(), prefix));
+                        }
+                        Some(current) if match_len == current => {
+                            best_matches.push((dir.as_str(), prefix));
+                        }
+                        Some(_) => {}
+                    }
+                }
+                if best_matches.len() != 1 {
+                    continue;
+                }
+                let (dir, prefix) = best_matches.pop().unwrap();
+                let entry = candidates.entry(prefix).or_default();
+                entry.importing_files.insert(ext.file_path.clone());
+                entry.matched_dirs.insert(dir.to_string());
+                if dir != "." && dir.contains('/') {
+                    entry.has_deep_match = true;
+                }
+            }
+        }
+
+        let mut eligible: Vec<((usize, bool, usize), String)> = candidates
+            .into_iter()
+            .filter_map(|(prefix, votes)| {
+                if votes.importing_files.len() < 2 {
+                    return None;
+                }
+                let matches_root_pkg = root_pkg
+                    .is_some_and(|pkg| Self::go_import_trailing_package(&prefix) == Some(pkg));
+                if votes.matched_dirs.len() < 2 && !matches_root_pkg && !votes.has_deep_match {
+                    return None;
+                }
+                Some((
+                    (
+                        votes.matched_dirs.len(),
+                        matches_root_pkg,
+                        votes.importing_files.len(),
+                    ),
+                    prefix,
+                ))
+            })
+            .collect();
+        eligible.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        let (best_score, best_prefix) = eligible.first()?;
+        if eligible
+            .get(1)
+            .is_some_and(|(second_score, _)| second_score == best_score)
+        {
+            return None;
+        }
+        Some(GoModule {
+            prefix: best_prefix.clone(),
+            dir: String::new(),
+            replaces: Vec::new(),
+        })
+    }
+
     pub(super) fn apply_go_replace(&self, spec: &str) -> Option<(String, Option<String>)> {
         let mut best: Option<(&GoModule, &(String, String))> = None;
         for module in &self.go_modules {
