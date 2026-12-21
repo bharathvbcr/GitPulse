@@ -1,0 +1,163 @@
+{
+  "schema_version": 1,
+  "description": "Canonical companion-binary compatibility verification golden vectors owned by DevCouncil. DevCouncil (dc-compat), Manvi (Go embedded verifier), and GitPulse (Rust embedded verifier) must produce identical accept/reject verdicts for every vector.",
+  "vectors": [
+    {
+      "id": "devmap_compatible",
+      "binary": "devmap",
+      "exit_code": 0,
+      "stdout": "{\"version\":\"0.2.5\",\"expected_schema_version\":45,\"code_graph_schema_version\":2,\"csr_graph_version\":2,\"extraction_schema_version\":\"146\",\"resolution_reuse_epoch\":\"39\",\"host_contract_version\":4}",
+      "stderr": "",
+      "expect_ok": true,
+      "expect_status": "compatible",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "devmap_mixed_schema_csr_and_missing_epoch",
+      "binary": "devmap",
+      "exit_code": 0,
+      "stdout": "{\"version\":\"0.2.4\",\"expected_schema_version\":45,\"code_graph_schema_version\":2,\"csr_graph_version\":1,\"extraction_schema_version\":\"146\",\"host_contract_version\":4}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "mixed_schema",
+      "expect_mismatch_fields": ["csr_graph_version"],
+      "expect_missing_fields": ["resolution_reuse_epoch"]
+    },
+    {
+      "id": "devmap_all_stale",
+      "binary": "devmap",
+      "exit_code": 0,
+      "stdout": "{\"version\":\"0.1.0\",\"expected_schema_version\":40,\"code_graph_schema_version\":1,\"csr_graph_version\":1,\"extraction_schema_version\":\"100\",\"resolution_reuse_epoch\":\"10\",\"host_contract_version\":1}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "stale",
+      "expect_mismatch_fields": [
+        "code_graph_schema_version",
+        "csr_graph_version",
+        "expected_schema_version",
+        "extraction_schema_version",
+        "host_contract_version",
+        "resolution_reuse_epoch"
+      ],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "devmap_missing_all_fields",
+      "binary": "devmap",
+      "exit_code": 0,
+      "stdout": "{\"version\":\"0.1.0\"}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "missing_fields",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": [
+        "code_graph_schema_version",
+        "csr_graph_version",
+        "expected_schema_version",
+        "extraction_schema_version",
+        "host_contract_version",
+        "resolution_reuse_epoch"
+      ]
+    },
+    {
+      "id": "dcstore_compatible",
+      "binary": "dcstore",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.5\",\"schema_version\":11,\"workbench_schema\":19}",
+      "stderr": "",
+      "expect_ok": true,
+      "expect_status": "compatible",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcstore_mixed_workbench",
+      "binary": "dcstore",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcstore\",\"component\":\"dc-store\",\"version\":\"0.2.4\",\"schema_version\":11,\"workbench_schema\":18}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "mixed_schema",
+      "expect_mismatch_fields": ["workbench_schema"],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcstore_identity_mismatch",
+      "binary": "dcstore",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"wrong-binary\",\"version\":\"0.2.5\",\"schema_version\":11,\"workbench_schema\":19}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "identity_mismatch",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcverify_compatible",
+      "binary": "dcverify",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.5\",\"verifier\":\"dc-verify\",\"schema_version\":2,\"evidence_schema_versions\":[1]}",
+      "stderr": "",
+      "expect_ok": true,
+      "expect_status": "compatible",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcverify_stale_evidence",
+      "binary": "dcverify",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcverify\",\"component\":\"dc-verify\",\"version\":\"0.2.4\",\"verifier\":\"dc-verify\",\"schema_version\":2,\"evidence_schema_versions\":[99]}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "mixed_schema",
+      "expect_mismatch_fields": ["evidence_schema_versions"],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcgrep_compatible",
+      "binary": "dcgrep",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"0.2.5\",\"searcher\":\"dc-grep\",\"schema_version\":1,\"capabilities\":{\"fixed_strings\":true,\"include_hidden\":true,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}",
+      "stderr": "",
+      "expect_ok": true,
+      "expect_status": "compatible",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "dcgrep_disabled_capability",
+      "binary": "dcgrep",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"dcgrep\",\"component\":\"dc-grep\",\"version\":\"0.2.4\",\"searcher\":\"dc-grep\",\"schema_version\":1,\"capabilities\":{\"fixed_strings\":true,\"include_hidden\":false,\"preserve_whitespace\":true,\"include_oversized\":true,\"include_symlinks\":true,\"precompose_unicode\":true,\"include_devcouncil\":true,\"ignore_dot_ignore\":true,\"include_git_tracked\":true}}",
+      "stderr": "",
+      "expect_ok": false,
+      "expect_status": "mixed_schema",
+      "expect_mismatch_fields": ["capabilities.include_hidden"],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "devcouncil_compatible",
+      "binary": "devcouncil",
+      "exit_code": 0,
+      "stdout": "{\"ok\":true,\"id\":\"host\",\"component\":\"devcouncil\",\"version\":\"0.2.5\",\"protocol_version\":1}",
+      "stderr": "",
+      "expect_ok": true,
+      "expect_status": "compatible",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    },
+    {
+      "id": "devcouncil_unavailable_nonzero",
+      "binary": "devcouncil",
+      "exit_code": 2,
+      "stdout": "",
+      "stderr": "boom",
+      "expect_ok": false,
+      "expect_status": "unavailable",
+      "expect_mismatch_fields": [],
+      "expect_missing_fields": []
+    }
+  ]
+}

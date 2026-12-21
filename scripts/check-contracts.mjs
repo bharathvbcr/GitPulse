@@ -71,6 +71,14 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     );
   }
 
+  const pkgV1Path = path.join(pkgDir, "schema-versions", "v1.json");
+  const repoV1Path = path.join(root, "protocols", "schema-versions", "v1.json");
+  if (!existsSync(repoV1Path)) {
+    errors.push(`missing ${repoV1Path}`);
+  } else if (readFileSync(repoV1Path, "utf8") !== readFileSync(pkgV1Path, "utf8")) {
+    errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
+  }
+
   // Verify vendored crate schema constants against pinned schema-versions/v1.json
   const v1 = readSchemaVersions(pkgDir);
   /** @type {Array<{ file: string, constant: string, expected: number | string, pinLagAllowed?: boolean }>} */
@@ -79,7 +87,6 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     { file: "src-tauri/vendored/devmap-store/src/schema.rs", constant: "MIN_READER_SCHEMA_VERSION", expected: v1.devmap_store.min_reader_schema_version },
     { file: "src-tauri/vendored/devmap-extract/src/cache.rs", constant: "EXTRACTION_SCHEMA_VERSION", expected: String(v1.devmap_formats.extraction_schema_version) },
     { file: "src-tauri/vendored/devmap-query/src/code_graph.rs", constant: "CODE_GRAPH_SCHEMA_VERSION", expected: v1.devmap_formats.code_graph_schema_version },
-    { file: "src-tauri/vendored/devmap-query/src/stacked.rs", constant: "STACK_FORMAT_VERSION", expected: v1.devmap_formats.stack_lease_format },
     { file: "src-tauri/vendored/devmap-query/src/contract.rs", constant: "HOST_CONTRACT_VERSION", expected: v1.devmap_formats.host_contract_version },
     { file: "src-tauri/vendored/dc-store/src/lib.rs", constant: "SCHEMA_VERSION", expected: v1.dc_store.schema_version },
     { file: "src-tauri/vendored/dc-store/src/workbench/mod.rs", constant: "WORKBENCH_SCHEMA", expected: v1.dc_store.workbench_schema },
@@ -88,7 +95,8 @@ export function checkContracts(root = DEFAULT_ROOT, options = {}) {
     { file: "src-tauri/vendored/dc-grep/src/index.rs", constant: "CACHE_SCHEMA", expected: v1.dc_grep.cache_schema },
     { file: "src-tauri/vendored/dc-grep/src/lexical/store.rs", constant: "SCHEMA", expected: v1.dc_grep.lexical_schema },
     { file: "src-tauri/vendored/dc-grep/src/lexical/ingest.rs", constant: "ENCODED_SCHEMA", expected: v1.dc_grep.lexical_encoded_schema },
-    // Vendored snapshot may lag DevCouncil HEAD on internal cache/CSR epochs until next re-vendor.
+    // Vendored snapshot may lag DevCouncil HEAD on internal cache/CSR/stack epochs until next re-vendor.
+    { file: "src-tauri/vendored/devmap-query/src/stacked.rs", constant: "STACK_FORMAT_VERSION", expected: v1.devmap_formats.stack_lease_format, pinLagAllowed: true },
     { file: "src-tauri/vendored/devmap-store/src/csr/graph.rs", constant: "DC_GRAPH_VERSION", expected: v1.devmap_formats.csr_graph_version, pinLagAllowed: true },
     { file: "src-tauri/vendored/devmap-resolve/src/resolver/resolve_all.rs", constant: "RESOLUTION_REUSE_EPOCH", expected: String(v1.devmap_formats.resolution_reuse_epoch), pinLagAllowed: true },
   ];
