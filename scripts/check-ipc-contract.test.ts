@@ -428,8 +428,8 @@ describe("annotated but unregistered commands", { timeout: 30_000 }, () => {
     // 510 on main; 512 with cmd_lappi_pr_triage_batch and cmd_plan_wave_batch.
     // 514 with Best-of-N cancel and run-recording commands: cmd_best_of_n_cancel and cmd_best_of_n_record_run.
     // 516 with the land-queue plan preview: cmd_list_conflict_proposals and cmd_worktree_merge_queue_plan.
-    // 518 with cmd_auto_resolve_conflict and cmd_auto_resolve_all_conflicts.
-    // 519 with cmd_github_pr_check_logs.
+    // 518 with cmd_auto_resolve_conflict and cmd_auto_resolve_all_conflicts;
+    // 519 with cmd_github_pr_check_logs on main.
     // 523 with PR orchestration commands: cmd_github_pr_sync_refs,
     // cmd_github_pr_cluster, cmd_github_pr_plan_dry_run, and
     // cmd_github_pr_execute_plan.
