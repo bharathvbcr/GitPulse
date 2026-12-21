@@ -1137,3 +1137,365 @@ fn root_go_package_resolves_root_files_and_excludes_tests() {
         .is_empty());
     assert!(test_only_resolver.go_package_dirs().next().is_none());
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn moduleless_go_repo_infers_prefix_from_shared_imports_cold_and_warm_identical() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        (
+            "doc.go",
+            "// Package zap provides fast structured logging.\n\
+             package zap // import \"go.uber.org/zap\"\n",
+        ),
+        (
+            "logger.go",
+            "package zap\n\
+             import (\n\
+             \t\"go.uber.org/zap/zapcore\"\n\
+             \tthird \"github.com/thirdparty/zapcore\"\n\
+             )\n\
+             type Logger struct { core zapcore.Core }\n\
+             func (l *Logger) Info() {\n\
+             \tl.core.Write()\n\
+             \tthird.Ping()\n\
+             }\n",
+        ),
+        (
+            "field.go",
+            "package zap\n\
+             import \"go.uber.org/zap/zapcore\"\n\
+             func MakeCore() zapcore.Core { return zapcore.NewNopCore() }\n",
+        ),
+        (
+            "zapcore/core.go",
+            "package zapcore\n\
+             type Core interface { Write() }\n\
+             type nopCore struct{}\n\
+             func NewNopCore() Core { return nopCore{} }\n\
+             func (nopCore) Write() {}\n",
+        ),
+        (
+            "zapcore/core_test.go",
+            "package zapcore_test\n\
+             import \"go.uber.org/zap\"\n\
+             func TestLogger(l *zap.Logger) { l.Info() }\n",
+        ),
+    ];
+    let cold: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let warm: Vec<_> = cold.iter().map(|ext| ext.for_durable_store()).collect();
+    assert!(cold.iter().all(|ext| ext.source_code.is_some()));
+    assert!(warm.iter().all(|ext| ext.source_code.is_none()));
+
+    let mut cold_resolver = Resolver::new();
+    cold_resolver.index_extractions(&cold);
+    let mut warm_resolver = Resolver::new();
+    warm_resolver.index_extractions(&warm);
+
+    for (label, resolver) in [("cold", &cold_resolver), ("warm", &warm_resolver)] {
+        assert_eq!(
+            resolver.resolve_go_import("go.uber.org/zap"),
+            ["doc.go", "field.go", "logger.go"],
+            "{label}: shared intra-repo imports must infer root module prefix"
+        );
+        assert_eq!(
+            resolver.resolve_go_import("go.uber.org/zap/zapcore"),
+            ["zapcore/core.go"],
+            "{label}: shared intra-repo imports must resolve one-level subpackage"
+        );
+        assert!(
+            resolver
+                .resolve_go_import("github.com/thirdparty/zapcore")
+                .is_empty(),
+            "{label}: unrelated third-party import must stay external"
+        );
+    }
+
+    let cold_resolved = cold_resolver.resolve_all(&cold).unwrap();
+    let warm_resolved = warm_resolver.resolve_all(&warm).unwrap();
+
+    for (label, resolved) in [("cold", &cold_resolved), ("warm", &warm_resolved)] {
+        assert!(
+            resolved.edges.iter().any(|edge| {
+                edge.edge_kind == EdgeKind::Calls
+                    && edge.source_file == "logger.go"
+                    && edge.target_file == "zapcore/core.go"
+                    && edge.target_symbol.contains("Write")
+            }),
+            "{label}: zapcore.Core.Write call must resolve to zapcore/core.go: {:?}",
+            resolved.edges
+        );
+        assert!(
+            resolved.edges.iter().any(|edge| {
+                edge.edge_kind == EdgeKind::Calls
+                    && edge.source_file == "zapcore/core_test.go"
+                    && edge.target_file == "logger.go"
+                    && edge.target_symbol.contains("Info")
+            }),
+            "{label}: *zap.Logger.Info call from external test package must resolve to logger.go: {:?}",
+            resolved.edges
+        );
+        assert!(
+            resolved.unresolved.iter().any(|site| {
+                site.source_file == "logger.go"
+                    && site.callee_name == "Ping"
+                    && matches!(site.class, UnresolvedClass::External { .. })
+            }),
+            "{label}: third-party import call must stay external: {:?}",
+            resolved.unresolved
+        );
+        assert!(
+            !resolved.unresolved.iter().any(|site| {
+                site.source_file == "logger.go"
+                    && site.callee_name == "Write"
+                    && matches!(site.class, UnresolvedClass::External { .. })
+            }),
+            "{label}: intra-module zapcore.Core.Write call must not be classified as external: {:?}",
+            resolved.unresolved
+        );
+    }
+
+    let edge_keys = |resolved: &ResolutionResult| -> BTreeSet<(String, String, String, String)> {
+        resolved
+            .edges
+            .iter()
+            .map(|e| {
+                (
+                    format!("{:?}", e.edge_kind),
+                    e.source_file.clone(),
+                    e.target_file.clone(),
+                    e.target_symbol.clone(),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        edge_keys(&cold_resolved),
+        edge_keys(&warm_resolved),
+        "cold and warm durable builds must emit identical edges"
+    );
+    let unresolved_keys = |resolved: &ResolutionResult| -> BTreeSet<(String, String, String)> {
+        resolved
+            .unresolved
+            .iter()
+            .map(|u| {
+                (
+                    u.source_file.clone(),
+                    u.callee_name.clone(),
+                    format!("{:?}", u.class),
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        unresolved_keys(&cold_resolved),
+        unresolved_keys(&warm_resolved),
+        "cold and warm durable builds must emit identical unresolved sites"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn moduleless_go_repo_does_not_rely_on_source_code_import_comment_alone() {
+    use devmap_extract::extract_file;
+
+    // Only one file imports `go.uber.org/zap/zapcore`, so shared-import
+    // inference abstains; the canonical `// import` comment in `source_code`
+    // must NOT be consulted, ensuring cold and warm builds agree.
+    let files = [
+        ("doc.go", "package zap // import \"go.uber.org/zap\"\n"),
+        (
+            "logger.go",
+            "package zap\n\
+             import \"go.uber.org/zap/zapcore\"\n\
+             func Run(c zapcore.Core) { c.Write() }\n",
+        ),
+        (
+            "zapcore/core.go",
+            "package zapcore\n\
+             type Core interface { Write() }\n",
+        ),
+    ];
+    let cold: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source))
+        .collect();
+    let warm: Vec<_> = cold.iter().map(|ext| ext.for_durable_store()).collect();
+    assert!(cold[0].source_code.is_some());
+    assert!(warm[0].source_code.is_none());
+
+    let mut cold_resolver = Resolver::new();
+    cold_resolver.index_extractions(&cold);
+    let mut warm_resolver = Resolver::new();
+    warm_resolver.index_extractions(&warm);
+
+    assert_eq!(
+        cold_resolver.resolve_go_import("go.uber.org/zap"),
+        warm_resolver.resolve_go_import("go.uber.org/zap"),
+        "cold and warm builds must agree on root import"
+    );
+    assert_eq!(
+        cold_resolver.resolve_go_import("go.uber.org/zap/zapcore"),
+        warm_resolver.resolve_go_import("go.uber.org/zap/zapcore"),
+        "cold and warm builds must agree on subpackage import"
+    );
+    assert!(
+        cold_resolver
+            .resolve_go_import("go.uber.org/zap")
+            .is_empty(),
+        "must not read Extraction.source_code for canonical import comments"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn moduleless_go_repo_does_not_bind_colliding_third_party_leaf_directory() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        (
+            "a.go",
+            "package app\n\
+             import \"github.com/pkg/errors\"\n\
+             func A() error { return errors.New(\"boom\") }\n",
+        ),
+        (
+            "b.go",
+            "package app\n\
+             import \"github.com/pkg/errors\"\n\
+             func B() error { return errors.New(\"bang\") }\n",
+        ),
+        (
+            "errors/errors.go",
+            "package errors\n\
+             func New(msg string) error { return nil }\n",
+        ),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source).for_durable_store())
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+
+    assert!(
+        resolver
+            .resolve_go_import("github.com/pkg/errors")
+            .is_empty(),
+        "third-party github.com/pkg/errors must not be bound to local errors/ package"
+    );
+    let resolved = resolver.resolve_all(&extractions).unwrap();
+    assert!(
+        !resolved.edges.iter().any(|edge| {
+            edge.edge_kind == EdgeKind::Calls && edge.target_file == "errors/errors.go"
+        }),
+        "must not emit false local call edges to errors/errors.go: {:?}",
+        resolved.edges
+    );
+    assert!(
+        resolved.unresolved.iter().any(|site| {
+            site.source_file == "a.go"
+                && site.callee_name == "New"
+                && matches!(site.class, UnresolvedClass::External { .. })
+        }),
+        "github.com/pkg/errors.New must remain UnresolvedClass::External: {:?}",
+        resolved.unresolved
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn explicit_go_mod_skips_synthetic_module_inference() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        (
+            "a.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc A() { zapcore.Write() }\n",
+        ),
+        (
+            "b.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc B() { zapcore.Write() }\n",
+        ),
+        ("zapcore/core.go", "package zapcore\nfunc Write() {}\n"),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source).for_durable_store())
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_go_modules(&[module("", "example.com/custom", &[])]);
+    resolver.index_extractions(&extractions);
+
+    assert_eq!(
+        resolver.resolve_go_import("example.com/custom/zapcore"),
+        ["zapcore/core.go"],
+        "real go.mod prefix must resolve"
+    );
+    assert!(
+        resolver
+            .resolve_go_import("go.uber.org/zap/zapcore")
+            .is_empty(),
+        "synthetic inference must be skipped when go.mod is present"
+    );
+}
+
+#[test]
+#[cfg(feature = "parse")]
+fn moduleless_go_repo_snapshot_roundtrip_preserves_synthetic_module() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        (
+            "logger.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc Log() { zapcore.Write() }\n",
+        ),
+        (
+            "sugar.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc Sugar() { zapcore.Write() }\n",
+        ),
+        ("zapcore/core.go", "package zapcore\nfunc Write() {}\n"),
+        (
+            "cmd/main.go",
+            "package main\nimport \"go.uber.org/zap\"\nfunc main() { zap.Log() }\n",
+        ),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source).for_durable_store())
+        .collect();
+    let empty_manifests = devmap_extract::ProjectManifests::default();
+
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&empty_manifests);
+    resolver.index_extractions(&extractions);
+    assert!(resolver.can_snapshot(), "resolver must be snapshottable");
+
+    let snap_bytes = resolver.to_snapshot_bytes().expect("serialize snapshot");
+    let restored = Resolver::from_snapshot_bytes(&snap_bytes, &empty_manifests)
+        .expect("deserialize snapshot with unchanged empty manifests");
+
+    assert_eq!(
+        restored.resolve_go_import("go.uber.org/zap/zapcore"),
+        ["zapcore/core.go"],
+        "snapshot restore must preserve synthetic Go module for subpackage imports"
+    );
+    assert_eq!(
+        restored.resolve_go_import("go.uber.org/zap"),
+        ["logger.go", "sugar.go"],
+        "snapshot restore must preserve synthetic Go module for root imports"
+    );
+
+    let mut manifests_with_gomod = devmap_extract::ProjectManifests::default();
+    manifests_with_gomod
+        .go_modules
+        .push(module("", "example.com/custom", &[]));
+    assert!(
+        Resolver::from_snapshot_bytes(&snap_bytes, &manifests_with_gomod).is_err(),
+        "adding a real go.mod must invalidate the snapshot and trigger full reindex"
+    );
+}

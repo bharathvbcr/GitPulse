@@ -16,8 +16,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -64,8 +64,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "paths": {
@@ -182,8 +182,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -264,8 +264,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "path": {
@@ -319,8 +319,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -365,8 +365,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "repo_path": {
@@ -538,8 +538,8 @@
       },
       "min_confidence": {
         "description": "Minimum edge confidence in [0,1] (default 0.0)",
-        "maximum": 1,
-        "minimum": 0,
+        "maximum": 1.0,
+        "minimum": 0.0,
         "type": "number"
       },
       "min_rung": {
@@ -1951,7 +1951,7 @@
         "type": "string"
       },
       "symptom": {
-        "description": "Symbol that is misbehaving — a qualified node id, or a bare name (at most 4096 characters)",
+        "description": "Symbol that is misbehaving \u2014 a qualified node id, or a bare name (at most 4096 characters)",
         "maxLength": 4096,
         "minLength": 1,
         "type": "string"
@@ -2697,7 +2697,7 @@
       },
       "cursor": {
         "description": "Where to continue. Oldest first (the default): return events with an id greater than this; 0 (the default) starts at the beginning of history. With order \"desc\": return events with an id less than this; omit it to start at the newest event.",
-        "maximum": 9223372036854776000,
+        "maximum": 9223372036854775807,
         "minimum": 0,
         "type": "integer"
       },
@@ -2971,6 +2971,10 @@
         "description": "Fetch Check Run annotations via gh api for failing checks (default false)",
         "type": "boolean"
       },
+      "include_logs": {
+        "description": "Fetch cached Actions job logs and failed step summaries for failing checks (default false)",
+        "type": "boolean"
+      },
       "number": {
         "description": "Pull request number",
         "maximum": 4294967295,
@@ -3037,6 +3041,15 @@
       "draft": {
         "description": "Create as a draft pull request (default false)",
         "type": "boolean"
+      },
+      "override_preflight": {
+        "description": "Explicitly bypass fail-closed local preflight gate (default false)",
+        "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",
@@ -3249,6 +3262,11 @@
       "override_preflight": {
         "description": "Explicitly bypass fail-closed local preflight conflict/stale-head check (default false)",
         "type": "boolean"
+      },
+      "override_reason": {
+        "description": "Optional justification recorded when override_preflight is true (at most 512 characters)",
+        "maxLength": 512,
+        "type": "string"
       },
       "repo_path": {
         "description": "Absolute path to a git repository (at most 4096 characters)",

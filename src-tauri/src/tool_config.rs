@@ -2357,6 +2357,126 @@ where
     )
 }
 
+/// Host-level speculative merge-train and lookahead settings for [`crate::engine::land_queue`].
+///
+/// `speculative_train_enabled` defaults to `false` until a `docs/research` benchmark report
+/// records an adopt decision and the owner approves changing the default. `speculative_train_depth`
+/// is always clamped to `1..=MAX_SPECULATIVE_TRAIN_DEPTH`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct LandQueueSettings {
+    /// Opt-in bounded speculative merge-train pipelining. Defaults to `false`.
+    #[serde(default)]
+    pub speculative_train_enabled: bool,
+    /// Maximum speculative train slots (including the front batch), clamped to
+    /// `1..=MAX_SPECULATIVE_TRAIN_DEPTH`.
+    #[serde(default = "default_speculative_train_depth")]
+    pub speculative_train_depth: usize,
+    /// Whether LandQueue pre-merges and pre-verifies the next queued prefix behind
+    /// the active batch when host load and disk headroom allow.
+    #[serde(default = "bool_true")]
+    pub speculative_lookahead: bool,
+    /// Unknown future keys preserved verbatim across save/load round-trips.
+    #[serde(flatten, default, skip_serializing_if = "serde_json::Map::is_empty")]
+    pub extra: serde_json::Map<String, serde_json::Value>,
+}
+
+fn default_speculative_train_depth() -> usize {
+    crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH
+}
+
+impl Default for LandQueueSettings {
+    fn default() -> Self {
+        Self {
+            speculative_train_enabled: false,
+            speculative_train_depth: crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH,
+            speculative_lookahead: true,
+            extra: serde_json::Map::new(),
+        }
+    }
+}
+
+impl LandQueueSettings {
+    /// Returns a copy with `speculative_train_depth` clamped into
+    /// `1..=MAX_SPECULATIVE_TRAIN_DEPTH`.
+    pub fn sanitized(mut self) -> Self {
+        self.speculative_train_depth = self
+            .speculative_train_depth
+            .clamp(1, crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH);
+        self
+    }
+
+    pub fn is_default(&self) -> bool {
+        let def = Self::default();
+        self.speculative_train_enabled == def.speculative_train_enabled
+            && self.speculative_train_depth == def.speculative_train_depth
+            && self.speculative_lookahead == def.speculative_lookahead
+            && self.extra.is_empty()
+    }
+
+    /// Reads `land_queue` from `tools.json` one field at a time so an unknown
+    /// future key or a malformed field degrades safely to defaults without
+    /// breaking any other setting in `tools.json`.
+    pub fn from_stored(raw: serde_json::Value) -> Self {
+        let mut settings = Self::default();
+        let Some(object) = raw.as_object() else {
+            if !raw.is_null() {
+                log::warn!(
+                    target: "tool_config",
+                    "ignoring a land_queue block that is not an object"
+                );
+            }
+            return settings;
+        };
+        fn field<T: serde::de::DeserializeOwned>(
+            object: &serde_json::Map<String, serde_json::Value>,
+            name: &str,
+            into: &mut T,
+        ) {
+            if let Some(value) = object.get(name) {
+                match serde_json::from_value(value.clone()) {
+                    Ok(read) => *into = read,
+                    Err(error) => log::warn!(
+                        target: "tool_config",
+                        "ignoring unreadable land_queue.{name}, keeping its default: {error}"
+                    ),
+                }
+            }
+        }
+        field(
+            object,
+            "speculative_train_enabled",
+            &mut settings.speculative_train_enabled,
+        );
+        field(
+            object,
+            "speculative_train_depth",
+            &mut settings.speculative_train_depth,
+        );
+        field(
+            object,
+            "speculative_lookahead",
+            &mut settings.speculative_lookahead,
+        );
+        for (k, v) in object {
+            if !matches!(
+                k.as_str(),
+                "speculative_train_enabled" | "speculative_train_depth" | "speculative_lookahead"
+            ) {
+                settings.extra.insert(k.clone(), v.clone());
+            }
+        }
+        settings.sanitized()
+    }
+}
+
+fn lenient_land_queue<'de, D>(deserializer: D) -> Result<LandQueueSettings, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    let raw = serde_json::Value::deserialize(deserializer)?;
+    Ok(LandQueueSettings::from_stored(raw))
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolConfig {
     pub version: u32,
@@ -2576,6 +2696,15 @@ pub struct ToolConfig {
         skip_serializing_if = "crate::desktop::awake::model::AwakeConfig::is_default"
     )]
     pub awake: crate::desktop::awake::model::AwakeConfig,
+    /// Opt-in speculative merge-train and lookahead settings for LandQueue.
+    /// Read leniently so malformed fields fail closed without breaking other
+    /// `tools.json` settings.
+    #[serde(
+        default,
+        deserialize_with = "lenient_land_queue",
+        skip_serializing_if = "LandQueueSettings::is_default"
+    )]
+    pub land_queue: LandQueueSettings,
     /// Top-level keys this build does not know, written back as they were
     /// read. Without this, saving any setting here would delete what a newer
     /// build stored, so moving between versions would quietly cost settings.
@@ -2685,6 +2814,7 @@ impl Default for ToolConfig {
             notifications: NotificationPreferences::default(),
             mcp: McpFamilySettings::default(),
             awake: crate::desktop::awake::model::AwakeConfig::default(),
+            land_queue: LandQueueSettings::default(),
             unknown: serde_json::Map::new(),
         }
     }
@@ -4052,6 +4182,7 @@ fn write_locked(path: &Path, config: &ToolConfig) -> Result<ToolConfig, String> 
     }
     let mut to_write = config.clone();
     to_write.version = CONFIG_VERSION;
+    to_write.land_queue = to_write.land_queue.sanitized();
     let body = serde_json::to_string_pretty(&to_write)
         .map_err(|e| format!("failed to serialise tools.json: {e}"))?;
     devmap_query::write_atomic(path, body.as_bytes())
@@ -4248,6 +4379,16 @@ pub fn session_alerts() -> SessionAlertSettings {
         .ok()
         .map(|cfg| cfg.session_alerts)
         .filter(|cfg| cfg.validate().is_ok())
+        .unwrap_or_default()
+}
+
+/// Host-level LandQueue speculative merge-train and lookahead settings,
+/// failing closed to safe defaults (`speculative_train_enabled = false`) when
+/// `tools.json` cannot be read.
+pub fn land_queue() -> LandQueueSettings {
+    load()
+        .ok()
+        .map(|cfg| cfg.land_queue.sanitized())
         .unwrap_or_default()
 }
 
@@ -8823,6 +8964,99 @@ mod model_setting_tests {
             ..SessionAlertSettings::default()
         };
         assert!(bad_alerts.validate().is_err());
+    }
+
+    #[test]
+    fn land_queue_settings_default_lenient_clamped_and_round_trip() {
+        // Default posture keeps speculative_train_enabled = false and omits the
+        // default block when serializing tools.json.
+        let def = ToolConfig::default();
+        assert!(!def.land_queue.speculative_train_enabled);
+        assert_eq!(
+            def.land_queue.speculative_train_depth,
+            crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH
+        );
+        assert!(def.land_queue.speculative_lookahead);
+        assert!(def.land_queue.is_default());
+        let serialized_def = serde_json::to_value(&def).unwrap();
+        assert!(serialized_def.get("land_queue").is_none());
+
+        // Malformed land_queue block fails closed without breaking sibling settings.
+        let malformed_block = r#"{
+            "version": 1,
+            "devmap": { "binary": "/usr/local/bin/devmap" },
+            "onboarding": { "skipped_tools": [], "dismissed": true },
+            "land_queue": "not-an-object"
+        }"#;
+        let parsed: ToolConfig = serde_json::from_str(malformed_block).unwrap();
+        assert_eq!(
+            parsed.devmap.binary.as_deref(),
+            Some("/usr/local/bin/devmap")
+        );
+        assert!(parsed.onboarding.dismissed);
+        assert!(!parsed.land_queue.speculative_train_enabled);
+        assert_eq!(
+            parsed.land_queue.speculative_train_depth,
+            crate::engine::land_queue::DEFAULT_SPECULATIVE_TRAIN_DEPTH
+        );
+        assert!(parsed.land_queue.speculative_lookahead);
+
+        // Individual invalid fields degrade to safe defaults and out-of-range
+        // depths clamp into 1..=MAX_SPECULATIVE_TRAIN_DEPTH while preserving unknown keys.
+        let mixed = r#"{
+            "version": 1,
+            "land_queue": {
+                "speculative_train_enabled": "yes",
+                "speculative_train_depth": 99,
+                "speculative_lookahead": false,
+                "future_knob": "keep-me"
+            }
+        }"#;
+        let parsed_mixed: ToolConfig = serde_json::from_str(mixed).unwrap();
+        assert!(!parsed_mixed.land_queue.speculative_train_enabled);
+        assert_eq!(
+            parsed_mixed.land_queue.speculative_train_depth,
+            crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
+        );
+        assert!(!parsed_mixed.land_queue.speculative_lookahead);
+        assert_eq!(
+            parsed_mixed.land_queue.extra.get("future_knob"),
+            Some(&serde_json::json!("keep-me"))
+        );
+
+        let zero_depth = r#"{
+            "version": 1,
+            "land_queue": {
+                "speculative_train_enabled": true,
+                "speculative_train_depth": 0
+            }
+        }"#;
+        let parsed_zero: ToolConfig = serde_json::from_str(zero_depth).unwrap();
+        assert!(parsed_zero.land_queue.speculative_train_enabled);
+        assert_eq!(parsed_zero.land_queue.speculative_train_depth, 1);
+
+        // Saving via save_confirmed sanitizes out-of-range depth and exposes it via view() and land_queue().
+        with_temp_config(|_| {
+            let mut next = ToolConfig::default();
+            next.land_queue.speculative_train_enabled = true;
+            next.land_queue.speculative_train_depth = 42;
+            next.land_queue.speculative_lookahead = false;
+            save_confirmed(&next, &|_, _| true).expect("save_confirmed");
+            let loaded_view = view().expect("view");
+            assert!(loaded_view.config.land_queue.speculative_train_enabled);
+            assert_eq!(
+                loaded_view.config.land_queue.speculative_train_depth,
+                crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
+            );
+            assert!(!loaded_view.config.land_queue.speculative_lookahead);
+            let live = land_queue();
+            assert!(live.speculative_train_enabled);
+            assert_eq!(
+                live.speculative_train_depth,
+                crate::engine::land_queue::MAX_SPECULATIVE_TRAIN_DEPTH
+            );
+            assert!(!live.speculative_lookahead);
+        });
     }
 }
 

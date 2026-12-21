@@ -1139,7 +1139,7 @@ fn cli_refuses_every_subcommand_on_untrusted_repository() {
             "--agent",
             "rogue",
         ],
-        &["--json", "radar", "--repo", repo_str],
+        &["--json", "radar", "--repo", repo_str, "--publish"],
         &["--json", "verify", "--repo", repo_str, "--branch", "main"],
         &[
             "--json", "merge", "--repo", repo_str, "--source", "main", "--target", "main",
@@ -1165,6 +1165,43 @@ fn cli_refuses_every_subcommand_on_untrusted_repository() {
             "subcommand {args:?} bypassed trust gate: {payload}"
         );
     }
+}
+
+/// The read-only radar scan admits an unapproved inert checkout (a CI clone),
+/// while `--publish`, which writes a GitHub check run, is refused there; and
+/// once the checkout's Git config names a program, the scan is refused too.
+#[test]
+fn cli_radar_scan_admits_inert_repository_but_publish_needs_approval() {
+    let home = tempfile::tempdir().unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let repo = dir.path();
+    git(repo, &["init", "-q", "-b", "main"]);
+    git(repo, &["config", "user.name", "Test"]);
+    git(repo, &["config", "user.email", "test@example.com"]);
+    fs::write(repo.join("README.md"), "inert\n").unwrap();
+    git(repo, &["add", "."]);
+    git(repo, &["commit", "-q", "-m", "init"]);
+    let repo_str = repo.to_str().unwrap();
+
+    let scan = run_cli_json_ok(home.path(), &["--json", "radar", "--repo", repo_str]);
+    assert_ne!(scan["ok"], false, "inert scan must be admitted: {scan}");
+
+    let refused = |args: &[&str]| {
+        let out = run_cli(home.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?} must exit 1");
+        let payload: Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert!(
+            payload["error"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("REPOSITORY_TRUST_REQUIRED"),
+            "{args:?}: {payload}"
+        );
+    };
+    refused(&["--json", "radar", "--repo", repo_str, "--publish"]);
+
+    git(repo, &["config", "core.hooksPath", "hooks-elsewhere"]);
+    refused(&["--json", "radar", "--repo", repo_str]);
 }
 
 #[test]

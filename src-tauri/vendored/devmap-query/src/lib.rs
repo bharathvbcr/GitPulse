@@ -22,6 +22,7 @@ pub mod contract;
 pub mod cypher;
 pub mod delta;
 pub mod diff_check;
+pub mod diff_fingerprint;
 pub mod digest;
 pub mod doc_drift;
 pub mod engine;
@@ -113,8 +114,19 @@ pub use context_pack::{
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
-    diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
-    DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+    diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
+    DiffCheckFinding, DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+};
+pub use diff_fingerprint::{
+    compare_diff_fingerprints, sketch_jaccard, DiffFileFingerprint, DiffFingerprint,
+    DiffFingerprintComparison, DiffMatchKind, DiffSymbolChangeKind, DiffSymbolFingerprint,
+    SymbolSignatureEntry, DEFAULT_TYPE3_JACCARD_THRESHOLD, DIFF_FINGERPRINT_MIN_NODES,
+    DIFF_FINGERPRINT_SCHEMA_VERSION,
+};
+#[cfg(feature = "parse")]
+pub use diff_fingerprint::{
+    compute_diff_fingerprint, compute_diff_fingerprint_with_extra,
+    compute_working_tree_diff_fingerprint, extract_file_symbol_signatures,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{

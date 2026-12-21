@@ -203,10 +203,11 @@ fn parse_sync(args: &[OsString]) -> Result<PrCommand, String> {
     })
 }
 
-fn parse_list_or_cluster(
-    args: &[OsString],
-    sub: &str,
-) -> Result<(Option<String>, Option<String>, Vec<String>, bool, bool), String> {
+/// Parsed `wl pr list|cluster` flags: repo, base ref, locked branches, json,
+/// and help.
+type ListOrClusterArgs = (Option<String>, Option<String>, Vec<String>, bool, bool);
+
+fn parse_list_or_cluster(args: &[OsString], sub: &str) -> Result<ListOrClusterArgs, String> {
     let mut repo = None;
     let mut base_ref = None;
     let mut locked_branches = Vec::new();

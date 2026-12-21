@@ -129,7 +129,7 @@ jobs:
           done
           exit "$failed"
         env:
-          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench probe_and_mcp_pool repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
+          BENCHES: admission alerts_worker_throughput analyzer_scans churn_spawns command_timings commit_graph_history divergence_50_worktrees fleet_coordination git_inprocess_reads graph_diff graph_hit_path graph_spawns graph_window idle_wakeups leak_scan ledger_burst live_index mcp_protocol notify_stdin_bench probe_and_mcp_pool repo_read startup_boot terminal_pty watcher worktree_create worktree_teardown
 
       - name: Run extended real-repo and idle-soak benchmarks (smoke)
         shell: bash

@@ -18,8 +18,8 @@ pub use assemble::{
     CommitGraphPayload, GraphNotes, ResolvedMainline, MAINLINE_NAME_FALLBACKS,
 };
 pub use binary::{
-    decode_graph_binary, encode_graph_binary, BinaryGraphError, DecodedCommitGraph,
-    GraphPayloadMeta, LaneSegment,
+    decode_commit_graph_slice, decode_graph_binary, encode_commit_graph_slice, encode_graph_binary,
+    BinaryGraphError, DecodedCommitGraph, GraphPayloadMeta, LaneSegment,
 };
 pub use coarsen::{
     coarsen_history, CoarsenMode, CoarsenOptions, CoarsenedHistory, SupernodeKind,
