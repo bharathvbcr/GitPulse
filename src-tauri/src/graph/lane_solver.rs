@@ -259,6 +259,21 @@ impl LaneRowHint for SolvedCommitRow {
     }
 }
 
+impl LaneRowHint for &SolvedCommitRow {
+    #[inline]
+    fn commit_id(&self) -> &str {
+        self.id.as_str()
+    }
+
+    #[inline]
+    fn lane_hint(&self) -> LaneHint {
+        LaneHint {
+            column: self.lane,
+            color: self.color_index,
+        }
+    }
+}
+
 impl SolvedGraph {
     /// Materializes dense [`VisualCommitRow`]s by sweeping `self.segments` once
     /// into per-row `active_lanes` and `active_lane_colors`, moving commit
@@ -1554,6 +1569,29 @@ impl LaneSolver {
         )
     }
 
+    /// Session-backed counterpart to [`LaneSolver::solve_incremental_prefix`]
+    /// operating directly on a chunked [`crate::graph::SolvedGraphSession`]
+    /// without materializing flat row or segment vectors.
+    #[allow(clippy::too_many_arguments)]
+    pub fn solve_incremental_prefix_session(
+        &mut self,
+        prefix: &[RawCommitNode],
+        session: &crate::graph::SolvedGraphSession,
+        max_commits: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
+        self.solve_incremental_prefix_source(
+            prefix,
+            session,
+            max_commits,
+            hint,
+            old_mainline_id,
+            frontier,
+        )
+    }
+
     fn solve_incremental_prefix_source<C: CachedPrefixSource>(
         &mut self,
         prefix: &[RawCommitNode],
@@ -2712,6 +2750,46 @@ impl CachedPrefixSource for DenseCachedRows<'_> {
     fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>) {
         let r = &self.0[row_idx];
         (r.active_lanes.clone(), r.active_lane_colors.clone())
+    }
+}
+
+impl CachedPrefixSource for crate::graph::SolvedGraphSession {
+    #[inline]
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    #[inline]
+    fn row(&self, idx: usize) -> CachedRowRef<'_> {
+        let r = self
+            .row(idx)
+            .expect("CachedPrefixSource::row index must be in bounds");
+        CachedRowRef {
+            id: r.id.as_str(),
+            parent_ids: &r.parent_ids,
+            summary: r.summary.as_str(),
+            author_name: r.author_name.as_str(),
+            author_email: r.author_email.as_str(),
+            timestamp: r.timestamp,
+            lane: r.lane,
+            color_index: r.color_index,
+            connections: &r.connections,
+            is_merge: r.is_merge,
+            is_root: r.is_root,
+            is_mainline: r.is_mainline,
+            collapsed_run: r.collapsed_run.as_ref(),
+            supernode: r.supernode.as_ref(),
+        }
+    }
+
+    #[inline]
+    fn is_lane_active_at(&self, row_idx: usize, lane: u32) -> bool {
+        self.is_lane_active_at(row_idx, lane)
+    }
+
+    #[inline]
+    fn active_lanes_at(&self, row_idx: usize) -> (Vec<u32>, Vec<u32>) {
+        self.active_lanes_at(row_idx)
     }
 }
 
