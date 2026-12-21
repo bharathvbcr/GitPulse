@@ -816,7 +816,7 @@
           <span class="sr-only">Loading blame for {filePath}…</span>
         </div>
       {:else if errorMsg}
-        <div class="h-full flex flex-col items-center justify-center gap-3 text-danger font-sans text-xs p-4 text-center">
+        <div role="alert" class="h-full flex flex-col items-center justify-center gap-3 text-danger font-sans text-xs p-4 text-center">
           <span class="max-w-md"><span class="font-medium">{describeFailure({ verb: "load", object: "blame" }, errorMsg).headline}</span> {errorMsg}</span>
           <button type="button" onclick={retryBlame} class="gp-btn" data-size="sm">
             Try again

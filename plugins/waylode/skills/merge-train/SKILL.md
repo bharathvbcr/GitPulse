@@ -24,6 +24,7 @@ Below, **main** means the repository's default branch, worked out as `waylode:co
 ## Before you start
 
 1. **Orient.** Call `waylode_insights`, `waylode_merge_conflicts`, and `waylode_stack_info` for the repository (passing absolute `repo_path`). Check each facet's `ok`: a facet that could not scan has not come back clean.
+   - When the train is verifying open GitHub PRs rather than local-only branches, also use `waylode_merge_queue_plan` (alongside `waylode_pr_list`, `waylode_pr_triage`, `waylode_pr_order`, `waylode_pr_preflight`, and `waylode_pr_checks`) to select and order the candidate batch before checking out the integration worktree.
 2. **Choose the batch with the owner.** List candidate branches with their ahead/behind counts against main.
    - Leave out branches whose tip moved in the last hour, or whose worktree has a live agent session. Those are live work, not finished work.
    - A branch 0 ahead / 0 behind with its own fresh worktree is an unstarted lane, not a leftover.

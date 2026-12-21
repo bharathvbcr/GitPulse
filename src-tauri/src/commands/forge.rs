@@ -226,6 +226,31 @@ pub async fn cmd_github_pr_check_annotations(
     })
 }
 
+/// Fetches cached, bounded Actions job logs and extracted failed step headers
+/// for a GitHub Check Run via `PrCoordinator`. Read-only and ungated, with
+/// explicit `available: false` unavailable states.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_check_logs(
+    repo_path: String,
+    check_run_id: u64,
+    head_oid: String,
+) -> crate::github::CheckRunLogsReport {
+    let fallback_head = head_oid.clone();
+    off_thread(move || {
+        Ok::<_, String>(crate::github::fetch_check_run_logs_cached(
+            &repo_path,
+            check_run_id,
+            &head_oid,
+        ))
+        .map_err(CommandError::from)
+    })
+    .await
+    .map_err(|e| e.message)
+    .unwrap_or_else(|e| {
+        crate::github::CheckRunLogsReport::unavailable(check_run_id, fallback_head, e)
+    })
+}
+
 /// Local-first pull request preflight verification: checks working-tree
 /// cleanliness, `ci_local` git-native verification note, quarantined
 /// `git merge-tree` dry run against base, and failing GitHub checks.
@@ -250,6 +275,115 @@ pub async fn cmd_github_pr_order(
 ) -> Result<crate::github::pr_order::PrOrderReport, IpcError> {
     off_thread(move || {
         crate::github::pr_order::order_pull_requests(&repo_path, pr_numbers.as_deref())
+    })
+    .await
+}
+
+/// Syncs remote pull request head refs into `refs/waylode/pr/<n>/head` (or
+/// reports already-fetched local refs when `offline` is true).
+#[tauri::command(async)]
+pub async fn cmd_github_pr_sync_refs(
+    repo_path: String,
+    remote: Option<String>,
+    pr_numbers: Option<Vec<u64>>,
+    offline: Option<bool>,
+) -> Result<crate::github::orchestrate::PrSyncResult, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrSyncRequest {
+            repo_path,
+            remote,
+            pr_numbers: pr_numbers.unwrap_or_default(),
+            offline: offline.unwrap_or(false),
+        };
+        crate::github::orchestrate::sync_pr_refs(&req)
+    })
+    .await
+}
+
+/// Runs 2-stage local PR duplicate clustering (`git patch-id --stable` plus
+/// Type-1/2/3 AST diff fingerprinting) strictly against locally fetched refs.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_cluster(
+    repo_path: String,
+    base_ref: Option<String>,
+    locked_branches: Option<Vec<String>>,
+) -> Result<crate::github::orchestrate::PrClusterResult, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrClusterRequest {
+            repo_path,
+            base_ref,
+            locked_branches: locked_branches.unwrap_or_default(),
+        };
+        crate::github::orchestrate::cluster_prs(&req)
+    })
+    .await
+}
+
+/// Runs cumulative speculative merge simulation inside `ObjectQuarantine` and
+/// returns a deterministic, SHA-256 `plan_hash`-pinned dry-run plan.
+#[tauri::command(async)]
+pub async fn cmd_github_pr_plan_dry_run(
+    repo_path: String,
+    base_ref: Option<String>,
+    merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
+    delete_branch: Option<bool>,
+    locked_branches: Option<Vec<String>>,
+) -> Result<crate::github::orchestrate::PrDryRunPlan, IpcError> {
+    off_thread(move || {
+        let req = crate::github::orchestrate::PrPlanRequest {
+            repo_path,
+            base_ref,
+            merge_method: merge_method.unwrap_or_default(),
+            delete_branch: delete_branch.unwrap_or(false),
+            locked_branches: locked_branches.unwrap_or_default(),
+        };
+        crate::github::orchestrate::plan_dry_run(&req)
+    })
+    .await
+}
+
+/// Executes an approved PR dry-run plan via `gh`, through the same
+/// [`crate::github::orchestrate::execute_plan`] the MCP tool and `wl pr
+/// execute` call: repository trust, an `approval_receipt` naming the plan, a
+/// matching `plan_hash`, a pinned head for every merged or closed PR, the
+/// command gate on every merge and close command line, and the fresh preflight
+/// merge gate before each merge. A refusal is a typed `PrExecutionRefusal`.
+#[tauri::command(async)]
+#[allow(clippy::too_many_arguments)]
+pub async fn cmd_github_pr_execute_plan(
+    repo_path: String,
+    plan_hash: String,
+    approval_receipt: String,
+    approved_by: Option<String>,
+    base_ref: Option<String>,
+    merge_method: Option<crate::github::orchestrate::PrMergeMethod>,
+    delete_branch: Option<bool>,
+    locked_branches: Option<Vec<String>>,
+    expected_head_shas: Option<std::collections::BTreeMap<u64, String>>,
+    rate_limit_delay_ms: Option<u64>,
+    admin: Option<bool>,
+) -> Result<crate::github::orchestrate::PrExecuteResult, IpcError> {
+    off_thread(move || {
+        // A click in the panel: admit the rest of this command body as
+        // interactive work for this repository (process admission priority
+        // and the follow-up refresh), as `cmd_github_pr_action` does through
+        // `policy::guard`. It changes no gate: `execute_plan` still judges
+        // every command line through `harness::guard_command`.
+        crate::engine::process::mark_user_action(&repo_path);
+        let req = crate::github::orchestrate::PrExecuteRequest {
+            repo_path,
+            plan_hash,
+            approval_receipt,
+            approved_by,
+            base_ref,
+            merge_method: merge_method.unwrap_or_default(),
+            delete_branch: delete_branch.unwrap_or(false),
+            locked_branches: locked_branches.unwrap_or_default(),
+            expected_head_shas: expected_head_shas.unwrap_or_default(),
+            rate_limit_delay_ms,
+            admin: admin.unwrap_or(false),
+        };
+        crate::github::orchestrate::execute_plan(&req)
     })
     .await
 }
@@ -309,16 +443,39 @@ pub async fn cmd_github_pr_action(
             _ => None,
         };
         let argv = crate::github::pr_action_argv(&remote, &action, head.as_deref())?;
-        if let crate::github::PrAction::Merge {
-            number,
-            ref head_oid,
-            override_preflight,
-            ..
-        } = action
-        {
-            if !override_preflight {
-                crate::github::pr_preflight::verify_merge_preflight(&repo_path, number, head_oid)?;
+        let coordinator = crate::github::PrCoordinator::for_repo(&repo_path);
+        match action {
+            crate::github::PrAction::Create {
+                ref base,
+                draft,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_create_gate(
+                    &repo_path,
+                    base,
+                    draft,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
             }
+            crate::github::PrAction::Merge {
+                number,
+                ref head_oid,
+                override_preflight,
+                ref override_reason,
+                ..
+            } => {
+                coordinator.enforce_merge_gate(
+                    &repo_path,
+                    number,
+                    head_oid,
+                    override_preflight,
+                    override_reason.as_deref(),
+                )?;
+            }
+            crate::github::PrAction::Review { .. } => {}
         }
         let refs: Vec<&str> = argv.iter().map(String::as_str).collect();
         let policy = guard(&repo_path, &refs)?;

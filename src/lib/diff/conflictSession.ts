@@ -6,6 +6,7 @@ import type { Guarded } from "../stores/harnessStore";
 import { recordEditorDrafts } from "../files/editorDraftRegistry";
 import { flushOnPageHide } from "../async/deferredWrite";
 import type { ConflictDocument, ConflictResolutionChoice } from "./conflict";
+import type { PolicyVerdict } from "../stores/harnessStore";
 import { isRecord } from "../record";
 
 export interface ConflictFileKey {
@@ -142,6 +143,67 @@ export async function landResolvedProposal(
   return invoke<ResolvedProposalLandOutcome>("cmd_land_resolved_proposal", { repoPath, request });
 }
 
+export type ResolutionTier =
+  | "Tier1Imports"
+  | "Tier1ManifestJson"
+  | "Tier1ManifestToml"
+  | "Tier1Lockfile"
+  | "Tier2DevMapSymbolDisjoint";
+
+export interface AutoResolveFilePreview {
+  file_path: string;
+  revision: string;
+  resolved: boolean;
+  tier: ResolutionTier | null;
+  reason: string | null;
+  resolved_text: string | null;
+}
+
+export interface AutoResolveBatchFileInput {
+  file_path: string;
+  revision: string;
+}
+
+export interface AutoResolveAllRequest {
+  apply: boolean;
+  expected_revisions: AutoResolveBatchFileInput[];
+}
+
+export interface AutoResolveFileOutcome {
+  file_path: string;
+  revision: string;
+  resolved: boolean;
+  applied: boolean;
+  staged: boolean;
+  tier: ResolutionTier | null;
+  reason: string | null;
+}
+
+export interface AutoResolveAllOutcome {
+  apply: boolean;
+  total_conflicted: number;
+  resolved_count: number;
+  applied_count: number;
+  unresolved_count: number;
+  stopped_on_error: string | null;
+  policy: PolicyVerdict | null;
+  files: AutoResolveFileOutcome[];
+}
+
+export async function autoResolveConflict(
+  repoPath: string,
+  filePath: string,
+): Promise<AutoResolveFilePreview> {
+  return invoke<AutoResolveFilePreview>("cmd_auto_resolve_conflict", { repoPath, filePath });
+}
+
+export async function autoResolveAllConflicts(
+  repoPath: string,
+  request: AutoResolveAllRequest,
+): Promise<AutoResolveAllOutcome> {
+  return invoke<AutoResolveAllOutcome>("cmd_auto_resolve_all_conflicts", { repoPath, request });
+}
+
 export interface MergetoolConfig {
   configured: boolean;
   tool: string | null;
@@ -200,7 +262,11 @@ export interface ConflictSnapshot {
   worktree_mode: string;
 }
 export type WholeFileChoice = "Ours" | "Theirs" | "WorkingTree";
-export type ConflictFileChoice = { Chunks: ConflictResolutionChoice[] } | WholeFileChoice | "StageOnly";
+export type ConflictFileChoice =
+  | { Chunks: ConflictResolutionChoice[] }
+  | { Content: string }
+  | WholeFileChoice
+  | "StageOnly";
 export interface ConflictSaveRequest {
   file_path: string;
   revision: string;

@@ -3,6 +3,8 @@
 
 import { describe, expect, it } from "vitest";
 import { get } from "svelte/store";
+import fixture from "../../graph/__tests__/fixtures/binary-graph-parity.fixture.json";
+import { getLaneSegmentTable } from "../../graph/binaryGraph";
 import {
   createGraphStore,
   INITIAL_VIEWPORT_ROWS,
@@ -10,6 +12,14 @@ import {
   type CrossingEdge,
   type InvokeFn,
 } from "../graphStore";
+
+function hexToBytes(hex: string): Uint8Array<ArrayBuffer> {
+  const out = new Uint8Array(new ArrayBuffer(hex.length / 2));
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
 
 const DETAILS = {
   id: "c0",
@@ -174,6 +184,67 @@ describe("graphStore server-side viewport windowing", () => {
       await store.requestViewportRange(start, 200, "/r/big");
     }
     expect(get(store).rowWindow.size).toBeLessThanOrEqual(1200);
+  });
+
+  it("decodes GPBG binary slices, preserves LaneSegmentTable, and updates rowWindow in place without cloning", async () => {
+    const binarySliceBytes = hexToBytes(fixture.viewport_slice.binary_hex);
+    const expectedSlice = fixture.viewport_slice.expected as CommitGraphSlice;
+
+    const invoke: InvokeFn = async (cmd, args) => {
+      if (cmd === "cmd_get_commit_graph") {
+        return {
+          rows: Array.from({ length: 250 }, (_, i) => makeRow(i)),
+          refs: [],
+          head_id: "c0",
+          has_more: false,
+          graph_token: "tok-bin-1",
+          handle: "gh-parity-slice",
+          total_rows: 5000,
+          max_lane: 4,
+        } as never;
+      }
+      if (cmd === "cmd_get_commit_graph_slice") {
+        // Return a fresh ArrayBuffer copy of a real Rust-encoded GPBG binary slice on the first scroll,
+        // and plain mock slices for distant stress windows to verify bounded eviction without cloning.
+        if (Number(args?.startRow) === 1000 - 64) {
+          return binarySliceBytes.buffer.slice(0) as never;
+        }
+        return makeSlice(
+          String(args?.handle),
+          Number(args?.startRow),
+          Number(args?.count),
+          5000,
+        ) as never;
+      }
+      if (cmd === "cmd_get_commit_details") return DETAILS as never;
+      throw new Error(`unexpected cmd: ${cmd}`);
+    };
+
+    const store = createGraphStore({ invoke });
+    store.showRepo("/r/binary-slices");
+    await store.loadGraph("/r/binary-slices");
+
+    const initialRowWindow = get(store).rowWindow;
+    expect(initialRowWindow.size).toBe(250);
+
+    await store.requestViewportRange(1000, 40, "/r/binary-slices");
+    const afterBinarySlice = get(store);
+    expect(afterBinarySlice.sliceStart).toBe(expectedSlice.start_row);
+    expect(afterBinarySlice.crossingEdges).toEqual(expectedSlice.crossing_edges);
+    expect(afterBinarySlice.rows.length).toBe(expectedSlice.rows.length);
+    expect(afterBinarySlice.rows[0]?.id).toBe(expectedSlice.rows[0]?.id);
+    // Decoded binary slice rows must retain their LaneSegmentTable for GraphRenderer's fast path.
+    expect(getLaneSegmentTable(afterBinarySlice.rows)).not.toBeNull();
+    // rowWindow must be updated in place, not cloned with `new Map(current.rowWindow)`.
+    expect(afterBinarySlice.rowWindow).toBe(initialRowWindow);
+
+    // Confirm bounded eviction <= 1200 still preserves the same Map instance across many slices.
+    for (const start of [1500, 2000, 2500, 3000, 3500, 4000, 4500]) {
+      await store.requestViewportRange(start, 200, "/r/binary-slices");
+      const current = get(store);
+      expect(current.rowWindow).toBe(initialRowWindow);
+      expect(current.rowWindow.size).toBeLessThanOrEqual(1200);
+    }
   });
 
   it("cancels stale slice requests so out-of-order responses never clobber the latest viewport", async () => {

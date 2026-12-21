@@ -366,6 +366,7 @@ pub(super) enum TableId {
     RustLocalBindings = 156,
     StructuralTypes = 157,
     StructuralAliasesByName = 158,
+    TsExportGraph = 159,
 }
 
 #[inline]
