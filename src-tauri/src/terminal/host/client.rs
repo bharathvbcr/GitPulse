@@ -2635,12 +2635,20 @@ impl HelloFailure {
     }
 }
 
-/// Waits, at most two seconds, until nothing accepts on `socket`: the host
-/// that held it has exited, so a new one can bind it.
+/// Waits, at most two seconds, until nothing accepts on `socket` and nobody
+/// holds this protocol's host lock beside it. A retiring host closes its socket
+/// first, then writes out its transcripts, and gives up the lock last; a host
+/// started before that finds the lock taken and exits.
 fn wait_for_socket_gone(socket: &std::path::Path) {
     let deadline = Instant::now() + Duration::from_secs(2);
+    let lock_file = super::lock_name(PROTOCOL);
+    let lock_free = || {
+        socket.parent().is_none_or(|dir| {
+            matches!(crate::daemon_lock::running_named(dir, &lock_file), Ok(None))
+        })
+    };
     while Instant::now() < deadline {
-        if UnixStream::connect(socket).is_err() {
+        if UnixStream::connect(socket).is_err() && lock_free() {
             break;
         }
         std::thread::sleep(Duration::from_millis(25));

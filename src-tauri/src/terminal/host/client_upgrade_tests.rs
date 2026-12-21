@@ -125,3 +125,34 @@ fn legacy_discover_all_includes_same_protocol_sockets_in_legacy_profile_dir() {
         super::super::legacy::LegacyStatus::Listed { .. }
     ));
 }
+
+/// The defect: a retiring host closes its socket before it writes out its
+/// transcripts and releases its lock. The replacement was started as soon as
+/// the socket went, found the lock still held and exited, and the app was left
+/// without a terminal host until something asked again.
+#[test]
+fn a_retiring_hosts_lock_is_waited_for_after_its_socket_goes() {
+    let dir = tempfile::tempdir().unwrap();
+    let sock = dir.path().join(super::super::socket_name(PROTOCOL));
+    let lock_file = super::super::lock_name(PROTOCOL);
+    let crate::daemon_lock::Acquire::Held(held) =
+        crate::daemon_lock::acquire_named(dir.path(), &lock_file, "0.9.0")
+    else {
+        panic!("the lock of an empty directory was not acquired");
+    };
+    // The socket is already gone; the transcripts take longer than the lock's
+    // own retry (80 ms).
+    let flushing = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(400));
+        drop(held);
+    });
+    wait_for_socket_gone(&sock);
+    assert!(
+        matches!(
+            crate::daemon_lock::acquire_named(dir.path(), &lock_file, "1.0.0"),
+            crate::daemon_lock::Acquire::Held(_)
+        ),
+        "a host started now would exit: the lock is still held"
+    );
+    flushing.join().unwrap();
+}
