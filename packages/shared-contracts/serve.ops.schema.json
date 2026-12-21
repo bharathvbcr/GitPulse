@@ -2271,6 +2271,11 @@
       "type": "object",
       "required": false,
       "fields": {
+        "cause": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "codes": {
           "type": "array",
           "required": false,
@@ -2395,6 +2400,11 @@
         "active": {
           "type": "boolean",
           "required": true
+        },
+        "cause": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "directives": {
           "type": "array",
@@ -2759,6 +2769,16 @@
           "required": false,
           "omitempty": true
         },
+        "hold_deadline": {
+          "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "hold_reason": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
+        },
         "idle_deadline": {
           "type": "integer",
           "required": false,
@@ -2795,6 +2815,11 @@
         },
         "no_progress_steps": {
           "type": "integer",
+          "required": false,
+          "omitempty": true
+        },
+        "pressure_held": {
+          "type": "boolean",
           "required": false,
           "omitempty": true
         },
@@ -3165,6 +3190,11 @@
         "expected_revision": {
           "type": "integer",
           "required": true
+        },
+        "git_hooks_path": {
+          "type": "string",
+          "required": false,
+          "omitempty": true
         },
         "harness": {
           "type": "object",
@@ -8885,6 +8915,16 @@
               "required": false,
               "omitempty": true
             },
+            "hold_deadline": {
+              "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "hold_reason": {
+              "type": "string",
+              "required": false,
+              "omitempty": true
+            },
             "idle_deadline": {
               "type": "integer",
               "required": false,
@@ -8921,6 +8961,11 @@
             },
             "no_progress_steps": {
               "type": "integer",
+              "required": false,
+              "omitempty": true
+            },
+            "pressure_held": {
+              "type": "boolean",
               "required": false,
               "omitempty": true
             },
@@ -9202,6 +9247,16 @@
                     "required": false,
                     "omitempty": true
                   },
+                  "hold_deadline": {
+                    "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "hold_reason": {
+                    "type": "string",
+                    "required": false,
+                    "omitempty": true
+                  },
                   "idle_deadline": {
                     "type": "integer",
                     "required": false,
@@ -9238,6 +9293,11 @@
                   },
                   "no_progress_steps": {
                     "type": "integer",
+                    "required": false,
+                    "omitempty": true
+                  },
+                  "pressure_held": {
+                    "type": "boolean",
                     "required": false,
                     "omitempty": true
                   },
