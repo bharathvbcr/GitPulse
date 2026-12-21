@@ -17,6 +17,7 @@ use waylode_lib::desktop::{accessibility, take_pending_open_from_state, DesktopS
 use waylode_lib::host_platform::HostPlatform;
 use waylode_lib::ipc_error::IpcErrorKind;
 use waylode_lib::mods::ModsState;
+use waylode_lib::procguard::LockedSpawn;
 use waylode_lib::tool_config;
 use waylode_lib::workbench::WorkbenchState;
 
@@ -300,7 +301,7 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
         let status = std::process::Command::new("git")
             .args(["init", "-q"])
             .current_dir(repo)
-            .status()
+            .status_locked()
             .expect("git init");
         assert!(status.success(), "git init succeeded");
     }
@@ -309,7 +310,7 @@ fn resolve_repo_paths_batch_preserves_order_and_classifies_failures() {
     let status = std::process::Command::new("git")
         .args(["config", "core.fsmonitor", "/bin/true"])
         .current_dir(&repo_b)
-        .status()
+        .status_locked()
         .expect("git config core.fsmonitor");
     assert!(status.success());
 
