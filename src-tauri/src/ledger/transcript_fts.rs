@@ -116,6 +116,32 @@ pub fn fts_db_path(repo_path: &str) -> PathBuf {
     canonical.join(".devcouncil").join("transcript_fts.sqlite")
 }
 
+/// The exclude line for the index's machine files: the database and its `-wal`
+/// and `-shm`, and nothing else in `.devcouncil/`.
+const FTS_EXCLUDE_PATTERN: &str = "/.devcouncil/transcript_fts.sqlite*";
+/// One path the pattern must make git ignore, asked of `git check-ignore`.
+const FTS_EXCLUDE_QUERY: &str = ".devcouncil/transcript_fts.sqlite";
+
+/// The index holds transcript text, so it must not show up in a checkout as an
+/// untracked file that `git add -A` would commit. Written through the owner the
+/// ledger uses. Best effort: a read-only `.git`, or a directory that is not a
+/// git work tree, must not fail the index.
+fn keep_index_out_of_git_status(repo: &Path) {
+    let outcome = crate::devmap::init::ensure_glob_excluded(
+        repo,
+        FTS_EXCLUDE_QUERY,
+        FTS_EXCLUDE_PATTERN,
+        "# GitPulse: transcript index (machine-generated, never committed)",
+    );
+    if !outcome.is_clean() {
+        log::warn!(
+            target: "transcript_fts",
+            "could not keep {}/.devcouncil/transcript_fts.sqlite* out of git status: {outcome:?}",
+            repo.display()
+        );
+    }
+}
+
 /// Scrubs text through `dc_redact` + `ledger::redact` before disk persistence.
 fn scrub_for_index(raw: &str) -> String {
     let stage1 = dc_redact::redact_secrets(raw);
@@ -135,6 +161,9 @@ impl TranscriptFtsStore {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| format!("create {}: {e}", parent.display()))?;
+            if let Some(repo) = parent.parent() {
+                keep_index_out_of_git_status(repo);
+            }
         }
         let conn =
             Connection::open(db_path).map_err(|e| format!("open {}: {e}", db_path.display()))?;
@@ -852,6 +881,20 @@ mod tests {
             fts_metrics_snapshot().truncate_checkpoints > before_trim.truncate_checkpoints,
             "idle trim must run bounded TRUNCATE checkpoint on cached FTS store"
         );
+    }
+
+    #[test]
+    fn the_index_is_not_an_untracked_file_in_the_checkout() {
+        let repo = crate::test_support::git_repo();
+        let db = fts_db_path(&repo.path().to_string_lossy());
+        let _store = TranscriptFtsStore::open(&db).expect("open the index");
+        assert!(db.exists());
+        let status = crate::engine::git_cli::git_text(
+            repo.path(),
+            &["status", "--porcelain", "--untracked-files=all"],
+        )
+        .expect("git status");
+        assert!(!status.contains("transcript_fts"), "{status}");
     }
 
     #[test]
