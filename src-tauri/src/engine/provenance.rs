@@ -4471,6 +4471,135 @@ mod batch_tests {
             .expect("one row");
         assert!(f.verification.is_some(), "the note was not found: {f:?}");
     }
+
+    #[test]
+    fn unhydrated_trailer_commits_resolve_via_fallback_in_freshness_rows() {
+        let repo = Repo::new(1);
+        std::fs::write(repo.path().join("trailer.txt"), "hello\n").unwrap();
+        repo.git(&["add", "trailer.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: plain git clone commit\n\nWaylode-Session: sess-trailer-1\nWaylode-Actor: claude",
+        ]);
+        let sha = repo.rev("HEAD");
+
+        // No refs/notes/gitpulse/sessions ref exists at all.
+        assert!(read_session_note(repo.as_str(), &sha).unwrap().is_none());
+
+        let rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row.session_basis, "recorded_trailer");
+        assert!(!row.session_ambiguous);
+        let session = row.session.as_ref().expect("trailer fallback session");
+        assert_eq!(session.session_id, "sess-trailer-1");
+        assert_eq!(session.actor_kind, "claude");
+        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
+        assert_eq!(session.window_ms, None);
+    }
+
+    #[test]
+    fn trailer_hydration_writes_notes_skips_existing_and_resolves_via_noted_commits() {
+        let repo = Repo::new(1);
+
+        // Commit 1: already has a deterministic recorded note + trailer with a different id.
+        std::fs::write(repo.path().join("existing.txt"), "one\n").unwrap();
+        repo.git(&["add", "existing.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: existing note\n\nWaylode-Session: trailer-should-not-overwrite\nWaylode-Actor: codex",
+        ]);
+        let existing_sha = repo.rev("HEAD");
+        write_session_note(
+            repo.as_str(),
+            &existing_sha,
+            &SessionEpisodeNote {
+                session_id: "recorded-owner-session".into(),
+                actor_kind: "claude".into(),
+                transcript_path: Some("/tmp/recorded.jsonl".into()),
+                created_at: 1_788_000_000,
+                summary: Some("original recorded note".into()),
+                attribution: Some("recorded".into()),
+                window_ms: None,
+            },
+        )
+        .expect("write existing recorded note");
+
+        // Commit 2: trailer-only commit (no note yet).
+        std::fs::write(repo.path().join("trailer_only.txt"), "two\n").unwrap();
+        repo.git(&["add", "trailer_only.txt"]);
+        repo.git(&[
+            "commit",
+            "-m",
+            "feat: cloned trailer commit\n\nWaylode-Session: sess-hydrated-2\nWaylode-Actor: gemini",
+        ]);
+        let trailer_sha = repo.rev("HEAD");
+
+        // Before hydration: trailer_sha is not in noted_commits and resolves via fallback.
+        let before_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
+        assert!(!before_noted.contains_key(&trailer_sha));
+        let before_rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&trailer_sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(before_rows[0].session_basis, "recorded_trailer");
+        assert_eq!(before_rows[0].distance, None);
+
+        // Hydrate via GitWriter wrapper (which delegates under repo_mutation_lock).
+        let report = crate::engine::git_writer::GitWriter::hydrate_trailer_session_notes(
+            repo.as_str(),
+            Some(10),
+        )
+        .expect("hydrate trailer session notes");
+        assert_eq!(report.scanned, 2);
+        assert_eq!(report.hydrated, 1);
+        assert_eq!(report.skipped_existing, 1);
+        assert!(!report.truncated);
+
+        // Existing recorded note was NOT overwritten.
+        let kept = read_session_note(repo.as_str(), &existing_sha)
+            .unwrap()
+            .expect("existing note must remain");
+        assert_eq!(kept.session_id, "recorded-owner-session");
+        assert_eq!(kept.attribution.as_deref(), Some("recorded"));
+        assert_eq!(kept.summary.as_deref(), Some("original recorded note"));
+
+        // Hydrated note was written with attribution "recorded_trailer".
+        let hydrated = read_session_note(repo.as_str(), &trailer_sha)
+            .unwrap()
+            .expect("hydrated note must exist");
+        assert_eq!(hydrated.session_id, "sess-hydrated-2");
+        assert_eq!(hydrated.actor_kind, "gemini");
+        assert_eq!(hydrated.attribution.as_deref(), Some("recorded_trailer"));
+        assert_eq!(hydrated.window_ms, None);
+
+        // Subsequent freshness_rows resolves via noted_commits (fast notes index).
+        let after_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
+        assert!(after_noted.contains_key(&trailer_sha));
+        let after_rows = freshness_rows(
+            repo.path(),
+            std::slice::from_ref(&trailer_sha),
+            Some("main"),
+            16,
+            Unnoted::Skip,
+        );
+        assert_eq!(after_rows[0].session_basis, "recorded_note");
+        assert_eq!(after_rows[0].distance, Some(0));
+        let session = after_rows[0].session.as_ref().expect("hydrated session");
+        assert_eq!(session.session_id, "sess-hydrated-2");
+        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
+    }
 }
 
 #[cfg(test)]
@@ -4641,134 +4770,5 @@ mod green_ref_tests {
         };
         write_verification_note(path, &c1, &with_tree).expect("write");
         assert_eq!(read_verification_note(path, &c1).unwrap(), Some(with_tree));
-    }
-
-    #[test]
-    fn unhydrated_trailer_commits_resolve_via_fallback_in_freshness_rows() {
-        let repo = Repo::new(1);
-        std::fs::write(repo.path().join("trailer.txt"), "hello\n").unwrap();
-        repo.git(&["add", "trailer.txt"]);
-        repo.git(&[
-            "commit",
-            "-m",
-            "feat: plain git clone commit\n\nWaylode-Session: sess-trailer-1\nWaylode-Actor: claude",
-        ]);
-        let sha = repo.rev("HEAD");
-
-        // No refs/notes/gitpulse/sessions ref exists at all.
-        assert!(read_session_note(repo.as_str(), &sha).unwrap().is_none());
-
-        let rows = freshness_rows(
-            repo.path(),
-            std::slice::from_ref(&sha),
-            Some("main"),
-            16,
-            Unnoted::Skip,
-        );
-        assert_eq!(rows.len(), 1);
-        let row = &rows[0];
-        assert_eq!(row.session_basis, "recorded_trailer");
-        assert!(!row.session_ambiguous);
-        let session = row.session.as_ref().expect("trailer fallback session");
-        assert_eq!(session.session_id, "sess-trailer-1");
-        assert_eq!(session.actor_kind, "claude");
-        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
-        assert_eq!(session.window_ms, None);
-    }
-
-    #[test]
-    fn trailer_hydration_writes_notes_skips_existing_and_resolves_via_noted_commits() {
-        let repo = Repo::new(1);
-
-        // Commit 1: already has a deterministic recorded note + trailer with a different id.
-        std::fs::write(repo.path().join("existing.txt"), "one\n").unwrap();
-        repo.git(&["add", "existing.txt"]);
-        repo.git(&[
-            "commit",
-            "-m",
-            "feat: existing note\n\nWaylode-Session: trailer-should-not-overwrite\nWaylode-Actor: codex",
-        ]);
-        let existing_sha = repo.rev("HEAD");
-        write_session_note(
-            repo.as_str(),
-            &existing_sha,
-            &SessionEpisodeNote {
-                session_id: "recorded-owner-session".into(),
-                actor_kind: "claude".into(),
-                transcript_path: Some("/tmp/recorded.jsonl".into()),
-                created_at: 1_788_000_000,
-                summary: Some("original recorded note".into()),
-                attribution: Some("recorded".into()),
-                window_ms: None,
-            },
-        )
-        .expect("write existing recorded note");
-
-        // Commit 2: trailer-only commit (no note yet).
-        std::fs::write(repo.path().join("trailer_only.txt"), "two\n").unwrap();
-        repo.git(&["add", "trailer_only.txt"]);
-        repo.git(&[
-            "commit",
-            "-m",
-            "feat: cloned trailer commit\n\nWaylode-Session: sess-hydrated-2\nWaylode-Actor: gemini",
-        ]);
-        let trailer_sha = repo.rev("HEAD");
-
-        // Before hydration: trailer_sha is not in noted_commits and resolves via fallback.
-        let before_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
-        assert!(!before_noted.contains_key(&trailer_sha));
-        let before_rows = freshness_rows(
-            repo.path(),
-            std::slice::from_ref(&trailer_sha),
-            Some("main"),
-            16,
-            Unnoted::Skip,
-        );
-        assert_eq!(before_rows[0].session_basis, "recorded_trailer");
-        assert_eq!(before_rows[0].distance, None);
-
-        // Hydrate via GitWriter wrapper (which delegates under repo_mutation_lock).
-        let report = crate::engine::git_writer::GitWriter::hydrate_trailer_session_notes(
-            repo.as_str(),
-            Some(10),
-        )
-        .expect("hydrate trailer session notes");
-        assert_eq!(report.scanned, 2);
-        assert_eq!(report.hydrated, 1);
-        assert_eq!(report.skipped_existing, 1);
-        assert!(!report.truncated);
-
-        // Existing recorded note was NOT overwritten.
-        let kept = read_session_note(repo.as_str(), &existing_sha)
-            .unwrap()
-            .expect("existing note must remain");
-        assert_eq!(kept.session_id, "recorded-owner-session");
-        assert_eq!(kept.attribution.as_deref(), Some("recorded"));
-        assert_eq!(kept.summary.as_deref(), Some("original recorded note"));
-
-        // Hydrated note was written with attribution "recorded_trailer".
-        let hydrated = read_session_note(repo.as_str(), &trailer_sha)
-            .unwrap()
-            .expect("hydrated note must exist");
-        assert_eq!(hydrated.session_id, "sess-hydrated-2");
-        assert_eq!(hydrated.actor_kind, "gemini");
-        assert_eq!(hydrated.attribution.as_deref(), Some("recorded_trailer"));
-        assert_eq!(hydrated.window_ms, None);
-
-        // Subsequent freshness_rows resolves via noted_commits (fast notes index).
-        let after_noted = noted_commits(repo.path(), SESSION_NOTES_REF).unwrap();
-        assert!(after_noted.contains_key(&trailer_sha));
-        let after_rows = freshness_rows(
-            repo.path(),
-            std::slice::from_ref(&trailer_sha),
-            Some("main"),
-            16,
-            Unnoted::Skip,
-        );
-        assert_eq!(after_rows[0].session_basis, "recorded_note");
-        assert_eq!(after_rows[0].distance, Some(0));
-        let session = after_rows[0].session.as_ref().expect("hydrated session");
-        assert_eq!(session.session_id, "sess-hydrated-2");
-        assert_eq!(session.attribution.as_deref(), Some("recorded_trailer"));
     }
 }
