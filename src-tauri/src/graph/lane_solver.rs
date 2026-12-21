@@ -147,6 +147,73 @@ pub struct LaneHint {
     pub color: u32,
 }
 
+/// Maximum number of cached suffix rows inspected when searching for active-lane
+/// convergence during [`LaneSolver::solve_incremental_prefix`]. Updates whose
+/// attachments or displaced segments exceed this budget fall back automatically
+/// to a full [`LaneSolver::solve_with_hints`] pass.
+pub const MAX_PREFIX_CONVERGENCE_ROWS: usize = 2_048;
+
+/// Compact solver frontier metadata captured during a full or incremental solve.
+///
+/// Retained alongside a [`crate::graph::SolvedGraphSession`] so incremental
+/// prefix re-solves can verify that the cached suffix can be reused verbatim
+/// without color-cursor drift or lane collisions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SolverFrontier {
+    pub palette_size: u32,
+    pub max_lane: u32,
+    /// True if any non-mainline segment in the solved graph had to share a
+    /// concurrently active color or paint in `MAINLINE_COLOR` (possible only
+    /// when concurrent branch width reaches or exceeds `palette_size`).
+    pub has_color_collisions: bool,
+}
+
+/// Output of a converged [`LaneSolver::solve_incremental_prefix`] pass.
+#[derive(Debug, Clone)]
+pub struct PrefixSolveResult {
+    /// Newly solved rows covering `new_prefix ++ cached_rows[0..converged_at_old_row]`.
+    pub prefix_rows: Vec<VisualCommitRow>,
+    /// Number of newly prepended commits (`new_prefix.len()`).
+    pub added_count: usize,
+    /// Row index in `cached_rows` where active lanes and boundary reservations
+    /// converged; `cached_rows[converged_at_old_row..kept_suffix_end]` is reused
+    /// verbatim with shifted row indices.
+    pub converged_at_old_row: usize,
+    /// Exclusive upper bound in `cached_rows` retained after `max_commits` truncation.
+    pub kept_suffix_end: usize,
+    /// Updated frontier metadata for the combined graph.
+    pub frontier: SolverFrontier,
+}
+
+trait LaneHintLookup {
+    fn is_empty(&self) -> bool;
+    fn get_hint(&self, id: &str) -> Option<LaneHint>;
+}
+
+impl LaneHintLookup for HashMap<String, LaneHint> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        HashMap::is_empty(self)
+    }
+
+    #[inline]
+    fn get_hint(&self, id: &str) -> Option<LaneHint> {
+        self.get(id).copied()
+    }
+}
+
+impl LaneHintLookup for FxHashMap<&str, LaneHint> {
+    #[inline]
+    fn is_empty(&self) -> bool {
+        FxHashMap::is_empty(self)
+    }
+
+    #[inline]
+    fn get_hint(&self, id: &str) -> Option<LaneHint> {
+        self.get(id).copied()
+    }
+}
+
 /// Stable-column lane solver with a pinned mainline.
 ///
 /// The graph is decomposed into **branch segments**: maximal first-parent
@@ -402,10 +469,60 @@ impl LaneSolver {
         hint: &MainlineHint,
         lane_hints: &HashMap<String, LaneHint>,
     ) -> Vec<VisualCommitRow> {
-        let commits = commits.into_commit_vec();
+        self.solve_internal(commits.into_commit_vec(), hint, lane_hints)
+            .0
+    }
+
+    /// Like [`LaneSolver::solve_with_hints`], and also returns compact
+    /// [`SolverFrontier`] metadata for subsequent incremental prefix re-solves.
+    pub fn solve_with_hints_and_frontier(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        lane_hints: &HashMap<String, LaneHint>,
+    ) -> (Vec<VisualCommitRow>, SolverFrontier) {
+        self.solve_internal(commits.into_commit_vec(), hint, lane_hints)
+    }
+
+    /// Like [`LaneSolver::solve_with_hints_and_frontier`], reading prior
+    /// `(lane, color_index)` hints directly from a slice of cached
+    /// [`VisualCommitRow`]s without allocating an owned `HashMap<String, LaneHint>`.
+    pub fn solve_with_row_hints(
+        &mut self,
+        commits: impl IntoCommitVec,
+        hint: &MainlineHint,
+        prior_rows: &[VisualCommitRow],
+    ) -> (Vec<VisualCommitRow>, SolverFrontier) {
+        let mut borrowed_hints: FxHashMap<&str, LaneHint> =
+            FxHashMap::with_capacity_and_hasher(prior_rows.len(), Default::default());
+        for row in prior_rows {
+            borrowed_hints.insert(
+                row.id.as_str(),
+                LaneHint {
+                    column: row.lane,
+                    color: row.color_index,
+                },
+            );
+        }
+        self.solve_internal(commits.into_commit_vec(), hint, &borrowed_hints)
+    }
+
+    fn solve_internal(
+        &mut self,
+        commits: Vec<RawCommitNode>,
+        hint: &MainlineHint,
+        lane_hints: &impl LaneHintLookup,
+    ) -> (Vec<VisualCommitRow>, SolverFrontier) {
         let n = commits.len();
         if n == 0 {
-            return Vec::new();
+            return (
+                Vec::new(),
+                SolverFrontier {
+                    palette_size: self.palette_size,
+                    max_lane: 0,
+                    has_color_collisions: false,
+                },
+            );
         }
         let window_end = n - 1;
         const NONE_SEG: usize = usize::MAX;
@@ -472,7 +589,7 @@ impl LaneSolver {
                     && segments[seg_id].hint.is_none()
                     && !lane_hints.is_empty()
                 {
-                    if let Some(&prior) = lane_hints.get(commit.id.as_str()) {
+                    if let Some(prior) = lane_hints.get_hint(commit.id.as_str()) {
                         segments[seg_id].hint = Some(prior);
                     }
                 }
@@ -724,6 +841,7 @@ impl LaneSolver {
         // deterministic, unavoidable collision. The mainline is swept first
         // with the cursor at MAINLINE_COLOR, so it always paints in that
         // slot and holds it for the whole window.
+        let mut has_color_collisions = false;
         {
             /// Rows between a column's previous occupant ending and its next
             /// beginning under which the two still read as one line.
@@ -816,6 +934,11 @@ impl LaneSolver {
                     chosen
                 };
                 seg.color = chosen;
+                if s != MAINLINE_SEGMENT
+                    && (in_use[chosen as usize] > 0 || chosen == mainline_color)
+                {
+                    has_color_collisions = true;
+                }
                 cursor = (chosen as usize + 1) % palette;
                 in_use[chosen as usize] += 1;
                 expiry.push(Reverse((until, chosen)));
@@ -940,8 +1063,937 @@ impl LaneSolver {
             });
         }
 
-        visual_rows
+        let frontier = SolverFrontier {
+            palette_size: self.palette_size,
+            max_lane: width.saturating_sub(1),
+            has_color_collisions,
+        };
+        (visual_rows, frontier)
     }
+
+    /// Incrementally solves `prefix` prepended onto `cached_rows` by re-solving
+    /// only `prefix` plus the minimal convergence zone `cached_rows[0..c]` until
+    /// active lanes and boundary reservations match `cached_rows` verbatim.
+    ///
+    /// Returns `None` whenever the mainline anchor changed, a parent attaches
+    /// deeper than [`MAX_PREFIX_CONVERGENCE_ROWS`], active lanes fail to converge
+    /// within the bounded row budget, or the cached suffix has color collisions;
+    /// callers should then fall back to [`LaneSolver::solve_with_row_hints`].
+    pub fn solve_incremental_prefix(
+        &mut self,
+        prefix: &[RawCommitNode],
+        cached_rows: &[VisualCommitRow],
+        max_commits: usize,
+        hint: &MainlineHint,
+        old_mainline_id: Option<&str>,
+        frontier: Option<&SolverFrontier>,
+    ) -> Option<PrefixSolveResult> {
+        let k = prefix.len();
+        let m = cached_rows.len();
+        if k == 0 || m == 0 || max_commits == 0 || k >= max_commits {
+            return None;
+        }
+        if let Some(f) = frontier {
+            if f.palette_size != self.palette_size || f.has_color_collisions {
+                return None;
+            }
+        }
+        let old_mainline_id = old_mainline_id?;
+        let m_kept = m.min(max_commits - k);
+        if m_kept == 0 {
+            return None;
+        }
+        let scan_limit = m_kept.min(MAX_PREFIX_CONVERGENCE_ROWS);
+
+        let mut prefix_row_of: FxHashMap<&str, usize> =
+            FxHashMap::with_capacity_and_hasher(k, Default::default());
+        for (idx, commit) in prefix.iter().enumerate() {
+            if commit.id.is_empty() || prefix_row_of.insert(commit.id.as_str(), idx).is_some() {
+                return None;
+            }
+        }
+
+        let mut cached_prefix_map: FxHashMap<&str, usize> =
+            FxHashMap::with_capacity_and_hasher(scan_limit, Default::default());
+        for (idx, row) in cached_rows.iter().enumerate().take(scan_limit) {
+            if !row.id.is_empty() {
+                cached_prefix_map.entry(row.id.as_str()).or_insert(idx);
+            }
+        }
+
+        // Verify no duplicate IDs between prefix and cached window, and find the
+        // deepest row in `cached_rows` referenced by any parent of `prefix`.
+        let mut max_attach_old_row: Option<usize> = None;
+        for (i, commit) in prefix.iter().enumerate() {
+            if cached_prefix_map.contains_key(commit.id.as_str()) {
+                return None;
+            }
+            for parent in &commit.parent_ids {
+                if parent.is_empty() {
+                    continue;
+                }
+                if let Some(&pr) = prefix_row_of.get(parent.as_str()) {
+                    if pr <= i {
+                        return None;
+                    }
+                    continue;
+                }
+                if let Some(&old_r) = cached_prefix_map.get(parent.as_str()) {
+                    max_attach_old_row =
+                        Some(max_attach_old_row.map_or(old_r, |cur| cur.max(old_r)));
+                } else if scan_limit < m_kept {
+                    // Parent might sit deeper than `scan_limit` in `cached_rows`;
+                    // fall back to full solve rather than risking a false dangling stub.
+                    return None;
+                }
+            }
+        }
+
+        // Verify mainline continuity: the new mainline must either stay anchored
+        // at `old_mainline_id` or extend strictly forward through `prefix` into
+        // `old_mainline_id`.
+        let old_ml_row = *cached_prefix_map.get(old_mainline_id)?;
+        if !cached_rows[old_ml_row].is_mainline {
+            return None;
+        }
+        let lookup_combined = |id: &str| -> Option<usize> {
+            if id.is_empty() {
+                return None;
+            }
+            if let Some(&r) = prefix_row_of.get(id) {
+                return Some(r);
+            }
+            cached_prefix_map.get(id).map(|&r| k + r)
+        };
+        let first_parent_combined = |row: usize| -> Option<usize> {
+            let parent = if row < k {
+                prefix[row].parent_ids.first()?
+            } else {
+                cached_rows[row - k].parent_ids.first()?
+            };
+            lookup_combined(parent).filter(|&r| r > row)
+        };
+        let chain_reaches = |start: usize, target: usize| -> bool {
+            let mut cur = start;
+            while cur < target {
+                match first_parent_combined(cur) {
+                    Some(next) => cur = next,
+                    None => return false,
+                }
+            }
+            cur == target
+        };
+
+        let anchor = hint
+            .branch_tips
+            .iter()
+            .find_map(|id| lookup_combined(id))
+            .or_else(|| hint.fallback_tip.as_deref().and_then(lookup_combined))
+            .unwrap_or(0);
+        let mut ml_tip = anchor;
+        let mut extended = true;
+        while extended {
+            extended = false;
+            for id in &hint.branch_tips {
+                let Some(row) = lookup_combined(id) else {
+                    continue;
+                };
+                if row < ml_tip && chain_reaches(row, ml_tip) {
+                    ml_tip = row;
+                    extended = true;
+                }
+            }
+        }
+        let old_ml_combined = k + old_ml_row;
+        if ml_tip > old_ml_combined || !chain_reaches(ml_tip, old_ml_combined) {
+            return None;
+        }
+
+        // Start convergence search right after the deepest attachment (and at
+        // least past `old_ml_row` if mainline advanced through `prefix`).
+        let mut c = match max_attach_old_row {
+            Some(r) => (r + 1).min(scan_limit),
+            None => 1.min(scan_limit),
+        };
+        if ml_tip < old_ml_combined {
+            c = c.max((old_ml_row + 1).min(scan_limit));
+        }
+
+        for _attempt in 0..4 {
+            match self.try_solve_prefix_at(
+                prefix,
+                cached_rows,
+                c,
+                m_kept,
+                ml_tip,
+                frontier,
+                &prefix_row_of,
+                &cached_prefix_map,
+            ) {
+                PrefixAttempt::Converged(result) => return Some(result),
+                PrefixAttempt::RetryAt(next_c) if next_c > c && next_c <= scan_limit => {
+                    c = next_c;
+                }
+                PrefixAttempt::Fallback | PrefixAttempt::RetryAt(_) => return None,
+            }
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn try_solve_prefix_at(
+        &mut self,
+        prefix: &[RawCommitNode],
+        cached_rows: &[VisualCommitRow],
+        c: usize,
+        m_kept: usize,
+        ml_tip: usize,
+        frontier: Option<&SolverFrontier>,
+        prefix_row_of: &FxHashMap<&str, usize>,
+        cached_prefix_map: &FxHashMap<&str, usize>,
+    ) -> PrefixAttempt {
+        const NONE_SEG: usize = usize::MAX;
+        let k = prefix.len();
+        let local_n = k + c;
+        let window_end = local_n - 1;
+
+        enum LocalConnSpec {
+            Dangling,
+            Edge {
+                segment: usize,
+                target_row: usize,
+            },
+            BoundaryFixed {
+                target_lane: u32,
+                target_color: u32,
+                target_row: usize,
+            },
+        }
+
+        struct BoundaryExpectation {
+            lane: u32,
+            color: u32,
+            is_mainline: bool,
+            visual_active_at_end: bool,
+        }
+
+        let mut segments: Vec<Segment> = Vec::new();
+        let mut seg_boundary: Vec<Option<BoundaryExpectation>> = Vec::new();
+        let mut seg_of_row: Vec<usize> = vec![0; local_n];
+        let mut conn_specs_flat: Vec<LocalConnSpec> = Vec::with_capacity(local_n);
+        let mut conn_offsets: Vec<usize> = Vec::with_capacity(local_n + 1);
+        conn_offsets.push(0);
+
+        let lookup_local = |id: &str| -> Option<usize> {
+            if id.is_empty() {
+                return None;
+            }
+            if let Some(&r) = prefix_row_of.get(id) {
+                return Some(r);
+            }
+            cached_prefix_map
+                .get(id)
+                .copied()
+                .filter(|&r| r < c)
+                .map(|r| k + r)
+        };
+
+        // ---- Pass 0: reserve mainline within `0..local_n`.
+        let mut pending: Vec<usize> = vec![NONE_SEG; local_n];
+        let mut pending_count: usize = 0;
+        let mut mainline_crosses = false;
+        {
+            let mut mainline = Segment::new(0, ml_tip.min(local_n), ml_tip.min(window_end));
+            mainline.pinned = true;
+            segments.push(mainline);
+            seg_boundary.push(None);
+            let mut cur = ml_tip;
+            while cur < local_n {
+                if pending[cur] == NONE_SEG {
+                    pending_count += 1;
+                }
+                pending[cur] = MAINLINE_SEGMENT;
+                let parent_opt = if cur < k {
+                    prefix[cur].parent_ids.first()
+                } else {
+                    cached_rows[cur - k].parent_ids.first()
+                };
+                let Some(parent_id) = parent_opt else {
+                    break;
+                };
+                if let Some(next_row) = lookup_local(parent_id).filter(|&r| r > cur) {
+                    cur = next_row;
+                } else {
+                    // Check if mainline continues across `c` into `cached_rows[c..m_kept]`.
+                    if cur >= k {
+                        let old_j = cur - k;
+                        if let Some(conn) = cached_rows[old_j].connections.first() {
+                            if !conn.is_dangling {
+                                let old_target = old_j + conn.to_row_offset as usize;
+                                if old_target >= c
+                                    && old_target < m_kept
+                                    && cached_rows[old_target].is_mainline
+                                {
+                                    mainline_crosses = true;
+                                }
+                            }
+                        }
+                    }
+                    break;
+                }
+            }
+            if mainline_crosses {
+                seg_boundary[MAINLINE_SEGMENT] = Some(BoundaryExpectation {
+                    lane: MAINLINE_COLUMN,
+                    color: MAINLINE_COLOR % self.palette_size,
+                    is_mainline: true,
+                    visual_active_at_end: true,
+                });
+            }
+        }
+
+        // Boundary targets in `cached_rows[c..m_kept]` that were spawned by a
+        // merge row in `cached_rows[0..c]`.
+        let mut boundary_pending: FxHashMap<usize, usize> = FxHashMap::default();
+        // For segments in `0..local_n` whose closing connector crosses `c`,
+        // remember their expected `(lane, color)` from `cached_rows`.
+        let mut crossing_close_expectation: Vec<Option<(u32, u32)>> = vec![None; 1];
+
+        // ---- Pass 1: build segments and flat connection specs for `0..local_n`.
+        for i in 0..local_n {
+            let seg_id = if pending[i] != NONE_SEG {
+                let seg = pending[i];
+                pending[i] = NONE_SEG;
+                pending_count -= 1;
+                seg
+            } else {
+                segments.push(Segment::new(i, i, i));
+                seg_boundary.push(None);
+                crossing_close_expectation.push(None);
+                segments.len() - 1
+            };
+            seg_of_row[i] = seg_id;
+            segments[seg_id].last_row = i;
+
+            if i >= k {
+                let old_row = &cached_rows[i - k];
+                if seg_id != MAINLINE_SEGMENT && segments[seg_id].hint.is_none() {
+                    segments[seg_id].hint = Some(LaneHint {
+                        column: old_row.lane,
+                        color: old_row.color_index,
+                    });
+                }
+            }
+
+            let parent_ids: &[String] = if i < k {
+                &prefix[i].parent_ids
+            } else {
+                &cached_rows[i - k].parent_ids
+            };
+            let mut continues_below = false;
+
+            for (k_idx, parent_id) in parent_ids.iter().enumerate() {
+                if let Some(parent_row) = lookup_local(parent_id).filter(|&r| r > i) {
+                    if k_idx == 0 {
+                        let existing = pending[parent_row];
+                        if existing != NONE_SEG && existing != seg_id {
+                            conn_specs_flat.push(LocalConnSpec::Edge {
+                                segment: existing,
+                                target_row: parent_row,
+                            });
+                            let seg = &mut segments[seg_id];
+                            seg.close_target = Some(
+                                seg.close_target
+                                    .map_or(parent_row, |cur| cur.max(parent_row)),
+                            );
+                            if seg.close_into.is_none() {
+                                seg.close_into = Some(existing);
+                            }
+                        } else if existing == seg_id {
+                            conn_specs_flat.push(LocalConnSpec::Edge {
+                                segment: seg_id,
+                                target_row: parent_row,
+                            });
+                        } else {
+                            pending[parent_row] = seg_id;
+                            pending_count += 1;
+                            conn_specs_flat.push(LocalConnSpec::Edge {
+                                segment: seg_id,
+                                target_row: parent_row,
+                            });
+                        }
+                        continues_below = true;
+                    } else if pending[parent_row] != NONE_SEG {
+                        conn_specs_flat.push(LocalConnSpec::Edge {
+                            segment: pending[parent_row],
+                            target_row: parent_row,
+                        });
+                    } else if !continues_below && seg_id != MAINLINE_SEGMENT {
+                        pending[parent_row] = seg_id;
+                        pending_count += 1;
+                        conn_specs_flat.push(LocalConnSpec::Edge {
+                            segment: seg_id,
+                            target_row: parent_row,
+                        });
+                        continues_below = true;
+                    } else {
+                        let mut spawned_seg = Segment::new(i, i + 1, parent_row);
+                        spawned_seg.spawn_from = Some(seg_id);
+                        segments.push(spawned_seg);
+                        seg_boundary.push(None);
+                        crossing_close_expectation.push(None);
+                        let spawned = segments.len() - 1;
+                        pending[parent_row] = spawned;
+                        pending_count += 1;
+                        conn_specs_flat.push(LocalConnSpec::Edge {
+                            segment: spawned,
+                            target_row: parent_row,
+                        });
+                    }
+                    continue;
+                }
+
+                // Not in `0..local_n`: if `i < k`, it's out-of-window (dangling).
+                if i < k {
+                    conn_specs_flat.push(LocalConnSpec::Dangling);
+                    continue;
+                }
+
+                // For `i >= k`, inspect the cached row's connection to check
+                // whether this edge crosses `c` into `cached_rows[c..m_kept]`.
+                let old_j = i - k;
+                let Some(old_conn) = cached_rows[old_j].connections.get(k_idx) else {
+                    conn_specs_flat.push(LocalConnSpec::Dangling);
+                    continue;
+                };
+                if old_conn.is_dangling {
+                    conn_specs_flat.push(LocalConnSpec::Dangling);
+                    continue;
+                }
+                let old_target = old_j + old_conn.to_row_offset as usize;
+                if old_target >= m_kept || old_target < c {
+                    conn_specs_flat.push(LocalConnSpec::Dangling);
+                    continue;
+                }
+
+                let target_row = k + old_target;
+                let target_visual = &cached_rows[old_target];
+                let target_lane = target_visual.lane;
+                let target_color = target_visual.color_index;
+                let target_is_mainline = target_visual.is_mainline;
+                let old_row = &cached_rows[old_j];
+
+                if k_idx == 0 {
+                    if old_row.lane == target_lane && old_row.is_mainline == target_is_mainline {
+                        // Direct continuation of `seg_id` across boundary `c`.
+                        seg_boundary[seg_id] = Some(BoundaryExpectation {
+                            lane: target_lane,
+                            color: target_color,
+                            is_mainline: target_is_mainline,
+                            visual_active_at_end: true,
+                        });
+                        conn_specs_flat.push(LocalConnSpec::Edge {
+                            segment: seg_id,
+                            target_row,
+                        });
+                    } else {
+                        // Closing connector from `seg_id` into `old_target` across `c`.
+                        segments[seg_id].close_target = Some(
+                            segments[seg_id]
+                                .close_target
+                                .map_or(target_row, |cur| cur.max(target_row)),
+                        );
+                        crossing_close_expectation[seg_id] =
+                            Some((old_row.lane, old_row.color_index));
+                        conn_specs_flat.push(LocalConnSpec::BoundaryFixed {
+                            target_lane,
+                            target_color,
+                            target_row,
+                        });
+                    }
+                    continues_below = true;
+                } else if let Some(&existing_spawned) = boundary_pending.get(&old_target) {
+                    conn_specs_flat.push(LocalConnSpec::Edge {
+                        segment: existing_spawned,
+                        target_row,
+                    });
+                } else if !continues_below
+                    && seg_id != MAINLINE_SEGMENT
+                    && old_row.lane == target_lane
+                    && !target_is_mainline
+                {
+                    seg_boundary[seg_id] = Some(BoundaryExpectation {
+                        lane: target_lane,
+                        color: target_color,
+                        is_mainline: false,
+                        visual_active_at_end: true,
+                    });
+                    conn_specs_flat.push(LocalConnSpec::Edge {
+                        segment: seg_id,
+                        target_row,
+                    });
+                    continues_below = true;
+                } else if !target_is_mainline && !old_row.active_lanes.contains(&target_lane) {
+                    // Merge row `i` spawned a new branch segment whose first
+                    // commit is `old_target >= c`.
+                    let mut spawned_seg = Segment::new(i, i + 1, local_n);
+                    spawned_seg.spawn_from = Some(seg_id);
+                    spawned_seg.hint = Some(LaneHint {
+                        column: target_lane,
+                        color: target_color,
+                    });
+                    segments.push(spawned_seg);
+                    seg_boundary.push(Some(BoundaryExpectation {
+                        lane: target_lane,
+                        color: target_color,
+                        is_mainline: false,
+                        visual_active_at_end: true,
+                    }));
+                    crossing_close_expectation.push(None);
+                    let spawned = segments.len() - 1;
+                    boundary_pending.insert(old_target, spawned);
+                    conn_specs_flat.push(LocalConnSpec::Edge {
+                        segment: spawned,
+                        target_row,
+                    });
+                } else {
+                    conn_specs_flat.push(LocalConnSpec::BoundaryFixed {
+                        target_lane,
+                        target_color,
+                        target_row,
+                    });
+                }
+            }
+            conn_offsets.push(conn_specs_flat.len());
+        }
+        if pending_count != 0 {
+            return PrefixAttempt::Fallback;
+        }
+
+        // Stub padding for dangling edges on a segment's last commit.
+        for i in 0..local_n {
+            let specs = &conn_specs_flat[conn_offsets[i]..conn_offsets[i + 1]];
+            if specs.iter().any(|s| matches!(s, LocalConnSpec::Dangling)) {
+                let seg_id = seg_of_row[i];
+                if seg_boundary[seg_id].is_none() && segments[seg_id].last_row == i {
+                    segments[seg_id].dangling_tail = true;
+                }
+            }
+        }
+
+        let effective_until = |s: usize, seg: &Segment| -> usize {
+            if seg_boundary[s].is_some() {
+                local_n
+            } else {
+                seg.alloc_until(window_end)
+            }
+        };
+
+        // ---- Pass 2: interval column allocation + colors on `0..local_n`.
+        let mut width: u32 = 1;
+        {
+            let seg_count = segments.len();
+            let mut allocated = vec![false; seg_count];
+            segments[MAINLINE_SEGMENT].column = MAINLINE_COLUMN;
+            allocated[MAINLINE_SEGMENT] = true;
+
+            let mut hinted_intervals: HashMap<u32, Vec<(usize, usize)>> = HashMap::new();
+            for s in 1..seg_count {
+                let Some(prior) = segments[s].hint else {
+                    continue;
+                };
+                if prior.column == MAINLINE_COLUMN
+                    || (prior.column as usize) > seg_count.saturating_add(64)
+                {
+                    continue;
+                }
+                let start = segments[s].alloc_from;
+                let until = effective_until(s, &segments[s]);
+                let intervals = hinted_intervals.entry(prior.column).or_default();
+                let overlaps = intervals
+                    .last()
+                    .is_some_and(|&(_, prev_until)| prev_until >= start);
+                if !overlaps {
+                    intervals.push((start, until));
+                    segments[s].column = prior.column;
+                    allocated[s] = true;
+                    width = width.max(prior.column.saturating_add(1));
+                }
+            }
+
+            let mut free: BTreeSet<u32> = BTreeSet::new();
+            let mut busy_cols: BTreeSet<u32> = BTreeSet::new();
+            let mut busy: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+            busy_cols.insert(MAINLINE_COLUMN);
+            busy.push(Reverse((
+                effective_until(MAINLINE_SEGMENT, &segments[MAINLINE_SEGMENT]),
+                MAINLINE_COLUMN,
+            )));
+            if !hinted_intervals.is_empty() {
+                for col in 1..width {
+                    free.insert(col);
+                }
+            }
+
+            for s in 1..seg_count {
+                let start = segments[s].alloc_from;
+                let until = effective_until(s, &segments[s]);
+                while let Some(&Reverse((exp_until, column))) = busy.peek() {
+                    if exp_until < start {
+                        busy.pop();
+                        busy_cols.remove(&column);
+                        free.insert(column);
+                    } else {
+                        break;
+                    }
+                }
+                if allocated[s] {
+                    let column = segments[s].column;
+                    free.remove(&column);
+                    busy_cols.insert(column);
+                    busy.push(Reverse((until, column)));
+                    continue;
+                }
+
+                let mut anchors = [0u32; 2];
+                let mut anchor_len = 0usize;
+                if let Some(p) = segments[s].spawn_from {
+                    if allocated[p] {
+                        anchors[anchor_len] = segments[p].column;
+                        anchor_len += 1;
+                    }
+                }
+                if let Some(t) = segments[s].close_into {
+                    if allocated[t] {
+                        anchors[anchor_len] = segments[t].column;
+                        anchor_len += 1;
+                    }
+                }
+                let anchors = &anchors[..anchor_len];
+                let column =
+                    choose_free_column(&free, &busy_cols, &hinted_intervals, anchors, start, until);
+                let column = match column {
+                    Some(col) => {
+                        free.remove(&col);
+                        col
+                    }
+                    None => {
+                        let col = width;
+                        width += 1;
+                        col
+                    }
+                };
+                segments[s].column = column;
+                allocated[s] = true;
+                busy_cols.insert(column);
+                busy.push(Reverse((until, column)));
+            }
+        }
+
+        let mut prefix_color_collisions = false;
+        {
+            const ADJACENT_REUSE_ROWS: usize = 2;
+            let palette = self.palette_size as usize;
+            let mainline_color = MAINLINE_COLOR % self.palette_size;
+            let mut hinted_color_intervals: Vec<Vec<(usize, usize)>> = vec![Vec::new(); palette];
+            let mut color_reserved = vec![false; segments.len()];
+            for s in 1..segments.len() {
+                let Some(prior) = segments[s].hint else {
+                    continue;
+                };
+                if (prior.color as usize) >= palette || prior.color == mainline_color {
+                    continue;
+                }
+                let start = segments[s].alloc_from;
+                let until = effective_until(s, &segments[s]);
+                let intervals = &mut hinted_color_intervals[prior.color as usize];
+                let overlaps = intervals
+                    .last()
+                    .is_some_and(|&(_, prev_until)| prev_until >= start);
+                if !overlaps {
+                    intervals.push((start, until));
+                    segments[s].color = prior.color;
+                    color_reserved[s] = true;
+                }
+            }
+            let mut in_use = vec![0u32; palette];
+            let mut expiry: BinaryHeap<Reverse<(usize, u32)>> = BinaryHeap::new();
+            let mut cursor: usize = MAINLINE_COLOR as usize;
+            let mut column_history: Vec<Option<(usize, u32)>> = vec![None; width as usize];
+            for s in 0..segments.len() {
+                let start = segments[s].alloc_from;
+                let until = effective_until(s, &segments[s]);
+                while let Some(&Reverse((exp_until, color))) = expiry.peek() {
+                    if exp_until < start {
+                        expiry.pop();
+                        in_use[color as usize] = in_use[color as usize].saturating_sub(1);
+                    } else {
+                        break;
+                    }
+                }
+                let avoid =
+                    column_history[segments[s].column as usize].and_then(|(prev_until, color)| {
+                        (start <= prev_until.saturating_add(ADJACENT_REUSE_ROWS)).then_some(color)
+                    });
+                let chosen = if color_reserved[s] {
+                    segments[s].color
+                } else {
+                    let color_free_of_hints = |cand: usize| -> bool {
+                        !intervals_overlap(&hinted_color_intervals[cand], start, until)
+                    };
+                    let mut chosen = (cursor % palette) as u32;
+                    let mut found = false;
+                    for step in 0..palette {
+                        let candidate = (cursor + step) % palette;
+                        if in_use[candidate] == 0
+                            && avoid != Some(candidate as u32)
+                            && color_free_of_hints(candidate)
+                        {
+                            chosen = candidate as u32;
+                            found = true;
+                            break;
+                        }
+                    }
+                    if !found {
+                        for step in 0..palette {
+                            let candidate = (cursor + step) % palette;
+                            if in_use[candidate] == 0 && avoid != Some(candidate as u32) {
+                                chosen = candidate as u32;
+                                found = true;
+                                break;
+                            }
+                        }
+                    }
+                    if !found {
+                        for step in 0..palette {
+                            let candidate = (cursor + step) % palette;
+                            if in_use[candidate] == 0 {
+                                chosen = candidate as u32;
+                                break;
+                            }
+                        }
+                    }
+                    chosen
+                };
+                segments[s].color = chosen;
+                if s != MAINLINE_SEGMENT
+                    && (in_use[chosen as usize] > 0 || chosen == mainline_color)
+                {
+                    prefix_color_collisions = true;
+                }
+                cursor = (chosen as usize + 1) % palette;
+                in_use[chosen as usize] += 1;
+                expiry.push(Reverse((until, chosen)));
+                column_history[segments[s].column as usize] = Some((until, chosen));
+            }
+        }
+
+        if prefix_color_collisions && c < m_kept {
+            return PrefixAttempt::Fallback;
+        }
+
+        // ---- Convergence check at `local_n` (row `c` in `cached_rows`).
+        let mut max_leak_old_row: Option<usize> = None;
+        for (s, seg) in segments.iter().enumerate() {
+            if let Some(expected) = &seg_boundary[s] {
+                if seg.column != expected.lane
+                    || seg.color != expected.color
+                    || (s == MAINLINE_SEGMENT) != expected.is_mainline
+                {
+                    return PrefixAttempt::Fallback;
+                }
+            } else if let Some((exp_lane, exp_color)) = crossing_close_expectation[s] {
+                if seg.column != exp_lane || seg.color != exp_color {
+                    return PrefixAttempt::Fallback;
+                }
+            } else if s != MAINLINE_SEGMENT {
+                let until = seg.alloc_until(window_end);
+                if until >= local_n {
+                    let leak_old = until - k;
+                    max_leak_old_row =
+                        Some(max_leak_old_row.map_or(leak_old, |cur| cur.max(leak_old)));
+                }
+            }
+        }
+        if let Some(leak_old) = max_leak_old_row {
+            return PrefixAttempt::RetryAt(leak_old + 1);
+        }
+
+        // ---- Pass 3: emit visual rows for `0..local_n`.
+        let mut start_head: Vec<usize> = vec![NONE_SEG; local_n + 1];
+        let mut start_next: Vec<usize> = vec![NONE_SEG; segments.len()];
+        let mut end_head: Vec<usize> = vec![NONE_SEG; local_n + 1];
+        let mut end_next: Vec<usize> = vec![NONE_SEG; segments.len()];
+        for (s, seg) in segments.iter().enumerate() {
+            let start_row = seg.visual_from.min(local_n);
+            start_next[s] = start_head[start_row];
+            start_head[start_row] = s;
+            let end_row = if seg_boundary[s]
+                .as_ref()
+                .is_some_and(|b| b.visual_active_at_end)
+            {
+                local_n
+            } else {
+                (seg.last_row + 1).min(local_n)
+            };
+            end_next[s] = end_head[end_row];
+            end_head[end_row] = s;
+        }
+
+        const INACTIVE_COL: u32 = u32::MAX;
+        let mut active_color: Vec<u32> = vec![INACTIVE_COL; width as usize];
+        let mut active_count: usize = 0;
+        let mut visual_rows = Vec::with_capacity(local_n);
+
+        for i in 0..local_n {
+            let mut s = end_head[i];
+            while s != NONE_SEG {
+                let col = segments[s].column as usize;
+                if active_color[col] != INACTIVE_COL {
+                    active_color[col] = INACTIVE_COL;
+                    active_count -= 1;
+                }
+                s = end_next[s];
+            }
+            let mut s = start_head[i];
+            while s != NONE_SEG {
+                let col = segments[s].column as usize;
+                if active_color[col] == INACTIVE_COL {
+                    active_count += 1;
+                }
+                active_color[col] = segments[s].color;
+                s = start_next[s];
+            }
+
+            let seg = &segments[seg_of_row[i]];
+            let lane = seg.column;
+            let color = seg.color;
+
+            let mut active_lanes = Vec::with_capacity(active_count);
+            let mut active_lane_colors = Vec::with_capacity(active_count);
+            for (col, &lane_color) in active_color.iter().enumerate() {
+                if lane_color != INACTIVE_COL {
+                    active_lanes.push(col as u32);
+                    active_lane_colors.push(lane_color);
+                }
+            }
+
+            let specs = &conn_specs_flat[conn_offsets[i]..conn_offsets[i + 1]];
+            let mut connections = Vec::with_capacity(specs.len());
+            for (k_idx, spec) in specs.iter().enumerate() {
+                connections.push(match spec {
+                    LocalConnSpec::Dangling => LaneConnection {
+                        from_lane: lane,
+                        to_lane: lane,
+                        to_row_offset: 1,
+                        is_merge: k_idx > 0,
+                        color_index: color,
+                        is_dangling: true,
+                    },
+                    LocalConnSpec::Edge {
+                        segment,
+                        target_row,
+                    } => LaneConnection {
+                        from_lane: lane,
+                        to_lane: segments[*segment].column,
+                        to_row_offset: (target_row - i) as u32,
+                        is_merge: k_idx > 0,
+                        color_index: if k_idx == 0 {
+                            color
+                        } else {
+                            segments[*segment].color
+                        },
+                        is_dangling: false,
+                    },
+                    LocalConnSpec::BoundaryFixed {
+                        target_lane,
+                        target_color,
+                        target_row,
+                    } => LaneConnection {
+                        from_lane: lane,
+                        to_lane: *target_lane,
+                        to_row_offset: (target_row - i) as u32,
+                        is_merge: k_idx > 0,
+                        color_index: if k_idx == 0 { color } else { *target_color },
+                        is_dangling: false,
+                    },
+                });
+            }
+
+            if i < k {
+                let commit = &prefix[i];
+                visual_rows.push(VisualCommitRow {
+                    id: commit.id.clone(),
+                    parent_ids: commit.parent_ids.clone(),
+                    summary: commit.summary.clone(),
+                    author_name: commit.author_name.clone(),
+                    author_email: commit.author_email.clone(),
+                    timestamp: commit.timestamp,
+                    lane,
+                    color_index: color,
+                    active_lanes,
+                    active_lane_colors,
+                    connections,
+                    is_merge: commit.parent_ids.len() > 1,
+                    is_root: commit.parent_ids.is_empty(),
+                    is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                    collapsed_run: None,
+                    supernode: None,
+                });
+            } else {
+                let old_row = &cached_rows[i - k];
+                visual_rows.push(VisualCommitRow {
+                    id: old_row.id.clone(),
+                    parent_ids: old_row.parent_ids.clone(),
+                    summary: old_row.summary.clone(),
+                    author_name: old_row.author_name.clone(),
+                    author_email: old_row.author_email.clone(),
+                    timestamp: old_row.timestamp,
+                    lane,
+                    color_index: color,
+                    active_lanes,
+                    active_lane_colors,
+                    connections,
+                    is_merge: old_row.is_merge,
+                    is_root: old_row.is_root,
+                    is_mainline: seg_of_row[i] == MAINLINE_SEGMENT,
+                    collapsed_run: old_row.collapsed_run.clone(),
+                    supernode: old_row.supernode.clone(),
+                });
+            }
+        }
+
+        // Verify exact active-lane convergence at the boundary row `c - 1`.
+        if c > 0 {
+            let boundary_row = &visual_rows[local_n - 1];
+            let cached_boundary = &cached_rows[c - 1];
+            if boundary_row.active_lanes != cached_boundary.active_lanes
+                || boundary_row.active_lane_colors != cached_boundary.active_lane_colors
+            {
+                return PrefixAttempt::RetryAt(c + 1);
+            }
+        }
+
+        let prev_max_lane = frontier.map_or(0, |f| f.max_lane);
+        PrefixAttempt::Converged(PrefixSolveResult {
+            prefix_rows: visual_rows,
+            added_count: k,
+            converged_at_old_row: c,
+            kept_suffix_end: m_kept,
+            frontier: SolverFrontier {
+                palette_size: self.palette_size,
+                max_lane: prev_max_lane.max(width.saturating_sub(1)),
+                has_color_collisions: prefix_color_collisions
+                    || frontier.is_some_and(|f| f.has_color_collisions),
+            },
+        })
+    }
+}
+
+enum PrefixAttempt {
+    Converged(PrefixSolveResult),
+    RetryAt(usize),
+    Fallback,
 }
 
 /// Returns true if any sorted disjoint interval `(a, b)` in `intervals`

@@ -1,0 +1,750 @@
+// SPDX-FileCopyrightText: 2026 Bharath Chandra Vaddaram
+// SPDX-License-Identifier: MIT OR Apache-2.0
+
+//! Parity and regression tests for the unified incremental commit-graph session
+//! (`SolvedGraphSession`, `LaneSolver::solve_incremental_prefix`, and
+//! `cmd_get_commit_graph`).
+//!
+//! Verifies:
+//! 1. 100k-commit sessions stay cached in `GraphSessionCache` within
+//!    `MAX_CACHED_GRAPH_BYTES` (256 MiB) instead of being silently dropped by
+//!    the retired 24 MiB `GraphWindowCache`.
+//! 2. Prefix-only incremental re-solves (`LaneSolver::solve_incremental_prefix`
+//!    and `SolvedGraphSession::apply_incremental_prefix`) produce identical
+//!    `VisualCommitRow` output and `crossing_edges_at` slices as a full
+//!    `LaneSolver::solve_with_hints` pass on single-tip, non-newest-parent,
+//!    and multi-tip updates (both with and without tail truncation).
+//! 3. Automatic fallback (`None`) triggers when the mainline anchor changes or
+//!    convergence exceeds `MAX_PREFIX_CONVERGENCE_ROWS`.
+//! 4. End-to-end `cmd_get_commit_graph` incremental reloads (single-tip,
+//!    non-newest-parent, and multi-tip) match fresh uncached reloads, and
+//!    coarsened ref-only moves above `DEFAULT_COARSEN_THRESHOLD` (5,000+
+//!    commits) return `window_unchanged: true` when pinned ref boundaries are
+//!    unchanged while invalidating when a ref lands on an unlabelled commit.
+
+#[path = "../src/test_support/env.rs"]
+mod hermetic_env;
+
+use std::collections::HashMap;
+use std::path::Path;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::Duration;
+
+use waylode_lib::commands::{cmd_get_commit_graph, decode_commit_graph_payload};
+use waylode_lib::graph::{
+    CoarsenMode, GraphSessionCache, LaneHint, LaneSolver, MainlineHint, RawCommitNode, SessionKey,
+    SessionMetadata, SolvedGraphSession, VisualCommitRow, DEFAULT_COARSEN_THRESHOLD,
+    MAX_CACHED_GRAPH_BYTES, MAX_CACHED_GRAPH_SESSIONS, MAX_PREFIX_CONVERGENCE_ROWS,
+};
+use waylode_lib::procguard::LockedSpawn;
+
+fn grant_trust(repo: &Path) {
+    let path = repo.to_str().expect("repo path is UTF-8");
+    let preview = waylode_lib::repository_trust::inspect(path).expect("inspect repo");
+    waylode_lib::repository_trust::grant(path, &preview.identity, cfg!(unix))
+        .expect("approve repo");
+}
+
+fn node(n: usize, parents: Vec<String>) -> RawCommitNode {
+    RawCommitNode {
+        id: format!("{n:040x}"),
+        parent_ids: parents,
+        timestamp: 1_700_000_000 + n as i64,
+        author_name: "Ada Lovelace".to_string(),
+        author_email: "ada.lovelace@example.com".to_string(),
+        summary: format!("fix(graph): keep lane {n} straight across the merge window"),
+    }
+}
+
+/// Synthetic history matching `benches/graph_window.rs`: mainline with a
+/// 3-commit side branch merged every 12th commit.
+fn synthetic_history(count: usize) -> Vec<RawCommitNode> {
+    let mut commits = Vec::with_capacity(count);
+    let mut next = count;
+    while next > 0 && commits.len() < count {
+        if next > 5 && next.is_multiple_of(12) {
+            commits.push(node(
+                next,
+                vec![format!("{:040x}", next - 4), format!("{:040x}", next - 1)],
+            ));
+            commits.push(node(next - 1, vec![format!("{:040x}", next - 2)]));
+            commits.push(node(next - 2, vec![format!("{:040x}", next - 3)]));
+            commits.push(node(next - 3, vec![format!("{:040x}", next - 4)]));
+            next -= 4;
+        } else {
+            let parents = if next > 1 {
+                vec![format!("{:040x}", next - 1)]
+            } else {
+                Vec::new()
+            };
+            commits.push(node(next, parents));
+            next -= 1;
+        }
+    }
+    commits.truncate(count);
+    commits
+}
+
+fn lane_hints_from_rows(rows: &[VisualCommitRow]) -> HashMap<String, LaneHint> {
+    rows.iter()
+        .map(|row| {
+            (
+                row.id.clone(),
+                LaneHint {
+                    column: row.lane,
+                    color: row.color_index,
+                },
+            )
+        })
+        .collect()
+}
+
+fn assert_rows_and_crossings_match(
+    incremental: &SolvedGraphSession,
+    fresh: &SolvedGraphSession,
+    label: &str,
+) {
+    assert_eq!(
+        incremental.rows.len(),
+        fresh.rows.len(),
+        "{label}: row count mismatch"
+    );
+    assert_eq!(
+        incremental.max_lane, fresh.max_lane,
+        "{label}: max_lane mismatch"
+    );
+    for (idx, (inc_row, fresh_row)) in incremental.rows.iter().zip(&fresh.rows).enumerate() {
+        assert_eq!(inc_row.id, fresh_row.id, "{label}: row {idx} id");
+        assert_eq!(inc_row.lane, fresh_row.lane, "{label}: row {idx} lane");
+        assert_eq!(
+            inc_row.color_index, fresh_row.color_index,
+            "{label}: row {idx} color_index"
+        );
+        assert_eq!(
+            inc_row.active_lanes, fresh_row.active_lanes,
+            "{label}: row {idx} active_lanes"
+        );
+        assert_eq!(
+            inc_row.connections, fresh_row.connections,
+            "{label}: row {idx} connections"
+        );
+        assert_eq!(
+            inc_row.is_mainline, fresh_row.is_mainline,
+            "{label}: row {idx} is_mainline"
+        );
+    }
+
+    let len = fresh.rows.len();
+    let sample_offsets = [
+        0,
+        1,
+        2,
+        5,
+        12,
+        25,
+        len / 4,
+        len / 2,
+        (len * 3) / 4,
+        len.saturating_sub(2),
+        len.saturating_sub(1),
+        len,
+    ];
+    for offset in sample_offsets {
+        assert_eq!(
+            incremental.crossing_edges_at(offset),
+            fresh.crossing_edges_at(offset),
+            "{label}: crossing_edges_at({offset}) mismatch"
+        );
+    }
+}
+
+fn git(repo: &Path, args: &[&str]) -> String {
+    let output = Command::new("git")
+        .args(args)
+        .current_dir(repo)
+        .env("GIT_AUTHOR_NAME", "Parity Test")
+        .env("GIT_AUTHOR_EMAIL", "parity@example.com")
+        .env("GIT_COMMITTER_NAME", "Parity Test")
+        .env("GIT_COMMITTER_EMAIL", "parity@example.com")
+        .output_locked()
+        .unwrap_or_else(|err| panic!("failed to run git {args:?}: {err}"));
+    assert!(
+        output.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).trim().to_string()
+}
+
+fn fast_import_chain(repo: &Path, count: usize, branch_name: &str) {
+    use std::io::Write;
+    let mut child = Command::new("git")
+        .args(["fast-import", "--quiet"])
+        .current_dir(repo)
+        .stdin(std::process::Stdio::piped())
+        .spawn_locked()
+        .expect("spawn git fast-import");
+    {
+        let stdin = child.stdin.as_mut().expect("fast-import stdin");
+        for i in 1..=count {
+            let ts = 1_700_000_000i64 + i as i64;
+            let msg = format!("commit {i:05}\n");
+            writeln!(
+                stdin,
+                "commit refs/heads/{branch_name}\n\
+                 mark :{i}\n\
+                 committer Parity Test <parity@example.com> {ts} +0000\n\
+                 data {}\n\
+                 {msg}",
+                msg.len()
+            )
+            .expect("write fast-import commit");
+        }
+        writeln!(stdin, "done").expect("write done");
+    }
+    let status = child.wait().expect("wait fast-import");
+    assert!(status.success(), "git fast-import failed");
+    git(repo, &["checkout", "-q", branch_name]);
+}
+
+fn decode_ipc_payload(resp: tauri::ipc::Response) -> waylode_lib::graph::CommitGraphPayload {
+    let body = tauri::ipc::IpcResponse::body(resp).expect("ipc body");
+    let raw_bytes = match &body {
+        tauri::ipc::InvokeResponseBody::Raw(bytes) => bytes.as_slice(),
+        tauri::ipc::InvokeResponseBody::Json(text) => text.as_bytes(),
+    };
+    decode_commit_graph_payload(raw_bytes).expect("decode commit graph payload")
+}
+
+#[test]
+fn hundred_k_session_stays_cached_within_memory_budget() {
+    let commits = synthetic_history(100_000);
+    let hint = MainlineHint {
+        branch_tips: vec![commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (rows, frontier) =
+        LaneSolver::new(8).solve_with_hints_and_frontier(commits, &hint, &HashMap::new());
+    assert_eq!(rows.len(), 100_000);
+
+    let mut cache = GraphSessionCache::new(MAX_CACHED_GRAPH_SESSIONS, MAX_CACHED_GRAPH_BYTES);
+    let key = SessionKey {
+        repo_path: "/parity/100k".to_string(),
+        view_key: 42,
+        graph_token: Some("tok-100k".to_string()),
+    };
+    let session = cache.insert_with_metadata(
+        key.clone(),
+        rows,
+        SessionMetadata {
+            frontier: Some(frontier),
+            ..SessionMetadata::default()
+        },
+    );
+
+    assert!(
+        session.approx_bytes <= MAX_CACHED_GRAPH_BYTES,
+        "100k session ({} bytes) must fit inside MAX_CACHED_GRAPH_BYTES ({MAX_CACHED_GRAPH_BYTES})",
+        session.approx_bytes
+    );
+    assert_eq!(
+        cache.len(),
+        1,
+        "100k session must remain cached instead of being silently evicted"
+    );
+    assert!(
+        cache.get_by_handle(&session.handle).is_some(),
+        "cached 100k session must be retrievable by handle"
+    );
+    assert!(
+        cache
+            .touch_by_token("/parity/100k", 42, "tok-100k")
+            .is_some(),
+        "cached 100k session must be retrievable by (repo, view_key, token)"
+    );
+}
+
+#[test]
+fn prefix_only_incremental_solve_matches_full_solve_on_single_and_multi_tip_updates() {
+    let base_count = 300;
+    let base_commits = synthetic_history(base_count);
+    let base_hint = MainlineHint {
+        branch_tips: vec![base_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows, base_frontier) = LaneSolver::new(8).solve_with_hints_and_frontier(
+        base_commits.clone(),
+        &base_hint,
+        &HashMap::new(),
+    );
+    let old_mainline_id = base_commits[0].id.as_str();
+    let base_session = Arc::new(SolvedGraphSession::with_metadata(
+        "gh-base".to_string(),
+        SessionKey {
+            repo_path: "/parity/incremental".to_string(),
+            view_key: 1,
+            graph_token: Some("tok-0".to_string()),
+        },
+        base_rows.clone(),
+        SessionMetadata {
+            frontier: Some(base_frontier),
+            ..SessionMetadata::default()
+        },
+    ));
+
+    // Case 1: Single-tip advance on mainline (both full window growth and truncated window).
+    for (label, max_rows) in [
+        ("single-tip grow", base_count + 1),
+        ("single-tip truncated", base_count),
+    ] {
+        let new_tip = node(base_count + 1, vec![base_commits[0].id.clone()]);
+        let prefix = vec![new_tip.clone()];
+        let next_hint = MainlineHint {
+            branch_tips: vec![new_tip.id.clone()],
+            fallback_tip: None,
+        };
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix(
+                &prefix,
+                &base_session.rows,
+                max_rows,
+                &next_hint,
+                Some(old_mainline_id),
+                base_session.metadata.frontier.as_ref(),
+            )
+            .unwrap_or_else(|| panic!("{label}: expected prefix-only convergence"));
+        assert!(
+            solved.converged_at_old_row <= 32,
+            "{label}: expected fast convergence, got {}",
+            solved.converged_at_old_row
+        );
+
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            Arc::new(SolvedGraphSession::with_metadata(
+                base_session.handle.clone(),
+                base_session.key.clone(),
+                base_session.rows.clone(),
+                base_session.metadata.clone(),
+            )),
+            "gh-updated".to_string(),
+            base_session.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("{label}: apply_incremental_prefix failed"));
+
+        let mut full_commits = Vec::with_capacity(max_rows);
+        full_commits.push(new_tip);
+        full_commits.extend(base_commits.iter().take(max_rows - 1).cloned());
+        let hints = lane_hints_from_rows(&base_rows);
+        let full_rows = LaneSolver::new(8).solve_with_hints(full_commits, &next_hint, &hints);
+        let fresh =
+            SolvedGraphSession::new("gh-fresh".to_string(), base_session.key.clone(), full_rows);
+
+        assert_rows_and_crossings_match(&updated, &fresh, label);
+    }
+
+    // Case 2: Non-newest-parent commit (new side branch off an older mainline commit).
+    {
+        let older_parent = base_commits[7].id.clone();
+        let side_tip = node(base_count + 10, vec![older_parent]);
+        let prefix = vec![side_tip.clone()];
+        let next_hint = MainlineHint {
+            branch_tips: vec![base_commits[0].id.clone()],
+            fallback_tip: None,
+        };
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix(
+                &prefix,
+                &base_session.rows,
+                base_count,
+                &next_hint,
+                Some(old_mainline_id),
+                base_session.metadata.frontier.as_ref(),
+            )
+            .expect("non-newest-parent: expected prefix-only convergence");
+
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            Arc::new(SolvedGraphSession::with_metadata(
+                base_session.handle.clone(),
+                base_session.key.clone(),
+                base_session.rows.clone(),
+                base_session.metadata.clone(),
+            )),
+            "gh-side".to_string(),
+            base_session.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("non-newest-parent: apply_incremental_prefix"));
+
+        let mut full_commits = Vec::with_capacity(base_count);
+        full_commits.push(side_tip);
+        full_commits.extend(base_commits.iter().take(base_count - 1).cloned());
+        let hints = lane_hints_from_rows(&base_rows);
+        let full_rows = LaneSolver::new(8).solve_with_hints(full_commits, &next_hint, &hints);
+        let fresh = SolvedGraphSession::new(
+            "gh-fresh-side".to_string(),
+            base_session.key.clone(),
+            full_rows,
+        );
+
+        assert_rows_and_crossings_match(&updated, &fresh, "non-newest-parent");
+    }
+
+    // Case 3: Multi-tip update (mainline advances AND a separate side branch advances).
+    {
+        let main_tip = node(base_count + 20, vec![base_commits[0].id.clone()]);
+        let side_tip = node(base_count + 21, vec![base_commits[10].id.clone()]);
+        let prefix = vec![side_tip.clone(), main_tip.clone()];
+        let next_hint = MainlineHint {
+            branch_tips: vec![main_tip.id.clone()],
+            fallback_tip: None,
+        };
+        let solved = LaneSolver::new(8)
+            .solve_incremental_prefix(
+                &prefix,
+                &base_session.rows,
+                base_count,
+                &next_hint,
+                Some(old_mainline_id),
+                base_session.metadata.frontier.as_ref(),
+            )
+            .expect("multi-tip: expected prefix-only convergence");
+
+        let updated = SolvedGraphSession::apply_incremental_prefix(
+            Arc::new(SolvedGraphSession::with_metadata(
+                base_session.handle.clone(),
+                base_session.key.clone(),
+                base_session.rows.clone(),
+                base_session.metadata.clone(),
+            )),
+            "gh-multi".to_string(),
+            base_session.key.clone(),
+            solved,
+            SessionMetadata::default(),
+        )
+        .unwrap_or_else(|_| panic!("multi-tip: apply_incremental_prefix"));
+
+        let mut full_commits = Vec::with_capacity(base_count);
+        full_commits.push(side_tip);
+        full_commits.push(main_tip);
+        full_commits.extend(base_commits.iter().take(base_count - 2).cloned());
+        let hints = lane_hints_from_rows(&base_rows);
+        let full_rows = LaneSolver::new(8).solve_with_hints(full_commits, &next_hint, &hints);
+        let fresh = SolvedGraphSession::new(
+            "gh-fresh-multi".to_string(),
+            base_session.key.clone(),
+            full_rows,
+        );
+
+        assert_rows_and_crossings_match(&updated, &fresh, "multi-tip");
+    }
+}
+
+#[test]
+fn prefix_solve_falls_back_when_budget_exceeded_or_mainline_anchor_changes() {
+    let base_count = MAX_PREFIX_CONVERGENCE_ROWS + 64;
+    let base_commits = synthetic_history(base_count);
+    let base_hint = MainlineHint {
+        branch_tips: vec![base_commits[0].id.clone()],
+        fallback_tip: None,
+    };
+    let (base_rows, base_frontier) = LaneSolver::new(8).solve_with_hints_and_frontier(
+        base_commits.clone(),
+        &base_hint,
+        &HashMap::new(),
+    );
+    let old_mainline_id = base_commits[0].id.as_str();
+
+    // Attachment row exceeds MAX_PREFIX_CONVERGENCE_ROWS -> must fall back (`None`).
+    let deep_side = node(
+        base_count + 50,
+        vec![base_commits[MAX_PREFIX_CONVERGENCE_ROWS + 10].id.clone()],
+    );
+    let fallback_budget = LaneSolver::new(8).solve_incremental_prefix(
+        &[deep_side],
+        &base_rows,
+        base_commits.len(),
+        &base_hint,
+        Some(old_mainline_id),
+        Some(&base_frontier),
+    );
+    assert!(
+        fallback_budget.is_none(),
+        "attachment beyond MAX_PREFIX_CONVERGENCE_ROWS must trigger automatic full-solve fallback"
+    );
+
+    // Mainline anchor shifts onto a non-mainline commit -> must fall back (`None`).
+    let non_mainline_row = base_rows
+        .iter()
+        .find(|row| !row.is_mainline)
+        .expect("fixture has non-mainline commits");
+    let shifted_main_tip = node(base_count + 51, vec![non_mainline_row.id.clone()]);
+    let shifted_hint = MainlineHint {
+        branch_tips: vec![shifted_main_tip.id.clone()],
+        fallback_tip: None,
+    };
+    let fallback_mainline = LaneSolver::new(8).solve_incremental_prefix(
+        &[shifted_main_tip],
+        &base_rows,
+        base_commits.len(),
+        &shifted_hint,
+        Some(old_mainline_id),
+        Some(&base_frontier),
+    );
+    assert!(
+        fallback_mainline.is_none(),
+        "changing mainline anchor off the cached mainline must fall back to full solve"
+    );
+}
+
+#[test]
+fn cmd_get_commit_graph_multi_tip_incremental_and_coarsened_ref_only_unchanged() {
+    let temp = tempfile::tempdir().expect("tempdir");
+
+    // Part A: Multi-tip incremental reload parity via `cmd_get_commit_graph`.
+    {
+        let repo = temp.path().join("multi-tip");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        fast_import_chain(&repo, 40, "main");
+        // Create a side branch 5 commits behind main.
+        git(&repo, &["branch", "feature", "HEAD~5"]);
+        grant_trust(&repo);
+        // Let filesystem mtime settle outside the racy window so tokens issue.
+        std::thread::sleep(Duration::from_secs(3));
+
+        let repo_str = repo.to_str().expect("utf8").to_string();
+        let initial = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                30,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CoarsenMode::Off),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("initial load"),
+        );
+        let token = initial
+            .graph_token
+            .clone()
+            .expect("settled repo must issue a graph_token");
+        assert_eq!(initial.rows.len(), 30);
+
+        // Advance BOTH `main` and `feature` (multi-tip + non-newest-parent)
+        // with distinct timestamps so git's date-order tie-breaking is unambiguous.
+        let run_dated_commit = |msg: &str, ts: i64| {
+            let date = format!("{ts} +0000");
+            let output = Command::new("git")
+                .args(["commit", "--allow-empty", "-q", "-m", msg])
+                .current_dir(&repo)
+                .env("GIT_AUTHOR_NAME", "Parity Test")
+                .env("GIT_AUTHOR_EMAIL", "parity@example.com")
+                .env("GIT_COMMITTER_NAME", "Parity Test")
+                .env("GIT_COMMITTER_EMAIL", "parity@example.com")
+                .env("GIT_AUTHOR_DATE", &date)
+                .env("GIT_COMMITTER_DATE", &date)
+                .output_locked()
+                .expect("spawn dated commit");
+            assert!(
+                output.status.success(),
+                "dated commit failed: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        run_dated_commit("main advance", 1_700_005_001);
+        git(&repo, &["checkout", "-q", "feature"]);
+        run_dated_commit("feature advance", 1_700_005_002);
+        git(&repo, &["checkout", "-q", "main"]);
+        std::thread::sleep(Duration::from_secs(3));
+
+        let incremental = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                30,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(token),
+                Some(CoarsenMode::Off),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("incremental multi-tip load"),
+        );
+        assert!(!incremental.unchanged);
+        assert!(!incremental.window_unchanged);
+        assert_eq!(incremental.rows.len(), 30);
+
+        let fresh = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str,
+                30,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CoarsenMode::Off),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("fresh multi-tip load"),
+        );
+        assert_eq!(incremental.rows.len(), fresh.rows.len());
+        for (i, (a, b)) in incremental.rows.iter().zip(&fresh.rows).enumerate() {
+            assert_eq!(a.id, b.id, "multi-tip row {i} id");
+            assert_eq!(a.parent_ids, b.parent_ids, "multi-tip row {i} parents");
+            assert_eq!(a.lane, b.lane, "multi-tip row {i} lane");
+            assert_eq!(a.color_index, b.color_index, "multi-tip row {i} color");
+            assert_eq!(
+                a.active_lanes, b.active_lanes,
+                "multi-tip row {i} active_lanes"
+            );
+            assert_eq!(
+                a.connections, b.connections,
+                "multi-tip row {i} connections"
+            );
+        }
+    }
+
+    // Part B: Coarsened history above DEFAULT_COARSEN_THRESHOLD (5,000+ commits):
+    // ref-only move that preserves pinned ref boundaries returns `window_unchanged: true`,
+    // while adding a ref on a previously unlabelled interior commit invalidates and re-coarsens.
+    {
+        let repo = temp.path().join("coarsened-ref-only");
+        std::fs::create_dir_all(&repo).expect("mkdir");
+        git(&repo, &["init", "-q", "-b", "main"]);
+        let total = DEFAULT_COARSEN_THRESHOLD + 200;
+        fast_import_chain(&repo, total, "main");
+        // Tag HEAD so HEAD's commit is already a pinned ref boundary.
+        git(&repo, &["tag", "v1", "HEAD"]);
+        grant_trust(&repo);
+        std::thread::sleep(Duration::from_secs(3));
+
+        let repo_str = repo.to_str().expect("utf8").to_string();
+        let initial = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                total,
+                None,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(CoarsenMode::Auto),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("initial coarsened load"),
+        );
+        assert!(
+            initial.rows.len() < total,
+            "expected coarsening above DEFAULT_COARSEN_THRESHOLD ({} rows < {total})",
+            initial.rows.len()
+        );
+        let token_v1 = initial
+            .graph_token
+            .clone()
+            .expect("settled coarsened repo must issue a graph_token");
+
+        // Ref-only move: add another tag on HEAD (already a pinned boundary commit).
+        git(&repo, &["tag", "v1-alias", "HEAD"]);
+        std::thread::sleep(Duration::from_secs(3));
+
+        let ref_only = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str.clone(),
+                total,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(token_v1),
+                Some(CoarsenMode::Auto),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("coarsened ref-only reload"),
+        );
+        assert!(
+            ref_only.window_unchanged,
+            "coarsened ref-only move preserving pinned boundaries must return window_unchanged: true"
+        );
+        assert!(
+            ref_only.rows.is_empty(),
+            "window_unchanged response must not resend solved rows"
+        );
+        let token_v2 = ref_only
+            .graph_token
+            .clone()
+            .expect("ref-only reload should issue updated token");
+
+        // Now place a new ref on an unlabelled interior commit (HEAD~2500):
+        // pinned ref boundaries change, so coarsening MUST re-run.
+        git(&repo, &["tag", "interior-pin", "HEAD~2500"]);
+        std::thread::sleep(Duration::from_secs(3));
+
+        let interior_pin = decode_ipc_payload(
+            tauri::async_runtime::block_on(cmd_get_commit_graph(
+                repo_str,
+                total,
+                None,
+                None,
+                None,
+                None,
+                None,
+                Some(token_v2),
+                Some(CoarsenMode::Auto),
+                None,
+                None,
+                None,
+                Some(false),
+                None,
+                None,
+            ))
+            .expect("coarsened interior-pin reload"),
+        );
+        assert!(
+            !interior_pin.window_unchanged,
+            "adding a ref on an unlabelled interior commit must invalidate coarsened window"
+        );
+        assert!(
+            interior_pin.rows.len() > initial.rows.len(),
+            "splitting a collapsed linear run with an interior ref must produce more rows"
+        );
+    }
+}

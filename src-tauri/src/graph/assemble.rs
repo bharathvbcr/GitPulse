@@ -13,7 +13,7 @@ use crate::graph::{
     coarsen_history, collapse_linear_runs, decode_graph_binary, encode_graph_binary,
     mainline_chain_ids, simplify_history_reporting, BinaryGraphError, CoarsenOptions,
     GraphPayloadMeta, LaneHint, LaneSolver, LinearRunCollapseOptions, MainlineHint, RawCommitNode,
-    RefDecoration, RefKind, VisualCommitRow,
+    RefDecoration, RefKind, SolverFrontier, VisualCommitRow,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,6 +422,144 @@ pub fn assemble_commit_graph_full(
         total_rows: None,
         max_lane: None,
     }
+}
+
+/// Full graph assembly supporting prior [`VisualCommitRow`] continuity hints
+/// (borrowed directly without allocating a `HashMap<String, LaneHint>`),
+/// supernode coarsening, and virtualized linear-run collapsing.
+///
+/// Returns `(payload, frontier, assembly_notices)` where `assembly_notices`
+/// contains only notices produced by coarsening/collapsing/filtering during
+/// assembly (so `window_unchanged` hits on coarsened sessions can replay them).
+#[allow(clippy::too_many_arguments)]
+pub fn assemble_commit_graph_full_with_row_hints(
+    mut raw_commits: Vec<RawCommitNode>,
+    max_commits: usize,
+    filter: &CommitFilter,
+    refs: Vec<RefDecoration>,
+    default_branch: Option<&str>,
+    head_id: Option<String>,
+    mut notes: GraphNotes,
+    prior_rows: &[VisualCommitRow],
+    coarsen: &CoarsenOptions,
+    collapse_options: &LinearRunCollapseOptions,
+) -> (CommitGraphPayload, SolverFrontier, Vec<String>) {
+    let has_more = raw_commits.len() > max_commits;
+    if has_more {
+        raw_commits.truncate(max_commits);
+    }
+
+    let mainline = resolve_mainline_hint(&refs, default_branch, head_id.as_deref());
+    let mut hint = mainline.hint.clone();
+    let mut label_tip: Option<String> = None;
+    let mut assembly_notices = Vec::new();
+    if !filter.is_empty() {
+        let keep: Vec<bool> = raw_commits
+            .iter()
+            .map(|c| filter.matches_commit(c))
+            .collect();
+        if keep.iter().any(|kept| !kept) {
+            let chain = mainline_chain_ids(&raw_commits, &hint);
+            let simplified = simplify_history_reporting(&raw_commits, &keep);
+            if let Some(note) = simplified.notice() {
+                assembly_notices.push(note.clone());
+                notes.notices.push(note);
+            }
+            raw_commits = simplified.commits;
+            let kept: HashSet<&str> = raw_commits.iter().map(|c| c.id.as_str()).collect();
+            let survivor = chain.iter().find(|id| kept.contains(id.as_str())).cloned();
+            if survivor.is_some() {
+                label_tip = chain.first().cloned();
+            }
+            hint = MainlineHint {
+                branch_tips: survivor.into_iter().collect(),
+                fallback_tip: None,
+            };
+        }
+    }
+
+    let run_linear_collapse = collapse_options.enabled == Some(true)
+        || (!coarsen.should_activate(raw_commits.len())
+            && collapse_options.should_collapse(raw_commits.len()));
+
+    let (rows, frontier) = if run_linear_collapse {
+        let mut pinned_ids: HashSet<&str> =
+            HashSet::with_capacity(refs.len() + hint.branch_tips.len() + 2);
+        for r in &refs {
+            if !r.commit_id.is_empty() {
+                pinned_ids.insert(r.commit_id.as_str());
+            }
+        }
+        if let Some(head) = head_id.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(head);
+        }
+        for tip in &hint.branch_tips {
+            if !tip.is_empty() {
+                pinned_ids.insert(tip.as_str());
+            }
+        }
+        if let Some(fb) = hint.fallback_tip.as_deref().filter(|s| !s.is_empty()) {
+            pinned_ids.insert(fb);
+        }
+        let collapsed = collapse_linear_runs(&raw_commits, &pinned_ids, collapse_options);
+        if let Some(note) = collapsed.notice() {
+            assembly_notices.push(note.clone());
+            notes.notices.push(note);
+        }
+        let (mut solved, frontier) =
+            LaneSolver::new(12).solve_with_row_hints(collapsed.commits, &hint, prior_rows);
+        if collapsed.run_metadata.len() == solved.len() {
+            for (row, meta) in solved.iter_mut().zip(collapsed.run_metadata) {
+                row.collapsed_run = meta;
+            }
+        }
+        (solved, frontier)
+    } else if coarsen.should_activate(raw_commits.len()) {
+        let mut coarsened =
+            coarsen_history(&raw_commits, &refs, head_id.as_deref(), &hint, coarsen);
+        if let Some(note) = coarsened.notice() {
+            assembly_notices.push(note.clone());
+            notes.notices.push(note);
+        }
+
+        let (mut solved, frontier) =
+            LaneSolver::new(12).solve_with_row_hints(coarsened.commits, &hint, prior_rows);
+        if !coarsened.supernodes.is_empty() {
+            for row in &mut solved {
+                if let Some(meta) = coarsened.supernodes.remove(&row.id) {
+                    row.supernode = Some(meta);
+                }
+            }
+        }
+        (solved, frontier)
+    } else {
+        LaneSolver::new(12).solve_with_row_hints(raw_commits, &hint, prior_rows)
+    };
+    let mainline_id = rows.iter().find(|r| r.is_mainline).map(|r| r.id.clone());
+    let mainline_name = mainline_id.as_deref().and_then(|id| {
+        mainline.name_for(id, &refs).or_else(|| {
+            label_tip
+                .as_deref()
+                .and_then(|tip| mainline.name_for(tip, &refs))
+        })
+    });
+    let payload = CommitGraphPayload {
+        rows,
+        head_id,
+        refs,
+        has_more,
+        warnings: notes.warnings,
+        notices: notes.notices,
+        mainline_id,
+        mainline_name,
+        graph_token: None,
+        unchanged: false,
+        window_unchanged: false,
+        handle: None,
+        total_rows: None,
+        max_lane: None,
+    };
+    (payload, frontier, assembly_notices)
 }
 
 /// Encodes a [`CommitGraphPayload`] into the compact `GPBG` v1 binary wire format.
