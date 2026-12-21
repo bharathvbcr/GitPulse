@@ -59,7 +59,7 @@
   import { repoStore } from "../stores/repoStore";
   import { interfaceStore } from "../stores/interfaceStore";
   import { toastStore } from "../stores/toastStore";
-  import { createAdaptiveTimer } from "../runtime/adaptiveTimer";
+  import { createSurfaceActivity } from "../runtime/surfaceActivity";
   import { isCaseInsensitiveFs } from "../repos/paths";
   import { terminalSessions } from "../terminal/sessionRegistry";
   import { sessionActivity } from "../terminal/sessionActivity";
@@ -123,6 +123,9 @@
     return copy.detail ? `${copy.headline} ${copy.detail}` : copy.headline;
   }
 
+  let { active = true }: { active?: boolean } = $props();
+  const surface = createSurfaceActivity(() => active);
+
   const pathOpts = { caseInsensitive: isCaseInsensitiveFs() };
   const board = createBoardAgents();
   let now = $state(Date.now());
@@ -130,19 +133,20 @@
   const registered = createRegisteredRepositories();
   const registeredStatus = registered.status;
 
-  const showing = $derived($interfaceStore.globalSurface === "agents");
-  const hidden = $derived(new Set($interfaceStore.agentsHiddenColumns));
-  const compact = $derived($interfaceStore.agentsCompact);
-  const filter = $derived(isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all");
+  const hidden = $derived.by(surface.derive(() => new Set($interfaceStore.agentsHiddenColumns)));
+  const compact = $derived.by(surface.derive(() => $interfaceStore.agentsCompact));
+  const filter = $derived.by(
+    surface.derive(() => (isAgentFilter($interfaceStore.agentsFilter) ? $interfaceStore.agentsFilter : "all")),
+  );
   let activeView = $state<"plane" | "inbox">("plane");
   let focusedInboxThreadKey = $state<string | null>(null);
   let inboxFocusSeq = $state(0);
-  const activeRepoPath = $derived($agentsRepositoryScope || $repoStore.currentPath || "");
+  const activeRepoPath = $derived.by(surface.derive(() => $agentsRepositoryScope || $repoStore.currentPath || ""));
   let peerBusCounts = $state<{ peers: number; handoffs: number }>({ peers: 0, handoffs: 0 });
 
   $effect(() => {
     const repo = activeRepoPath;
-    if (!showing || !repo) {
+    if (!active || !repo) {
       peerBusCounts = { peers: 0, handoffs: 0 };
       return;
     }
@@ -172,26 +176,38 @@
 
   // The one mapping the header shares (`repoAttention.ts`): unknown stays
   // unknown there, and the tab chip counts from this same sweep.
-  const terminals = $derived(planeTerminals($terminalSessions, $sessionActivity, $agentDirectories));
+  const terminals = $derived.by(
+    surface.derive(() => planeTerminals($terminalSessions, $sessionActivity, $agentDirectories)),
+  );
 
-  const repoPaths = $derived(repositoryPaths($registered, $repoStore.openTabs, pathOpts));
+  const repoPaths = $derived.by(
+    surface.derive(() => repositoryPaths($registered, $repoStore.openTabs, pathOpts)),
+  );
 
-  const taskProbe = $derived(taskProbeFromBoard($board, {
-    records: $terminalSessions,
-    requests: $taskTerminalRequests,
-    activity: (sessionId) => $sessionActivity.get(sessionId),
-    notices: (runId) => $attemptNotices.get(runId),
-    sessionLimit: $terminalSessionLimit,
-    now,
-    repositoryPath: (id) => repoPaths.get(id) ?? null,
-  }));
+  const taskProbe = $derived.by(
+    surface.derive(() =>
+      taskProbeFromBoard($board, {
+        records: $terminalSessions,
+        requests: $taskTerminalRequests,
+        activity: (sessionId) => $sessionActivity.get(sessionId),
+        notices: (runId) => $attemptNotices.get(runId),
+        sessionLimit: $terminalSessionLimit,
+        now,
+        repositoryPath: (id) => repoPaths.get(id) ?? null,
+      }),
+    ),
+  );
 
-  const plane = $derived(projectAgentPlane({
-    probes: $agentPlaneStore.probes,
-    terminals,
-    tasks: taskProbe,
-    paths: pathOpts,
-  }));
+  const plane = $derived.by(
+    surface.derive(() =>
+      projectAgentPlane({
+        probes: $agentPlaneStore.probes,
+        terminals,
+        tasks: taskProbe,
+        paths: pathOpts,
+      }),
+    ),
+  );
   // The plane is a tree: a terminal that continues an attempt, and a child
   // agent process, sit under the row they came from. The scope and the filter
   // pick roots, and a kept root keeps everything under it; `collapsed` only
@@ -208,30 +224,35 @@
   let columnsToggleBtn = $state<HTMLButtonElement | null>(null);
   let trayCollapsed = $state(false);
 
-  const scoped = $derived(scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts));
+  const scoped = $derived.by(surface.derive(() => scopeToRepository(plane.roots, $agentsRepositoryScope, pathOpts)));
   const filterCounts = $derived(countAgentFilters(scoped));
   const filtered = $derived(applyAgentTree(scoped, filter));
   const visible = $derived(searchAgentTree(filtered, searchQuery));
   const scopedRowCount = $derived(countAgentRows(scoped));
   const visibleRowCount = $derived(countAgentRows(visible));
   const entries = $derived(flattenAgentTree(visible, collapsed));
-  const scopeLabel = $derived($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "");
+  const scopeLabel = $derived.by(surface.derive(() => ($agentsRepositoryScope ? displayName($agentsRepositoryScope) : "")));
   // Mavi threads are agents too: listed under the plane's rows, in its
   // columns, under the same filter and scope, and counted in the headline.
-  const rawMaviRows = $derived(
-    maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
-      filter,
-      scope: $agentsRepositoryScope || null,
-      sameRepo: (a, b) => sameRepo(a, b, pathOpts),
-    }),
+  const rawMaviRows = $derived.by(
+    surface.derive(() =>
+      maviAgentRows(maviStore.records, (record) => maviStore.summaryOf(record), (record) => maviStore.status(record), {
+        filter,
+        scope: $agentsRepositoryScope || null,
+        sameRepo: (a, b) => sameRepo(a, b, pathOpts),
+      }),
+    ),
   );
   const maviRows = $derived(searchMaviRows(rawMaviRows, searchQuery));
-  const groupMode = $derived($interfaceStore.agentsGroupByRepo);
-  const effectiveGrouped = $derived(
-    filter !== "attention" &&
-      filter !== "notifications" &&
-      !$agentsRepositoryScope &&
-      (groupMode === "repo" || groupMode === "auto"),
+  const groupMode = $derived.by(surface.derive(() => $interfaceStore.agentsGroupByRepo));
+  const effectiveGrouped = $derived.by(
+    surface.derive(
+      () =>
+        filter !== "attention" &&
+        filter !== "notifications" &&
+        !$agentsRepositoryScope &&
+        (groupMode === "repo" || groupMode === "auto"),
+    ),
   );
   const attentionTrayRows = $derived(collectAttentionAndDoneRows(visible));
   const showAttentionTray = $derived(effectiveGrouped && attentionTrayRows.length > 0);
@@ -323,16 +344,18 @@
       (columnVisible("parallel") ? 1 : 0) +
       (columnVisible("changes") ? 1 : 0),
   );
-  const scanning = $derived($agentPlaneStore.scanning);
+  const scanning = $derived.by(surface.derive(() => $agentPlaneStore.scanning));
   const macos = isMacOS();
-  const notes = $derived<GapNote[]>([
-    ...plane.gaps,
-    ...($registeredStatus.error
-      ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}` }]
-      : !$registeredStatus.complete
-        ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: "The registered repository list was capped. Some runs may not name their repository." }]
-        : []),
-  ]);
+  const notes = $derived.by(
+    surface.derive<GapNote[]>(() => [
+      ...plane.gaps,
+      ...($registeredStatus.error
+        ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: `Couldn't read the registered repositories, so a run's repository is not named. ${$registeredStatus.error}` }]
+        : !$registeredStatus.complete
+          ? [{ kind: "partial" as const, repoPath: "", label: "Repositories", reason: "The registered repository list was capped. Some runs may not name their repository." }]
+          : []),
+    ]),
+  );
   // The same failure in every repository is one line naming them all, not
   // one line each; see agents/gapGroups.ts.
   const noteGroups = $derived(groupGaps(notes));
@@ -446,16 +469,18 @@
     }
   }
 
-  const groupTooltip = $derived.by(() => {
-    if ($agentsRepositoryScope) return "Showing one repository";
-    if (filter === "attention" || filter === "notifications") {
-      return "Filtered attention and notification rows are shown ungrouped";
-    }
-    if (effectiveGrouped) {
-      return "Grouped by repository with Needs attention and finished tray above. Click to switch to flat list.";
-    }
-    return "Flat list. Click to group by repository.";
-  });
+  const groupTooltip = $derived.by(
+    surface.derive(() => {
+      if ($agentsRepositoryScope) return "Showing one repository";
+      if (filter === "attention" || filter === "notifications") {
+        return "Filtered attention and notification rows are shown ungrouped";
+      }
+      if (effectiveGrouped) {
+        return "Grouped by repository with Needs attention and finished tray above. Click to switch to flat list.";
+      }
+      return "Flat list. Click to group by repository.";
+    }),
+  );
 
   function columnVisible(key: AgentColumnKey): boolean {
     return !hidden.has(key);
@@ -620,7 +645,7 @@
   }
 
   function onWindowKey(event: KeyboardEvent) {
-    if (!showing || activeView !== "plane") return;
+    if (!active || activeView !== "plane") return;
     if (columnMenuOpen && event.key === "Escape") {
       columnMenuOpen = false;
       event.preventDefault();
@@ -735,13 +760,17 @@
   }
 
   $effect(() => {
-    if (!showing) return;
+    if (!active) return;
     board.start();
-    // The "x ago" clock stops while the window is hidden and catches up when
-    // it returns, rather than waking the renderer every second behind it.
-    const stopClock = createAdaptiveTimer(() => {
-      now = Date.now();
-    }, 1000);
+    // The "x ago" clock stops while the surface or window is hidden and catches
+    // up when it returns, rather than waking the renderer every second behind it.
+    const stopClock = surface.createAdaptiveTimer(
+      () => {
+        now = Date.now();
+      },
+      1000,
+      { immediate: true },
+    );
     return () => {
       stopClock();
       board.stop();
@@ -750,12 +779,12 @@
 
   // The tab set as a value: repoStore rebuilds openTabs on every publish, so
   // the sweep depends on this key and reads the tabs themselves untracked.
-  const openTabs = $derived($repoStore.openTabs);
+  const openTabs = $derived.by(surface.derive(() => $repoStore.openTabs));
   const sweepTabsKey = $derived(
     openTabs.map((tab) => `${tab.path}\0${tab.label}\0${tab.family ?? ""}\0${tab.familyRoot ?? ""}`).join("\n"),
   );
   $effect(() => {
-    const open = showing;
+    const open = active;
     void sweepTabsKey;
     untrack(() => {
       if (!open) agentPlaneStore.cancel();
@@ -764,7 +793,7 @@
   });
 
   $effect(() => {
-    if (!showing) return;
+    if (!active) return;
     // A run naming a repository the last read did not have asks again, so a
     // repository registered after the plane opened is still named.
     registered.want($board.runs.map((run) => run.repository_id));
