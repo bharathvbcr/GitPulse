@@ -74,9 +74,9 @@ describe("CommitComposer", () => {
   // commits the staged files without amending; Shift adds the unstaged files
   // as a quick commit; Include unstaged names "Commit all" and counts both;
   // a conflict disables Commit and the chord sends nothing.
-  it("passes the amend and skip-hooks choices through the staged-only commit", () => {
+  it("passes the amend, skip-hooks, and session attribution choices through the staged-only commit", () => {
     // The fixture never amends.
-    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks)");
+    expect(source).toContain("repoStore.commit(message, isAmending, allowSecrets, skipHooks, sessionContext)");
   });
 
   it("lets only the secret-scan refusal's own button commit past the scan", () => {
@@ -92,7 +92,17 @@ describe("CommitComposer", () => {
     expect(overriding).toEqual(["handleCommit(lastAttemptQuick, true)"]);
     // It repeats the attempt the scan refused: commit-all stays commit-all.
     expect(source).toContain("lastAttemptQuick = useQuick;");
-    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks)");
+    expect(source).toContain("repoStore.quickCommit(message, allowSecrets, skipHooks, sessionContext)");
+  });
+
+  it("renders the commit session attribution picker and forwards selection changes to repoStore", () => {
+    const { body } = render(CommitComposer);
+    expect(body).toContain('data-testid="commit-session-picker"');
+    expect(body).toContain('aria-label="Commit session attribution"');
+    expect(body).toContain("Unattributed");
+    expect(source).toContain("repoStore.setSelectedCommitSession");
+    expect(source).toContain("resolveCommitSession(selectedCommitSession, $terminalSessions, $currentRepoPath)");
+    expect(source).toContain("repoStore.commit(message, false, allowSecrets, skipHooks, sessionContext, targetOpts)");
   });
   it("leaves an IME composition's Enter to the composition", () => {
     expect(source).toContain("isImeComposition");

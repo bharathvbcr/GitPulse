@@ -8,6 +8,8 @@ import {
   type FileStatus,
   type MutationOutcome,
 } from "../stores/repoStore";
+import { resolveCommitSession } from "./sessionAttribution";
+import { terminalSessions } from "../terminal/sessionRegistry";
 
 export const QUICK_COMMIT_NO_REPO = "No repository is open.";
 export const QUICK_COMMIT_CONFLICTS =
@@ -42,7 +44,17 @@ export function defaultQuickCommitDeps(): QuickCommitPromptDeps {
   return {
     getState: () => ({ ...get(repoStore), commitDraft: get(repoStore.commitDraft) }),
     askMessage: (opts) => askText(opts),
-    commitAll: (message) => repoStore.quickCommit(message),
+    commitAll: (message) => {
+      const repoState = get(repoStore);
+      const sessionContext = resolveCommitSession(
+        repoState.selectedCommitSession,
+        get(terminalSessions),
+        repoState.currentPath,
+      ).context;
+      return sessionContext
+        ? repoStore.quickCommit(message, false, false, sessionContext)
+        : repoStore.quickCommit(message);
+    },
     setDraft: (message) => repoStore.commitDraft.set(message),
     setAmending: (value) => repoStore.setAmending(value),
     setError: (error) => repoStore.setError(error),

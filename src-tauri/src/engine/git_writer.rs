@@ -1275,6 +1275,15 @@ pub(crate) fn record_commit_session_note(
 pub struct GitWriter;
 
 impl GitWriter {
+    /// Materializes `Waylode-Session` / `Waylode-Actor` commit trailers into
+    /// local `refs/notes/gitpulse/sessions` notes under [`repo_mutation_lock`].
+    pub fn hydrate_trailer_session_notes(
+        repo_path: &str,
+        max_commits: Option<usize>,
+    ) -> Result<crate::engine::provenance::TrailerHydrationReport, CommandError> {
+        crate::engine::provenance::hydrate_trailer_session_notes(repo_path, max_commits)
+    }
+
     pub fn stage_file(repo_path: &str, file_path: &str) -> Result<(), CommandError> {
         Self::change_index_with(repo_path, &[file_path.into()], IndexAction::Stage, |_| {
             Ok(())
