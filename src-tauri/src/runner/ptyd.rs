@@ -159,14 +159,37 @@ mod unix_client {
         ) -> Result<Self, RunnerRefusal> {
             let remote = ssh::ptyd_connect_command(waylode_ptyd)?;
             let argv = ssh::batch_argv(env, alias, &remote)?;
-            let mut child = ssh::spawn_stream(env, &argv)?;
+            let child = ssh::spawn_stream(env, &argv)?;
+            Self::from_child(child, alias, waylode_ptyd)
+        }
+
+        /// Spawns a single clean non-TTY transport process (such as
+        /// `podman exec -i` / `docker exec -i`) running `waylode-ptyd connect`
+        /// and completes the `PROTOCOL = 6` `Request::Hello` handshake.
+        pub fn connect_transport(
+            spec: &transport::via::TransportCommandSpec,
+            alias: &str,
+            waylode_ptyd: &str,
+        ) -> Result<Self, RunnerRefusal> {
+            let child = ssh::spawn_transport_stream(spec)?;
+            Self::from_child(child, alias, waylode_ptyd)
+        }
+
+        fn from_child(
+            mut child: Child,
+            alias: &str,
+            waylode_ptyd: &str,
+        ) -> Result<Self, RunnerRefusal> {
             let stdin: ChildStdin = child.stdin.take().ok_or_else(|| {
-                RunnerRefusal::new(Code::RunnerUnreachable, "ssh stream did not provide stdin.")
+                RunnerRefusal::new(
+                    Code::RunnerUnreachable,
+                    "runner stream did not provide stdin.",
+                )
             })?;
             let stdout = child.stdout.take().ok_or_else(|| {
                 RunnerRefusal::new(
                     Code::RunnerUnreachable,
-                    "ssh stream did not provide stdout.",
+                    "runner stream did not provide stdout.",
                 )
             })?;
             let stderr = child.stderr.take();
@@ -771,6 +794,17 @@ mod non_unix_client {
     impl RemotePtydClient {
         pub fn connect(
             _env: &SshEnv,
+            _alias: &str,
+            _waylode_ptyd: &str,
+        ) -> Result<Self, RunnerRefusal> {
+            Err(RunnerRefusal::new(
+                Code::PlatformUnsupported,
+                "waylode-ptyd remote transport is only supported on Unix.",
+            ))
+        }
+
+        pub fn connect_transport(
+            _spec: &transport::via::TransportCommandSpec,
             _alias: &str,
             _waylode_ptyd: &str,
         ) -> Result<Self, RunnerRefusal> {
