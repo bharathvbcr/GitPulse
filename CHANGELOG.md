@@ -11,6 +11,13 @@ released version needs a heading of the form `## [x.y.z] - YYYY-MM-DD` (or
 
 ## [Unreleased]
 
+### Added
+
+- **Homebrew cask.** Publishing a stable or beta release runs `publish-homebrew.yml`,
+  which checks that the DMG and the app are notarized and then opens a pull request
+  for `Casks/waylode.rb`. This repository is the tap. It replaces the package-manifest step of
+  `channel-manifests.yml`, which called a script that was never in this repository.
+
 ### Changed
 
 - **The release workflow compiles the two macOS architectures side by side.** The

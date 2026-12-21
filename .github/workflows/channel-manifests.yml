@@ -131,29 +131,3 @@ jobs:
           if [ -n "$MANIFEST_REASON" ]; then args+=(--reason "$MANIFEST_REASON"); fi
           if [ -n "$MANIFEST_ROLLOUT" ]; then args+=(--rollout-percent "$MANIFEST_ROLLOUT"); fi
           node scripts/publish-channel-manifests.mjs "${args[@]}"
-
-      - name: Update Winget And Homebrew Manifests
-        if: ${{ env.MANIFEST_ACTION == 'publish' && startsWith(env.MANIFEST_TAG, 'v') }}
-        env:
-          GH_TOKEN: ${{ env.GH_REPO == github.repository && secrets.GITHUB_TOKEN || secrets.WAYLODE_RELEASES_TOKEN }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          release_version="${MANIFEST_VERSION:-${MANIFEST_TAG#v}}"
-          sums_file="$RUNNER_TEMP/Waylode_${release_version}_SHA256SUMS.txt"
-          gh release download "$MANIFEST_TAG" \
-            --repo "$GH_REPO" \
-            --pattern "Waylode_${release_version}_SHA256SUMS.txt" \
-            --output "$sums_file" \
-            --clobber
-          node scripts/update-package-manifests.mjs \
-            --version "$release_version" \
-            --checksums "$sums_file" \
-            --repo "$GH_REPO"
-          gh release upload "$MANIFEST_TAG" \
-            --repo "$GH_REPO" \
-            --clobber \
-            packaging/winget/vbcr.Waylode.installer.yaml \
-            packaging/winget/vbcr.Waylode.yaml \
-            packaging/winget/vbcr.Waylode.locale.en-US.yaml \
-            packaging/homebrew/waylode.rb
