@@ -1263,13 +1263,13 @@ impl HostClient {
         output: OutputSink,
     ) -> Option<TerminalSpawned> {
         let conn = self.conn().ok()?;
-        let (session, slot) = {
+        let (session, slot, was_viewed) = {
             let mut proxies = lock(&self.inner.proxies);
             let (id, proxy) = proxies
                 .iter_mut()
                 .find(|(_, p)| p.run_id.as_deref() == Some(run_id) && !p.starting)?;
-            proxy.viewed = true;
-            (id.clone(), proxy.output.clone())
+            let was_viewed = std::mem::replace(&mut proxy.viewed, true);
+            (id.clone(), proxy.output.clone(), was_viewed)
         };
         let previous = slot.current();
         slot.replace(output);
@@ -1289,14 +1289,25 @@ impl HostClient {
             .and_then(|value| {
                 serde_json::from_value::<Option<TerminalSpawned>>(value).map_err(|e| e.to_string())
             });
+        // Not taken over: the session is as it was, so another view can still
+        // attach it, and its reset screen is read again from the transcript.
+        let undo = || {
+            slot.replace(previous);
+            if let Some(proxy) = lock(&self.inner.proxies).get_mut(&session) {
+                proxy.viewed = was_viewed;
+            }
+            self.inner
+                .orchestration
+                .mark_needs_transcript_refresh(&session);
+        };
         match attached {
             Ok(Some(spawned)) if spawned.id == session => Some(spawned),
             Ok(other) => {
-                slot.replace(previous);
+                undo();
                 other
             }
             Err(error) => {
-                slot.replace(previous);
+                undo();
                 log::warn!(target: "terminal", "a task terminal could not be taken over: {error}");
                 None
             }
